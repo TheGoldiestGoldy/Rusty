@@ -5,6 +5,8 @@ pub mod arrangement_schedule;
 pub mod audio_file;
 pub mod beat_effects;
 pub mod driver;
+#[cfg(feature = "native-pipewire")]
+pub mod driver_pipewire;
 pub mod drum_rack;
 pub mod drum_synth;
 pub mod effects;
