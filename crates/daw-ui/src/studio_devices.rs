@@ -21,6 +21,9 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
     BuiltinEffectKind::Bitcrusher,
 ];
 
+const EQ3_BANDS: [&str; 3] = ["LOW", "MID", "HIGH"];
+const EQ3_BAND_HELP: &str = "0 dB is flat. Double-click resets.";
+
 fn effect_description(kind: BuiltinEffectKind) -> &'static str {
     match kind {
         BuiltinEffectKind::Eq3 => "Three-band EQ: low, mid and high gain.",
@@ -465,12 +468,12 @@ impl Studio {
                     match effect.kind {
                         BuiltinEffectKind::Eq3 => {
                             ui.horizontal(|ui| {
-                                for (band, label) in ["LOW", "MID", "HIGH"].iter().enumerate() {
+                                for (band, label) in EQ3_BANDS.into_iter().enumerate() {
                                     let gain = &mut effect.gains_db[band];
                                     changed |= eg_device_knob(ui, ("eq3", id, index, band), label,
                                         gain, -24.0..=24.0, 0.0,
                                         |v| format!("{v:+.1} dB"),
-                                        "0 dB is flat. Double-click resets.");
+                                        EQ3_BAND_HELP);
                                 }
                             });
                         }
