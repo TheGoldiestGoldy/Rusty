@@ -147,3 +147,48 @@ under `target/cube-24c-validation/review-repair/` on the workstation. Review
 and integration are separate coordinator gates. Arrangement, Session, offline
 export, recording, Settings, waveform drawing, the paced 32-track test and
 hardware/listening acceptance remain open.
+
+
+### Second exact-review repair
+
+Review of `67c513d` blocked integration on an integer-to-fractional ring
+boundary, starvation of other ready voices during repeated seeks, duplicate
+underruns during one continuous gap, and an off-by-one seam coverage check.
+The repair retains the prior interpolation overlap when a segment is retired.
+A ready voice waiting a round can outrank a continuously seeking peer, and
+invalidated I/O backs off. A seek during a gap preserves its episode and fade.
+Seam construction verifies the final in-range bracket sample directly.
+
+The integer/fractional, continuous-gap and seam regressions reproduced on
+`67c513d`. The repaired corruption test now ends its previous gap through
+intentional EOF before asserting the next episode. The scheduler test checks
+the coverage priority before a peer becomes overdue and the ordering after.
+Source-bound records are under `target/cube-24c-validation/review-followup/`.
+
+
+### Boundary and retirement review repair
+
+The review of `80ef4f0` found a recovery tail that could cut at EOF, a
+signed-zero difference at integer varispeed positions, and a retirement test
+that did not require a disk refill. The new regressions reproduced a
+0.8399714 FS EOF step and the signed-zero mismatch. The consumer now renders
+an active recovery into intentional silence, uses the shared Hermite
+calculation for all varispeed positions, and retains direct copying in
+unit-rate block reads. Callers must render the output carried by both
+`FrameStatus::Unavailable` and `FrameStatus::OutOfRange`.
+
+The retirement regression verifies that the reader removed the retired slot,
+then seeks its surviving peer past both prepared windows and waits for
+current-generation disk PCM. Evidence is stored under
+`target/cube-24c-validation/review-boundaries/`.
+
+
+### Seam parity and caller contract repair
+
+Exact review of `4915056` found a separate signed-zero mismatch in the seam
+sampler. The new float-WAV regression reproduced it bit for bit. Seams now
+expose direct reads for unit-rate playback and explicit Hermite reads for
+varispeed, including at integer source positions. The limitations entry
+documents the recovery samples the caller must render. The test allocator
+documents the safety invariants for its System allocator forwarding.
+Evidence is stored in `target/cube-24c-validation/review-seam/`.
