@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use daw_engine::engine::{CountIn, EngineTelemetry};
+
+#[derive(Clone, Copy, Debug)]
+struct RecordingPlan {
+    play_from: u64,
+    start: u64,
+    end: Option<u64>,
+    count_in: Option<CountIn>,
+}
+
+impl RecordingPlan {
+    fn includes(self, frame: u64) -> bool {
+        frame >= self.start && self.end.is_none_or(|end| frame < end)
+    }
+
+    fn clamp_end(self, frame: u64) -> u64 {
+        frame.min(self.end.unwrap_or(u64::MAX))
+    }
+}
+
+impl Studio {
+    fn count_in_bars(&self) -> u8 {
+        match self.project.count_in_bars {
+            bars @ (1 | 2 | 4) => bars,
+            _ => 0,
+        }
+    }
+
+    fn recording_plan(&self) -> Option<RecordingPlan> {
+        let punch = self
+            .project
+            .punch_range
+            .filter(|range| range.active())
+            .map(|range| {
+                (
+                    self.tick_to_frame(range.start.ticks()),
+                    self.tick_to_frame(range.end.ticks()),
+                )
+            })
+            .filter(|&(start, end)| start < end);
+        let bars = self.count_in_bars();
+        if punch.is_none() && bars == 0 {
+            return None;
+        }
+        let start = punch.map_or(self.playhead_frame, |(start, _)| start);
+        let tick = self.tick_at_frame(start);
+        let bpm = self
+            .project
+            .tempo_map
+            .tempo_at(MusicalTime::from_ticks(tick))
+            .map_or(120.0, |tempo| tempo.bpm());
+        let meter = self.project.time_signature;
+        let frames_per_beat =
+            f64::from(self.sample_rate) * 60.0 / bpm * 4.0 / f64::from(meter.denominator);
+        let gain = self.project.metronome_volume.clamp(0.0, 1.0);
+        let count_in = (bars > 0).then_some(CountIn {
+            frames_per_beat: frames_per_beat as f32,
+            beats_per_bar: meter.numerator,
+            bars,
+            metronome_node: METRONOME_ID,
+            gain,
+            playback_click: self.project.metronome_enabled,
+        });
+        let play_from = if let Some(count) = count_in {
+            start.saturating_sub(count.frames())
+        } else if self.playhead_frame < start {
+            self.playhead_frame
+        } else {
+            self.tick_to_frame(tick.saturating_sub(self.bar_ticks()).max(0))
+        };
+        Some(RecordingPlan {
+            play_from,
+            start,
+            end: punch.map(|(_, end)| end),
+            count_in,
+        })
+    }
+
+    fn active_recording_plan(&self) -> Option<RecordingPlan> {
+        self.recorder
+            .as_ref()
+            .and_then(|take| take.timing)
+            .or_else(|| self.midi_take.as_ref().and_then(|take| take.timing))
+    }
+
+    fn waiting_for_record_start(&self) -> bool {
+        self.active_recording_plan().is_some()
+            && self.driver.as_ref().is_some_and(|driver| {
+                let telemetry = driver.telemetry();
+                let start = telemetry.recording_start.load(Ordering::Acquire);
+                start == 0 || telemetry.rendered_frames.load(Ordering::Acquire) < start
+            })
+    }
+
+    fn count_in_display(&self) -> Option<String> {
+        let count = self.active_recording_plan()?.count_in?;
+        let telemetry = self.driver.as_ref()?.telemetry();
+        let remaining = telemetry.count_in_remaining.load(Ordering::Acquire);
+        let remaining = if telemetry.recording_start.load(Ordering::Acquire) == 0 {
+            count.frames()
+        } else {
+            remaining
+        };
+        if remaining == 0 {
+            return None;
+        }
+        let bar = f64::from(count.frames_per_beat) * f64::from(count.beats_per_bar);
+        let bars = ((remaining as f64 / bar).ceil() as u64).min(u64::from(count.bars));
+        Some(format!("-{bars:02}"))
+    }
+
+    fn prepare_recording_rate(&mut self) {
+        if !self.playing && self.follows_stream_rate() {
+            let rate = self.play_sample_rate();
+            if rate != self.sample_rate {
+                self.switch_sample_rate(rate);
+            }
+        }
+    }
+}
+
+/// The renderer announces the fixed engine frame at which the take opens.
+/// Translate the backend's first-input-sample timestamp onto that clock.
+fn input_frame_from_record_start(
+    telemetry: &EngineTelemetry,
+    stamp_ns: u64,
+    rate: u32,
+) -> Option<i64> {
+    let start = telemetry
+        .recording_start
+        .load(Ordering::Acquire)
+        .checked_sub(1)?;
+    let clock = telemetry.live_clock()?.clock;
+    let output_delay_ns = telemetry
+        .predicted_playback_delay_us
+        .load(Ordering::Relaxed) as f64
+        * 1_000.0;
+    let input_offset = ((stamp_ns as f64 - output_delay_ns - clock.ref_ns) * f64::from(rate) / 1e9)
+        .round() as i128;
+    Some(
+        (i128::from(clock.ref_frame) - i128::from(start) + input_offset)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+    )
+}
+
+fn input_record_slice(position: i64, len: usize, limit: u64) -> std::ops::Range<usize> {
+    let offset = position.saturating_neg().clamp(0, len as i64) as usize;
+    let stop = (i128::from(limit) - i128::from(position)).clamp(0, len as i128) as usize;
+    offset..stop.max(offset)
+}
+
+#[cfg(test)]
+mod record_timing_tests {
+    use super::*;
+
+    #[test]
+    fn count_in_at_song_zero_keeps_the_take_at_zero_and_punch_uses_its_own_range() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Punch", Tempo::from_bpm(120.0).unwrap());
+        studio.project.count_in_bars = 1;
+        let zero = studio.recording_plan().unwrap();
+        assert_eq!((zero.play_from, zero.start), (0, 0));
+        assert_eq!(zero.count_in.unwrap().frames(), 96_000);
+        studio.project.punch_range = Some(ArrangementLoop {
+            start: MusicalTime::from_ticks(8 * PPQ),
+            end: MusicalTime::from_ticks(12 * PPQ),
+            enabled: true,
+        });
+        let punch = studio.recording_plan().unwrap();
+        assert_eq!(
+            (punch.play_from, punch.start, punch.end),
+            (96_000, 192_000, Some(288_000))
+        );
+        studio.project.count_in_bars = 0;
+        studio.playhead_frame = 150_000;
+        assert_eq!(studio.recording_plan().unwrap().play_from, 150_000);
+    }
+
+    #[test]
+    fn planned_punch_crops_the_microphone_callback_at_both_boundary_samples() {
+        use rtrb::RingBuffer;
+        let mut builder = GraphBuilder::new(1_000);
+        builder.add_node(NodeSpec::master(9));
+        let graph = builder.build().unwrap();
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        let telemetry = Arc::clone(controller.telemetry());
+        telemetry
+            .predicted_playback_delay_us
+            .store(3_000, Ordering::Relaxed);
+        controller
+            .immediate(EngineCommand::BeginRecording {
+                start_frame: 100,
+                count_in: Some(CountIn {
+                    frames_per_beat: 30.0,
+                    beats_per_bar: 4,
+                    bars: 1,
+                    metronome_node: 0,
+                    gain: 1.0,
+                    playback_click: false,
+                }),
+            })
+            .unwrap();
+        let origin = 1_000_000_000;
+        engine.process_interleaved_at(&mut [0.0; 256], 2, origin);
+        let clock = Arc::new(CaptureClock {
+            live_origin_ns: origin,
+            ..CaptureClock::default()
+        });
+        assert!(
+            clock
+                .timed_gate
+                .set(TimedInputGate {
+                    telemetry,
+                    rate: 1_000,
+                    limit: 5
+                })
+                .is_ok()
+        );
+        let (producer, mut consumer) = RingBuffer::new(32);
+        let (done, _done) = std::sync::mpsc::sync_channel(1);
+        let mut sink = CaptureSink {
+            timed_next_frame: None,
+            physical_channels: 1,
+            selected_channels: RecordInputChannels::Mono1,
+            producer,
+            dropped: Arc::default(),
+            monitor: Arc::new(RecordingMonitor::new()),
+            clock: Arc::clone(&clock),
+            done,
+        };
+        let samples = (96..108)
+            .flat_map(|frame| (frame as f32).to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(engine.project_frame(), 108);
+        // 20 virtual frames before song zero and 3 ms of reported output delay.
+        sink.write_at(&samples, 119_000_000);
+        assert_eq!(
+            std::iter::from_fn(|| consumer.pop().ok())
+                .map(|frame| frame.left)
+                .collect::<Vec<_>>(),
+            [100.0, 101.0, 102.0, 103.0, 104.0]
+        );
+        assert_eq!(clock.timed_first_offset.load(Ordering::Acquire), 0);
+        assert!(clock.timed_finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn planned_midi_punch_drops_preroll_and_trims_held_notes_at_the_out_point() {
+        let mut take = MidiTake::new(1, 24_000, 48_000, daw_core::TempoMap::default());
+        take.timing = Some(RecordingPlan {
+            play_from: 0,
+            start: 24_000,
+            end: Some(48_000),
+            count_in: None,
+        });
+        take.note_on(0, 55, 100, 23_999);
+        take.note_on(0, 60, 100, 24_000);
+        take.note_on(0, 70, 100, 48_000);
+        take.controller(ControllerTarget::Cc(1), 64, 23_999);
+        take.controller(ControllerTarget::Cc(1), 117, 36_000);
+        take.controller(ControllerTarget::Cc(1), 40, 48_000);
+        let (_, midi, duration) = take.finish(60_000);
+        assert_eq!(duration, PPQ);
+        assert_eq!(midi.notes.len(), 1);
+        assert_eq!(
+            (
+                midi.notes[0].pitch,
+                midi.notes[0].start.ticks(),
+                midi.notes[0].duration.ticks()
+            ),
+            (60, 0, PPQ)
+        );
+        assert_eq!(midi.controllers[0].points.len(), 1);
+        assert_eq!(midi.controllers[0].points[0].time.ticks(), PPQ / 2);
+    }
+}

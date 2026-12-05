@@ -4,6 +4,7 @@
 // straight into the engine (`LiveMidiRouter`), so it plays one audio buffer
 // after it arrived, never waiting for a UI frame. The UI mirrors the held
 // notes from the routed copies and records takes at the stamped frame.
+use daw_engine::midi_capture::{CapturePosition, CapturedMidi, MidiCaptureHistory};
 use daw_engine::{LiveMidiSender, TimedLiveMidi, live_clock_ns};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -36,6 +37,57 @@ struct RoutedMidi {
     delivered: bool,
 }
 
+#[derive(Default)]
+struct MidiCaptureInput {
+    targets: Arc<[u32]>,
+    seek_revision: u64,
+    loop_range: Option<(u64, u64)>,
+    history: MidiCaptureHistory,
+}
+
+impl MidiInputEvent {
+    fn capture_message(self) -> Option<(u8, LiveMidiMessage)> {
+        let message = match self {
+            Self::NoteOn { channel, note, velocity } => (channel, LiveMidiMessage::NoteOn(note, velocity)),
+            Self::NoteOff { channel, note } => (channel, LiveMidiMessage::NoteOff(note)),
+            Self::AllNotesOff { channel } => (channel, LiveMidiMessage::ChannelPanic),
+            Self::Sustain { channel, value } => (channel, LiveMidiMessage::Sustain(value)),
+            Self::PitchBend { channel, value } => (channel, LiveMidiMessage::PitchBend(value)),
+            Self::ControlChange { channel, controller, value } => (channel, LiveMidiMessage::ControlChange(controller, value)),
+            Self::ChannelPressure { channel, value } => (channel, LiveMidiMessage::ChannelPressure(value)),
+            Self::ProgramChange { .. } => return None,
+        };
+        Some(message)
+    }
+}
+
+impl MidiCaptureInput {
+    fn position(&self, time_ns: u64, sender: Option<&LiveMidiSender>) -> CapturePosition {
+        sender.and_then(LiveMidiSender::clock_snapshot)
+            .filter(|clock| clock.playing)
+            .map_or(CapturePosition::Stopped, |clock| {
+                let projected = clock.project_frame_at(time_ns);
+                let frame = Studio::fold_timeline(projected, clock.project_frame, self.loop_range);
+                // The engine frame is monotonic. Its offset from project time
+                // changes on a wrap even if no key was struck near the seam.
+                let clock_origin = i128::from(clock.project_frame) - i128::from(clock.clock.ref_frame)
+                    - i128::from(projected - frame);
+                CapturePosition::Playing {
+                    frame,
+                    sample_rate: clock.clock.sample_rate,
+                    seek_revision: self.seek_revision,
+                    clock_origin,
+                }
+            })
+    }
+
+    fn feed(&mut self, event: MidiInputEvent, time_ns: u64, sender: Option<&LiveMidiSender>) {
+        let Some((channel, message)) = event.capture_message() else { return };
+        let position = self.position(time_ns, sender);
+        self.history.push(CapturedMidi { time_ns, channel, message, position }, Arc::clone(&self.targets));
+    }
+}
+
 /// State the UI shares with the MIDI input thread.
 #[derive(Clone)]
 struct LiveMidiShared {
@@ -45,6 +97,7 @@ struct LiveMidiShared {
     sender: Arc<std::sync::Mutex<Option<LiveMidiSender>>>,
     /// Set after the UI released every note: the router forgets its own.
     reset: Arc<AtomicBool>,
+    capture: Arc<Mutex<MidiCaptureInput>>,
 }
 
 impl Default for LiveMidiShared {
@@ -53,6 +106,7 @@ impl Default for LiveMidiShared {
             target: Arc::new(AtomicU32::new(NO_MIDI_NODE)),
             sender: Arc::default(),
             reset: Arc::default(),
+            capture: Arc::default(),
         }
     }
 }
@@ -80,7 +134,18 @@ impl LiveMidiRouter {
         let sender = self.shared.sender.lock().ok().and_then(|slot| slot.clone());
         let target = Some(self.shared.target.load(Ordering::Acquire))
             .filter(|node| *node != NO_MIDI_NODE);
-        let send = |node: u32, channel: u8, message: LiveMidiMessage| sender.as_ref()
+        let routed = self.send(event, time_ns, sender.as_ref(), target);
+        if let Ok(mut capture) = self.shared.capture.lock() {
+            capture.feed(event, time_ns, sender.as_ref());
+        }
+        routed
+    }
+
+    fn send(
+        &mut self, event: MidiInputEvent, time_ns: u64, sender: Option<&LiveMidiSender>,
+        target: Option<u32>,
+    ) -> RoutedMidi {
+        let send = |node: u32, channel: u8, message: LiveMidiMessage| sender
             .is_some_and(|sender| sender.send(TimedLiveMidi { time_ns, node, channel, message }));
         let routed = |node: Option<u32>, delivered: bool| RoutedMidi { event, time_ns, node, delivered };
         let slot = |channel: u8, note: u8| usize::from(channel & 15) * 128 + usize::from(note & 127);
@@ -201,8 +266,22 @@ impl Studio {
                 *slot = sender;
             }
         }
-        self.midi_live.target.store(
-            self.midi_selected_node().unwrap_or(NO_MIDI_NODE), Ordering::Release);
+        let target = self.midi_selected_node();
+        self.midi_live.target.store(target.unwrap_or(NO_MIDI_NODE), Ordering::Release);
+        let loop_range = self.playback_loop_frames();
+        if let Ok(mut capture) = self.midi_live.capture.lock() {
+            let nodes = self.project.tracks.iter()
+                .filter(|track| track.kind == TrackKind::Midi)
+                .filter_map(|track| {
+                    let node = Self::track_midi_node(track.id).ok()?;
+                    (track.armed || Some(node) == target).then_some(node)
+                });
+            if !nodes.clone().eq(capture.targets.iter().copied()) {
+                capture.targets = nodes.collect();
+            }
+            capture.seek_revision = self.arrangement_seek_revision;
+            capture.loop_range = loop_range;
+        }
     }
 
     /// Project frame at which a live MIDI message stamped `time_ns` played:
@@ -361,7 +440,15 @@ impl Studio {
     /// sustain, retries for undelivered messages, and the recording, at the
     /// frame the message played.
     fn apply_routed_midi(&mut self, routed: RoutedMidi) {
-        let frame = self.midi_event_frame(routed.time_ns);
+        let frame = if let Some(plan) = self.midi_take.as_ref().and_then(|take| take.timing) {
+            self.driver.as_ref().and_then(|driver| {
+                let telemetry = driver.telemetry();
+                let start = telemetry.recording_start.load(Ordering::Acquire).checked_sub(1)?;
+                let clock = telemetry.live_clock()?;
+                let event = clock.clock.ref_frame.saturating_add_signed(clock.clock.offset_at(routed.time_ns, clock.latency));
+                event.checked_sub(start).map(|offset| plan.start.saturating_add(offset))
+            })
+        } else { Some(self.midi_event_frame(routed.time_ns)) };
         if !routed.delivered && self.driver.is_some()
             && let Some(node) = routed.node
             && !matches!(routed.event, MidiInputEvent::ProgramChange { .. })
@@ -374,16 +461,18 @@ impl Studio {
                 self.midi_held.remove(&(channel, note));
                 if let (Some(node), true) = (routed.node, routed.delivered) {
                     self.midi_held.insert((channel, note), node);
-                    if let Some(take) = self.midi_take.as_mut() {
+                    if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                         take.note_on(channel, note, velocity, frame);
                     }
                 }
             }
             MidiInputEvent::NoteOff { channel, note } => {
                 if self.midi_held.remove(&(channel, note)).is_some()
-                    && let Some(take) = self.midi_take.as_mut() {
-                        take.note_off(channel, note, frame);
-                    }
+                    && let Some(take) = self.midi_take.as_mut()
+                    && let Some(frame) = frame
+                {
+                    take.note_off(channel, note, frame);
+                }
             }
             MidiInputEvent::AllNotesOff { channel } => {
                 let keys = self.midi_held.keys().copied()
@@ -391,7 +480,7 @@ impl Studio {
                 self.midi_sustain_node[usize::from(channel & 15)] = None;
                 for key in keys {
                     self.midi_held.remove(&key);
-                    if let Some(take) = self.midi_take.as_mut() {
+                    if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                         take.note_off(channel, key.1, frame);
                     }
                 }
@@ -401,22 +490,22 @@ impl Studio {
                     self.midi_sustain_node[usize::from(channel & 15)] =
                         (routed.delivered && value >= 64).then_some(node);
                 }
-                if let Some(take) = self.midi_take.as_mut() {
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.controller(ControllerTarget::Cc(64), u16::from(value), frame);
                 }
             }
             MidiInputEvent::PitchBend { value, .. } => {
-                if let Some(take) = self.midi_take.as_mut() {
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.controller(ControllerTarget::PitchBend, value, frame);
                 }
             }
             MidiInputEvent::ChannelPressure { value, .. } => {
-                if let Some(take) = self.midi_take.as_mut() {
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.controller(ControllerTarget::ChannelPressure, u16::from(value), frame);
                 }
             }
             MidiInputEvent::ControlChange { controller, value, .. } => {
-                if let Some(take) = self.midi_take.as_mut() {
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.controller(ControllerTarget::Cc(controller), u16::from(value), frame);
                 }
             }

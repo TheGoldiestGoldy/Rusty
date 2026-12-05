@@ -108,12 +108,7 @@ impl DuplexProcessor {
             if let Some(first) = captured_first
                 && !health.panicked.load(std::sync::atomic::Ordering::Relaxed)
             {
-                let position = self
-                    .telemetry
-                    .live_clock()
-                    .filter(|clock| clock.playing)
-                    .map(|clock| clock.project_frame);
-                app.publish(now_ns, first, position);
+                app.publish(now_ns, first, self.telemetry.live_clock());
             } else {
                 app.break_capture();
             }

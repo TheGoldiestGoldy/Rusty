@@ -313,6 +313,11 @@ fn chassis_title(ui: &mut egui::Ui, name: &str, subtitle: &str, lit: bool) {
 
 const PAD_SWING_HELP: &str = "Swing for this pad only: 50% is straight, 66% a triplet feel. Other pads keep their own timing. Above 50% it replaces the clip or project groove for this pad; at 50% the pad follows it. Grid: which notes get delayed.";
 
+const PAD_SWING_GRIDS: [(daw_core::GrooveGrid, &str); 2] = [
+    (daw_core::GrooveGrid::Sixteenth, "Swing this pad on the 1/16 grid: every second 1/16 note is delayed."),
+    (daw_core::GrooveGrid::Eighth, "Swing this pad on the 1/8 grid: every second 1/8 note is delayed."),
+];
+
 /// Small flat key on the light chassis with an ember LED when `on`.
 fn chassis_key(ui: &mut egui::Ui, label: &str, on: bool, width: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
@@ -911,9 +916,9 @@ impl Studio {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 4.0;
                                     ui.add_space(6.0);
-                                    for grid in [daw_core::GrooveGrid::Sixteenth, daw_core::GrooveGrid::Eighth] {
+                                    for (grid, help) in PAD_SWING_GRIDS {
                                         if chassis_key(ui, grid.label(), edited.swing_grid == grid, 40.0)
-                                            .help("PAD SWING GRID", format!("Swing this pad on the {} grid: every second {} note is delayed.", grid.label(), grid.label()))
+                                            .help("PAD SWING GRID", help)
                                             .clicked()
                                         {
                                             edited.swing_grid = grid;

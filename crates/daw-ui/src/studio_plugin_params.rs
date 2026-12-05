@@ -560,6 +560,27 @@ mod plugin_param_tests {
         });
     }
 
+    #[test]
+    fn shared_clap_bridge_keeps_audio_block_sequence_and_sample_offsets() {
+        with_fixture(|clap| {
+            let insert = fixture_insert(clap);
+            let (mut effect, control, runtime) = prepare_live_clap(&insert, 48_000).unwrap();
+            // The live entry already selected the shared worker. Allow bounded
+            // waiting during this synthetic render to remove scheduler jitter.
+            effect.enable_offline_wait();
+            let delay = daw_engine::live_plugin::LIVE_DELAY;
+            let out = render(effect, delay + 4 * LIVE_BLOCK, |frame, _| {
+                if frame == 0 {
+                    assert!(control.set_param(7, 0.75));
+                }
+            });
+            runtime.bridge.join().unwrap();
+            assert!(out[..delay].iter().all(|sample| *sample == 0.0));
+            assert!(out[delay..].iter().all(|sample| (*sample - 0.5).abs() < 1e-6));
+            assert_eq!(runtime.missed_blocks.load(Ordering::Relaxed), 0);
+        });
+    }
+
     /// The brief's PR A acceptance: twenty structural edits while a real
     /// isolated worker runs must never respawn it. Each edit swaps a freshly
     /// compiled graph into a live engine, so the running effect is adopted

@@ -52,6 +52,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("F1 / Ctrl+/", "Open and focus Settings search."),
     ("Ctrl+, / F3", "Toggle Settings / open its Devices page."),
     ("Ctrl+S / Ctrl+O", "Save / open a project."),
+    ("Ctrl+Shift+R", "Capture recent hardware MIDI into an Arrangement clip."),
     ("Ctrl+F", "Focus the Library search."),
     ("Space / Home", "Play or stop / return to the start."),
     ("Tab / Shift+Tab", "Switch Arrangement and Session / cycle the lower editor."),
@@ -112,6 +113,21 @@ pub(super) static SEARCH: LazyLock<SearchIndex> = LazyLock::new(|| {
     let drivers = super::AUDIO_DRIVER_CHOICES.into_iter().map(|(_, title, body)| Entry {
         title, body, destination: Destination::Setting(SettingsSection::Audio, Some(title)),
     });
+    let library_sides = super::LIBRARY_SIDE_CHOICES.into_iter().map(|(_, title, body)| Entry {
+        title, body, destination: Destination::Setting(SettingsSection::Arrangement, Some("Library menu location")),
+    });
+    let hover_modes = super::HOVER_MODE_CHOICES.into_iter().map(|(_, title, body)| Entry {
+        title, body, destination: Destination::Setting(SettingsSection::General, Some("Hover help")),
+    });
+    let eq3 = super::EQ3_BANDS.into_iter().map(|title| Entry {
+        title, body: super::EQ3_BAND_HELP, destination: Destination::Explanation,
+    });
+    let categories = super::BROWSER_SECTIONS.into_iter().map(|(_, _, body)| Entry {
+        title: "CATEGORY", body, destination: Destination::Explanation,
+    });
+    let pad_grids = super::PAD_SWING_GRIDS.into_iter().map(|(_, body)| Entry {
+        title: "PAD SWING GRID", body, destination: Destination::Explanation,
+    });
     let effects = super::BUILTIN_EFFECTS.into_iter().map(|kind| Entry {
         title: kind.label(),
         body: super::effect_description(kind),
@@ -128,7 +144,8 @@ pub(super) static SEARCH: LazyLock<SearchIndex> = LazyLock::new(|| {
         destination: Destination::Explanation,
     });
     let live = LIVE_HELP.iter().map(|&(title, body)| Entry { title, body, destination: Destination::Explanation });
-    SearchIndex::new(controls.chain(drivers).chain(pages).chain(shortcuts).chain(hover).chain(effects)
+    SearchIndex::new(controls.chain(drivers).chain(library_sides).chain(hover_modes)
+        .chain(pages).chain(shortcuts).chain(hover).chain(eq3).chain(categories).chain(pad_grids).chain(effects)
         .chain(presets).chain(lnf).chain(live).chain(manuals))
 });
 
@@ -263,6 +280,44 @@ mod tests {
         let driver = SEARCH.entries[SEARCH.find("alsa")[0]];
         assert_eq!(driver.destination, Destination::Setting(SettingsSection::Audio, Some("ALSA")));
         assert!(driver.body.contains("card must be free"));
+    }
+
+    #[test]
+    fn settings_search_indexes_each_loop_bound_eq3_band() {
+        let results = SEARCH.find("0 dB is flat");
+        for title in ["LOW", "MID", "HIGH"] {
+            assert!(results.iter().any(|&i| {
+                let entry = SEARCH.entries[i];
+                entry.title == title && entry.body == "0 dB is flat. Double-click resets."
+            }), "missing EQ3 help for {title}");
+        }
+    }
+
+    #[test]
+    fn settings_search_indexes_loop_bound_setting_help_with_its_destination() {
+        for (query, title, section, target) in [
+            ("beside the track names", "LEFT", SettingsSection::Arrangement, "Library menu location"),
+            ("short rest", "BOTH", SettingsSection::General, "Hover help"),
+        ] {
+            assert!(SEARCH.find(query).iter().any(|&i| {
+                let entry = SEARCH.entries[i];
+                entry.title == title && entry.destination == Destination::Setting(section, Some(target))
+            }), "missing authored help for {title}");
+        }
+    }
+
+    #[test]
+    fn settings_search_indexes_concrete_loop_bound_help_instead_of_placeholders() {
+        for (query, title, expected) in [
+            ("factory sound library", "CATEGORY", "Show the factory sound library in the list below."),
+            ("1/16 grid", "PAD SWING GRID", "Swing this pad on the 1/16 grid: every second 1/16 note is delayed."),
+            ("1/8 grid", "PAD SWING GRID", "Swing this pad on the 1/8 grid: every second 1/8 note is delayed."),
+        ] {
+            assert!(SEARCH.find(query).iter().any(|&i| {
+                let entry = SEARCH.entries[i];
+                entry.title == title && entry.body == expected
+            }), "missing concrete help for {query}");
+        }
     }
 
     #[test]

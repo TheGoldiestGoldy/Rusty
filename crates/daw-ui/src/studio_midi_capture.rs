@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Keep the latest continuous passage for this track. A seek, loop wrap,
+/// stream-rate change, or play/stop transition ends a passage.
+fn same_midi_capture_passage(earlier: CapturePosition, later: CapturePosition) -> bool {
+    match (earlier, later) {
+        (CapturePosition::Stopped, CapturePosition::Stopped) => true,
+        (
+            CapturePosition::Playing {
+                clock_origin: first_origin,
+                sample_rate: first_rate,
+                seek_revision: first_seek,
+                ..
+            },
+            CapturePosition::Playing {
+                clock_origin: last_origin,
+                sample_rate: last_rate,
+                seek_revision: last_seek,
+                ..
+            },
+        ) => first_rate == last_rate && first_seek == last_seek && first_origin == last_origin,
+        _ => false,
+    }
+}
+
+fn recent_midi_passage(events: &[CapturedMidi]) -> &[CapturedMidi] {
+    let Some(last_start) = events.iter().rposition(|event| !event.is_release()) else {
+        return &[];
+    };
+    let same_passage =
+        |pair: &[CapturedMidi]| same_midi_capture_passage(pair[0].position, pair[1].position);
+    let start = events[..=last_start]
+        .windows(2)
+        .rposition(|pair| !same_passage(pair))
+        .map_or(0, |index| index + 1);
+    let end = events[last_start..]
+        .windows(2)
+        .position(|pair| !same_passage(pair))
+        .map_or(events.len(), |index| last_start + index + 1);
+    let passage = &events[start..end];
+    let leading_releases = passage
+        .iter()
+        .take_while(|event| event.is_release())
+        .count();
+    &passage[leading_releases..]
+}
+
+/// A stopped performance has no beat reference. Use the median inter-onset
+/// interval when at least three onsets support a reasonably regular pulse.
+/// Group chord notes (and keyboard scan jitter) into one onset.
+fn midi_capture_tempo(events: &[CapturedMidi]) -> Option<Tempo> {
+    let mut last_onset: Option<u64> = None;
+    let mut intervals = Vec::new();
+    for event in events
+        .iter()
+        .filter(|event| matches!(event.message, LiveMidiMessage::NoteOn(..)))
+    {
+        if let Some(last) = last_onset {
+            let interval = event.time_ns.saturating_sub(last);
+            if interval < 50_000_000 {
+                continue;
+            }
+            intervals.push(interval);
+        }
+        last_onset = Some(event.time_ns);
+    }
+    if intervals.len() < 2 {
+        return None;
+    }
+    intervals.sort_unstable();
+    let median = intervals[intervals.len() / 2];
+    if !(250_000_000..=1_500_000_000).contains(&median) {
+        return None;
+    }
+    let consistent = intervals
+        .iter()
+        .filter(|interval| interval.abs_diff(median) <= median / 5)
+        .count();
+    if consistent * 3 < intervals.len() * 2 {
+        return None;
+    }
+    let bpm = (600_000_000_000.0 / median as f64).round() / 10.0;
+    Tempo::from_bpm(bpm).ok()
+}
+
+impl MidiTake {
+    /// A release for an unrelated track is harmless and does not add trailing silence.
+    fn capture_message(&mut self, event: CapturedMidi, frame: u64) -> bool {
+        match event.message {
+            LiveMidiMessage::NoteOn(note, velocity) => {
+                self.note_on(event.channel, note, velocity, frame)
+            }
+            LiveMidiMessage::NoteOff(note) => {
+                if !self.held.contains_key(&(event.channel, note)) {
+                    return false;
+                }
+                self.note_off(event.channel, note, frame);
+            }
+            LiveMidiMessage::ChannelPanic | LiveMidiMessage::Panic => {
+                let notes = self
+                    .held
+                    .keys()
+                    .copied()
+                    .filter(|&(channel, _)| {
+                        channel == event.channel || event.message == LiveMidiMessage::Panic
+                    })
+                    .collect::<Vec<_>>();
+                if notes.is_empty() {
+                    return false;
+                }
+                for (channel, note) in notes {
+                    self.note_off(channel, note, frame);
+                }
+            }
+            LiveMidiMessage::Sustain(value) => {
+                self.controller(ControllerTarget::Cc(64), u16::from(value), frame)
+            }
+            LiveMidiMessage::PitchBend(value) => {
+                self.controller(ControllerTarget::PitchBend, value, frame)
+            }
+            LiveMidiMessage::ControlChange(cc, value) => {
+                self.controller(ControllerTarget::Cc(cc), u16::from(value), frame)
+            }
+            LiveMidiMessage::ChannelPressure(value) => {
+                self.controller(ControllerTarget::ChannelPressure, u16::from(value), frame)
+            }
+        }
+        true
+    }
+}
+
+impl Studio {
+    fn handle_midi_capture_shortcut(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(event, egui::Event::Key {
+            key: egui::Key::R, pressed: true, repeat: false, modifiers, ..
+        } if modifiers.command && modifiers.shift && !modifiers.alt)
+            })
+        }) {
+            self.capture_recent_midi(live_clock_ns());
+        }
+    }
+
+    fn midi_capture_track(&self) -> Option<u64> {
+        if let Some(selected) = self.selected_track
+            && self
+                .project
+                .tracks
+                .iter()
+                .any(|track| track.id == selected && track.kind == TrackKind::Midi)
+        {
+            return Some(selected);
+        }
+        let mut armed = self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Midi && track.armed);
+        let track = armed.next()?;
+        armed.next().is_none().then_some(track.id)
+    }
+
+    fn capture_recent_midi(&mut self, now_ns: u64) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.error = Some("Finish the active take before using Capture MIDI".into());
+            return;
+        }
+        let Some(track_id) = self.midi_capture_track() else {
+            self.error = Some("Select a MIDI track or arm a single MIDI track to capture".into());
+            return;
+        };
+        if self.clip_count() >= MAX_CLIPS {
+            self.error = Some(format!("Maximum {MAX_CLIPS} clips; cannot capture MIDI"));
+            return;
+        }
+        let Ok(node) = Self::track_midi_node(track_id) else {
+            return;
+        };
+        let sender = self.driver.as_ref().map(AudioDriver::live_midi_sender);
+        let (events, now_position) = self.midi_live.capture.lock().map_or_else(
+            |_| (Vec::new(), CapturePosition::Stopped),
+            |capture| {
+                (
+                    capture.history.for_node(node, now_ns),
+                    capture.position(now_ns, sender.as_ref()),
+                )
+            },
+        );
+        let events = recent_midi_passage(&events);
+        let Some(first) = events.first() else {
+            self.error = None;
+            self.status = "Play some MIDI notes, then use Capture".into();
+            return;
+        };
+        let stopped = first.position == CapturePosition::Stopped;
+        let mut tempo_map = self.project.tempo_map.clone();
+        // Existing material or an authored tempo map fixes the song grid.
+        let detected = if stopped
+            && !self.playing
+            && self
+                .project
+                .tracks
+                .iter()
+                .all(|track| track.all_clips().next().is_none())
+            && tempo_map.changes().count() == 1
+        {
+            midi_capture_tempo(events)
+        } else {
+            None
+        };
+        let cursor_tick = self.tick_at_frame(self.playhead_frame);
+        if let Some(tempo) = detected {
+            let _ = tempo_map.insert(MusicalTime::ZERO, tempo);
+        }
+        let (start_frame, rate) = match first.position {
+            CapturePosition::Stopped => (
+                tempo_map
+                    .sample_frame_at(MusicalTime::from_ticks(cursor_tick), self.sample_rate)
+                    .unwrap_or(self.playhead_frame),
+                self.sample_rate,
+            ),
+            CapturePosition::Playing {
+                frame, sample_rate, ..
+            } => (frame, sample_rate),
+        };
+        let frame_at = |event: CapturedMidi| match event.position {
+            CapturePosition::Stopped => start_frame.saturating_add(ns_to_frames(
+                event.time_ns.saturating_sub(first.time_ns),
+                rate,
+            )),
+            CapturePosition::Playing { frame, .. } => frame,
+        };
+        let mut take = MidiTake::new(track_id, start_frame, rate, tempo_map.clone());
+        if stopped {
+            take.start_tick = cursor_tick;
+        }
+        let start = take.start_tick;
+        let mut end_frame = start_frame;
+        let mut prior_frame = start_frame;
+        for &event in events {
+            let frame = frame_at(event).max(prior_frame);
+            prior_frame = frame;
+            if take.capture_message(event, frame) {
+                end_frame = frame;
+            }
+        }
+        if !take.held.is_empty() {
+            if stopped {
+                end_frame = start_frame
+                    .saturating_add(ns_to_frames(now_ns.saturating_sub(first.time_ns), rate));
+            } else if let CapturePosition::Playing { frame, .. } = now_position
+                && same_midi_capture_passage(first.position, now_position)
+            {
+                end_frame = end_frame.max(frame);
+            }
+        }
+        let (_, midi, duration) = take.finish(end_frame);
+        if midi.notes.is_empty() && midi.controllers.is_empty() {
+            return;
+        }
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, false);
+        if self.insert_midi_take_clip(track_id, start, midi, duration) {
+            self.project.tempo_map = tempo_map;
+            if stopped && !self.playing {
+                self.playhead_frame = start_frame;
+            }
+            let selection = self.editor_selection();
+            self.history.observe(&mut self.project, selection, false);
+            self.error = None;
+            self.restart_for_edit();
+            self.status = detected.map_or_else(
+                || "Captured MIDI to Arrangement".into(),
+                |tempo| format!("Captured MIDI to Arrangement • {:.1} BPM", tempo.bpm()),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod midi_capture_tests {
+    use super::*;
+
+    fn keys() -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Capture", Tempo::from_bpm(120.0).unwrap());
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.next_id = 10;
+        studio
+    }
+
+    fn riff(router: &mut LiveMidiRouter) {
+        for (index, note) in [60, 64, 67].into_iter().enumerate() {
+            let time = (index as u64) * 600_000_000;
+            router.route(
+                MidiInputEvent::NoteOn {
+                    channel: 0,
+                    note,
+                    velocity: 98,
+                },
+                time,
+            );
+            router.route(
+                MidiInputEvent::NoteOff { channel: 0, note },
+                time + 150_000_000,
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_midi_capture_detects_tempo_and_undoes_clip_and_tempo_together() {
+        let mut studio = keys();
+        studio.playhead_frame = 48_000;
+        studio.sync_live_midi();
+        riff(&mut LiveMidiRouter::new(studio.midi_live.clone()));
+        studio.capture_recent_midi(1_500_000_000);
+        let clip = &studio.project.tracks[0].clips[0];
+        let ClipKind::Midi(midi) = &clip.kind else {
+            panic!("expected a MIDI clip")
+        };
+        assert_eq!(clip.start.ticks(), 2 * PPQ);
+        assert_eq!(
+            midi.notes
+                .iter()
+                .map(|note| (
+                    note.pitch,
+                    note.start.ticks(),
+                    note.duration.ticks(),
+                    note.velocity
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (60, 0, PPQ / 4, 98),
+                (64, PPQ, PPQ / 4, 98),
+                (67, 2 * PPQ, PPQ / 4, 98)
+            ]
+        );
+        assert_eq!(
+            studio
+                .project
+                .tempo_map
+                .tempo_at(MusicalTime::ZERO)
+                .unwrap()
+                .bpm(),
+            100.0
+        );
+        studio.history_step(false);
+        assert!(studio.project.tracks[0].clips.is_empty());
+        assert_eq!(
+            studio
+                .project
+                .tempo_map
+                .tempo_at(MusicalTime::ZERO)
+                .unwrap()
+                .bpm(),
+            120.0
+        );
+        studio.history_step(true);
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+    }
+
+    #[test]
+    fn stopped_midi_capture_preserves_tempo_when_session_has_material() {
+        let mut studio = keys();
+        studio.project.tracks[0].session_slots.insert(
+            5,
+            Clip {
+                id: 2,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ),
+                kind: ClipKind::Midi(MidiClip::new(Vec::new())),
+                scale_override: None,
+                groove: None,
+            },
+        );
+        studio.sync_live_midi();
+        riff(&mut LiveMidiRouter::new(studio.midi_live.clone()));
+        studio.capture_recent_midi(1_500_000_000);
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        assert_eq!(midi.notes[1].start.ticks(), PPQ * 6 / 5);
+        assert_eq!(
+            studio
+                .project
+                .tempo_map
+                .tempo_at(MusicalTime::ZERO)
+                .unwrap()
+                .bpm(),
+            120.0
+        );
+    }
+
+    #[test]
+    fn playing_midi_capture_keeps_frames_across_delayed_reads_and_seeks() {
+        let mut studio = keys();
+        let node = Studio::track_midi_node(1).unwrap();
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::midi(node))
+            .add_node(NodeSpec::master(MASTER_ID))
+            .route(node, MASTER_ID, 1.0);
+        let (mut controller, mut engine) = daw_engine::create_engine(builder.build().unwrap());
+        studio.sync_live_midi();
+        *studio.midi_live.sender.lock().unwrap() = Some(controller.live_midi_sender());
+        let mut router = LiveMidiRouter::new(studio.midi_live.clone());
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut output = [0.0; 480];
+        engine.process_interleaved_at(&mut output, 2, 995_000_000);
+        // 240 frames per 5 ms at 48 kHz. The renderer adds one buffer, so
+        // these two messages land at 24,288 and 24,768 respectively.
+        controller.seek_arrangement(24_000, 1).unwrap();
+        engine.process_interleaved_at(&mut output, 2, 1_000_000_000);
+        router.route(
+            MidiInputEvent::NoteOn {
+                channel: 0,
+                note: 72,
+                velocity: 99,
+            },
+            1_001_000_000,
+        );
+        engine.process_interleaved_at(&mut output, 2, 1_005_000_000);
+        engine.process_interleaved_at(&mut output, 2, 1_010_000_000);
+        router.route(
+            MidiInputEvent::NoteOff {
+                channel: 0,
+                note: 72,
+            },
+            1_011_000_000,
+        );
+        engine.process_interleaved_at(&mut output, 2, 1_015_000_000);
+        controller.seek_arrangement(192_000, 2).unwrap();
+        engine.process_interleaved_at(&mut output, 2, 1_020_000_000);
+        studio.playhead_frame = 192_000;
+        studio.capture_recent_midi(1_040_000_000);
+        let clip = &studio.project.tracks[0].clips[0];
+        let ClipKind::Midi(midi) = &clip.kind else {
+            panic!("expected a MIDI clip")
+        };
+        let tick = |frame| studio.tick_at_frame(frame);
+        assert_eq!(clip.start.ticks(), tick(24_288));
+        assert_eq!(midi.notes.len(), 1);
+        assert_eq!((midi.notes[0].pitch, midi.notes[0].velocity), (72, 99));
+        assert_eq!(midi.notes[0].duration.ticks(), tick(24_768) - tick(24_288));
+    }
+
+    #[test]
+    fn midi_capture_releases_notes_after_selection_changes_and_copies_to_armed_tracks() {
+        let mut studio = keys();
+        studio
+            .project
+            .tracks
+            .push(Track::new(2, "Armed", TrackKind::Midi));
+        studio
+            .project
+            .tracks
+            .push(Track::new(3, "Other", TrackKind::Midi));
+        studio.project.tracks[1].armed = true;
+        studio.sync_live_midi();
+        let mut router = LiveMidiRouter::new(studio.midi_live.clone());
+        router.route(
+            MidiInputEvent::NoteOn {
+                channel: 0,
+                note: 62,
+                velocity: 99,
+            },
+            0,
+        );
+        studio.selected_track = Some(3);
+        studio.sync_live_midi();
+        router.route(
+            MidiInputEvent::NoteOff {
+                channel: 0,
+                note: 62,
+            },
+            250_000_000,
+        );
+        studio.capture_recent_midi(500_000_000);
+        assert!(studio.project.tracks[2].clips.is_empty());
+        for track in [1, 2] {
+            studio.selected_track = Some(track);
+            studio.capture_recent_midi(500_000_000);
+            let ClipKind::Midi(midi) = &studio.project.tracks[(track - 1) as usize].clips[0].kind
+            else {
+                panic!("expected a MIDI clip")
+            };
+            assert_eq!(midi.notes[0].duration.ticks(), PPQ / 2);
+        }
+    }
+
+    #[test]
+    fn midi_capture_uses_the_latest_loop_pass_even_when_frames_increase() {
+        let event = |time_ns, frame, clock_origin| CapturedMidi {
+            time_ns,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(60, 100),
+            position: CapturePosition::Playing {
+                frame,
+                sample_rate: 48_000,
+                seek_revision: 10,
+                clock_origin,
+            },
+        };
+        let events = [event(1, 200, 0), event(2, 220, 0), event(3, 250, -1000)];
+        let passage = recent_midi_passage(&events);
+        assert_eq!(passage.len(), 1);
+        assert_eq!(passage[0].time_ns, 3);
+    }
+
+    #[test]
+    fn midi_capture_shortcut_inserts_once_when_held() {
+        let mut studio = keys();
+        studio.sync_live_midi();
+        let mut router = LiveMidiRouter::new(studio.midi_live.clone());
+        let time = live_clock_ns();
+        router.route(
+            MidiInputEvent::NoteOn {
+                channel: 0,
+                note: 69,
+                velocity: 100,
+            },
+            time,
+        );
+        router.route(
+            MidiInputEvent::NoteOff {
+                channel: 0,
+                note: 69,
+            },
+            time,
+        );
+        let ctx = eg_test_context();
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        for repeat in [false, true] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::R,
+                        physical_key: None,
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| studio.handle_midi_capture_shortcut(ctx),
+            );
+            assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        }
+    }
+}

@@ -413,6 +413,34 @@ fn envelope_gain(
     gain * entry.min(exit)
 }
 
+pub(crate) fn metronome_click(
+    position: u64,
+    sample_rate: u32,
+    frames_per_beat: f64,
+    beats_per_bar: u8,
+) -> StereoFrame {
+    if !frames_per_beat.is_finite() || frames_per_beat < 1.0 {
+        return StereoFrame::ZERO;
+    }
+    let beat = (position as f64 / frames_per_beat).floor() as u64;
+    let beat_start = (beat as f64 * frames_per_beat).round() as u64;
+    let local = position.saturating_sub(beat_start);
+    let duration = (sample_rate as f64 * 0.035) as u64;
+    if local >= duration {
+        return StereoFrame::ZERO;
+    }
+    let accent = beat.is_multiple_of(u64::from(beats_per_bar.max(1)));
+    let freq = if accent { 1600.0_f32 } else { 1050.0_f32 };
+    let decay = (-8.0 * local as f32 / duration.max(1) as f32).exp();
+    let click = (std::f32::consts::TAU * freq * local as f32 / sample_rate as f32).sin()
+        * decay
+        * if accent { 0.18 } else { 0.11 };
+    StereoFrame {
+        left: click,
+        right: click,
+    }
+}
+
 impl Source {
     /// One node's worth of Arrangement clips (see [`ClipLane`]).
     pub fn clip_lane(clips: Vec<LaneClip>) -> Self {
@@ -463,27 +491,7 @@ impl Source {
                 // with the first of six notes accented.
                 let frames_per_beat = sample_rate as f64 * 60.0 / *bpm
                     * (4.0 / f64::from((*beat_denominator).max(1)));
-                if !frames_per_beat.is_finite() || frames_per_beat < 1.0 {
-                    return StereoFrame::ZERO;
-                }
-                let beat = (position as f64 / frames_per_beat).floor() as u64;
-                let beat_start = (beat as f64 * frames_per_beat).round() as u64;
-                let local = position.saturating_sub(beat_start);
-                let duration = (sample_rate as f64 * 0.035) as u64;
-                if local >= duration {
-                    return StereoFrame::ZERO;
-                }
-                let accent = beat.is_multiple_of(u64::from((*beats_per_bar).max(1)));
-                let freq = if accent { 1600.0_f32 } else { 1050.0_f32 };
-                let decay = (-8.0 * local as f32 / duration.max(1) as f32).exp();
-                let click = (std::f32::consts::TAU * freq * local as f32 / sample_rate as f32)
-                    .sin()
-                    * decay
-                    * if accent { 0.18 } else { 0.11 };
-                StereoFrame {
-                    left: click,
-                    right: click,
-                }
+                metronome_click(position, sample_rate, frames_per_beat, *beats_per_bar)
             }
             Self::Tone {
                 frequency_hz,

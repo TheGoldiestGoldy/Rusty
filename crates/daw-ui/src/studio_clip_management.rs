@@ -418,30 +418,34 @@ fn split_clip_in_project(
     true
 }
 
+fn tick_at_project_frame(tempo_map: &daw_core::TempoMap, sample_rate: u32, frame: u64) -> i64 {
+    let frame_at = |tick| {
+        tempo_map.sample_frame_at(MusicalTime::from_ticks(tick), sample_rate)
+            .unwrap_or(u64::MAX)
+    };
+    // Find the first tick at or after the requested frame, then compare
+    // its adjacent tick. Use the full tempo map for a shared split point.
+    let mut low = 0;
+    let mut high = i64::MAX;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if frame_at(mid) < frame {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    let previous = low.saturating_sub(1).max(0);
+    if frame.abs_diff(frame_at(previous)) < frame.abs_diff(frame_at(low)) {
+        previous
+    } else {
+        low
+    }
+}
+
 impl Studio {
     fn tick_at_frame(&self, frame: u64) -> i64 {
-        let frame_at = |tick| {
-            self.project.tempo_map.sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
-                .unwrap_or(u64::MAX)
-        };
-        // Find the first tick at or after the requested frame, then compare
-        // its adjacent tick. Use the full tempo map for a shared split point.
-        let mut low = 0;
-        let mut high = i64::MAX;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if frame_at(mid) < frame {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        let previous = low.saturating_sub(1).max(0);
-        if frame.abs_diff(frame_at(previous)) < frame.abs_diff(frame_at(low)) {
-            previous
-        } else {
-            low
-        }
+        tick_at_project_frame(&self.project.tempo_map, self.sample_rate, frame)
     }
 
     /// Apply a right-edge trim or left-edge trim to one clip. The caller has
