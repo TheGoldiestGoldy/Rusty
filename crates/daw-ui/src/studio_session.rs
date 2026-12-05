@@ -103,7 +103,7 @@ impl Studio {
         if self.apply_error(decoded).is_none() {
             return;
         }
-        let seconds = self.media[&path].samples.len() as f64 / self.sample_rate as f64;
+        let seconds = self.media[&path].frames() as f64 / self.sample_rate as f64;
         let bpm = self
             .project
             .tempo_map

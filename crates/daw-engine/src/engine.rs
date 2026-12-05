@@ -750,6 +750,11 @@ impl RenderEngine {
                 break;
             };
             self.keep_newest_sequencer(&mut next);
+            if next.live_swap.is_some()
+                && let Some(range) = next.live_arrangement_loop.take()
+            {
+                self.loop_range = range;
+            }
             next.set_loop_seam(self.loop_range, self.loop_seam_frames);
             if let Some(revision) = next.live_swap.take() {
                 let mut old = std::mem::replace(&mut self.graph, next);

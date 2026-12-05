@@ -45,17 +45,15 @@ impl Studio {
         };
         if !session {
             graph.set_sequencer(self.arrangement_sequencer(&schedule));
+            graph.set_live_arrangement_loop(self.playback_loop_frames());
         }
         let revision = self.arrangement_seek_revision.wrapping_add(1);
-        let loop_command = self.arrangement_loop_command();
         let Some(driver) = self.driver.as_mut() else {
             return false;
         };
         if driver.replace_graph_live(graph, revision).is_err() {
             return false;
         }
-        // The loop bracket may be part of the edit.
-        let _ = driver.controller().immediate(loop_command);
         self.arrangement_seek_revision = revision;
         self.pending_arrangement_seek = None;
         self.schedule = schedule;

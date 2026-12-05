@@ -8,7 +8,7 @@
 
 ```text
 UI / control thread
-  Project model -> graph compile -> predecode audio into RAM
+  Project model -> graph compile -> prepare resident PCM or read-ahead voices
      -> rtrb SPSC Controller -> ScheduledCommand{absolute engine_frame}
                                     |
                                     v
@@ -188,6 +188,27 @@ Launch 02A adds plug-in parameters to the same bridge. After readiness each work
 Launch 02B automates those parameters from the arrangement sequencer. A `PluginParam { insert_uid, param_id }` lane compiles to an `AutomationCurve` with `AutomationParam::Plugin` on the node that carries the track's plug-ins; the sequencer emits `SetPluginParam`/`RampPluginParam` like gain and pan, and the graph routes them to the live bridge whose key is the insert's uid. `LivePluginEffect::automate` runs up to 8 ramps per insert: a value every 32 frames and the exact end value on the end frame, so a step reaches the plug-in at its own sample offset. A segment that starts where another ends finishes the old one first. Seek drops running ramps; the chase sets each lane's value and restarts its ramp. `plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating` guards it.
 
 Stage 03c compiles enabled CLAP/VST3 inserts into that same Arrangement graph with fresh isolated worker processes. Before compilation the UI captures the running instances' current opaque state; each fresh worker restores the matching saved class/state. Unlike the callback, an offline bridge waits for each 128-frame response with a five-second deadline. Node latency remains the sum of every 512-frame bridge and plug-in-reported latency, so normal graph PDC aligns parallel audio and sidechain routes. The WAV writer renders and discards the longest latency path, then writes the song plus the longest summed finite track-to-group tail. CLAP tail length comes from `clap.tail`; VST3 uses its host report. Infinite tails, activation/state errors and any offline fallback fail the export and delete its partial file. The realtime callback keeps the lock-free behavior and release allocation guards it had before this stage.
+
+## Arrangement disk streaming
+
+The app loads audio through `MediaLoader`. Sources at or above the 30-second
+threshold use a validated session-rate PCM cache on disk. Imported waveform
+overviews use cached peaks. Short sources and the `RUSTIE_STREAMING=0` path
+retain PCM in memory. The Arrangement compiler prepares per-clip voices for
+disk assets and keeps the track's clips in a single `ClipLane`.
+
+A reader thread fills each voice's ring in playback order. The callback
+uses prepared windows at clip starts and loop starts, publishes a seek
+generation after a discontinuity, and uses the voice's recovery envelope when
+PCM is temporarily unavailable. Trim, offset, reverse and varispeed share the
+resident clip position and gain calculations. A live graph replacement carries
+any changed loop bracket together with its prepared windows. Unchanged lanes
+adopt their running source and retire through the existing graph return queue.
+
+Session playback and offline export materialize the validated PCM off the
+callback. The cache keeps a weak reference to this fallback so overlapping
+graphs share it while active. Album-length Session streaming, disk-backed
+offline rendering and project-wide PCM accounting are separate work.
 
 ## Loop seam (maturity 2, second stage)
 

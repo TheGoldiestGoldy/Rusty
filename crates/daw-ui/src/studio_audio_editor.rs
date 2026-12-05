@@ -166,12 +166,12 @@ impl Studio {
                     .map_or(120.0, |t| t.bpm());
                 let clip_frames = (clip.duration.ticks() as f64 / PPQ as f64
                     * 60.0 / bpm * self.sample_rate as f64).round().max(1.0) as u64;
-                let start_frame = audio.source_offset_frames.min(prepared.samples.len() as u64);
+                let start_frame = audio.source_offset_frames.min(prepared.frames());
                 let rate = audio.playback_rate();
                 // Source frames the clip shows: its timeline length times the
                 // repitch rate, cut at the end of the file.
                 let region = (((clip_frames as f64 * rate).round() as u64)
-                    .min(prepared.samples.len() as u64 - start_frame)).max(1);
+                    .min(prepared.frames() - start_frame)).max(1);
                 let shown_frames = if rate == 1.0 { clip_frames.min(region) }
                     else { ((region as f64 / rate).round() as u64).max(1) };
                 for x in first_col..last_col {
@@ -182,7 +182,7 @@ impl Studio {
                         start_frame.saturating_add(along)
                     };
                     let index = ((source_frame as u128 * peaks.len() as u128)
-                        / prepared.samples.len().max(1) as u128) as usize;
+                        / prepared.frames().max(1) as u128) as usize;
                     let peak = peaks[index.min(peaks.len()-1)].clamp(0.0, 1.0);
                     let local_frame = shown_frames.saturating_mul(x as u64) / count as u64;
                     let fade_in_frames = audio.fade_in_ms as u64 * self.sample_rate as u64 / 1000;
@@ -203,8 +203,8 @@ impl Studio {
                 }
                 });
                 ui.label(format!("Decoded audio: {:.2}s · {} Hz · {} frames",
-                    prepared.samples.len() as f64 / self.sample_rate as f64,
-                    self.sample_rate, prepared.samples.len()));
+                    prepared.frames() as f64 / self.sample_rate as f64,
+                    self.sample_rate, prepared.frames()));
             }
             _ => {
                 ui.colored_label(SUNSET, "Waveform unavailable. Source may be missing or could not be decoded.");

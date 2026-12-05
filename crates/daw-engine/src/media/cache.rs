@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use daw_core::preview::Sha256;
 
-use crate::audio_file::{AudioLoadError, decode_open_file_to_chunks, decode_to_source};
+use crate::audio_file::{AudioLoadError, MAX_FRAMES, decode_open_file_to_chunks, decode_to_source};
 use crate::graph::{Source, StereoFrame};
 
 use super::pcm::{BlockingReader, CheckedPcm, FRAME_BYTES, FileVersion, decode_frame};
@@ -158,6 +158,22 @@ impl StreamedAsset {
                     .checked_add(std::mem::size_of_val(window.frames()))
                     .ok_or_else(|| io::Error::other("media window size overflow"))
             })
+    }
+
+    /// Materialize PCM for existing resident-only callers on a control or
+    /// offline thread. Keep the same size limit as the resident decoder.
+    pub fn read_resident_frames(&self) -> Result<Arc<[StereoFrame]>, AudioLoadError> {
+        let count = usize::try_from(self.frames)
+            .ok()
+            .filter(|&count| count <= MAX_FRAMES)
+            .ok_or(AudioLoadError::TooLong)?;
+        let mut pcm = Vec::new();
+        pcm.try_reserve_exact(count).map_err(io::Error::other)?;
+        pcm.resize(count, StereoFrame::ZERO);
+        if self.blocking_reader()?.read_at(0, &mut pcm)? != count {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short media cache").into());
+        }
+        Ok(pcm.into())
     }
 
     /// Open an independent blocking reader for offline/control use. The file

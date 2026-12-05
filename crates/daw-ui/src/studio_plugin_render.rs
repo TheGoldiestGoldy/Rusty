@@ -95,8 +95,15 @@ impl Studio {
                     return;
                 };
                 let length = self.tick_to_frame(clip.duration.ticks()).max(1);
+                let samples = match cached.resident_frames() {
+                    Ok(samples) => samples,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return;
+                    }
+                };
                 let prepared = AudioRenderInput {
-                    samples: Arc::clone(&cached.samples),
+                    samples,
                     rate: self.sample_rate,
                     frames: length,
                     offset: audio.source_offset_frames,

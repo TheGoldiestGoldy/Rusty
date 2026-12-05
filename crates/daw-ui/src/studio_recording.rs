@@ -1324,7 +1324,7 @@ impl Studio {
                     self.status = format!("WAV take saved • {dropped} dropped input frames");
                     return;
                 }
-                let decoded = self.decode_cached(&path);
+                let decoded = self.decode_recorded_take(&path);
                 if let Err(error) = decoded { self.error = Some(error); return; }
                 let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() {
                     self.tap_take_placement(start_frame, frames)
