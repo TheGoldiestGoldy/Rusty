@@ -30,7 +30,7 @@
 - Undo and redo use shared track snapshots, not per-edit commands. Each step is exact and cheap and rebuilds the audio graph, which during Arrangement playback is a live swap (no stop).
 - The version 0 fixtures were generated from today's model with fields removed, not saved by old app builds.
 - A project from a newer Rusty opens read-only; Save As keeps only the fields this build understands.
-- There is no native PipeWire backend yet; on PipeWire systems Rusty uses PulseAudio or JACK through PipeWire's compatibility layers.
+- Native PipeWire is an experimental stereo opt-in in builds with `daw-ui/native-pipewire`. It uses one stereo sink and one optional stereo source. Device recovery, multichannel routing, native XRUN reporting and physical device acceptance remain open.
 - The xrun counter cannot see dropouts that the backend hides (some PulseAudio setups absorb them in a large server buffer).
 - Device return is detected by name; a device that comes back under a different name needs a manual choice.
 - Arrangement notes and automation play from the audio engine, and WAV export uses that same engine (maturity 2, stages 1 and 2). Live MIDI input is stamped and played one buffer after each key press (stage 3). Still to come in brief 2: controller lanes are still pre-expanded into steps every 1/128 note. Editing automation or swing while playing re-applies controller and automation values at the playhead; a note that the edit makes held at the playhead starts there. Moving the loop bracket while playing re-seeks at the playhead, which resets voices and effect tails. The loop crossfade covers audio clips only; instruments and effect tails still jump at the wrap.

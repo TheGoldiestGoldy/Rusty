@@ -630,12 +630,14 @@ impl Studio {
                             help_at(ui, dot, "UNSAVED", "The project has changes that are not saved yet.");
                         }
                         let previous = self.backend;
+                        let native_pipewire = self.offer_native_pipewire();
                         ui.add_enabled_ui(!recording, |ui| {
                             egui::ComboBox::from_id_salt("slate_output_backend")
                                 .selected_text(match self.backend {
                                     Backend::Alsa => "ALSA",
                                     Backend::PulseAudio => "PULSE",
                                     Backend::Jack => "JACK",
+                                    Backend::PipeWire => "PIPEWIRE",
                                 })
                                 .width(72.0)
                                 .show_ui(ui, |ui| {
@@ -645,6 +647,9 @@ impl Studio {
                                         "PulseAudio · Buffered");
                                     ui.selectable_value(&mut self.backend, Backend::Jack,
                                         "PipeWire / JACK");
+                                    if native_pipewire {
+                                        ui.selectable_value(&mut self.backend, Backend::PipeWire, "PipeWire (new)");
+                                    }
                                 }).response.help("OUTPUT", "Audio system for playback: ALSA, PulseAudio or JACK.");
                         });
                         if self.backend != previous {

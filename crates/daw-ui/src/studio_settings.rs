@@ -148,6 +148,7 @@ fn backend_key(backend: Backend) -> &'static str {
         Backend::Alsa => "alsa",
         Backend::PulseAudio => "pulseaudio",
         Backend::Jack => "jack",
+        Backend::PipeWire => "pipewire",
     }
 }
 
@@ -157,6 +158,7 @@ fn load_backend(dir: Option<&Path>) -> Option<Backend> {
         "alsa" => Some(Backend::Alsa),
         "pulseaudio" => Some(Backend::PulseAudio),
         "jack" => Some(Backend::Jack),
+        "pipewire" => Some(Backend::PipeWire),
         _ => None,
     }
 }
@@ -203,6 +205,16 @@ fn pick_folder(title: &str) -> Option<PathBuf> {
 }
 
 impl Studio {
+    fn offer_native_pipewire(&self) -> bool {
+        #[cfg(not(feature = "native-pipewire"))]
+        { false }
+        #[cfg(feature = "native-pipewire")]
+        {
+            self.audio_health.pipewire_reachable || self.current_audio_driver()
+                .is_some_and(|driver| driver.pipewire_capture().is_some())
+        }
+    }
+
     fn open_settings(&mut self, section: SettingsSection) {
         self.settings.open = true;
         self.settings.section = section;
@@ -257,6 +269,8 @@ impl Studio {
         if let Err(error) = self.settings.save("audio-backend", backend_key(backend)) {
             self.error = Some(format!("Could not save the audio driver: {error}"));
         }
+        self.drop_all_drivers();
+        self.output_warm_attempted = self.playing || self.any_audio_armed() || self.midi_connection.is_some();
         self.restart_stream();
     }
 
@@ -335,7 +349,7 @@ impl Studio {
     /// whether it is a warning (the device does not run at the chosen rate).
     fn audio_status_line(&self) -> (String, bool) {
         let wanted = self.settings.preferred_sample_rate.filter(|_| self.backend != Backend::Jack);
-        let Some(driver) = &self.driver else {
+        let Some(driver) = self.current_audio_driver() else {
             let rate = wanted.unwrap_or(self.sample_rate);
             return (format!("IDLE · {rate} HZ · {} FRAMES · OPENS ON PLAY", self.buffer_frames), false);
         };
@@ -344,14 +358,18 @@ impl Studio {
         let buffer = info.requested_fixed_buffer_frames
             .map_or("SERVER BUFFER".to_string(), |frames| format!("{frames} FRAMES"));
         let delay_us = telemetry.predicted_playback_delay_us.load(Ordering::Relaxed);
+        let measured_frames = telemetry.health.last_buffer_frames.load(Ordering::Relaxed);
         let latency = if delay_us > 0 {
             delay_us as f32 / 1000.0
         } else {
-            buffer_latency_ms(info.requested_fixed_buffer_frames.unwrap_or(self.buffer_frames), info.sample_rate)
+            buffer_latency_ms(if measured_frames > 0 { measured_frames } else { self.buffer_frames }, info.sample_rate)
         };
-        let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
-        let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS · XRUN {xruns}",
+        let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS",
             info.backend.to_uppercase(), info.sample_rate);
+        if info.backend != "PipeWire" {
+            let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
+            line.push_str(&format!(" · XRUN {xruns}"));
+        }
         // The device may run at another rate than asked: ALSA opens what it
         // can, PulseAudio resamples to the server's rate.
         let server = if info.sample_rate != wanted.unwrap_or(info.sample_rate) {
@@ -519,8 +537,10 @@ impl Studio {
         eg_group_row(ui, "driver", None);
         ui.add_space(4.0);
         let mut backend = None;
-        let driver = ui.horizontal(|ui| {
-            for (choice, label, help) in AUDIO_DRIVER_CHOICES {
+        let driver = ui.horizontal_wrapped(|ui| {
+            let pipewire = self.offer_native_pipewire().then_some((Backend::PipeWire, "PIPEWIRE (new)",
+                "Use native stereo PipeWire. If the route cannot open, Rusty tries the existing drivers."));
+            for (choice, label, help) in AUDIO_DRIVER_CHOICES.into_iter().chain(pipewire) {
                 let key = eg_key(ui, ("settings-driver", label), Vec2::new(128.0, 28.0), label,
                     self.backend == choice, EgKeyStyle::Toggle)
                     .help(label, help);
@@ -536,6 +556,11 @@ impl Studio {
         }
         if let Some(backend) = backend {
             self.set_backend(backend);
+        }
+        if let Some(driver) = self.current_audio_driver()
+            && let Some(reason) = driver.fallback_reason()
+        {
+            ui.label(format!("Using {}. Native PipeWire unavailable ({reason}).", driver.info().backend));
         }
         ui.add_space(8.0);
         eg_group_row(ui, "sample rate", None);
@@ -580,14 +605,15 @@ impl Studio {
         eg_group_row(ui, "buffer", None);
         ui.add_space(4.0);
         let mut frames = self.buffer_frames;
+        let mut selected = false;
         let rate = self.sample_rate;
         let (buffer, restart) = ui.horizontal(|ui| {
             let buffer = egui::ComboBox::from_id_salt("settings_buffer_frames")
                 .selected_text(format!("{frames} · {:.1} ms", buffer_latency_ms(frames, rate)))
                 .show_ui(ui, |ui| {
                     for size in AUDIO_BUFFER_SIZES {
-                        ui.selectable_value(&mut frames, size,
-                            format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
+                        selected |= ui.selectable_value(&mut frames, size,
+                            format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate))).clicked();
                     }
                 })
                 .response
@@ -602,7 +628,7 @@ impl Studio {
         }).inner;
         self.settings_anchor(ui, "Buffer size", buffer);
         self.settings_anchor(ui, "Restart audio", restart);
-        self.set_buffer_frames(frames);
+        if selected { self.set_buffer_frames(frames); }
         ui.add_space(8.0);
         eg_group_row(ui, "status", None);
         ui.add_space(4.0);

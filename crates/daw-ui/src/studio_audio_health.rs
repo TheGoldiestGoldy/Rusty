@@ -17,10 +17,13 @@ fn audio_buffer_path() -> PathBuf {
 
 /// The saved buffer size, or 128 when unset or invalid.
 fn load_buffer_frames(path: &Path) -> u32 {
+    saved_buffer_frames(path).unwrap_or(128)
+}
+
+fn saved_buffer_frames(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()
         .and_then(|text| text.trim().parse().ok())
         .filter(|frames| AUDIO_BUFFER_SIZES.contains(frames))
-        .unwrap_or(128)
 }
 
 fn save_buffer_frames(path: &Path, frames: u32) -> Result<(), String> {
@@ -42,6 +45,8 @@ struct DeviceProbe {
     outputs: Vec<(String, String)>,
     /// The sound server's rate (PulseAudio/PipeWire), when it could be read.
     server_rate: Option<u32>,
+    #[cfg(feature = "native-pipewire")]
+    pipewire_reachable: Option<bool>,
 }
 
 /// UI-side audio health state.
@@ -61,6 +66,8 @@ struct AudioHealthState {
     probed_at: Option<Instant>,
     /// Latest server rate from the probe; Play uses it instead of `pactl`.
     server_rate: Option<u32>,
+    #[cfg(feature = "native-pipewire")]
+    pipewire_reachable: bool,
 }
 
 impl Studio {
@@ -69,6 +76,8 @@ impl Studio {
             sample_rate: self.sample_rate,
             backend_preference: self.backend,
             buffer_frames: self.buffer_frames,
+            #[cfg(feature = "native-pipewire")]
+            pipewire: self.pipewire.clone(),
             ..DriverConfig::default()
         }
     }
@@ -98,14 +107,18 @@ impl Studio {
     /// Settings. JACK and ALSA on AUTO keep the current rate.
     fn follows_stream_rate(&self) -> bool {
         match self.backend {
-            Backend::PulseAudio => true,
+            Backend::PulseAudio | Backend::PipeWire => true,
             Backend::Jack => false,
             _ => self.settings.preferred_sample_rate.is_some(),
         }
     }
 
     fn set_buffer_frames(&mut self, frames: u32) {
-        if frames == self.buffer_frames || !AUDIO_BUFFER_SIZES.contains(&frames) {
+        #[cfg(feature = "native-pipewire")]
+        let selecting_fixed = self.backend == Backend::PipeWire && !self.pipewire.fixed_quantum;
+        #[cfg(not(feature = "native-pipewire"))]
+        let selecting_fixed = false;
+        if (frames == self.buffer_frames && !selecting_fixed) || !AUDIO_BUFFER_SIZES.contains(&frames) {
             return;
         }
         if self.recorder.is_some() {
@@ -113,6 +126,8 @@ impl Studio {
             return;
         }
         self.buffer_frames = frames;
+        #[cfg(feature = "native-pipewire")]
+        { self.pipewire.fixed_quantum = true; }
         if let Err(error) = save_buffer_frames(&audio_buffer_path(), frames) {
             self.error = Some(format!("Could not save the buffer size: {error}"));
         }
@@ -142,6 +157,7 @@ impl Studio {
     fn audio_output_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("AUDIO OUTPUT").size(11.0).color(STUDIO_DIM));
         let mut frames = self.buffer_frames;
+        let mut selected = false;
         let rate = self.sample_rate;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("BUFFER").size(10.0).color(STUDIO_DIM));
@@ -149,8 +165,8 @@ impl Studio {
                 .selected_text(format!("{frames} · {:.1} ms", buffer_latency_ms(frames, rate)))
                 .show_ui(ui, |ui| {
                     for size in AUDIO_BUFFER_SIZES {
-                        ui.selectable_value(&mut frames, size,
-                            format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
+                        selected |= ui.selectable_value(&mut frames, size,
+                            format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate))).clicked();
                     }
                 })
                 .response
@@ -163,7 +179,7 @@ impl Studio {
             ui.label(egui::RichText::new(format!("{} · {} Hz · {actual}", info.backend, info.sample_rate))
                 .size(10.0).color(STUDIO_DIM));
         }
-        self.set_buffer_frames(frames);
+        if selected { self.set_buffer_frames(frames); }
     }
 
     /// Read the stream's health counters once per frame.
@@ -225,9 +241,14 @@ impl Studio {
 
     /// RESTART AUDIO after a caught panic.
     fn restart_audio(&mut self) {
+        if self.recorder.is_some() {
+            self.error = Some("Finish the take before restarting audio".into());
+            return;
+        }
         self.audio_health.engine_failed = false;
         self.error = None;
         self.drop_all_drivers();
+        self.output_warm_attempted = self.playing || self.any_audio_armed() || self.midi_connection.is_some();
         self.restart_for_edit();
         self.status = "Audio restarted".into();
     }
@@ -248,6 +269,8 @@ impl Studio {
         // for PulseAudio, while stopped so Play has a fresh server rate.
         let wanted = self.audio_health.lost_device.is_some()
             || (self.backend == Backend::PulseAudio && !self.playing && self.recorder.is_none());
+        #[cfg(feature = "native-pipewire")]
+        let wanted = wanted || self.settings.open;
         if !wanted || cfg!(test) {
             return;
         }
@@ -258,11 +281,15 @@ impl Studio {
         self.audio_health.probed_at = Some(Instant::now());
         let list_devices = self.audio_health.lost_device.is_some();
         let read_rate = self.backend == Backend::PulseAudio;
+        #[cfg(feature = "native-pipewire")]
+        let pipewire = self.settings.open.then(|| self.pipewire.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("rusty-device-probe".into()).spawn(move || {
             let probe = DeviceProbe {
                 outputs: if list_devices { daw_engine::driver::enumerate_device_names() } else { Vec::new() },
                 server_rate: read_rate.then(Studio::negotiate_sample_rate),
+                #[cfg(feature = "native-pipewire")]
+                pipewire_reachable: pipewire.map(|config| config.reachable()),
             };
             let _ = tx.send(probe);
         });
@@ -273,6 +300,10 @@ impl Studio {
     }
 
     fn apply_device_probe(&mut self, probe: DeviceProbe) {
+        #[cfg(feature = "native-pipewire")]
+        if let Some(reachable) = probe.pipewire_reachable {
+            self.audio_health.pipewire_reachable = reachable;
+        }
         if probe.server_rate.is_some() {
             self.audio_health.server_rate = probe.server_rate;
         }
@@ -290,6 +321,12 @@ impl Studio {
 
     /// Status-bar part: XRUN counter (click to reset) and the restart button.
     fn audio_health_footer(&mut self, ui: &mut egui::Ui) {
+        if let Some(driver) = self.current_audio_driver()
+            && let Some(reason) = driver.fallback_reason()
+        {
+            ui.small(format!("PIPEWIRE → {}", driver.info().backend.to_uppercase()))
+                .help("AUDIO FALLBACK", reason);
+        }
         if self.audio_health.engine_failed {
             if ui.button("RESTART AUDIO")
                 .help("RESTART AUDIO", "The audio engine hit an internal error and went silent. This reopens the audio device; your project is unchanged.")
@@ -300,6 +337,7 @@ impl Studio {
             return;
         }
         let Some(driver) = &self.driver else { return };
+        if driver.info().backend == "PipeWire" { return; }
         let telemetry = Arc::clone(driver.telemetry());
         let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
         let color = if xruns == 0 { STUDIO_DIM } else { Color32::from_rgb(255, 149, 141) };
@@ -357,10 +395,15 @@ mod audio_health_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.audio_health.lost_device = Some("AIR 192|6".into());
         studio.error = Some("disconnected".into());
-        studio.apply_device_probe(DeviceProbe { outputs: vec![("Alsa".into(), "Other".into())], server_rate: Some(44_100) });
+        studio.apply_device_probe(DeviceProbe {
+            outputs: vec![("Alsa".into(), "Other".into())],
+            server_rate: Some(44_100),
+            #[cfg(feature = "native-pipewire")]
+            pipewire_reachable: None,
+        });
         assert!(studio.audio_health.lost_device.is_some());
         assert_eq!(studio.audio_health.server_rate, Some(44_100));
-        studio.apply_device_probe(DeviceProbe { outputs: vec![("Alsa".into(), "AIR 192|6".into())], server_rate: None });
+        studio.apply_device_probe(DeviceProbe { outputs: vec![("Alsa".into(), "AIR 192|6".into())], ..DeviceProbe::default() });
         assert!(studio.audio_health.lost_device.is_none());
         assert!(studio.error.is_none());
         assert!(studio.status.contains("is back"));
