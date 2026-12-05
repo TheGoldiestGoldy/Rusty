@@ -54,6 +54,8 @@ jobs:
       - name: Opt-in PipeWire app and private audio graph
         run: |
           cargo clippy --workspace --all-targets --locked --features daw-ui/native-pipewire -- -D warnings
+          cargo test -p daw-engine --lib --locked --features native-pipewire
+          cargo test -p daw-engine --release --locked --features native-pipewire,rt-guard --test rt_no_alloc
           cargo test -p daw-engine --release --locked --features native-pipewire,rt-guard --test pipewire_duplex -- --ignored --test-threads=1
       - name: Third-party licence bundle matches Cargo.lock
         run: python3 scripts/generate-third-party-notices.py --check

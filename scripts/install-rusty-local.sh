@@ -10,17 +10,24 @@ fi
 SHA="$(git rev-parse --short=12 HEAD)"
 BUNDLE="$SHA"
 FEATURES=()
+TARGET_DIR="${RUSTY_TARGET_DIR:-$HOME/.cache/rustie-target-integration}"
 if (( $# == 1 )) && [[ "$1" == "--native-pipewire" ]]; then
   FEATURES=(--features daw-ui/native-pipewire)
   BUNDLE="$SHA-native-pipewire"
+  TARGET_DIR="$TARGET_DIR/native-pipewire"
 elif (( $# != 0 )); then
   echo "Usage: $0 [--native-pipewire]" >&2
   exit 2
 fi
+PREFIX="$HOME/.local/opt/rusty"
+VERSIONS="$PREFIX/versions"
+# Serialize installers sharing the version store through build, activation and pruning.
+mkdir -p "$VERSIONS"
+exec {install_lock}<"$VERSIONS"
+flock --exclusive "$install_lock"
 # This value is a declared Cargo build input, not a post-build guess.
 # Cargo must rebuild whenever the integrated source revision advances.
 export RUSTY_BUILD_REVISION="$SHA"
-TARGET_DIR="${RUSTY_TARGET_DIR:-$HOME/.cache/rustie-target-integration}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 # The licence bundle must match Cargo.lock before anything is installed.
@@ -32,13 +39,11 @@ if [[ "$ACTUAL" != *"($SHA)"* ]]; then
   echo "Build identity mismatch: expected $SHA, binary reports $ACTUAL" >&2
   exit 3
 fi
-PREFIX="$HOME/.local/opt/rusty"
-VERSIONS="$PREFIX/versions"
 DEST="$VERSIONS/$BUNDLE"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 APPS="$DATA_HOME/applications"
 LEGACY_DESKTOP="$DATA_HOME/rusty/legacy-desktop"
-mkdir -p "$VERSIONS" "$HOME/.local/bin" "$APPS" "$LEGACY_DESKTOP"
+mkdir -p "$HOME/.local/bin" "$APPS" "$LEGACY_DESKTOP"
 if [[ ! -d "$DEST" ]]; then
   STAGE="$(mktemp -d "$VERSIONS/.staging-$SHA.XXXXXXXX")"
   trap 'rm -rf -- "$STAGE"' EXIT
