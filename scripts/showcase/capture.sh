@@ -15,7 +15,7 @@ cd "$ROOT"
 source scripts/showcase/env.sh
 set +e
 mkdir -p "$OUT"
-PROJECT="$SHOWCASE_DIR/ember-night.slate.json"
+PROJECT="$SHOWCASE_DIR/ember-night.rusty"
 cargo run -q --release -p daw-engine --example showcase_project -- "$PROJECT" || exit 1
 # A fresh home, so the first-run guide shows and no earlier layout leaks in.
 export HOME="$SHOWCASE_DIR/home"; rm -rf "$HOME"; mkdir -p "$HOME"
