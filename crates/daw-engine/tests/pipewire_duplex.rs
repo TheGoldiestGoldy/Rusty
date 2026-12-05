@@ -2,7 +2,10 @@
 //! Private-server regressions for duplex routing, startup and teardown.
 #![cfg(feature = "native-pipewire")]
 
-use daw_engine::{EngineCommand, GraphBuilder, NodeSpec, Source, driver_pipewire::NativeDuplex};
+use daw_engine::{
+    EngineCommand, GraphBuilder, NodeSpec, Source,
+    driver_pipewire::{MAX_DUPLEX_FRAMES, NativeDuplex},
+};
 use pipewire::{context::ContextRc, main_loop::MainLoopRc, properties::properties, spa, sys};
 use std::{
     os::unix::net::UnixStream,
@@ -75,20 +78,20 @@ fn open_once(
     Err("no callback before deadline".into())
 }
 
-fn private_daemon(label: &str, client_node_module: &str, clock: &str) -> (Daemon, PathBuf) {
+fn private_daemon(label: &str, graph_modules: &str, clock: &str) -> (Daemon, PathBuf) {
     let path = std::env::temp_dir().join(format!("rusty-25b-{}-{label}", std::process::id()));
     std::fs::create_dir(&path).unwrap();
     let config = path.join("pipewire.conf");
     let config_text = r#"
 context.properties = { core.daemon = true core.name = rusty-private-pipewire support.dbus = false default.clock.rate = 48000 CLOCK_PROPERTIES }
 context.spa-libs = { support.* = support/libspa-support }
-context.modules = [ { name = libpipewire-module-protocol-native } { name = libpipewire-module-access } { name = libpipewire-module-spa-node-factory } CLIENT_NODE { name = libpipewire-module-link-factory } ]
+context.modules = [ { name = libpipewire-module-protocol-native } { name = libpipewire-module-access } { name = libpipewire-module-spa-node-factory } GRAPH_MODULES { name = libpipewire-module-link-factory } ]
 context.objects = [ { factory = spa-node-factory args = { factory.name = support.node.driver node.name = Dummy-Driver node.group = pipewire.dummy priority.driver = 200000 } } ]
 "#;
     std::fs::write(
         &config,
         config_text
-            .replace("CLIENT_NODE", client_node_module)
+            .replace("GRAPH_MODULES", graph_modules)
             .replace("CLOCK_PROPERTIES", clock),
     )
     .unwrap();
@@ -166,27 +169,42 @@ fn wait_for_child(mut child: Child, label: &str, timeout: Duration, mut tick: im
     }
 }
 
-fn check_oversized_quantum() {
+fn check_oversized_quantum_recovery() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const SUPPORTED: u64 = 256;
+    const OVERSIZED: u64 = 4096;
     let (_daemon, remote) = private_daemon(
-        "oversized",
-        "{ name = libpipewire-module-client-node }",
-        "default.clock.quantum = 4096 default.clock.min-quantum = 4096 default.clock.max-quantum = 4096 default.clock.quantum-limit = 8192",
+        "recovery",
+        "{ name = libpipewire-module-client-node } { name = libpipewire-module-metadata }",
+        "default.clock.quantum = 256 default.clock.min-quantum = 256 default.clock.max-quantum = 4096 default.clock.quantum-limit = 8192",
     );
     let event_loop = MainLoopRc::new(None).unwrap();
     let context = ContextRc::new(&event_loop, None).unwrap();
     let fd = UnixStream::connect(&remote).unwrap().into();
     let core = context.connect_fd_rc(fd, None).unwrap();
+    let _source = SignalFilter::new(&core, true);
     let sink = SignalFilter::new(&core, false);
     let mut builder = GraphBuilder::new(48_000);
-    builder.add_node(NodeSpec::master(1));
-    let (filter, _controller, _capture, _timing) = NativeDuplex::open(
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (filter, mut controller, _capture, _timing) = NativeDuplex::open(
         event_loop.clone(),
         &remote,
         builder.build().unwrap(),
-        256,
+        SUPPORTED as u32,
         false,
     )
     .unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
     let stop = event_loop.clone();
     let timer = event_loop.loop_().add_timer(move |_| stop.quit());
     let tick = || {
@@ -201,41 +219,92 @@ fn check_oversized_quantum() {
     {
         tick();
     }
-    assert_eq!(filter.quantum(), 4096, "oversized quantum negotiation");
-    let link = Command::new("pw-link")
-        .args(["Rusty:out_FL", "Rusty-test-sink:one"])
-        .env("PIPEWIRE_REMOTE", &remote)
-        .spawn()
-        .unwrap();
-    wait_for_child(link, "oversized fixture link", Duration::from_secs(2), tick);
-    let link = Command::new("pw-link")
-        .args(["Rusty:out_FR", "Rusty-test-sink:two"])
-        .env("PIPEWIRE_REMOTE", &remote)
-        .spawn()
-        .unwrap();
-    wait_for_child(link, "oversized fixture link", Duration::from_secs(2), tick);
+    assert_eq!(filter.quantum(), SUPPORTED, "initial quantum negotiation");
+    let node_id = filter.node_id();
+    assert_ne!(node_id, u32::MAX, "duplex node registration deadline");
+    for (from, to) in [
+        ("Rusty-test-source:one", "Rusty:in_1"),
+        ("Rusty-test-source:two", "Rusty:in_2"),
+        ("Rusty:out_FL", "Rusty-test-sink:one"),
+        ("Rusty:out_FR", "Rusty-test-sink:two"),
+    ] {
+        let link = Command::new("pw-link")
+            .args([from, to])
+            .env("PIPEWIRE_REMOTE", &remote)
+            .spawn()
+            .unwrap();
+        wait_for_child(link, "recovery fixture link", Duration::from_secs(2), tick);
+    }
     // SAFETY: the retained filter owns this userdata and only the atomics are read here.
     let sink_data = unsafe { &*sink.data };
-    use std::sync::atomic::Ordering::Relaxed;
-    let before = sink_data.oversized_callbacks.load(Relaxed);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while filter.unsupported_output_recycles() < 32 && Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while sink_data.good_blocks.load(Relaxed) < 3 && Instant::now() < deadline {
         tick();
     }
+    let initial_blocks = sink_data.good_blocks.load(Relaxed);
+    assert!(initial_blocks >= 3, "initial stereo playback deadline");
+    check_filter_buffer_health(&filter);
+
+    let force_quantum = |frames: u64| {
+        let metadata = Command::new("pw-metadata")
+            .args(["-n", "settings", "0", "clock.force-quantum"])
+            .arg(frames.to_string())
+            .env("PIPEWIRE_REMOTE", &remote)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("pw-metadata available to control the private fixture");
+        wait_for_child(
+            metadata,
+            "force private quantum",
+            Duration::from_secs(2),
+            tick,
+        );
+    };
+    let initial_callbacks = sink_data.oversized_callbacks.load(Relaxed);
+    let initial_recycles = filter.unsupported_output_recycles();
+    force_quantum(OVERSIZED);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while (filter.quantum() != OVERSIZED
+        || filter.unsupported_output_recycles() < initial_recycles + 32
+        || sink_data.oversized_callbacks.load(Relaxed) < initial_callbacks + 3)
+        && Instant::now() < deadline
+    {
+        tick();
+    }
+    assert_eq!(filter.quantum(), OVERSIZED, "oversized quantum negotiation");
+    assert_eq!(filter.node_id(), node_id);
+    let recycles = filter.unsupported_output_recycles() - initial_recycles;
+    let oversized_callbacks = sink_data.oversized_callbacks.load(Relaxed) - initial_callbacks;
     assert!(
-        filter.unsupported_output_recycles() >= 32,
-        "only {} unsupported output pairs were recycled; invalid_output={}, sink_callbacks={}, state={}",
-        filter.unsupported_output_recycles(),
+        recycles >= 32,
+        "only {recycles} unsupported output pairs were recycled; invalid_output={}, sink_callbacks={oversized_callbacks}, state={}",
         filter.invalid_output(),
-        sink_data.oversized_callbacks.load(Relaxed),
         filter.state()
     );
-    assert!(sink_data.oversized_callbacks.load(Relaxed) >= before + 3);
+    assert!(oversized_callbacks >= 3);
+    assert_eq!(sink_data.oversized_nonzero.load(Relaxed), 0);
+    check_filter_buffer_health(&filter);
+
+    let pre_recovery_blocks = sink_data.good_blocks.load(Relaxed);
+    force_quantum(SUPPORTED);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (filter.quantum() != SUPPORTED
+        || sink_data.good_blocks.load(Relaxed) < pre_recovery_blocks + 3)
+        && Instant::now() < deadline
+    {
+        tick();
+    }
+    assert_eq!(filter.quantum(), SUPPORTED, "recovered quantum negotiation");
+    assert_eq!(filter.node_id(), node_id);
+    let recovered_blocks = sink_data.good_blocks.load(Relaxed) - pre_recovery_blocks;
+    assert!(
+        recovered_blocks >= 3,
+        "only {recovered_blocks} new stereo blocks after recovery"
+    );
     assert_eq!(sink_data.oversized_nonzero.load(Relaxed), 0);
     check_filter_buffer_health(&filter);
     println!(
-        "oversized fixture: 4096-frame callbacks, {} output pairs recycled, no nonzero output reached the sink",
-        filter.unsupported_output_recycles()
+        "same-filter recovery: node {node_id}, {SUPPORTED} -> {OVERSIZED} -> {SUPPORTED} frames, {initial_blocks} initial stereo blocks, {recycles} recycled output pairs, {oversized_callbacks} oversized sink callbacks with no nonzero samples, {recovered_blocks} new stereo blocks after recovery"
     );
 }
 
@@ -245,7 +314,7 @@ fn private_filter_lifecycle() {
     const CHILD: &str = "RUSTY_PRIVATE_PIPEWIRE_FIXTURE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let absent = std::env::temp_dir().join(format!("rusty-no-remote-{}", std::process::id()));
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
                 "--exact",
@@ -256,9 +325,11 @@ fn private_filter_lifecycle() {
             .env("PIPEWIRE_REMOTE", &absent)
             .spawn()
             .unwrap();
-        assert!(
-            child.wait().unwrap().success(),
-            "private isolation fixture failed"
+        wait_for_child(
+            child,
+            "private isolation fixture",
+            Duration::from_secs(30),
+            || std::thread::sleep(Duration::from_millis(5)),
         );
         return;
     }
@@ -283,7 +354,7 @@ fn private_filter_lifecycle() {
         "private graph opened with an inherited nonexistent PIPEWIRE_REMOTE override and rejected a mismatched clock"
     );
     check_rejected_startup();
-    check_oversized_quantum();
+    check_oversized_quantum_recovery();
     {
         let event_loop = MainLoopRc::new(None).unwrap();
         let context = ContextRc::new(&event_loop, None).unwrap();
@@ -452,7 +523,7 @@ unsafe fn signal_samples(
     buffer: *mut sys::pw_buffer,
     bytes: u32,
     source: bool,
-) -> Option<*mut f32> {
+) -> Option<(*mut f32, usize)> {
     // SAFETY: PipeWire keeps the descriptors live while the buffer is dequeued.
     let plane = unsafe {
         let buffer = (*buffer).buffer.as_ref()?;
@@ -461,24 +532,24 @@ unsafe fn signal_samples(
         }
         buffer.datas.as_ref().copied()?
     };
-    if bytes == 0 || plane.data.is_null() || plane.maxsize < bytes {
+    if bytes == 0 || plane.data.is_null() || plane.maxsize == 0 {
         return None;
     }
     // SAFETY: the chunk belongs to the dequeued plane. Copy it for inspection.
     let chunk = unsafe { plane.chunk.as_ref().copied()? };
-    let offset = if source {
-        0
+    let (offset, bytes) = if source {
+        (0, bytes)
     } else {
         let invalid = spa::sys::SPA_CHUNK_FLAG_CORRUPTED | spa::sys::SPA_CHUNK_FLAG_EMPTY;
-        if chunk.size < bytes
-            || chunk.stride != size_of::<f32>() as i32
-            || chunk.flags as u32 & invalid != 0
-        {
+        if chunk.stride != size_of::<f32>() as i32 || chunk.flags as u32 & invalid != 0 {
             return None;
         }
-        chunk.offset % plane.maxsize
+        (chunk.offset % plane.maxsize, bytes.min(chunk.size))
     };
-    if bytes > plane.maxsize - offset {
+    if bytes == 0
+        || !bytes.is_multiple_of(size_of::<f32>() as u32)
+        || bytes > plane.maxsize - offset
+    {
         return None;
     }
     let samples = plane
@@ -500,7 +571,7 @@ unsafe fn signal_samples(
             });
         }
     }
-    Some(samples)
+    Some((samples, bytes as usize / size_of::<f32>()))
 }
 
 unsafe extern "C" fn signal_process(
@@ -515,30 +586,10 @@ unsafe extern "C" fn signal_process(
     let data = unsafe { &*data.cast::<SignalData>() };
     // SAFETY: PipeWire supplies this clock snapshot for the current callback.
     let frames = unsafe { (*pos).clock.duration };
-    if frames == 4096 && !data.source {
-        for port in &data.ports {
-            let port = port.load(Ordering::Relaxed);
-            if !port.is_null() {
-                // SAFETY: the callback owns the live input port and returns any buffer immediately.
-                unsafe {
-                    let buffer = sys::pw_filter_dequeue_buffer(port);
-                    if !buffer.is_null() {
-                        if let Some(samples) =
-                            signal_samples(buffer, 4096 * size_of::<f32>() as u32, false)
-                            && (0..4096).any(|i| samples.add(i).read() != 0.0)
-                        {
-                            data.oversized_nonzero.fetch_add(1, Ordering::Relaxed);
-                        }
-                        sys::pw_filter_queue_buffer(port, buffer);
-                    }
-                }
-            }
-        }
-        data.oversized_callbacks.fetch_add(1, Ordering::Relaxed);
-    }
-    if frames == 0 || frames > 2048 {
+    if frames == 0 || frames > 4096 {
         return;
     }
+    let oversized = frames > MAX_DUPLEX_FRAMES as u64;
     let mut matched = true;
     for (channel, level) in [0.125_f32, -0.375].into_iter().enumerate() {
         let port = data.ports[channel].load(Ordering::Relaxed);
@@ -554,12 +605,18 @@ unsafe extern "C" fn signal_process(
         }
         let bytes = (frames as usize * size_of::<f32>()) as u32;
         // SAFETY: the buffer stays dequeued until after the sample accesses below.
-        if let Some(samples) = unsafe { signal_samples(buffer, bytes, data.source) } {
-            for i in 0..frames as usize {
-                // SAFETY: the returned plane covers the full aligned span.
+        if let Some((samples, count)) = unsafe { signal_samples(buffer, bytes, data.source) } {
+            matched &= count == frames as usize;
+            for i in 0..count {
+                // SAFETY: signal_samples validated the aligned span in the dequeued plane.
                 unsafe {
                     if data.source {
                         samples.add(i).write(level);
+                    } else if oversized {
+                        if samples.add(i).read() != 0.0 {
+                            data.oversized_nonzero.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
                     } else {
                         matched &= samples.add(i).read().abs() > 0.00001;
                     }
@@ -571,7 +628,9 @@ unsafe extern "C" fn signal_process(
         // SAFETY: returns the buffer after its final sample access.
         unsafe { pipewire::sys::pw_filter_queue_buffer(port, buffer) };
     }
-    if matched {
+    if oversized && !data.source {
+        data.oversized_callbacks.fetch_add(1, Ordering::Relaxed);
+    } else if matched {
         data.good_blocks.fetch_add(1, Ordering::Relaxed);
     }
 }

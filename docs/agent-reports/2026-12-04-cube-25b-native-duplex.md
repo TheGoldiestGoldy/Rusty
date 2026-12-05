@@ -66,3 +66,31 @@ No physical audio, speaker output, round-trip latency, hardware routing, or list
 ## 7. Next-agent handoff
 
 Review the final committed report checkpoint independently, checking for the `32 output pairs recycled` line and the existing invalid-output latch. The key invariant is: every unsupported callback must return any pre-dequeued output buffer with an empty chunk; no-buffer-before-link is pending rather than an invalid mapping; malformed mapped output is still withheld and latches `invalid_output`. Keep the native backend opt-in and do not claim physical audio acceptance. The generated default dependency inventory must remain notice-clean; use the feature-on graph above for PipeWire licensing evidence.
+
+## 5 December follow-up — recovery on one live filter
+
+The private fixture now drives one connected adaptive duplex filter through
+256 → 4096 → 256 frames. Only the recovery daemon loads the metadata module.
+`pw-metadata` sets the force-quantum key on that daemon's explicit socket.
+Both capture inputs and stereo outputs remain linked while the quantum changes.
+The sink also checks short nonempty chunks in the oversized phase, so it can
+detect stale audio from a smaller block. The test requires the same node ID
+throughout, at least 32 recycled output pairs, multiple silent oversized sink
+callbacks and at least three new nonzero stereo blocks after recovery.
+
+The existing driver passed the new test without changes to callback logic.
+Debug and guarded release both observed node 22, three initial stereo blocks,
+32 recycled output pairs, 33 oversized sink callbacks with no nonzero samples,
+and three new stereo blocks after recovery. The guarded release run checks
+allocation and deallocation in the real callback. Connected startup rejection,
+missing remote, mismatched rate, distinct stereo routing, fixed-quantum
+negotiation and 50 lifecycle checks still run. The file-descriptor count
+returned from 4 to 4.
+
+Pinned Rust 1.97.0 workspace tests passed 717 with 17 ignored and no failures.
+Release native allocation tests passed 40. Formatting, both strict Clippy
+configurations, the notices check and whitespace checks passed. The private
+fixture now requires `pw-metadata` alongside the existing PipeWire tools.
+Local command output, source hashes and fixture-binary hashes are retained for
+independent review. Fresh independent review and current-main CI remain open.
+This fixture checks a private graph without hardware or listening claims.
