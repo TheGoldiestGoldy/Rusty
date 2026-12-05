@@ -1849,6 +1849,91 @@ fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
 }
 
 #[test]
+fn streamed_arrangement_lane_seek_loop_replacement_and_retirement_do_not_allocate() {
+    use daw_engine::media::{AudioAsset, MediaLoader, MediaTransport};
+    use daw_engine::{ClipPlayback, LaneClipPlacement, LaneClipSource, StreamedLaneClip};
+
+    let dir = std::env::temp_dir().join(format!("rusty-rt-arrangement-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("source.wav");
+    let mut wav = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for _ in 0..8000 {
+        wav.write_sample(8192_i16).unwrap();
+        wav.write_sample(-4096_i16).unwrap();
+    }
+    wav.finalize().unwrap();
+
+    let mut loader = MediaLoader::new(dir.join("cache"), true).with_resident_threshold(0);
+    let asset = loader.load(&path, 48_000).unwrap();
+    let AudioAsset::Streamed(asset) = asset.as_ref() else {
+        panic!("fixture must stream");
+    };
+    let transport = MediaTransport::new(48_000);
+    let graph = |start, end| {
+        let placement = LaneClipPlacement {
+            start_frame: 0,
+            end_frame: 5_000,
+            source_offset_frames: 320,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            play: ClipPlayback::new(true, 1.25),
+        };
+        let voice = StreamedLaneClip::new(placement, asset, &transport, 0, Some(start)).unwrap();
+        let source = Source::prepared_clip_lane(vec![LaneClipSource::Streamed(Box::new(voice))]);
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::audio(1, source))
+            .add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.set_live_arrangement_loop(Some((start, end)));
+        graph
+    };
+    let (mut controller, mut engine) = create_engine(graph(512, 896));
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 512,
+            end: 896,
+            enabled: true,
+        })
+        .unwrap();
+    controller
+        .immediate(EngineCommand::Seek { project_frame: 512 })
+        .unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut pcm = [0.0; 256];
+    assert_no_alloc(|| {
+        for _ in 0..9 {
+            engine.process_interleaved(&mut pcm, 2);
+        }
+    });
+    assert!(pcm.iter().any(|&sample| sample != 0.0));
+    assert!((512..896).contains(&engine.project_frame()));
+
+    assert!(controller.replace_graph_live(graph(1024, 1408), 1).is_ok());
+    assert_no_alloc(|| {
+        for _ in 0..12 {
+            engine.process_interleaved(&mut pcm, 2);
+        }
+    });
+    assert_eq!(controller.collect_retired(), 1);
+    assert!((1024..1408).contains(&engine.project_frame()));
+    assert!(pcm.iter().any(|&sample| sample != 0.0));
+    drop((controller, engine, transport));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn live_plugin_adoption_swap_fade_and_retirement_do_not_allocate() {
     use daw_engine::AudioGraph;
     use daw_engine::live_plugin::{LivePluginWorker, live_plugin_pair};

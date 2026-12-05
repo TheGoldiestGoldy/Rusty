@@ -408,6 +408,16 @@ impl VoiceReader {
     /// Seek or wrap to a new source position. Queued and in-flight PCM from
     /// earlier generations is discarded within the next block's shared budget.
     pub fn seek(&mut self, position: u64, direction: Direction) {
+        self.reposition(position, direction, true);
+    }
+
+    /// The graph has already shaped the loop seam, and prepared post-wrap
+    /// PCM is immediately usable. Starvation recovery still applies.
+    pub(crate) fn wrap(&mut self, position: u64, direction: Direction) {
+        self.reposition(position, direction, false);
+    }
+
+    fn reposition(&mut self, position: u64, direction: Direction, smooth: bool) {
         self.generation = self.generation.wrapping_add(1);
         self.reversed = direction == Direction::Reverse;
         self.play_cursor = position.min(self.frames) as i64;
@@ -416,7 +426,8 @@ impl VoiceReader {
         self.bracket = [None; 4];
         // A seek during a gap changes its position without ending it.
         // Preserve the episode and fade until PCM or a boundary arrives.
-        if self.output.last.is_some()
+        if smooth
+            && self.output.last.is_some()
             && !self.starving
             && (!self.at_boundary || position < self.frames)
         {
@@ -481,6 +492,21 @@ impl VoiceReader {
         self.play_cursor = index;
         let t = (play_pos - floor) as f32;
         let frame = self.interpolate(index, t);
+        let output = self.render_frame(frame);
+        if frame.is_some() {
+            FrameStatus::Valid(output)
+        } else {
+            FrameStatus::Unavailable(output)
+        }
+    }
+
+    /// Read one unit-rate frame within the block started by `advance_to`.
+    pub(crate) fn direct_frame_at(&mut self, position: f64) -> FrameStatus {
+        if position < 0.0 || position as u64 >= self.frames {
+            return FrameStatus::OutOfRange(self.render_boundary());
+        }
+        self.play_cursor = position as i64;
+        let frame = self.sample(self.play_cursor);
         let output = self.render_frame(frame);
         if frame.is_some() {
             FrameStatus::Valid(output)

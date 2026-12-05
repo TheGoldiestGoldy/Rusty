@@ -1,5 +1,9 @@
 # Changelog
 
+## 5 December 2026: Arrangement disk streaming (brief 050)
+
+- Long Arrangement imports play from a session-rate disk cache with read-ahead for edited clips and loops. Set `RUSTIE_STREAMING=0` before launch to keep the resident playback path.
+
 ## 5 December 2026: Count-in and punch recording (launch 12 PR A)
 
 - CNT cycles through 1, 2 or 4 bars of count-in or off. The transport shows a negative bar count before the take begins.

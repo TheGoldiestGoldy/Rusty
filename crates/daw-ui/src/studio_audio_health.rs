@@ -371,15 +371,25 @@ mod audio_health_tests {
     fn switching_back_to_a_previous_rate_reuses_its_decoded_media() {
         let mut studio = Studio::with_sample_rate(48_000);
         let path = PathBuf::from("/take.wav");
-        let prepared = |len: usize| PreparedAudio { samples: vec![StereoFrame::default(); len].into(), peaks: Vec::new() };
-        studio.media.insert(path.clone(), prepared(48));
+        let prepared = |rate: u32| PreparedAudio {
+            asset: Arc::new(AudioAsset::Resident(Arc::new(daw_engine::media::ResidentAsset {
+                id: daw_engine::media::AssetId {
+                    content_digest: [0; 32],
+                    sample_rate: std::num::NonZeroU32::new(rate).unwrap(),
+                },
+                frames: vec![StereoFrame::default(); (rate / 1000) as usize].into(),
+            }))),
+            peaks: Vec::new(),
+            resident_pcm: RefCell::default(),
+        };
+        studio.media.insert(path.clone(), prepared(48_000));
         studio.switch_sample_rate(44_100);
         assert!(studio.media.is_empty(), "44.1 kHz media is decoded fresh");
-        studio.media.insert(path.clone(), prepared(44));
+        studio.media.insert(path.clone(), prepared(44_100));
         studio.switch_sample_rate(48_000);
-        assert_eq!(studio.media[&path].samples.len(), 48, "48 kHz media came back without decoding");
+        assert_eq!(studio.media[&path].frames(), 48, "48 kHz media came back without decoding");
         studio.switch_sample_rate(44_100);
-        assert_eq!(studio.media[&path].samples.len(), 44);
+        assert_eq!(studio.media[&path].frames(), 44);
     }
 
     #[test]

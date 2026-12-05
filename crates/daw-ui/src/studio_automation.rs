@@ -674,6 +674,16 @@ impl Studio {
         if self.recorder.is_some() || self.midi_take.is_some() {
             return;
         }
+        if self.playback_loop_frames() != self.display_loop
+            && self.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| {
+                matches!(&clip.kind, ClipKind::Audio(audio) if self.media.get(&audio.source)
+                    .is_some_and(|prepared| matches!(prepared.asset.as_ref(), AudioAsset::Streamed(_))))
+            })
+        {
+            // The new loop's off-thread PCM windows travel with the graph.
+            self.restart_for_edit();
+            return;
+        }
         let visible = self.view;
         self.view = self.playback_view;
         let schedule = self.compiled_arrangement_schedule();

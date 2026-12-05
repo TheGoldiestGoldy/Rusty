@@ -900,8 +900,9 @@ fn load_project_for_boot(
     counter.total.store(sources.len(), Ordering::Relaxed);
     let mut media = HashMap::new();
     let mut missing = Vec::new();
+    let mut loader = Studio::new_media_loader();
     for source in sources {
-        match Studio::prepare_audio_file(&source, rate) {
+        match Studio::prepare_audio_file(&mut loader, &source, rate) {
             Ok(prepared) => {
                 media.insert(source, prepared);
             }

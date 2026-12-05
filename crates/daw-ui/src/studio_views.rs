@@ -1446,7 +1446,7 @@ impl Studio {
                                         let cols = ((clip_rect.width() / 3.0) as usize).clamp(1, 550);
                                         let middle_y = clip_rect.center().y + 9.0;
                                         let usable_h = clip_rect.height() * 0.28;
-                                        let source_frames = audio.samples.len() as u64;
+                                        let source_frames = audio.frames();
                                         let frames_per_pixel = frames_per_tick * PPQ as f64
                                             / f64::from(self.zoom.max(f32::EPSILON));
                                         // Fades follow the committed clip; they

@@ -470,7 +470,7 @@ impl Studio {
                         && !audio.is_plain_playback()
                     {
                         let len = self.media.get(&audio.source)
-                            .map_or(i64::MAX as u64, |cache| cache.samples.len() as u64);
+                            .map_or(i64::MAX as u64, |cache| cache.frames());
                         let requested = duration.saturating_add(tick_delta).max(1) - duration;
                         let Some(plan) = plan_audio_trim(audio, len, edge, requested,
                             start, duration, &frame_at_tick) else { return };
@@ -479,7 +479,7 @@ impl Studio {
                     } else {
                     let max_ticks = match &clip.kind {
                         ClipKind::Audio(a) => self.media.get(&a.source).map_or(i64::MAX, |cache| {
-                            let available = (cache.samples.len() as u64)
+                            let available = (cache.frames())
                                 .saturating_sub(a.source_offset_frames);
                             let old_frame = frame_at_tick(start);
                             let desired = duration.saturating_add(tick_delta).max(1);
@@ -513,7 +513,7 @@ impl Studio {
                     match &mut clip.kind {
                         ClipKind::Audio(audio) if !audio.is_plain_playback() => {
                             let len = self.media.get(&audio.source)
-                                .map_or(i64::MAX as u64, |cache| cache.samples.len() as u64);
+                                .map_or(i64::MAX as u64, |cache| cache.frames());
                             let Some(plan) = plan_audio_trim(audio, len, edge, applied,
                                 start, duration, &frame_at_tick) else { return };
                             applied = plan.applied;
@@ -523,7 +523,7 @@ impl Studio {
                             let old_frame = frame_at_tick(start);
                             if applied > 0 {
                                 let available = self.media.get(&audio.source).map_or(
-                                    u64::MAX, |cache| (cache.samples.len() as u64)
+                                    u64::MAX, |cache| (cache.frames())
                                         .saturating_sub(audio.source_offset_frames)
                                         .saturating_sub(1),
                                 );
