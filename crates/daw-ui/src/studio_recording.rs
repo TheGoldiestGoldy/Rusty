@@ -209,12 +209,18 @@ const CAPTURE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 const INPUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
-struct PinnedCaptureStream {
+// A take owns its input until the last callback has finished.
+enum PinnedCaptureStream {
+    Pulse { _stream: PulseCaptureStream },
+    Alsa { _stream: cpal::Stream },
+}
+
+struct PulseCaptureStream {
     socket: UnixStream,
     callback_done: std::sync::mpsc::Receiver<()>,
 }
 
-impl Drop for PinnedCaptureStream {
+impl Drop for PulseCaptureStream {
     fn drop(&mut self) {
         // A dedicated connection lets teardown immediately cancel outstanding
         // protocol operations. The sink is dropped after its last callback.
@@ -399,7 +405,7 @@ fn open_pinned_capture(
     socket.set_read_timeout(Some(CAPTURE_OPEN_TIMEOUT)).map_err(|e| e.to_string())?;
     socket.set_write_timeout(Some(CAPTURE_OPEN_TIMEOUT)).map_err(|e| e.to_string())?;
     let connection = socket.try_clone().map_err(|e| e.to_string())?;
-    let handle = PinnedCaptureStream { socket, callback_done };
+    let handle = PinnedCaptureStream::Pulse { _stream: PulseCaptureStream { socket, callback_done } };
     let cookie = pulseaudio::cookie_path_from_env().and_then(|path| fs::read(path).ok());
     let clock = Arc::clone(&sink.clock);
     let channels = sink.physical_channels as u8;
@@ -468,6 +474,43 @@ fn open_pinned_capture(
     Ok((handle, ready_rx))
 }
 
+// The ALSA default PCM can be pinned to a hardware device in the user's
+// ALSA configuration. CPAL negotiates this stream without a sound server.
+fn open_alsa_capture(
+    mut sink: CaptureSink,
+    rate: u32,
+    buffer_frames: u32,
+) -> Result<PinnedCaptureStream, String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    let host = cpal::host_from_id(cpal::HostId::Alsa).map_err(|e| e.to_string())?;
+    let device = host.default_input_device().ok_or("No ALSA default input")?;
+    let config = cpal::StreamConfig {
+        channels: sink.physical_channels as u16,
+        sample_rate: rate,
+        buffer_size: cpal::BufferSize::Fixed(buffer_frames),
+    };
+    let clock = Arc::clone(&sink.clock);
+    let stream = device.build_input_stream_raw(
+        config,
+        cpal::SampleFormat::F32,
+        move |data, info| {
+            let timestamp = info.timestamp();
+            let age = timestamp.callback.saturating_duration_since(timestamp.capture);
+            sink.clock.input_age_ns.store(age.as_nanos() as u64, Ordering::Relaxed);
+            sink.write_at(data.bytes(), sink.clock.elapsed_ns());
+        },
+        move |error| {
+            if error.kind() != cpal::ErrorKind::Xrun {
+                clock.failed.store(true, Ordering::Release);
+            }
+        },
+        None,
+    ).map_err(|e| format!("Open ALSA default input: {e}"))?;
+    stream.play().map_err(|e| format!("Start ALSA input: {e}"))?;
+    Ok(PinnedCaptureStream::Alsa { _stream: stream })
+}
+
 type CaptureReady = std::sync::mpsc::Receiver<Result<(), String>>;
 
 struct CaptureInput {
@@ -483,6 +526,7 @@ impl CaptureInput {
         source: &CaptureSource,
         channels: RecordInputChannels,
         rate: u32,
+        buffer_frames: u32,
         monitor: Arc<RecordingMonitor>,
     ) -> Result<Self, String> {
         if !channels.supported_by(source.channels) {
@@ -502,8 +546,13 @@ impl CaptureInput {
             dropped: Arc::clone(&dropped),
             clock: Arc::clone(&clock),
         };
-        let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
-        Ok(Self { stream, ready: Some(ready), consumer, dropped, clock })
+        let (stream, ready) = if source.id.host() == cpal::HostId::Alsa {
+            (open_alsa_capture(sink, rate, buffer_frames)?, None)
+        } else {
+            let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
+            (stream, Some(ready))
+        };
+        Ok(Self { stream, ready, consumer, dropped, clock })
     }
 
     fn poll_ready(&mut self) -> Result<bool, String> {
@@ -642,6 +691,25 @@ struct CaptureSource {
     channels: usize,
 }
 
+const ALSA_DEFAULT_INPUT: &str = "alsa:default";
+
+impl CaptureSource {
+    fn saved_id(&self) -> &str {
+        if self.id.host() == cpal::HostId::Alsa { ALSA_DEFAULT_INPUT } else { self.id.id() }
+    }
+}
+
+fn capture_sources_for_backend(backend: Backend, pulse: Result<Vec<CaptureSource>, String>) -> Result<Vec<CaptureSource>, String> {
+    if backend != Backend::Alsa { return pulse; }
+    let mut sources = pulse.unwrap_or_default();
+    sources.push(CaptureSource {
+        id: cpal::DeviceId::new(cpal::HostId::Alsa, "default"),
+        label: "ALSA default PCM (stereo)".into(),
+        channels: 2,
+    });
+    Ok(sources)
+}
+
 fn is_physical_capture_source(id: &str, label: &str) -> bool {
     // PulseAudio source names ending in ".monitor" belong to sinks. The label
     // is user-facing and may be renamed or localized.
@@ -672,7 +740,9 @@ fn select_track_capture_source<'a>(
     sources: &'a [CaptureSource],
 ) -> Result<&'a CaptureSource, String> {
     if let Some(id) = stable_id {
-        return select_capture_source(Some(&cpal::DeviceId::new(cpal::HostId::PulseAudio, id)), sources);
+        return sources.iter().find(|source| source.saved_id() == id).ok_or_else(|| {
+            "The selected recording device is unavailable. Choose a new input in Devices.".into()
+        });
     }
     let Some(label) = legacy_label else {
         return select_capture_source(None, sources);
@@ -753,10 +823,11 @@ impl Studio {
         });
         if stale && self.capture_refresh.is_none() {
             let (sender, receiver) = std::sync::mpsc::channel();
+            let backend = self.backend;
             let spawned = std::thread::Builder::new()
                 .name("rusty-input-discovery".into())
                 .spawn(move || {
-                    let _ = sender.send(Self::available_input_devices());
+                    let _ = sender.send(capture_sources_for_backend(backend, Self::available_input_devices()));
                 });
             if spawned.is_ok() {
                 self.capture_refresh = Some(receiver);
@@ -783,8 +854,8 @@ impl Studio {
         track_id: Option<u64>,
     ) -> Result<(&CaptureSource, RecordInputChannels), String> {
         let devices = self.capture_devices.as_ref()
-            .ok_or("PulseAudio inputs have not been discovered")?.1.as_ref()
-            .map_err(|error| format!("Cannot query PulseAudio recording inputs: {error}"))?;
+            .ok_or("Recording inputs have not been discovered")?.1.as_ref()
+            .map_err(|error| format!("Cannot query recording inputs: {error}"))?;
         let track = track_id.and_then(|id| self.project.tracks.iter().find(|track| {
             track.id == id && track.kind == TrackKind::Audio
         }));
@@ -858,6 +929,22 @@ impl Studio {
             .collect()
     }
 
+    fn check_capture_owner(&self, source: &CaptureSource, track_id: u64) -> Result<(), String> {
+        if source.id.host() != cpal::HostId::Alsa {
+            return Ok(());
+        }
+        let monitor_owner = self.input_probes.iter().find_map(|(&id, probe)| {
+            (id != track_id && probe.source_id == source.id && probe.input.is_ok()).then_some(id)
+        });
+        let recording_owner = self.recorder.as_ref().and_then(|rec| {
+            matches!(rec.input_stream, Some(PinnedCaptureStream::Alsa { .. })).then_some(rec.track_id)
+        });
+        if let Some(owner) = recording_owner.or(monitor_owner) {
+            return Err(format!("Track {owner} already owns the ALSA input. Finish its take or disarm it and select this track."));
+        }
+        Ok(())
+    }
+
     fn poll_track_input(&mut self, ctx: &egui::Context) {
         let recording_track = self.recorder.as_ref().map(|recording| recording.track_id);
         let wanted = self.wanted_input_tracks();
@@ -902,11 +989,14 @@ impl Studio {
                     .entry(track_id)
                     .or_insert_with(|| Arc::new(RecordingMonitor::new())),
             );
+            let input = self.check_capture_owner(&source, track_id).and_then(|()| {
+                CaptureInput::open(&source, channels, self.sample_rate, self.buffer_frames, monitor)
+            });
             self.input_probes.insert(track_id, InputProbe {
                 source_id: source.id.clone(),
                 channels,
                 rate: self.sample_rate,
-                input: CaptureInput::open(&source, channels, self.sample_rate, monitor),
+                input,
                 attempted_at: Instant::now(),
             });
         }
@@ -1051,6 +1141,10 @@ impl Studio {
             self.add_audio_track();
             if self.selected_track != Some(track_id) { return; }
         }
+        if let Err(error) = self.check_capture_owner(&source, track_id) {
+            self.error = Some(error);
+            return;
+        }
         let input = self.input_probes.remove(&track_id)
             .filter(|probe| probe.matches(&source, channels, self.sample_rate));
         let probe_rate = input.as_ref().map(|probe| probe.rate);
@@ -1078,7 +1172,7 @@ impl Studio {
         let open_started = Instant::now();
         let input = input.filter(|_| probe_rate == Some(self.sample_rate))
             .map_or_else(|| CaptureInput::open(
-                &source, channels, self.sample_rate, Arc::clone(&monitor)
+                &source, channels, self.sample_rate, self.buffer_frames, Arc::clone(&monitor)
             ), Ok);
         let recording = input.and_then(|mut input| {
             input.wait_ready()?;
@@ -1103,7 +1197,7 @@ impl Studio {
                     // Resolve Auto once a take actually opens. Future takes on
                     // this track then refuse an accidental silent substitution.
                     track.record_input = Some(input_name.clone());
-                    track.record_input_id = Some(source.id.id().to_owned());
+                    track.record_input_id = Some(source.saved_id().to_owned());
                     track.record_input_channels = channels;
                     self.dirty = true;
                 }
@@ -1568,6 +1662,17 @@ mod recorder_tests {
         assert!(is_physical_capture_source("alsa_input.usb-air", "AIR 192 6 Analog Stereo"));
         assert!(!is_physical_capture_source("alsa_output.test.monitor", "Custom label"));
         assert!(!is_physical_capture_source("other", "Monitor of AIR 192 6 Analog Stereo"));
+    }
+
+    #[test]
+    fn alsa_capture_remains_selectable_without_pulse_and_preserves_saved_ids() {
+        let sources = capture_sources_for_backend(Backend::Alsa, Err("offline".into())).unwrap();
+        let source = select_track_capture_source(None, None, &sources).unwrap();
+        assert_eq!(source.id.host(), cpal::HostId::Alsa);
+        let reopened = select_track_capture_source(Some(source.saved_id()), None, &sources).unwrap();
+        assert_eq!(reopened.id, source.id);
+        assert!(select_track_capture_source(Some("absent-pulse-source"), None, &sources).is_err());
+        assert!(capture_sources_for_backend(Backend::PulseAudio, Err("offline".into())).is_err());
     }
 
     #[test]
@@ -2145,7 +2250,7 @@ pub fn probe_live_capture() -> Result<(), String> {
         let open_at=std::time::Instant::now();
         let monitor = Arc::new(RecordingMonitor::new());
         let channels = RecordInputChannels::default().for_source(source.channels);
-        let mut input = CaptureInput::open(source, channels, rate, Arc::clone(&monitor))?;
+        let mut input = CaptureInput::open(source, channels, rate, CAPTURE_FRAGMENT_FRAMES, Arc::clone(&monitor))?;
         input.wait_ready()?;
         let parts = input.prepare_take(&path, rate, channels)?;
         let armed_ns = arm_capture(&parts.clock);
