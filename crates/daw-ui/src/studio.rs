@@ -2742,6 +2742,10 @@ impl Studio {
         if self.midi_connection.is_some() {
             self.start_midi_monitor();
         }
+        self.sync_live_midi();
+        if let Ok(mut capture) = self.midi_live.capture.lock() {
+            capture.history.clear();
+        }
     }
 
     fn selected_clip_pair(&self) -> Option<(&Track, &Clip)> {
@@ -3020,6 +3024,9 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::R),
             )
         });
+        if !tool_modal && !ctx.wants_keyboard_input() {
+            self.handle_midi_capture_shortcut(ctx);
+        }
         if !piano_shortcut && !tool_modal && !ctx.wants_keyboard_input() {
             let (
                 command,
@@ -3495,6 +3502,7 @@ include!("studio_hover_help.rs");
 include!("studio_recording.rs");
 include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");
+include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
 include!("studio_beat_fx.rs");
 include!("studio_audio_editor.rs");

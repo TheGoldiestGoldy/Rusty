@@ -567,6 +567,13 @@ impl Studio {
                         }).inner.help("MIDI OVERDUB", "Add notes and controllers to the Arrangement clip under the playhead. In a gap, record a new clip.");
                         if overdub.clicked() { self.midi_overdub = !self.midi_overdub; }
                     }
+                    if self.midi_capture_track().is_some()
+                        && ui.add_enabled(!recording, egui::Button::new("CAPTURE").small())
+                            .help("CAPTURE MIDI", "Make an Arrangement clip from recent hardware MIDI. Ctrl+Shift+R.")
+                            .clicked()
+                    {
+                        self.capture_recent_midi(live_clock_ns());
+                    }
                     if ui.small_button("+ GROUP").help("ADD GROUP", "Add an empty group bus.").clicked() {
                         action = Some("group");
                     }
@@ -1906,6 +1913,30 @@ mod track_lane_context_tests {
         assert!(studio.midi_overdub);
         top_bar_click(&ctx, &mut studio, key);
         assert!(!studio.midi_overdub);
+    }
+
+    #[test]
+    fn midi_capture_button_inserts_an_editable_clip() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks = vec![Track::new(73, "Keys", TrackKind::Midi)];
+        studio.selected_track = Some(73);
+        studio.sync_live_midi();
+        let mut router = LiveMidiRouter::new(studio.midi_live.clone());
+        let time = live_clock_ns();
+        router.route(MidiInputEvent::NoteOn { channel: 0, note: 69, velocity: 100 }, time);
+        router.route(MidiInputEvent::NoteOff { channel: 0, note: 69 }, time);
+        top_bar_frame(&ctx, &mut studio, vec![]);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            ..Default::default()
+        }, |ctx| studio.studio_transport(ctx));
+        let key = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == "CAPTURE" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("Capture must be visible on a MIDI track");
+        top_bar_click(&ctx, &mut studio, key);
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
     }
 
     fn top_bar_click(ctx: &egui::Context, studio: &mut Studio, at: Pos2) {

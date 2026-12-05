@@ -1,5 +1,11 @@
 # Changelog
 
+## 5 December 2026: Retrospective MIDI capture (launch 12)
+
+- Capture recent hardware MIDI with CAPTURE or Ctrl+Shift+R. The result is an editable Arrangement clip with its original playback timing, or it starts at the playhead when the performance was played while stopped.
+- Estimate the tempo of a steady stopped performance in an empty project. One Undo removes the clip and restores the previous tempo.
+- Use OVR during regular MIDI recording to add notes and controllers to the clip at the take start.
+
 ## 5 December 2026: Piano Roll and MIDI note tools (launch 14)
 
 - Added a quantize dialog with remembered settings, adjustable note transforms, chord stamping, Euclidean rhythms, and chord detection.

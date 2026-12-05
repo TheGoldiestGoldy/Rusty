@@ -172,6 +172,12 @@ impl Studio {
             self.error = Some(format!("Maximum {MAX_CLIPS} clips; recorded MIDI take was not added"));
             return;
         }
+        if self.insert_midi_take_clip(track_id, start_ticks, midi, duration) {
+            self.status = "MIDI performance captured in a new editable clip".into();
+        }
+    }
+
+    fn insert_midi_take_clip(&mut self, track_id: u64, start_ticks: i64, midi: MidiClip, duration: i64) -> bool {
         let new_id = self.next_id;
         if let Some(track) = self.project.track_mut(track_id) {
             track.clips.push(Clip {
@@ -187,8 +193,9 @@ impl Studio {
             self.selected_track = Some(track_id);
             self.detail = Detail::Clip;
             self.dirty = true;
-            self.status = "MIDI performance captured in a new editable clip".into();
+            return true;
         }
+        false
     }
 }
 

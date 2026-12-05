@@ -2151,3 +2151,55 @@ fn track_input_capture_arm_write_stop_and_retire_are_allocation_free() {
     assert_eq!(status.first_frame(), Some(0));
     assert_eq!((0..257).filter(|_| captured.pop().is_ok()).count(), 257);
 }
+
+#[test]
+fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
+    use daw_engine::midi_capture::{CapturePosition, CapturedMidi, MidiCaptureHistory};
+    use daw_engine::{TimedLiveMidi, live_plugin::LiveMidiMessage};
+    use std::sync::Arc;
+
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::midi(2))
+        .add_node(NodeSpec::master(9))
+        .route(2, 9, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let sender = controller.live_midi_sender();
+    let mut history = MidiCaptureHistory::default();
+    let targets: Arc<[u32]> = Arc::from([2]);
+    let mut output = [0.0; 480];
+    for block in 0..200 {
+        let time_ns = 1_000_000_000 + block * 5_000_000;
+        assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, time_ns));
+        // These are the operations performed on the hardware MIDI thread.
+        let time_ns = time_ns + 1_000_000;
+        let message = if block % 2 == 0 {
+            LiveMidiMessage::NoteOn(60, 98)
+        } else {
+            LiveMidiMessage::NoteOff(60)
+        };
+        assert!(sender.send(TimedLiveMidi {
+            time_ns,
+            node: 2,
+            channel: 0,
+            message
+        }));
+        let clock = sender.clock_snapshot().unwrap();
+        history.push(
+            CapturedMidi {
+                time_ns,
+                channel: 0,
+                message,
+                position: CapturePosition::Playing {
+                    frame: clock.project_frame_at(time_ns),
+                    sample_rate: 48_000,
+                    seek_revision: 0,
+                    clock_origin: 0,
+                },
+            },
+            Arc::clone(&targets),
+        );
+    }
+    assert_eq!(history.for_node(2, 2_000_000_000).len(), 200);
+}
