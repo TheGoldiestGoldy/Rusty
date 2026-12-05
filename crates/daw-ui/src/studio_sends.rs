@@ -22,8 +22,32 @@ struct LiveRoute {
     send: Option<(u64, u64)>,
     /// The gain the graph has now: compiled, or last sent.
     gain: f32,
+    pre_fader: bool,
+    automation_audible: Option<bool>,
 }
 
+impl LiveRoute {
+    fn send_lane(self, project: &Project) -> Option<&AutomationLane> {
+        let (track_id, return_id) = self.send?;
+        let track = project.tracks.iter().find(|track| track.id == track_id)?;
+        track.automation.iter().find(|lane| {
+            lane.enabled && !lane.points.is_empty()
+                && lane.target == AutomationTarget::Send { return_id }
+        })
+    }
+
+    fn send_audible(self, project: &Project) -> bool {
+        if !self.pre_fader {
+            return true;
+        }
+        let Some((track_id, _)) = self.send else { return true };
+        project.tracks.iter().find(|track| track.id == track_id).is_some_and(|track| {
+            project.pre_fader_send_audible(track)
+                && (track.kind != TrackKind::Audio || track.armed
+                    || Studio::monitor_node(track_id).ok() != Some(self.from))
+        })
+    }
+}
 /// Audio, MIDI and group channels send; returns and the master never do, so
 /// sends cannot loop.
 fn sends_to_returns(kind: TrackKind) -> bool {
@@ -96,16 +120,38 @@ impl Studio {
         }
     }
 
-    /// The commands [`Self::push_mixer_routes`] sends: the master fader,
-    /// then each live route whose gain changed (remembered as sent).
+    /// Update the master fader when the sequencer doesn't own it, then
+    /// update each live route whose gain changed (remembered as sent).
     fn mixer_route_commands(&mut self) -> Vec<EngineCommand> {
         let cut = self.project.direct_outputs_cut();
-        let mut commands = vec![EngineCommand::RampGain {
-            node: MASTER_ID,
-            target_gain: master_gain(&self.project.master),
-            duration_frames: 128,
-        }];
+        let master_automated = self.playing
+            && self.playback_view == View::Arrangement
+            && self.schedule.curves().iter().any(|curve| {
+                curve.node == MASTER_ID && curve.param == AutomationParam::Gain
+            });
+        let mut commands = Vec::new();
+        if !master_automated {
+            commands.push(EngineCommand::RampGain {
+                node: MASTER_ID,
+                target_gain: master_gain(&self.project.master),
+                duration_frames: 128,
+            });
+        }
         for route in &mut self.live_routes {
+            if self.playing && self.playback_view == View::Arrangement
+                && self.schedule.curves().iter().any(|curve| {
+                    curve.node == route.from && curve.param == AutomationParam::Send { to: route.to }
+                })
+            {
+                let audible = route.send_audible(&self.project);
+                if route.pre_fader && route.automation_audible != Some(audible) {
+                    commands.push(EngineCommand::GateRoute {
+                        from: route.from, to: route.to, audible,
+                    });
+                }
+                route.automation_audible = Some(audible);
+                continue;
+            }
             let wanted = match route.send {
                 Some((track_id, return_id)) => self
                     .project
@@ -118,7 +164,7 @@ impl Studio {
                 None if cut => 0.0,
                 None => 1.0,
             };
-            if wanted != route.gain {
+            if route.automation_audible.take().is_some() || wanted != route.gain {
                 route.gain = wanted;
                 commands.push(EngineCommand::SetRouteGain {
                     from: route.from,
@@ -323,6 +369,7 @@ enum SendEdit {
     Level(u64, f32),
     /// Flip this send between post-fader and pre-fader.
     TogglePre(u64),
+    ShowAutomation(u64),
 }
 
 /// One small knob per return (A, B, …) above a channel's fader. The knob
@@ -373,6 +420,13 @@ fn mixer_send_knobs(
                             ),
                         );
                         response.context_menu(|ui| {
+                            if ui.button("Show send automation")
+                                .help("SEND AUTOMATION", "Add this send's level lane in the Arrangement.")
+                                .clicked()
+                            {
+                                edit = Some(SendEdit::ShowAutomation(*return_id));
+                                ui.close();
+                            }
                             let mut checked = pre;
                             if ui
                                 .checkbox(&mut checked, "Pre-fader")

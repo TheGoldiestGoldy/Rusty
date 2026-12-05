@@ -219,19 +219,30 @@ impl Studio {
             ui.colored_label(SUNSET, "Plug-in activation failed").help("ERROR", error);
         } else if self.driver.is_none() {
             ui.weak("Assigned · engine idle");
-        } else if let Some(runtimes) = self.live_plugin_runtimes.get(&id) {
-            let stopped = runtimes.iter().filter(|runtime| runtime.bridge.is_finished()).count();
-            let missed: u64 = runtimes.iter()
-                .map(|runtime| runtime.missed_blocks.load(Ordering::Relaxed)).sum();
-            if stopped == 0 {
-                ui.small(format!("Worker active · {missed} fallback blocks"));
-            } else {
-                ui.colored_label(SUNSET, format!("{stopped} plug-in worker(s) stopped · {missed} fallback blocks"));
-            }
-            ui.weak(if midi_track { "Fallback: silence" } else { "Fallback: dry audio" });
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
         } else {
-            ui.weak("Assigned · worker is idle");
+            let runtimes: Vec<&LivePluginRuntime> = self
+                .live_plugin_runtimes
+                .values()
+                .filter(|runtime| runtime.track == id)
+                .collect();
+            if runtimes.is_empty() {
+                ui.weak("Assigned · worker is idle");
+            } else {
+                let stopped = runtimes.iter().filter(|runtime| runtime.bridge.is_finished()).count();
+                let missed: u64 = runtimes.iter()
+                    .map(|runtime| runtime.missed_blocks.load(Ordering::Relaxed)).sum();
+                if stopped == 0 {
+                    ui.small(format!("Worker active · {missed} fallback blocks"))
+                        .help(
+                            "WORKER PID",
+                            format!("Isolated worker process {}.", runtimes.iter().map(|runtime| runtime.pid.load(Ordering::Relaxed)).find(|pid| *pid != 0).unwrap_or(0)),
+                        );
+                } else {
+                    ui.colored_label(SUNSET, format!("{stopped} plug-in worker(s) stopped · {missed} fallback blocks"));
+                }
+                ui.weak(if midi_track { "Fallback: silence" } else { "Fallback: dry audio" });
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
         }
     }
 

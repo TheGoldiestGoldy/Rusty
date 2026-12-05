@@ -8,13 +8,15 @@ use std::{
     time::Duration,
 };
 
+use daw_core::model::{AudioInputTap, TrackTapStage};
 use daw_core::{
-    AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument, COMMON_CONTROLLERS, Clip,
-    ClipKind, ControllerLane, ControllerPoint, ControllerTarget, DEFAULT_PRESET, DRUM_PADS,
-    DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset, MidiClip,
-    MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, ProjectSnapshot, SAMPLER_BANK,
-    SampleRef, SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
-    load_project_bytes, resolve_preset,
+    ArpeggioPattern, AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument,
+    COMMON_CONTROLLERS, Clip, ClipKind, ControllerLane, ControllerPoint, ControllerTarget,
+    DEFAULT_PRESET, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, FlamDirection,
+    InstrumentCategory, InstrumentPreset, MidiClip, MidiNote, MusicalTime, PPQ, PRESETS,
+    PitchClass, Project, ProjectSnapshot, QuantizePart, QuantizeSettings, RandomizeOptions,
+    SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition, ScaleMode, StrumDirection, Tempo,
+    TimeSignature, Track, TrackKind, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,
@@ -43,6 +45,7 @@ const MAX_SESSION_SLOTS: usize = daw_core::session::MAX_SESSION_SLOTS;
 const MONITOR_OFFSET: u32 = 870_000;
 /// One Session lane node per MIDI track (beside its monitor node).
 const SESSION_MIDI_OFFSET: u32 = 2_000_000;
+const TRACK_TAP_OFFSET: u32 = 1_000_000;
 type PluginScanResult = Result<Vec<PluginClass>, String>;
 
 #[derive(Clone)]
@@ -84,7 +87,7 @@ enum BrowserSection {
     Places,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PianoGrid {
     Quarter,
     Eighth,
@@ -199,6 +202,7 @@ pub struct Studio {
     /// the direct-to-master paths a soloed return cuts), with the gain last
     /// sent, so knob moves send only what changed (studio_sends.rs).
     live_routes: Vec<LiveRoute>,
+    offline_routes: Vec<LiveRoute>,
     /// Live knob values of every built-in effect, keyed by track and effect
     /// uid, shared with the DSP units of the playing graph
     /// (studio_live_params.rs). A knob writes here; it never recompiles.
@@ -206,12 +210,21 @@ pub struct Studio {
     /// Audio graphs compiled so far (live-edit tests and measurements).
     graph_compiles: u64,
     live_plugin_errors: HashMap<u64, String>,
-    live_plugin_runtimes: HashMap<u64, Vec<LivePluginRuntime>>,
-    /// UI-side handles to live worker instances, used only for native-state
-    /// capture at project save. The audio callback never touches this map.
-    /// Per track: one control per live insert, by position in `live_inserts`.
-    /// The control and the position of its runtime in `live_plugin_runtimes`.
-    live_clap_controls: HashMap<(u64, usize), (LivePluginControl, usize)>,
+    /// Running live worker registries by adoption key. An edit whose insert
+    /// identity is unchanged re-registers the same entry, and the engine
+    /// moves the running effect into the new graph at the live swap, so the
+    /// worker process and bridge survive the edit.
+    live_plugin_runtimes: HashMap<u64, LivePluginRuntime>,
+    /// Which adoption key serves a track's insert slot, for state capture
+    /// and parameter access. The audio callback never touches these maps.
+    live_clap_controls: HashMap<(u64, usize), u64>,
+    /// Adoption keys whose live swap was sent but not yet confirmed. Once
+    /// the swap lands, an entry whose bridge died respawns on the next
+    /// rebuild instead of leaving the insert dry.
+    pending_live_adoptions: Vec<u64>,
+    /// Adoption keys planned by the compile in flight; committed to
+    /// `pending_live_adoptions` only when the live swap is accepted.
+    planned_live_adoptions: Vec<u64>,
     hover_help: HoverHelp,
     top_bar_left_end: f32,
     top_bar_scope_rect: Rect,
@@ -244,10 +257,10 @@ pub struct Studio {
     keyboard_octave: i8,
     instrument_tones: HashMap<u64, SoundFontTone>,
     /// Lock-free UI-to-audio parameter bridges keyed by track ID.
-    lnf1_handles: HashMap<u64, Lnf1ParamHandle>,
+    lnf1_handles: HashMap<InstrumentKey, Lnf1ParamHandle>,
     lnf1_page: Lnf1Page,
     /// Parameter stores and panel state of PNO-1 / EPN-1 / SYN-1 / FM-1, by track.
-    native_handles: HashMap<u64, daw_engine::NativeParamHandle>,
+    native_handles: HashMap<InstrumentKey, daw_engine::NativeParamHandle>,
     native_panels: HashMap<u64, NativePanelState>,
     /// DRUM RACK / SAMPLER sample buffers and their lock-free handles.
     native_samples: NativeSampleCache,
@@ -255,9 +268,9 @@ pub struct Studio {
     factory: FactoryUi,
     /// Loaded MULTI-SAMPLER instruments, by SFZ reference.
     multi_samples: MultiSampleCache,
-    multi_handles: HashMap<u64, MultiSamplerHandle>,
-    drum_rack_handles: HashMap<u64, DrumRackHandle>,
-    sampler_handles: HashMap<u64, SamplerHandle>,
+    multi_handles: HashMap<InstrumentKey, MultiSamplerHandle>,
+    drum_rack_handles: HashMap<InstrumentKey, DrumRackHandle>,
+    sampler_handles: HashMap<InstrumentKey, SamplerHandle>,
     drum_ui: DrumRackUi,
     /// Step sequencer view state (studio_steps.rs).
     step_ui: StepUi,
@@ -292,17 +305,20 @@ pub struct Studio {
     scale_lock: bool,
     piano_grid: PianoGrid,
     piano_note_length: PianoGrid,
-    piano_selected: Option<usize>,
-    piano_scroll_clip: Option<u64>,
-    piano_resize_note: Option<usize>,
-    /// Notes selected in the piano roll (indices into the clip's notes);
-    /// `piano_selected` is the focused one.
-    piano_selection: BTreeSet<usize>,
-    piano_selection_clip: Option<u64>,
-    /// Rubber-band selection start on the note grid.
+    piano_selected: Option<PianoNoteId>,
+    piano_scroll_clip: Option<BTreeSet<u64>>,
+    piano_note_drag: Option<PianoNoteDrag>,
+    piano_selection: BTreeSet<PianoNoteId>,
+    piano_selection_clips: BTreeSet<u64>,
     piano_rubber: Option<Pos2>,
-    /// Lane area under the grid: which lane, its height, the pencil toggle,
-    /// the gesture in progress (clip id + gesture) and the velocity tools.
+    piano_keyboard_focus: bool,
+    piano_quantize: PianoQuantizePrefs,
+    piano_tool_dialog: Option<(u64, PianoToolDialog)>,
+    piano_stamp: Option<PianoStamp>,
+    piano_note_names: bool,
+    piano_velocity_colors: bool,
+    piano_show_ghosts: bool,
+    piano_ghost_tracks: Option<BTreeSet<u64>>,
     piano_lane: PianoLane,
     piano_lane_height: f32,
     piano_lane_draw: bool,
@@ -358,6 +374,7 @@ pub struct Studio {
     detail_rect: Rect,
     /// Track move or rubber band in progress on the Arrangement.
     arrange_gesture: Option<ArrangeGesture>,
+    folded_arrangement_groups: HashSet<u64>,
     clip_drag_preview: Option<(u64, f32)>,
     clip_drag_origin_x: Option<f32>,
     clip_resize_drag: Option<ClipTrimEdge>,
@@ -548,6 +565,7 @@ impl Studio {
 
     fn with_sample_rate(sample_rate: u32) -> Self {
         let settings = AppSettings::load(default_config_dir());
+        let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
         let mut project = Project::new("Untitled Session", Tempo::default());
         project.global_scale = Some(ScaleDefinition::new(PitchClass::C, ScaleMode::Major));
         let mut track = Track::new(1, "Demo Sine Synth", TrackKind::Midi);
@@ -672,11 +690,14 @@ impl Studio {
             fx_rebuild_pending: false,
             master_focus: None,
             live_routes: Vec::new(),
+            offline_routes: Vec::new(),
             effect_params: HashMap::new(),
             graph_compiles: 0,
             live_plugin_errors: HashMap::new(),
             live_plugin_runtimes: HashMap::new(),
             live_clap_controls: HashMap::new(),
+            pending_live_adoptions: Vec::new(),
+            planned_live_adoptions: Vec::new(),
             hover_help: HoverHelp::default(),
             top_bar_left_end: 0.0,
             top_bar_scope_rect: Rect::NOTHING,
@@ -752,10 +773,18 @@ impl Studio {
             piano_note_length: PianoGrid::Quarter,
             piano_selected: None,
             piano_scroll_clip: None,
-            piano_resize_note: None,
+            piano_note_drag: None,
             piano_selection: BTreeSet::new(),
-            piano_selection_clip: None,
+            piano_selection_clips: BTreeSet::new(),
             piano_rubber: None,
+            piano_keyboard_focus: false,
+            piano_quantize,
+            piano_tool_dialog: None,
+            piano_stamp: None,
+            piano_note_names: false,
+            piano_velocity_colors: false,
+            piano_show_ghosts: false,
+            piano_ghost_tracks: None,
             piano_lane: PianoLane::Velocity,
             piano_lane_height: LANE_HEIGHT_DEFAULT,
             piano_lane_draw: false,
@@ -803,6 +832,7 @@ impl Studio {
             pending_audio_scroll: None,
             detail_rect: Rect::NOTHING,
             arrange_gesture: None,
+            folded_arrangement_groups: HashSet::new(),
             clip_drag_preview: None,
             clip_drag_origin_x: None,
             clip_resize_drag: None,
@@ -975,6 +1005,7 @@ impl Studio {
                 source: path.clone(),
                 warped: false,
                 source_offset_frames: 0,
+                placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0,
@@ -1138,10 +1169,25 @@ impl Studio {
             .ok_or("Live CLAP audio bus ID out of range".into())
     }
 
+    fn audio_uses_insert_bus(track: &Track) -> bool {
+        track.live_inserts.iter().any(|insert| insert.enabled)
+    }
+
+    fn tap_input_node(id: u64) -> Result<u32, String> {
+        u32::try_from(id)
+            .ok()
+            .and_then(|id| id.checked_add(TRACK_TAP_OFFSET))
+            .filter(|&id| id < SESSION_MIDI_OFFSET)
+            .ok_or("Track tap ID out of range".into())
+    }
+
     /// Graph nodes that carry a track's fader gain and pan in the given view.
     fn track_mix_nodes(track: &Track, session: bool) -> Vec<u32> {
         let mut nodes = Vec::new();
         match track.kind {
+            TrackKind::Audio if Self::audio_uses_insert_bus(track) => {
+                nodes.extend(Self::live_audio_bus_node(track.id).ok())
+            }
             TrackKind::Audio => nodes.extend(Self::track_audio_node(track.id).ok()),
             TrackKind::Midi => {
                 if session && !track.session_slots.is_empty() {
@@ -1171,10 +1217,13 @@ impl Studio {
     /// Fader gain of an armed, audible audio track's input monitor; silent
     /// when disarmed. Monitoring never needs a setting: arm means listen.
     fn monitor_gain(&self, track: &Track) -> f32 {
-        if track.kind == TrackKind::Audio && track.armed && self.project.track_audible(track) {
-            track.volume
+        if !track.armed || track.input_tap == Some(AudioInputTap::Master) {
+            return 0.0;
+        }
+        if Self::audio_uses_insert_bus(track) {
+            1.0
         } else {
-            0.0
+            self.project.source_gain(track)
         }
     }
 
@@ -1186,28 +1235,43 @@ impl Studio {
             .ok_or("Audio clip ID out of range".into())
     }
 
-    fn compiled_graph(&mut self) -> Result<daw_engine::AudioGraph, String> {
-        self.compiled_graph_with_plugins(PluginGraphMode::Realtime)
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     fn compiled_graph_with_live(
         &mut self,
         enable_live: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
-        self.compiled_graph_with_plugins(if enable_live {
-            PluginGraphMode::Realtime
-        } else {
-            PluginGraphMode::Disabled
-        })
+        self.compiled_graph_with_plugins(
+            if enable_live {
+                PluginGraphMode::Realtime
+            } else {
+                PluginGraphMode::Disabled
+            },
+            false,
+        )
     }
 
+    fn compiled_graph(&mut self) -> Result<daw_engine::AudioGraph, String> {
+        self.compiled_graph_with_plugins(PluginGraphMode::Realtime, false)
+    }
+
+    /// `allow_adoption` plans worker adoption for unchanged inserts; it must
+    /// only be set when the compiled graph will be swapped in live, because
+    /// adoption moves the running effect at the swap itself.
     fn compiled_graph_with_plugins(
         &mut self,
         plugin_mode: PluginGraphMode,
+        allow_adoption: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
         let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
+        let adopt = allow_adoption && enable_live;
+        // Offline nodes for a track share a graph-private parameter bank.
+        // They must never publish into the live UI/audio handles.
+        let mut offline_lnf1_handles = HashMap::new();
+        let mut offline_native_handles = HashMap::new();
+        let mut offline_drum_handles = HashMap::new();
+        let mut offline_sampler_handles = HashMap::new();
+        let mut offline_multi_handles = HashMap::new();
         self.graph_compiles += 1;
         // Pasted or hand-built inserts may lack a unique id; live parameters
         // are addressed by it.
@@ -1215,17 +1279,30 @@ impl Studio {
         // Plug-in automation lanes address inserts by uid.
         self.project.ensure_insert_uids();
         self.project.keep_returns_last();
+        self.project.validate_input_taps().map_err(str::to_owned)?;
         if enable_live {
             self.prune_effect_params();
+            self.prune_instrument_handles();
         }
+        self.planned_live_adoptions.clear();
+        // Parameters moved since the last capture live only in the running
+        // workers; keep them in the project before those are replaced.
         if enable_plugins {
-            // Parameters moved since the last capture live only in the running
-            // workers; keep them in the project before those are replaced.
             self.capture_moved_plugin_states();
-            // Graph rebuild replaces every worker; old control handles would
-            // address dead children and must not be reused for state capture.
+        }
+        // Ownership of the running workers moves into this compile: an
+        // unchanged insert re-registers its worker (adoption), the rest
+        // retire with the graphs they belong to. Offline exports always
+        // spawn their own isolated set.
+        let mut previous_runtimes = HashMap::new();
+        if enable_plugins {
             self.live_plugin_errors.clear();
-            self.live_plugin_runtimes.clear();
+            if plugin_mode == PluginGraphMode::Realtime {
+                previous_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
+                self.live_plugin_runtimes = HashMap::new();
+            } else {
+                self.live_plugin_runtimes.clear();
+            }
             self.live_clap_controls.clear();
         }
         if enable_live {
@@ -1287,7 +1364,6 @@ impl Studio {
         };
         builder.add_node(click);
         let mut routes = vec![(METRONOME_ID, MASTER_ID)];
-        let mut live_buses = HashMap::<u64, u32>::new();
         // Nodes carrying each track's effect rack: sidechain sources and targets.
         let mut key_nodes = HashMap::<u64, Vec<u32>>::new();
         // Post-fader endpoints for each channel. Audio tracks may have two
@@ -1297,7 +1373,7 @@ impl Studio {
         // In project order: route order decides the graph's node order.
         let mut return_nodes = Vec::<(u64, u32)>::new();
         // Group buses and return channels compile alike: a bus node with the
-        // channel's effects and plug-ins, routed to the master.
+        // channel's effects and plug-ins, routed to a parent bus or master.
         for group in self
             .project
             .tracks
@@ -1310,12 +1386,7 @@ impl Studio {
                 Self::group_node(group.id)?
             };
             let mut bus = NodeSpec::returns(node_id);
-            let audible = if group.kind == TrackKind::Return {
-                self.project.track_audible(group)
-            } else {
-                !group.muted
-            };
-            bus.gain = if audible { group.volume } else { 0.0 };
+            bus.gain = self.project.source_gain(group);
             bus.pan = group.pan;
             bus.effects = effect_rack(
                 &mut self.effect_params,
@@ -1334,7 +1405,16 @@ impl Studio {
                     let prepared = if plugin_mode == PluginGraphMode::Offline {
                         prepare_offline_plugin(insert, self.sample_rate, false)
                     } else {
-                        prepare_live_clap(insert, self.sample_rate)
+                        Self::prepare_live_insert(
+                            &mut previous_runtimes,
+                            insert,
+                            group.id,
+                            index,
+                            node_id,
+                            false,
+                            self.sample_rate,
+                            adopt,
+                        )
                     };
                     match prepared {
                         Ok((effect, control, runtime)) => {
@@ -1345,7 +1425,6 @@ impl Studio {
                                 &mut self.live_clap_controls,
                                 group.id,
                                 index,
-                                control,
                                 runtime,
                                 true,
                             );
@@ -1372,7 +1451,13 @@ impl Studio {
             } else {
                 send_nodes.insert(group.id, vec![node_id]);
             }
-            routes.push((node_id, MASTER_ID));
+            let destination = self
+                .project
+                .group_of(group)
+                .map(|parent| Self::group_node(parent.id))
+                .transpose()?
+                .unwrap_or(MASTER_ID);
+            routes.push((node_id, destination));
         }
         for (lane, track) in self.project.tracks.iter().enumerate() {
             let destination = self
@@ -1438,7 +1523,16 @@ impl Studio {
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
                                 prepare_offline_plugin(insert, self.sample_rate, true)
                             } else {
-                                prepare_live_instrument(insert, self.sample_rate)
+                                Self::prepare_live_insert(
+                                    &mut previous_runtimes,
+                                    insert,
+                                    track.id,
+                                    0,
+                                    id,
+                                    true,
+                                    self.sample_rate,
+                                    adopt,
+                                )
                             };
                             match prepared {
                                 Ok((instrument, control, runtime)) => {
@@ -1455,11 +1549,11 @@ impl Studio {
                                         &mut self.live_clap_controls,
                                         track.id,
                                         0,
-                                        control,
                                         runtime,
                                         primary,
                                     );
-                                    spec.effects.add_live(instrument);
+                                    spec.effects
+                                        .set_input_instrument(instrument, spec.latency_samples);
                                 }
                                 Err(err) => {
                                     if plugin_mode == PluginGraphMode::Offline {
@@ -1482,7 +1576,16 @@ impl Studio {
                                 let prepared = if plugin_mode == PluginGraphMode::Offline {
                                     prepare_offline_plugin(insert, self.sample_rate, false)
                                 } else {
-                                    prepare_live_clap(insert, self.sample_rate)
+                                    Self::prepare_live_insert(
+                                        &mut previous_runtimes,
+                                        insert,
+                                        track.id,
+                                        index,
+                                        id,
+                                        false,
+                                        self.sample_rate,
+                                        adopt,
+                                    )
                                 };
                                 match prepared {
                                     Ok((effect, control, runtime)) => {
@@ -1493,7 +1596,6 @@ impl Studio {
                                             &mut self.live_clap_controls,
                                             track.id,
                                             index,
-                                            control,
                                             runtime,
                                             primary,
                                         );
@@ -1523,15 +1625,35 @@ impl Studio {
                                 sample_rate: self.sample_rate,
                                 soundfonts: &self.soundfonts,
                                 instrument_tones: &self.instrument_tones,
-                                lnf1_handles: &mut self.lnf1_handles,
-                                native_handles: &mut self.native_handles,
+                                lnf1_handles: if enable_live {
+                                    &mut self.lnf1_handles
+                                } else {
+                                    &mut offline_lnf1_handles
+                                },
+                                native_handles: if enable_live {
+                                    &mut self.native_handles
+                                } else {
+                                    &mut offline_native_handles
+                                },
                                 soundfont_handles: &mut self.soundfont_handles,
                                 soundfont_error: &mut self.soundfont_error,
                                 native_samples: &mut self.native_samples,
                                 multi_samples: &mut self.multi_samples,
-                                multi_handles: &mut self.multi_handles,
-                                drum_rack_handles: &mut self.drum_rack_handles,
-                                sampler_handles: &mut self.sampler_handles,
+                                multi_handles: if enable_live {
+                                    &mut self.multi_handles
+                                } else {
+                                    &mut offline_multi_handles
+                                },
+                                drum_rack_handles: if enable_live {
+                                    &mut self.drum_rack_handles
+                                } else {
+                                    &mut offline_drum_handles
+                                },
+                                sampler_handles: if enable_live {
+                                    &mut self.sampler_handles
+                                } else {
+                                    &mut offline_sampler_handles
+                                },
                             })
                             .build(
                                 track.id,
@@ -1558,22 +1680,37 @@ impl Studio {
                     }
                 }
                 TrackKind::Audio => {
-                    // One isolated CLAP worker per audio TRACK, not per clip.
-                    // Existing individual clip DSP/gain feeds the shared bus.
+                    // The shared audio-insert bus owns the channel fader.
+                    // Both clips and input monitoring feed the same inserts.
                     let mut audio_destination = destination;
                     let mut post_fader_bus = None;
-                    if enable_plugins && track.live_inserts.iter().any(|insert| insert.enabled) {
+                    if Self::audio_uses_insert_bus(track) {
                         let node_id = Self::live_audio_bus_node(track.id)?;
                         let mut bus = NodeSpec::returns(node_id);
-                        let mut loaded = false;
-                        for (index, insert) in track.live_inserts.iter().enumerate() {
+                        bus.gain = self.project.source_gain(track);
+                        bus.pan = track.pan;
+                        for (index, insert) in track
+                            .live_inserts
+                            .iter()
+                            .enumerate()
+                            .filter(|_| enable_plugins)
+                        {
                             if !insert.enabled {
                                 continue;
                             }
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
                                 prepare_offline_plugin(insert, self.sample_rate, false)
                             } else {
-                                prepare_live_clap(insert, self.sample_rate)
+                                Self::prepare_live_insert(
+                                    &mut previous_runtimes,
+                                    insert,
+                                    track.id,
+                                    index,
+                                    node_id,
+                                    false,
+                                    self.sample_rate,
+                                    adopt,
+                                )
                             };
                             match prepared {
                                 Ok((effect, control, runtime)) => {
@@ -1584,12 +1721,10 @@ impl Studio {
                                         &mut self.live_clap_controls,
                                         track.id,
                                         index,
-                                        control,
                                         runtime,
                                         true,
                                     );
                                     bus.effects.add_live(effect);
-                                    loaded = true;
                                 }
                                 Err(err) => {
                                     if plugin_mode == PluginGraphMode::Offline {
@@ -1603,33 +1738,36 @@ impl Studio {
                                 }
                             }
                         }
-                        if loaded {
-                            builder.add_node(bus);
-                            routes.push((node_id, destination));
-                            live_buses.insert(track.id, node_id);
-                            audio_destination = node_id;
-                            post_fader_bus = Some(node_id);
-                            send_nodes.insert(track.id, vec![node_id]);
-                        }
+                        builder.add_node(bus);
+                        routes.push((node_id, destination));
+                        audio_destination = node_id;
+                        post_fader_bus = Some(node_id);
+                        send_nodes.insert(track.id, vec![node_id]);
                     }
                     // Input monitoring: always present, gated by arm. The
                     // node runs the track's own effects, fader, pan and group,
                     // so an armed track is heard exactly like its clips.
-                    let monitor = Arc::clone(
-                        self.track_monitors
-                            .entry(track.id)
-                            .or_insert_with(|| Arc::new(RecordingMonitor::new())),
-                    );
                     let monitor_id = Self::monitor_node(track.id)?;
-                    let mut node = NodeSpec::audio(
-                        monitor_id,
-                        Source::LiveInput {
-                            cursor: monitor.next_index(),
-                            monitor,
-                        },
-                    );
+                    let mut node = if track.input_tap.is_some() {
+                        NodeSpec::returns(monitor_id)
+                    } else {
+                        let monitor = Arc::clone(
+                            self.track_monitors
+                                .entry(track.id)
+                                .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+                        );
+                        NodeSpec::audio(
+                            monitor_id,
+                            Source::LiveInput {
+                                cursor: monitor.next_index(),
+                                monitor,
+                            },
+                        )
+                    };
                     node.gain = self.monitor_gain(track);
-                    node.pan = track.pan;
+                    if post_fader_bus.is_none() {
+                        node.pan = track.pan;
+                    }
                     node.effects = effect_rack(
                         &mut self.effect_params,
                         enable_live,
@@ -1662,7 +1800,11 @@ impl Studio {
                                 .project
                                 .tempo_map
                                 .sample_frame_at(clip.start, self.sample_rate)
-                                .map_err(|e| e.to_string())?;
+                                .map_err(|e| e.to_string())?
+                                .saturating_add_signed(audio_placement_offset_frames(
+                                    audio,
+                                    self.sample_rate,
+                                ));
                             lane.push(daw_engine::LaneClip {
                                 frames: Arc::clone(&prepared.samples),
                                 start_frame,
@@ -1686,8 +1828,10 @@ impl Studio {
                         }
                         let id = Self::track_audio_node(track.id)?;
                         let mut spec = NodeSpec::audio(id, Source::clip_lane(lane));
-                        spec.gain = self.project.source_gain(track);
-                        spec.pan = track.pan;
+                        if post_fader_bus.is_none() {
+                            spec.gain = self.project.source_gain(track);
+                            spec.pan = track.pan;
+                        }
                         spec.effects = effect_rack(
                             &mut self.effect_params,
                             enable_live,
@@ -1741,7 +1885,10 @@ impl Studio {
                     }
                     let id = Self::track_audio_node(track.id)?;
                     let mut spec = NodeSpec::audio(id, Source::Silence);
-                    spec.gain = self.project.source_gain(track);
+                    if post_fader_bus.is_none() {
+                        spec.gain = self.project.source_gain(track);
+                        spec.pan = track.pan;
+                    }
                     spec.session = Some(Self::session_lane(
                         &mut self.session_meters,
                         self.session_active
@@ -1751,7 +1898,6 @@ impl Studio {
                         lane,
                         voices,
                     ));
-                    spec.pan = track.pan;
                     spec.effects = effect_rack(
                         &mut self.effect_params,
                         enable_live,
@@ -1770,6 +1916,51 @@ impl Studio {
                 TrackKind::Group | TrackKind::Return | TrackKind::Master => {}
             }
         }
+        for track in &self.project.tracks {
+            let Some(AudioInputTap::Track { track_id, stage }) = track.input_tap else {
+                continue;
+            };
+            let tap_node = Self::tap_input_node(track.id)?;
+            builder.add_node(NodeSpec::returns(tap_node));
+            let Some(source) = self
+                .project
+                .tracks
+                .iter()
+                .find(|source| source.id == track_id)
+            else {
+                continue; // An unresolved saved source stays silent.
+            };
+            let monitor = Self::monitor_node(track.id)?;
+            builder.route(tap_node, monitor, 1.0);
+            let mixed = stage == TrackTapStage::PostMixer
+                || (stage == TrackTapStage::PostFx
+                    && source.kind == TrackKind::Audio
+                    && Self::audio_uses_insert_bus(source));
+            let nodes = if mixed && source.kind != TrackKind::Return {
+                &send_nodes
+            } else {
+                &key_nodes
+            };
+            let inactive_monitor = (source.kind == TrackKind::Audio && !source.armed)
+                .then(|| Self::monitor_node(source.id))
+                .transpose()?;
+            for &node in nodes.get(&source.id).into_iter().flatten() {
+                if Some(node) == inactive_monitor {
+                    continue;
+                }
+                match stage {
+                    TrackTapStage::PreFx => {
+                        builder.route_pre_fx(node, tap_node);
+                    }
+                    TrackTapStage::PostFx => {
+                        builder.route_pre_fader(node, tap_node, 1.0);
+                    }
+                    TrackTapStage::PostMixer => {
+                        builder.route(node, tap_node, 1.0);
+                    }
+                }
+            }
+        }
         // Every channel that can send gets a route to every return, silent
         // until its send knob is turned, so knob moves never recompile
         // (SetRouteGain ramps them). A pre-fader send taps the post-effects,
@@ -1784,7 +1975,9 @@ impl Studio {
                     .sends
                     .iter()
                     .any(|send| send.return_id == return_id && send.pre_fader);
-                let sources = if pre_fader {
+                let sources = if pre_fader
+                    && !(track.kind == TrackKind::Audio && Self::audio_uses_insert_bus(track))
+                {
                     key_nodes.get(&track.id)
                 } else {
                     send_nodes.get(&track.id)
@@ -1796,6 +1989,8 @@ impl Studio {
                         to: destination,
                         send: Some((track.id, return_id)),
                         gain,
+                        pre_fader,
+                        automation_audible: None,
                     });
                     if pre_fader {
                         builder.route_pre_fader(source, destination, gain);
@@ -1830,17 +2025,31 @@ impl Studio {
                     to,
                     send: None,
                     gain,
+                    pre_fader: false,
+                    automation_audible: None,
                 });
             }
             builder.route(from, to, gain);
         }
+        add_sidechain_routes(&mut builder, &self.project, &key_nodes);
+        let mut graph = builder
+            .build()
+            .map_err(|err| format!("Cannot compile audio graph: {err:?}"))?;
+        if self.view == View::Arrangement {
+            for route in &mut live_routes {
+                if route.send_lane(&self.project).is_some() {
+                    let audible = route.send_audible(&self.project);
+                    graph.gate_route(route.from, route.to, audible);
+                    route.automation_audible = Some(audible);
+                }
+            }
+        }
         if enable_live {
             self.live_routes = live_routes;
+        } else {
+            self.offline_routes = live_routes;
         }
-        add_sidechain_routes(&mut builder, &self.project, &key_nodes);
-        builder
-            .build()
-            .map_err(|err| format!("Cannot compile audio graph: {err:?}"))
+        Ok(graph)
     }
 
     fn compiled_midi_events(&self) -> Vec<(u64, EngineCommand)> {
@@ -1946,6 +2155,14 @@ impl Studio {
     }
 
     fn start_playback_with_sources(&mut self, select_first_scene: bool) {
+        self.start_playback_with_capture(select_first_scene, None);
+    }
+
+    fn start_playback_with_capture(
+        &mut self,
+        select_first_scene: bool,
+        capture: Option<TrackCapture>,
+    ) {
         self.live_swap_pending = false;
         self.playback_view = self.view;
         self.midi_reset_routing();
@@ -1954,7 +2171,7 @@ impl Studio {
         // microphone. If the input was switched between 44.1/48 kHz while
         // Rusty was open, recompile and resample all cached media at the new
         // rate before starting the next playback stream.
-        if self.follows_stream_rate() && self.recorder.is_none() {
+        if capture.is_none() && self.follows_stream_rate() && self.recorder.is_none() {
             let rate = self.play_sample_rate();
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);
@@ -2008,6 +2225,13 @@ impl Studio {
             let _ = driver.controller().immediate(EngineCommand::Seek {
                 project_frame: self.playhead_frame,
             });
+        }
+        if let Some(capture) = capture
+            && driver.controller().start_track_capture(capture).is_err()
+        {
+            self.error = Some("The audio engine already has a queued take".into());
+            self.playing = false;
+            return;
         }
         let _ = driver.controller().immediate(EngineCommand::Play);
         self.watchdog_last_callbacks = driver.telemetry().callbacks.load(Ordering::Relaxed);
@@ -2124,11 +2348,7 @@ impl Studio {
                 .iter()
                 .filter(|t| matches!(t.kind, TrackKind::Group | TrackKind::Return))
             {
-                let audible = if group.kind == TrackKind::Return {
-                    self.project.track_audible(group)
-                } else {
-                    !group.muted
-                };
+                let audible = self.project.track_audible(group);
                 if let Ok(node) = Self::group_node(group.id) {
                     // A playing automation lane owns the parameter it drives.
                     let volume = automation
@@ -2171,8 +2391,25 @@ impl Studio {
                 let monitor = (track.kind == TrackKind::Audio)
                     .then(|| Self::monitor_node(track.id).ok())
                     .flatten()
-                    .map(|node| (node, if track.armed { gain } else { 0.0 }));
-                for (node, target_gain) in ids.into_iter().map(|node| (node, gain)).chain(monitor) {
+                    .map(|node| {
+                        let monitor_gain =
+                            if !track.armed || track.input_tap == Some(AudioInputTap::Master) {
+                                0.0
+                            } else if Self::audio_uses_insert_bus(track) {
+                                1.0
+                            } else {
+                                gain
+                            };
+                        let monitor_pan = if Self::audio_uses_insert_bus(track) {
+                            0.0
+                        } else {
+                            pan
+                        };
+                        (node, monitor_gain, monitor_pan)
+                    });
+                for (node, target_gain, pan) in
+                    ids.into_iter().map(|node| (node, gain, pan)).chain(monitor)
+                {
                     let _ = driver.controller().immediate(EngineCommand::RampGain {
                         node,
                         target_gain,
@@ -2192,21 +2429,85 @@ impl Studio {
     /// Ask each running isolated worker for its opaque native state and store
     /// a validated, size-limited blob in the project. Failure keeps the last
     /// known-good state (or none) and never removes clips or devices.
+    /// A swap carrying planned worker adoptions has landed. An adopted
+    /// worker's bridge stays alive; a bridge that just died means the engine
+    /// could not adopt it (the old graph was already gone, for example after
+    /// a failed swap) — schedule one rebuild so the insert respawns instead
+    /// of staying dry until the next edit.
+    fn verify_live_adoptions(&mut self) {
+        let pending = std::mem::take(&mut self.pending_live_adoptions);
+        let mut lost: Vec<(u64, u64)> = Vec::new();
+        for key in pending {
+            match self.live_plugin_runtimes.get(&key) {
+                Some(runtime) if !runtime.bridge.is_finished() => {}
+                Some(runtime) => lost.push((key, runtime.track)),
+                None => {}
+            }
+        }
+        if lost.is_empty() {
+            return;
+        }
+        for (key, track) in &lost {
+            self.live_plugin_runtimes.remove(key);
+            self.live_plugin_errors
+                .entry(*track)
+                .or_insert_with(|| "Lost the running plug-in worker during the edit".into());
+        }
+        self.fx_rebuild_pending = true;
+    }
+
+    /// Track one running live worker by its adoption key and record which
+    /// key serves the insert slot for state capture (`keep_control`).
     fn register_live_insert(
-        runtimes: &mut HashMap<u64, Vec<LivePluginRuntime>>,
-        controls: &mut HashMap<(u64, usize), (LivePluginControl, usize)>,
+        runtimes: &mut HashMap<u64, LivePluginRuntime>,
+        controls: &mut HashMap<(u64, usize), u64>,
         track: u64,
         index: usize,
-        control: LivePluginControl,
-        runtime: LivePluginRuntime,
+        mut runtime: LivePluginRuntime,
         keep_control: bool,
     ) {
-        let list = runtimes.entry(track).or_default();
-        let slot = list.len();
-        list.push(runtime);
+        runtime.track = track;
+        runtime.slot = index;
+        let key = runtime.adoption_key;
+        runtimes.insert(key, runtime);
         if keep_control {
-            controls.insert((track, index), (control, slot));
+            controls.insert((track, index), key);
         }
+    }
+
+    /// Prepare the realtime effect for one insert, adopting the still-running
+    /// worker of an unchanged insert instead of respawning it. `previous`
+    /// holds the last compile's runtimes; an adopted entry moves out of it
+    /// and the caller re-registers it. With `adopt`, the returned effect is a
+    /// placeholder stamped with the adoption key; the live swap moves the
+    /// running effect into the new graph. Control thread only.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_live_insert(
+        previous: &mut HashMap<u64, LivePluginRuntime>,
+        insert: &ClapLiveInsert,
+        track: u64,
+        index: usize,
+        node_id: u32,
+        instrument: bool,
+        rate: u32,
+        adopt: bool,
+    ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
+        let key = live_adoption_key(insert, track, index, node_id, rate);
+        if adopt
+            && let Some(runtime) = previous.remove(&key)
+            && !runtime.bridge.is_finished()
+        {
+            let control = runtime.control.clone();
+            return Ok((live_adoption_placeholder(key), control, runtime));
+        }
+        let (mut effect, control, mut runtime) = if instrument {
+            prepare_live_instrument(insert, rate)
+        } else {
+            prepare_live_clap(insert, rate)
+        }?;
+        effect.set_runtime_key(key);
+        runtime.adoption_key = key;
+        Ok((effect, control, runtime))
     }
 
     fn capture_live_plugin_states(&mut self, track_filter: Option<u64>) {
@@ -2224,14 +2525,10 @@ impl Studio {
                 if !insert.enabled {
                     continue;
                 }
-                let Some((control, slot)) = self.live_clap_controls.get(&(track.id, index)) else {
+                let Some(key) = self.live_clap_controls.get(&(track.id, index)) else {
                     continue;
                 };
-                let Some(runtime) = self
-                    .live_plugin_runtimes
-                    .get(&track.id)
-                    .and_then(|runtimes| runtimes.get(*slot))
-                else {
+                let Some(runtime) = self.live_plugin_runtimes.get(key) else {
                     continue;
                 };
                 if runtime.bridge.is_finished() {
@@ -2241,6 +2538,7 @@ impl Studio {
                     ));
                     continue;
                 }
+                let control = &runtime.control;
                 let format = if insert.bundle.extension().is_some_and(|ext| ext == "vst3") {
                     daw_core::plugin_state::FORMAT_VST3
                 } else {
@@ -2400,11 +2698,15 @@ impl Studio {
         self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
+        self.folded_arrangement_groups.clear();
         self.instrument_tones.clear();
+        self.clear_instrument_handles();
         self.load_project_soundfonts();
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
         self.live_clap_controls.clear();
+        self.pending_live_adoptions.clear();
+        self.planned_live_adoptions.clear();
         self.media = media;
         self.media_other_rate = None;
         self.session_active.clear();
@@ -2569,7 +2871,7 @@ impl Studio {
                 ));
                 match selection {
                     Some((track_id, _, clip)) if matches!(clip.kind, ClipKind::Midi(_)) => {
-                        if self.clip_shows_steps(&clip) {
+                        if self.clip_shows_steps(&clip) && !self.piano_multi_clip() {
                             self.step_editor(ui, track_id, &clip);
                         } else {
                             self.piano_editor(ui, &clip);
@@ -2683,9 +2985,11 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::F),
             )
         });
+        let piano_shortcut = self.handle_piano_shortcut(ctx);
+        let tool_modal = self.piano_tool_dialog.is_some();
         let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
-        if !ctx.wants_keyboard_input() && (command_z || command_y) {
+        if !tool_modal && !ctx.wants_keyboard_input() && (command_z || command_y) {
             let redo = (command_z && shortcuts.2) || command_y;
             self.history_step(redo);
         }
@@ -2716,7 +3020,7 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::R),
             )
         });
-        if !ctx.wants_keyboard_input() {
+        if !piano_shortcut && !tool_modal && !ctx.wants_keyboard_input() {
             let (
                 command,
                 shift,
@@ -2756,14 +3060,7 @@ impl eframe::App for Studio {
                     self.reset_zoom(self.zoom_target_at(pointer));
                 }
             } else {
-                // The piano roll handles Delete for a selected MIDI note.
-                // Never also delete its parent clip in the arrangement.
-                let piano_note_target = self.detail == Detail::Clip
-                    && self.piano_selected.is_some()
-                    && self
-                        .selected_clip_pair()
-                        .is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)));
-                if key_delete && !piano_note_target {
+                if key_delete {
                     self.delete_selected_clip();
                 }
                 if key_s && self.view == View::Arrangement {
@@ -2823,7 +3120,7 @@ impl eframe::App for Studio {
         if shortcuts.3 && shortcuts.6 {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("source_search")));
         }
-        if shortcuts.1 && !ctx.wants_keyboard_input() {
+        if !tool_modal && shortcuts.1 && !ctx.wants_keyboard_input() {
             if shortcuts.2 {
                 self.detail = match self.detail {
                     Detail::Clip => Detail::Channel,
@@ -2839,7 +3136,7 @@ impl eframe::App for Studio {
                 self.change_view(next);
             }
         }
-        if shortcuts.0 && !ctx.wants_keyboard_input() {
+        if !tool_modal && shortcuts.0 && !ctx.wants_keyboard_input() {
             if self.playing {
                 self.stop_playback();
             } else {
@@ -2915,6 +3212,7 @@ impl eframe::App for Studio {
 
         if self.playing {
             let mut stalled = false;
+            let mut verify_adoptions = false;
             if let Some(driver) = &self.driver {
                 let telemetry = driver.telemetry();
                 let callbacks = telemetry.callbacks.load(Ordering::Relaxed);
@@ -2936,6 +3234,7 @@ impl eframe::App for Studio {
                     let frame = telemetry.live_swap_frame.load(Ordering::Relaxed);
                     self.play_project_start = frame;
                     self.display_loop = self.playback_loop_frames();
+                    verify_adoptions = true;
                 }
                 if self.playback_view != View::Arrangement || seek_rendered {
                     self.pending_arrangement_seek = None;
@@ -2962,6 +3261,9 @@ impl eframe::App for Studio {
                         );
                     }
                 }
+            }
+            if verify_adoptions {
+                self.verify_live_adoptions();
             }
             if stalled && self.recorder.is_some() {
                 // The playback clock is part of the take alignment contract.
@@ -3016,6 +3318,7 @@ impl eframe::App for Studio {
         self.draw_delete_window(ctx);
         self.draw_clip_delete_window(ctx);
         self.draw_slice_dialog(ctx);
+        self.draw_piano_tool_dialog(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             help_region(
                 ui,
@@ -3110,6 +3413,7 @@ impl eframe::App for Studio {
             self.clip_resize_drag = None;
             self.piano_lane_gesture = None;
             self.piano_rubber = None;
+            self.piano_note_drag = None;
         }
     }
 }
@@ -3183,6 +3487,7 @@ include!("studio_persistence.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");
 include!("studio_piano.rs");
+include!("studio_piano_tools.rs");
 include!("studio_midi_lanes.rs");
 include!("studio_midi_files.rs");
 include!("studio_session.rs");

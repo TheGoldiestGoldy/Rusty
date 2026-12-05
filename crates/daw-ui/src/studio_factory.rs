@@ -855,7 +855,6 @@ impl Studio {
                 insert.enabled = false;
             }
         }
-        self.multi_handles.remove(&track_id);
         self.selected_track = Some(track_id);
         self.detail = Detail::Channel;
         self.dirty = true;
@@ -877,7 +876,6 @@ impl Studio {
             }
             track.name = kit.name.clone();
         }
-        self.drum_rack_handles.remove(&track_id);
         self.soundfont_rebuild_pending = true;
         self.status = format!("{} loaded in a DRUM RACK", kit.name);
     }
@@ -1369,7 +1367,8 @@ the people named, each under its own licence. Rusty does not put any licence on 
             .and_then(|t| t.instrument.as_ref()).and_then(|i| i.multisampler.clone()) else { return };
         let mut edited = state.clone();
         let status = state.sfz.as_ref().map(|sfz| self.multi_samples.status(sfz));
-        let voices = self.multi_handles.get(&track_id)
+        let handle = self.instrument_key(track_id).and_then(|key| self.multi_handles.get(&key));
+        let voices = handle
             .map_or(0, |h| h.active_voices.load(Ordering::Relaxed));
         if voices > 0 || matches!(status, Some(MultiStatus::Loading(..))) {
             ui.ctx().request_repaint_after(Duration::from_millis(60));
@@ -1428,7 +1427,7 @@ the people named, each under its own licence. Rusty does not put any licence on 
             }
         });
         if changed {
-            if let Some(handle) = self.multi_handles.get(&track_id) {
+            if let Some(handle) = handle {
                 handle.set(&edited);
             }
             if let Some(instrument) = self.project.track_mut(track_id).and_then(|t| t.instrument.as_mut()) {
@@ -1442,15 +1441,15 @@ the people named, each under its own licence. Rusty does not put any licence on 
 /// Build the MULTI-SAMPLER source for a graph node (studio_instrument_sources.rs).
 fn build_multisampler_source(
     cache: &mut MultiSampleCache,
-    handles: &mut HashMap<u64, MultiSamplerHandle>,
+    handles: &mut HashMap<InstrumentKey, MultiSamplerHandle>,
     sample_rate: u32,
-    track_id: u64,
+    key: InstrumentKey,
     state: &MultiSamplerState,
     wait: bool,
 ) -> Option<Source> {
     let set = cache.get(state.sfz.as_ref()?, wait)?;
     let handle = handles
-        .entry(track_id)
+        .entry(key)
         .or_insert_with(|| MultiSamplerShared::new(state))
         .clone();
     handle.set(state);

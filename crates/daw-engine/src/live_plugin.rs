@@ -293,6 +293,11 @@ pub struct LivePluginEffect {
     /// Identity of the insert this bridge runs (`ClapLiveInsert::uid`), so
     /// automation commands find it in the node's rack. 0 when unset.
     key: u64,
+    /// Stable running-worker identity the UI stamps before the graph is
+    /// built (`live_adoption_key`). A live swap adopts the old graph's
+    /// effect with the same non-zero key (`EffectRack::adopt_live_from`),
+    /// so its worker process and bridge survive the edit. 0 never adopts.
+    runtime_key: u64,
     ramps: [ParamRamp; MAX_PARAM_RAMPS],
     memory: [(u32, f64); PARAM_MEMORY],
     memory_len: usize,
@@ -397,6 +402,16 @@ impl LivePluginEffect {
 
     pub fn key(&self) -> u64 {
         self.key
+    }
+
+    /// Stamp the stable running-worker identity used for live-swap adoption.
+    /// Control thread, before the effect enters a graph.
+    pub fn set_runtime_key(&mut self, runtime_key: u64) {
+        self.runtime_key = runtime_key;
+    }
+
+    pub fn runtime_key(&self) -> u64 {
+        self.runtime_key
     }
 
     fn remember(&mut self, id: u32, value: f64) {
@@ -734,6 +749,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         pending_params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
         pending_param_count: 0,
         key: 0,
+        runtime_key: 0,
         ramps: [ParamRamp::default(); MAX_PARAM_RAMPS],
         memory: [(0, 0.0); PARAM_MEMORY],
         memory_len: 0,

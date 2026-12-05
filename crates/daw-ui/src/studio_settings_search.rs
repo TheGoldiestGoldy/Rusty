@@ -63,7 +63,11 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Up / Down", "Move selected clips between tracks."),
     ("Ctrl+Up / Ctrl+Down", "Repitch selected audio clips by a semitone (Shift: an octave)."),
     ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom in / out / reset in the editor under the pointer."),
-    ("Ctrl+A", "Select all visible notes while the pointer is over the piano roll."),
+    ("Piano Roll Q / D", "Open Quantize for the selection or active clip / duplicate selected notes after their span."),
+    ("Piano Roll Alt+arrows / Shift+Alt+arrows", "Move selected notes by one GRID step / one MIDI tick."),
+    ("Piano Roll Ctrl+arrows", "Move selected notes by an octave. Up or Right raises pitch."),
+    ("Piano Roll 1–9", "Set the selected notes to 10–90% of maximum MIDI velocity."),
+    ("Piano Roll Ctrl+A / Delete", "Select all visible editable notes / delete selected notes."),
     ("[ / ]", "Change the octave of the instrument rack's typing keyboard."),
     ("Escape", "Close the startup page or cancel an open editor dialog."),
 ];

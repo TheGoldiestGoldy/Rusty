@@ -25,11 +25,15 @@
         "crates/daw-engine/assets/mda/*.i16"
       ],
       "source_files": [
+        "crates/daw-core/src/native_params/dx10.rs",
+        "crates/daw-core/src/native_params/epiano.rs",
+        "crates/daw-core/src/native_params/jx10.rs",
+        "crates/daw-core/src/native_params/piano.rs",
+        "crates/daw-core/src/native_params/presets.rs",
         "crates/daw-engine/src/native/mda_dx10.rs",
         "crates/daw-engine/src/native/mda_epiano.rs",
         "crates/daw-engine/src/native/mda_jx10.rs",
-        "crates/daw-engine/src/native/mda_piano.rs",
-        "crates/daw-engine/src/native/presets.rs"
+        "crates/daw-engine/src/native/mda_piano.rs"
       ],
       "license_evidence": "crates/daw-engine/assets/mda/LICENSE.txt",
       "notes": "The two sample tables are lossless conversions of the upstream MIT C arrays; factory preset attribution is retained in source and THIRD_PARTY_NOTICES.md."

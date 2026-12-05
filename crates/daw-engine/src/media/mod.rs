@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Off-audio-thread identity and resident sample accounting foundations.
+//! Off-audio-thread identity, resident sample accounting, decoded cache and
+//! per-voice read-ahead transport.
 //!
 //! The media loader prepares resident or cached assets on the control thread.
-//! Graph integration and release of retired assets belong to the caller.
+//! The transport owns the single reader thread and each voice's lock-free
+//! ring. Graph integration and release of retired assets belong to the caller.
 
 mod cache;
 mod pcm;
 mod peaks;
+mod transport;
 
 pub use cache::{AudioAsset, MediaLoader, SampleWindow, StreamedAsset};
 pub use pcm::BlockingReader;
 pub use peaks::{Peak, PeakFile};
+pub use transport::{
+    Direction, FillReport, FrameStatus, MediaTransport, SeamReader, SeamStatus, VoiceControl,
+    VoiceProducer, VoiceReader,
+};
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;

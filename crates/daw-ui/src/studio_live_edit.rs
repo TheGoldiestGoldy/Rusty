@@ -37,7 +37,7 @@ impl Studio {
         }
         let visible = self.view;
         self.view = self.playback_view;
-        let compiled = self.compiled_graph();
+        let compiled = self.compiled_graph_with_plugins(PluginGraphMode::Realtime, true);
         let schedule = self.compiled_arrangement_schedule();
         self.view = visible;
         let Ok(mut graph) = compiled else {
@@ -60,6 +60,8 @@ impl Studio {
         self.pending_arrangement_seek = None;
         self.schedule = schedule;
         self.live_swap_pending = true;
+        // The swap was accepted: its adoption promises are now verifiable.
+        self.pending_live_adoptions = std::mem::take(&mut self.planned_live_adoptions);
         true
     }
 }

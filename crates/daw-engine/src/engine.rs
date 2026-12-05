@@ -18,6 +18,7 @@ use crate::live_midi::{
     LIVE_MIDI_CAPACITY, LiveClock, LiveClockSnapshot, LiveMidiSender, TimedLiveMidi, live_clock_ns,
 };
 use crate::sequencer::ArrangementSequencer;
+use crate::track_capture::TrackCapture;
 
 pub const COMMAND_RING_CAPACITY: usize = 1024;
 pub const MAX_PENDING_COMMANDS: usize = 1024;
@@ -55,6 +56,25 @@ pub enum EngineCommand {
         from: u32,
         to: u32,
         gain: f32,
+    },
+    /// Chase immediately (zero frames) or ramp a route for exactly this many samples.
+    AutomateRouteGain {
+        from: u32,
+        to: u32,
+        gain: f32,
+        frames: u32,
+    },
+    GateRoute {
+        from: u32,
+        to: u32,
+        audible: bool,
+    },
+    AutomateNativeEffect {
+        node: u32,
+        device: u64,
+        param: u16,
+        value: f32,
+        frames: u32,
     },
     NoteOn {
         node: u32,
@@ -141,7 +161,7 @@ pub struct NodePeaks(Box<[AtomicU64]>);
 
 impl NodePeaks {
     /// Graphs with more nodes than this meter only the first ones.
-    pub const CAPACITY: usize = 512;
+    pub const CAPACITY: usize = crate::graph::MAX_NODES;
     pub const EMPTY: u64 = u64::MAX;
 
     pub fn slots(&self) -> &[AtomicU64] {
@@ -334,6 +354,8 @@ pub struct Controller {
     retired: Consumer<Box<AudioGraph>>,
     sequencers: Producer<Box<ArrangementSequencer>>,
     retired_sequencers: Consumer<Box<ArrangementSequencer>>,
+    captures: Producer<TrackCapture>,
+    retired_captures: Consumer<TrackCapture>,
     live_midi: LiveMidiSender,
     telemetry: Arc<EngineTelemetry>,
     /// `(id, state key)` of the last graph sent, so the next live swap
@@ -366,6 +388,11 @@ pub enum QueueError {
 }
 
 impl Controller {
+    pub fn start_track_capture(&mut self, capture: TrackCapture) -> Result<(), QueueError> {
+        while self.retired_captures.pop().is_ok() {}
+        self.captures.push(capture).map_err(|_| QueueError::Full)
+    }
+
     /// One SPSC publication admits or rejects an entire multi-track launch.
     pub fn launch_session(
         &mut self,
@@ -547,6 +574,9 @@ pub struct RenderEngine {
     retired: Producer<Box<AudioGraph>>,
     sequencers: Consumer<Box<ArrangementSequencer>>,
     retired_sequencers: Producer<Box<ArrangementSequencer>>,
+    captures: Consumer<TrackCapture>,
+    retired_captures: Producer<TrackCapture>,
+    capture: Option<TrackCapture>,
     live_midi: Consumer<TimedLiveMidi>,
     live_clock: LiveClock,
     telemetry: Arc<EngineTelemetry>,
@@ -599,6 +629,8 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     let (retired_sequencer_queue, retired_sequencers) =
         RingBuffer::new(SEQUENCER_SWAP_CAPACITY + 1);
     let (live_midi_queue, live_midi) = RingBuffer::new(LIVE_MIDI_CAPACITY);
+    let (capture_queue, captures) = RingBuffer::new(1);
+    let (retired_capture_queue, retired_captures) = RingBuffer::new(2);
     // Start the live clock's epoch here, not on the audio thread.
     let _ = live_clock_ns();
     let live_clock = LiveClock::new(graph.sample_rate());
@@ -613,6 +645,8 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         retired,
         sequencers: sequencer_queue,
         retired_sequencers,
+        captures: capture_queue,
+        retired_captures,
         epoch: 0,
         telemetry: Arc::clone(&telemetry),
     };
@@ -624,6 +658,9 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         retired: retired_queue,
         sequencers,
         retired_sequencers: retired_sequencer_queue,
+        captures,
+        retired_captures: retired_capture_queue,
+        capture: None,
         live_midi,
         live_clock,
         epoch: 0,
@@ -746,6 +783,7 @@ impl RenderEngine {
             let retire = if newer {
                 let mut incoming = incoming;
                 let mut old = self.graph.take_sequencer();
+                self.graph.clear_native_effect_automation();
                 if self.playing {
                     match old.as_mut() {
                         // Same voices still playing: hand over note by note.
@@ -938,6 +976,7 @@ impl RenderEngine {
             EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
             EngineCommand::Stop => {
                 self.playing = false;
+                self.graph.clear_native_effect_automation();
                 self.graph.reset();
             }
             EngineCommand::Seek { project_frame } => {
@@ -999,6 +1038,27 @@ impl RenderEngine {
             }
             EngineCommand::SetRouteGain { from, to, gain } => {
                 self.graph.set_route_gain(from, to, gain);
+            }
+            EngineCommand::AutomateRouteGain {
+                from,
+                to,
+                gain,
+                frames,
+            } => {
+                self.graph.automate_route_gain(from, to, gain, frames);
+            }
+            EngineCommand::GateRoute { from, to, audible } => {
+                self.graph.gate_route(from, to, audible);
+            }
+            EngineCommand::AutomateNativeEffect {
+                node,
+                device,
+                param,
+                value,
+                frames,
+            } => {
+                self.graph
+                    .automate_native_effect(node, device, param, value, frames);
             }
             EngineCommand::NoteOn {
                 node,
@@ -1137,10 +1197,14 @@ impl RenderEngine {
         self.advance_gain_ramps();
         let sample = if self.playing {
             let frame = self.project_frame;
+            let fading = self.fading.is_some();
             let result = self.graph.render_frame(frame);
             let result = self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, true, new.source_frames())
             });
+            if !fading && let Some(capture) = self.capture.as_mut() {
+                capture.frame(&self.graph, frame, result);
+            }
             self.project_frame = self.project_frame.saturating_add(1);
             self.timeline_frame = self.timeline_frame.saturating_add(1);
             if let Some((start, end)) = self.loop_range
@@ -1299,6 +1363,9 @@ impl RenderEngine {
         self.fill_ramp_curves(len);
         if self.playing {
             self.render_graph_block(len, true);
+            if let Some(capture) = self.capture.as_mut() {
+                capture.block(&self.graph, self.project_frame, &self.block[..len]);
+            }
             let frames = len as u64;
             self.project_frame = self.project_frame.saturating_add(frames);
             self.timeline_frame = self.timeline_frame.saturating_add(frames);
@@ -1319,6 +1386,20 @@ impl RenderEngine {
         len
     }
 
+    fn update_track_capture(&mut self) {
+        if self.capture.as_ref().is_some_and(TrackCapture::stopped)
+            && !self.retired_captures.is_full()
+            && let Some(capture) = self.capture.take()
+            && let Err(rtrb::PushError::Full(capture)) = self.retired_captures.push(capture)
+        {
+            // Retain ownership on the callback if publication fails.
+            self.capture = Some(capture);
+        }
+        if self.capture.is_none() {
+            self.capture = self.captures.pop().ok();
+        }
+    }
+
     /// Render interleaved f32. Supports mono, stereo, and multi-channel streams;
     /// mono folds down L/R; extra channels are silent.
     pub fn process_interleaved(&mut self, data: &mut [f32], channels: usize) {
@@ -1333,6 +1414,7 @@ impl RenderEngine {
             return;
         }
         self.drain_inbox();
+        self.update_track_capture();
         for _ in 0..16 {
             let Ok(launch) = self.sessions.pop() else {
                 break;
@@ -1414,7 +1496,7 @@ impl RenderEngine {
 }
 
 #[inline]
-fn sanitize(x: f32) -> f32 {
+pub(crate) fn sanitize(x: f32) -> f32 {
     if x.is_finite() {
         x.clamp(-1.0, 1.0)
     } else {

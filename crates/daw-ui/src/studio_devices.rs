@@ -139,6 +139,13 @@ impl Studio {
                 .map_or("Select an Audio track", |(_, name)| name.as_str()));
         });
 
+        if let Some(track_id) = target_track
+            && self.project.tracks.iter().any(|track| track.id == track_id && track.input_tap.is_some())
+        {
+            self.track_input_dropdown(ui, track_id);
+            return;
+        }
+
         if !recording_active {
             self.capture_device_cache();
             ui.ctx().request_repaint_after(Duration::from_secs(2));
@@ -363,6 +370,7 @@ impl Studio {
         }
         let mut changed = false;
         let mut operation: Option<(usize, &'static str)> = None;
+        let mut native_lane = None;
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
@@ -441,6 +449,19 @@ impl Studio {
                             operation = Some((index, "remove"));
                         }
                     });
+                    let lane_actions: &[(daw_core::EffectParam, &str)] = match effect.kind {
+                        BuiltinEffectKind::Filter => &[(daw_core::EffectParam::Cutoff, "Show cutoff automation"), (daw_core::EffectParam::Resonance, "Show resonance automation")],
+                        BuiltinEffectKind::Bitcrusher => &[(daw_core::EffectParam::Wet, "Show wet automation")],
+                        _ => &[],
+                    };
+                    for &(param, label) in lane_actions {
+                        if ui.button(label)
+                            .help("DEVICE AUTOMATION", "Show this parameter's Arrangement lane, starting at its current value.")
+                            .clicked()
+                        {
+                            native_lane = Some((effect.uid, param));
+                        }
+                    }
                     match effect.kind {
                         BuiltinEffectKind::Eq3 => {
                             ui.horizontal(|ui| {
@@ -564,6 +585,9 @@ impl Studio {
             // Knobs go to the live parameter banks; only structural edits
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
+        }
+        if let Some((uid, param)) = native_lane {
+            self.show_native_effect_lane(ui.ctx(), id, uid, param);
         }
         ui.add_space(3.0);
         ui.label(egui::RichText::new(

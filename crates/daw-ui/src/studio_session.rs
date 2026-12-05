@@ -119,6 +119,7 @@ impl Studio {
                 source: path,
                 warped: false,
                 source_offset_frames: 0,
+                placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
@@ -278,18 +279,18 @@ impl Studio {
         let mut stop_track = None;
         let mut select = None;
         let mut changed_tracks = Vec::new();
+        let mut solo_click = None;
         let mut stop_all = false;
         let mut append_midi = None;
         let mut append_audio = None;
         let mut track_action = None;
         let input_devices = self.input_devices_snapshot();
-        let recording_track = self.recorder.as_ref().map(|take| take.track_id);
+        let tap_sources = input_tap_sources(&self.project);
+        let input_editable = self.recorder.is_none();
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut clip_action = None;
         let mut library_drop: Option<(u64, Option<u64>, LibraryItem)> = None;
-        let groups = self.project.tracks.iter()
-            .filter(|t| t.kind == TrackKind::Group)
-            .map(|t| (t.id, t.name.clone())).collect::<Vec<_>>();
+        let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
         let mut header_click = None;
         let mut open_channel = None;
@@ -421,8 +422,8 @@ impl Studio {
                         header.min + Vec2::new(track_w - 42.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-solo", track_id),
                             Vec2::new(24.0, 22.0), "S", track.solo, EgKeyStyle::Toggle))
-                        .help("SOLO", "Hear only soloed tracks.").clicked() {
-                        track.solo = !track.solo;
+                        .help("SOLO", "Solo this channel. Ctrl-click adds or removes it from the solo set.").clicked() {
+                        solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                         changed_tracks.push(track.id);
                     }
                     if ui.put(Rect::from_min_size(
@@ -448,7 +449,7 @@ impl Studio {
                             header.min + Vec2::new(track_w - 106.0, 25.0), Vec2::new(33.0, 22.0)),
                             |ui: &mut egui::Ui| {
                                 if let Some(choice) = input_dropdown(ui, ("session-input", track_id),
-                                    &view, input_devices.as_ref(), recording_track != Some(track_id)) {
+                                    &view, input_devices.as_ref(), &tap_sources, input_editable) {
                                     input_pick = Some((track_id, choice));
                                 }
                                 ui.allocate_response(Vec2::ZERO, Sense::hover())
@@ -627,6 +628,9 @@ impl Studio {
             self.edit_focus = EditFocus::Channel;
         }
         if let Some(id) = open_channel { self.open_channel(id); }
+        if let Some((id, additive)) = solo_click {
+            self.project.toggle_track_solo(id, additive);
+        }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if stop_all {
             if playing {
