@@ -2,6 +2,8 @@
 //! Launch 02: the stream worker's parameter protocol, end to end against the
 //! in-tree test CLAP (`tests/fixtures/rusty-test-clap`), whose output is its
 //! Level parameter as DC.
+use daw_engine::live_plugin::LiveAudioBlock;
+use daw_engine::live_shm::{FLAG_PARAMS_REPORT, FLAG_WANT_STATE, HostShm, STATE_SAVED_MARKER};
 use daw_engine::plugin_params::{
     LiveParamEvent, OPCODE_PARAMS, OPCODE_REFRESH, PluginParamValue, STATUS_PARAMS,
     decode_param_list, decode_param_report, encode_param_events, flags,
@@ -9,6 +11,7 @@ use daw_engine::plugin_params::{
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 const BLOCK: usize = 128;
 const AUDIO_BYTES: usize = BLOCK * 2 * 4;
@@ -59,6 +62,14 @@ impl Drop for Worker {
 }
 
 fn spawn(mode: &str, state: Option<&Path>) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
+    spawn_transport(mode, state, None)
+}
+
+fn spawn_transport(
+    mode: &str,
+    state: Option<&Path>,
+    shared: Option<&HostShm>,
+) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
     command
         .arg(mode)
@@ -67,6 +78,10 @@ fn spawn(mode: &str, state: Option<&Path>) -> (Worker, Vec<(u32, PluginParamValu
         .arg("48000");
     if let Some(state) = state {
         command.arg(state);
+    }
+    if let Some(shared) = shared {
+        shared.configure_child(&mut command).unwrap();
+        command.env("RUSTY_TEST_CLAP_LARGE_STATE", "1");
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -93,6 +108,56 @@ fn spawn(mode: &str, state: Option<&Path>) -> (Worker, Vec<(u32, PluginParamValu
         },
         list,
     )
+}
+
+#[test]
+fn shared_worker_publishes_audio_before_writing_large_state() {
+    for mode in ["stream-clap-shm-effect", "stream-clap-shm-instrument"] {
+        let (mut ring, _) = HostShm::create(48_000).unwrap();
+        let (mut worker, _) = spawn_transport(mode, None, Some(&ring));
+        let mut audio = LiveAudioBlock::new(0);
+        audio.params[0] = LiveParamEvent {
+            offset: 50,
+            id: 7,
+            value: 0.75,
+        };
+        audio.param_count = 1;
+        let sequence = ring.publish(&audio, FLAG_WANT_STATE).unwrap();
+        let output = ring
+            .wait_done(sequence, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            output.frames[..50].iter().all(|frame| frame.left == 0.0),
+            "{mode}"
+        );
+        assert!(
+            output.frames[50..].iter().all(|frame| frame.left == 0.5),
+            "{mode}"
+        );
+        assert_eq!(ring.output_flags(sequence), FLAG_PARAMS_REPORT);
+        let values = decode_param_report(&read_sized(&mut worker.output)).unwrap();
+        assert!(
+            values
+                .iter()
+                .any(|value| value.id == 7 && value.value == 0.75)
+        );
+        let mut marker = [0];
+        worker.output.read_exact(&mut marker).unwrap();
+        assert_eq!(marker, [STATE_SAVED_MARKER]);
+        let state = read_sized(&mut worker.output);
+        assert_eq!(state.len(), 128 * 1024);
+        assert_eq!(f64::from_le_bytes(state[..8].try_into().unwrap()), 0.5);
+
+        let next = ring.publish(&LiveAudioBlock::new(1), 0).unwrap();
+        let output = ring
+            .wait_done(next, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            output.frames.iter().all(|frame| frame.left == 0.5),
+            "{mode}"
+        );
+        assert_eq!(ring.output_flags(next), 0);
+    }
 }
 
 fn read_sized(output: &mut ChildStdout) -> Vec<u8> {
