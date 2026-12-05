@@ -49,21 +49,21 @@ impl TopBarMetrics {
                 mode_key: 44.0, transport_key: 40.0, play_key: 48.0, click_key: 52.0,
                 position_lcd: 268.0, position_pitch: 3.2, clock_x: 158.0, clock_pitch: 2.2,
                 tempo_lcd: 108.0, tempo_pitch: 3.0, signature_pitch: 1.8, signature_block: 142.0,
-                scope: 120.0, meter: 112.0, spacing: 5.0, group_gap: EG_GRID,
+                scope: 112.0, meter: 112.0, spacing: 5.0, group_gap: EG_GRID,
             }
         } else if row_width >= TOP_BAR_NARROW_BELOW {
             Self {
                 mode_key: 38.0, transport_key: 34.0, play_key: 42.0, click_key: 46.0,
                 position_lcd: 216.0, position_pitch: 2.6, clock_x: 127.0, clock_pitch: 1.75,
                 tempo_lcd: 92.0, tempo_pitch: 2.6, signature_pitch: 1.6, signature_block: 130.0,
-                scope: 96.0, meter: 96.0, spacing: 3.0, group_gap: 5.0,
+                scope: 84.0, meter: 96.0, spacing: 3.0, group_gap: 5.0,
             }
         } else {
             Self {
                 mode_key: 30.0, transport_key: 28.0, play_key: 38.0, click_key: 42.0,
                 position_lcd: 200.0, position_pitch: 2.4, clock_x: 116.0, clock_pitch: 1.7,
                 tempo_lcd: 84.0, tempo_pitch: 2.4, signature_pitch: 1.4, signature_block: 124.0,
-                scope: 56.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
+                scope: 40.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
             }
         }
     }
@@ -340,26 +340,54 @@ impl Studio {
                         } else {
                             "Record the mic into the selected audio track."
                         }).clicked() { action = Some("record"); }
-                    let looping = self.project.arrangement_loop.is_some_and(|r| r.active());
-                    if eg_key(ui, "loop", transport, "⟲", looping, EgKeyStyle::Toggle)
-                        .help("LOOP", "Repeat the bracket in the ruler. Key: L.").clicked() {
-                        self.toggle_arrangement_loop();
-                    }
-                    let click_on = self.project.metronome_enabled;
-                    let click = eg_key(ui, "click", Vec2::new(metrics.click_key, 40.0), "CLICK", click_on, EgKeyStyle::Toggle)
-                        .help("METRONOME", format!("Click track at {:.0}%. Scroll on the key for volume.",
-                            self.project.metronome_volume * 100.0));
-                    if click.clicked() {
-                        self.project.metronome_enabled = !click_on;
-                        self.dirty = true;
-                        self.ramp_metronome();
-                    }
-                    let scroll = if click.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
-                    if scroll != 0.0 {
-                        self.project.metronome_volume = (self.project.metronome_volume + scroll / 400.0).clamp(0.0, 1.0);
-                        self.dirty = true;
-                        self.ramp_metronome();
-                    }
+                    ui.add_enabled_ui(!recording, |ui| ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let bars = self.count_in_bars();
+                        let label = if bars == 0 { "CNT".into() } else { format!("CNT {bars}") };
+                        if eg_key(ui, "record_count_in", Vec2::new(44.0, 19.0), &label, bars != 0, EgKeyStyle::Toggle)
+                            .help("COUNT-IN", "Cycle off, one, two or four bars before recording.").clicked()
+                        {
+                            self.project.count_in_bars = if bars == 0 { 1 } else if bars == 4 { 0 } else { bars * 2 };
+                            self.dirty = true;
+                        }
+                        let punch = self.project.punch_range.is_some_and(|range| range.active());
+                        if eg_key(ui, "record_punch", Vec2::new(44.0, 19.0), "PUNCH", punch, EgKeyStyle::Toggle)
+                            .help("PUNCH", "Record only between the red ruler handles. Drag the lower edge of the ruler to set the range.").clicked()
+                        {
+                            let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(|| {
+                                let bar = self.bar_ticks().max(1);
+                                let start = self.tick_at_frame(self.playhead_frame).div_euclid(bar) * bar;
+                                ArrangementLoop { start: MusicalTime::from_ticks(start), end: MusicalTime::from_ticks(start + bar), enabled: true }
+                            }, |range| ArrangementLoop { enabled: !range.enabled, ..range });
+                            self.project.punch_range = Some(range);
+                            self.dirty = true;
+                        }
+                    }));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let loop_key = Vec2::new(metrics.click_key, 19.0);
+                        let looping = self.project.arrangement_loop.is_some_and(|r| r.active());
+                        if eg_key(ui, "loop", loop_key, "⟲", looping, EgKeyStyle::Toggle)
+                            .help("LOOP", "Repeat the bracket in the ruler. Key: L.").clicked() {
+                            self.toggle_arrangement_loop();
+                        }
+                        let click_on = self.project.metronome_enabled;
+                        let click = ui.add_enabled_ui(!self.waiting_for_record_start(), |ui| {
+                            eg_key(ui, "click", loop_key, "CLICK", click_on, EgKeyStyle::Toggle)
+                        }).inner.help("METRONOME", format!("Click track at {:.0}%. Scroll on the key for volume.",
+                                self.project.metronome_volume * 100.0));
+                        if click.clicked() {
+                            self.project.metronome_enabled = !click_on;
+                            self.dirty = true;
+                            self.ramp_metronome();
+                        }
+                        let scroll = if click.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+                        if scroll != 0.0 {
+                            self.project.metronome_volume = (self.project.metronome_volume + scroll / 400.0).clamp(0.0, 1.0);
+                            self.dirty = true;
+                            self.ramp_metronome();
+                        }
+                    });
                     ui.add_space(metrics.group_gap);
                     // Position LCD: bars.beats.sixteenths + clock.
                     let beats = self.tick_at_frame(self.playhead_frame) as f64 / PPQ as f64;
@@ -376,8 +404,9 @@ impl Studio {
                     eg_lcd_backdrop(&painter, lcd);
                     eg_label(&painter, lcd.left_top() + Vec2::new(8.0, 3.0), egui::Align2::LEFT_TOP,
                         "position · time", EG_EMBER.gamma_multiply(0.45));
+                    let position = self.count_in_display().unwrap_or_else(|| format!("{bars:03}.{beat}.{sixteenth}"));
                     eg_dot_matrix(&painter, lcd.left_top() + Vec2::new(10.0, 16.0),
-                        &format!("{bars:03}.{beat}.{sixteenth}"), metrics.position_pitch, EG_EMBER, true);
+                        &position, metrics.position_pitch, EG_EMBER, true);
                     eg_dot_matrix(&painter, lcd.left_top() + Vec2::new(metrics.clock_x, 30.0 - metrics.clock_pitch * 3.5),
                         &clock, metrics.clock_pitch, EG_EMBER_HI, true);
                     eg_scanlines(&painter, lcd);
@@ -952,6 +981,7 @@ impl Studio {
         let mut seek_to = None;
         let mut automation_edit = None;
         let mut loop_edit = None;
+        let mut punch_edit = None;
         let mut loop_finished = false;
         let bar_ticks = self.bar_ticks();
         let frames_per_tick = self.sample_rate as f64 * seconds_per_beat / PPQ as f64;
@@ -1770,10 +1800,18 @@ impl Studio {
                 } else { 0.25 / 8.0 };
                 let (next_loop, finished) = loop_bracket_ui(ui, &ruler_painter,
                     self.project.arrangement_loop, ruler_rect, lanes_left, self.zoom,
-                    beat_grid, &mut self.loop_drag);
+                    beat_grid, &mut self.loop_drag, false, !recording);
                 loop_edit = next_loop;
                 loop_finished = finished;
+                let punch_ruler = ruler_rect.translate(Vec2::new(0.0, TIMELINE_TOP - LOOP_ZONE_H));
+                (punch_edit, _) = loop_bracket_ui(ui, &ruler_painter,
+                    self.project.punch_range, punch_ruler, lanes_left, self.zoom,
+                    beat_grid, &mut self.punch_drag, true, !recording);
             });
+        if let Some(range) = punch_edit {
+            self.project.punch_range = range;
+            self.dirty = true;
+        }
         if let Some(range) = loop_edit {
             self.set_arrangement_loop(range, loop_finished);
         } else if loop_finished {
@@ -1913,6 +1951,32 @@ mod track_lane_context_tests {
         assert!(studio.midi_overdub);
         top_bar_click(&ctx, &mut studio, key);
         assert!(!studio.midi_overdub);
+    }
+
+    #[test]
+    fn count_in_cycles_four_states_and_punch_creates_its_own_bracket() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            ..Default::default()
+        }, |ctx| studio.studio_transport(ctx));
+        let center = |label| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap();
+        let (count, punch) = (center("CNT"), center("PUNCH"));
+        for bars in [1, 2, 4, 0] {
+            top_bar_click(&ctx, &mut studio, count);
+            assert_eq!(studio.project.count_in_bars, bars);
+        }
+        top_bar_click(&ctx, &mut studio, punch);
+        let range = studio.project.punch_range.unwrap();
+        assert!(range.active());
+        assert_eq!(range.end.ticks() - range.start.ticks(), studio.bar_ticks());
+        assert!(studio.project.arrangement_loop.is_none());
+        top_bar_click(&ctx, &mut studio, punch);
+        assert!(!studio.project.punch_range.unwrap().enabled);
     }
 
     #[test]

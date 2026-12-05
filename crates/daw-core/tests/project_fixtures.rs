@@ -43,6 +43,12 @@ fn full_project() -> Project {
     ));
     project.metronome_enabled = true;
     project.metronome_volume = 0.6;
+    project.count_in_bars = 2;
+    project.punch_range = Some(ArrangementLoop {
+        start: ticks(960),
+        end: ticks(1920),
+        enabled: true,
+    });
     project.session = Some(Default::default());
     project.arrangement_loop = Some(ArrangementLoop {
         start: ticks(0),
@@ -616,4 +622,23 @@ fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
     assert_eq!(loaded.file_version, CURRENT_SCHEMA_VERSION);
     assert!(loaded.read_only.is_none());
     assert_eq!(loaded.project, project);
+}
+
+#[test]
+fn recording_timing_defaults_off_for_v5_and_round_trips_in_v6() {
+    let old = std::fs::read(fixtures().join("v5-current.slate.json")).unwrap();
+    let old = load_project_bytes(&old).unwrap();
+    assert_eq!(old.project.count_in_bars, 0);
+    assert!(old.project.punch_range.is_none());
+    let mut current = old.project;
+    current.count_in_bars = 4;
+    current.punch_range = Some(ArrangementLoop {
+        start: ticks(960),
+        end: ticks(1920),
+        enabled: true,
+    });
+    let snapshot = ProjectSnapshot::new(&current).to_json(false).unwrap();
+    let reopened = load_project_bytes(&snapshot).unwrap();
+    assert_eq!(reopened.project.count_in_bars, 4);
+    assert_eq!(reopened.project.punch_range, current.punch_range);
 }

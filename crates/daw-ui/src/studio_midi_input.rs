@@ -440,7 +440,15 @@ impl Studio {
     /// sustain, retries for undelivered messages, and the recording, at the
     /// frame the message played.
     fn apply_routed_midi(&mut self, routed: RoutedMidi) {
-        let frame = self.midi_event_frame(routed.time_ns);
+        let frame = if let Some(plan) = self.midi_take.as_ref().and_then(|take| take.timing) {
+            self.driver.as_ref().and_then(|driver| {
+                let telemetry = driver.telemetry();
+                let start = telemetry.recording_start.load(Ordering::Acquire).checked_sub(1)?;
+                let clock = telemetry.live_clock()?;
+                let event = clock.clock.ref_frame.saturating_add_signed(clock.clock.offset_at(routed.time_ns, clock.latency));
+                event.checked_sub(start).map(|offset| plan.start.saturating_add(offset))
+            })
+        } else { Some(self.midi_event_frame(routed.time_ns)) };
         if !routed.delivered && self.driver.is_some()
             && let Some(node) = routed.node
             && !matches!(routed.event, MidiInputEvent::ProgramChange { .. })
@@ -453,16 +461,18 @@ impl Studio {
                 self.midi_held.remove(&(channel, note));
                 if let (Some(node), true) = (routed.node, routed.delivered) {
                     self.midi_held.insert((channel, note), node);
-                    if let Some(take) = self.midi_take.as_mut() {
+                    if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                         take.note_on(channel, note, velocity, frame);
                     }
                 }
             }
             MidiInputEvent::NoteOff { channel, note } => {
                 if self.midi_held.remove(&(channel, note)).is_some()
-                    && let Some(take) = self.midi_take.as_mut() {
-                        take.note_off(channel, note, frame);
-                    }
+                    && let Some(take) = self.midi_take.as_mut()
+                    && let Some(frame) = frame
+                {
+                    take.note_off(channel, note, frame);
+                }
             }
             MidiInputEvent::AllNotesOff { channel } => {
                 let keys = self.midi_held.keys().copied()
@@ -470,7 +480,7 @@ impl Studio {
                 self.midi_sustain_node[usize::from(channel & 15)] = None;
                 for key in keys {
                     self.midi_held.remove(&key);
-                    if let Some(take) = self.midi_take.as_mut() {
+                    if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                         take.note_off(channel, key.1, frame);
                     }
                 }
@@ -480,22 +490,22 @@ impl Studio {
                     self.midi_sustain_node[usize::from(channel & 15)] =
                         (routed.delivered && value >= 64).then_some(node);
                 }
-                if let Some(take) = self.midi_take.as_mut() {
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.controller(ControllerTarget::Cc(64), u16::from(value), frame);
                 }
             }
             MidiInputEvent::PitchBend { value, .. } => {
-                if let Some(take) = self.midi_take.as_mut() {
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.controller(ControllerTarget::PitchBend, value, frame);
                 }
             }
             MidiInputEvent::ChannelPressure { value, .. } => {
-                if let Some(take) = self.midi_take.as_mut() {
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.controller(ControllerTarget::ChannelPressure, u16::from(value), frame);
                 }
             }
             MidiInputEvent::ControlChange { controller, value, .. } => {
-                if let Some(take) = self.midi_take.as_mut() {
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.controller(ControllerTarget::Cc(controller), u16::from(value), frame);
                 }
             }

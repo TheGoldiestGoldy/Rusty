@@ -395,6 +395,7 @@ pub struct Studio {
     display_loop: Option<(u64, u64)>,
     /// Loop bracket drag on the ruler: (anchor beat, current beat).
     loop_drag: Option<LoopDrag>,
+    punch_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
     automation_drag: Option<(u64, usize, usize)>,
     /// Plug-in parameter cards (studio_plugin_params.rs): the search text,
@@ -845,6 +846,7 @@ impl Studio {
             display_loop: None,
             play_project_start: 0,
             loop_drag: None,
+            punch_drag: None,
             automation_drag: None,
             param_search: String::new(),
             param_automated_only: false,
@@ -2155,13 +2157,14 @@ impl Studio {
     }
 
     fn start_playback_with_sources(&mut self, select_first_scene: bool) {
-        self.start_playback_with_capture(select_first_scene, None);
+        self.start_playback_with_capture(select_first_scene, None, None);
     }
 
     fn start_playback_with_capture(
         &mut self,
         select_first_scene: bool,
         capture: Option<TrackCapture>,
+        recording: Option<(RecordingPlan, Option<&CaptureClock>)>,
     ) {
         self.live_swap_pending = false;
         self.playback_view = self.view;
@@ -2171,7 +2174,11 @@ impl Studio {
         // microphone. If the input was switched between 44.1/48 kHz while
         // Rusty was open, recompile and resample all cached media at the new
         // rate before starting the next playback stream.
-        if capture.is_none() && self.follows_stream_rate() && self.recorder.is_none() {
+        if recording.is_none()
+            && capture.is_none()
+            && self.follows_stream_rate()
+            && self.recorder.is_none()
+        {
             let rate = self.play_sample_rate();
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);
@@ -2212,9 +2219,17 @@ impl Studio {
         };
         self.rebase_display(self.playhead_frame);
         self.pending_arrangement_seek = None;
-        let _ = driver
-            .controller()
-            .immediate(self.arrangement_loop_command());
+        let loop_command = if recording.is_some() || capture.is_some() {
+            self.display_loop = None;
+            EngineCommand::SetArrangementLoop {
+                start: 0,
+                end: 0,
+                enabled: false,
+            }
+        } else {
+            self.arrangement_loop_command()
+        };
+        let _ = driver.controller().immediate(loop_command);
         if self.playback_view == View::Arrangement {
             self.arrangement_seek_revision = self.arrangement_seek_revision.wrapping_add(1);
             let _ = driver
@@ -2233,7 +2248,29 @@ impl Studio {
             self.playing = false;
             return;
         }
-        let _ = driver.controller().immediate(EngineCommand::Play);
+        let play = if let Some((plan, clock)) = recording {
+            let telemetry = driver.telemetry();
+            telemetry.recording_start.store(0, Ordering::Release);
+            telemetry.count_in_remaining.store(0, Ordering::Release);
+            if let Some(clock) = clock {
+                let _ = clock.timed_gate.set(TimedInputGate {
+                    telemetry: Arc::clone(telemetry),
+                    rate: self.sample_rate,
+                    limit: plan.end.map_or(u64::MAX, |end| end - plan.start),
+                });
+            }
+            EngineCommand::BeginRecording {
+                start_frame: plan.start,
+                count_in: plan.count_in,
+            }
+        } else {
+            EngineCommand::Play
+        };
+        if driver.controller().immediate(play).is_err() {
+            self.error = Some("Cannot queue playback on the audio engine".into());
+            self.playing = false;
+            return;
+        }
         self.watchdog_last_callbacks = driver.telemetry().callbacks.load(Ordering::Relaxed);
         self.watchdog_last_change = Instant::now();
         self.driver = Some(driver);
@@ -2300,8 +2337,13 @@ impl Studio {
     /// changes (backend, rate) or while recording-related routing changes,
     /// where the take's clock must not be rebased.
     fn restart_stream(&mut self) {
-        if self.recorder.is_some() {
-            self.error = Some("Finish the microphone take before rebuilding playback; restarting the output clock would misalign the recording.".into());
+        if self.recorder.is_some()
+            || self
+                .midi_take
+                .as_ref()
+                .is_some_and(|take| take.timing.is_some())
+        {
+            self.error = Some("Finish recording before restarting the output clock".into());
             return;
         }
         if self.playing {
@@ -3178,6 +3220,18 @@ impl eframe::App for Studio {
         self.poll_autosave(ctx);
         self.recover_window(ctx);
         self.poll_midi_events();
+        if self
+            .midi_take
+            .as_ref()
+            .and_then(|take| take.timing)
+            .and_then(|plan| plan.end)
+            .is_some_and(|end| {
+                !self.waiting_for_record_start() && self.midi_transport_frame() >= end
+            })
+        {
+            self.finish_midi_take();
+            self.restart_for_edit();
+        }
         self.poll_soundfont_loads();
         for handle in self.soundfont_handles.values_mut() {
             handle.reclaim_retired();
@@ -3500,6 +3554,7 @@ include!("studio_midi_files.rs");
 include!("studio_session.rs");
 include!("studio_hover_help.rs");
 include!("studio_recording.rs");
+include!("studio_record_timing.rs");
 include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");
 include!("studio_midi_capture.rs");

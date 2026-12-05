@@ -29,9 +29,38 @@ const SEQUENCER_SWAP_CAPACITY: usize = 4;
 /// Crossfade length for live graph swaps (about 5 ms at 48 kHz).
 pub const LIVE_SWAP_FADE_FRAMES: u32 = 256;
 
+/// Count clicks on the engine clock, including any portion before song zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CountIn {
+    pub frames_per_beat: f32,
+    pub beats_per_bar: u8,
+    pub bars: u8,
+    pub metronome_node: u32,
+    pub gain: f32,
+    pub playback_click: bool,
+}
+
+impl CountIn {
+    pub fn frames(self) -> u64 {
+        (f64::from(self.frames_per_beat) * f64::from(self.beats_per_bar) * f64::from(self.bars))
+            .round() as u64
+    }
+}
+
+struct ActiveCountIn {
+    spec: CountIn,
+    end: u64,
+    playback_start: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EngineCommand {
     Play,
+    /// Arm the take on the same timeline as the count-in and playback.
+    BeginRecording {
+        start_frame: u64,
+        count_in: Option<CountIn>,
+    },
     Stop,
     /// Allow live instrument audition without advancing transport or samples.
     SetMonitoring(bool),
@@ -263,6 +292,9 @@ pub struct EngineTelemetry {
     pub scope: ScopeRing,
     /// Device-backend prediction of callback-to-output delay. Not round-trip latency.
     pub predicted_playback_delay_us: AtomicU64,
+    /// Engine frame of the planned take plus one. Zero until armed.
+    pub recording_start: AtomicU64,
+    pub count_in_remaining: AtomicU64,
     /// Replacement graphs adopted by the callback since the stream opened.
     pub graph_swaps: AtomicU64,
     /// Unwrapped arrangement clock: like `project_frame`, but keeps counting
@@ -611,6 +643,7 @@ pub struct RenderEngine {
     loop_seam_frames: u64,
     /// Frames until the next scope sample (see [`ScopeRing::DECIMATION`]).
     scope_phase: u32,
+    count_in: Option<ActiveCountIn>,
 }
 
 /// Default loop-wrap crossfade for audio clips.
@@ -685,6 +718,7 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         loop_range: None,
         timeline_frame: 0,
         scope_phase: 0,
+        count_in: None,
     };
     (controller, engine)
 }
@@ -721,6 +755,9 @@ impl RenderEngine {
                 let mut old = std::mem::replace(&mut self.graph, next);
                 // Unchanged nodes keep their voices, tails and cursors.
                 self.graph.adopt_state_from(&mut old);
+                if let Some(count) = &self.count_in {
+                    self.graph.set_gain(count.spec.metronome_node, 0.0);
+                }
                 self.graph
                     .set_loop_seam(self.loop_range, self.loop_seam_frames);
                 self.fading = Some(old);
@@ -740,6 +777,8 @@ impl RenderEngine {
                 self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            self.clear_count_in();
+            self.telemetry.recording_start.store(0, Ordering::Release);
             let old = std::mem::replace(&mut self.graph, next);
             if let Err(rtrb::PushError::Full(old)) = self.retired.push(old) {
                 // Unreachable given the slot check; leak rather than free here.
@@ -973,8 +1012,39 @@ impl RenderEngine {
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
             EngineCommand::Play => self.playing = true,
+            EngineCommand::BeginRecording {
+                start_frame,
+                count_in,
+            } => {
+                self.clear_count_in();
+                let preroll = start_frame.saturating_sub(self.project_frame);
+                let count_frames = count_in.map_or(0, CountIn::frames);
+                let until_start = preroll.max(count_frames);
+                let end = self.engine_frame.saturating_add(until_start);
+                let playback_start = end.saturating_sub(preroll);
+                if let Some(spec) = count_in.filter(|_| count_frames > 0) {
+                    self.cancel_ramp(spec.metronome_node, RampParam::Gain);
+                    self.graph.set_gain(spec.metronome_node, 0.0);
+                    self.count_in = Some(ActiveCountIn {
+                        spec,
+                        end,
+                        playback_start,
+                    });
+                    self.telemetry
+                        .count_in_remaining
+                        .store(count_frames, Ordering::Release);
+                }
+                self.playing = playback_start == self.engine_frame;
+                // The virtual part before frame zero still auditions live inputs.
+                self.monitoring |= !self.playing;
+                self.telemetry
+                    .recording_start
+                    .store(end.saturating_add(1), Ordering::Release);
+            }
             EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
             EngineCommand::Stop => {
+                self.clear_count_in();
+                self.telemetry.recording_start.store(0, Ordering::Release);
                 self.playing = false;
                 self.graph.clear_native_effect_automation();
                 self.graph.reset();
@@ -1287,6 +1357,12 @@ impl RenderEngine {
         {
             len = len.min(next.event.at_engine_frame.saturating_sub(self.engine_frame));
         }
+        if let Some(count) = &self.count_in {
+            len = len.min(count.end.saturating_sub(self.engine_frame));
+            if self.engine_frame < count.playback_start {
+                len = len.min(count.playback_start - self.engine_frame);
+            }
+        }
         if self.playing
             && let Some((_, end)) = self.loop_range
             && self.project_frame < end
@@ -1352,12 +1428,63 @@ impl RenderEngine {
 
     /// Render up to `limit` frames into `self.block` and return how many.
     /// Commands due now are applied first; the block ends before the next.
+    fn clear_count_in(&mut self) {
+        if let Some(count) = self.count_in.take() {
+            self.graph.set_gain(
+                count.spec.metronome_node,
+                if count.spec.playback_click {
+                    count.spec.gain
+                } else {
+                    0.0
+                },
+            );
+            self.telemetry
+                .count_in_remaining
+                .store(0, Ordering::Release);
+        }
+    }
+
+    fn mix_count_in(&mut self, len: usize) {
+        if let Some(count) = &self.count_in {
+            let remaining = count.end.saturating_sub(self.engine_frame);
+            let position = count
+                .spec
+                .frames()
+                .saturating_sub(remaining)
+                .saturating_sub(len as u64);
+            for (offset, frame) in self.block[..len].iter_mut().enumerate() {
+                let click = crate::graph::metronome_click(
+                    position + offset as u64,
+                    self.live_clock.sample_rate,
+                    f64::from(count.spec.frames_per_beat),
+                    count.spec.beats_per_bar,
+                )
+                .left
+                    * count.spec.gain;
+                frame.left += click;
+                frame.right += click;
+            }
+            self.telemetry
+                .count_in_remaining
+                .store(remaining, Ordering::Release);
+        }
+    }
+
     fn next_block(&mut self, limit: usize) -> usize {
         self.dispatch_due();
+        if let Some(count) = &self.count_in {
+            if self.engine_frame >= count.playback_start {
+                self.playing = true;
+            }
+            if self.engine_frame >= count.end {
+                self.clear_count_in();
+            }
+        }
         self.run_sequencer();
         let len = self.block_len(limit);
         if len == 1 {
             self.block[0] = self.next_stereo_frame();
+            self.mix_count_in(len);
             return 1;
         }
         self.fill_ramp_curves(len);
@@ -1383,6 +1510,7 @@ impl RenderEngine {
         }
         self.graph.clear_ramp_curves();
         self.engine_frame = self.engine_frame.saturating_add(len as u64);
+        self.mix_count_in(len);
         len
     }
 

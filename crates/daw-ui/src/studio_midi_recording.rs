@@ -8,6 +8,7 @@ struct MidiTake {
     sample_rate: u32,
     tempo_map: daw_core::TempoMap,
     overdub_clip: Option<u64>,
+    timing: Option<RecordingPlan>,
     held: HashMap<(u8, u8), (u64, u8)>,
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
@@ -18,7 +19,7 @@ impl MidiTake {
     fn new(track_id: u64, start_frame: u64, sample_rate: u32, tempo_map: daw_core::TempoMap) -> Self {
         let start_tick = tick_at_project_frame(&tempo_map, sample_rate, start_frame);
         Self {
-            track_id, start_tick, sample_rate, tempo_map, overdub_clip: None,
+            track_id, start_tick, sample_rate, tempo_map, overdub_clip: None, timing: None,
             held: HashMap::new(), notes: Vec::new(),
             controllers: Default::default(),
         }
@@ -28,6 +29,7 @@ impl MidiTake {
     /// same value are dropped; switches (sustain) hold as steps, continuous
     /// controllers ramp between the recorded points.
     fn controller(&mut self, target: ControllerTarget, raw: u16, frame: u64) {
+        if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
         if let ControllerTarget::Cc(cc) = target
             && matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127)
         {
@@ -50,6 +52,7 @@ impl MidiTake {
     }
 
     fn note_on(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64) {
+        if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
         self.note_off(channel, pitch, frame);
         self.held.insert((channel, pitch), (frame, velocity));
     }
@@ -59,7 +62,7 @@ impl MidiTake {
             return;
         };
         let start_tick = self.ticks_at(start);
-        let end_tick = self.ticks_at(frame);
+        let end_tick = self.ticks_at(self.timing.map_or(frame, |plan| plan.clamp_end(frame)));
         self.notes.push(MidiNote {
             pitch, velocity, muted: false,
             start: MusicalTime::from_ticks(start_tick),
@@ -68,6 +71,7 @@ impl MidiTake {
     }
 
     fn finish(mut self, frame: u64) -> (u64, MidiClip, i64) {
+        let frame = self.timing.map_or(frame, |plan| plan.clamp_end(frame));
         let keys = self.held.keys().copied().collect::<Vec<_>>();
         for (channel, note) in keys {
             self.note_off(channel, note, frame);
@@ -113,19 +117,30 @@ impl Studio {
             self.error = Some("Connect a hardware MIDI keyboard in Devices before recording MIDI".into());
             return;
         }
+        self.prepare_recording_rate();
+        let timing = self.recording_plan();
+        let start = timing.map_or(self.playhead_frame, |plan| plan.start);
         if self.clip_count() >= MAX_CLIPS
-            && self.midi_overdub_target(track_id, self.tick_at_frame(self.playhead_frame)).is_none() {
+            && self.midi_overdub_target(track_id, self.tick_at_frame(start)).is_none() {
             self.error = Some(format!("Maximum {MAX_CLIPS} clips; cannot record another MIDI clip"));
             return;
         }
-        if !self.playing {
+        if let Some(plan) = timing {
+            let previous = self.playhead_frame;
+            self.view = View::Arrangement;
+            self.playhead_frame = plan.play_from;
+            self.start_playback_with_capture(true, None, Some((plan, None)));
+            if !self.playing { self.playhead_frame = previous; }
+        } else if !self.playing {
             self.start_playback();
         }
         if !self.playing {
             self.error = Some("Audio transport failed to start for MIDI recording".into());
             return;
         }
-        let mut take = MidiTake::new(track_id, self.playhead_frame, self.sample_rate, self.project.tempo_map.clone());
+        let start = timing.map_or(self.playhead_frame, |plan| plan.start);
+        let mut take = MidiTake::new(track_id, start, self.sample_rate, self.project.tempo_map.clone());
+        take.timing = timing;
         take.overdub_clip = self.midi_overdub_target(track_id, take.start_tick);
         self.midi_take = Some(take);
         self.error = None;

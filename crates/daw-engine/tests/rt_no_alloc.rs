@@ -2203,3 +2203,79 @@ fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
     }
     assert_eq!(history.for_node(2, 2_000_000_000).len(), 200);
 }
+
+#[test]
+fn count_in_transition_and_punch_bounds_do_not_allocate() {
+    use daw_engine::engine::CountIn;
+    use daw_engine::track_capture::TrackCapture;
+
+    // Pending commands are stored inline on the engine. A larger count-in
+    // payload overflowed the normal UI test thread's stack.
+    assert!(std::mem::size_of::<EngineCommand>() <= 32);
+
+    let mut builder = GraphBuilder::new(48_000);
+    let source = (0..64)
+        .map(|n| StereoFrame {
+            left: n as f32 / 64.0,
+            right: 0.0,
+        })
+        .collect::<Vec<_>>();
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Samples {
+                frames: source.into(),
+                start_frame: 0,
+            },
+        ))
+        .add_node(NodeSpec::master(9))
+        .route(1, 9, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    let (mut capture, mut reader, status) = TrackCapture::new(9, true, 16);
+    capture.set_range(8, Some(13));
+    assert!(control.start_track_capture(capture).is_ok());
+    control
+        .immediate(EngineCommand::BeginRecording {
+            start_frame: 8,
+            count_in: Some(CountIn {
+                frames_per_beat: 5.0,
+                beats_per_bar: 4,
+                bars: 1,
+                metronome_node: 0,
+                gain: 0.5,
+                playback_click: false,
+            }),
+        })
+        .unwrap();
+    // The 12-frame virtual lead-in ends inside the second callback, and the
+    // punch-in and punch-out both end inside later callback blocks.
+    let mut output = [0.0; 14];
+    assert_no_alloc(|| {
+        for block in 0..6 {
+            engine.process_interleaved_at(&mut output, 2, 1_000_000_000 + block * 145_833);
+        }
+    });
+    assert_eq!(status.first_frame(), Some(8));
+    assert!(status.producer_stopped());
+    let selected = std::iter::from_fn(|| reader.pop().ok())
+        .map(|frame| frame.left)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        selected,
+        [
+            8.0 / 64.0,
+            9.0 / 64.0,
+            10.0 / 64.0,
+            11.0 / 64.0,
+            12.0 / 64.0
+        ]
+    );
+    assert_eq!(
+        control
+            .telemetry()
+            .recording_start
+            .load(std::sync::atomic::Ordering::Acquire),
+        21
+    );
+    assert_eq!(engine.project_frame(), 30);
+}

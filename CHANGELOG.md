@@ -1,5 +1,11 @@
 # Changelog
 
+## 5 December 2026: Count-in and punch recording (launch 12 PR A)
+
+- CNT cycles through 1, 2 or 4 bars of count-in or off. The transport shows a negative bar count before the take begins.
+- PUNCH enables a second Arrangement ruler bracket for bounded physical input, track-tap and MIDI recording.
+- Project schema 6 saves count-in and punch settings. Projects from schema 5 and earlier load with both modes off.
+
 ## 5 December 2026: Retrospective MIDI capture (launch 12)
 
 - Capture recent hardware MIDI with CAPTURE or Ctrl+Shift+R. The result is an editable Arrangement clip with its original playback timing, or it starts at the playhead when the performance was played while stopped.
