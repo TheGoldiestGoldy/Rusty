@@ -52,6 +52,12 @@ cd /home/developer/Projects/rust-daw-agent-integration
 ./scripts/install-rusty-local.sh
 ```
 
+For a stereo PipeWire device trial, install the PipeWire and SPA development headers
+and libclang, then run `./scripts/install-rusty-local.sh --native-pipewire`.
+This builds the app with `daw-ui/native-pipewire` and stores the pair under
+`versions/<SHA>-native-pipewire`. Open **Rusty** from the apps menu and select
+**Settings → Audio → PIPEWIRE (new)** to try it.
+
 The installer refuses a dirty source tree, builds the UI and worker together, confirms the compiled Git commit matches `HEAD`, checks installed file hashes and desktop-entry syntax, then atomically switches `current`. Old version directories are retained for safe rollback; it does not modify the dirty original `master` checkout, install system packages, change audio defaults or push to GitHub. After future integration merges, re-run this installer; do not tell the user an older desktop shortcut is already current without verifying `rusty --version`.
 
 The 21 November QA installed source `028e2b1a8cd5` in an isolated profile. The launcher opened the native application and both executable SHA-256 checks passed. The locked Linux graph requires Rust 1.89 or later, including `uuid 1.29.2`. QA used Rust 1.100.0. Project dialogs use `zenity` and plug-in inspection uses GNU `timeout`. Release packaging still needs contributor-rights confirmation and license and dependency notices.
