@@ -29,6 +29,7 @@ fn plugin_export_span_with(
 ) -> Result<(u64, u64), String> {
     let mut chains = HashMap::<u64, (u64, u64)>::new();
     for track in &project.tracks {
+        if track.frozen.is_some() { continue; }
         let mut latency = 0_u64;
         let mut tail = 0_u64;
         for (index, insert) in track.live_inserts.iter().enumerate() {
@@ -96,17 +97,17 @@ fn plugin_export_span(
 fn finish_offline_plugins(runtimes: HashMap<u64, LivePluginRuntime>) -> Result<(), String> {
     let mut failures = Vec::new();
     for runtime in runtimes.into_values() {
-        let missed = runtime.missed_blocks.load(Ordering::Relaxed);
-        let class_id = runtime.class_id.clone();
+        let track = runtime.track;
+        let missed = runtime.missed_blocks;
+        let class_id = runtime.class_id;
         if runtime.bridge.join().is_err() {
+            failures.push(format!("track {track}, {class_id}: worker thread panicked"));
+            continue;
+        }
+        let missed = missed.load(Ordering::Relaxed);
+        if missed != 0 {
             failures.push(format!(
-                "track {}, {class_id}: worker thread panicked",
-                runtime.track
-            ));
-        } else if missed != 0 {
-            failures.push(format!(
-                "track {}, {class_id}: {missed} offline block(s) missed",
-                runtime.track
+                "track {track}, {class_id}: {missed} offline block(s) missed"
             ));
         }
     }
@@ -120,7 +121,7 @@ fn finish_offline_plugins(runtimes: HashMap<u64, LivePluginRuntime>) -> Result<(
 /// Render the Arrangement through the playback engine (same sequencer,
 /// automation, controller lanes and output clamp as playing it) and stream
 /// it to a 32-bit float WAV. The metronome is muted. Returns the peak.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn render_mix_to_wav(
     graph: daw_engine::AudioGraph,
     schedule: &ArrangementSchedule,
@@ -139,8 +140,9 @@ fn render_mix_to_wav(
     )
 }
 
+#[cfg(test)]
 fn render_mix_to_wav_compensated(
-    mut graph: daw_engine::AudioGraph,
+    graph: daw_engine::AudioGraph,
     schedule: &ArrangementSchedule,
     output_frames: u64,
     latency_frames: u64,
@@ -148,62 +150,96 @@ fn render_mix_to_wav_compensated(
     sample_rate: u32,
     runtimes: HashMap<u64, LivePluginRuntime>,
 ) -> Result<f32, String> {
-    if output_frames == 0 {
-        return Err("Nothing to export".into());
-    }
     if output_frames > MAX_WAV_FRAMES {
-        return Err(format!("A WAV file holds at most {} minutes at {sample_rate} Hz",
-            MAX_WAV_FRAMES / u64::from(sample_rate) / 60));
+        discard_plugin_export(PluginExportGraph { graph, runtimes, latency_frames, tail_frames: 0 });
+        return Err(format!("A WAV file holds at most {} minutes at {sample_rate} Hz", MAX_WAV_FRAMES / u64::from(sample_rate) / 60));
     }
-    let render_frames = output_frames
-        .checked_add(latency_frames)
-        .ok_or("Export render length overflow")?;
-    graph.set_sequencer(ArrangementSequencer::new(schedule));
-    let spec = hound::WavSpec { channels: 2, sample_rate, bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float };
+    let spec = hound::WavSpec {
+        channels: 2, sample_rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float,
+    };
     let mut wav = hound::WavWriter::create(path, spec)
         .map_err(|e| format!("Open mix export: {e}"))?;
+    let compiled = PluginExportGraph { graph, runtimes, latency_frames, tail_frames: 0 };
+    let peak = stream_export(compiled, schedule, 0, output_frames, false, |samples| {
+        samples.iter().try_for_each(|&sample| wav.write_sample(sample))
+            .map_err(|e| format!("Write mix: {e}"))
+    })?;
+    wav.finalize().map_err(|e| format!("Finish mix WAV: {e}"))?;
+    Ok(peak)
+}
+
+fn stream_export(
+    mut compiled: PluginExportGraph,
+    schedule: &ArrangementSchedule,
+    start_frame: u64,
+    output_frames: u64,
+    unclamped: bool,
+    mut write: impl FnMut(&[f32]) -> Result<(), String>,
+) -> Result<f32, String> {
+    let Some(skip_frames) = start_frame.checked_add(compiled.latency_frames) else {
+        discard_plugin_export(compiled);
+        return Err("Export offset overflow".into());
+    };
+    let Some(render_frames) = skip_frames.checked_add(output_frames) else {
+        discard_plugin_export(compiled);
+        return Err("Export render length overflow".into());
+    };
+    if output_frames == 0 {
+        discard_plugin_export(compiled);
+        return Err("Nothing to export".into());
+    }
+    compiled.graph.set_sequencer(ArrangementSequencer::new(schedule));
     let metronome_off = [EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }];
-    let mut skipped = 0_u64;
-    let mut written = 0_u64;
+    let mut skipped = 0;
+    let mut written = 0;
     let mut peak = 0.0_f32;
-    let render = daw_engine::render_offline(graph, render_frames, &metronome_off, |chunk| {
+    let consume = |chunk: &[f32]| {
         let chunk_frames = (chunk.len() / 2) as u64;
-        let skip = latency_frames.saturating_sub(skipped).min(chunk_frames);
+        let skip = skip_frames.saturating_sub(skipped).min(chunk_frames);
         skipped += skip;
-        let available = chunk_frames - skip;
-        let take = available.min(output_frames - written);
+        let take = (chunk_frames - skip).min(output_frames - written);
         let samples = &chunk[(skip * 2) as usize..((skip + take) * 2) as usize];
-        peak = samples
-            .iter()
-            .fold(peak, |current, sample| current.max(sample.abs()));
-        samples
-            .iter()
-            .try_for_each(|sample| wav.write_sample(*sample))
-            .map_err(|e| format!("Write mix: {e}"))?;
-        written += take;
-        Ok::<(), String>(())
-    });
-    let workers = finish_offline_plugins(runtimes);
+        if !samples.is_empty() {
+            peak = samples.iter().fold(peak, |current, sample| current.max(sample.abs()));
+            written += take;
+        }
+        write(samples)
+    };
+    let render = if unclamped {
+        daw_engine::render_offline_unclamped(compiled.graph, render_frames, &metronome_off, consume)
+    } else {
+        daw_engine::render_offline(compiled.graph, render_frames, &metronome_off, consume)
+    };
+    let workers = finish_offline_plugins(compiled.runtimes);
     render?;
     workers?;
     if written != output_frames {
-        return Err(format!(
-            "Export wrote {written} frames instead of {output_frames}"
-        ));
+        return Err(format!("Export wrote {written} frames instead of {output_frames}"));
     }
-    wav.finalize().map_err(|e| format!("Finish mix WAV: {e}"))?;
     Ok(peak)
 }
 
 impl Studio {
     fn compiled_plugin_export_graph(&mut self) -> Result<PluginExportGraph, String> {
+        self.compiled_plugin_export_channel(None)
+    }
+
+    fn compiled_plugin_export_channel(&mut self, channel: Option<u64>) -> Result<PluginExportGraph, String> {
+        if let Some(instrument) = self.project.tracks.iter()
+            .filter(|track| track.kind == TrackKind::Midi && track.frozen.is_none()
+                && !track.live_clap().is_some_and(|insert| insert.enabled))
+            .filter_map(|track| track.instrument.as_ref())
+            .find(|instrument| instrument.native_device().is_none()
+                && !self.soundfonts.contains_key(&instrument.bank))
+        {
+            return Err(format!("Arrangement export needs the assigned SoundFont bank: {}", instrument.bank));
+        }
         // Keep playback's workers and state handles intact. The export graph
         // gets a completely separate set of fresh child processes.
         let playback_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
         let playback_controls = std::mem::take(&mut self.live_clap_controls);
         let playback_errors = std::mem::take(&mut self.live_plugin_errors);
-        let compiled = self.compiled_graph_with_plugins(PluginGraphMode::Offline, false);
+        let compiled = self.compiled_export_routing(PluginGraphMode::Offline, false, channel);
         let runtimes = std::mem::take(&mut self.live_plugin_runtimes);
         let _ = std::mem::take(&mut self.live_clap_controls);
         self.live_plugin_runtimes = playback_runtimes;
@@ -236,100 +272,6 @@ impl Studio {
         })
     }
 
-    fn start_mix_export(&mut self) {
-        if self.export_job.is_some() || self.recorder.is_some() {
-            self.error = Some("Finish recording or the current export first".into());
-            return;
-        }
-        if let Some(instrument) = self.project.tracks.iter()
-            .filter(|track| {
-                track.kind == TrackKind::Midi
-                    && !track.live_clap().is_some_and(|insert| insert.enabled)
-            })
-            .filter_map(|track| track.instrument.as_ref())
-            .find(|instrument| {
-                instrument.native_device().is_none()
-                    && !self.soundfonts.contains_key(&instrument.bank)
-            })
-        {
-            self.error = Some(format!("Arrangement export needs the assigned SoundFont bank: {}", instrument.bank));
-            return;
-        }
-        self.error = None;
-        self.capture_live_plugin_states(None);
-        if let Some(error) = self.error.take() {
-            self.error = Some(format!(
-                "Arrangement export could not capture the current plug-in state: {error}"
-            ));
-            return;
-        }
-        let before = self.view;
-        self.view = View::Arrangement;
-        let compiled = self.compiled_plugin_export_graph();
-        let schedule = self.arrangement_schedule_with_routes(&self.offline_routes);
-        self.view = before;
-        let Some(compiled) = self.apply_error(compiled) else { return };
-        let base_length = ((self.max_project_seconds().max(0.2) + 0.5)
-            * self.sample_rate as f64).ceil() as u64;
-        let Some(length) = base_length.checked_add(compiled.tail_frames) else {
-            self.error = Some("Export length overflow after plug-in tails".into());
-            discard_plugin_export(compiled);
-            return;
-        };
-        if length > MAX_WAV_FRAMES {
-            self.error = Some(format!("Export is limited to {} minutes (the WAV size limit)",
-                MAX_WAV_FRAMES / u64::from(self.sample_rate) / 60));
-            discard_plugin_export(compiled);
-            return;
-        }
-        let directory = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
-            .join("Music/Rusty Exports");
-        if let Err(e) = fs::create_dir_all(&directory) {
-            self.error = Some(format!("Export folder: {e}"));
-            discard_plugin_export(compiled);
-            return;
-        }
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
-        let path = directory.join(format!("Mix-{timestamp}.wav"));
-        let (tx, rx) = export_mpsc::channel();
-        self.export_job = Some(rx);
-        self.status = format!(
-            "Exporting arrangement through fresh plug-ins ({} latency frames, {} tail frames)…",
-            compiled.latency_frames, compiled.tail_frames
-        );
-        let sample_rate = self.sample_rate;
-        std::thread::spawn(move || {
-            let result = render_mix_to_wav_compensated(
-                compiled.graph,
-                &schedule,
-                length,
-                compiled.latency_frames,
-                &path,
-                sample_rate,
-                compiled.runtimes,
-            )
-            .map(|peak| (path.clone(), peak));
-            if result.is_err() { let _ = fs::remove_file(path); }
-            let _ = tx.send(result);
-        });
-    }
-
-    fn poll_mix_export(&mut self) {
-        if let Some(result) = self.export_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.export_job = None;
-            match result {
-                Ok((path, peak)) => {
-                    self.status = format!("Mix exported: {} (peak {:.3})", path.display(), peak);
-                    self.error = None;
-                }
-                Err(error) => {
-                    self.error = Some(error);
-                    self.status = "Mix export failed".into();
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -353,6 +295,54 @@ mod export_tests {
             }
         }
         wav.finalize().unwrap();
+    }
+
+    #[test]
+    fn top_level_group_direct_and_return_stems_sum_to_the_mix() {
+        let directory = std::env::temp_dir().join(format!("rusty-stems-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("fixture.wav");
+        write_test_wav(&source, 2, &[0.25, -0.125]);
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("Stems", Tempo::default());
+        let mut child = Track::new(1, "Grouped source", TrackKind::Audio);
+        child.group_id = Some(3);
+        child.volume = 0.7;
+        child.pan = -0.3;
+        child.clips.push(printed_clip(5, source.clone(), 32, PPQ));
+        let mut direct = Track::new(2, "Direct source", TrackKind::Audio);
+        direct.clips.push(printed_clip(6, source, 0, PPQ));
+        direct.sends.push(daw_core::model::TrackSend {
+            return_id: 4, level: 0.5, pre_fader: true,
+        });
+        let mut group = Track::new(3, "Group", TrackKind::Group);
+        group.volume = 0.8;
+        let mut return_track = Track::new(4, "Return", TrackKind::Return);
+        return_track.pan = 0.4;
+        studio.project.tracks = vec![child, direct, group, return_track];
+        let schedule = studio.compiled_arrangement_schedule();
+        let mut print = |channel| {
+            let graph = studio.compiled_plugin_export_channel(channel).unwrap();
+            let mut samples = Vec::new();
+            stream_export(graph, &schedule, 37, 1400, channel.is_some(), |pcm| {
+                samples.extend_from_slice(pcm);
+                Ok(())
+            }).unwrap();
+            assert_eq!(samples.len(), 2800);
+            assert!(samples.iter().any(|sample| sample.abs() > 0.02));
+            samples
+        };
+        let mix = print(None);
+        let mut sum = vec![0.0; mix.len()];
+        for channel in [2, 3, 4] {
+            for (sum, sample) in sum.iter_mut().zip(print(Some(channel))) {
+                *sum += sample;
+            }
+        }
+        let max_error = sum.iter().zip(mix).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(max_error <= 10.0_f32.powf(-90.0 / 20.0), "{max_error}");
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

@@ -26,7 +26,32 @@ pub fn render_offline<E>(
     graph: AudioGraph,
     frames: u64,
     setup: &[EngineCommand],
+    write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<f32, E> {
+    render_offline_impl(graph, frames, setup, write, true)
+}
+
+/// [`render_offline`] without the ±1.0 output clamp, for renders whose
+/// signal is later processed again by its channel's fader or a summing bus
+/// (bounce, freeze, stems): a track that is loud pre-fader keeps its true
+/// level instead of being clipped at unity. Non-finite samples still drop
+/// to silence. Mixdown export keeps using [`render_offline`] so an
+/// exported mix stays identical to playback.
+pub fn render_offline_unclamped<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
+    write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<f32, E> {
+    render_offline_impl(graph, frames, setup, write, false)
+}
+
+fn render_offline_impl<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
     mut write: impl FnMut(&[f32]) -> Result<(), E>,
+    clamp: bool,
 ) -> Result<f32, E> {
     let (mut controller, mut engine) = create_engine(graph);
     engine.set_render_pool(RenderPool::start_offline(default_workers()));
@@ -42,7 +67,11 @@ pub fn render_offline<E>(
     while left > 0 {
         let len = left.min(OFFLINE_BLOCK as u64) as usize;
         let chunk = &mut buffer[..len * 2];
-        engine.process_interleaved(chunk, 2);
+        if clamp {
+            engine.process_interleaved(chunk, 2);
+        } else {
+            engine.process_interleaved_unclamped(chunk, 2);
+        }
         peak = chunk
             .iter()
             .fold(peak, |peak, sample| peak.max(sample.abs()));
@@ -130,6 +159,32 @@ mod tests {
             None,
             "{:?}",
             first.map(|i| (i, exported[i], played[i]))
+        );
+    }
+
+    #[test]
+    fn intermediate_render_preserves_headroom_and_mixdown_clamps_the_same_samples() {
+        let frames = OFFLINE_BLOCK as u64 + 173;
+        let mut intermediate = Vec::new();
+        let peak = render_offline_unclamped(tone_graph(), frames, &[], |chunk| {
+            intermediate.extend_from_slice(chunk);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert!(peak > 1.0);
+        let mut mix = Vec::new();
+        render_offline(tone_graph(), frames, &[], |chunk| {
+            mix.extend_from_slice(chunk);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(mix.len(), frames as usize * 2);
+        assert_eq!(intermediate.len(), mix.len());
+        assert!(
+            intermediate
+                .iter()
+                .zip(mix)
+                .all(|(&raw, mixed)| raw.clamp(-1.0, 1.0) == mixed)
         );
     }
 

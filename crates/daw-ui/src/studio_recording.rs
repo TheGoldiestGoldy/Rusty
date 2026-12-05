@@ -916,6 +916,12 @@ impl Studio {
     /// through its channel right away: the monitor node is already in the
     /// graph, so this is a gain ramp, with no restart of playback.
     fn toggle_arm(&mut self, track_id: u64) {
+        if self.view == View::Arrangement
+            && self.project.tracks.iter().any(|track| track.id == track_id && track.frozen.is_some())
+        {
+            self.error = Some("Unfreeze the track before arming it in Arrangement".into());
+            return;
+        }
         let changes_tapped_monitor = self.project.tracks.iter().any(|track| {
             matches!(track.input_tap, Some(AudioInputTap::Track { track_id: source, .. }) if source == track_id)
         });
@@ -1417,6 +1423,12 @@ impl Studio {
             // selected track is armed for the user (or a new Audio track is
             // created and armed by `start_recording`).
             if let Some(target) = record_target_track(&self.project.tracks, self.selected_track) {
+                if self.view == View::Arrangement
+                    && self.project.tracks.iter().any(|track| track.id == target && track.frozen.is_some())
+                {
+                    self.error = Some("Unfreeze the track before recording into it".into());
+                    return;
+                }
                 if !self.project.track_mut(target).is_some_and(|track| track.armed) {
                     self.toggle_arm(target);
                 }

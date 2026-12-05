@@ -503,7 +503,7 @@ impl Studio {
     fn pitch_bend_range_setup(&self) -> Vec<EngineCommand> {
         let mut out = Vec::new();
         for track in &self.project.tracks {
-            if track.kind != TrackKind::Midi
+            if track.kind != TrackKind::Midi || track.frozen.is_some()
                 || track.pitch_bend_range == daw_core::DEFAULT_PITCH_BEND_RANGE
             {
                 continue;
@@ -565,7 +565,7 @@ impl Studio {
                     AutomationTarget::PluginParam { insert_uid, param_id } => {
                         // The lane drives the insert's running bridge on the
                         // node that carries the track's plug-ins.
-                        if !track.live_inserts.iter().any(|i| i.uid == insert_uid && i.enabled) {
+                        if track.frozen.is_some() || !track.live_inserts.iter().any(|i| i.uid == insert_uid && i.enabled) {
                             continue;
                         }
                         let Some(node) = Self::plugin_node(track) else { continue };
