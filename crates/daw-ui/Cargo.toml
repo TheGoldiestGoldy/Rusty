@@ -26,3 +26,4 @@ syn = { version = "2", features = ["extra-traits", "full", "visit"] }
 # Debugging aid: `cargo run -p daw-ui --features rt-guard` prints a warning
 # whenever the audio callback allocates or frees.
 rt-guard = ["daw-engine/rt-guard", "dep:assert_no_alloc"]
+native-pipewire = ["daw-engine/native-pipewire"]

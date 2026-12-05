@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! CPAL native Linux audio layer: PulseAudio, JACK via PipeWire, and ALSA.
+//! Linux audio layer for CPAL and opt-in native PipeWire.
 //! Default preference is PulseAudio on hosts where it owns physical playback.
 //!
 //! The render callback does not allocate, lock, log, call D-Bus, or touch files.
@@ -31,6 +31,7 @@ pub enum Backend {
     Jack,
     Alsa,
     PulseAudio,
+    PipeWire,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +43,8 @@ pub struct DriverConfig {
     pub buffer_frames: u32,
     /// Ask for real-time scheduling for ALSA callback via RLIMIT_RTPRIO or RTKit.
     pub promote_realtime: bool,
+    #[cfg(feature = "native-pipewire")]
+    pub pipewire: crate::driver_pipewire::PipeWireConfig,
 }
 
 impl Default for DriverConfig {
@@ -52,6 +55,8 @@ impl Default for DriverConfig {
             sample_rate: 48_000,
             buffer_frames: 128,
             promote_realtime: true,
+            #[cfg(feature = "native-pipewire")]
+            pipewire: crate::driver_pipewire::PipeWireConfig::default(),
         }
     }
 }
@@ -91,10 +96,13 @@ impl std::error::Error for DriverError {}
 
 pub struct AudioDriver {
     // Dropped on the owning control thread when AudioDriver is dropped.
-    _stream: Stream,
+    _cpal: Option<Stream>,
+    #[cfg(feature = "native-pipewire")]
+    _native: Option<crate::driver_pipewire::PipeWireStream>,
     controller: Controller,
     info: DriverInfo,
     startup: Arc<StartupTiming>,
+    fallback_reason: Option<String>,
 }
 
 // Zero means the callback has not arrived; elapsed nanoseconds are stored plus
@@ -162,12 +170,44 @@ impl AudioDriver {
             ));
         }
 
-        // Backend fallback for supported-device discovery. The graph is consumed
-        // when building a callback, so stream *startup* failures are returned.
+        #[cfg(not(feature = "native-pipewire"))]
+        let fallback_reason = (desired.backend_preference == Backend::PipeWire)
+            .then(|| "this build has no native PipeWire support".into());
+        #[cfg(feature = "native-pipewire")]
+        let (graph, fallback_reason) = if desired.backend_preference == Backend::PipeWire {
+            match crate::driver_pipewire::PipeWireStream::start(graph, desired, opened_ns) {
+                Ok((stream, controller, info, startup)) => {
+                    return Ok(Self {
+                        _cpal: None,
+                        _native: Some(stream),
+                        controller,
+                        info,
+                        startup,
+                        fallback_reason: None,
+                    });
+                }
+                Err((graph, reason)) => (*graph, Some(reason)),
+            }
+        } else {
+            (graph, None)
+        };
+        Self::start_cpal(graph, desired, opened_ns, fallback_reason)
+    }
+
+    fn start_cpal(
+        graph: AudioGraph,
+        desired: &DriverConfig,
+        opened_ns: u64,
+        fallback_reason: Option<String>,
+    ) -> Result<Self, DriverError> {
+        // CPAL consumes the graph when building the callback. Its fallback is
+        // therefore limited to supported-device discovery as before.
         let order = match desired.backend_preference {
             Backend::Jack => [Backend::Jack, Backend::PulseAudio, Backend::Alsa],
             Backend::Alsa => [Backend::Alsa, Backend::PulseAudio, Backend::Jack],
-            Backend::PulseAudio => [Backend::PulseAudio, Backend::Alsa, Backend::Jack],
+            Backend::PulseAudio | Backend::PipeWire => {
+                [Backend::PulseAudio, Backend::Alsa, Backend::Jack]
+            }
         };
         let mut selected = None;
         let mut last_error = String::new();
@@ -180,8 +220,12 @@ impl AudioDriver {
                 Err(error) => last_error = error.to_string(),
             }
         }
+        let failure = |message: String| match &fallback_reason {
+            Some(reason) => format!("Native PipeWire unavailable ({reason}); {message}"),
+            None => message,
+        };
         let (device, stream_config, mut info) = selected.ok_or_else(|| {
-            DriverError::NoDevice(format!("no supported audio output: {last_error}"))
+            DriverError::NoDevice(failure(format!("no supported audio output: {last_error}")))
         })?;
         let channels = usize::from(info.channels);
         let (controller, mut processor) = create_engine(graph);
@@ -245,10 +289,10 @@ impl AudioDriver {
                 },
                 None,
             )
-            .map_err(|error| DriverError::Cpal(format!("build stream: {error}")))?;
+            .map_err(|error| DriverError::Cpal(failure(format!("build stream: {error}"))))?;
         stream
             .play()
-            .map_err(|error| DriverError::Cpal(format!("play stream: {error}")))?;
+            .map_err(|error| DriverError::Cpal(failure(format!("play stream: {error}"))))?;
         // Control-thread operation only. Never performs D-Bus or priority syscalls
         // from the real-time audio callback.
         let mut tid = 0;
@@ -269,10 +313,13 @@ impl AudioDriver {
         };
         info.render_workers = render_workers;
         Ok(Self {
-            _stream: stream,
+            _cpal: Some(stream),
+            #[cfg(feature = "native-pipewire")]
+            _native: None,
             controller,
             info,
             startup,
+            fallback_reason,
         })
     }
 
@@ -287,6 +334,15 @@ impl AudioDriver {
 
     pub fn info(&self) -> &DriverInfo {
         &self.info
+    }
+
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
+    }
+
+    #[cfg(feature = "native-pipewire")]
+    pub fn pipewire_capture(&self) -> Option<&crate::driver_pipewire::PipeWireCapture> {
+        self._native.as_ref().map(|stream| stream.capture())
     }
 
     /// Time from entering `start` to the first output callback. `None` means
@@ -333,6 +389,7 @@ fn select_device(
         Backend::Jack => cpal::HostId::Jack,
         Backend::Alsa => cpal::HostId::Alsa,
         Backend::PulseAudio => cpal::HostId::PulseAudio,
+        Backend::PipeWire => unreachable!("native PipeWire does not use CPAL"),
     };
     if !cpal::available_hosts().contains(&host_id) {
         return Err(DriverError::NoDevice(format!(
@@ -428,6 +485,7 @@ pub fn enumerate_device_names() -> Vec<(String, String)> {
             Backend::Jack => cpal::HostId::Jack,
             Backend::Alsa => cpal::HostId::Alsa,
             Backend::PulseAudio => cpal::HostId::PulseAudio,
+            Backend::PipeWire => unreachable!("native PipeWire does not use CPAL"),
         };
         if let Ok(host) = cpal::host_from_id(host_id)
             && let Ok(devices) = host.output_devices()

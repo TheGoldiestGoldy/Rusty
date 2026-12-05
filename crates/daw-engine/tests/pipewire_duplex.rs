@@ -3,7 +3,8 @@
 #![cfg(feature = "native-pipewire")]
 
 use daw_engine::{
-    EngineCommand, GraphBuilder, NodeSpec, Source,
+    AudioDriver, DriverConfig, EngineCommand, GraphBuilder, NodeSpec, Source,
+    driver::Backend,
     driver_pipewire::{MAX_DUPLEX_FRAMES, NativeDuplex},
 };
 use pipewire::{context::ContextRc, main_loop::MainLoopRc, properties::properties, spa, sys};
@@ -516,6 +517,7 @@ struct SignalData {
     good_blocks: std::sync::atomic::AtomicU64,
     oversized_callbacks: std::sync::atomic::AtomicU64,
     oversized_nonzero: std::sync::atomic::AtomicU64,
+    monitored_blocks: std::sync::atomic::AtomicU64,
 }
 
 /// The caller must own the live, dequeued buffer until after the final sample access.
@@ -591,16 +593,19 @@ unsafe extern "C" fn signal_process(
     }
     let oversized = frames > MAX_DUPLEX_FRAMES as u64;
     let mut matched = true;
+    let mut monitored = !data.source && !oversized;
     for (channel, level) in [0.125_f32, -0.375].into_iter().enumerate() {
         let port = data.ports[channel].load(Ordering::Relaxed);
         if port.is_null() {
             matched = false;
+            monitored = false;
             continue;
         }
         // SAFETY: this callback owns the port buffer until it queues it below.
         let buffer = unsafe { pipewire::sys::pw_filter_dequeue_buffer(port) };
         if buffer.is_null() {
             matched = false;
+            monitored = false;
             continue;
         }
         let bytes = (frames as usize * size_of::<f32>()) as u32;
@@ -618,15 +623,21 @@ unsafe extern "C" fn signal_process(
                             break;
                         }
                     } else {
-                        matched &= samples.add(i).read().abs() > 0.00001;
+                        let sample = samples.add(i).read();
+                        matched &= sample.abs() > 0.00001;
+                        monitored &= (sample - level).abs() < 0.00001;
                     }
                 }
             }
         } else {
             matched = false;
+            monitored = false;
         }
         // SAFETY: returns the buffer after its final sample access.
         unsafe { pipewire::sys::pw_filter_queue_buffer(port, buffer) };
+    }
+    if monitored {
+        data.monitored_blocks.fetch_add(1, Ordering::Relaxed);
     }
     if oversized && !data.source {
         data.oversized_callbacks.fetch_add(1, Ordering::Relaxed);
@@ -674,7 +685,8 @@ impl SignalFilter {
         } else {
             "Rusty-test-sink"
         };
-        let props = properties! { "node.name" => name, "node.always-process" => "true" };
+        let props = properties! { "node.name" => name, "node.always-process" => "true",
+        "media.class" => if source { "Audio/Source" } else { "Audio/Sink" } };
         // SAFETY: core is live; ownership of properties passes to PipeWire.
         let raw = unsafe {
             sys::pw_filter_new(
@@ -690,6 +702,7 @@ impl SignalFilter {
             good_blocks: Default::default(),
             oversized_callbacks: Default::default(),
             oversized_nonzero: Default::default(),
+            monitored_blocks: Default::default(),
         });
         // SAFETY: the C listener registration initializes this plain hook storage.
         let hook: Box<pipewire::spa::sys::spa_hook> = Box::new(unsafe { std::mem::zeroed() });
@@ -704,8 +717,8 @@ impl SignalFilter {
             _core: core.clone(),
         };
         for (i, name) in ["one", "two"].into_iter().enumerate() {
-            let props =
-                properties! { "format.dsp" => "32 bit float mono audio", "port.name" => name };
+            let props = properties! { "format.dsp" => "32 bit float mono audio", "port.name" => name,
+            "audio.channel" => ["FL", "FR"][i] };
             // SAFETY: filter is inactive and owns the resulting port and properties.
             let port = unsafe {
                 sys::pw_filter_add_port(
@@ -738,5 +751,238 @@ impl SignalFilter {
             0
         );
         filter
+    }
+}
+
+fn tone_graph() -> daw_engine::AudioGraph {
+    let mut graph = GraphBuilder::new(48_000);
+    graph
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::master(2));
+    graph.route(1, 2, 1.0);
+    graph.build().unwrap()
+}
+
+fn boot_driver(
+    graph: daw_engine::AudioGraph,
+    config: &DriverConfig,
+    loop_: &MainLoopRc,
+) -> AudioDriver {
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| AudioDriver::start(graph, config));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() && Instant::now() < deadline {
+            loop_
+                .loop_()
+                .iterate(pipewire::loop_::Timeout::Finite(Duration::from_millis(5)));
+        }
+        assert!(handle.is_finished(), "audio driver startup deadline");
+        handle.join().unwrap().unwrap()
+    })
+}
+
+fn wait_for_audio(loop_: &MainLoopRc, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !condition() && Instant::now() < deadline {
+        loop_
+            .loop_()
+            .iterate(pipewire::loop_::Timeout::Finite(Duration::from_millis(5)));
+    }
+    assert!(condition(), "audio did not arrive before the test deadline");
+}
+
+#[test]
+#[ignore = "starts private PipeWire and PulseAudio daemons"]
+fn private_app_driver() {
+    use std::{io::Read, sync::atomic::Ordering::Relaxed};
+    const CHILD: &str = "RUSTY_PRIVATE_APP_DRIVER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let runtime = std::env::temp_dir().join(format!("rusty-pulse-app-{}", std::process::id()));
+        std::fs::create_dir(&runtime).unwrap();
+        let socket = runtime.join("native");
+        let pulse = Command::new("pulseaudio")
+            .args([
+                "--daemonize=no",
+                "--exit-idle-time=-1",
+                "--use-pid-file=no",
+                "-n",
+                "--load=module-null-sink sink_name=rusty_private rate=48000 channels=2",
+            ])
+            .arg(format!(
+                "--load=module-native-protocol-unix socket={} auth-anonymous=1",
+                socket.display()
+            ))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("PULSE_RUNTIME_PATH", &runtime)
+            .env("PULSE_STATE_PATH", &runtime)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/no-bus", runtime.display()),
+            )
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _pulse = Daemon(pulse, runtime.clone());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !socket.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(socket.exists(), "private Pulse socket did not appear");
+        let alsa_conf = runtime.join("alsa.conf");
+        std::fs::write(&alsa_conf, "pcm.!default { type null }\n").unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "private_app_driver", "--nocapture"])
+            .env(CHILD, "1")
+            .env("PULSE_SERVER", format!("unix:{}", socket.display()))
+            .env("PIPEWIRE_REMOTE", runtime.join("no-inherited-remote"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("ALSA_CONFIG_PATH", alsa_conf)
+            .spawn()
+            .unwrap();
+        wait_for_child(
+            child,
+            "private app driver fixture",
+            Duration::from_secs(22),
+            || {
+                std::thread::sleep(Duration::from_millis(5));
+            },
+        );
+        return;
+    }
+    let (_daemon, remote) = private_daemon(
+        "app",
+        "{ name = libpipewire-module-client-node }",
+        "default.clock.quantum = 256",
+    );
+    let loop_ = MainLoopRc::new(None).unwrap();
+    let context = ContextRc::new(&loop_, None).unwrap();
+    let core = context
+        .connect_fd_rc(UnixStream::connect(&remote).unwrap().into(), None)
+        .unwrap();
+    let source = SignalFilter::new(&core, true);
+    let sink = SignalFilter::new(&core, false);
+    // SAFETY: the retained fixture owns this userdata and only the atomics are read here.
+    let sink_data = unsafe { &*sink.data };
+    let mut config = DriverConfig {
+        backend_preference: Backend::PipeWire,
+        promote_realtime: false,
+        ..DriverConfig::default()
+    };
+    config.pipewire.remote = Some(remote.clone());
+    config.pipewire.output = Some("Rusty-test-sink".into());
+    config.pipewire.input = Some("Rusty-test-source".into());
+    assert!(config.pipewire.reachable());
+    let mut driver = boot_driver(tone_graph(), &config, &loop_);
+    assert_eq!(
+        driver.info().backend,
+        "PipeWire",
+        "{:?}",
+        driver.fallback_reason()
+    );
+    assert!(driver.startup_to_first_callback().is_some());
+    driver.controller().immediate(EngineCommand::Play).unwrap();
+    wait_for_audio(&loop_, || sink_data.good_blocks.load(Relaxed) > 2);
+    let capture = driver.pipewire_capture().unwrap();
+    wait_for_audio(&loop_, || capture.available());
+    let ring = capture.monitor();
+    let frame = ring.frame_at(ring.next_index() - 1).unwrap();
+    assert_eq!((frame.left, frame.right), (0.125, -0.375));
+
+    let mut monitor = GraphBuilder::new(48_000);
+    monitor
+        .add_node(NodeSpec::audio(
+            1,
+            Source::PipeWireInput {
+                capture: config.pipewire.capture.clone(),
+                channels: Some(daw_core::RecordInputChannels::Stereo),
+                cursor: ring.next_index(),
+                fallback: Default::default(),
+                fallback_cursor: 0,
+            },
+        ))
+        .add_node(NodeSpec::master(2));
+    monitor.route(1, 2, 1.0);
+    assert!(driver.replace_graph(monitor.build().unwrap()).is_ok());
+    driver
+        .controller()
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    wait_for_audio(&loop_, || sink_data.monitored_blocks.load(Relaxed) > 2);
+    assert!(!driver.telemetry().health.device_lost.load(Relaxed));
+    drop(driver);
+
+    drop(source);
+    let before = sink_data.good_blocks.load(Relaxed);
+    let mut driver = boot_driver(tone_graph(), &config, &loop_);
+    assert_eq!(
+        driver.info().backend,
+        "PipeWire",
+        "{:?}",
+        driver.fallback_reason()
+    );
+    driver.controller().immediate(EngineCommand::Play).unwrap();
+    wait_for_audio(&loop_, || sink_data.good_blocks.load(Relaxed) > before + 2);
+    assert!(!driver.pipewire_capture().unwrap().available());
+    drop(driver);
+    println!(
+        "App driver: routed playback, distinct stereo capture and monitored samples, graph swap and playback-only restart"
+    );
+
+    let (_reject, rejected_socket) =
+        private_daemon("app-reject", "", "default.clock.quantum = 256");
+    for (remote, error) in [
+        (remote.with_file_name("missing"), "remote connection failed"),
+        (rejected_socket, "filter rejected"),
+    ] {
+        config.pipewire.remote = Some(remote);
+        let mut driver = boot_driver(tone_graph(), &config, &loop_);
+        assert_eq!(driver.info().backend, "PulseAudio");
+        assert!(
+            driver.fallback_reason().unwrap().contains(error),
+            "{:?}",
+            driver.fallback_reason()
+        );
+        assert!(driver.pipewire_capture().is_none());
+        driver.controller().immediate(EngineCommand::Play).unwrap();
+
+        // Observe the intact graph at the private fallback sink's monitor.
+        let mut recorder = Command::new("parec")
+            .args([
+                "--raw",
+                "--format=float32le",
+                "--rate=48000",
+                "--channels=2",
+                "--device=rusty_private.monitor",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = recorder.stdout.take().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut pcm = [0; 4096];
+            while pipe.read_exact(&mut pcm).is_ok() {
+                if pcm
+                    .chunks_exact(4)
+                    .any(|s| f32::from_le_bytes(s.try_into().unwrap()).abs() > 1e-5)
+                {
+                    let _ = send.send(());
+                    break;
+                }
+            }
+        });
+        let result = receive.recv_timeout(Duration::from_secs(3));
+        let _ = recorder.kill();
+        recorder.wait().unwrap();
+        reader.join().unwrap();
+        result.expect("no PCM from fallback graph at the private Pulse monitor");
+        assert!(driver.startup_to_first_callback().is_some());
+        println!("App driver: {error} fell back to audible-range PCM at the private Pulse monitor");
     }
 }

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Experimental native duplex filter and bounded planar processing.
-//!
-//! This module is deliberately not connected to the driver selector. The native
-//! entry point still requires private routing and callback safety validation.
+//! Native duplex filter and bounded planar processing.
+
+#[path = "driver_pipewire_app.rs"]
+mod app;
+pub(crate) use app::PipeWireStream;
+pub use app::{PipeWireCapture, PipeWireConfig};
 
 use std::sync::Arc;
 
@@ -21,6 +23,8 @@ pub struct DuplexProcessor {
     capture: Arc<RecordingMonitor>,
     timing: Arc<StartupTiming>,
     first_callback: bool,
+    app_capture: Option<Arc<PipeWireCapture>>,
+    telemetry: Arc<crate::engine::EngineTelemetry>,
 }
 
 impl DuplexProcessor {
@@ -30,6 +34,7 @@ impl DuplexProcessor {
         opened_ns: u64,
     ) -> (Self, Controller, Arc<RecordingMonitor>, Arc<StartupTiming>) {
         let (controller, render) = create_engine(graph);
+        let telemetry = Arc::clone(controller.telemetry());
         let capture = Arc::new(RecordingMonitor::new());
         let timing = Arc::new(StartupTiming::new(opened_ns));
         (
@@ -39,6 +44,8 @@ impl DuplexProcessor {
                 capture: Arc::clone(&capture),
                 timing: Arc::clone(&timing),
                 first_callback: true,
+                app_capture: None,
+                telemetry,
             },
             controller,
             capture,
@@ -67,27 +74,38 @@ impl DuplexProcessor {
         let (Some(left_out), Some(right_out)) = (left_out, right_out) else {
             return false;
         };
-        let [Some(left_in), Some(right_in)] = input else {
-            return false;
-        };
         if frames == 0
             || frames > MAX_DUPLEX_FRAMES
-            || [
-                left_in.len(),
-                right_in.len(),
-                left_out.len(),
-                right_out.len(),
-            ]
-            .iter()
-            .any(|&len| len != frames)
+            || left_out.len() != frames
+            || right_out.len() != frames
         {
             return false;
         }
-        for (&left, &right) in left_in.iter().zip(right_in) {
-            self.capture.write(StereoFrame { left, right });
+        if let [Some(left_in), Some(right_in)] = input
+            && left_in.len() == frames
+            && right_in.len() == frames
+        {
+            if self.app_capture.as_ref().is_none_or(|app| app.routed()) {
+                let capture = self
+                    .app_capture
+                    .as_ref()
+                    .map_or(&*self.capture, |app| app.monitor());
+                for (&left, &right) in left_in.iter().zip(right_in) {
+                    capture.write(StereoFrame { left, right });
+                }
+                if let Some(app) = &self.app_capture {
+                    app.publish(now_ns);
+                }
+            }
+        } else if self.app_capture.is_none() {
+            return false;
         }
         let interleaved = &mut self.interleaved[..frames * 2];
-        self.render.process_interleaved_at(interleaved, 2, now_ns);
+        let health = &self.telemetry.health;
+        health
+            .last_buffer_frames
+            .store(frames as u32, std::sync::atomic::Ordering::Relaxed);
+        health.guarded_process_at(&mut self.render, interleaved, 2, now_ns);
         for ((left, right), frame) in left_out
             .iter_mut()
             .zip(right_out)
@@ -108,11 +126,57 @@ mod native {
     use std::{
         cell::UnsafeCell,
         ffi::c_void,
-        os::unix::net::UnixStream,
+        os::{
+            fd::{FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
         path::Path,
         ptr,
         sync::atomic::{AtomicBool, AtomicU64, Ordering},
     };
+
+    pub(super) fn connect_remote(remote: &Path) -> Result<OwnedFd, String> {
+        if !remote.is_absolute() {
+            return Err("PipeWire remote socket must be an absolute path".into());
+        }
+        // SAFETY: zero is a valid initial sockaddr_un, and we initialize the family and path.
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let path = remote.as_os_str().as_bytes();
+        if path.len() >= address.sun_path.len() || path.contains(&0) {
+            return Err("invalid PipeWire socket path".into());
+        }
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (byte, dest) in path.iter().zip(&mut address.sun_path) {
+            *dest = *byte as libc::c_char;
+        }
+        // SAFETY: no borrowed storage is passed to socket, and ownership of a valid fd is unique.
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        let connection_error = || {
+            format!(
+                "PipeWire remote connection failed: {}",
+                std::io::Error::last_os_error()
+            )
+        };
+        if raw < 0 {
+            return Err(connection_error());
+        }
+        // SAFETY: raw is the new socket descriptor, owned here even if connect fails.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let len =
+            (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1) as libc::socklen_t;
+        // SAFETY: address contains len valid bytes. The local nonblocking connection either
+        // succeeds immediately or is treated as unavailable, including a full listen backlog.
+        if unsafe { libc::connect(raw, (&raw const address).cast(), len) } < 0 {
+            return Err(connection_error());
+        }
+        Ok(fd)
+    }
 
     struct CallbackData {
         realtime: UnsafeCell<NativeBufferProcessor>,
@@ -182,10 +246,11 @@ mod native {
                 .unwrap_or(false);
             let usable = rate_ok
                 && (1..=MAX_DUPLEX_FRAMES).contains(&size)
-                && buffers.iter().all(|p| !p.is_null())
+                && buffers[2..].iter().all(|p| !p.is_null())
                 && output_ranges_disjoint;
+            let input_usable = buffers[..2].iter().all(|p| !p.is_null());
             if usable {
-                for (channel, &source) in buffers[..2].iter().enumerate() {
+                for (channel, &source) in buffers[..2].iter().enumerate().filter(|_| input_usable) {
                     // SAFETY: the caller validated the readable span. Scratch
                     // storage is disjoint from all server-owned buffers.
                     unsafe {
@@ -196,7 +261,10 @@ mod native {
                 let [left_out, right_out] = &mut *self.output;
                 self.processor.process(
                     size,
-                    [Some(&left_in[..size]), Some(&right_in[..size])],
+                    [
+                        input_usable.then(|| &left_in[..size]),
+                        input_usable.then(|| &right_in[..size]),
+                    ],
                     [Some(&mut left_out[..size]), Some(&mut right_out[..size])],
                     now,
                 );
@@ -585,15 +653,38 @@ mod native {
             frames: u32,
             fixed: bool,
         ) -> Result<(Self, Controller, Arc<RecordingMonitor>, Arc<StartupTiming>), String> {
+            Self::open_inner(event_loop, remote, graph, frames, fixed, None)
+        }
+
+        pub(super) fn open_app(
+            event_loop: MainLoopRc,
+            remote: &Path,
+            graph: AudioGraph,
+            frames: u32,
+            fixed: bool,
+            capture: Arc<PipeWireCapture>,
+        ) -> Result<(Self, Controller, Arc<StartupTiming>), String> {
+            let (filter, controller, _, timing) =
+                Self::open_inner(event_loop, remote, graph, frames, fixed, Some(capture))?;
+            Ok((filter, controller, timing))
+        }
+
+        fn open_inner(
+            event_loop: MainLoopRc,
+            remote: &Path,
+            graph: AudioGraph,
+            frames: u32,
+            fixed: bool,
+            app_capture: Option<Arc<PipeWireCapture>>,
+        ) -> Result<(Self, Controller, Arc<RecordingMonitor>, Arc<StartupTiming>), String> {
             let rate = graph.sample_rate();
             if frames == 0 || frames as usize > MAX_DUPLEX_FRAMES || rate == 0 {
                 return Err("invalid requested rate or quantum".into());
             }
-            if !remote.is_absolute() {
-                return Err("PipeWire remote socket must be an absolute path".into());
-            }
-            let (processor, controller, capture, timing) =
+            let socket = connect_remote(remote)?;
+            let (mut processor, controller, capture, timing) =
                 NativeBufferProcessor::new(graph, crate::health::monotonic_ns());
+            processor.processor.app_capture = app_capture;
             let mut data = Box::new(CallbackData {
                 realtime: UnsafeCell::new(processor),
                 ports: [ptr::null_mut(); 4],
@@ -607,11 +698,9 @@ mod native {
                 #[cfg(feature = "rt-guard")]
                 allocation_violation: AtomicBool::new(false),
             });
-            let socket = UnixStream::connect(remote)
-                .map_err(|e| format!("PipeWire remote connection failed: {e}"))?;
             let context = ContextRc::new(&event_loop, None).map_err(|e| e.to_string())?;
             let core = context
-                .connect_fd_rc(socket.into(), None)
+                .connect_fd_rc(socket, None)
                 .map_err(|e| format!("PipeWire remote connection failed: {e}"))?;
             let latency = format!("{frames}/{rate}");
             let mut props = properties! { "node.name" => "Rusty", "media.role" => "Production", "node.latency" => latency.as_str(), "node.always-process" => "true" };
@@ -734,6 +823,10 @@ mod native {
         pub fn node_id(&self) -> u32 {
             // SAFETY: the filter is live on its owning loop thread.
             unsafe { sys::pw_filter_get_node_id(self.filter) }
+        }
+
+        pub(super) fn core(&self) -> &pipewire::core::CoreRc {
+            &self._core
         }
     }
 }

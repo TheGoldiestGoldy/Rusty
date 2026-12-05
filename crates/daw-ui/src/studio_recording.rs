@@ -12,6 +12,8 @@ use std::os::unix::net::UnixStream;
 
 struct ActiveRecording {
     input_stream: Option<PinnedCaptureStream>,
+    #[cfg(feature = "native-pipewire")]
+    native: bool,
     tap: Option<Arc<TrackCaptureStatus>>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<Result<u64, String>>>,
@@ -156,6 +158,17 @@ fn spawn_wav_writer_until(
     channels: u16,
     preview: Arc<CapturePreview>,
 ) -> Result<std::thread::JoinHandle<Result<u64, String>>, String> {
+    spawn_wav_writer_from(path, move |_| consumer.pop().ok(), stopped, rate, channels, preview)
+}
+
+fn spawn_wav_writer_from(
+    path: PathBuf,
+    mut next_frame: impl FnMut(bool) -> Option<StereoFrame> + Send + 'static,
+    stopped: impl Fn() -> bool + Send + 'static,
+    rate: u32,
+    channels: u16,
+    preview: Arc<CapturePreview>,
+) -> Result<std::thread::JoinHandle<Result<u64, String>>, String> {
     std::thread::Builder::new().name("rustie-wav-recorder".into())
         .spawn(move || -> Result<u64, String> {
             let spec = hound::WavSpec { channels, sample_rate: rate,
@@ -170,8 +183,8 @@ fn spawn_wav_writer_until(
                 // visible, all frames published by the retired input stream
                 // must be visible to this pop too.
                 let stopping = stopped();
-                match consumer.pop() {
-                    Ok(frame) => {
+                match next_frame(stopping) {
+                    Some(frame) => {
                         wav.write_sample(frame.left).map_err(|e| e.to_string())?;
                         if channels == 2 {
                             wav.write_sample(frame.right).map_err(|e| e.to_string())?;
@@ -183,13 +196,24 @@ fn spawn_wav_writer_until(
                             peak = 0.0;
                         }
                     }
-                    Err(_) if stopping => break,
-                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                    None if stopping => break,
+                    None => std::thread::sleep(Duration::from_millis(2)),
                 }
             }
             wav.finalize().map_err(|e| e.to_string())?;
             Ok(frames)
         }).map_err(|e| format!("Start WAV writer: {e}"))
+}
+
+#[cfg(feature = "native-pipewire")]
+fn pipewire_track_channels(
+    config: &daw_engine::driver_pipewire::PipeWireConfig,
+    track: &Track,
+) -> Option<RecordInputChannels> {
+    match track.record_input_id.as_deref().or(track.record_input.as_deref()) {
+        Some(selected) if config.input.as_deref() != Some(selected) => None,
+        _ => Some(track.record_input_channels),
+    }
 }
 
 const CAPTURE_FRAGMENT_FRAMES: u32 = 512;
@@ -764,6 +788,18 @@ impl Studio {
                 peak: f32::from_bits(recording.clock.meter_peak.load(Ordering::Relaxed)),
             };
         }
+        #[cfg(feature = "native-pipewire")]
+        if let Some(capture) = self.current_audio_driver().and_then(AudioDriver::pipewire_capture) {
+            return if self.project.tracks.iter().find(|track| track.id == track_id)
+                .and_then(|track| pipewire_track_channels(&self.pipewire, track)).is_none()
+            {
+                TrackInputStatus::Unavailable("The track selects a different input from the native stereo endpoint")
+            } else if capture.available() {
+                TrackInputStatus::Ready { peak: capture.monitor().last_peak() }
+            } else {
+                TrackInputStatus::Unavailable("The native stereo input has no capture buffers")
+            };
+        }
         if let Some((_, Err(error))) = &self.capture_devices
             && self.input_probes.contains_key(&track_id)
         {
@@ -805,6 +841,12 @@ impl Studio {
     fn poll_track_input(&mut self, ctx: &egui::Context) {
         let recording_track = self.recorder.as_ref().map(|recording| recording.track_id);
         let wanted = self.wanted_input_tracks();
+        #[cfg(feature = "native-pipewire")]
+        if self.current_audio_driver().and_then(AudioDriver::pipewire_capture).is_some() {
+            self.input_probes.clear();
+            if !wanted.is_empty() { ctx.request_repaint_after(Duration::from_millis(50)); }
+            return;
+        }
         // Close inputs nobody needs any more (disarmed and deselected).
         self.input_probes.retain(|id, _| wanted.contains(id));
         if wanted.is_empty() {
@@ -912,6 +954,8 @@ impl Studio {
         )?;
         let recording = ActiveRecording {
             input_stream: None, tap: Some(status), stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "native-pipewire")]
+            native: false,
             worker: Some(worker), dropped: Arc::new(AtomicU64::new(0)),
             path, track_id, start_frame: self.playhead_frame, arm_frame: 0,
             armed_ns: 0, clock: Arc::new(CaptureClock::default()), output_delay_frames: 0,
@@ -972,6 +1016,16 @@ impl Studio {
         {
             self.start_track_take(track.id, tap);
             return;
+        }
+        #[cfg(feature = "native-pipewire")]
+        if self.backend == Backend::PipeWire {
+            if self.current_audio_driver().is_none() {
+                self.start_monitor_driver();
+            }
+            if self.current_audio_driver().and_then(AudioDriver::pipewire_capture).is_some() {
+                if let Err(error) = self.start_pipewire_take() { self.error = Some(error); }
+                return;
+            }
         }
         self.capture_devices_now();
         let (source, channels) = match self.track_capture_settings(self.selected_track) {
@@ -1061,6 +1115,8 @@ impl Studio {
                 };
                 self.recorder = Some(ActiveRecording {
                     input_stream: Some(parts.stream), tap: None, stop: parts.stopped,
+                    #[cfg(feature = "native-pipewire")]
+                    native: false,
                     worker: Some(parts.writer), dropped: parts.dropped,
                     path: path.clone(), track_id, start_frame, arm_frame,
                     armed_ns,
@@ -1089,6 +1145,88 @@ impl Studio {
                 self.error = Some(error);
             }
         }
+    }
+
+    #[cfg(feature = "native-pipewire")]
+    fn start_pipewire_take(&mut self) -> Result<(), String> {
+        use daw_engine::driver_pipewire::PipeWireCapture;
+        let capture = Arc::clone(&self.pipewire.capture);
+        if !capture.available() { return Err("The native stereo input has no capture buffers".into()); }
+        let target = self.selected_track.and_then(|id| self.project.tracks.iter()
+            .find(|track| track.id == id && track.kind == TrackKind::Audio));
+        let channels = match target {
+            Some(track) => pipewire_track_channels(&self.pipewire, track)
+                .ok_or("The track selects a different input from the native stereo endpoint")?,
+            None => RecordInputChannels::Stereo,
+        };
+        let track_id = target.map_or(self.next_id, |track| track.id);
+        let path = next_take_path(track_id)?;
+        if target.is_none() {
+            self.add_audio_track();
+            if self.selected_track != Some(track_id) { return Err("Cannot add a track for the take".into()); }
+        }
+        self.view = View::Arrangement;
+        let started_transport = !self.playing;
+        if started_transport {
+            self.start_playback();
+            if !self.playing { return Err("Cannot start the transport for audio recording".into()); }
+            self.wait_for_engine_transport();
+        }
+        if !capture.available() {
+            if started_transport { self.pause_playback(); }
+            return Err("The native stereo input stopped delivering buffers".into());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_frames = Arc::clone(&dropped);
+        let clock = Arc::new(CaptureClock::default());
+        let worker_clock = Arc::clone(&clock);
+        let preview = Arc::new(CapturePreview::new());
+        let arm_frame = self.midi_transport_frame();
+        let armed_ns = arm_capture(&clock);
+        let mut cursor = capture.monitor().next_index();
+        let mut end = None;
+        let worker = spawn_wav_writer_from(
+            partial_path(&path),
+            move |stopping| {
+                let monitor = capture.monitor();
+                let newest = monitor.next_index();
+                let limit = if stopping { *end.get_or_insert(newest) } else { newest };
+                let oldest = newest.saturating_sub(daw_engine::monitor::MONITOR_FRAMES as u64 - 1);
+                if cursor < oldest.min(limit) {
+                    dropped_frames.fetch_add(oldest.min(limit) - cursor, Ordering::Relaxed);
+                    cursor = oldest.min(limit);
+                }
+                if cursor >= limit { return None; }
+                let frame = PipeWireCapture::select_channels(monitor.frame_at(cursor)?, channels);
+                cursor += 1;
+                worker_clock.accepted_frames.fetch_add(1, Ordering::Release);
+                worker_clock.meter_peak.store(frame.left.abs().max(frame.right.abs()).to_bits(), Ordering::Relaxed);
+                Some(frame)
+            },
+            move || stopped.load(Ordering::Acquire),
+            self.sample_rate,
+            if channels == RecordInputChannels::Stereo { 2 } else { 1 },
+            Arc::clone(&preview),
+        );
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(error) => {
+                if started_transport { self.pause_playback(); }
+                return Err(error);
+            }
+        };
+        let label = self.pipewire.input.as_deref().unwrap_or("PipeWire stereo input");
+        self.recorder = Some(ActiveRecording {
+            input_stream: None, native: true, tap: None, stop, worker: Some(worker), dropped,
+            path, track_id, start_frame: arm_frame, arm_frame, armed_ns, clock,
+            output_delay_frames: 0, preview, alignment: RecordingAlignment { arm_frame, ..Default::default() },
+            progress_frames: 0, progress_at: Instant::now(),
+        });
+        self.status = format!("Recording → {label} (click REC or Stop to finish)");
+        self.error = None;
+        Ok(())
     }
 
     /// Block (briefly) until the output callback has run at least once after
@@ -1308,6 +1446,13 @@ impl Studio {
             frames
         };
         let seconds = stalled_frames as f64 / self.sample_rate as f64;
+        #[cfg(feature = "native-pipewire")]
+        if self.recorder.as_ref().is_some_and(|recording| recording.native) {
+            self.finish_recording();
+            let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
+            self.error = Some(format!("Native capture stopped delivering audio. {outcome}"));
+            return;
+        }
         self.drop_all_drivers();
         self.playing = false;
         self.finish_recording();

@@ -17,6 +17,10 @@ struct ParkedDriver {
 }
 
 impl Studio {
+    fn current_audio_driver(&self) -> Option<&AudioDriver> {
+        self.driver.as_ref().or_else(|| self.parked_driver.as_ref().map(|parked| &parked.driver))
+    }
+
     /// Stop the transport but keep the device stream open for the next Play.
     fn park_driver(&mut self) {
         let Some(mut driver) = self.driver.take() else {

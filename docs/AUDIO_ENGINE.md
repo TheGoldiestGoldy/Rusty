@@ -71,7 +71,9 @@ UI / control thread
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.
 - Simple built-in 16-voice sine synth; not a production sample/synthesis engine.
 - PCM output through CPAL 0.18.2; enumerates native **ALSA**, **PulseAudio**, **JACK** hosts where present.
-- Driver validates 44.1, 48 and 96 kHz requests; buffer sizes 32..2048 frames, chosen in Audio / MIDI devices (32, 64, 128, 256, 512, 1024, 2048; saved in `~/.config/rustie/audio-buffer-frames`). JACK and PipeWire-JACK buffers are governed by the server. Changing the size restarts only the stream.
+- Driver validates 44.1, 48, 88.2 and 96 kHz requests. Choose 32–2048 frames in Settings > AUDIO or Audio / MIDI Devices. Rusty saves an explicit buffer in `~/.config/rustie/audio-buffer-frames`. JACK and PipeWire-JACK use the server's buffer. Native PipeWire requests a fixed quantum only when a buffer was explicitly chosen.
+- Build with `cargo build --release --locked -p daw-ui --features native-pipewire` to enable **PIPEWIRE (new)** in Settings > AUDIO after the background connection check. The stereo route follows the server's default endpoints. Set `RUSTY_PIPEWIRE_OUTPUT` or `RUSTY_PIPEWIRE_INPUT` to an exact PipeWire `node.name` to pin an endpoint for that launch. The native graph rate must match the app rate. AUTO starts at 48 kHz on a cold native launch.
+- For a native input take, use a track with Auto input or a saved input matching the explicit native input name. The stereo pair feeds the existing monitor and WAV take paths. If the source is missing, playback continues and the app reports capture unavailable. If the native output cannot start, the app displays the fallback driver and reason and tries PulseAudio, ALSA and JACK in that order. The saved choice can be retried with Restart Audio.
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
