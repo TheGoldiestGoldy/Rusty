@@ -73,7 +73,9 @@ impl PipeWireCapture {
     }
 
     pub(super) fn publish(&self, now: u64, first: u64, project_frame: Option<u64>) {
-        self.block_seq.fetch_add(1, Ordering::AcqRel);
+        self.block_seq.fetch_add(1, Ordering::Relaxed);
+        // Pair with the reader's acquire fence if it observes a new payload field.
+        std::sync::atomic::fence(Ordering::Release);
         self.block_first.store(first, Ordering::Relaxed);
         self.block_project_frame
             .store(project_frame.unwrap_or(u64::MAX), Ordering::Relaxed);

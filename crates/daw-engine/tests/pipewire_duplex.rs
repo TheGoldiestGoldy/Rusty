@@ -787,7 +787,7 @@ fn boot_driver(
     })
 }
 
-fn wait_for_audio(loop_: &MainLoopRc, condition: impl Fn() -> bool) {
+fn wait_for_audio(loop_: &MainLoopRc, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while !condition() && Instant::now() < deadline {
         loop_
