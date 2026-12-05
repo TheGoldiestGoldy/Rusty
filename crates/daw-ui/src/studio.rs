@@ -159,7 +159,7 @@ pub struct Studio {
     /// Autosaves offered by File → Recover, newest first.
     recover_list: Option<Vec<AutosaveEntry>>,
     last_autosave: Instant,
-    autosave_job: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    autosave_job: Option<AutosaveJob>,
     media: HashMap<PathBuf, PreparedAudio>,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
@@ -885,16 +885,13 @@ impl Studio {
             "Open Rusty project"
         };
         args.push(title);
-        if save {
-            args.extend([
-                "--save",
-                "--confirm-overwrite",
-                "--filename=Untitled.rusty.json",
-            ]);
-        } else if audio {
+        if audio {
             args.push("--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff");
         } else {
-            args.push("--file-filter=Rusty projects | *.rusty.json *.slate.json *.json");
+            args.push("--file-filter=Rusty projects | *.rusty");
+            if save {
+                args.extend(["--save", "--confirm-overwrite", "--filename=Untitled.rusty"]);
+            }
         }
         let output = Command::new("zenity").args(&args).output().ok()?;
         if !output.status.success() {
@@ -2599,6 +2596,10 @@ impl Studio {
             self.project_path.clone()
         };
         let Some(path) = path else { return };
+        if !crate::is_native_project_path(&path) {
+            self.error = Some("Save Rusty projects with the .rusty extension.".into());
+            return;
+        }
         self.capture_live_plugin_states(None);
         self.start_save(path);
     }
@@ -2650,6 +2651,9 @@ impl Studio {
 
     /// Read, parse and validate a project file without touching the Studio.
     fn read_project_file(path: &Path) -> Result<(Project, Option<String>), String> {
+        if !crate::is_native_project_path(path) {
+            return Err("Open a Rusty project with the .rusty extension.".into());
+        }
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let loaded = load_project_bytes(&bytes)?;
         let read_only = loaded.read_only;
@@ -2692,6 +2696,10 @@ impl Studio {
         self.stop_playback();
         self.factory.previewer.clear();
         self.history = ProjectHistory::new(&project);
+        if let Some(job) = &mut self.autosave_job {
+            // Let the old write finish without applying it to the new history.
+            job.revision = None;
+        }
         self.autosaved_revision = self.history.revision();
         self.read_only = None;
         self.last_autosave = Instant::now();

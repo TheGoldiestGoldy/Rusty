@@ -1012,7 +1012,7 @@ mod clip_edit_tests {
         }
         writer.finalize().unwrap();
         let source_bytes = fs::read(&wav).unwrap();
-        let path = temp.join("editing.slate.json");
+        let path = temp.join("editing.rusty");
         let mut studio = Studio::with_sample_rate(48_000);
         assert_eq!(studio.bar_ticks(), 4 * PPQ);
         studio.project.time_signature = TimeSignature::new(6, 8).unwrap();

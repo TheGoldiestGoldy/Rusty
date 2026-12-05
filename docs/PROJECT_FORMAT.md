@@ -59,9 +59,10 @@ Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every save
 
 ## Saving, autosave and recovery
 
+- Native projects use the `.rusty` extension. They still contain the same versioned JSON.
 - Save and autosave take a `ProjectSnapshot` on the UI thread (tracks are shared through `Arc`; only tracks changed since the last undo check are copied) and serialize and write it on a background thread. Writes stay atomic: temporary file, `sync_all`, `rename`. Quitting waits for a running save.
 - The main save is pretty JSON (readable diffs, about 23 ms and 10.6 MB for an 80-track, 50,000-note test project in a release build). Autosaves are compact JSON (about 6 ms and 3.6 MB for the same project).
-- Autosaves go to `~/.local/share/rustie/autosaves/<name>-<hash>/autosave-<unix seconds>.slate.json`, at most once a minute while there are unsaved edits, and the newest 5 are kept. File → Recover lists them (and the single autosave file older builds wrote) with their age.
+- Autosaves go to `~/.local/share/rustie/autosaves/<name>-<hash>/autosave-<unix seconds>.rusty`, at most once a minute while there are unsaved edits, and the newest 5 are kept. File → Recover lists them with their age. Failed autosaves leave the project revision eligible for a later retry.
 
 ### Portable project proposal (NOT IMPLEMENTED)
 

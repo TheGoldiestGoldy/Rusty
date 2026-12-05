@@ -1327,15 +1327,15 @@ mod boot_tests {
     fn boot_project_loader_reports_bad_files() {
         let dir = std::env::temp_dir().join(format!("rusty-boot-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let bad = dir.join("broken.rusty.json");
+        let bad = dir.join("broken.rusty");
         fs::write(&bad, b"{ not json").unwrap();
         let counter = BootCounter::default();
         let error = load_project_for_boot(bad, 48_000, &counter)
             .err()
             .expect("broken file is an error");
-        assert!(error.contains("broken.rusty.json"), "{error}");
+        assert!(error.contains("broken.rusty"), "{error}");
 
-        let good = dir.join("starter.rusty.json");
+        let good = dir.join("starter.rusty");
         let studio = Studio::with_sample_rate(48_000);
         fs::write(&good, serde_json::to_vec(&studio.project).unwrap()).unwrap();
         let loaded = load_project_for_boot(good, 48_000, &counter).expect("valid project");
