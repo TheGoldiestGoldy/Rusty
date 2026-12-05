@@ -5,6 +5,7 @@
 **22 November 2026: development preview; Beta 1 remains NO-GO.**
 
 - PulseAudio startup sometimes failed to advance in one-second probes. Longer baseline retries first advanced after roughly 0.85–2.0 seconds. New seek behavior must not be described as fixing initial device startup without a specific retest.
+- Count-in and punch have synthetic timing coverage for hardware-input timestamps, compensated taps and MIDI. The AIR 192|6 still needs physical timing and listening acceptance. The count-in click uses the tempo at the take start and the transport time signature.
 - Physical headphone acceptance, reference-transient recording alignment, analogue round-trip latency and backend XRUN/deadline coverage remain separate gates.
 - Arrangement export now renders enabled CLAP/VST3 inserts with fresh isolated instances and current captured/native project state, but compatibility is proven only for the named LSP and Surge XT fixtures. A plug-in without a usable bundle/class/state, a worker that misses the five-second offline block deadline, or a plug-in reporting an infinite tail fails the export and removes the partial WAV. Dynamic tail changes after activation are not yet observed through a host callback.
 - Plug-in compatibility is limited to named combinations. The installed LSP VST3 bundle has a class-metadata failure. Worker isolation is process fault containment, not an OS security sandbox or a promise of inaudible failure.

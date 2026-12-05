@@ -52,6 +52,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("F1 / Ctrl+/", "Open and focus Settings search."),
     ("Ctrl+, / F3", "Toggle Settings / open its Devices page."),
     ("Ctrl+S / Ctrl+O", "Save / open a project."),
+    ("Ctrl+Shift+R", "Capture recent hardware MIDI into an Arrangement clip."),
     ("Ctrl+F", "Focus the Library search."),
     ("Space / Home", "Play or stop / return to the start."),
     ("Tab / Shift+Tab", "Switch Arrangement and Session / cycle the lower editor."),

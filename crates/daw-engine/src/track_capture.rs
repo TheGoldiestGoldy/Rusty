@@ -53,6 +53,7 @@ pub struct TrackCapture {
     queue: Producer<StereoFrame>,
     status: Arc<TrackCaptureStatus>,
     start: Option<u64>,
+    end: Option<u64>,
     next: Option<u64>,
     latency: Option<u64>,
 }
@@ -71,10 +72,17 @@ impl TrackCapture {
             queue,
             status: Arc::clone(&status),
             start: None,
+            end: None,
             next: None,
             latency: None,
         };
         (capture, consumer, status)
+    }
+
+    /// Bound capture on the PDC-compensated project timeline, with an exclusive end.
+    pub fn set_range(&mut self, start: u64, end: Option<u64>) {
+        self.start = Some(start);
+        self.end = end;
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -132,7 +140,15 @@ impl TrackCapture {
         if samples.is_empty() {
             return;
         }
-        let position = frame + offset - latency;
+        let position = frame.saturating_add(offset).saturating_sub(latency);
+        let length = self.end.map_or(samples.len(), |end| {
+            samples.len().min(end.saturating_sub(position) as usize)
+        });
+        if length == 0 {
+            self.status.stop();
+            return;
+        }
+        let samples = &samples[..length];
         if self.next.is_some_and(|next| next != position) {
             self.interrupt();
             return;
@@ -173,6 +189,12 @@ impl TrackCapture {
                 .ok();
             self.next = Some(position.saturating_add(written));
             self.status.frames.fetch_add(written, Ordering::Release);
+        }
+        if self
+            .end
+            .is_some_and(|end| position.saturating_add(written) >= end)
+        {
+            self.status.stop();
         }
         self.status.state.fetch_and(!WRITING, Ordering::Release);
     }
@@ -275,5 +297,36 @@ mod tests {
             assert_eq!([frame.left, frame.right], sample);
         }
         assert!(recorded.pop().is_err());
+    }
+}
+
+#[cfg(test)]
+mod punch_tests {
+    use super::*;
+
+    #[test]
+    fn punch_excludes_both_sides_of_window_after_compensating_latency() {
+        let (mut capture, mut input, status) = TrackCapture::new(1, false, 32);
+        capture.set_range(8, Some(13));
+        let samples = (0..24)
+            .map(|frame| StereoFrame {
+                left: frame as f32,
+                right: 0.0,
+            })
+            .collect::<Vec<_>>();
+        // At render frame 11 the tap contains project frame 8 (3 frames of PDC).
+        for (frame, block) in samples.chunks(4).enumerate() {
+            if !capture.stopped() {
+                capture.capture((frame * 4) as u64, 3, block);
+            }
+        }
+        let written = std::iter::from_fn(|| input.pop().ok())
+            .map(|frame| frame.left)
+            .collect::<Vec<_>>();
+        assert_eq!(written, [11.0, 12.0, 13.0, 14.0, 15.0]);
+        assert_eq!(status.first_frame(), Some(8));
+        assert_eq!(status.frames(), 5);
+        assert!(status.producer_stopped());
+        assert!(!status.interrupted());
     }
 }

@@ -13,6 +13,7 @@ use std::os::unix::net::UnixStream;
 struct ActiveRecording {
     input_stream: Option<PinnedCaptureStream>,
     tap: Option<Arc<TrackCaptureStatus>>,
+    timing: Option<RecordingPlan>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<Result<u64, String>>>,
     dropped: Arc<AtomicU64>,
@@ -145,7 +146,7 @@ fn spawn_wav_writer(
     channels: u16,
     preview: Arc<CapturePreview>,
 ) -> Result<std::thread::JoinHandle<Result<u64, String>>, String> {
-    spawn_wav_writer_until(path, consumer, move || stopped.load(Ordering::Acquire), rate, channels, preview)
+    spawn_wav_writer_until(path, consumer, move || stopped.load(Ordering::Acquire), rate, channels, preview, None)
 }
 
 fn spawn_wav_writer_until(
@@ -155,6 +156,7 @@ fn spawn_wav_writer_until(
     rate: u32,
     channels: u16,
     preview: Arc<CapturePreview>,
+    capture_clock: Option<Arc<CaptureClock>>,
 ) -> Result<std::thread::JoinHandle<Result<u64, String>>, String> {
     std::thread::Builder::new().name("rustie-wav-recorder".into())
         .spawn(move || -> Result<u64, String> {
@@ -172,6 +174,16 @@ fn spawn_wav_writer_until(
                 let stopping = stopped();
                 match consumer.pop() {
                     Ok(frame) => {
+                        if frames == 0 && let Some(clock) = &capture_clock {
+                            let padding = clock.timed_first_offset.load(Ordering::Acquire);
+                            for _ in 0..padding.saturating_mul(u64::from(channels)) {
+                                wav.write_sample(0.0_f32).map_err(|e| e.to_string())?;
+                            }
+                            frames = padding;
+                            for _ in 0..padding / frames_per_bin {
+                                frames_per_bin = preview.0.lock().unwrap().push(0.0);
+                            }
+                        }
                         wav.write_sample(frame.left).map_err(|e| e.to_string())?;
                         if channels == 2 {
                             wav.write_sample(frame.right).map_err(|e| e.to_string())?;
@@ -211,7 +223,17 @@ impl Drop for PinnedCaptureStream {
     }
 }
 
+struct TimedInputGate {
+    telemetry: Arc<EngineTelemetry>,
+    rate: u32,
+    limit: u64,
+}
+
 struct CaptureClock {
+    live_origin_ns: u64,
+    timed_gate: std::sync::OnceLock<TimedInputGate>,
+    timed_first_offset: AtomicU64,
+    timed_finished: AtomicBool,
     origin: std::time::Instant,
     armed_ns: AtomicU64,
     first_capture: AtomicU64,
@@ -226,6 +248,10 @@ struct CaptureClock {
 impl Default for CaptureClock {
     fn default() -> Self {
         Self {
+            live_origin_ns: live_clock_ns(),
+            timed_gate: std::sync::OnceLock::new(),
+            timed_first_offset: AtomicU64::new(0),
+            timed_finished: AtomicBool::new(false),
             origin: Instant::now(),
             armed_ns: AtomicU64::new(u64::MAX),
             first_capture: AtomicU64::new(u64::MAX),
@@ -246,6 +272,7 @@ impl CaptureClock {
 }
 
 struct CaptureSink {
+    timed_next_frame: Option<i64>,
     physical_channels: usize,
     selected_channels: RecordInputChannels,
     producer: rtrb::Producer<StereoFrame>,
@@ -281,14 +308,43 @@ fn capture_frame(bytes: &[u8], channels: RecordInputChannels) -> StereoFrame {
 
 impl pulseaudio::RecordSink for CaptureSink {
     fn write(&mut self, data: &[u8]) {
+        self.write_at(data, self.clock.elapsed_ns());
+    }
+}
+
+impl CaptureSink {
+    fn write_at(&mut self, data: &[u8], callback_ns: u64) {
         let stride = self.physical_channels * 4;
         if data.len() < stride {
             return;
         }
-        let callback_ns = self.clock.elapsed_ns();
         let armed_ns = self.clock.armed_ns.load(Ordering::Acquire);
         let mut recording = armed_ns != u64::MAX;
-        if recording && self.clock.first_capture.load(Ordering::Relaxed) == u64::MAX {
+        let len = data.len() / stride;
+        let mut slice = 0..len;
+        let mut timed_finished = false;
+        if let Some(gate) = self.clock.timed_gate.get() {
+            let captured = callback_ns.saturating_sub(self.clock.input_age_ns.load(Ordering::Relaxed));
+            let stamp = self.clock.live_origin_ns.saturating_add(captured);
+            let position = self.timed_next_frame.or_else(|| input_frame_from_record_start(&gate.telemetry, stamp, gate.rate));
+            recording = position.is_some();
+            if let Some(position) = position {
+                slice = input_record_slice(position, len, gate.limit);
+                if !slice.is_empty() && self.timed_next_frame.is_none() {
+                    let late = position.max(0) as u64;
+                    if late > u64::from(gate.rate) * CAPTURE_STALL_TIMEOUT.as_secs().max(1) {
+                        // A missing device interval must not create an arbitrarily large WAV.
+                        self.clock.failed.store(true, Ordering::Release);
+                        slice = 0..0;
+                    } else {
+                        self.clock.timed_first_offset.store(late, Ordering::Release);
+                    }
+                }
+                let next = position.saturating_add(len as i64);
+                if !slice.is_empty() { self.timed_next_frame = Some(next); }
+                timed_finished = i128::from(next) >= i128::from(gate.limit);
+            }
+        } else if recording && self.clock.first_capture.load(Ordering::Relaxed) == u64::MAX {
             let age = self.clock.input_age_ns.load(Ordering::Relaxed);
             let captured_ns = callback_ns.saturating_sub(age);
             recording = capture_time_is_fresh(captured_ns, armed_ns);
@@ -299,17 +355,18 @@ impl pulseaudio::RecordSink for CaptureSink {
         }
         let mut peak = 0.0_f32;
         let mut accepted = 0;
-        for bytes in data.chunks_exact(stride) {
+        for (index, bytes) in data.chunks_exact(stride).enumerate() {
             let frame = capture_frame(bytes, self.selected_channels);
             peak = peak.max(frame.left.abs()).max(frame.right.abs());
             // The monitor ring is fed whenever the input is open; the track's
             // monitor node gain (arm) decides whether anyone hears it.
             self.monitor.write(frame);
-            if recording {
+            if recording && slice.contains(&index) {
                 accepted += u64::from(queue_capture_frame(&mut self.producer, &self.dropped, frame));
             }
         }
         self.clock.accepted_frames.fetch_add(accepted, Ordering::Release);
+        if timed_finished { self.clock.timed_finished.store(true, Ordering::Release); }
         self.clock.meter_peak.store(peak.to_bits(), Ordering::Relaxed);
         self.clock.last_buffer_ns.store(callback_ns, Ordering::Release);
     }
@@ -436,6 +493,7 @@ impl CaptureInput {
         let clock = Arc::new(CaptureClock::default());
         let dropped = Arc::new(AtomicU64::new(0));
         let sink = CaptureSink {
+            timed_next_frame: None,
             physical_channels: source.channels,
             selected_channels: channels,
             producer,
@@ -494,13 +552,11 @@ impl CaptureInput {
     ) -> Result<CaptureSession, String> {
         let stopped = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(CapturePreview::new());
-        let writer = spawn_wav_writer(
-            partial_path(path),
-            self.consumer,
-            Arc::clone(&stopped),
-            rate,
+        let writer_stop = Arc::clone(&stopped);
+        let writer = spawn_wav_writer_until(
+            partial_path(path), self.consumer, move || writer_stop.load(Ordering::Acquire), rate,
             if channels == RecordInputChannels::Stereo { 2 } else { 1 },
-            Arc::clone(&preview),
+            Arc::clone(&preview), Some(Arc::clone(&self.clock)),
         )?;
         Ok(CaptureSession {
             stream: self.stream,
@@ -900,18 +956,20 @@ impl Studio {
 
     fn prepare_track_take(
         &self, path: PathBuf, track_id: u64, tap: AudioInputTap,
+        timing: Option<RecordingPlan>,
     ) -> Result<(ActiveRecording, TrackCapture), String> {
         let master = tap == AudioInputTap::Master;
         let node = if master { MASTER_ID } else { Self::tap_input_node(track_id)? };
-        let (capture, consumer, status) = TrackCapture::new(node, master, self.sample_rate as usize * 2);
+        let (mut capture, consumer, status) = TrackCapture::new(node, master, self.sample_rate as usize * 2);
+        if let Some(plan) = timing { capture.set_range(plan.start, plan.end); }
         let preview = Arc::new(CapturePreview::new());
         let writer_status = Arc::clone(&status);
         let worker = spawn_wav_writer_until(
             partial_path(&path), consumer, move || writer_status.producer_stopped(),
-            self.sample_rate, 2, Arc::clone(&preview),
+            self.sample_rate, 2, Arc::clone(&preview), None,
         )?;
         let recording = ActiveRecording {
-            input_stream: None, tap: Some(status), stop: Arc::new(AtomicBool::new(false)),
+            input_stream: None, tap: Some(status), timing, stop: Arc::new(AtomicBool::new(false)),
             worker: Some(worker), dropped: Arc::new(AtomicU64::new(0)),
             path, track_id, start_frame: self.playhead_frame, arm_frame: 0,
             armed_ns: 0, clock: Arc::new(CaptureClock::default()), output_delay_frames: 0,
@@ -927,23 +985,23 @@ impl Studio {
             return;
         };
         let started_transport = !self.playing;
-        if started_transport && self.follows_stream_rate() {
-            let rate = self.play_sample_rate();
-            if rate != self.sample_rate {
-                self.switch_sample_rate(rate);
-            }
-        }
+        self.prepare_recording_rate();
+        let timing = self.recording_plan();
         let path = match next_take_path(track_id) {
             Ok(path) => path,
             Err(error) => { self.error = Some(error); return; }
         };
-        let (recording, capture) = match self.prepare_track_take(path.clone(), track_id, tap) {
+        let (recording, capture) = match self.prepare_track_take(path.clone(), track_id, tap, timing) {
             Ok(parts) => parts,
             Err(error) => { self.error = Some(error); return; }
         };
         self.view = View::Arrangement;
-        let started = if started_transport {
-            self.start_playback_with_capture(true, Some(capture));
+        let started = if let Some(plan) = timing {
+            self.playhead_frame = plan.play_from;
+            self.start_playback_with_capture(true, Some(capture), Some((plan, None)));
+            self.playing
+        } else if started_transport {
+            self.start_playback_with_capture(true, Some(capture), None);
             self.playing
         } else {
             self.driver.as_mut().is_some_and(|driver| driver.controller().start_track_capture(capture).is_ok())
@@ -1006,9 +1064,11 @@ impl Studio {
         );
         self.view = View::Arrangement;
         let started_transport = !self.playing;
+        self.prepare_recording_rate();
+        let timing = self.recording_plan();
         // Start the song clock before arming capture so the WAV never includes
         // samples taken before Play.
-        if started_transport {
+        if started_transport && timing.is_none() {
             self.start_playback();
             if !self.playing {
                 self.error = Some("Cannot start the transport for audio recording".into());
@@ -1026,6 +1086,19 @@ impl Studio {
         });
         match recording {
             Ok(parts) => {
+                if let Some(plan) = timing {
+                    let previous = self.playhead_frame;
+                    self.playhead_frame = plan.play_from;
+                    self.start_playback_with_capture(true, None, Some((plan, Some(&parts.clock))));
+                    if !self.playing {
+                        self.playhead_frame = previous;
+                        drop(parts.stream);
+                        parts.stopped.store(true, Ordering::Release);
+                        let _ = parts.writer.join();
+                        let _ = fs::remove_file(partial_path(&path));
+                        return;
+                    }
+                }
                 if let Some(track) = self.project.track_mut(track_id) {
                     // Resolve Auto once a take actually opens. Future takes on
                     // this track then refuse an accidental silent substitution.
@@ -1034,7 +1107,7 @@ impl Studio {
                     track.record_input_channels = channels;
                     self.dirty = true;
                 }
-                if started_transport {
+                if started_transport && timing.is_none() {
                     // The engine applies the queued Seek and Play on its next
                     // callback. Until then its reported frame is wherever the
                     // previous playback stopped, which would place the take
@@ -1042,7 +1115,7 @@ impl Studio {
                     self.wait_for_engine_transport();
                 }
                 let arm_frame = self.midi_transport_frame();
-                let armed_ns = arm_capture(&parts.clock);
+                let armed_ns = if timing.is_none() { arm_capture(&parts.clock) } else { 0 };
                 let output_delay_frames = self.driver.as_ref().map_or(0, |driver| {
                     let micros = driver
                         .telemetry()
@@ -1052,7 +1125,7 @@ impl Studio {
                 });
                 // Provisional start; the true first-buffer offset is resolved
                 // when the callback delivers its first accepted buffer.
-                let start_frame = aligned_start_frame(arm_frame, 0, output_delay_frames);
+                let start_frame = timing.map_or_else(|| aligned_start_frame(arm_frame, 0, output_delay_frames), |plan| plan.start);
                 let alignment = RecordingAlignment {
                     open_ms: open_started.elapsed().as_millis() as u64,
                     first_buffer_frames: 0,
@@ -1060,7 +1133,7 @@ impl Studio {
                     arm_frame,
                 };
                 self.recorder = Some(ActiveRecording {
-                    input_stream: Some(parts.stream), tap: None, stop: parts.stopped,
+                    input_stream: Some(parts.stream), tap: None, timing, stop: parts.stopped,
                     worker: Some(parts.writer), dropped: parts.dropped,
                     path: path.clone(), track_id, start_frame, arm_frame,
                     armed_ns,
@@ -1137,7 +1210,9 @@ impl Studio {
                     )
                 };
                 let start_frame = tapped.and_then(TrackCaptureStatus::first_frame).unwrap_or_else(|| {
-                    aligned_start_frame(recording.arm_frame, first_buffer_frames, recording.output_delay_frames)
+                    recording.timing.map_or_else(|| {
+                        aligned_start_frame(recording.arm_frame, first_buffer_frames, recording.output_delay_frames)
+                    }, |plan| plan.start)
                 });
                 let first_callback = recording.clock.first_callback.load(Ordering::Relaxed);
                 let mut alignment = recording.alignment;
@@ -1157,7 +1232,7 @@ impl Studio {
                 }
                 let decoded = self.decode_cached(&path);
                 if let Err(error) = decoded { self.error = Some(error); return; }
-                let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() {
+                let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() {
                     self.tap_take_placement(start_frame, frames)
                 } else {
                     let tempo = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
@@ -1190,6 +1265,10 @@ impl Studio {
                     }
                     if interrupted {
                         self.error = Some("Track capture stopped after a transport discontinuity or busy input queue. The contiguous portion was saved.".into());
+                    }
+                    let padding = recording.clock.timed_first_offset.load(Ordering::Acquire);
+                    if padding > 0 {
+                        self.status.push_str(&format!(" • {padding} leading frames filled with silence"));
                     }
                     if tapped.is_none() {
                         eprintln!(
@@ -1246,6 +1325,11 @@ impl Studio {
         let Some(recording) = self.recorder.as_ref() else {
             return;
         };
+        if recording.clock.timed_finished.load(Ordering::Acquire) {
+            self.finish_recording();
+            return;
+        }
+        let waiting = self.waiting_for_record_start();
         // An active writer exits only on error. Stop the input immediately
         // instead of letting the UI show a recording into a dead queue.
         if recording.worker.as_ref().is_some_and(|writer| writer.is_finished()) {
@@ -1256,11 +1340,11 @@ impl Studio {
             let frames = tap.frames();
             let start = tap.first_frame();
             let interrupted = tap.interrupted();
-            if interrupted || (frames == recording.progress_frames && recording.progress_at.elapsed() >= CAPTURE_STALL_TIMEOUT) {
+            if interrupted || (frames == recording.progress_frames && !waiting && recording.progress_at.elapsed() >= CAPTURE_STALL_TIMEOUT) {
                 self.finish_recording();
                 return;
             }
-            if let Some(recording) = self.recorder.as_mut() && frames != recording.progress_frames {
+            if let Some(recording) = self.recorder.as_mut() && (waiting || frames != recording.progress_frames) {
                 recording.progress_frames = frames;
                 recording.progress_at = Instant::now();
                 if let Some(start) = start {
@@ -1284,7 +1368,7 @@ impl Studio {
                 return;
             };
             let frames = recording.clock.accepted_frames.load(Ordering::Acquire);
-            if frames != recording.progress_frames {
+            if waiting || frames != recording.progress_frames {
                 recording.progress_frames = frames;
                 recording.progress_at = std::time::Instant::now();
                 let first = recording.clock.first_capture.load(Ordering::Acquire);
@@ -1318,7 +1402,12 @@ impl Studio {
         self.status = "Recording stopped: input timed out".into();
     }
 
-    fn toggle_recording(&mut self) {        if self.midi_take.is_some() {
+    fn toggle_recording(&mut self) {
+        if self.waiting_for_record_start() {
+            self.pause_playback();
+            return;
+        }
+        if self.midi_take.is_some() {
             self.finish_midi_take();
             if self.playing { self.restart_for_edit(); }
         } else if self.recorder.is_some() {
@@ -1410,7 +1499,7 @@ mod recorder_tests {
         let (mut controller, mut engine) = daw_engine::create_engine(graph);
         controller.immediate(EngineCommand::Play).unwrap();
         engine.process_interleaved(&mut vec![0.0; 2 * start], 2);
-        let (recording, capture) = studio.prepare_track_take(take_path.clone(), 2, tap).unwrap();
+        let (recording, capture) = studio.prepare_track_take(take_path.clone(), 2, tap, None).unwrap();
         studio.recorder = Some(recording);
         controller.start_track_capture(capture).unwrap();
         engine.process_interleaved(&mut vec![0.0; 2 * (length + source_delay)], 2);
@@ -1547,6 +1636,7 @@ mod recorder_tests {
             let clock = Arc::new(CaptureClock::default());
             let monitor = Arc::new(RecordingMonitor::new());
             let mut sink = CaptureSink {
+                timed_next_frame: None,
                 physical_channels: 2,
                 selected_channels: channels,
                 producer,

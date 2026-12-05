@@ -19,6 +19,7 @@ pub mod live_plugin;
 pub mod live_shm;
 pub mod lnf1;
 pub mod media;
+pub mod midi_capture;
 pub mod monitor;
 pub mod multisample;
 pub mod native;
