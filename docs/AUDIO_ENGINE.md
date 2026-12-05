@@ -280,3 +280,9 @@ The Arrangement sequencer addresses a native effect by graph node, saved device 
 ### Native linear overlays
 
 FILTER resonance and BITCRUSHER wet have graph-local linear ramps layered over independently updated manual glides. Clearing a lane glides back to the manual target. Live graph swaps copy effect state while the new sequencer chases its own overlay; regression coverage compares the post-fade PCM with an uninterrupted render. Other native fields remain unsupported.
+
+### Stereo capture through an ALSA PCM
+
+With ALSA selected in Settings, an audio track's input menu includes **ALSA default PCM (stereo)**. Choose its stereo pair or one input channel. Both capture and playback request the project sample rate and the configured period. ALSA controls the negotiated hardware settings. Existing PulseAudio source selections keep their own identity.
+
+The ALSA default can itself forward to PulseAudio. For direct I/O, point the process's ALSA default PCM at the hardware, using a plug PCM for float-to-device sample conversion if needed. On the tested AIR, the plug's slave was the USB hardware PCM with S32_LE samples. A per-process ALSA_CONFIG_PATH lets the desktop keep its existing configuration. The physical PCM must be free. During a take, the Rusty process should hold both playback and capture descriptors under /dev/snd, with both PCM substreams showing RUNNING in /proc/asound.

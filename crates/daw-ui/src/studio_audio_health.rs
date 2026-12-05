@@ -112,6 +112,7 @@ impl Studio {
             self.error = Some("Finish the take before changing the buffer size".into());
             return;
         }
+        self.input_probes.clear();
         self.buffer_frames = frames;
         if let Err(error) = save_buffer_frames(&audio_buffer_path(), frames) {
             self.error = Some(format!("Could not save the buffer size: {error}"));

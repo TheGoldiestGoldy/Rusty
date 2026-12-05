@@ -253,6 +253,9 @@ impl Studio {
             self.error = Some("Finish the take before changing the audio driver".into());
             return;
         }
+        self.capture_devices = None;
+        self.capture_refresh = None;
+        self.input_probes.clear();
         self.backend = backend;
         if let Err(error) = self.settings.save("audio-backend", backend_key(backend)) {
             self.error = Some(format!("Could not save the audio driver: {error}"));
