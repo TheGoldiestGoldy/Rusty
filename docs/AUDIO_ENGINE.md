@@ -152,6 +152,19 @@ Session playback, recording, and backend changes keep the full restart (`Studio:
 
 **Live plug-in worker adoption (launch 04 PR A).** An isolated worker is respawned only when its insert identity changes. Every realtime compile stamps each live effect with an adoption key — `ClapLiveInsert::runtime_key` (track, chain place, bundle, class) plus the node it renders in and the sample rate — and keeps the running worker registry (`live_plugin_runtimes`) across compiles. A live-swap compile whose insert keeps the key builds a silent placeholder instead of a child; at adoption (`AudioGraph::adopt_state_from` → `EffectRack::adopt_live_from`) the old graph's running effect moves into the new graph by pointer swap (no allocation), so the worker process, bridge thread, dry ring and block epoch continue exactly where they were: a held synth note keeps sounding through add/remove/rename edits. A changed bundle, class or chain place respawns the worker as before. Restarts (stopped edits, Session, recording) keep today's full respawn. If a planned adoption misses (the swap could not happen), the UI detects the dead bridge once the swap lands and rebuilds once so the insert respawns instead of staying dry.
 
+**CLAP shared-memory checkpoint (launch 04 PR B).** The realtime CLAP worker
+uses a fixed-size sealed memory file for stereo audio, MIDI, and parameter
+event blocks. Two event descriptors signal work and completion. The Rusty
+audio callback continues to use the existing bounded bridge queues. The
+child signals completion before writing state or parameter responses to its
+control pipe, which lets the bridge drain a state larger than the pipe buffer.
+The bridge keeps the original playback block sequence through the exchange.
+An unrecoverable deadline or control-frame error ends the child stream and
+uses the existing aligned dry path. VST3 and offline rendering use the existing
+pipe transport. The bridge delay remains 512 frames while the lower delay and
+transport headers await qualification.
+
+
 ## Live parameters and state-preserving swaps (marathon 05)
 
 **Live parameters.** Every built-in effect has a stable `uid` (`daw_core::BuiltinEffect`, assigned on load when missing or duplicated) and a lock-free parameter bank (`daw_engine::EffectParams`, `params.rs`): 20 `f32` atomics in the fixed `daw_core::EffectParam` layout plus a generation. The UI keeps one bank per `(track, uid)` and shares it with every rack compiled for that effect (`EffectRack::prepare_shared`). A knob, or Undo of a knob gesture, stores into the bank; nothing compiles. `EffectRack::begin_block` (once per block, once per frame on the frame path) reloads a unit only when its generation moved and retargets glides: gains glide per sample in equal dB steps over 20 ms (EQ3 bands, COMP makeup, key gain), mix, threshold and ratio glide linearly, EQ8 bands glide over 40 ms with coefficients recomputed every 32 frames while moving, and reverb decay/damping reshape the combs every 32 frames. Attack, release, key HPF and LISTEN apply at once. Unchanged parameters leave the output bit-identical. Offline exports use private banks. `daw_core::params` defines `ParamId { track, device, index }` (device = effect uid, 0 = instrument, `u64::MAX` = mixer) and `track_params` lists each track's automatable parameters for later automation work.

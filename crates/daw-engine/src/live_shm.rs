@@ -16,6 +16,10 @@
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LIVE_BLOCK, LIVE_MIDI_PACKET_BYTES};
 use crate::plugin_params::LIVE_PARAM_PACKET_BYTES;
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// `b"RSH1"` — first shared-memory exchange layout.
@@ -34,6 +38,11 @@ pub const FLAG_PARAMS_REPORT: u32 = 1;
 /// the child woke). The host counts it as a miss and never reads the slot's
 /// output bytes, which may hold an older block.
 pub const FLAG_SKIPPED: u32 = 2;
+/// Native state markers on stdout in shared-memory mode (after a block the
+/// host asked state for): saved, then a sized blob; or failed.
+pub const STATE_SAVED_MARKER: u8 = 1;
+/// See [`STATE_SAVED_MARKER`].
+pub const STATE_FAILED_MARKER: u8 = 2;
 
 const HEADER_BYTES: usize = 64;
 const FRAMES_BYTES: usize = LIVE_BLOCK * std::mem::size_of::<StereoFrame>();
@@ -104,12 +113,19 @@ fn write_header(header: &mut [u8; HEADER_BYTES], sample_rate: u32) {
 // --- OS primitives ---------------------------------------------------------
 
 /// `memfd_create(2)` with a close-on-exec descriptor, or None on failure.
+const SIZE_SEALS: i32 = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+
 fn memfd_create(name: &str) -> Option<i32> {
     let mut name = name.as_bytes().to_vec();
     name.push(0);
-    // SAFETY: name is a NUL-terminated string; MFD_CLOEXEC only sets a flag.
-    let fd =
-        unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) as i32 };
+    // SAFETY: name is a NUL-terminated string.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            name.as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        ) as i32
+    };
     (fd >= 0).then_some(fd)
 }
 
@@ -118,6 +134,16 @@ fn eventfd_create() -> Option<i32> {
     // SAFETY: no pointers involved; flags only affect descriptor semantics.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     (fd >= 0).then_some(fd)
+}
+
+fn duplicate_child_source(fd: i32) -> io::Result<OwnedFd> {
+    // SAFETY: F_DUPFD_CLOEXEC returns a fresh descriptor on success.
+    let result = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 6) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the returned descriptor is fresh and now has one owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(result) })
 }
 
 /// Read one 8-byte eventfd tick. With `blocking`, waits through poll first;
@@ -232,8 +258,11 @@ impl HostShm {
             return None;
         };
         let len = shm_region_bytes();
-        // SAFETY: sizes the fresh memfd to the ring's extent.
-        if unsafe { libc::ftruncate(memfd, len as libc::off_t) } < 0 {
+        // SAFETY: sizes and seals the fresh memfd to the ring's extent.
+        if unsafe {
+            libc::ftruncate(memfd, len as libc::off_t) < 0
+                || libc::fcntl(memfd, libc::F_ADD_SEALS, SIZE_SEALS | libc::F_SEAL_SEAL) < 0
+        } {
             // SAFETY: closing descriptors this function created.
             unsafe {
                 libc::close(done);
@@ -271,13 +300,26 @@ impl HostShm {
         ))
     }
 
-    /// The descriptors to hand to the child.
-    pub fn fds(&self) -> ShmFds {
-        ShmFds {
-            memfd: self.memfd,
-            ready: self.ready_event,
-            done: self.done_event,
+    /// Pass the ring and pacing descriptors to an explicitly shared child.
+    pub fn configure_child(&self, command: &mut Command) -> io::Result<()> {
+        let sources = [
+            duplicate_child_source(self.memfd)?,
+            duplicate_child_source(self.ready_event)?,
+            duplicate_child_source(self.done_event)?,
+        ];
+        // SAFETY: the child performs only dup2 and error reporting before exec.
+        // None of the sources can alias a destination.
+        unsafe {
+            command.pre_exec(move || {
+                for (target, source) in (3..=5).zip(&sources) {
+                    if libc::dup2(source.as_raw_fd(), target) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
         }
+        Ok(())
     }
 
     /// Publish one block (with its per-block input flags) into the next
@@ -292,11 +334,11 @@ impl HostShm {
         let index = (self.published % u64::from(SHM_SLOTS)) as usize;
         let slot = self.slot(index as u32);
         let finished = slot.header.output_sequence.load(Ordering::Acquire);
-        if finished < self.slot_last[index] {
+        if finished != self.slot_last[index] {
             // The child has not finished the block this slot still carries.
             return None;
         }
-        let sequence = self.published + 1;
+        let sequence = self.published.checked_add(1)?;
         self.write_block(slot, sequence, flags, block);
         self.slot_last[index] = sequence;
         self.published = sequence;
@@ -505,7 +547,8 @@ impl ChildShm {
                 return None;
             }
             let len = stat.st_size as usize;
-            if len != shm_region_bytes() {
+            let seals = libc::fcntl(memfd, libc::F_GET_SEALS);
+            if len != shm_region_bytes() || seals < 0 || seals & SIZE_SEALS != SIZE_SEALS {
                 return None;
             }
             if libc::fstat(ready, &mut stat) < 0 || libc::fstat(done, &mut stat) < 0 {
@@ -538,6 +581,35 @@ impl ChildShm {
         eventfd_read(self.ready_event, true)
     }
 
+    /// Also watch the control pipe, so a worker exits when its parent is gone
+    /// even though it holds a local reference to the eventfd.
+    pub fn wait_ready_with_control(&mut self, control: BorrowedFd<'_>) -> bool {
+        let mut sources = [
+            libc::pollfd {
+                fd: self.ready_event,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: control.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            // SAFETY: both descriptors stay open during the call, and the
+            // array contains space for exactly the descriptors passed.
+            let result = unsafe { libc::poll(sources.as_mut_ptr(), sources.len() as _, -1) };
+            if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return result > 0
+                && sources[1].revents == 0
+                && sources[0].revents == libc::POLLIN
+                && eventfd_read(self.ready_event, false);
+        }
+    }
+
     /// The newest published input sequence, if one is waiting. Sequences
     /// the child skipped are answered as missed (see [`FLAG_SKIPPED`]), so
     /// the host's accounting stays exact and no slot ever wedges.
@@ -549,7 +621,11 @@ impl ChildShm {
                 .header
                 .input_sequence
                 .load(Ordering::Acquire);
-            if sequence > self.answered && newest.is_none_or(|best| sequence > best) {
+            if sequence > self.answered
+                && sequence <= self.answered.saturating_add(u64::from(SHM_SLOTS))
+                && (sequence - 1) % u64::from(SHM_SLOTS) == u64::from(index)
+                && newest.is_none_or(|best| sequence > best)
+            {
                 newest = Some(sequence);
             }
         }
@@ -560,6 +636,9 @@ impl ChildShm {
     /// host gets its tick, counts a miss, and the slots free up. Called
     /// before processing `newest`, so the child works strictly in order.
     pub fn resolve_skipped_before(&mut self, newest: u64) {
+        if newest > self.answered.saturating_add(u64::from(SHM_SLOTS)) {
+            return;
+        }
         while self.answered + 1 < newest {
             let skipped = self.answered + 1;
             let index = ((skipped - 1) % u64::from(SHM_SLOTS)) as u32;
@@ -586,7 +665,7 @@ impl ChildShm {
         }
         // A sequence beyond the ring's capacity plus a lap is stale or
         // corrupt: refuse instead of trusting it.
-        if sequence > self.answered + u64::from(SHM_SLOTS) * 2 + 1 {
+        if sequence > self.answered.saturating_add(u64::from(SHM_SLOTS)) {
             return None;
         }
         let index = ((sequence - 1) % u64::from(SHM_SLOTS)) as u32;
@@ -704,8 +783,7 @@ impl BlockJob<'_> {
     }
 
     /// Write processed audio into the slot's output area.
-    pub fn output(&mut self, frames: &[StereoFrame]) {
-        debug_assert!(frames.len() <= LIVE_BLOCK);
+    pub fn output(&mut self, frames: &[StereoFrame; LIVE_BLOCK]) {
         // SAFETY: the output area is inside the slot extent and the length
         // is capped by the block size.
         unsafe {
@@ -728,10 +806,8 @@ impl BlockJob<'_> {
 impl Drop for BlockJob<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            // The child decided not to answer (bad input, shutdown): count
-            // the sequence as consumed so the host's wait times out into a
-            // clean miss instead of hanging.
-            self.shm.answered = self.sequence;
+            // Publish the miss so the host can reclaim this slot immediately.
+            self.shm.finish(self.sequence, FLAG_SKIPPED);
         }
     }
 }
@@ -741,14 +817,16 @@ mod tests {
     use super::*;
     use crate::live_plugin::{LiveAudioBlock, LiveMidiEvent};
     use crate::plugin_params::{LIVE_PARAM_EVENT_BYTES, LiveParamEvent};
+    use std::os::fd::IntoRawFd;
 
     /// Host and child views over one memfd, inside one process.
     fn exchange() -> (HostShm, ChildShm) {
         let (host, fds) = HostShm::create(48_000).expect("shm region");
-        // SAFETY: the test attaches through the same descriptors the host
-        // created; no other thread touches them.
-        let child = unsafe { ChildShm::attach_fds(fds.memfd, fds.ready, fds.done, 48_000) }
-            .expect("child attach");
+        let [memfd, ready, done] = [fds.memfd, fds.ready, fds.done]
+            .map(|fd| duplicate_child_source(fd).unwrap().into_raw_fd());
+        // SAFETY: the duplicates belong solely to the child endpoint.
+        let child =
+            unsafe { ChildShm::attach_fds(memfd, ready, done, 48_000) }.expect("child attach");
         (host, child)
     }
 
@@ -948,8 +1026,7 @@ mod tests {
         // The param packet fits its region by construction.
     }
 
-    /// Dropping a job without finishing counts as an answered miss: the
-    /// host's wait must time out rather than hang.
+    /// Dropping a job without finishing publishes a miss.
     #[test]
     fn a_dropped_job_does_not_hang_the_host() {
         let (mut host, mut child) = exchange();
