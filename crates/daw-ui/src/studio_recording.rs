@@ -929,6 +929,22 @@ impl Studio {
             .collect()
     }
 
+    fn check_capture_owner(&self, source: &CaptureSource, track_id: u64) -> Result<(), String> {
+        if source.id.host() != cpal::HostId::Alsa {
+            return Ok(());
+        }
+        let monitor_owner = self.input_probes.iter().find_map(|(&id, probe)| {
+            (id != track_id && probe.source_id == source.id && probe.input.is_ok()).then_some(id)
+        });
+        let recording_owner = self.recorder.as_ref().and_then(|rec| {
+            matches!(rec.input_stream, Some(PinnedCaptureStream::Alsa { .. })).then_some(rec.track_id)
+        });
+        if let Some(owner) = recording_owner.or(monitor_owner) {
+            return Err(format!("Track {owner} already owns the ALSA input. Finish its take or disarm it and select this track."));
+        }
+        Ok(())
+    }
+
     fn poll_track_input(&mut self, ctx: &egui::Context) {
         let recording_track = self.recorder.as_ref().map(|recording| recording.track_id);
         let wanted = self.wanted_input_tracks();
@@ -973,11 +989,14 @@ impl Studio {
                     .entry(track_id)
                     .or_insert_with(|| Arc::new(RecordingMonitor::new())),
             );
+            let input = self.check_capture_owner(&source, track_id).and_then(|()| {
+                CaptureInput::open(&source, channels, self.sample_rate, self.buffer_frames, monitor)
+            });
             self.input_probes.insert(track_id, InputProbe {
                 source_id: source.id.clone(),
                 channels,
                 rate: self.sample_rate,
-                input: CaptureInput::open(&source, channels, self.sample_rate, self.buffer_frames, monitor),
+                input,
                 attempted_at: Instant::now(),
             });
         }
@@ -1121,6 +1140,10 @@ impl Studio {
         if target.is_none() {
             self.add_audio_track();
             if self.selected_track != Some(track_id) { return; }
+        }
+        if let Err(error) = self.check_capture_owner(&source, track_id) {
+            self.error = Some(error);
+            return;
         }
         let input = self.input_probes.remove(&track_id)
             .filter(|probe| probe.matches(&source, channels, self.sample_rate));
