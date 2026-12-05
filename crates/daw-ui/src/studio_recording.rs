@@ -1297,9 +1297,10 @@ impl Studio {
                 });
                 #[cfg(feature = "native-pipewire")]
                 let native_start = recording.native.as_ref().and_then(|take| take.first_frame());
+                #[cfg(feature = "native-pipewire")]
+                let start_frame = native_start.unwrap_or(start_frame);
                 #[cfg(not(feature = "native-pipewire"))]
                 let native_start: Option<u64> = None;
-                let start_frame = native_start.unwrap_or(start_frame);
                 let first_callback = recording.clock.first_callback.load(Ordering::Relaxed);
                 let mut alignment = recording.alignment;
                 alignment.first_buffer_frames = first_buffer_frames;
