@@ -95,6 +95,13 @@ impl std::ops::Deref for SampleWindow {
 }
 
 impl StreamedAsset {
+    /// Total decoded frames of the source at the session rate.
+    pub fn source_frame_count(&self) -> u64 {
+        self.frames
+    }
+}
+
+impl StreamedAsset {
     fn new(
         id: AssetId,
         frames: u64,

@@ -46,6 +46,23 @@ UI / control thread
   Arrangement, Session, waveform drawing, recording and export still use the
   existing application paths until the later integration stages.
 
+- Launch 24C adds one normal-priority disk reader and one SPSC ring per
+  playback voice. Each ring covers two seconds of source frames plus segment
+  overhead. The callback publishes position, direction and seek generation
+  coherently, and drops PCM from older generations within a shared per-block
+  cleanup budget. The reader prioritizes the least-covered eligible voice,
+  skips full rings and EOF, and retries a failed voice on a new seek.
+  Shared heads and prepared offset windows feed both integer and interpolated
+  playback. The same Hermite bracket can span a RAM window and ring segments
+  in either direction. A separate seam reader samples the look-back and
+  post-wrap PCM without moving the live cursor.
+- The transport counts one underrun per starvation episode. It carries a
+  declick envelope across blocks, with a minimum 64-frame transition. Tests
+  measured the recovery contribution at or below -40 dBFS for normalized
+  constant PCM. Source transients keep their own sample differences.
+  Graph retirement will reclaim rings and windows on the control thread.
+  Playback wiring, Settings, recording, export and paced 32-track verification
+  are later stages.
 - Lock-free `rtrb` single producer/single consumer command queue capacity **1,024**.
 - Fixed pending staging capacity **1,024** commands (UI actions, live MIDI and Session events; Arrangement events use the sequencer instead), **64** simultaneous linear gain ramps. Overflow of either queue shows as DROPPED in the status bar.
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.

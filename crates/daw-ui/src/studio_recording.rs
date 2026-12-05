@@ -864,6 +864,8 @@ impl Studio {
             && self.project.tracks.iter().any(|track| track.id == track_id && track.frozen.is_some())
         {
             self.error = Some("Unfreeze the track before arming it in Arrangement".into());
+            return;
+        }
         let changes_tapped_monitor = self.project.tracks.iter().any(|track| {
             matches!(track.input_tap, Some(AudioInputTap::Track { track_id: source, .. }) if source == track_id)
         });

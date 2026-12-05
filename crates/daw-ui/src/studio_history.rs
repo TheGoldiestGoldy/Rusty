@@ -22,7 +22,8 @@ const HISTORY_IDLE_CHECK: Duration = Duration::from_millis(250);
 struct EditorSelection {
     track: Option<u64>,
     clip: Option<u64>,
-    piano_note: Option<usize>,
+    piano_note: Option<PianoNoteId>,
+    piano_notes: BTreeSet<PianoNoteId>,
     clips: Vec<u64>,
 }
 
@@ -164,6 +165,7 @@ impl Studio {
             track: self.selected_track,
             clip: self.selected_clip,
             piano_note: self.piano_selected,
+            piano_notes: self.piano_selection.clone(),
             clips: self.arrangement_selection.clone(),
         }
     }
@@ -180,11 +182,17 @@ impl Studio {
         self.arrangement_selection = selection.clips;
         self.arrangement_selection.retain(|id| self.project.tracks.iter()
             .any(|t| t.clips.iter().any(|clip| clip.id == *id)));
-        self.piano_selected = selection.piano_note.filter(|index| {
-            self.selected_clip_pair().is_some_and(|(_, clip)| {
-                matches!(&clip.kind, ClipKind::Midi(midi) if *index < midi.notes.len())
-            })
-        });
+        if let Some((_, clip)) = self.selected_clip_pair() {
+            let roll = self.piano_roll(clip);
+            self.piano_selection_clips = roll.clip_ids();
+            self.piano_selection = selection.piano_notes;
+            self.piano_selection.retain(|id| roll.notes.contains_key(id));
+            self.piano_selected = selection.piano_note.filter(|id| self.piano_selection.contains(id))
+                .or_else(|| self.piano_selection.first().copied());
+        } else {
+            self.piano_selected = None;
+            self.piano_selection.clear();
+        }
     }
 
     fn history_step(&mut self, redo: bool) {
@@ -221,7 +229,9 @@ mod history_tests {
     use super::*;
 
     fn selection(track: u64, clip: u64, note: Option<usize>) -> EditorSelection {
-        EditorSelection { track: Some(track), clip: Some(clip), piano_note: note, clips: vec![clip] }
+        let piano_note = note.map(|index| PianoNoteId { clip, index });
+        EditorSelection { track: Some(track), clip: Some(clip), piano_note,
+            piano_notes: piano_note.into_iter().collect(), clips: vec![clip] }
     }
 
     #[test]
@@ -327,7 +337,7 @@ mod history_tests {
         // The validation rule lives in Studio; this captures the contract used
         // by restore_editor_selection without constructing a full audio Studio.
         let project = Project::new("Fallback", Tempo::default());
-        let stale = EditorSelection { track: Some(99), clip: Some(98), piano_note: Some(7), clips: vec![98] };
+        let stale = EditorSelection { track: Some(99), clip: Some(98), piano_note: Some(PianoNoteId { clip: 98, index: 7 }), clips: vec![98], ..Default::default() };
         let track = stale.track.filter(|id| project.tracks.iter().any(|t| t.id == *id))
             .or_else(|| project.tracks.first().map(|t| t.id));
         let clip = stale.clip.filter(|id| project.tracks.iter()

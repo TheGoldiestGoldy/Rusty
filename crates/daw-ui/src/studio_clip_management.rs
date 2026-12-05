@@ -1234,6 +1234,7 @@ mod clip_edit_tests {
             let mut history = ProjectHistory::new(&before);
             let selection = EditorSelection {
                 track: Some(1), clip: Some(2), piano_note: None, clips: vec![2],
+                piano_notes: BTreeSet::new(),
             };
             history.observe(&mut before.clone(), selection.clone(), false);
             history.observe(&mut project, selection.clone(), false);

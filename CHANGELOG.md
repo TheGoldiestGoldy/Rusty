@@ -1,10 +1,29 @@
 # Changelog
 
+## 5 December 2026: Piano Roll and MIDI note tools (launch 14)
+
+- Added a quantize dialog with remembered settings, adjustable note transforms, chord stamping, Euclidean rhythms, and chord detection.
+- Edit several Arrangement MIDI clips on one timeline, display read-only ghosts from other clips, and toggle note names or velocity colors.
+- Added Piano Roll shortcuts for quantize, nudging, octave shifts, duplication, and velocity. Note tools and generators use document undo and redo.
+
+## 4 December 2026: Read-ahead transport (launch 24C)
+
+- Added the per-voice read-ahead transport in `media`: one normal-priority
+  reader thread services lock-free per-voice rings filled two seconds ahead in
+  the playback direction, forward and reverse, through the checksummed cache
+  reader. Seeks publish position, direction and generation together. Voices
+  use shared RAM windows for prepared starts and separate ring cursors.
+  Interpolated reads and loop seams use the same Hermite calculation as clip
+  playback. Starvation counts one episode per gap, and recovery fades carry
+  across render blocks. Arrangement, Session and export wiring follow in
+  later stages.
+
 ## 4 December 2026: Track printing and Arrangement export (launch 13)
 
 - Bounce a track, group, or selected time range to a new Arrangement audio track. Freeze replays a hidden render while the original clips and devices remain available to Unfreeze. Flatten replaces the chain with its printed audio.
 - File → Export offers WAV, FLAC, MP3 and MIDI. Audio jobs can print the mix, selected channels or stems at a chosen rate, apply dither or normalization, and report true peak and integrated loudness from the written files.
 - Default stems cover direct tracks, groups and returns. They keep the same frame count, including with the optional shared tail. The export can be cancelled before publication.
+
 ## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
 
 - **Plug-ins keep running through structural edits.** While the Arrangement

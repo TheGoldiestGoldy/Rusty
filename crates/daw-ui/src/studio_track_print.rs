@@ -278,7 +278,7 @@ impl Studio {
         std::mem::swap(&mut self.project, &mut render);
         let view = std::mem::replace(&mut self.view, View::Arrangement);
         let compiled = self.compiled_plugin_export_graph();
-        let schedule = self.compiled_arrangement_schedule();
+        let schedule = self.arrangement_schedule_with_routes(&self.offline_routes);
         self.view = view;
         std::mem::swap(&mut self.project, &mut render);
         let compiled = compiled?;

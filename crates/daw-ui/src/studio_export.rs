@@ -96,20 +96,19 @@ fn plugin_export_span(
 
 fn finish_offline_plugins(runtimes: HashMap<u64, LivePluginRuntime>) -> Result<(), String> {
     let mut failures = Vec::new();
-    for (track, list) in runtimes {
-        for runtime in list {
-            let missed = runtime.missed_blocks;
-            let class_id = runtime.class_id;
-            if runtime.bridge.join().is_err() {
-                failures.push(format!("track {track}, {class_id}: worker thread panicked"));
-                continue;
-            }
-            let missed = missed.load(Ordering::Relaxed);
-            if missed != 0 {
-                failures.push(format!(
-                    "track {track}, {class_id}: {missed} offline block(s) missed"
-                ));
-            }
+    for runtime in runtimes.into_values() {
+        let track = runtime.track;
+        let missed = runtime.missed_blocks;
+        let class_id = runtime.class_id;
+        if runtime.bridge.join().is_err() {
+            failures.push(format!("track {track}, {class_id}: worker thread panicked"));
+            continue;
+        }
+        let missed = missed.load(Ordering::Relaxed);
+        if missed != 0 {
+            failures.push(format!(
+                "track {track}, {class_id}: {missed} offline block(s) missed"
+            ));
         }
     }
     if failures.is_empty() {
@@ -240,7 +239,7 @@ impl Studio {
         let playback_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
         let playback_controls = std::mem::take(&mut self.live_clap_controls);
         let playback_errors = std::mem::take(&mut self.live_plugin_errors);
-        let compiled = self.compiled_graph_with_plugins(PluginGraphMode::Offline, false);
+        let compiled = self.compiled_export_routing(PluginGraphMode::Offline, false, channel);
         let runtimes = std::mem::take(&mut self.live_plugin_runtimes);
         let _ = std::mem::take(&mut self.live_clap_controls);
         self.live_plugin_runtimes = playback_runtimes;
@@ -273,100 +272,6 @@ impl Studio {
         })
     }
 
-    fn start_mix_export(&mut self) {
-        if self.export_job.is_some() || self.recorder.is_some() {
-            self.error = Some("Finish recording or the current export first".into());
-            return;
-        }
-        if let Some(instrument) = self.project.tracks.iter()
-            .filter(|track| {
-                track.kind == TrackKind::Midi
-                    && !track.live_clap().is_some_and(|insert| insert.enabled)
-            })
-            .filter_map(|track| track.instrument.as_ref())
-            .find(|instrument| {
-                instrument.native_device().is_none()
-                    && !self.soundfonts.contains_key(&instrument.bank)
-            })
-        {
-            self.error = Some(format!("Arrangement export needs the assigned SoundFont bank: {}", instrument.bank));
-            return;
-        }
-        self.error = None;
-        self.capture_live_plugin_states(None);
-        if let Some(error) = self.error.take() {
-            self.error = Some(format!(
-                "Arrangement export could not capture the current plug-in state: {error}"
-            ));
-            return;
-        }
-        let before = self.view;
-        self.view = View::Arrangement;
-        let compiled = self.compiled_plugin_export_graph();
-        let schedule = self.arrangement_schedule_with_routes(&self.offline_routes);
-        self.view = before;
-        let Some(compiled) = self.apply_error(compiled) else { return };
-        let base_length = ((self.max_project_seconds().max(0.2) + 0.5)
-            * self.sample_rate as f64).ceil() as u64;
-        let Some(length) = base_length.checked_add(compiled.tail_frames) else {
-            self.error = Some("Export length overflow after plug-in tails".into());
-            discard_plugin_export(compiled);
-            return;
-        };
-        if length > MAX_WAV_FRAMES {
-            self.error = Some(format!("Export is limited to {} minutes (the WAV size limit)",
-                MAX_WAV_FRAMES / u64::from(self.sample_rate) / 60));
-            discard_plugin_export(compiled);
-            return;
-        }
-        let directory = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
-            .join("Music/Rusty Exports");
-        if let Err(e) = fs::create_dir_all(&directory) {
-            self.error = Some(format!("Export folder: {e}"));
-            discard_plugin_export(compiled);
-            return;
-        }
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
-        let path = directory.join(format!("Mix-{timestamp}.wav"));
-        let (tx, rx) = export_mpsc::channel();
-        self.export_job = Some(rx);
-        self.status = format!(
-            "Exporting arrangement through fresh plug-ins ({} latency frames, {} tail frames)…",
-            compiled.latency_frames, compiled.tail_frames
-        );
-        let sample_rate = self.sample_rate;
-        std::thread::spawn(move || {
-            let result = render_mix_to_wav_compensated(
-                compiled.graph,
-                &schedule,
-                length,
-                compiled.latency_frames,
-                &path,
-                sample_rate,
-                compiled.runtimes,
-            )
-            .map(|peak| (path.clone(), peak));
-            if result.is_err() { let _ = fs::remove_file(path); }
-            let _ = tx.send(result);
-        });
-    }
-
-    fn poll_mix_export(&mut self) {
-        if let Some(result) = self.export_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.export_job = None;
-            match result {
-                Ok((path, peak)) => {
-                    self.status = format!("Mix exported: {} (peak {:.3})", path.display(), peak);
-                    self.error = None;
-                }
-                Err(error) => {
-                    self.error = Some(error);
-                    self.status = "Mix export failed".into();
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

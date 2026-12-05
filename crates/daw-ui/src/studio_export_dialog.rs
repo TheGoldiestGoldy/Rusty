@@ -575,7 +575,7 @@ impl Studio {
         let previous = std::mem::replace(&mut self.project, project);
         let view = std::mem::replace(&mut self.view, View::Arrangement);
         let compiled = self.compiled_plugin_export_channel(output.channel);
-        let schedule = self.compiled_arrangement_schedule();
+        let schedule = self.arrangement_schedule_with_routes(&self.offline_routes);
         self.view = view;
         self.project = previous;
         let compiled = compiled?;

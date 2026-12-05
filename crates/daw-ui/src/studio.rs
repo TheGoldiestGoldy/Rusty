@@ -10,12 +10,13 @@ use std::{
 
 use daw_core::model::{AudioInputTap, TrackTapStage};
 use daw_core::{
-    AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument, COMMON_CONTROLLERS, Clip,
-    ClipKind, ControllerLane, ControllerPoint, ControllerTarget, DEFAULT_PRESET, DRUM_PADS,
-    DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset, MidiClip,
-    MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, ProjectSnapshot, SAMPLER_BANK,
-    SampleRef, SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
-    load_project_bytes, resolve_preset,
+    ArpeggioPattern, AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument,
+    COMMON_CONTROLLERS, Clip, ClipKind, ControllerLane, ControllerPoint, ControllerTarget,
+    DEFAULT_PRESET, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, FlamDirection,
+    InstrumentCategory, InstrumentPreset, MidiClip, MidiNote, MusicalTime, PPQ, PRESETS,
+    PitchClass, Project, ProjectSnapshot, QuantizePart, QuantizeSettings, RandomizeOptions,
+    SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition, ScaleMode, StrumDirection, Tempo,
+    TimeSignature, Track, TrackKind, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,
@@ -86,7 +87,7 @@ enum BrowserSection {
     Places,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PianoGrid {
     Quarter,
     Eighth,
@@ -303,17 +304,20 @@ pub struct Studio {
     scale_lock: bool,
     piano_grid: PianoGrid,
     piano_note_length: PianoGrid,
-    piano_selected: Option<usize>,
-    piano_scroll_clip: Option<u64>,
-    piano_resize_note: Option<usize>,
-    /// Notes selected in the piano roll (indices into the clip's notes);
-    /// `piano_selected` is the focused one.
-    piano_selection: BTreeSet<usize>,
-    piano_selection_clip: Option<u64>,
-    /// Rubber-band selection start on the note grid.
+    piano_selected: Option<PianoNoteId>,
+    piano_scroll_clip: Option<BTreeSet<u64>>,
+    piano_note_drag: Option<PianoNoteDrag>,
+    piano_selection: BTreeSet<PianoNoteId>,
+    piano_selection_clips: BTreeSet<u64>,
     piano_rubber: Option<Pos2>,
-    /// Lane area under the grid: which lane, its height, the pencil toggle,
-    /// the gesture in progress (clip id + gesture) and the velocity tools.
+    piano_keyboard_focus: bool,
+    piano_quantize: PianoQuantizePrefs,
+    piano_tool_dialog: Option<(u64, PianoToolDialog)>,
+    piano_stamp: Option<PianoStamp>,
+    piano_note_names: bool,
+    piano_velocity_colors: bool,
+    piano_show_ghosts: bool,
+    piano_ghost_tracks: Option<BTreeSet<u64>>,
     piano_lane: PianoLane,
     piano_lane_height: f32,
     piano_lane_draw: bool,
@@ -563,6 +567,7 @@ impl Studio {
 
     fn with_sample_rate(sample_rate: u32) -> Self {
         let settings = AppSettings::load(default_config_dir());
+        let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
         let mut project = Project::new("Untitled Session", Tempo::default());
         project.global_scale = Some(ScaleDefinition::new(PitchClass::C, ScaleMode::Major));
         let mut track = Track::new(1, "Demo Sine Synth", TrackKind::Midi);
@@ -769,10 +774,18 @@ impl Studio {
             piano_note_length: PianoGrid::Quarter,
             piano_selected: None,
             piano_scroll_clip: None,
-            piano_resize_note: None,
+            piano_note_drag: None,
             piano_selection: BTreeSet::new(),
-            piano_selection_clip: None,
+            piano_selection_clips: BTreeSet::new(),
             piano_rubber: None,
+            piano_keyboard_focus: false,
+            piano_quantize,
+            piano_tool_dialog: None,
+            piano_stamp: None,
+            piano_note_names: false,
+            piano_velocity_colors: false,
+            piano_show_ghosts: false,
+            piano_ghost_tracks: None,
             piano_lane: PianoLane::Velocity,
             piano_lane_height: LANE_HEIGHT_DEFAULT,
             piano_lane_draw: false,
@@ -1253,12 +1266,13 @@ impl Studio {
         plugin_mode: PluginGraphMode,
         allow_adoption: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
-        self.compiled_export_routing(plugin_mode, None)
+        self.compiled_export_routing(plugin_mode, allow_adoption, None)
     }
 
     fn compiled_export_routing(
         &mut self,
         plugin_mode: PluginGraphMode,
+        allow_adoption: bool,
         export_channel: Option<u64>,
     ) -> Result<daw_engine::AudioGraph, String> {
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
@@ -1789,17 +1803,10 @@ impl Studio {
                     // node runs the track's own effects, fader, pan and group,
                     // so an armed track is heard exactly like its clips.
                     let monitor_id = Self::monitor_node(track.id)?;
-                    let source = if plugin_mode == PluginGraphMode::Offline {
-                        Source::Silence
-                    } else {
-                        Source::LiveInput {
-                            cursor: monitor.next_index(),
-                            monitor,
-                        }
-                    };
-                    let mut node = NodeSpec::audio(monitor_id, source);
                     let mut node = if track.input_tap.is_some() {
                         NodeSpec::returns(monitor_id)
+                    } else if plugin_mode == PluginGraphMode::Offline {
+                        NodeSpec::audio(monitor_id, Source::Silence)
                     } else {
                         let monitor = Arc::clone(
                             self.track_monitors
@@ -2941,7 +2948,7 @@ impl Studio {
                 ));
                 match selection {
                     Some((track_id, _, clip)) if matches!(clip.kind, ClipKind::Midi(_)) => {
-                        if self.clip_shows_steps(&clip) {
+                        if self.clip_shows_steps(&clip) && !self.piano_multi_clip() {
                             self.step_editor(ui, track_id, &clip);
                         } else {
                             self.piano_editor(ui, &clip);
@@ -3055,9 +3062,11 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::F),
             )
         });
+        let piano_shortcut = self.handle_piano_shortcut(ctx);
+        let tool_modal = self.piano_tool_dialog.is_some();
         let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
-        if !ctx.wants_keyboard_input() && (command_z || command_y) {
+        if !tool_modal && !ctx.wants_keyboard_input() && (command_z || command_y) {
             let redo = (command_z && shortcuts.2) || command_y;
             self.history_step(redo);
         }
@@ -3088,7 +3097,7 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::R),
             )
         });
-        if !ctx.wants_keyboard_input() {
+        if !piano_shortcut && !tool_modal && !ctx.wants_keyboard_input() {
             let (
                 command,
                 shift,
@@ -3128,14 +3137,7 @@ impl eframe::App for Studio {
                     self.reset_zoom(self.zoom_target_at(pointer));
                 }
             } else {
-                // The piano roll handles Delete for a selected MIDI note.
-                // Never also delete its parent clip in the arrangement.
-                let piano_note_target = self.detail == Detail::Clip
-                    && self.piano_selected.is_some()
-                    && self
-                        .selected_clip_pair()
-                        .is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)));
-                if key_delete && !piano_note_target {
+                if key_delete {
                     self.delete_selected_clip();
                 }
                 if key_s && self.view == View::Arrangement {
@@ -3195,7 +3197,7 @@ impl eframe::App for Studio {
         if shortcuts.3 && shortcuts.6 {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("source_search")));
         }
-        if shortcuts.1 && !ctx.wants_keyboard_input() {
+        if !tool_modal && shortcuts.1 && !ctx.wants_keyboard_input() {
             if shortcuts.2 {
                 self.detail = match self.detail {
                     Detail::Clip => Detail::Channel,
@@ -3211,7 +3213,7 @@ impl eframe::App for Studio {
                 self.change_view(next);
             }
         }
-        if shortcuts.0 && !ctx.wants_keyboard_input() {
+        if !tool_modal && shortcuts.0 && !ctx.wants_keyboard_input() {
             if self.playing {
                 self.stop_playback();
             } else {
@@ -3396,6 +3398,7 @@ impl eframe::App for Studio {
         self.draw_delete_window(ctx);
         self.draw_clip_delete_window(ctx);
         self.draw_slice_dialog(ctx);
+        self.draw_piano_tool_dialog(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             help_region(
                 ui,
@@ -3490,6 +3493,7 @@ impl eframe::App for Studio {
             self.clip_resize_drag = None;
             self.piano_lane_gesture = None;
             self.piano_rubber = None;
+            self.piano_note_drag = None;
         }
     }
 }
@@ -3563,6 +3567,7 @@ include!("studio_persistence.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");
 include!("studio_piano.rs");
+include!("studio_piano_tools.rs");
 include!("studio_midi_lanes.rs");
 include!("studio_midi_files.rs");
 include!("studio_session.rs");
