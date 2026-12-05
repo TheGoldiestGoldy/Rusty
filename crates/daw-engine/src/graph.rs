@@ -8,9 +8,9 @@ use crate::live_plugin::LiveMidiMessage;
 use crate::monitor::RecordingMonitor;
 use std::f32::consts::TAU;
 
-// Tracks (one node each in the Arrangement), session clips, plug-in buses,
-// groups, returns and master. Matches `NodePeaks::CAPACITY`, so every node is metered.
-const MAX_NODES: usize = 512;
+// A track may need clip and monitor nodes, an insert bus, and a tap
+// bus. The two remaining slots are for the metronome and master.
+pub(crate) const MAX_NODES: usize = 4 * daw_core::session::MAX_TRACKS + 2;
 const MAX_VOICES: usize = 16;
 /// Longest block [`AudioGraph::render_block`] renders in one node-major pass.
 pub const MAX_BLOCK: usize = 128;
@@ -881,13 +881,19 @@ impl NodeSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteTap {
+    PreFx,
+    PostFx,
+    PostMixer,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Route {
     pub from: u32,
     pub to: u32,
     pub gain: f32,
-    /// Take the source's post-effects, pre-fader signal (a pre-fader send)
-    /// instead of its post-fader output.
+    /// Post-effects, pre-fader signal instead of post-mixer output.
     pub pre_fader: bool,
 }
 
@@ -991,8 +997,10 @@ struct Edge {
     /// Gain applied to the current sample; glides toward `target`.
     gain: f32,
     target: f32,
-    /// Reads the source's pre-fader signal (`key_out`) instead of `node_out`.
-    pre_fader: bool,
+    ramp_step: f32,
+    ramp_remaining: u32,
+    gated: bool,
+    tap: RouteTap,
     delay: DelayLine,
 }
 
@@ -1002,7 +1010,14 @@ impl Edge {
     #[inline]
     fn next_gain(&mut self) -> f32 {
         let gain = self.gain;
-        if gain != self.target {
+        if self.ramp_remaining != 0 {
+            self.ramp_remaining -= 1;
+            self.gain = if self.ramp_remaining == 0 {
+                self.target
+            } else {
+                gain + self.ramp_step
+            };
+        } else if gain != self.target {
             let step = 10_f32.powf(ROUTE_RAMP_DB_PER_SAMPLE / 20.0);
             self.gain = if self.target > gain {
                 let up = if gain < ROUTE_RAMP_FLOOR {
@@ -1020,7 +1035,7 @@ impl Edge {
                 }
             };
         }
-        gain
+        if self.gated { 0.0 } else { gain }
     }
 }
 
@@ -1052,6 +1067,10 @@ pub struct AudioGraph {
     node_out: Vec<StereoFrame>,
     /// `MAX_BLOCK` post-effects, pre-fader frames per node that keys others.
     key_out: Vec<StereoFrame>,
+    pre_fx_out: Vec<StereoFrame>,
+    pre_fx_out_index: Vec<usize>,
+    /// Project-frame delay to each node's post-mixer output.
+    output_latency: Vec<usize>,
     /// Per-frame fader gain and pan for the next block of each node with a
     /// running ramp (`MAX_BLOCK` per node), so ramps render inside blocks.
     gain_curves: Vec<f32>,
@@ -1301,6 +1320,33 @@ impl AudioGraph {
         if !gain.is_finite() {
             return;
         }
+        self.edit_route(from, to, |edge| {
+            edge.target = gain.clamp(0.0, 4.0);
+            edge.ramp_remaining = 0;
+            edge.gated = false;
+        });
+    }
+
+    pub(crate) fn automate_route_gain(&mut self, from: u32, to: u32, gain: f32, frames: u32) {
+        if !gain.is_finite() {
+            return;
+        }
+        self.edit_route(from, to, |edge| {
+            edge.target = gain.clamp(0.0, 1.0);
+            edge.ramp_remaining = frames;
+            if frames == 0 {
+                edge.gain = edge.target;
+            } else {
+                edge.ramp_step = (edge.target - edge.gain) / frames as f32;
+            }
+        });
+    }
+
+    pub fn gate_route(&mut self, from: u32, to: u32, audible: bool) {
+        self.edit_route(from, to, |edge| edge.gated = !audible);
+    }
+
+    fn edit_route(&mut self, from: u32, to: u32, mut edit: impl FnMut(&mut Edge)) {
         if let (Some(a), Some(b)) = (
             self.nodes.iter().position(|n| n.id == from),
             self.nodes.iter().position(|n| n.id == to),
@@ -1308,7 +1354,7 @@ impl AudioGraph {
             // Ramped per sample (`Edge::next_gain`): no recompile, no click.
             for &edge in &self.outgoing[a] {
                 if self.edges[edge].destination == b {
-                    self.edges[edge].target = gain.clamp(0.0, 4.0);
+                    edit(&mut self.edges[edge]);
                 }
             }
         }
@@ -1342,6 +1388,26 @@ impl AudioGraph {
     pub fn plugin_param(&mut self, id: u32, insert: u64, param: u32, value: f32, frames: u32) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             node.effects.plugin_param(insert, param, value, frames);
+        }
+    }
+
+    pub(crate) fn automate_native_effect(
+        &mut self,
+        id: u32,
+        device: u64,
+        param: u16,
+        value: f32,
+        frames: u32,
+    ) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.effects
+                .automate_native_effect(device, param, value, frames);
+        }
+    }
+
+    pub(crate) fn clear_native_effect_automation(&mut self) {
+        for node in &mut self.nodes {
+            node.effects.clear_native_effect_automation();
         }
     }
 
@@ -1452,6 +1518,8 @@ impl AudioGraph {
             key_out_index: self.key_out_index.as_ptr(),
             node_out: self.node_out.as_mut_ptr(),
             key_out: self.key_out.as_mut_ptr(),
+            pre_fx_out: self.pre_fx_out.as_mut_ptr(),
+            pre_fx_out_index: self.pre_fx_out_index.as_ptr(),
             node_peaks: self.node_peaks.as_mut_ptr(),
             gain_curves: self.gain_curves.as_ptr(),
             pan_curves: self.pan_curves.as_ptr(),
@@ -1473,6 +1541,25 @@ impl AudioGraph {
         let len = out.len().min(MAX_BLOCK);
         let master = self.master * MAX_BLOCK;
         out[..len].copy_from_slice(&self.node_out[master..master + len]);
+    }
+
+    /// Delay from project time to a node's rendered output, including PDC.
+    pub fn node_output_latency(&self, id: u32) -> Option<u64> {
+        self.capture_node(id).map(|(_, latency)| latency)
+    }
+
+    pub(crate) fn capture_node(&self, id: u32) -> Option<(usize, u64)> {
+        let index = self.nodes.iter().position(|node| node.id == id)?;
+        Some((index, self.output_latency[index] as u64))
+    }
+
+    pub(crate) fn capture_block(&self, index: usize, len: usize) -> &[StereoFrame] {
+        let start = index * MAX_BLOCK;
+        &self.node_out[start..start + len]
+    }
+
+    pub(crate) fn capture_frame(&self, index: usize) -> StereoFrame {
+        self.scratch[index]
     }
 
     /// Profiling twin of [`Self::render_block`] for the stress harness:
@@ -1601,10 +1688,10 @@ impl AudioGraph {
             }
             for &edge in &self.incoming[index] {
                 let source_id = self.nodes[self.edges[edge].source].id;
-                if let Some(&old_edge) = old.incoming[from]
-                    .iter()
-                    .find(|&&e| old.nodes[old.edges[e].source].id == source_id)
-                {
+                if let Some(&old_edge) = old.incoming[from].iter().find(|&&e| {
+                    old.nodes[old.edges[e].source].id == source_id
+                        && old.edges[e].tap == self.edges[edge].tap
+                }) {
                     let (new_edges, old_edges) = (&mut self.edges, &old.edges);
                     new_edges[edge]
                         .delay
@@ -1680,14 +1767,10 @@ impl AudioGraph {
             let mut result = self.scratch[index];
             result.add(source);
             let keys = &mut self.keys[index];
-            result = if keys.connected == 0 {
-                node.effects.process(result)
-            } else {
-                let keyed = node.effects.process_keyed(result, keys);
-                keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
-                keyed
-            }
-            .scaled(gate);
+            let (pre_fx, post_fx) = node.effects.process_tapped(result, keys);
+            keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
+            let pre_fx = pre_fx.scaled(gate);
+            result = post_fx.scaled(gate);
             // Sidechain tap: post-effects, pre-fader, so a muted or quiet
             // key track still drives the compressor it keys.
             for &(destination, slot, route) in &self.key_outgoing[index] {
@@ -1705,7 +1788,11 @@ impl AudioGraph {
             }
             for &edge_id in &self.outgoing[index] {
                 let edge = &mut self.edges[edge_id];
-                let input = if edge.pre_fader { pre_fader } else { result };
+                let input = match edge.tap {
+                    RouteTap::PreFx => pre_fx,
+                    RouteTap::PostFx => pre_fader,
+                    RouteTap::PostMixer => result,
+                };
                 let gain = edge.next_gain();
                 let signal = edge.delay.process(input.scaled(gain));
                 self.scratch[edge.destination].add(signal);
@@ -1726,7 +1813,7 @@ const CURVE_PAN: u8 = 2;
 /// rendered by exactly one thread. That thread alone touches the node, its
 /// incoming edges (each edge has one destination), its key and source delay
 /// lines (`key_delays[index]`, `source_delays[index]`), its
-/// `node_out`/`key_out` block and its peak. Everything else it reads (`incoming`, `key_incoming`,
+/// `node_out`/`key_out`/`pre_fx_out` block and its peak. Everything else it reads (`incoming`, `key_incoming`,
 /// `keys[..].connected`, other nodes' outputs) is either never written during
 /// the job or was written by an earlier level that finished before this
 /// level started (the caller orders levels with acquire/release).
@@ -1742,6 +1829,8 @@ pub(crate) struct BlockJob {
     key_out_index: *const usize,
     node_out: *mut StereoFrame,
     key_out: *mut StereoFrame,
+    pre_fx_out: *mut StereoFrame,
+    pre_fx_out_index: *const usize,
     node_peaks: *mut f32,
     gain_curves: *const f32,
     pan_curves: *const f32,
@@ -1777,6 +1866,7 @@ impl BlockJob {
             let source_delay = &mut *self.source_delays.add(index);
             let connected = (*self.keys.add(index)).connected;
             let own_key = *self.key_out_index.add(index);
+            let own_pre_fx = *self.pre_fx_out_index.add(index);
             let base = index * MAX_BLOCK;
             let mut peak = *self.node_peaks.add(index);
             let flags = *self.curve_flags.add(index);
@@ -1787,11 +1877,16 @@ impl BlockJob {
                 let mut result = StereoFrame::ZERO;
                 for &edge_id in incoming {
                     let edge = &mut *self.edges.add(edge_id);
-                    let input = if edge.pre_fader {
-                        let block = *self.key_out_index.add(edge.source);
-                        *self.key_out.add(block * MAX_BLOCK + i)
-                    } else {
-                        *self.node_out.add(edge.source * MAX_BLOCK + i)
+                    let input = match edge.tap {
+                        RouteTap::PreFx => {
+                            let block = *self.pre_fx_out_index.add(edge.source);
+                            *self.pre_fx_out.add(block * MAX_BLOCK + i)
+                        }
+                        RouteTap::PostFx => {
+                            let block = *self.key_out_index.add(edge.source);
+                            *self.key_out.add(block * MAX_BLOCK + i)
+                        }
+                        RouteTap::PostMixer => *self.node_out.add(edge.source * MAX_BLOCK + i),
                     };
                     let gain = edge.next_gain();
                     result.add(edge.delay.process(input.scaled(gain)));
@@ -1821,21 +1916,20 @@ impl BlockJob {
                 };
                 source.add(lane_audio);
                 result.add(source_delay.process(source));
-                result = if connected == 0 {
-                    node.effects.process(result)
-                } else {
-                    let mut keys = KeyInputs {
-                        frames: [StereoFrame::ZERO; KEY_SLOTS],
-                        connected,
-                    };
-                    for (route, &(from, slot)) in key_incoming.iter().enumerate() {
-                        let block = *self.key_out_index.add(from);
-                        let key = *self.key_out.add(block * MAX_BLOCK + i);
-                        keys.frames[slot].add(key_delays[route].process(key));
-                    }
-                    node.effects.process_keyed(result, &keys)
+                let mut keys = KeyInputs {
+                    frames: [StereoFrame::ZERO; KEY_SLOTS],
+                    connected,
+                };
+                for (route, &(from, slot)) in key_incoming.iter().enumerate() {
+                    let block = *self.key_out_index.add(from);
+                    let key = *self.key_out.add(block * MAX_BLOCK + i);
+                    keys.frames[slot].add(key_delays[route].process(key));
                 }
-                .scaled(gate);
+                let (pre_fx, post_fx) = node.effects.process_tapped(result, &keys);
+                result = post_fx.scaled(gate);
+                if own_pre_fx != NO_KEY {
+                    *self.pre_fx_out.add(own_pre_fx * MAX_BLOCK + i) = pre_fx.scaled(gate);
+                }
                 if own_key != NO_KEY {
                     *self.key_out.add(own_key * MAX_BLOCK + i) = result;
                 }
@@ -1867,7 +1961,7 @@ impl BlockJob {
 pub struct GraphBuilder {
     sample_rate: u32,
     nodes: Vec<NodeSpec>,
-    routes: Vec<Route>,
+    routes: Vec<(Route, RouteTap)>,
     sidechains: Vec<(u32, u32, usize)>,
 }
 
@@ -1891,24 +1985,45 @@ impl GraphBuilder {
     }
 
     pub fn route(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
-        self.routes.push(Route {
-            from,
-            to,
-            gain,
-            pre_fader: false,
-        });
+        self.routes.push((
+            Route {
+                from,
+                to,
+                gain,
+                pre_fader: false,
+            },
+            RouteTap::PostMixer,
+        ));
         self
     }
 
     /// Route `from`'s post-effects, pre-fader signal (the sidechain tap) to
     /// `to`: a pre-fader send. The source's fader and pan do not touch it.
     pub fn route_pre_fader(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
-        self.routes.push(Route {
-            from,
-            to,
-            gain,
-            pre_fader: true,
-        });
+        self.routes.push((
+            Route {
+                from,
+                to,
+                gain,
+                pre_fader: true,
+            },
+            RouteTap::PostFx,
+        ));
+        self
+    }
+
+    /// Route the channel signal before inserts. For a MIDI channel with a
+    /// plug-in instrument this is the instrument's audio output.
+    pub fn route_pre_fx(&mut self, from: u32, to: u32) -> &mut Self {
+        self.routes.push((
+            Route {
+                from,
+                to,
+                gain: 1.0,
+                pre_fader: false,
+            },
+            RouteTap::PreFx,
+        ));
         self
     }
 
@@ -1986,7 +2101,7 @@ impl GraphBuilder {
         let mut degrees = vec![0_usize; count];
         let mut outgoing = vec![Vec::<usize>::new(); count];
         let mut routes = Vec::new();
-        for route in self.routes {
+        for (route, tap) in self.routes {
             if !route.gain.is_finite() {
                 return Err(GraphError::NonFiniteParameter);
             }
@@ -2009,7 +2124,7 @@ impl GraphBuilder {
             }
             degrees[b] += 1;
             outgoing[a].push(routes.len());
-            routes.push((a, b, route.gain, route.pre_fader));
+            routes.push((a, b, route.gain, tap));
         }
         let mut key_pairs = vec![Vec::<(usize, usize)>::new(); count];
         let mut keys = vec![KeyInputs::default(); count];
@@ -2073,9 +2188,13 @@ impl GraphBuilder {
                 return Err(GraphError::ExcessiveLatency);
             }
             for &edge_index in &outgoing[a] {
-                let (_, b, _, _) = routes[edge_index];
-                input[b] = input[b].max(arrival[a]);
-                audio_input[b] = audio_input[b].max(arrival[a]);
+                let (_, b, _, tap) = routes[edge_index];
+                let latency = match tap {
+                    RouteTap::PreFx => input[a] + self.nodes[a].effects.input_instrument_latency(),
+                    _ => arrival[a],
+                };
+                input[b] = input[b].max(latency);
+                audio_input[b] = audio_input[b].max(latency);
             }
             for &(b, _) in &key_pairs[a] {
                 input[b] = input[b].max(arrival[a]);
@@ -2086,11 +2205,15 @@ impl GraphBuilder {
             .collect();
         // Each destination is aligned to the slowest incoming path.
         let mut edges = Vec::with_capacity(routes.len());
-        for (a, b, gain, pre_fader) in routes {
+        for (a, b, gain, tap) in routes {
             let destination_input_latency = arrival[b]
                 .checked_sub(self.nodes[b].latency_samples)
                 .ok_or(GraphError::ExcessiveLatency)?;
-            let compensation = destination_input_latency.saturating_sub(arrival[a]);
+            let latency = match tap {
+                RouteTap::PreFx => input[a] + self.nodes[a].effects.input_instrument_latency(),
+                _ => arrival[a],
+            };
+            let compensation = destination_input_latency.saturating_sub(latency);
             if compensation > MAX_DELAY_SAMPLES {
                 return Err(GraphError::ExcessiveLatency);
             }
@@ -2099,7 +2222,10 @@ impl GraphBuilder {
                 destination: b,
                 gain,
                 target: gain,
-                pre_fader,
+                ramp_step: 0.0,
+                ramp_remaining: 0,
+                gated: false,
+                tap,
                 delay: DelayLine::new(compensation),
             });
         }
@@ -2120,9 +2246,16 @@ impl GraphBuilder {
         let mut key_incoming = vec![Vec::<(usize, usize)>::new(); count];
         let mut key_out_index = vec![NO_KEY; count];
         let mut key_sources = 0;
+        let mut pre_fx_out_index = vec![NO_KEY; count];
+        let mut pre_fx_sources = 0;
         for (from, list) in key_pairs.iter().enumerate() {
             // Pre-fader sends read the same post-effects, pre-fader block.
-            let pre_fader_source = outgoing[from].iter().any(|&edge| edges[edge].pre_fader);
+            let taps = || outgoing[from].iter().map(|&edge| edges[edge].tap);
+            if taps().any(|tap| tap == RouteTap::PreFx) {
+                pre_fx_out_index[from] = pre_fx_sources;
+                pre_fx_sources += 1;
+            }
+            let pre_fader_source = taps().any(|tap| tap == RouteTap::PostFx);
             if !list.is_empty() || pre_fader_source {
                 key_out_index[from] = key_sources;
                 key_sources += 1;
@@ -2178,6 +2311,9 @@ impl GraphBuilder {
             scratch: vec![StereoFrame::ZERO; count],
             node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
+            pre_fx_out: vec![StereoFrame::ZERO; pre_fx_sources * MAX_BLOCK],
+            pre_fx_out_index,
+            output_latency: arrival,
             gain_curves: vec![0.0; count * MAX_BLOCK],
             pan_curves: vec![0.0; count * MAX_BLOCK],
             curve_flags: vec![0; count],

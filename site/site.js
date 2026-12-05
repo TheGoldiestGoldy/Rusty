@@ -42,6 +42,6 @@
   const DONATE = { primary: null }; // e.g. "https://github.com/sponsors/TheGoldiestGoldy"
   document.querySelectorAll("[data-donate]").forEach((a) => {
     const url = DONATE[a.dataset.donate];
-    if (url) a.href = url; else a.href = "https://github.com/TheGoldiestGoldy/Rustie#free-for-life";
+    if (url) a.href = url; else a.href = "https://github.com/TheGoldiestGoldy/Rusty#free-for-life";
   });
 })();

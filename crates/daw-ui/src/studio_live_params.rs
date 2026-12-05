@@ -50,6 +50,7 @@ fn midi_source_state_key(
     match &track.instrument {
         None => "sine".hash(&mut hasher),
         Some(instrument) if instrument.native_device().is_some() => {
+            instrument.uid.hash(&mut hasher);
             instrument.bank.hash(&mut hasher);
             let mut sample = |reference: Option<&SampleRef>,
                               region: Option<daw_core::PadRegion>| {

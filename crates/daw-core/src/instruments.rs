@@ -316,6 +316,9 @@ pub fn native_device(bank: &str) -> Option<&'static NativeDeviceInfo> {
 /// sine synth until a SoundFont is loaded.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BuiltinInstrument {
+    /// Persistent identity of a native instrument instance, independent of its preset.
+    #[serde(default, skip_serializing_if = "crate::model::uid_is_zero")]
+    pub uid: u64,
     pub bank: String,
     pub preset: String,
     /// Native LNF-1 parameter payload. Omitted for SoundFont assignments and
@@ -339,8 +342,15 @@ pub struct BuiltinInstrument {
 
 impl BuiltinInstrument {
     pub fn new(bank: impl Into<String>, preset: impl Into<String>) -> Self {
+        let bank = bank.into();
+        let uid = if native_device(&bank).is_some() {
+            crate::model::fresh_effect_uid()
+        } else {
+            0
+        };
         Self {
-            bank: bank.into(),
+            uid,
+            bank,
             preset: preset.into(),
             lnf1_params: None,
             drum_rack: None,

@@ -94,10 +94,6 @@ impl Studio {
                 values.clone(),
             ));
         }
-        self.native_handles
-            .entry(track_id)
-            .or_insert_with(|| NativeParamStore::new(&values))
-            .set_values(&values);
         self.native_panels.insert(track_id, NativePanelState::default());
         self.soundfont_rebuild_pending = true;
         self.dirty = true;
@@ -120,7 +116,7 @@ impl Studio {
             instrument.preset = name.to_string();
         }
         self.native_handles
-            .entry(track_id)
+            .entry((track_id, instrument.uid))
             .or_insert_with(|| NativeParamStore::new(values))
             .set_values(values);
         self.dirty = true;
@@ -511,7 +507,7 @@ mod native_device_tests {
         let mut values = studio.native_device_of(id).unwrap().1;
         values[4] = 0.111;
         studio.set_native_values(id, &values, None);
-        assert!((studio.native_handles[&id].get(4) - 0.111).abs() < 1.0e-6);
+        assert!((studio.native_handles[&studio.instrument_key(id).unwrap()].get(4) - 0.111).abs() < 1.0e-6);
         let json = serde_json::to_string(&studio.project).unwrap();
         let project: Project = serde_json::from_str(&json).unwrap();
         let instrument = project.tracks.iter().find(|t| t.id == id).unwrap().instrument.clone().unwrap();

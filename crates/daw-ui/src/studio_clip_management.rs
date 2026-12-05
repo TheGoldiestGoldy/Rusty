@@ -36,7 +36,7 @@ struct ClipMenuTarget {
 }
 
 fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
-    groups: &[(u64,String)], track_action: &mut Option<TrackAction>,
+    groups: &[GroupMenuEntry], track_action: &mut Option<TrackAction>,
     clip_action: &mut Option<ClipAction>,
 ) {
     let ClipMenuTarget { track, clip, kind, parent, can_split, can_paste_channel, audio_reversed } = target;
@@ -388,6 +388,7 @@ fn split_clip_in_project(
     right.duration = MusicalTime::from_ticks(end - (begin + plan.left_ticks));
     match (&mut track.clips[index].kind, &mut right.kind) {
         (ClipKind::Audio(left), ClipKind::Audio(audio)) => {
+            audio.placement_offset_ns = 0;
             let rate = audio.playback_rate();
             let scaled = |frames: u64| if rate == 1.0 { frames }
                 else { (frames as f64 * rate).round() as u64 };
@@ -805,8 +806,13 @@ impl Studio {
     fn plan_clip_split(&self, track: u64, clip: &Clip, tick: i64) -> Option<ArrangementSplit> {
         let begin = clip.start.ticks();
         let end = begin.saturating_add(clip.duration.ticks());
+        let offset = match &clip.kind {
+            ClipKind::Audio(audio) => audio_placement_offset_frames(audio, self.sample_rate),
+            ClipKind::Midi(_) => 0,
+        };
         let plan = plan_split(self.playhead_frame, tick, begin, end, |tick| {
-            self.tick_to_frame(tick)
+            let frame = self.tick_to_frame(tick);
+            if tick == begin { frame.saturating_add_signed(offset) } else { frame }
         })?;
         Some(ArrangementSplit { track, clip: clip.id, begin, end, plan })
     }
@@ -1006,7 +1012,7 @@ mod clip_edit_tests {
         }
         writer.finalize().unwrap();
         let source_bytes = fs::read(&wav).unwrap();
-        let path = temp.join("editing.slate.json");
+        let path = temp.join("editing.rusty");
         let mut studio = Studio::with_sample_rate(48_000);
         assert_eq!(studio.bar_ticks(), 4 * PPQ);
         studio.project.time_signature = TimeSignature::new(6, 8).unwrap();
@@ -1025,6 +1031,7 @@ mod clip_edit_tests {
             kind: ClipKind::Audio(AudioClip {
                 source: wav.clone(),
                 source_offset_frames: 32,
+                placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
@@ -1186,6 +1193,7 @@ mod clip_edit_tests {
                 kind: ClipKind::Audio(AudioClip {
                     source: "untouched.wav".into(), warped: false,
                     source_offset_frames: original_offset,
+                    placement_offset_ns: 0,
                     gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
                 }),
                 scale_override: None,
@@ -1226,6 +1234,7 @@ mod clip_edit_tests {
             let mut history = ProjectHistory::new(&before);
             let selection = EditorSelection {
                 track: Some(1), clip: Some(2), piano_note: None, clips: vec![2],
+                piano_notes: BTreeSet::new(),
             };
             history.observe(&mut before.clone(), selection.clone(), false);
             history.observe(&mut project, selection.clone(), false);
@@ -1557,6 +1566,7 @@ mod clip_edit_tests {
     fn track_compatibility_separates_audio_and_midi() {
         let audio = ClipKind::Audio(AudioClip {
             source: "a.wav".into(), warped: false, source_offset_frames: 0,
+            placement_offset_ns: 0,
             gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
         });
         let midi = ClipKind::Midi(MidiClip::default());

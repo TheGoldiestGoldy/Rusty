@@ -46,6 +46,26 @@ UI / control thread
   Arrangement, Session, waveform drawing, recording and export still use the
   existing application paths until the later integration stages.
 
+- Launch 24C adds one normal-priority disk reader and one SPSC ring per
+  playback voice. Each ring covers two seconds of source frames plus segment
+  overhead. The callback publishes position, direction and seek generation
+  coherently, and drops PCM from older generations within a shared per-block
+  cleanup budget. The reader prioritizes low coverage, advances a waiting
+  voice ahead of repeatedly seeking peers, skips full rings and EOF, and
+  retries a failed voice on a new seek. Shared heads and prepared offset
+  windows feed integer and interpolated playback. Hermite brackets retain
+  their overlap across ring segments, including an integer-to-fractional
+  read. A separate seam reader requires both the look-back and post-wrap
+  bracket and leaves the live cursor in place.
+- The transport counts one underrun per starvation episode, including any
+  in-range seeks before PCM or an intentional boundary returns. It carries a
+  declick envelope across blocks and finishes an active recovery at EOF
+  without counting a new underrun. Tests
+  measured the recovery contribution at or below -40 dBFS for normalized
+  constant PCM. Source transients keep their own sample differences.
+  Graph retirement will reclaim rings and windows on the control thread.
+  Playback wiring, Settings, recording, export and paced 32-track verification
+  are later stages.
 - Lock-free `rtrb` single producer/single consumer command queue capacity **1,024**.
 - Fixed pending staging capacity **1,024** commands (UI actions, live MIDI and Session events; Arrangement events use the sequencer instead), **64** simultaneous linear gain ramps. Overflow of either queue shows as DROPPED in the status bar.
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.
@@ -64,6 +84,27 @@ Slice points come from `daw_engine::slicing` (control thread): equal, grid, or a
 ## Sends, returns and master chain (launch 06)
 
 Project format v3 adds up to eight clipless Return channels (`TrackKind::Return`), per-channel `sends` and one `Project.master` channel. `Studio::compiled_graph_with_live` compiles each Return like a group bus: a `NodeSpec::returns` node with the channel's volume, pan, built-in effects and live plug-in inserts, routed to the master. A Return's node id is derived from its track id (the group id range; track ids are unique), so its reverb tail survives Returns being added, removed or reordered. The master node applies `Project.master.volume` and its built-in effects before the engine's output clamp; master effect knobs use the live parameter banks under a reserved owner key. Arrangement playback, Session playback and offline export use this one compiler.
+
+A group can route through another group using its existing `group_id`. Each bus runs its own effects, gain and pan before sending its output to its parent. Project validation rejects cycles. Soloing a child keeps its upstream buses open and mutes siblings, while soloing a group admits its descendants. Muting an outer group also gates pre-fader sends from its subtree. WAV export accounts for plug-in latency and tails along the full group path.
+
+### Stereo track input taps
+
+An Audio track can select another channel's Pre FX, Post FX or Post Mixer
+signal. Pre FX is after source generation and upstream alignment. For a MIDI
+plug-in instrument it is the instrument's audio output. Post FX includes
+inserts before the fader and pan. The armed destination monitors the tap
+through its own channel, while recording reads the raw stereo tap. The
+Master choice captures the clamped mix and uses its existing audible output.
+
+The graph orders tap edges alongside audio routes and compressor keys and
+aligns mixed tap sources to the slowest selected stage. Pre FX excludes the
+source's insert delay, but includes an external instrument's own latency.
+The engine captures from the running graph into a bounded SPSC queue. The
+WAV writer runs off the callback. A take starts at the engine's project
+frame, skips the selected tap's PDC latency, and stores the first sample at
+that project position. A transport discontinuity or full queue ends the take
+and preserves its contiguous prefix. In particular, a loop wrap ends the
+current track-input take.
 
 Every Audio, MIDI and group channel gets a route to every Return, silent (gain 0) until its send is turned up. A send knob therefore never changes the graph's shape: `Studio::push_mixer_routes` sends `EngineCommand::SetRouteGain` only for routes whose gain changed, and `AudioGraph::set_route_gain` sets a target that each route glides to by at most `ROUTE_RAMP_DB_PER_SAMPLE` (0.1 dB) per sample, snapping below -80 dB, identically in the frame and block render paths. A post-fader send reads the source's fader output. A pre-fader send (`GraphBuilder::route_pre_fader`) reads the post-effects, pre-fader signal: the same `key_out` block the sidechain tap fills, now also allocated for nodes with a pre-fader route. Switching a send between post and pre changes the route's kind and goes through the normal state-preserving graph swap. Pre-fader gains carry mute and solo (`Project::send_gain`), and an audio track's input monitor only feeds a pre-fader send while armed.
 
@@ -210,3 +251,15 @@ Avoid attributing all delays to buffer size without measuring the real signal pa
 - Song position: `EffectRack::begin_block_at(frame)` sets the position; every processed frame advances it. The synced FILTER LFO reads its phase from it, so loops repeat identically and export matches playback.
 - Latency: `EffectRack::latency_samples()` (LIMITER 1.5 ms lookahead, SATURATOR 11 frames) is added to the node's latency in `GraphBuilder::add_node`, so PDC aligns it like plug-in latency.
 - LIMITER gain reduction feeds the COMP's gain-reduction telemetry (`take_gain_reduction_db`).
+
+### Send automation
+
+The Arrangement sequencer addresses the graph edges compiled for each send. A chase sets the edge's gain immediately, and each segment advances a fixed-duration linear ramp in the edge itself. Manual send moves retain their existing dB glide. Pre-fader routes keep a separate mute/solo/monitor gate, so closing the gate does not stop the automation ramp. Arrangement export compiles its own routing endpoints and runs the same sequencer.
+
+### FILTER cutoff automation
+
+The Arrangement sequencer addresses a native effect by graph node, saved device UID and parameter ID. FILTER cutoff has one graph-local ramp in log-frequency space, matching the saved normalized taper. Each rendered frame feeds the current ramp value into the existing cutoff smoother. Manual cutoff and the other controls still use the base UI bank. Replacing the sequencer clears the old overlays before chasing the new curves; a removed lane returns to the manual cutoff.
+
+### Native linear overlays
+
+FILTER resonance and BITCRUSHER wet have graph-local linear ramps layered over independently updated manual glides. Clearing a lane glides back to the manual target. Live graph swaps copy effect state while the new sequencer chases its own overlay; regression coverage compares the post-fade PCM with an uninterrupted render. Other native fields remain unsupported.

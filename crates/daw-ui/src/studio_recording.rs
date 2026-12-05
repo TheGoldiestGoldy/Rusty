@@ -3,6 +3,7 @@
 // separate WAV worker without disk access, locks, or allocations.
 // All files are saved outside the application/repository under ~/Music.
 use daw_core::model::RecordInputChannels;
+use daw_engine::track_capture::{TrackCapture, TrackCaptureStatus};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use futures::executor::block_on;
@@ -11,6 +12,7 @@ use std::os::unix::net::UnixStream;
 
 struct ActiveRecording {
     input_stream: Option<PinnedCaptureStream>,
+    tap: Option<Arc<TrackCaptureStatus>>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<Result<u64, String>>>,
     dropped: Arc<AtomicU64>,
@@ -67,6 +69,9 @@ fn aligned_start_frame(arm_frame: u64, first_buffer_frames: u64, output_delay_fr
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
         self.input_stream.take();
+        if let Some(tap) = &self.tap {
+            tap.stop();
+        }
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() { let _ = worker.join(); }
     }
@@ -112,10 +117,41 @@ impl PreviewBins {
     }
 }
 
+fn audio_placement_offset_frames(audio: &AudioClip, rate: u32) -> i64 {
+    let numerator = i128::from(audio.placement_offset_ns) * i128::from(rate);
+    ((numerator + numerator.signum() * 500_000_000) / 1_000_000_000) as i64
+}
+
+fn next_take_path(track_id: u64) -> Result<PathBuf, String> {
+    let directory = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+        .join("Music/Rusty Recordings");
+    fs::create_dir_all(&directory).map_err(|error| format!("Recording directory: {error}"))?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_millis());
+    let mut path = directory.join(format!("Take-{timestamp}-{track_id}.wav"));
+    let mut suffix = 1;
+    while path.exists() || partial_path(&path).exists() {
+        path = directory.join(format!("Take-{timestamp}-{track_id}-{suffix}.wav"));
+        suffix += 1;
+    }
+    Ok(path)
+}
+
 fn spawn_wav_writer(
     path: PathBuf,
-    mut consumer: rtrb::Consumer<StereoFrame>,
+    consumer: rtrb::Consumer<StereoFrame>,
     stopped: Arc<AtomicBool>,
+    rate: u32,
+    channels: u16,
+    preview: Arc<CapturePreview>,
+) -> Result<std::thread::JoinHandle<Result<u64, String>>, String> {
+    spawn_wav_writer_until(path, consumer, move || stopped.load(Ordering::Acquire), rate, channels, preview)
+}
+
+fn spawn_wav_writer_until(
+    path: PathBuf,
+    mut consumer: rtrb::Consumer<StereoFrame>,
+    stopped: impl Fn() -> bool + Send + 'static,
     rate: u32,
     channels: u16,
     preview: Arc<CapturePreview>,
@@ -133,7 +169,7 @@ fn spawn_wav_writer(
                 // Read the stop flag before checking the ring. Once stop is
                 // visible, all frames published by the retired input stream
                 // must be visible to this pop too.
-                let stopping = stopped.load(Ordering::Acquire);
+                let stopping = stopped();
                 match consumer.pop() {
                     Ok(frame) => {
                         wav.write_sample(frame.left).map_err(|e| e.to_string())?;
@@ -711,6 +747,18 @@ impl Studio {
     }
 
     fn track_input_status(&self, track_id: u64) -> TrackInputStatus<'_> {
+        if let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id)
+            && let Some(tap) = track.input_tap
+        {
+            if let AudioInputTap::Track { track_id: source, .. } = tap
+                && !self.project.tracks.iter().any(|track| track.id == source)
+            {
+                return TrackInputStatus::Unavailable("The selected source track is unavailable");
+            }
+            let node = if tap == AudioInputTap::Master { Some(MASTER_ID) } else { Self::tap_input_node(track_id).ok() };
+            return node.and_then(|node| self.driver.as_ref()?.telemetry().node_peaks.peak_of(node))
+                .map_or(TrackInputStatus::Selected, |peak| TrackInputStatus::Ready { peak });
+        }
         if let Some(recording) = self.recorder.as_ref().filter(|recording| recording.track_id == track_id) {
             return TrackInputStatus::Ready {
                 peak: f32::from_bits(recording.clock.meter_peak.load(Ordering::Relaxed)),
@@ -747,7 +795,7 @@ impl Studio {
             .tracks
             .iter()
             .filter(|track| {
-                track.kind == TrackKind::Audio
+                track.kind == TrackKind::Audio && track.input_tap.is_none()
                     && (track.armed || self.selected_track == Some(track.id))
             })
             .map(|track| track.id)
@@ -812,9 +860,19 @@ impl Studio {
     /// through its channel right away: the monitor node is already in the
     /// graph, so this is a gain ramp, with no restart of playback.
     fn toggle_arm(&mut self, track_id: u64) {
+        let changes_tapped_monitor = self.project.tracks.iter().any(|track| {
+            matches!(track.input_tap, Some(AudioInputTap::Track { track_id: source, .. }) if source == track_id)
+        });
+        if changes_tapped_monitor && self.recorder.is_some() {
+            self.status = "Stop the take before changing its source monitoring".into();
+            return;
+        }
         toggle_track_arm(&mut self.project.tracks, track_id);
         self.dirty = true;
         self.volume_changed(track_id);
+        if changes_tapped_monitor {
+            self.restart_for_edit();
+        }
         self.ensure_input_monitoring();
     }
 
@@ -840,10 +898,79 @@ impl Studio {
         self.start_monitor_driver();
     }
 
+    fn prepare_track_take(
+        &self, path: PathBuf, track_id: u64, tap: AudioInputTap,
+    ) -> Result<(ActiveRecording, TrackCapture), String> {
+        let master = tap == AudioInputTap::Master;
+        let node = if master { MASTER_ID } else { Self::tap_input_node(track_id)? };
+        let (capture, consumer, status) = TrackCapture::new(node, master, self.sample_rate as usize * 2);
+        let preview = Arc::new(CapturePreview::new());
+        let writer_status = Arc::clone(&status);
+        let worker = spawn_wav_writer_until(
+            partial_path(&path), consumer, move || writer_status.producer_stopped(),
+            self.sample_rate, 2, Arc::clone(&preview),
+        )?;
+        let recording = ActiveRecording {
+            input_stream: None, tap: Some(status), stop: Arc::new(AtomicBool::new(false)),
+            worker: Some(worker), dropped: Arc::new(AtomicU64::new(0)),
+            path, track_id, start_frame: self.playhead_frame, arm_frame: 0,
+            armed_ns: 0, clock: Arc::new(CaptureClock::default()), output_delay_frames: 0,
+            preview, alignment: RecordingAlignment::default(), progress_frames: 0,
+            progress_at: Instant::now(),
+        };
+        Ok((recording, capture))
+    }
+
+    fn start_track_take(&mut self, track_id: u64, tap: AudioInputTap) {
+        let Some(label) = input_tap_label(tap, &input_tap_sources(&self.project)) else {
+            self.error = Some("The selected source track is unavailable".into());
+            return;
+        };
+        let started_transport = !self.playing;
+        if started_transport && self.follows_stream_rate() {
+            let rate = self.play_sample_rate();
+            if rate != self.sample_rate {
+                self.switch_sample_rate(rate);
+            }
+        }
+        let path = match next_take_path(track_id) {
+            Ok(path) => path,
+            Err(error) => { self.error = Some(error); return; }
+        };
+        let (recording, capture) = match self.prepare_track_take(path.clone(), track_id, tap) {
+            Ok(parts) => parts,
+            Err(error) => { self.error = Some(error); return; }
+        };
+        self.view = View::Arrangement;
+        let started = if started_transport {
+            self.start_playback_with_capture(true, Some(capture));
+            self.playing
+        } else {
+            self.driver.as_mut().is_some_and(|driver| driver.controller().start_track_capture(capture).is_ok())
+        };
+        if started {
+            self.recorder = Some(recording);
+            self.status = format!("Recording → {label} (click REC or Stop to finish)");
+            self.error = None;
+        } else {
+            drop(recording);
+            let _ = fs::remove_file(partial_path(&path));
+            if self.error.is_none() {
+                self.error = Some("Cannot start the engine track capture".into());
+            }
+        }
+    }
+
     fn start_recording(&mut self) {
         if self.recorder.is_some() { return; }
         if self.clip_count() >= MAX_CLIPS {
             self.error = Some(format!("Free an Arrangement clip slot before recording (limit {MAX_CLIPS})"));
+            return;
+        }
+        if let Some(track) = self.project.tracks.iter().find(|track| Some(track.id) == self.selected_track)
+            && let Some(tap) = track.input_tap
+        {
+            self.start_track_take(track.id, tap);
             return;
         }
         self.capture_devices_now();
@@ -855,28 +982,16 @@ impl Studio {
             }
         };
         let input_name = &source.label;
-        // Prepare the destination before touching the transport so a disk
-        // failure cannot leave playback running with a half-armed take.
-        let directory = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
-            .join("Music/Rusty Recordings");
-        if let Err(e) = fs::create_dir_all(&directory) {
-            self.error = Some(format!("Recording directory: {e}")); return;
-        }
         let target = self.selected_track.and_then(|id| self.project.tracks.iter()
             .find(|t| t.id == id && t.kind == TrackKind::Audio).map(|t| t.id));
-        let track_id = if let Some(id) = target { id } else {
-            let id = self.next_id;
-            self.add_audio_track();
-            if self.selected_track != Some(id) { return; }
-            id
+        let track_id = target.unwrap_or(self.next_id);
+        let path = match next_take_path(track_id) {
+            Ok(path) => path,
+            Err(error) => { self.error = Some(error); return; }
         };
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
-        let mut path = directory.join(format!("Take-{timestamp}-{track_id}.wav"));
-        let mut suffix = 1;
-        while path.exists() || partial_path(&path).exists() {
-            path = directory.join(format!("Take-{timestamp}-{track_id}-{suffix}.wav"));
-            suffix += 1;
+        if target.is_none() {
+            self.add_audio_track();
+            if self.selected_track != Some(track_id) { return; }
         }
         let input = self.input_probes.remove(&track_id)
             .filter(|probe| probe.matches(&source, channels, self.sample_rate));
@@ -945,7 +1060,7 @@ impl Studio {
                     arm_frame,
                 };
                 self.recorder = Some(ActiveRecording {
-                    input_stream: Some(parts.stream), stop: parts.stopped,
+                    input_stream: Some(parts.stream), tap: None, stop: parts.stopped,
                     worker: Some(parts.writer), dropped: parts.dropped,
                     path: path.clone(), track_id, start_frame, arm_frame,
                     armed_ns,
@@ -999,10 +1114,15 @@ impl Studio {
         // Drop the capture stream *before* stopping the worker, guaranteeing
         // no more writes into the queue after the reader drains it.
         recording.input_stream.take();
+        if let Some(tap) = &recording.tap {
+            tap.stop();
+        }
         recording.stop.store(true, Ordering::Release);
         let result = recording.worker.take().and_then(|worker| worker.join().ok())
             .unwrap_or_else(|| Err("Recording writer thread crashed".into()));
         let dropped = recording.dropped.load(Ordering::Relaxed);
+        let tapped = recording.tap.as_deref();
+        let interrupted = tapped.is_some_and(TrackCaptureStatus::interrupted);
         let partial = partial_path(&recording.path);
         match result {
             Ok(frames) if frames > 0 => {
@@ -1016,11 +1136,9 @@ impl Studio {
                         self.sample_rate,
                     )
                 };
-                let start_frame = aligned_start_frame(
-                    recording.arm_frame,
-                    first_buffer_frames,
-                    recording.output_delay_frames,
-                );
+                let start_frame = tapped.and_then(TrackCaptureStatus::first_frame).unwrap_or_else(|| {
+                    aligned_start_frame(recording.arm_frame, first_buffer_frames, recording.output_delay_frames)
+                });
                 let first_callback = recording.clock.first_callback.load(Ordering::Relaxed);
                 let mut alignment = recording.alignment;
                 alignment.first_buffer_frames = first_buffer_frames;
@@ -1039,18 +1157,22 @@ impl Studio {
                 }
                 let decoded = self.decode_cached(&path);
                 if let Err(error) = decoded { self.error = Some(error); return; }
-                let tempo = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
-                    .map_or(120.0, |t| t.bpm());
-                let start_ticks = frames_to_ticks(start_frame, self.sample_rate, tempo);
-                let ticks = frames_to_ticks(frames, self.sample_rate, tempo).max(1);
-                let id = self.next_id;
-                self.next_id = self.next_id.saturating_add(1);
+                let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() {
+                    self.tap_take_placement(start_frame, frames)
+                } else {
+                    let tempo = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
+                        .map_or(120.0, |t| t.bpm());
+                    (frames_to_ticks(start_frame, self.sample_rate, tempo),
+                        frames_to_ticks(frames, self.sample_rate, tempo).max(1), 0)
+                };
+                let id = self.take_next_id();
                 if let Some(track) = self.project.track_mut(recording.track_id) {
+                    let mut audio = AudioClip::new(path.clone());
+                    audio.placement_offset_ns = placement_offset_ns;
                     track.clips.push(Clip {
                         id, start: MusicalTime::from_ticks(start_ticks),
                         duration: MusicalTime::from_ticks(ticks),
-                        kind: ClipKind::Audio(AudioClip { source: path.clone(), warped: false, source_offset_frames: 0,
-                gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0 }),
+                        kind: ClipKind::Audio(audio),
                         scale_override: None,
                         groove: None,
                     });
@@ -1066,7 +1188,11 @@ impl Studio {
                             "Recording buffer overran: {dropped} frames were lost. The WAV was preserved, but later audio may be shifted earlier on the timeline; review the take before using it."
                         ));
                     }
-                    eprintln!(
+                    if interrupted {
+                        self.error = Some("Track capture stopped after a transport discontinuity or busy input queue. The contiguous portion was saved.".into());
+                    }
+                    if tapped.is_none() {
+                        eprintln!(
                         "Rusty recording finished: frames={frames}; dropped={dropped}; rate={}Hz; start_frame={}; arm_frame={}; first_capture_after_arm_ms={:.2}; first_callback_after_arm_ms={:.2}; predicted_output_delay_ms={:.2}",
                         self.sample_rate,
                         start_frame,
@@ -1075,6 +1201,7 @@ impl Studio {
                         first_callback.saturating_sub(recording.armed_ns) as f64 / 1_000_000.0,
                         alignment.output_delay_ms(self.sample_rate),
                     );
+                    }
                     if self.playing { self.restart_for_edit(); }
                 }
             }
@@ -1099,6 +1226,18 @@ impl Studio {
         }
     }
 
+    fn tap_take_placement(&self, start_frame: u64, frames: u64) -> (i64, i64, i64) {
+        let start = self.tick_at_frame(start_frame);
+        let delta = i128::from(start_frame) - i128::from(self.tick_to_frame(start));
+        let offset_ns = (delta * 1_000_000_000 / i128::from(self.sample_rate)) as i64;
+        let end_frame = start_frame.saturating_add(frames);
+        let mut end = self.tick_at_frame(end_frame);
+        if self.tick_to_frame(end) < end_frame {
+            end = end.saturating_add(1);
+        }
+        (start, end.saturating_sub(start).max(1), offset_ns)
+    }
+
     /// Detect a microphone that stopped delivering frames mid-take. The take
     /// is finalized rather than discarded: audio already written is valid and
     /// the user gets an explicit "partial take saved" error instead of a
@@ -1111,6 +1250,23 @@ impl Studio {
         // instead of letting the UI show a recording into a dead queue.
         if recording.worker.as_ref().is_some_and(|writer| writer.is_finished()) {
             self.finish_recording();
+            return;
+        }
+        if let Some(tap) = &recording.tap {
+            let frames = tap.frames();
+            let start = tap.first_frame();
+            let interrupted = tap.interrupted();
+            if interrupted || (frames == recording.progress_frames && recording.progress_at.elapsed() >= CAPTURE_STALL_TIMEOUT) {
+                self.finish_recording();
+                return;
+            }
+            if let Some(recording) = self.recorder.as_mut() && frames != recording.progress_frames {
+                recording.progress_frames = frames;
+                recording.progress_at = Instant::now();
+                if let Some(start) = start {
+                    recording.start_frame = start;
+                }
+            }
             return;
         }
         if recording.clock.failed.load(Ordering::Acquire) {
@@ -1197,6 +1353,98 @@ impl Studio {
 #[cfg(test)]
 mod recorder_tests {
     use super::*;
+
+    #[test]
+    fn track_post_mixer_take_matches_pdc_output_and_reopens_at_the_exact_sample() {
+        let dir = std::env::temp_dir().join(format!("rusty-tap-take-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("source.wav");
+        let take_path = dir.join("take.wav");
+        let (rate, start, length) = (48_000, 173, 2601);
+        let spec = hound::WavSpec {
+            channels: 2, sample_rate: rate,
+            bits_per_sample: 32, sample_format: hound::SampleFormat::Float,
+        };
+        let mut wav = hound::WavWriter::create(&source_path, spec).unwrap();
+        for index in 0..10_000 {
+            wav.write_sample((index as f32 * 0.021).sin() * 0.19).unwrap();
+            wav.write_sample((index as f32 * 0.033).cos() * 0.13).unwrap();
+        }
+        wav.finalize().unwrap();
+
+        let mut studio = Studio::with_sample_rate(rate);
+        studio.project = Project::new("Track tap PDC", Tempo::from_bpm(120.0).unwrap());
+        studio.project.metronome_enabled = false;
+        studio.view = View::Arrangement;
+        studio.next_id = 100;
+        studio.decode_cached(&source_path).unwrap();
+        let mut source = Track::new(1, "Source", TrackKind::Audio);
+        source.volume = 0.5;
+        source.pan = -0.25;
+        source.effects.push(BuiltinEffect::new(BuiltinEffectKind::Limiter));
+        source.clips.push(Clip {
+            id: 20, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(AudioClip::new(source_path)),
+            scale_override: None, groove: None,
+        });
+        let mut slower = Track::new(3, "Slower silent return", TrackKind::Return);
+        slower.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Limiter); 2];
+        let mut target = Track::new(2, "Track take", TrackKind::Audio);
+        let tap = AudioInputTap::Track { track_id: 1, stage: TrackTapStage::PostMixer };
+        target.input_tap = Some(tap);
+        target.muted = true; // capture stays open, and monitoring cannot double the reference.
+        target.armed = true;
+        studio.project.tracks = vec![source, target, slower];
+
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let source_delay = graph.node_output_latency(Studio::tap_input_node(2).unwrap()).unwrap() as usize;
+        let master_delay = graph.node_output_latency(MASTER_ID).unwrap() as usize;
+        assert!(source_delay > 0 && master_delay > source_delay);
+        let (mut reference_control, mut reference) = daw_engine::create_engine(graph);
+        reference_control.immediate(EngineCommand::Play).unwrap();
+        let mut expected = vec![0.0; 2 * (start + length + master_delay)];
+        reference.process_interleaved(&mut expected, 2);
+        let expected = &expected[2 * (start + master_delay)..];
+
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut vec![0.0; 2 * start], 2);
+        let (recording, capture) = studio.prepare_track_take(take_path.clone(), 2, tap).unwrap();
+        studio.recorder = Some(recording);
+        controller.start_track_capture(capture).unwrap();
+        engine.process_interleaved(&mut vec![0.0; 2 * (length + source_delay)], 2);
+        studio.finish_recording();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let file = hound::WavReader::open(&take_path).unwrap();
+        let captured = file.into_samples::<f32>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(expected.iter().any(|sample| sample.abs() > 0.02));
+        assert_eq!(captured, expected, "the recorded post-mixer WAV differs from the aligned source");
+
+        let saved = serde_json::to_vec(&studio.project).unwrap();
+        studio.project = load_project_bytes(&saved).unwrap().project;
+        studio.media.clear();
+        studio.decode_cached(&dir.join("source.wav")).unwrap();
+        studio.decode_cached(&take_path).unwrap();
+        let take = &studio.project.tracks[1].clips[0];
+        let ClipKind::Audio(audio) = &take.kind else { panic!("expected an audio take") };
+        assert_eq!(
+            studio.tick_to_frame(take.start.ticks())
+                .saturating_add_signed(audio_placement_offset_frames(audio, rate)), start as u64
+        );
+        assert_ne!(audio.placement_offset_ns, 0);
+        studio.project.tracks[0].muted = true;
+        studio.project.tracks[1].muted = false;
+        studio.project.tracks[1].armed = false;
+        let replay_graph = studio.compiled_graph_with_live(false).unwrap();
+        let replay_delay = replay_graph.node_output_latency(MASTER_ID).unwrap() as usize;
+        let (mut replay_control, mut replay) = daw_engine::create_engine(replay_graph);
+        replay_control.immediate(EngineCommand::Play).unwrap();
+        let mut reopened = vec![0.0; 2 * (start + length + replay_delay)];
+        replay.process_interleaved(&mut reopened, 2);
+        assert_eq!(&reopened[2 * (start + replay_delay)..], expected, "reopened take moved on playback");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn session_view_recording_checks_the_arrangement_clip_limit_before_arming() {
@@ -1645,6 +1893,7 @@ mod recorder_tests {
                 source: take.clone(),
                 warped: false,
                 source_offset_frames: 0,
+                placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,

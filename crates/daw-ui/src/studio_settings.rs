@@ -992,7 +992,7 @@ mod settings_tests {
         for second in 0..6u64 {
             write_autosave(&dir, b"{}", 2_000 + second, studio.settings.autosave_keep).unwrap();
         }
-        let written: Vec<u64> = list_autosaves(&dir, Path::new("")).iter().map(|entry| entry.written).collect();
+        let written: Vec<u64> = list_autosaves(&dir).iter().map(|entry| entry.written).collect();
         assert_eq!(written, vec![2_005, 2_004, 2_003]);
         assert_eq!(AppSettings::load(None).autosave_keep, AUTOSAVE_KEEP_DEFAULT);
         fs::remove_dir_all(config).unwrap();

@@ -46,7 +46,15 @@ impl Project {
     pub fn next_object_id(&self) -> Option<u64> {
         self.tracks
             .iter()
-            .flat_map(|t| std::iter::once(t.id).chain(t.all_clips().map(|c| c.id)))
+            .flat_map(|track| {
+                let input = match track.input_tap {
+                    Some(crate::model::AudioInputTap::Track { track_id, .. }) => Some(track_id),
+                    _ => None,
+                };
+                std::iter::once(track.id)
+                    .chain(track.all_clips().map(|clip| clip.id))
+                    .chain(input)
+            })
             .max()
             .unwrap_or(0)
             .checked_add(1)

@@ -46,9 +46,6 @@ impl Studio {
                         *daw_engine::Lnf1Params::default().values(),
                     ));
                 }
-                self.lnf1_handles.entry(track_id).or_insert_with(|| {
-                    daw_engine::Lnf1ParamStore::new(daw_engine::Lnf1Params::default())
-                });
                 self.soundfont_rebuild_pending = true;
                 self.dirty = true;
                 self.status =
@@ -167,11 +164,11 @@ impl Studio {
                 && let Some(instrument) = track.instrument.as_mut()
             {
                 instrument.lnf1_params = Some(*params.values());
+                self.lnf1_handles
+                    .entry((track_id, instrument.uid))
+                    .or_insert_with(|| daw_engine::Lnf1ParamStore::new(params))
+                    .set_params(params);
             }
-            self.lnf1_handles
-                .entry(track_id)
-                .or_insert_with(|| daw_engine::Lnf1ParamStore::new(params))
-                .set_params(params);
             self.dirty = true;
         }
     }
@@ -408,8 +405,7 @@ fn draw_lnf1_encoder(
     value: &mut f32,
     spec: daw_engine::Lnf1ParamSpec,
 ) -> bool {
-    let span = (spec.max - spec.min).max(f32::EPSILON);
-    let mut normal = ((*value - spec.min) / span).clamp(0.0, 1.0);
+    let mut normal = spec.normalize(*value);
     let before = normal;
     let response = ui
         .push_id(("lnf1-encoder", slot), |ui| eg_knob(ui, &mut normal, 52.0, true))
@@ -428,7 +424,7 @@ fn draw_lnf1_encoder(
     } else if response.changed() {
         let fine = ui.input(|input| input.modifiers.shift);
         let delta = (normal - before) * if fine { 0.1 } else { 1.0 };
-        *value = (spec.min + (before + delta) * span).clamp(spec.min, spec.max);
+        *value = spec.denormalize(before + delta);
         changed = true;
     }
     ui.label(

@@ -520,12 +520,12 @@ impl Studio {
         for track in &self.project.tracks {
             let Some(instrument) = track.instrument.as_ref() else { continue };
             if let (Some(rack), Some(handle)) =
-                (instrument.drum_rack.as_ref(), self.drum_rack_handles.get(&track.id))
+                (instrument.drum_rack.as_ref(), self.drum_rack_handles.get(&(track.id, instrument.uid)))
             {
                 handle.set_params(daw_engine::DrumRackParams::from_state(rack));
             }
             if let (Some(state), Some(handle)) =
-                (instrument.sampler.as_ref(), self.sampler_handles.get(&track.id))
+                (instrument.sampler.as_ref(), self.sampler_handles.get(&(track.id, instrument.uid)))
             {
                 handle.set_params(daw_engine::SamplerParams::from_state(state));
             }
@@ -580,8 +580,6 @@ impl Studio {
                 insert.enabled = false;
             }
         }
-        self.drum_rack_handles.remove(&track_id);
-        self.sampler_handles.remove(&track_id);
         self.selected_track = Some(track_id);
         self.drum_ui = DrumRackUi::default();
         self.detail = Detail::Channel;
@@ -604,7 +602,7 @@ impl Studio {
         let rack = instrument.drum_rack.get_or_insert_with(DrumRackState::default);
         edit(rack);
         let params = daw_engine::DrumRackParams::from_state(rack);
-        if let Some(handle) = self.drum_rack_handles.get(&track_id) {
+        if let Some(handle) = self.drum_rack_handles.get(&(track_id, instrument.uid)) {
             handle.set_params(params);
         }
         self.dirty = true;
@@ -684,12 +682,12 @@ impl Studio {
                 track: Some(track_id),
                 ..DrumRackUi::default()
             };
-            if let Some(handle) = self.drum_rack_handles.get(&track_id) {
+            if let Some(handle) = self.instrument_key(track_id).and_then(|key| self.drum_rack_handles.get(&key)) {
                 self.drum_ui.seen_hits = core::array::from_fn(|pad| handle.hits(pad));
             }
         }
         let now = ui.input(|input| input.time);
-        if let Some(handle) = self.drum_rack_handles.get(&track_id) {
+        if let Some(handle) = self.instrument_key(track_id).and_then(|key| self.drum_rack_handles.get(&key)) {
             for pad in 0..DRUM_PADS {
                 let hits = handle.hits(pad);
                 if hits != self.drum_ui.seen_hits[pad] {
@@ -1092,7 +1090,8 @@ mod drum_rack_ui_tests {
         assert!(matches!(studio.native_samples.status(&missing), NativeSampleStatus::Failed(_)));
         let graph = studio.compiled_graph_with_live(false);
         assert!(graph.is_ok(), "{:?}", graph.err());
-        assert!(studio.drum_rack_handles.contains_key(&track_id));
+        // Offline graph compilation must not create a handle in the live map.
+        assert!(!studio.drum_rack_handles.contains_key(&studio.instrument_key(track_id).unwrap()));
         let labels = studio.drum_pad_labels(track_id).unwrap();
         assert_eq!(labels.len(), DRUM_PADS);
         assert!(labels.contains_key(&36) && labels.contains_key(&51));
@@ -1126,14 +1125,15 @@ mod drum_rack_ui_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.load_native_device(None, DRUM_RACK_BANK);
         let track_id = studio.selected_track.unwrap();
-        let _ = studio.compiled_graph_with_live(false);
+        let _ = studio.compiled_graph_with_live(true);
         let selection = studio.editor_selection();
         studio.history.observe(&mut studio.project, selection.clone(), false);
         studio.edit_drum_rack(track_id, false, |rack| rack.pads[0].gain = 0.25);
         studio.history.observe(&mut studio.project, selection, false);
-        assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 0.25);
+        let key = studio.instrument_key(track_id).unwrap();
+        assert_eq!(studio.drum_rack_handles[&key].params().pads[0].gain, 0.25);
         studio.history_step(false);
-        assert_eq!(studio.drum_rack_handles[&track_id].params().pads[0].gain, 1.0);
+        assert_eq!(studio.drum_rack_handles[&key].params().pads[0].gain, 1.0);
     }
 
     #[test]
@@ -1141,11 +1141,11 @@ mod drum_rack_ui_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.load_native_device(None, DRUM_RACK_BANK);
         let track_id = studio.selected_track.unwrap();
-        let _ = studio.compiled_graph_with_live(false);
+        let _ = studio.compiled_graph_with_live(true);
         studio.soundfont_rebuild_pending = false;
         studio.edit_drum_rack(track_id, false, |rack| rack.pads[2].tune_st = 5.0);
         assert!(!studio.soundfont_rebuild_pending);
-        let handle = &studio.drum_rack_handles[&track_id];
+        let handle = &studio.drum_rack_handles[&studio.instrument_key(track_id).unwrap()];
         assert_eq!(handle.params().pads[2].tune_st, 5.0);
     }
 

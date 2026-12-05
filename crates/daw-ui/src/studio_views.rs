@@ -860,15 +860,29 @@ impl Studio {
         let beats = (self.tick_at_frame((end_seconds * f64::from(self.sample_rate)) as u64)
             .div_euclid(PPQ) as usize + 24).clamp(64, 3000);
         let width = TRACK_HEADER_W + beats as f32 * self.zoom + 12.0;
-        let track_count = self.project.tracks.len();
-        let track_height = self.project.tracks.iter().map(arrangement_row_total_height).sum::<f32>();
-        let height = (TIMELINE_TOP + track_height.max(TRACK_ROW_H) + TRACK_ROW_H)
+        let visible_tracks: Vec<_> = self.project.tracks.iter().enumerate()
+            .filter_map(|(index, track)| {
+                let mut depth = 0;
+                for group in self.project.group_ancestors(track) {
+                    if self.folded_arrangement_groups.contains(&group.id) {
+                        return None;
+                    }
+                    depth += 1;
+                }
+                Some((index, depth))
+            }).collect();
+        let track_height = visible_tracks.iter()
+            .map(|&(index, _)| arrangement_row_total_height(&self.project.tracks[index]))
+            .sum::<f32>();
+        let master_lane_height = self.project.master.automation.len() as f32 * AUTOMATION_LANE_H;
+        let height = (TIMELINE_TOP + track_height.max(TRACK_ROW_H) + master_lane_height + TRACK_ROW_H)
             .max(ui.available_height() - 4.0);
         let mut clip_click = None;
         let mut drag_selection = None;
         let mut clicked_empty_lane = false;
         let mut selected_track = None;
         let mut changed_tracks = Vec::new();
+        let mut solo_click = None;
         let mut drop_move = None;
         let move_preview = self.clip_drag_preview.map_or(0.0, |(id, delta)| {
             if self.arrangement_clip_selected(id) {
@@ -882,6 +896,8 @@ impl Studio {
         let mut clip_action: Option<ClipAction> = None;
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let input_devices = self.input_devices_snapshot();
+        let tap_sources = input_tap_sources(&self.project);
+        let input_editable = self.recorder.is_none();
         let mut arm_toggle: Option<u64> = None;
         let mut grid_choice: Option<GridChoice> = None;
         let mut library_drop: Option<(Option<u64>, LibraryItem)> = None;
@@ -889,6 +905,7 @@ impl Studio {
         let mut clip_rects: Vec<(u64, u64, Rect)> = Vec::new();
         let mut header_click: Option<(u64, bool)> = None;
         let mut header_drag: Option<u64> = None;
+        let mut fold_toggle = None;
         let mut band_start: Option<Pos2> = None;
         let mut gesture_done: Option<GestureDone> = None;
         let gesture = self.arrange_gesture.clone();
@@ -897,20 +914,26 @@ impl Studio {
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
         let master_meter = self.master_meter_mono();
-        // Lane names read the running plug-ins' parameter tables.
-        let lane_labels: Vec<Vec<String>> = self.project.tracks.iter()
-            .map(|track| track.automation.iter()
-                .map(|lane| self.automation_lane_label(track.id, lane.target))
-                .collect())
+        let lane_labels: Vec<Vec<_>> = self.project.tracks.iter()
+            .map(|track| (track.id, track.automation.as_slice()))
+            .chain(std::iter::once((MASTER_CHANNEL_KEY, self.project.master.automation.as_slice())))
+            .map(|(owner, lanes)| lanes.iter().map(|lane| (
+                self.automation_lane_label(owner, lane.target),
+                self.device_automation_info(owner, lane.target),
+            )).collect())
             .collect();
+        let reveal_lane = ui.ctx().data_mut(|data| {
+            let key = egui::Id::new(REVEAL_AUTOMATION_LANE);
+            let lane = data.get_temp::<(u64, AutomationTarget)>(key);
+            data.remove::<(u64, AutomationTarget)>(key);
+            lane
+        });
         let selected_ids = &self.arrangement_selection;
         let is_clip_selected = |id| {
             primary == Some(id)
                 || (selected_ids.last().copied() == primary && selected_ids.contains(&id))
         };
-        let groups = self.project.tracks.iter()
-            .filter(|track| track.kind == TrackKind::Group)
-            .map(|track| (track.id, track.name.clone())).collect::<Vec<_>>();
+        let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
         let mut open_channel = None;
         let mut seek_to = None;
@@ -1004,7 +1027,8 @@ impl Studio {
                 }
 
                 let mut next_row_y = canvas.top() + TIMELINE_TOP;
-                for (track_idx, track) in self.project.tracks.iter_mut().enumerate() {
+                for &(track_idx, depth) in &visible_tracks {
+                    let track = &mut self.project.tracks[track_idx];
                     let row_y = next_row_y;
                     let row_h = arrangement_track_height(track);
                     next_row_y += row_h + automation_lanes_height(track);
@@ -1157,9 +1181,23 @@ impl Studio {
                         if self.selected_track == Some(track.id) { EG_EMBER } else { EG_ASH });
                     painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 25.0),
                         egui::Align2::LEFT_CENTER, track_tag, eg_mono(7.5), EG_SMOKE);
-                    let track_name = if track.group_id.is_some() {
-                        format!("· {}", track.name)
-                    } else { track.name.clone() };
+                    let indent = depth.min(3) as f32 * 6.0;
+                    let group_button_width = if track.kind == TrackKind::Group { 19.0 } else { 0.0 };
+                    if track.kind == TrackKind::Group {
+                        let folded = self.folded_arrangement_groups.contains(&track.id);
+                        let rect = Rect::from_min_size(
+                            row_rect.min + Vec2::new(37.0 + indent, 8.0), Vec2::new(17.0, 20.0)
+                        );
+                        let fold_button = ui.put(rect, |ui: &mut egui::Ui| {
+                            ui.spacing_mut().button_padding = Vec2::new(2.0, 0.0);
+                            ui.add(egui::Button::new(if folded { "+" } else { "-" }).small())
+                        });
+                        if fold_button.help("GROUP FOLD", "Show or hide this group’s tracks in Arrangement.")
+                            .clicked() {
+                            fold_toggle = Some(track.id);
+                        }
+                    }
+                    let track_name = track.name.clone();
                     let recordable = matches!(track.kind, TrackKind::Audio | TrackKind::Midi);
                     let title_width = match track.kind {
                         TrackKind::Audio => 62.0,
@@ -1167,8 +1205,8 @@ impl Studio {
                         _ => 121.0,
                     };
                     let title_rect = Rect::from_min_size(
-                        row_rect.min + Vec2::new(38.0, 7.0),
-                        Vec2::new(title_width, 24.0)
+                        row_rect.min + Vec2::new(38.0 + indent + group_button_width, 7.0),
+                        Vec2::new(title_width - indent - group_button_width, 24.0)
                     );
                     let title_response = ui.put(title_rect, |ui: &mut egui::Ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1195,8 +1233,6 @@ impl Studio {
                     if track.kind == TrackKind::Audio {
                         // Small input drop-down right on the track (1.A).
                         let view = TrackInputView::of(track);
-                        let recording_this = self.recorder.as_ref()
-                            .is_some_and(|recording| recording.track_id == track.id);
                         let id = track.id;
                         let picked = ui.put(
                             Rect::from_min_size(
@@ -1205,7 +1241,7 @@ impl Studio {
                             ),
                             |ui: &mut egui::Ui| {
                                 let picked = input_dropdown(ui, ("arrange-input", id), &view,
-                                    input_devices.as_ref(), !recording_this);
+                                    input_devices.as_ref(), &tap_sources, input_editable);
                                 if let Some(choice) = picked {
                                     input_pick = Some((id, choice));
                                 }
@@ -1243,8 +1279,8 @@ impl Studio {
                         track.muted = !track.muted;
                         changed_tracks.push(track.id);
                     }
-                    if btn("S", 189.0, track.solo, "SOLO", "Hear only soloed tracks. Several tracks can be soloed.") {
-                        track.solo = !track.solo;
+                    if btn("S", 189.0, track.solo, "SOLO", "Solo this channel. Ctrl-click adds or removes it from the solo set.") {
+                        solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                         changed_tracks.push(track.id);
                     }
                     painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 46.0),
@@ -1535,21 +1571,36 @@ impl Studio {
                     }
                 }
 
-                // Automation lanes sit under their track's clip row.
+                // Track lanes sit under their clip rows, master lanes below all tracks.
                 let mut lane_y = canvas.top() + TIMELINE_TOP;
-                for (track_at, track) in self.project.tracks.iter().enumerate() {
-                    lane_y += arrangement_track_height(track);
-                    for (lane_index, label) in lane_labels[track_at].iter().enumerate() {
+                let master_index = self.project.tracks.len();
+                let owners = visible_tracks.iter().map(|&(index, _)| {
+                    let track = &self.project.tracks[index];
+                    (track.id, arrangement_track_height(track), track.automation.as_slice(), index)
+                }).chain(std::iter::once((
+                    MASTER_CHANNEL_KEY,
+                    TRACK_ROW_H + (track_height.max(TRACK_ROW_H) - track_height),
+                    self.project.master.automation.as_slice(), master_index,
+                )));
+                for (owner, row_height, lanes, index) in owners {
+                    lane_y += row_height;
+                    for (lane_index, (lane, (label, parameter))) in lanes.iter().zip(&lane_labels[index]).enumerate() {
                         let rect = Rect::from_min_size(Pos2::new(canvas.left(), lane_y),
                             Vec2::new(canvas.width(), AUTOMATION_LANE_H));
                         lane_y += AUTOMATION_LANE_H;
+                        if reveal_lane == Some((owner, lane.target)) {
+                            let x = ui.clip_rect().center().x;
+                            ui.scroll_to_rect(Rect::from_min_max(
+                                Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()),
+                            ), None);
+                        }
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
-                        if let Some(edit) = automation_lane_ui(ui, &painter, track,
+                        if let Some(edit) = automation_lane_ui(ui, &painter, owner, lane,
                             label, lane_index, rect,
                             canvas.left() + TRACK_HEADER_W, self.zoom, self.snap,
-                            &mut self.automation_drag)
+                            &mut self.automation_drag, *parameter)
                         {
                             automation_edit = Some(edit);
                         }
@@ -1571,7 +1622,7 @@ impl Studio {
                     }
                 }
 
-                if track_count == 0 {
+                if visible_tracks.is_empty() {
                     painter.text(Pos2::new(canvas.left() + TRACK_HEADER_W + 50.0,
                         canvas.top() + TIMELINE_TOP + 42.0),
                         egui::Align2::LEFT_CENTER,
@@ -1589,7 +1640,9 @@ impl Studio {
                         painter.line_segment([Pos2::new(canvas.left(), y), Pos2::new(canvas.right(), y)],
                             Stroke::new(2.0_f32, EG_EMBER));
                         if released {
-                            gesture_done = Some(GestureDone::Move(ids.clone(), index));
+                            let insert_before = visible_tracks.get(index)
+                                .map_or(self.project.tracks.len(), |&(track_index, _)| track_index);
+                            gesture_done = Some(GestureDone::Move(ids.clone(), insert_before));
                         }
                     }
                     (Some(ArrangeGesture::Band(origin)), Some(pos)) => {
@@ -1608,16 +1661,20 @@ impl Studio {
                 }
                 // Empty space below the tracks: an instrument or sample dropped
                 // here gets a new track of the right kind.
+                let master_y = canvas.top() + TIMELINE_TOP + track_height.max(TRACK_ROW_H);
+                let empty_top = if master_lane_height > 0.0 {
+                    master_y + TRACK_ROW_H + master_lane_height
+                } else {
+                    next_row_y
+                };
                 let empty_space = Rect::from_min_max(
-                    Pos2::new(canvas.left(), next_row_y), canvas.max);
-                help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, next_row_y), canvas.max),
+                    Pos2::new(canvas.left(), empty_top), canvas.max);
+                help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, empty_top), canvas.max),
                     "EMPTY SPACE", "Drop an instrument or sample here for a new track.");
                 if empty_space.height() > 4.0
                     && let Some(item) = library_drop_on(ui, empty_space, None) {
                     library_drop = Some((None, item));
                 }
-                let master_y = canvas.top() + TIMELINE_TOP
-                    + track_height.max(TRACK_ROW_H);
                 let master = Rect::from_min_size(Pos2::new(canvas.left(), master_y),
                     Vec2::new(TRACK_HEADER_W, TRACK_ROW_H));
                 painter.rect_filled(master, 0.0, EG_CARBON);
@@ -1737,6 +1794,12 @@ impl Studio {
         if let Some((target, item)) = library_drop {
             self.apply_library_drop(target, item);
         }
+        if let Some(id) = fold_toggle {
+            if !self.folded_arrangement_groups.remove(&id) {
+                self.folded_arrangement_groups.insert(id);
+            }
+            ui.ctx().request_repaint();
+        }
         if let Some((id, add)) = header_click {
             self.click_track_header(id, add);
         }
@@ -1784,6 +1847,9 @@ impl Studio {
         }
         if let Some((track, choice)) = input_pick {
             self.apply_track_input(track, choice);
+        }
+        if let Some((id, additive)) = solo_click {
+            self.project.toggle_track_solo(id, additive);
         }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if let Some((id, edge, delta)) = drop_trim {
@@ -2140,6 +2206,113 @@ mod track_lane_context_tests {
     }
 
     #[test]
+    fn native_effect_cards_author_resonance_and_wet_lanes() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track = studio.project.tracks[0].id;
+        studio.selected_track = Some(track);
+        for (kind, param, label, value) in [
+            (BuiltinEffectKind::Filter, daw_core::EffectParam::Resonance, "Show resonance automation", 0.37),
+            (BuiltinEffectKind::Bitcrusher, daw_core::EffectParam::Wet, "Show wet automation", 0.63),
+        ] {
+            let mut effect = BuiltinEffect::new(kind);
+            effect.beat.resonance = value;
+            effect.wet = value;
+            let uid = effect.uid;
+            studio.effect_chain_mut(track).unwrap().clear();
+            studio.effect_chain_mut(track).unwrap().push(effect);
+            let mut frame = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 480.0))),
+                events, ..Default::default()
+            }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui)); });
+            let output = frame(Vec::new());
+            let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            }).expect("device card exposes automation action");
+            for pressed in [true, false] {
+                let _ = frame(vec![egui::Event::PointerMoved(button), pointer_button(button, pressed, egui::Modifiers::NONE)]);
+            }
+            let lane = studio.project.tracks[0].automation.iter().find(|lane| lane.target == AutomationTarget::DeviceParam { device_uid: uid, param: param as u16 }).expect("lane created");
+            assert!((lane.points[0].value - value).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn filter_card_authors_and_reveals_track_and_master_cutoff_lanes() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track_id = studio.project.tracks[0].id;
+        // The master lane begins below the viewport and must scroll into view.
+        for id in 100..118 {
+            studio.project.tracks.push(Track::new(id, "Empty", TrackKind::Midi));
+        }
+        studio.selected_track = Some(track_id);
+        for owner in [track_id, MASTER_CHANNEL_KEY] {
+            if owner == MASTER_CHANNEL_KEY {
+                studio.select_master();
+            }
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::Filter);
+            effect.beat.cutoff_hz = 200.0;
+            let uid = effect.uid;
+            studio.effect_chain_mut(owner).unwrap().push(effect);
+
+            let mut card_frame = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 480.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+            });
+            let output = card_frame(Vec::new());
+            let button = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Show cutoff automation" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            }).expect("FILTER card exposes the automation action");
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    let _ = card_frame(vec![egui::Event::PointerMoved(button),
+                        pointer_button(button, pressed, egui::Modifiers::NONE)]);
+                }
+            }
+            let lanes = studio.automation_lanes_mut(owner).unwrap();
+            assert_eq!(lanes.len(), 1, "reopening the lane must not duplicate it");
+            let target = lanes[0].target;
+            let param = daw_core::EffectParam::Cutoff as u16;
+            assert_eq!(target, if owner == MASTER_CHANNEL_KEY {
+                AutomationTarget::MasterDevice { device_uid: uid, param }
+            } else {
+                AutomationTarget::DeviceParam { device_uid: uid, param }
+            });
+            assert!((lanes[0].points[0].value - 1.0 / 3.0).abs() < 1e-6);
+            for _ in 0..35 {
+                arrangement_frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+            }
+            let lane = ctx.read_response(egui::Id::new(("automation-lane", owner, 0_usize)))
+                .expect("lane scrolled into the Arrangement viewport").interact_rect;
+            let point = Pos2::new(lane.left() + studio.zoom * 2.0, lane.center().y);
+            assert!(lane.contains(point));
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(point),
+                    pointer_button(point, pressed, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+            }
+            assert_eq!(studio.automation_lanes_mut(owner).unwrap()[0].points.len(), 2);
+            assert_eq!(studio.effect_chain(owner).unwrap()[0].beat.cutoff_hz, 200.0);
+
+            let on = ctx.read_response(egui::Id::new(("automation-key", owner, 0_usize, "on")))
+                .unwrap().interact_rect.center();
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(on),
+                    pointer_button(on, pressed, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+            }
+            assert!(!studio.automation_lanes_mut(owner).unwrap()[0].enabled);
+        }
+        let bytes = daw_core::project_to_json(&studio.project, false).unwrap();
+        assert_eq!(daw_core::load_project_bytes(&bytes).unwrap().project, studio.project);
+    }
+
+    #[test]
     fn ruler_stays_pinned_and_seeks_with_both_scroll_offsets() {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(48_000);
@@ -2293,6 +2466,50 @@ mod track_lane_context_tests {
 
     fn head_rect(ctx: &egui::Context, id: u64) -> Rect {
         ctx.read_response(egui::Id::new(("arrangement_track_head", id))).unwrap().rect
+    }
+
+    #[test]
+    fn arrangement_group_fold_hides_nested_rows_and_preserves_inner_fold() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let outer = Track::new(1, "Beat", TrackKind::Group);
+        let mut inner = Track::new(2, "Drums", TrackKind::Group);
+        inner.group_id = Some(1);
+        let mut kick = Track::new(3, "Kick", TrackKind::Midi);
+        kick.group_id = Some(2);
+        let bass = Track::new(4, "Bass", TrackKind::Midi);
+        studio.project.tracks = vec![outer, inner, kick, bass];
+        for _ in 0..2 {
+            arrangement_frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+        }
+        let bass_open_y = head_rect(&ctx, 4).top() - head_rect(&ctx, 1).top();
+        let inner_button = head_rect(&ctx, 2).min + Vec2::new(51.0, 18.0);
+        let outer_button = head_rect(&ctx, 1).min + Vec2::new(45.0, 18.0);
+        let click = |studio: &mut Studio, pos| {
+            arrangement_frame(&ctx, studio, vec![egui::Event::PointerMoved(pos)], egui::Modifiers::NONE);
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, studio, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }], egui::Modifiers::NONE);
+            }
+            for _ in 0..3 {
+                arrangement_frame(&ctx, studio, vec![], egui::Modifiers::NONE);
+            }
+        };
+        let before = studio.project.clone();
+        click(&mut studio, inner_button);
+        assert_eq!(studio.folded_arrangement_groups, HashSet::from([2]));
+        let bass_inner_folded_y = head_rect(&ctx, 4).top() - head_rect(&ctx, 1).top();
+        assert!(bass_inner_folded_y < bass_open_y, "Bass row offset: {bass_open_y} → {bass_inner_folded_y}");
+
+        click(&mut studio, outer_button);
+        assert_eq!(studio.folded_arrangement_groups, HashSet::from([1, 2]));
+        assert!(head_rect(&ctx, 4).top() - head_rect(&ctx, 1).top() < bass_inner_folded_y);
+        click(&mut studio, outer_button);
+        assert_eq!(head_rect(&ctx, 4).top() - head_rect(&ctx, 1).top(), bass_inner_folded_y);
+        assert_eq!(studio.folded_arrangement_groups, HashSet::from([2]));
+        assert_eq!(studio.project, before);
     }
 
     #[test]
