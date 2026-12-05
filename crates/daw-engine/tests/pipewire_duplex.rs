@@ -886,6 +886,7 @@ fn private_app_driver() {
         driver.fallback_reason()
     );
     assert!(driver.startup_to_first_callback().is_some());
+    assert_eq!(driver.info().requested_fixed_buffer_frames, None);
     driver.controller().immediate(EngineCommand::Play).unwrap();
     wait_for_audio(&loop_, || sink_data.good_blocks.load(Relaxed) > 2);
     let capture = driver.pipewire_capture().unwrap();
@@ -915,10 +916,20 @@ fn private_app_driver() {
         .unwrap();
     wait_for_audio(&loop_, || sink_data.monitored_blocks.load(Relaxed) > 2);
     assert!(!driver.telemetry().health.device_lost.load(Relaxed));
+    let mut take = config.pipewire.capture.arm().unwrap();
+    drop(source);
+    wait_for_audio(&loop_, || !config.pipewire.capture.available());
+    wait_for_audio(&loop_, || {
+        matches!(
+            take.read(false),
+            daw_engine::driver_pipewire::PipeWireTakeSample::Interrupted
+        )
+    });
+    assert!(!driver.telemetry().health.device_lost.load(Relaxed));
     drop(driver);
 
-    drop(source);
     let before = sink_data.good_blocks.load(Relaxed);
+    config.pipewire.fixed_quantum = true;
     let mut driver = boot_driver(tone_graph(), &config, &loop_);
     assert_eq!(
         driver.info().backend,
@@ -928,10 +939,18 @@ fn private_app_driver() {
     );
     driver.controller().immediate(EngineCommand::Play).unwrap();
     wait_for_audio(&loop_, || sink_data.good_blocks.load(Relaxed) > before + 2);
+    assert_eq!(
+        driver.info().requested_fixed_buffer_frames,
+        Some(config.buffer_frames)
+    );
+    assert_eq!(
+        driver.telemetry().health.last_buffer_frames.load(Relaxed),
+        config.buffer_frames
+    );
     assert!(!driver.pipewire_capture().unwrap().available());
     drop(driver);
     println!(
-        "App driver: routed playback, distinct stereo capture and monitored samples, graph swap and playback-only restart"
+        "App driver: routed stereo playback, actual stereo capture and monitoring, graph swap, interrupted take on input loss and fixed-quantum playback-only restart"
     );
 
     let (_reject, rejected_socket) =

@@ -4,7 +4,7 @@
 #[path = "driver_pipewire_app.rs"]
 mod app;
 pub(crate) use app::PipeWireStream;
-pub use app::{PipeWireCapture, PipeWireConfig};
+pub use app::{PipeWireCapture, PipeWireConfig, PipeWireTakeReader, PipeWireTakeSample};
 
 use std::sync::Arc;
 
@@ -53,8 +53,7 @@ impl DuplexProcessor {
         )
     }
 
-    /// Processes a single synchronized quantum. Invalid or missing buffers are
-    /// silenced in full and are never passed to the renderer or capture ring.
+    /// Process one synchronized quantum. App playback can run without capture.
     /// The caller is responsible for validating the negotiated sample rate.
     pub fn process(
         &mut self,
@@ -81,6 +80,7 @@ impl DuplexProcessor {
         {
             return false;
         }
+        let mut captured_first = None;
         if let [Some(left_in), Some(right_in)] = input
             && left_in.len() == frames
             && right_in.len() == frames
@@ -90,11 +90,9 @@ impl DuplexProcessor {
                     .app_capture
                     .as_ref()
                     .map_or(&*self.capture, |app| app.monitor());
+                captured_first = Some(capture.next_index());
                 for (&left, &right) in left_in.iter().zip(right_in) {
                     capture.write(StereoFrame { left, right });
-                }
-                if let Some(app) = &self.app_capture {
-                    app.publish(now_ns);
                 }
             }
         } else if self.app_capture.is_none() {
@@ -106,6 +104,20 @@ impl DuplexProcessor {
             .last_buffer_frames
             .store(frames as u32, std::sync::atomic::Ordering::Relaxed);
         health.guarded_process_at(&mut self.render, interleaved, 2, now_ns);
+        if let Some(app) = &self.app_capture {
+            if let Some(first) = captured_first
+                && !health.panicked.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let position = self
+                    .telemetry
+                    .live_clock()
+                    .filter(|clock| clock.playing)
+                    .map(|clock| clock.project_frame);
+                app.publish(now_ns, first, position);
+            } else {
+                app.break_capture();
+            }
+        }
         for ((left, right), frame) in left_out
             .iter_mut()
             .zip(right_out)
@@ -115,6 +127,12 @@ impl DuplexProcessor {
             *right = frame[1];
         }
         true
+    }
+
+    fn break_capture(&self) {
+        if let Some(app) = &self.app_capture {
+            app.break_capture();
+        }
     }
 }
 
@@ -198,6 +216,7 @@ mod native {
         processor: DuplexProcessor,
         input: Box<[[f32; MAX_DUPLEX_FRAMES]; 2]>,
         output: Box<[[f32; MAX_DUPLEX_FRAMES]; 2]>,
+        graph_end: Option<u64>,
     }
 
     impl NativeBufferProcessor {
@@ -212,6 +231,7 @@ mod native {
                     processor,
                     input: Box::new([[0.0; MAX_DUPLEX_FRAMES]; 2]),
                     output: Box::new([[0.0; MAX_DUPLEX_FRAMES]; 2]),
+                    graph_end: None,
                 },
                 controller,
                 capture,
@@ -268,6 +288,8 @@ mod native {
                     [Some(&mut left_out[..size]), Some(&mut right_out[..size])],
                     now,
                 );
+            } else {
+                self.processor.break_capture();
             }
             for (channel, &dest) in buffers[2..].iter().enumerate() {
                 if !dest.is_null() {
@@ -485,6 +507,14 @@ mod native {
         // SAFETY: PipeWire provides a valid clock snapshot for this callback.
         let clock = unsafe { &(*position).clock };
         let now = crate::health::monotonic_ns();
+        if rt.processor.app_capture.is_some()
+            && rt
+                .graph_end
+                .replace(clock.position.wrapping_add(clock.duration))
+                .is_some_and(|end| end != clock.position)
+        {
+            rt.processor.break_capture();
+        }
         let rate_ok = u64::from(clock.rate.num) * u64::from(state.rate)
             == u64::from(clock.rate.denom)
             && clock.rate.num != 0;
@@ -505,12 +535,14 @@ mod native {
             unsafe { PortBuffer::dequeue(port) }
         });
         if state.invalid_output.load(Ordering::Relaxed) {
+            rt.processor.break_capture();
             return;
         }
         let Some(size) = usize::try_from(clock.duration)
             .ok()
             .filter(|size| (1..=MAX_DUPLEX_FRAMES).contains(size))
         else {
+            rt.processor.break_capture();
             // PipeWire pre-dequeues one output buffer per output port before
             // invoking this callback. Return both buffers explicitly so an
             // unsupported quantum cannot exhaust the output pool. Empty

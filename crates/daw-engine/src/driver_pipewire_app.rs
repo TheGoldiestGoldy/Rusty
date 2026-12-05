@@ -48,6 +48,11 @@ pub struct PipeWireCapture {
     active: AtomicBool,
     routed: AtomicBool,
     last_buffer_ns: AtomicU64,
+    generation: AtomicU64,
+    block_seq: AtomicU64,
+    block_first: AtomicU64,
+    block_project_frame: AtomicU64,
+    published_end: AtomicU64,
 }
 
 impl PipeWireCapture {
@@ -67,8 +72,45 @@ impl PipeWireCapture {
         self.routed.load(Ordering::Acquire)
     }
 
-    pub(super) fn publish(&self, now: u64) {
+    pub(super) fn publish(&self, now: u64, first: u64, project_frame: Option<u64>) {
+        self.block_seq.fetch_add(1, Ordering::AcqRel);
+        self.block_first.store(first, Ordering::Relaxed);
+        self.block_project_frame
+            .store(project_frame.unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.published_end
+            .store(self.monitor.next_index(), Ordering::Release);
+        self.block_seq.fetch_add(1, Ordering::Release);
         self.last_buffer_ns.store(now, Ordering::Release);
+    }
+
+    pub(super) fn break_capture(&self) {
+        if self.last_buffer_ns.swap(0, Ordering::AcqRel) != 0 {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn arm(self: &Arc<Self>) -> Option<PipeWireTakeReader> {
+        let generation = self.generation.load(Ordering::Acquire);
+        self.available().then(|| PipeWireTakeReader {
+            capture: Arc::clone(self),
+            generation,
+            arm_index: self.monitor.next_index(),
+            cursor: None,
+            first_project_frame: None,
+            stop_at: None,
+        })
+    }
+
+    fn playing_block(&self) -> Option<(u64, u64)> {
+        let before = self.block_seq.load(Ordering::Acquire);
+        if before == 0 || !before.is_multiple_of(2) {
+            return None;
+        }
+        let first = self.block_first.load(Ordering::Relaxed);
+        let frame = self.block_project_frame.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        (self.block_seq.load(Ordering::Relaxed) == before && frame != u64::MAX)
+            .then_some((first, frame))
     }
 
     pub fn monitor(&self) -> &RecordingMonitor {
@@ -90,13 +132,75 @@ impl PipeWireCapture {
     }
 }
 
+pub enum PipeWireTakeSample {
+    Pending,
+    Frame(StereoFrame),
+    Interrupted,
+}
+
+/// A reader for one contiguous take. Writer lag or a missed capture block ends it.
+pub struct PipeWireTakeReader {
+    capture: Arc<PipeWireCapture>,
+    generation: u64,
+    arm_index: u64,
+    cursor: Option<u64>,
+    first_project_frame: Option<u64>,
+    stop_at: Option<u64>,
+}
+
+impl PipeWireTakeReader {
+    pub fn first_project_frame(&self) -> Option<u64> {
+        self.first_project_frame
+    }
+
+    pub fn read(&mut self, stopping: bool) -> PipeWireTakeSample {
+        let interrupted = || self.capture.generation.load(Ordering::Acquire) != self.generation;
+        if interrupted() {
+            return PipeWireTakeSample::Interrupted;
+        }
+        if self.cursor.is_none() {
+            if stopping {
+                return PipeWireTakeSample::Pending;
+            }
+            let Some((first, project_frame)) = self.capture.playing_block() else {
+                return PipeWireTakeSample::Pending;
+            };
+            if first < self.arm_index {
+                return PipeWireTakeSample::Pending;
+            }
+            self.cursor = Some(first);
+            self.first_project_frame = Some(project_frame);
+        }
+        let cursor = self.cursor.as_mut().expect("take cursor initialized");
+        let end = self.capture.published_end.load(Ordering::Acquire);
+        let limit = if stopping {
+            *self.stop_at.get_or_insert(end)
+        } else {
+            end
+        };
+        if *cursor >= limit {
+            return PipeWireTakeSample::Pending;
+        }
+        let frame = self.capture.monitor.frame_at(*cursor);
+        // The acquired publication also orders the generation of any resumed PCM.
+        if interrupted() {
+            return PipeWireTakeSample::Interrupted;
+        }
+        let Some(frame) = frame else {
+            return PipeWireTakeSample::Interrupted;
+        };
+        *cursor += 1;
+        PipeWireTakeSample::Frame(frame)
+    }
+}
+
 struct CaptureClaim(Arc<PipeWireCapture>);
 
 impl Drop for CaptureClaim {
     fn drop(&mut self) {
         self.0.active.store(false, Ordering::Release);
         self.0.routed.store(false, Ordering::Release);
-        self.0.last_buffer_ns.store(0, Ordering::Release);
+        self.0.break_capture();
         self.0.claimed.store(false, Ordering::Release);
     }
 }
@@ -504,10 +608,9 @@ fn run_stream(
                 .info(move |info| {
                     state.set(matches!(info.state(), LinkState::Active));
                     let routed = all.iter().all(|state| state.get());
-                    if !routed {
-                        capture.last_buffer_ns.store(0, Ordering::Release);
+                    if capture.routed.swap(routed, Ordering::AcqRel) && !routed {
+                        capture.break_capture();
                     }
-                    capture.routed.store(routed, Ordering::Release);
                 })
                 .register()
         })
@@ -567,4 +670,64 @@ fn run_stream(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EngineCommand, driver_pipewire::DuplexProcessor};
+
+    #[test]
+    fn native_take_pairs_its_first_pcm_with_the_project_frame_and_stops_at_a_gap() {
+        let capture = Arc::new(PipeWireCapture::default());
+        let mut graph = GraphBuilder::new(48_000);
+        graph.add_node(NodeSpec::master(1));
+        let (mut processor, mut controller, _, _) =
+            DuplexProcessor::new(graph.build().unwrap(), monotonic_ns());
+        processor.app_capture = Some(Arc::clone(&capture));
+        capture.active.store(true, Ordering::Release);
+        capture.routed.store(true, Ordering::Release);
+        controller
+            .immediate(EngineCommand::Seek { project_frame: 500 })
+            .unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let process = |processor: &mut DuplexProcessor, value: Option<f32>| {
+            let left = [value.unwrap_or_default(); 8];
+            let right = [-value.unwrap_or_default(); 8];
+            assert!(processor.process(
+                8,
+                [
+                    value.map(|_| left.as_slice()),
+                    value.map(|_| right.as_slice())
+                ],
+                [Some(&mut [0.0; 8]), Some(&mut [0.0; 8])],
+                monotonic_ns(),
+            ));
+        };
+
+        process(&mut processor, Some(0.1));
+        let mut take = capture.arm().unwrap();
+        assert!(matches!(take.read(false), PipeWireTakeSample::Pending));
+        process(&mut processor, Some(0.25));
+        let PipeWireTakeSample::Frame(frame) = take.read(false) else {
+            panic!("expected first sample from the next completed capture block");
+        };
+        assert_eq!((frame.left, frame.right), (0.25, -0.25));
+        assert_eq!(take.first_project_frame(), Some(508));
+
+        process(&mut processor, None);
+        assert!(!capture.available());
+        process(&mut processor, Some(0.5));
+        assert!(capture.available());
+        assert!(matches!(take.read(false), PipeWireTakeSample::Interrupted));
+        assert!(matches!(take.read(true), PipeWireTakeSample::Interrupted));
+
+        let mut later = capture.arm().unwrap();
+        process(&mut processor, Some(0.75));
+        let PipeWireTakeSample::Frame(frame) = later.read(false) else {
+            panic!("expected a new contiguous take after the gap");
+        };
+        assert_eq!((frame.left, frame.right), (0.75, -0.75));
+        assert_eq!(later.first_project_frame(), Some(532));
+    }
 }
