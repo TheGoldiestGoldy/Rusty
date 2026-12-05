@@ -29,7 +29,11 @@ Files are decoded off the audio callback to in-memory stereo buffers. This is no
 3. Press **REC**. Follow the elapsed capture time and growing waveform on the recording track. **Stop** or **Pause** finalizes the WAV and places it in Arrangement.
 4. To check the take by itself, solo the track, center its pan, return to the clip, and press **Play**. A mono take plays in both channels at centered pan. Save the project, and use **File → Export Arrangement to WAV** for a stereo mixdown.
 
+**CNT** cycles off, 1, 2 and 4 bars. Press Record and wait for the negative bar count to finish. **PUNCH** enables the red bracket. Drag its ends along the lower edge of the Arrangement ruler. Playback starts before punch-in, and audio or MIDI is kept from punch-in through the frame immediately before punch-out.
+
 ## MIDI and scale-aware piano roll
+
+Connect a hardware keyboard in **Settings → Devices**, select a MIDI track, and play. Press **CAPTURE** or **Ctrl+Shift+R** to save recent input as an editable Arrangement clip. If you played while stopped, the first event lands at the playhead. A steady pulse can set the tempo of an empty project. During playback, Capture keeps the latest passage at its original timeline position.
 
 Select **＋ MIDI** to add a MIDI clip, or select the demo track. In the bottom **Clip editor**, click empty grid space to draw a note, drag notes to move them, drag their right edges to resize, or right-click/Delete to remove them. Choose root and scale mode; **Highlight** colors in-key notes, **Fold** hides out-of-scale rows, and **In key** prevents drawing outside the scale. Adjust note length, snap grid (1/4 to 1/32), duplicate a note or edit velocity. Press Play to hear the MIDI instrument.
 

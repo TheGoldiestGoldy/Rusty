@@ -2,6 +2,16 @@
 // Original Slate Studio asset browser. No third-party plugin code is loaded here.
 // Search vendor subdirectories but treat a bundle as a single entry. Never descend
 // into symlinked directories. An explicitly linked bundle can still be selected.
+const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 7] = [
+    (BrowserSection::Factory, "Factory", "Show the factory sound library in the list below."),
+    (BrowserSection::Instruments, "Instr", "Show Instruments in the list below."),
+    (BrowserSection::Effects, "FX", "Show Effects in the list below."),
+    (BrowserSection::Plugins, "Plug", "Show Plugins in the list below."),
+    (BrowserSection::Samples, "Samples", "Show Samples in the list below."),
+    (BrowserSection::Places, "Places", "Show Places in the list below."),
+    (BrowserSection::All, "All", "Show All content in the list below."),
+];
+
 fn discover_plugin_bundles(root: &Path, extension: &str, found: &mut Vec<PathBuf>) {
     let mut pending = vec![(root.to_owned(), 0)];
     let mut directories = 0;
@@ -146,22 +156,13 @@ impl Studio {
                     Some(self.sample_roots.len()),
                     None,
                 ];
-                let sections = [
-                    (BrowserSection::Factory, "Factory", "the factory sound library"),
-                    (BrowserSection::Instruments, "Instr", "Instruments"),
-                    (BrowserSection::Effects, "FX", "Effects"),
-                    (BrowserSection::Plugins, "Plug", "Plugins"),
-                    (BrowserSection::Samples, "Samples", "Samples"),
-                    (BrowserSection::Places, "Places", "Places"),
-                    (BrowserSection::All, "All", "All content"),
-                ];
                 // Seven category tiles on a 4 x 2 grid.
                 let gap = 4.0;
                 let tile_w = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
-                for row in sections.chunks(4).zip(counts.chunks(4)) {
+                for row in BROWSER_SECTIONS.chunks(4).zip(counts.chunks(4)) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        for ((value, short, title), count) in row.0.iter().zip(row.1) {
+                        for ((value, short, help), count) in row.0.iter().zip(row.1) {
                             let selected = self.browser_section == *value;
                             let (rect, response) = ui.allocate_exact_size(Vec2::new(tile_w, 44.0), Sense::click());
                             let painter = ui.painter_at(rect.expand(1.0));
@@ -186,7 +187,7 @@ impl Studio {
                             let count_text = count.map_or_else(|| "··".to_string(), |count| format!("{count:02}"));
                             painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), egui::Align2::LEFT_BOTTOM,
                                 count_text, eg_mono(9.5), if selected { EG_EMBER } else { EG_SMOKE });
-                            if response.help("CATEGORY", format!("Show {title} in the list below.")).clicked() {
+                            if response.help("CATEGORY", *help).clicked() {
                                 self.browser_section = *value;
                             }
                         }

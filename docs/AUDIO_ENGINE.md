@@ -152,6 +152,19 @@ Session playback, recording, and backend changes keep the full restart (`Studio:
 
 **Live plug-in worker adoption (launch 04 PR A).** An isolated worker is respawned only when its insert identity changes. Every realtime compile stamps each live effect with an adoption key — `ClapLiveInsert::runtime_key` (track, chain place, bundle, class) plus the node it renders in and the sample rate — and keeps the running worker registry (`live_plugin_runtimes`) across compiles. A live-swap compile whose insert keeps the key builds a silent placeholder instead of a child; at adoption (`AudioGraph::adopt_state_from` → `EffectRack::adopt_live_from`) the old graph's running effect moves into the new graph by pointer swap (no allocation), so the worker process, bridge thread, dry ring and block epoch continue exactly where they were: a held synth note keeps sounding through add/remove/rename edits. A changed bundle, class or chain place respawns the worker as before. Restarts (stopped edits, Session, recording) keep today's full respawn. If a planned adoption misses (the swap could not happen), the UI detects the dead bridge once the swap lands and rebuilds once so the insert respawns instead of staying dry.
 
+**CLAP shared-memory checkpoint (launch 04 PR B).** The realtime CLAP worker
+uses a fixed-size sealed memory file for stereo audio, MIDI, and parameter
+event blocks. Two event descriptors signal work and completion. The Rusty
+audio callback continues to use the existing bounded bridge queues. The
+child signals completion before writing state or parameter responses to its
+control pipe, which lets the bridge drain a state larger than the pipe buffer.
+The bridge keeps the original playback block sequence through the exchange.
+An unrecoverable deadline or control-frame error ends the child stream and
+uses the existing aligned dry path. VST3 and offline rendering use the existing
+pipe transport. The bridge delay remains 512 frames while the lower delay and
+transport headers await qualification.
+
+
 ## Live parameters and state-preserving swaps (marathon 05)
 
 **Live parameters.** Every built-in effect has a stable `uid` (`daw_core::BuiltinEffect`, assigned on load when missing or duplicated) and a lock-free parameter bank (`daw_engine::EffectParams`, `params.rs`): 20 `f32` atomics in the fixed `daw_core::EffectParam` layout plus a generation. The UI keeps one bank per `(track, uid)` and shares it with every rack compiled for that effect (`EffectRack::prepare_shared`). A knob, or Undo of a knob gesture, stores into the bank; nothing compiles. `EffectRack::begin_block` (once per block, once per frame on the frame path) reloads a unit only when its generation moved and retargets glides: gains glide per sample in equal dB steps over 20 ms (EQ3 bands, COMP makeup, key gain), mix, threshold and ratio glide linearly, EQ8 bands glide over 40 ms with coefficients recomputed every 32 frames while moving, and reverb decay/damping reshape the combs every 32 frames. Attack, release, key HPF and LISTEN apply at once. Unchanged parameters leave the output bit-identical. Offline exports use private banks. `daw_core::params` defines `ParamId { track, device, index }` (device = effect uid, 0 = instrument, `u64::MAX` = mixer) and `track_params` lists each track's automatable parameters for later automation work.
@@ -191,6 +204,10 @@ A node's input latency is the latest arrival among its audio inputs and its key 
 ## Live MIDI timestamps (maturity 2, third stage)
 
 The MIDI input thread stamps every message with `live_clock_ns` (monotonic), routes it to the selected MIDI track (`LiveMidiRouter` in `studio_midi_input.rs`: NoteOff to the node holding the note, sustain-off to the node that got sustain-on) and pushes it through `Controller::live_midi_sender` into a 1,024-slot ring, bypassing the UI. Each callback updates a smoothed clock (`LiveClock`, `live_midi.rs`: weight 1/128 per callback, reset when more than two buffers off) and places each event at its stamp plus one buffer, through the pending store, so it plays on its exact frame. The clock is published to the UI under a sequence lock (`EngineTelemetry::live_clock`); recordings store `project_frame_at(stamp)`. A full ring counts as a queue overflow (DROPPED). The on-screen keyboard still uses `immediate`.
+
+Count-in and punch share a recording start stamped on the engine clock. Count-in renders the existing click envelope and can fill the portion before frame zero while live monitors keep running. When the arrangement reaches the recording window, the engine tap intersects each block with the requested start and exclusive end after PDC. Physical input maps its first-buffer timestamp onto the same engine clock using the reported playback delay, then counts samples until punch-out. A short gap before the first physical buffer is filled with silence in the WAV writer to retain the selected start. MIDI uses stamped engine-frame offsets and closes held notes at punch-out.
+
+Retrospective MIDI Capture also copies hardware events on the MIDI input thread into `MidiCaptureHistory`. Each event has one record shared by the selected and armed MIDI tracks, independent of delivery to the callback queue. The ring retains up to 60 seconds and 65,536 events. During playback the input thread reads the published clock at arrival, maps the event through the loop bracket, and records the clock origin so the capture command can recover the latest continuous passage across later seeks. With the transport stopped, Capture uses relative arrival times at the playhead. A regular pulse can set the initial tempo of an empty project with a single tempo point. Undo restores the clip and any tempo change together.
 
 ## Stream health (maturity 4)
 

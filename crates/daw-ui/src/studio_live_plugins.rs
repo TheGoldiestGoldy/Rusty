@@ -82,7 +82,8 @@ fn read_live_block(
 use daw_core::model::ClapLiveInsert;
 use daw_core::plugin_state::{FORMAT_CLAP, FORMAT_VST3};
 use daw_engine::live_plugin::{
-    LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect, live_plugin_pair,
+    LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect,
+    LivePluginWorker, live_plugin_pair,
 };
 use daw_engine::plugin_params::{
     LIVE_PARAM_PACKET_BYTES, MAX_PARAM_LIST_BYTES, MAX_PARAM_REPORT_BYTES, OPCODE_PARAMS,
@@ -237,6 +238,36 @@ fn decode_state_for_insert(
     Ok((!bytes.is_empty()).then_some(bytes))
 }
 
+/// Deliver a state reply. A broken frame ends the stream, since later
+/// messages cannot be safely distinguished from the rest of that frame.
+fn deliver_shm_state(
+    output: &mut std::process::ChildStdout,
+    worker: &LivePluginWorker,
+) -> bool {
+    use daw_engine::live_shm::{STATE_FAILED_MARKER, STATE_SAVED_MARKER};
+
+    let timeout = Duration::from_secs(1);
+    let mut marker = [0];
+    let (result, complete) = if !read_live_block(output, &mut marker, timeout) {
+        (Err("Plugin state marker was truncated".into()), false)
+    } else {
+        match marker[0] {
+            STATE_FAILED_MARKER => (Err("Plugin worker could not save native state".into()), true),
+            STATE_SAVED_MARKER => match read_sized_message(
+                output,
+                daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES,
+                timeout,
+            ) {
+                Some(bytes) => (Ok(bytes), true),
+                None => (Err("Plugin state reply was truncated or oversized".into()), false),
+            },
+            _ => (Err("Plugin worker sent an invalid state marker".into()), false),
+        }
+    };
+    worker.control().deliver_state(result);
+    complete
+}
+
 fn prepare_live_plugin(
     insert: &ClapLiveInsert,
     rate: u32,
@@ -295,6 +326,12 @@ fn prepare_live_plugin(
     if offline {
         effect.enable_offline_wait();
     }
+    // Keep offline rendering and the existing VST3 protocol on pipes.
+    let shm_host = if is_clap && !offline {
+        daw_engine::live_shm::HostShm::create(rate).map(|(shm, _)| shm)
+    } else {
+        None
+    };
     let control = worker.control();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<String>(1);
     let path = insert.bundle.clone();
@@ -306,6 +343,7 @@ fn prepare_live_plugin(
         .name("rustie-live-clap-ipc".into())
         .spawn(move || {
             let mut command = Command::new(host);
+            let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
             if is_vst3 {
                 command
                     .arg(if instrument {
@@ -317,10 +355,11 @@ fn prepare_live_plugin(
                     .arg(rate.to_string());
             } else {
                 command
-                    .arg(if instrument {
-                        "stream-clap-instrument"
-                    } else {
-                        "stream-clap-effect"
+                    .arg(match (shm.is_some(), instrument) {
+                        (true, true) => "stream-clap-shm-instrument",
+                        (true, false) => "stream-clap-shm-effect",
+                        (false, true) => "stream-clap-instrument",
+                        (false, false) => "stream-clap-effect",
                     })
                     .arg(&path)
                     .arg(&class_id)
@@ -337,6 +376,7 @@ fn prepare_live_plugin(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn();
+            drop(command);
             let Ok(mut child) = spawn else { return; };
             bridge_pid.store(child.id(), Ordering::Relaxed);
             let (Some(mut input), Some(mut output)) =
@@ -412,7 +452,67 @@ fn prepare_live_plugin(
             let _ = ready_tx.send(resolved_class);
             let mut first_block = true;
             let mut last_child_check = std::time::Instant::now();
-            while !worker.stopped() {
+            if let Some(mut shm) = shm {
+                let _ = daw_engine::realtime::request_realtime_for_tid(
+                    daw_engine::realtime::current_kernel_tid(),
+                    daw_engine::realtime::DEFAULT_RT_PRIORITY,
+                );
+                while !worker.stopped() {
+                    let Some(block) = worker.recv() else {
+                        if last_child_check.elapsed() >= Duration::from_millis(20) {
+                            if !matches!(child.try_wait(), Ok(None)) {
+                                break;
+                            }
+                            last_child_check = std::time::Instant::now();
+                        }
+                        std::thread::sleep(Duration::from_micros(350));
+                        continue;
+                    };
+                    let want_state = worker.control().take_state_request();
+                    let refresh = worker.control().take_param_refresh();
+                    use daw_engine::live_shm::{FLAG_PARAMS_REPORT, FLAG_WANT_REFRESH, FLAG_WANT_STATE};
+                    let flags = (if want_state { FLAG_WANT_STATE } else { 0 })
+                        | (if refresh { FLAG_WANT_REFRESH } else { 0 });
+                    let timeout = if first_block {
+                        Duration::from_millis(2_500)
+                    } else {
+                        Duration::from_millis(150)
+                    };
+                    let Some((mut processed, flags)) = shm.publish(&block, flags).and_then(|sequence| {
+                        shm.wait_done(sequence, std::time::Instant::now() + timeout)
+                            .map(|processed| (processed, shm.output_flags(sequence)))
+                    }) else {
+                        if want_state {
+                            worker.control().deliver_state(Err("Plugin worker missed the state deadline".into()));
+                        }
+                        // A late control reply can still be in the pipe. End
+                        // this worker instead of reading it as a new reply.
+                        break;
+                    };
+                    first_block = false;
+                    processed.sequence = block.sequence;
+                    if flags & FLAG_PARAMS_REPORT != 0 {
+                                let Some(report) = read_sized_message(
+                                    &mut output,
+                                    MAX_PARAM_REPORT_BYTES,
+                                    timeout,
+                                )
+                                .and_then(|bytes| decode_param_report(&bytes).ok())
+                                else {
+                                    eprintln!("Live plugin worker sent a broken parameter report");
+                                    break;
+                                };
+                                worker.control().update_params(|table| {
+                                    table.apply_report(&report);
+                                });
+                            }
+                    if want_state && !deliver_shm_state(&mut output, &worker) {
+                        break;
+                    }
+                    let _ = worker.send(processed);
+                }
+            } else {
+                while !worker.stopped() {
                 let Some(block) = worker.recv() else {
                     if last_child_check.elapsed() >= Duration::from_millis(20) {
                         if !matches!(child.try_wait(), Ok(None)) {
@@ -560,6 +660,7 @@ fn prepare_live_plugin(
                     }
                 }
                 let _ = worker.send(processed);
+            }
             }
             drop(input);
             drop(output);

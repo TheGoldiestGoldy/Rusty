@@ -274,7 +274,7 @@ svg text{font-family:"Plex"}
       <text x="456" y="309" fill="#eeebe4" font-size="9" text-anchor="middle">speakers / interface</text>
       <line x1="372" y1="300" x2="398" y2="304" stroke="#ff5a1f" stroke-width="1.2" marker-end="url(#ar)"/>
       <rect x="400" y="80" width="112" height="44" rx="4" fill="#09090a" stroke="#36363a"/>
-      <text x="456" y="98" fill="#eeebe4" font-size="9.5" text-anchor="middle">.slate.json</text>
+      <text x="456" y="98" fill="#eeebe4" font-size="9.5" text-anchor="middle">.rusty</text>
       <text x="456" y="113" fill="#8b8780" font-size="8" text-anchor="middle">project file on disk</text>
       <line x1="372" y1="100" x2="398" y2="100" stroke="#8b8780" stroke-width="1" marker-end="url(#ag)"/>
       <!-- down arrows -->
@@ -618,8 +618,8 @@ svg text{font-family:"Plex"}
         </g>
         <g stroke="#4f4d49" fill="none"><path d="M90,90 L120,25"/><path d="M90,90 L120,63"/><path d="M90,90 L120,108"/><path d="M90,90 L120,160"/><path d="M230,108 L260,44"/><path d="M230,108 L260,78"/><path d="M230,108 L260,112"/><path d="M230,108 L260,146"/><path d="M230,108 L260,177"/><path d="M380,177 L410,151"/><path d="M380,177 L410,179"/></g>
       </svg>
-      <p class="small">All of this lives in <code>daw-core/src/model.rs</code> as plain Rust structs that <code>serde</code> turns into JSON. A project saves as <code>&lt;name&gt;.slate.json</code> (the "slate" is Rusty's original working name, kept so old projects still open). Audio files are referenced by path, not copied in.</p>
-      <p class="small">Every new field gets a <code>#[serde(default)]</code>, so a project saved before that field existed still loads. That habit is why projects from the first prototype still open today.</p>
+      <p class="small">All of this lives in <code>daw-core/src/model.rs</code> as plain Rust structs that <code>serde</code> turns into JSON. A project saves as <code>&lt;name&gt;.rusty</code>. Audio files are referenced by path, not copied in.</p>
+      <p class="small">New optional fields use <code>#[serde(default)]</code> so older supported project schemas can load with defaults.</p>
     </div>
     <div class="small">
       <div class="panel" style="margin-bottom:4mm"><span class="tag">Versions and migration · PR #14</span>
@@ -945,7 +945,7 @@ svg text{font-family:"Plex"}
     <dt>Live plug-in / worker</dt><dd>A CLAP or VST3 plug-in running in the <code>daw-plugin-host</code> process, linked to Rusty by rings and pipes.</dd>
     <dt>Dry fallback</dt><dd>If a plug-in misses its block, Rusty plays the unprocessed signal instead of stalling.</dd>
     <dt>CLAP / VST3 / VST2 / LV2</dt><dd>Plug-in formats. CLAP and VST3 live and offline; VST2 offline; LV2 listed only.</dd>
-    <dt>.slate.json</dt><dd>A Rusty project file. "Slate" was the early working name.</dd>
+    <dt>.rusty</dt><dd>A Rusty project file containing JSON data.</dd>
     <dt>schema_version / migration</dt><dd>The project file's format number, and the step that upgrades an older file on open (PR #14).</dd>
     <dt>Snapshot (undo)</dt><dd>A cheap copy of the project where unchanged tracks are shared, not duplicated (PR #14).</dd>
     <dt>Session / Arrangement</dt><dd>The clip-launch grid, and the linear timeline. Their clips are stored independently.</dd>
@@ -1003,7 +1003,7 @@ svg text{font-family:"Plex"}
         <li><code>cargo clippy --workspace --all-targets --locked -- -D warnings</code></li>
         <li><code>cargo test --workspace --locked</code>, and the count never goes down</li>
         <li>New audio path → new case in <code>rt_no_alloc.rs</code></li>
-        <li>Old <code>.slate.json</code> fixtures still open</li>
+        <li>Older project schemas still pass migration fixtures</li>
         <li>New source files start with <code>// SPDX-License-Identifier: GPL-3.0-or-later</code></li>
         <li>New dependencies GPL-compatible; regenerate notices with <code>scripts/generate-third-party-notices.py</code></li>
         <li>Update <code>FEATURE_MATRIX.md</code>, <code>KNOWN_LIMITATIONS.md</code>, <code>CHANGELOG.md</code>; write an agent report</li>

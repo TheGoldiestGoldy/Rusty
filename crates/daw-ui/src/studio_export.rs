@@ -352,7 +352,7 @@ mod export_tests {
         let stereo_take = dir.join("Stereo take.wav");
         let mono_take = dir.join("Mono take.wav");
         let stereo_import = dir.join("Stereo import.wav");
-        let saved = dir.join("Routing.slate.json");
+        let saved = dir.join("Routing.rusty");
         let export = dir.join("Mix.wav");
 
         let sample = 0.03125;

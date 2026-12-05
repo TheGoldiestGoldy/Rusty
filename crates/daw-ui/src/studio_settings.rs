@@ -44,6 +44,16 @@ impl LibrarySide {
     }
 }
 
+const LIBRARY_SIDE_CHOICES: [(LibrarySide, &str, &str); 2] = [
+    (LibrarySide::Left, "LEFT", "Pin the Library to the left edge of the window, beside the track names."),
+    (LibrarySide::Right, "RIGHT", "Pin the Library to the right edge of the window."),
+];
+const HOVER_MODE_CHOICES: [(HoverHelpMode, &str, &str); 3] = [
+    (HoverHelpMode::Readout, "READOUT", "Explain what the pointer is over in the readout at the top."),
+    (HoverHelpMode::Tooltips, "TOOLTIPS", "Classic floating tooltips; the readout is hidden."),
+    (HoverHelpMode::Both, "BOTH", "The readout plus floating tooltips after a short rest."),
+];
+
 /// The saved Library side. A missing, unreadable or unknown file means LEFT.
 fn load_library_side(dir: Option<&Path>) -> LibrarySide {
     match read_pref(dir, "library-side").as_deref().map(str::trim) {
@@ -707,10 +717,7 @@ impl Studio {
         eg_group_row(ui, "library menu location", None);
         ui.add_space(4.0);
         let location = ui.horizontal(|ui| {
-            for (side, label, help) in [
-                (LibrarySide::Left, "LEFT", "Pin the Library to the left edge of the window, beside the track names."),
-                (LibrarySide::Right, "RIGHT", "Pin the Library to the right edge of the window."),
-            ] {
+            for (side, label, help) in LIBRARY_SIDE_CHOICES {
                 if eg_key(ui, ("settings-library-side", label), Vec2::new(96.0, 28.0), label,
                     self.settings.library_side == side, EgKeyStyle::Toggle)
                     .help("LIBRARY MENU LOCATION", help)
@@ -727,11 +734,7 @@ impl Studio {
         eg_group_row(ui, "hover help", None);
         ui.add_space(4.0);
         let hover = ui.horizontal(|ui| {
-            for (mode, label, help) in [
-                (HoverHelpMode::Readout, "READOUT", "Explain what the pointer is over in the readout at the top."),
-                (HoverHelpMode::Tooltips, "TOOLTIPS", "Classic floating tooltips; the readout is hidden."),
-                (HoverHelpMode::Both, "BOTH", "The readout plus floating tooltips after a short rest."),
-            ] {
+            for (mode, label, help) in HOVER_MODE_CHOICES {
                 if eg_key(ui, ("settings-hover", label), Vec2::new(96.0, 28.0), label,
                     self.hover_help.mode == mode, EgKeyStyle::Toggle)
                     .help("HOVER HELP", help)
@@ -992,7 +995,7 @@ mod settings_tests {
         for second in 0..6u64 {
             write_autosave(&dir, b"{}", 2_000 + second, studio.settings.autosave_keep).unwrap();
         }
-        let written: Vec<u64> = list_autosaves(&dir, Path::new("")).iter().map(|entry| entry.written).collect();
+        let written: Vec<u64> = list_autosaves(&dir).iter().map(|entry| entry.written).collect();
         assert_eq!(written, vec![2_005, 2_004, 2_003]);
         assert_eq!(AppSettings::load(None).autosave_keep, AUTOSAVE_KEEP_DEFAULT);
         fs::remove_dir_all(config).unwrap();

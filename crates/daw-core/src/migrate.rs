@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -57,6 +57,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             2 => v2_to_v3(value)?,
             3 => v3_to_v4(value)?,
             4 => v4_to_v5(value)?,
+            5 => v5_to_v6(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -64,6 +65,12 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
         object.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
     }
     Ok(value)
+}
+
+/// Version 6 adds optional count-in and punch settings. Their serde defaults
+/// keep recording without pre-roll when older projects omit the fields.
+fn v5_to_v6(value: Value) -> Value {
+    value
 }
 
 /// Version 5 gives native instruments identities alongside their owner's

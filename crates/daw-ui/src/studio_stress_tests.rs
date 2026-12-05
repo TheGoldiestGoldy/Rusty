@@ -269,7 +269,7 @@ mod studio_stress_tests {
         }
         let (snapshot, snap) = timed(|| studio.history.snapshot(&mut studio.project));
         let (bytes, serialize) = timed(|| snapshot.to_json(true).unwrap());
-        let path = dir.join("stress.rusty.json");
+        let path = dir.join("stress.rusty");
         std::fs::write(&path, &bytes).unwrap();
         let (_, load) = timed(|| studio.load_project_path(path.clone()));
         assert!(studio.error.is_none(), "{:?}", studio.error);

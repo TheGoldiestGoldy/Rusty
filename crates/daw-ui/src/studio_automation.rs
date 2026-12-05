@@ -297,6 +297,8 @@ fn loop_bracket_ui(
     zoom: f32,
     beat_grid: f32,
     drag: &mut Option<LoopDrag>,
+    punch: bool,
+    editable: bool,
 ) -> (Option<Option<ArrangementLoop>>, bool) {
     let beat_x = |beat: f32| lane_left + beat * zoom;
     let to_beat = |x: f32| ((x - lane_left) / zoom.max(1.0)).max(0.0);
@@ -305,7 +307,7 @@ fn loop_bracket_ui(
     let zone = Rect::from_min_max(Pos2::new(lane_left, ruler.top()),
         Pos2::new(ruler.right(), ruler.top() + LOOP_ZONE_H));
     if let Some(range) = current.filter(|r| r.is_valid()) {
-        let color = if range.enabled { EG_AMBER } else { EG_SMOKE };
+        let color = if !range.enabled { EG_SMOKE } else if punch { EG_REC } else { EG_AMBER };
         let (x0, x1) = (beat_x(beats(range.start)), beat_x(beats(range.end)));
         let band = Rect::from_min_max(Pos2::new(x0, ruler.top()), Pos2::new(x1, ruler.top() + 6.0));
         painter.rect_filled(band, 0.0, color.gamma_multiply(0.18));
@@ -314,8 +316,13 @@ fn loop_bracket_ui(
             painter.rect_filled(Rect::from_min_size(Pos2::new(x, ruler.top()), Vec2::new(2.0, 10.0)), 0.0, color);
         }
     }
-    let response = ui.interact(zone, egui::Id::new("arrangement_loop_zone"), Sense::click_and_drag())
-        .help("LOOP BRACKET", "Drag to draw or move the loop. Double-click: on/off.");
+    if !editable { return (None, false); }
+    let (id, name, help) = if punch {
+        ("arrangement_punch_zone", "PUNCH BRACKET", "Drag to set the punch-in and punch-out points. Double-click to enable or disable.")
+    } else {
+        ("arrangement_loop_zone", "LOOP BRACKET", "Drag to draw or move the loop. Double-click: on/off.")
+    };
+    let response = ui.interact(zone, egui::Id::new(id), Sense::click_and_drag()).help(name, help);
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
     let edge_hit = |pos: Pos2| -> Option<LoopDragKind> {
         let range = current.filter(|r| r.is_valid())?;

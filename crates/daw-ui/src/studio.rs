@@ -159,7 +159,7 @@ pub struct Studio {
     /// Autosaves offered by File → Recover, newest first.
     recover_list: Option<Vec<AutosaveEntry>>,
     last_autosave: Instant,
-    autosave_job: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    autosave_job: Option<AutosaveJob>,
     media: HashMap<PathBuf, PreparedAudio>,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
@@ -245,6 +245,7 @@ pub struct Studio {
     midi_pending_panics: std::collections::BTreeSet<u32>,
     midi_overflow: Arc<std::sync::atomic::AtomicBool>,
     midi_take: Option<MidiTake>,
+    midi_overdub: bool,
     /// Built-in SoundFont instrument rack state.
     soundfont_banks: Vec<PathBuf>,
     soundfonts: HashMap<String, SoundFontBank>,
@@ -397,6 +398,7 @@ pub struct Studio {
     display_loop: Option<(u64, u64)>,
     /// Loop bracket drag on the ruler: (anchor beat, current beat).
     loop_drag: Option<LoopDrag>,
+    punch_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
     automation_drag: Option<(u64, usize, usize)>,
     /// Plug-in parameter cards (studio_plugin_params.rs): the search text,
@@ -715,6 +717,7 @@ impl Studio {
             midi_pending_panics: std::collections::BTreeSet::new(),
             midi_overflow: Arc::default(),
             midi_take: None,
+            midi_overdub: false,
             soundfont_banks: Vec::new(),
             soundfonts: HashMap::new(),
             soundfont_loads: HashMap::new(),
@@ -849,6 +852,7 @@ impl Studio {
             display_loop: None,
             play_project_start: 0,
             loop_drag: None,
+            punch_drag: None,
             automation_drag: None,
             param_search: String::new(),
             param_automated_only: false,
@@ -891,16 +895,13 @@ impl Studio {
             "Open Rusty project"
         };
         args.push(title);
-        if save {
-            args.extend([
-                "--save",
-                "--confirm-overwrite",
-                "--filename=Untitled.rusty.json",
-            ]);
-        } else if audio {
+        if audio {
             args.push("--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff");
         } else {
-            args.push("--file-filter=Rusty projects | *.rusty.json *.slate.json *.json");
+            args.push("--file-filter=Rusty projects | *.rusty");
+            if save {
+                args.extend(["--save", "--confirm-overwrite", "--filename=Untitled.rusty"]);
+            }
         }
         let output = Command::new("zenity").args(&args).output().ok()?;
         if !output.status.success() {
@@ -2232,13 +2233,14 @@ impl Studio {
     }
 
     fn start_playback_with_sources(&mut self, select_first_scene: bool) {
-        self.start_playback_with_capture(select_first_scene, None);
+        self.start_playback_with_capture(select_first_scene, None, None);
     }
 
     fn start_playback_with_capture(
         &mut self,
         select_first_scene: bool,
         capture: Option<TrackCapture>,
+        recording: Option<(RecordingPlan, Option<&CaptureClock>)>,
     ) {
         self.live_swap_pending = false;
         self.playback_view = self.view;
@@ -2248,7 +2250,11 @@ impl Studio {
         // microphone. If the input was switched between 44.1/48 kHz while
         // Rusty was open, recompile and resample all cached media at the new
         // rate before starting the next playback stream.
-        if capture.is_none() && self.follows_stream_rate() && self.recorder.is_none() {
+        if recording.is_none()
+            && capture.is_none()
+            && self.follows_stream_rate()
+            && self.recorder.is_none()
+        {
             let rate = self.play_sample_rate();
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);
@@ -2289,9 +2295,17 @@ impl Studio {
         };
         self.rebase_display(self.playhead_frame);
         self.pending_arrangement_seek = None;
-        let _ = driver
-            .controller()
-            .immediate(self.arrangement_loop_command());
+        let loop_command = if recording.is_some() || capture.is_some() {
+            self.display_loop = None;
+            EngineCommand::SetArrangementLoop {
+                start: 0,
+                end: 0,
+                enabled: false,
+            }
+        } else {
+            self.arrangement_loop_command()
+        };
+        let _ = driver.controller().immediate(loop_command);
         if self.playback_view == View::Arrangement {
             self.arrangement_seek_revision = self.arrangement_seek_revision.wrapping_add(1);
             let _ = driver
@@ -2310,7 +2324,29 @@ impl Studio {
             self.playing = false;
             return;
         }
-        let _ = driver.controller().immediate(EngineCommand::Play);
+        let play = if let Some((plan, clock)) = recording {
+            let telemetry = driver.telemetry();
+            telemetry.recording_start.store(0, Ordering::Release);
+            telemetry.count_in_remaining.store(0, Ordering::Release);
+            if let Some(clock) = clock {
+                let _ = clock.timed_gate.set(TimedInputGate {
+                    telemetry: Arc::clone(telemetry),
+                    rate: self.sample_rate,
+                    limit: plan.end.map_or(u64::MAX, |end| end - plan.start),
+                });
+            }
+            EngineCommand::BeginRecording {
+                start_frame: plan.start,
+                count_in: plan.count_in,
+            }
+        } else {
+            EngineCommand::Play
+        };
+        if driver.controller().immediate(play).is_err() {
+            self.error = Some("Cannot queue playback on the audio engine".into());
+            self.playing = false;
+            return;
+        }
         self.watchdog_last_callbacks = driver.telemetry().callbacks.load(Ordering::Relaxed);
         self.watchdog_last_change = Instant::now();
         self.driver = Some(driver);
@@ -2377,8 +2413,13 @@ impl Studio {
     /// changes (backend, rate) or while recording-related routing changes,
     /// where the take's clock must not be rebased.
     fn restart_stream(&mut self) {
-        if self.recorder.is_some() {
-            self.error = Some("Finish the microphone take before rebuilding playback; restarting the output clock would misalign the recording.".into());
+        if self.recorder.is_some()
+            || self
+                .midi_take
+                .as_ref()
+                .is_some_and(|take| take.timing.is_some())
+        {
+            self.error = Some("Finish recording before restarting the output clock".into());
             return;
         }
         if self.playing {
@@ -2678,6 +2719,10 @@ impl Studio {
             self.project_path.clone()
         };
         let Some(path) = path else { return };
+        if !crate::is_native_project_path(&path) {
+            self.error = Some("Save Rusty projects with the .rusty extension.".into());
+            return;
+        }
         self.capture_live_plugin_states(None);
         self.start_save(path);
     }
@@ -2729,6 +2774,9 @@ impl Studio {
 
     /// Read, parse and validate a project file without touching the Studio.
     fn read_project_file(path: &Path) -> Result<(Project, Option<String>), String> {
+        if !crate::is_native_project_path(path) {
+            return Err("Open a Rusty project with the .rusty extension.".into());
+        }
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let loaded = load_project_bytes(&bytes)?;
         let read_only = loaded.read_only;
@@ -2771,6 +2819,10 @@ impl Studio {
         self.stop_playback();
         self.factory.previewer.clear();
         self.history = ProjectHistory::new(&project);
+        if let Some(job) = &mut self.autosave_job {
+            // Let the old write finish without applying it to the new history.
+            job.revision = None;
+        }
         self.autosaved_revision = self.history.revision();
         self.read_only = None;
         self.last_autosave = Instant::now();
@@ -2818,6 +2870,10 @@ impl Studio {
         self.dirty = false;
         if self.midi_connection.is_some() {
             self.start_midi_monitor();
+        }
+        self.sync_live_midi();
+        if let Ok(mut capture) = self.midi_live.capture.lock() {
+            capture.history.clear();
         }
     }
 
@@ -3097,6 +3153,9 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::R),
             )
         });
+        if !tool_modal && !ctx.wants_keyboard_input() {
+            self.handle_midi_capture_shortcut(ctx);
+        }
         if !piano_shortcut && !tool_modal && !ctx.wants_keyboard_input() {
             let (
                 command,
@@ -3250,6 +3309,18 @@ impl eframe::App for Studio {
         self.poll_autosave(ctx);
         self.recover_window(ctx);
         self.poll_midi_events();
+        if self
+            .midi_take
+            .as_ref()
+            .and_then(|take| take.timing)
+            .and_then(|plan| plan.end)
+            .is_some_and(|end| {
+                !self.waiting_for_record_start() && self.midi_transport_frame() >= end
+            })
+        {
+            self.finish_midi_take();
+            self.restart_for_edit();
+        }
         self.poll_soundfont_loads();
         for handle in self.soundfont_handles.values_mut() {
             handle.reclaim_retired();
@@ -3573,8 +3644,10 @@ include!("studio_midi_files.rs");
 include!("studio_session.rs");
 include!("studio_hover_help.rs");
 include!("studio_recording.rs");
+include!("studio_record_timing.rs");
 include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");
+include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
 include!("studio_beat_fx.rs");
 include!("studio_audio_editor.rs");
