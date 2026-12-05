@@ -676,7 +676,7 @@ fn seam_reader_covers_lookback_and_post_wrap_without_disturbing_cursors() {
     let expected = asset_pcm(&asset);
     let loop_start = 2_000u64;
     let lookback = 1_000u64;
-    let seam = SeamReader::new(&asset, loop_start, lookback).unwrap();
+    let seam = SeamReader::new(&asset, loop_start, lookback, Direction::Forward).unwrap();
 
     // Post-wrap frames and the pre-loop look-back are both valid PCM.
     for position in [
@@ -1200,22 +1200,45 @@ fn an_in_range_seek_during_a_continuous_gap_does_not_count_twice() {
 }
 
 #[test]
+fn reverse_seam_prepares_lookback_above_the_wrap_frame() {
+    let fixture = Fixture::new();
+    let asset = streamed_asset(&fixture.cache(), &source_of(40_000, signal));
+    let pcm = asset_pcm(&asset);
+    let seam = SeamReader::new(&asset, 20_000, 8_000, Direction::Reverse).unwrap();
+    assert_eq!(seam.sample_direct(28_000), (pcm[28_000], SeamStatus::Valid));
+    for position in [19_999.5, 20_000.0, 28_000.5] {
+        assert_eq!(
+            seam.sample_interpolated(position),
+            (reference_read(&pcm, position), SeamStatus::Valid),
+            "position {position}"
+        );
+    }
+
+    assert!(SeamReader::new(&asset, 20_000, 15_997, Direction::Reverse).is_err());
+    let eof = SeamReader::new(&asset, 39_998, 8_000, Direction::Reverse).unwrap();
+    assert_eq!(
+        eof.sample_interpolated(39_999.5),
+        (reference_read(&pcm, 39_999.5), SeamStatus::Valid)
+    );
+}
+
+#[test]
 fn seam_preparation_requires_the_in_range_post_wrap_bracket() {
     let fixture = Fixture::new();
     let asset = streamed_asset(&fixture.cache(), &source_of(24_000, signal));
     let pcm = asset_pcm(&asset);
-    assert!(SeamReader::new(&asset, 20_000, 15_997).is_err());
-    let seam = SeamReader::new(&asset, 20_000, 15_996).unwrap();
+    assert!(SeamReader::new(&asset, 20_000, 15_997, Direction::Forward).is_err());
+    let seam = SeamReader::new(&asset, 20_000, 15_996, Direction::Forward).unwrap();
     assert_eq!(
         seam.sample_interpolated(20_000.5),
         (reference_read(&pcm, 20_000.5), SeamStatus::Valid)
     );
-    let eof = SeamReader::new(&asset, 23_999, 1).unwrap();
+    let eof = SeamReader::new(&asset, 23_999, 1, Direction::Forward).unwrap();
     assert_eq!(
         eof.sample_interpolated(23_999.5),
         (reference_read(&pcm, 23_999.5), SeamStatus::Valid)
     );
-    assert!(SeamReader::new(&asset, 24_000, 1).is_err());
+    assert!(SeamReader::new(&asset, 24_000, 1, Direction::Forward).is_err());
 }
 
 #[test]
@@ -1315,7 +1338,7 @@ fn integer_varispeed_seam_position_matches_resident_hermite_bits() {
         panic!("expected streamed PCM")
     };
     assert_eq!(asset.head()[4].left.to_bits(), (-0.0_f32).to_bits());
-    let seam = SeamReader::new(asset, 4, 1).unwrap();
+    let seam = SeamReader::new(asset, 4, 1, Direction::Forward).unwrap();
     let (frame, status) = seam.sample_interpolated(4.0);
     assert_eq!(status, SeamStatus::Valid);
     let expected = reference_hermite(0.0, -0.0, 0.0, 0.0, 0.0);

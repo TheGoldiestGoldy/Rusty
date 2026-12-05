@@ -66,7 +66,7 @@ const BRACKET_AHEAD: i64 = 2;
 pub const FADE_MIN_FRAMES: u32 = 64;
 /// Adjacent-sample step bound across a fade: -40 dBFS.
 pub const FADE_STEP_LIMIT: f32 = 0.01;
-/// Idle reader sleep when every ring is filled.
+/// Reader backoff when a service iteration publishes no PCM.
 const IDLE_SLEEP: Duration = Duration::from_millis(2);
 
 /// Playback direction through the source, published with each position.
@@ -1050,7 +1050,7 @@ fn service_voice(
         Ok(count) if count == plan.take => count,
         _ => {
             slot.fill.failed = true;
-            return true;
+            return false;
         }
     };
     // A seek could start during the read or just after this check. Reject
@@ -1071,14 +1071,15 @@ fn service_voice(
     } else {
         plan.start as i64
     };
-    if slot.producer.push_segment(plan.generation, start, scratch) {
-        slot.fill.next = start
-            + if plan.reverse {
-                -(count as i64)
-            } else {
-                count as i64
-            };
+    if !slot.producer.push_segment(plan.generation, start, scratch) {
+        return false;
     }
+    slot.fill.next = start
+        + if plan.reverse {
+            -(count as i64)
+        } else {
+            count as i64
+        };
     true
 }
 
@@ -1095,14 +1096,16 @@ pub struct SeamReader {
 }
 
 impl SeamReader {
-    /// Prepare seam coverage for `lookback_frames` before `loop_start` plus
-    /// interpolation margin, backed by the asset's shared prepared window.
-    /// Fails when the look-back extends past the two-second window. Call from
-    /// the control thread; it may read the cache.
+    /// Prepare seam coverage for `lookback_frames` before `loop_start` in
+    /// playback order. Reverse playback puts this look-back above the wrap
+    /// frame in source coordinates. Include the Hermite bracket at both ends.
+    /// Fails when the required source range exceeds the two-second window.
+    /// Call from the control thread, where reading the cache is allowed.
     pub fn new(
         asset: &Arc<StreamedAsset>,
         loop_start: u64,
         lookback_frames: u64,
+        direction: Direction,
     ) -> io::Result<Self> {
         let frames = asset.source_frame_count();
         if loop_start >= frames {
@@ -1110,14 +1113,24 @@ impl SeamReader {
                 "seam starts at or after the end of the source",
             ));
         }
-        let base = loop_start
-            .saturating_sub(lookback_frames.max(1))
-            .saturating_sub(BRACKET_BEHIND as u64);
+        let lookback = lookback_frames.max(1);
+        let (first_floor, last_floor) = match direction {
+            Direction::Forward => (loop_start.saturating_sub(lookback), loop_start),
+            // The first fractional position after a reverse wrap can floor
+            // to the preceding source frame. Keep its lower Hermite tap too.
+            Direction::Reverse => (
+                loop_start.saturating_sub(1),
+                loop_start.saturating_add(lookback),
+            ),
+        };
+        let base = first_floor.saturating_sub(BRACKET_BEHIND as u64);
+        let last_bracket_frame = last_floor
+            .saturating_add(BRACKET_AHEAD as u64)
+            .min(frames - 1);
         let window = asset
             .prepare_window(base)?
             .ok_or_else(|| io::Error::other("seam window starts at the end of the source"))?;
         let span = window.len() as u64;
-        let last_bracket_frame = (loop_start + BRACKET_AHEAD as u64).min(frames - 1);
         if last_bracket_frame - base >= span {
             return Err(io::Error::other(
                 "seam look-back and post-wrap bracket exceed the prepared window",
@@ -1221,6 +1234,74 @@ mod tests {
         assert_eq!(shared.request(), Some((1, 102, true)));
         shared.publish_seek(2, 1_000, Direction::Forward);
         assert_eq!(shared.request(), Some((2, 1_000, false)));
+    }
+
+    #[test]
+    fn failed_and_short_reads_leave_the_reader_in_backoff_after_each_seek() {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+
+        use daw_core::preview::Sha256;
+
+        let dir = std::env::temp_dir();
+        let data = [0; 8];
+        let mut hash = Sha256::new();
+        hash.update(&data);
+        let digest = hash.finish();
+        let mut files = [("data", data.as_slice()), ("checksum", digest.as_slice())]
+            .into_iter()
+            .map(|(name, bytes)| {
+                let path = dir.join(format!("rusty-media-backoff-{}-{name}", std::process::id()));
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .unwrap();
+                std::fs::remove_file(&path).unwrap();
+                file.write_all(bytes).unwrap();
+                file
+            });
+        let pcm = files.next().unwrap();
+        let checksums = files.next().unwrap();
+        let checked =
+            super::super::pcm::CheckedPcm::new(pcm.try_clone().unwrap(), checksums, 1).unwrap();
+        let shared = VoiceShared::new(0, Direction::Forward);
+        let (producer, consumer) = RingBuffer::new(SEGMENT_HEADER_BYTES + 2 * 8);
+        let mut slots = [VoiceSlot {
+            shared,
+            producer: VoiceProducer {
+                producer,
+                scratch: Vec::new(),
+            },
+            reader: super::super::BlockingReader::new(Arc::new(checked)),
+            // Plan two frames against a reader with only one.
+            frames: 2,
+            fill: FillCursor {
+                generation: 0,
+                next: 0,
+                failed: false,
+            },
+            ready_rounds: 0,
+        }];
+        let mut rotation = 0;
+        let mut scratch = [StereoFrame::ZERO; 2];
+        assert!(!service_voice(&mut slots, 2, &mut rotation, &mut scratch));
+        assert!(slots[0].fill.failed);
+        assert_eq!(consumer.slots(), 0, "a partial read published PCM");
+
+        // Fresh seeks rearm the corrupt reader, but each failed service
+        // must still report no progress so the reader loop backs off.
+        pcm.set_len(0).unwrap();
+        for generation in 1..=4 {
+            slots[0]
+                .shared
+                .publish_seek(generation, 0, Direction::Forward);
+            assert!(!service_voice(&mut slots, 2, &mut rotation, &mut scratch));
+            assert_eq!(slots[0].fill.generation, generation);
+            assert!(slots[0].fill.failed);
+            assert_eq!(consumer.slots(), 0, "a failed read published PCM");
+        }
     }
 
     #[test]
