@@ -178,6 +178,12 @@ impl PeakFile {
         Some(self.levels.get(level)?.count)
     }
 
+    /// Full-size source span of a bucket. The final bucket can be partial.
+    pub fn frames_per_bucket(&self, level: usize) -> Option<u64> {
+        self.levels.get(level)?;
+        Some((BASE_FRAMES as u64).saturating_mul((MIP_RATIO as u64).saturating_pow(level as u32)))
+    }
+
     /// Return the number of buckets available from `start` at `level`.
     pub fn read(&self, level: usize, start: u64, output: &mut [Peak]) -> io::Result<usize> {
         let level = *self

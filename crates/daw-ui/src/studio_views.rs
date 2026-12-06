@@ -1441,44 +1441,30 @@ impl Studio {
                         match &clip.kind {
                             ClipKind::Audio(a) => {
                                 if let Some(audio) = self.media.get(&a.source) {
-                                    let peaks = &audio.peaks;
-                                    if !peaks.is_empty() {
-                                        let cols = ((clip_rect.width() / 3.0) as usize).clamp(1, 550);
-                                        let middle_y = clip_rect.center().y + 9.0;
-                                        let usable_h = clip_rect.height() * 0.28;
-                                        let source_frames = audio.frames();
-                                        let frames_per_pixel = frames_per_tick * PPQ as f64
-                                            / f64::from(self.zoom.max(f32::EPSILON));
-                                        // Fades follow the committed clip; they
-                                        // re-evaluate when the drag is released.
-                                        let length_frames = (clip.duration.ticks() as f64 * frames_per_tick)
-                                            .round().max(1.0) as u64;
-                                        let f_in = a.fade_in_ms as u64 * self.sample_rate as u64 / 1000;
-                                        let f_out = a.fade_out_ms as u64 * self.sample_rate as u64 / 1000;
-                                        for col in 0..cols {
-                                            let sample_x = clip_rect.left() + col as f32 * clip_rect.width() / cols as f32;
-                                            let Some(source_frame) = audio_clip_preview_source_frame(
-                                                a, sample_x, content_x, frames_per_pixel,
-                                                length_frames, source_frames) else { continue };
-                                            let index = ((source_frame as u128 * peaks.len() as u128)
-                                                / source_frames.max(1) as u128) as usize;
-                                            // Timeline frames from the clip start (a
-                                            // repitched clip reads source faster/slower).
-                                            let relative = (f64::from(sample_x - content_x)
-                                                * frames_per_pixel).floor() as i64;
-                                            let fade = if (0..length_frames as i64).contains(&relative) {
-                                                let relative = relative as u64;
-                                                let fade_in = if f_in==0 {1.0} else {(relative as f32 / f_in as f32).min(1.0)};
-                                                let fade_out = if f_out==0 {1.0} else {(length_frames.saturating_sub(relative) as f32 / f_out as f32).min(1.0)};
-                                                fade_in.min(fade_out)
-                                            } else { 1.0 };
-                                            let amp = (peaks[index.min(peaks.len()-1)].min(1.0)
-                                                * a.gain * fade).min(1.0);
-                                            painter.line_segment([
-                                                Pos2::new(sample_x, middle_y - amp * usable_h),
-                                                Pos2::new(sample_x, middle_y + amp * usable_h),
-                                            ], Stroke::new(1.25_f32, ink));
-                                        }
+                                    let middle_y = clip_rect.center().y + 9.0;
+                                    let usable_h = clip_rect.height() * 0.28;
+                                    let frames_per_pixel = frames_per_tick * PPQ as f64
+                                        / f64::from(self.zoom.max(f32::EPSILON));
+                                    let length_frames = (clip.duration.ticks() as f64 * frames_per_tick)
+                                        .round().max(1.0) as u64;
+                                    let f_in = u64::from(a.fade_in_ms) * u64::from(self.sample_rate) / 1000;
+                                    let f_out = u64::from(a.fade_out_ms) * u64::from(self.sample_rate) / 1000;
+                                    for (sample_x, source_peak) in clip_waveform_columns(audio, a,
+                                        clip_rect.left()..clip_rect.right(), content_x, frames_per_pixel, length_frames)
+                                    {
+                                        // Fades follow the committed clip until the trim is released.
+                                        let relative = (f64::from(sample_x - content_x) * frames_per_pixel).floor() as i64;
+                                        let fade = if (0..length_frames as i64).contains(&relative) {
+                                            let relative = relative as u64;
+                                            let fade_in = if f_in==0 {1.0} else {(relative as f32 / f_in as f32).min(1.0)};
+                                            let fade_out = if f_out==0 {1.0} else {(length_frames.saturating_sub(relative) as f32 / f_out as f32).min(1.0)};
+                                            fade_in.min(fade_out)
+                                        } else { 1.0 };
+                                        let amp = (source_peak.min(1.0) * a.gain * fade).min(1.0);
+                                        painter.line_segment([
+                                            Pos2::new(sample_x, middle_y - amp * usable_h),
+                                            Pos2::new(sample_x, middle_y + amp * usable_h),
+                                        ], Stroke::new(1.25_f32, ink));
                                     }
                                 }
                             }

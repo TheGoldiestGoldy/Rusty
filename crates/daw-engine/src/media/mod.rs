@@ -21,6 +21,33 @@ pub use transport::{
     VoiceProducer, VoiceReader,
 };
 
+/// Unique controlled PCM retained by a candidate graph and its media cache.
+/// Only used during preparation. The graph and cache keep the samples alive.
+#[derive(Default)]
+pub struct MediaMemory {
+    buffers: std::collections::HashSet<usize>,
+    bytes: usize,
+}
+
+impl MediaMemory {
+    pub fn include_asset(&mut self, asset: &AudioAsset) {
+        match asset {
+            AudioAsset::Resident(asset) => self.include(&asset.frames),
+            AudioAsset::Streamed(asset) => self.include(asset.head()),
+        }
+    }
+
+    pub(crate) fn include(&mut self, samples: &[crate::graph::StereoFrame]) {
+        if self.buffers.insert(samples.as_ptr() as usize) {
+            self.bytes = self.bytes.saturating_add(size_of_val(samples));
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, OnceLock, Weak};

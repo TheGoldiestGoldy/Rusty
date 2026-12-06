@@ -1850,7 +1850,7 @@ fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
 
 #[test]
 fn streamed_arrangement_lane_seek_loop_replacement_and_retirement_do_not_allocate() {
-    use daw_engine::media::{AudioAsset, MediaLoader, MediaTransport};
+    use daw_engine::media::{AudioAsset, Direction, MediaLoader, MediaTransport};
     use daw_engine::{ClipPlayback, LaneClipPlacement, LaneClipSource, StreamedLaneClip};
 
     let dir = std::env::temp_dir().join(format!("rusty-rt-arrangement-{}", std::process::id()));
@@ -1896,6 +1896,7 @@ fn streamed_arrangement_lane_seek_loop_replacement_and_retirement_do_not_allocat
             .add_node(NodeSpec::master(2));
         builder.route(1, 2, 1.0);
         let mut graph = builder.build().unwrap();
+        graph.set_media_underruns(transport.underrun_counter());
         graph.set_live_arrangement_loop(Some((start, end)));
         graph
     };
@@ -1920,6 +1921,24 @@ fn streamed_arrangement_lane_seek_loop_replacement_and_retirement_do_not_allocat
     assert!(pcm.iter().any(|&sample| sample != 0.0));
     assert!((512..896).contains(&engine.project_frame()));
 
+    // The test producer intentionally withholds all PCM. The same episode
+    // path used by a streamed clip publishes DISK once with no RT allocation.
+    let (_voice_control, mut starved, _producer) =
+        transport.create_idle_voice(asset, 0, Direction::Forward);
+    let mut missing = [daw_engine::StereoFrame::ZERO; 16];
+    assert_no_alloc(|| {
+        assert!(starved.fill(&mut missing).episode);
+        assert!(!starved.fill(&mut missing).episode);
+        engine.process_interleaved(&mut pcm, 2);
+    });
+    assert_eq!(
+        controller
+            .telemetry()
+            .stream_underruns
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
     assert!(controller.replace_graph_live(graph(1024, 1408), 1).is_ok());
     assert_no_alloc(|| {
         for _ in 0..12 {
@@ -1929,6 +1948,13 @@ fn streamed_arrangement_lane_seek_loop_replacement_and_retirement_do_not_allocat
     assert_eq!(controller.collect_retired(), 1);
     assert!((1024..1408).contains(&engine.project_frame()));
     assert!(pcm.iter().any(|&sample| sample != 0.0));
+    assert_eq!(
+        controller
+            .telemetry()
+            .stream_underruns
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     drop((controller, engine, transport));
     std::fs::remove_dir_all(dir).unwrap();
 }

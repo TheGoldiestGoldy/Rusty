@@ -7,6 +7,10 @@ use crate::instruments::Instrument;
 use crate::live_plugin::LiveMidiMessage;
 use crate::monitor::RecordingMonitor;
 use std::f32::consts::TAU;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 mod streamed_clip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
@@ -1135,6 +1139,7 @@ impl Edge {
 
 pub struct AudioGraph {
     sample_rate: u32,
+    media_underruns: Option<Arc<AtomicU64>>,
     nodes: Vec<NodeSpec>,
     edges: Vec<Edge>,
     outgoing: Vec<Vec<usize>>,
@@ -1207,6 +1212,16 @@ pub struct AudioGraph {
 }
 
 impl AudioGraph {
+    /// Bind the reader's episode counter before handing the graph to playback.
+    pub fn set_media_underruns(&mut self, counter: Arc<AtomicU64>) {
+        self.media_underruns = Some(counter);
+    }
+
+    pub(crate) fn media_underruns(&self) -> u64 {
+        self.media_underruns
+            .as_ref()
+            .map_or(0, |counter| counter.load(Ordering::Relaxed))
+    }
     pub(crate) fn queue_session(&mut self, launch: &crate::session::SessionLaunch, now: u64) {
         for node in &mut self.nodes {
             node.queue_session(launch, now);
@@ -2417,6 +2432,7 @@ impl GraphBuilder {
             levels[depth[node]].push(node);
         }
         Ok(AudioGraph {
+            media_underruns: None,
             sample_rate: self.sample_rate,
             scratch: vec![StereoFrame::ZERO; count],
             node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],

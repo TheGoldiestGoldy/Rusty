@@ -81,6 +81,12 @@ pub struct StreamedLaneClip {
 }
 
 impl StreamedLaneClip {
+    pub fn account_windows(&self, memory: &mut crate::media::MediaMemory) {
+        self.voice.account_windows(memory);
+        if let Some(seam) = &self.seam {
+            seam.account_window(memory);
+        }
+    }
     pub fn new(
         placement: LaneClipPlacement,
         asset: &Arc<StreamedAsset>,
