@@ -138,7 +138,13 @@ mod arrangement_streaming_tests {
         let mut streamed = fixture.studio(true, View::Arrangement);
         let mut resident = fixture.studio(false, View::Arrangement);
         let tick = MusicalTime::from_ticks;
-        for (reversed, pitch) in [(false, 0.0), (true, 0.0), (true, 7.0)] {
+        for (reversed, pitch) in [
+            (false, 0.0),
+            (false, -12.0),
+            (true, 0.0),
+            (true, -12.0),
+            (true, 7.0),
+        ] {
             for studio in [&mut streamed, &mut resident] {
                 studio.playhead_frame = 21_523;
                 studio.project.arrangement_loop = Some(ArrangementLoop {

@@ -1652,8 +1652,8 @@ impl AudioGraph {
     /// Render `out.len()` (at most [`MAX_BLOCK`]) consecutive frames starting
     /// at `project_frame`, node by node: each node runs its whole block before
     /// the next, keeping its DSP state hot in cache. Bit-identical to calling
-    /// [`Self::render_frame`] once per frame. Realtime-safe: buffers are sized
-    /// at build time.
+    /// [`Self::render_frame`] once per frame. Realtime graphs use buffers
+    /// sized at build time. Offline clip sources can read files here.
     pub fn render_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
         self.render_block_scoped(project_frame, out, true);
     }

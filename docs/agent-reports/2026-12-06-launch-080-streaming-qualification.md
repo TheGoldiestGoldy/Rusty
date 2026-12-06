@@ -22,6 +22,10 @@ There is no layout change. The normal WAV regression compares file bytes for
 forward, reverse and varispeed playback using trim, clip fades and a filter.
 The engine test also checks an active loop and verifies that a read failure
 reaches the caller before handing out a corrupted render chunk.
+An independent review identified repeated refills when varispeed taps crossed
+an aligned boundary. The reader now refills once for the full valid tap span
+and extends the window in the playback direction. A half-speed regression
+checks forward and reverse PCM and bounds refills over three cache blocks.
 
 ## 3. Verification
 
@@ -32,6 +36,7 @@ release workloads from an existing disk-backed directory set in
 `RUSTY_STREAMING_TEST_DIR`:
 
 ```bash
+cargo +1.97.0 test --release --locked -p daw-engine varispeed_crosses_windows -- --nocapture
 cargo +1.97.0 test --release --locked -p daw-ui paced_32_streamed_arrangement_tracks_for_sixty_seconds -- --ignored --nocapture
 cargo +1.97.0 test --release --locked -p daw-ui twenty_minute_arrangement_import_full_pcm_parity_and_mid_file_seek -- --ignored --nocapture
 cargo +1.97.0 test --release --locked -p daw-ui private_pulse_32_streamed_tracks_separates_driver_xruns -- --ignored --nocapture

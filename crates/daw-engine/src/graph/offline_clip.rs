@@ -7,7 +7,7 @@ use crate::{
     media::{AssetId, BlockingReader, StreamedAsset},
 };
 
-use super::{LaneClipPlacement, StereoFrame};
+use super::{ClipPlayback, LaneClipPlacement, StereoFrame};
 
 const WINDOW_FRAMES: u64 = 8192;
 
@@ -16,6 +16,8 @@ struct DecodeWindow {
     start: u64,
     len: usize,
     frames: Box<[StereoFrame]>,
+    #[cfg(test)]
+    refills: usize,
 }
 
 impl DecodeWindow {
@@ -24,19 +26,49 @@ impl DecodeWindow {
             start: 0,
             len: 0,
             frames: vec![StereoFrame::ZERO; WINDOW_FRAMES as usize].into_boxed_slice(),
+            #[cfg(test)]
+            refills: 0,
         }
     }
 
-    fn read(&mut self, frame: u64, reader: &mut BlockingReader) -> io::Result<StereoFrame> {
-        let start = frame / WINDOW_FRAMES * WINDOW_FRAMES;
-        if self.len == 0 || self.start != start {
-            self.len = reader.read_at(start, &mut self.frames)?;
-            self.start = start;
+    fn cover(
+        &mut self,
+        first: u64,
+        last: u64,
+        play: ClipPlayback,
+        reader: &mut BlockingReader,
+    ) -> io::Result<()> {
+        if first >= self.start && last - self.start < self.len as u64 {
+            return Ok(());
         }
-        let offset = (frame - start) as usize;
-        self.frames[..self.len].get(offset).copied().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "short export media window")
-        })
+        // A varispeed window covers all valid taps together, even across a
+        // cache block boundary. Extend it in the playback direction so the
+        // next interpolated sample normally uses those same decoded frames.
+        let start = if play.rate == 1.0 {
+            first / WINDOW_FRAMES * WINDOW_FRAMES
+        } else if play.reversed {
+            last.saturating_sub(WINDOW_FRAMES - 1)
+        } else {
+            first
+        };
+        let len = reader.read_at(start, &mut self.frames)?;
+        if last - start >= len as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short export media window",
+            ));
+        }
+        self.start = start;
+        self.len = len;
+        #[cfg(test)]
+        {
+            self.refills += 1;
+        }
+        Ok(())
+    }
+
+    fn frame(&self, frame: u64) -> StereoFrame {
+        self.frames[(frame - self.start) as usize]
     }
 }
 
@@ -101,7 +133,7 @@ impl OfflineLaneClip {
             window,
             self.frames,
             source,
-            self.placement.play.rate,
+            self.placement.play,
         ) {
             Ok(frame) => self.placement.apply_envelope(frame, position),
             Err(error) => {
@@ -120,24 +152,116 @@ fn read_sample(
     window: &mut DecodeWindow,
     frames: u64,
     position: f64,
-    rate: f64,
+    play: ClipPlayback,
 ) -> io::Result<StereoFrame> {
     let floor = position.floor();
     let index = floor as u64;
-    if rate == 1.0 {
-        return window.read(index, reader);
+    if play.rate == 1.0 {
+        window.cover(index, index, play, reader)?;
+        return Ok(window.frame(index));
     }
-    let mut at = |index: Option<u64>| match index.filter(|&index| index < frames) {
-        Some(index) => window.read(index, reader),
-        None => Ok(StereoFrame::ZERO),
+    let first = index.saturating_sub(1);
+    let last = index.saturating_add(2).min(frames - 1);
+    window.cover(first, last, play, reader)?;
+    let at = |index: Option<u64>| {
+        index
+            .filter(|&index| index < frames)
+            .map_or(StereoFrame::ZERO, |index| window.frame(index))
     };
-    let a = at(index.checked_sub(1))?;
-    let b = at(Some(index))?;
-    let c = at(index.checked_add(1))?;
-    let d = at(index.checked_add(2))?;
+    let a = at(index.checked_sub(1));
+    let b = at(Some(index));
+    let c = at(index.checked_add(1));
+    let d = at(index.checked_add(2));
     let t = (position - floor) as f32;
     Ok(StereoFrame {
         left: hermite(a.left, b.left, c.left, d.left, t),
         right: hermite(a.right, b.right, c.right, d.right, t),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audio_file::decode_to_source,
+        drum_rack::read_interpolated,
+        graph::Source,
+        media::{AudioAsset, MediaLoader},
+    };
+
+    #[test]
+    fn varispeed_crosses_windows_with_resident_pcm_and_bounded_refills() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("rusty-offline-lane-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let source = fixture.0.join("source.wav");
+        let rate = 48_000;
+        let frames = 3 * WINDOW_FRAMES;
+        let mut wav = hound::WavWriter::create(
+            &source,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for frame in 0..frames {
+            wav.write_sample((frame * 71) as i16).unwrap();
+            wav.write_sample((frame * 53 + 13_577) as i16).unwrap();
+        }
+        wav.finalize().unwrap();
+        let Source::Samples {
+            frames: resident, ..
+        } = decode_to_source(&source, rate, 0).unwrap()
+        else {
+            panic!("expected resident source");
+        };
+        let mut loader = MediaLoader::new(fixture.0.join("cache"), true).with_resident_threshold(0);
+        let asset = loader.load(&source, rate).unwrap();
+        let AudioAsset::Streamed(asset) = asset.as_ref() else {
+            panic!("expected streamed source")
+        };
+
+        let last_half_frame = 2 * (frames - 1);
+        for reversed in [false, true] {
+            let play = ClipPlayback::new(reversed, 0.5);
+            let mut reader = asset.blocking_reader().unwrap();
+            let mut window = DecodeWindow::new();
+            for frame in 0..=last_half_frame {
+                let half_frame = if reversed {
+                    last_half_frame - frame
+                } else {
+                    frame
+                };
+                let position = half_frame as f64 * play.rate;
+                let actual = read_sample(&mut reader, &mut window, frames, position, play).unwrap();
+                let expected = read_interpolated(&resident, position);
+                assert_eq!(actual.left.to_bits(), expected.left.to_bits(), "{position}");
+                assert_eq!(
+                    actual.right.to_bits(),
+                    expected.right.to_bits(),
+                    "{position}"
+                );
+            }
+            // Three cache blocks with up to three interpolator taps of overlap.
+            eprintln!(
+                "varispeed reversed={reversed} decoded_window_refills={}",
+                window.refills
+            );
+            assert!(
+                window.refills <= 4,
+                "refills={} reversed={reversed}",
+                window.refills
+            );
+        }
+    }
 }
