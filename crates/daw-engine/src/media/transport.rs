@@ -286,6 +286,7 @@ pub struct VoiceReader {
     starving: bool,
     at_boundary: bool,
     episodes: u64,
+    transport_underruns: Arc<AtomicU64>,
     output: Recovery,
 }
 
@@ -329,6 +330,11 @@ impl Recovery {
 }
 
 impl VoiceReader {
+    pub(crate) fn account_windows(&self, memory: &mut super::MediaMemory) {
+        for (_, window) in &self.windows {
+            memory.include(window);
+        }
+    }
     /// Retire this voice. Drop the consumer later on the control thread.
     pub fn retire(&mut self) {
         self.shared.active.store(false, Ordering::Release);
@@ -563,7 +569,10 @@ impl VoiceReader {
         if missing != self.starving || (self.at_boundary && self.output.blend.is_some()) {
             self.output.start();
         }
-        self.episodes += u64::from(missing && !self.starving);
+        if missing && !self.starving {
+            self.episodes += 1;
+            self.transport_underruns.fetch_add(1, Ordering::Relaxed);
+        }
         self.starving = missing;
         self.at_boundary = false;
         self.output.render(frame.unwrap_or(StereoFrame::ZERO))
@@ -857,6 +866,7 @@ impl TransportInner {
 pub struct MediaTransport {
     inner: Arc<TransportInner>,
     handle: Option<JoinHandle<()>>,
+    underruns: Arc<AtomicU64>,
 }
 
 impl MediaTransport {
@@ -884,7 +894,13 @@ impl MediaTransport {
         Self {
             inner,
             handle: Some(handle),
+            underruns: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Shared episode count, including voices retired from the current graph.
+    pub fn underrun_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.underruns)
     }
 
     /// Per-voice ring storage in bytes (the transport's mutable share).
@@ -982,6 +998,7 @@ impl MediaTransport {
             starving: false,
             at_boundary: false,
             episodes: 0,
+            transport_underruns: Arc::clone(&self.underruns),
             output: Recovery::default(),
         };
         let boundary = voice.retention_boundary();
@@ -1131,6 +1148,9 @@ pub struct SeamReader {
 }
 
 impl SeamReader {
+    pub(crate) fn account_window(&self, memory: &mut super::MediaMemory) {
+        memory.include(&self.window);
+    }
     /// Prepare seam coverage for `lookback_frames` before `loop_start` in
     /// playback order. Reverse playback puts this look-back above the wrap
     /// frame in source coordinates. Include the Hermite bracket at both ends.

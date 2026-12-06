@@ -306,6 +306,41 @@ impl MediaLoader {
         self.decoder_calls
     }
 
+    pub fn streaming_enabled(&self) -> bool {
+        self.streaming
+    }
+
+    /// Reopen a known resident source as a disk asset. Use the same verified
+    /// cache and decode path as an ordinary streamed import.
+    pub fn demote(
+        &mut self,
+        path: &Path,
+        resident: &ResidentAsset,
+    ) -> Result<Arc<AudioAsset>, AudioLoadError> {
+        if !self.streaming || resident.frames.is_empty() {
+            return Err(invalid_cache("media is not eligible for streaming").into());
+        }
+        let mut source = SourceFile::open(path, resident.id.sample_rate)?;
+        if source.id != resident.id {
+            return Err(invalid_cache("source changed before media budget demotion").into());
+        }
+        let asset = Arc::new(self.load_enabled(&mut source, path, 0)?);
+        if asset.frame_count() != resident.frames.len() as u64 {
+            return Err(invalid_cache("source frame count changed before demotion").into());
+        }
+        Ok(asset)
+    }
+
+    /// Share a demotion only after the control thread accepts its graph budget.
+    /// Dropping an unaccepted candidate must leave the resident alias intact.
+    pub fn remember_demotion(&mut self, asset: &Arc<AudioAsset>) {
+        if let AudioAsset::Streamed(streamed) = asset.as_ref()
+            && streamed.publication.is_some()
+        {
+            self.assets.insert(streamed.id, Arc::downgrade(asset));
+        }
+    }
+
     /// High-water capacity of PCM collected while classifying a source.
     /// Codec/SRC buffers, fixed I/O workspaces and the legacy fallback are separate.
     pub fn largest_candidate_pcm(&self) -> usize {
@@ -353,7 +388,8 @@ impl MediaLoader {
             self.assets.remove(&source.id);
         }
         let asset = if self.streaming {
-            self.load_enabled(&mut source, path)?
+            let threshold = u64::from(sample_rate.get()) * u64::from(self.resident_seconds);
+            self.load_enabled(&mut source, path, threshold)?
         } else {
             self.decoder_calls += 1;
             let Source::Samples { frames, .. } = decode_to_source(path, sample_rate.get(), 0)?
@@ -373,14 +409,23 @@ impl MediaLoader {
         &mut self,
         source: &mut SourceFile,
         path: &Path,
+        threshold: u64,
     ) -> Result<AudioAsset, AudioLoadError> {
         fs::create_dir_all(&self.cache_dir)?;
         let files = CachePaths::new(&self.cache_dir, source.id);
         let _lock = files.lock()?;
-        let threshold = u64::from(source.id.sample_rate.get()) * u64::from(self.resident_seconds);
-        match files.open(source.id, threshold) {
+        match files.open(source.id, 0) {
             Ok(Some(streamed)) => {
                 source.verify_metadata(path)?;
+                if streamed.frames < threshold {
+                    // This cache was produced by an earlier demotion. Reuse its
+                    // decoded PCM while applying the current residency policy.
+                    let frames = streamed.read_resident_frames()?;
+                    source.verify_metadata(path)?;
+                    return Ok(AudioAsset::Resident(ResidentAsset::from_decoded(
+                        source.id, frames,
+                    )));
+                }
                 return Ok(AudioAsset::Streamed(Arc::new(streamed)));
             }
             Ok(None) => {}

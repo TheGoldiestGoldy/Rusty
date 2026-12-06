@@ -274,6 +274,8 @@ pub struct EngineTelemetry {
     pub rendered_frames: AtomicU64,
     pub project_frame: AtomicU64,
     pub callbacks: AtomicU64,
+    /// Playback starvation episodes observed by the current media transport.
+    pub stream_underruns: AtomicU64,
     /// Last Arrangement seek rendered; acquire after reading this before using position.
     pub arrangement_seek_revision: AtomicU64,
     pub queue_overflows: AtomicU64,
@@ -1610,6 +1612,9 @@ impl RenderEngine {
             &self.telemetry.node_gain_reduction,
             &self.telemetry.node_key_level,
         );
+        self.telemetry
+            .stream_underruns
+            .store(self.graph.media_underruns(), Ordering::Relaxed);
         self.telemetry
             .rendered_frames
             .store(self.engine_frame, Ordering::Relaxed);

@@ -193,10 +193,11 @@ Stage 03c compiles enabled CLAP/VST3 inserts into that same Arrangement graph wi
 ## Arrangement, Session and take streaming
 
 The app loads audio through `MediaLoader`. Sources at or above the 30-second
-threshold use a validated session-rate PCM cache on disk. Imported waveform
-overviews use cached peaks. Short sources and the `RUSTIE_STREAMING=0` path
-retain PCM in memory. The Arrangement compiler prepares per-clip voices for
-disk assets and keeps the track's clips in a single `ClipLane`.
+threshold use a validated session-rate PCM cache on disk. Arrangement, Session
+and the clip editor choose a peak mip from the displayed source span and cache
+bounded windows of its buckets for repaint and scroll. Resident sources use
+an overview calculated at load. The Arrangement compiler prepares per-clip
+voices for disk assets and keeps the track's clips in a single `ClipLane`.
 
 A reader thread fills each voice's ring in playback order. The callback
 uses prepared windows at clip starts and loop starts, publishes a seek
@@ -225,8 +226,24 @@ that backing. Short takes and the disabled streaming path stay resident.
 
 The first cold reopen converts the WAV in bounded chunks into the canonical
 whole-file SHA-256 cache. Later opens reuse the verified cache. Offline export
-keeps its bounded resident fallback. Disk-backed export and project-wide PCM
-accounting are separate work.
+keeps its bounded resident fallback.
+
+Settings > AUDIO stores disk streaming and the media budget, which defaults
+to 2048 MB. Before a live graph is published, preparation counts unique
+resident PCM and the exact shared head, offset and seam windows. It demotes
+the longest resident assets when the budget is exceeded, prepares their
+validated cache if needed, and replaces every path alias of each asset
+together. Earlier demotions can reuse the cached PCM when reopened at a
+different budget. If the candidate still exceeds the limit, playback reports
+the required space. A prior-rate cache is released if keeping it would exceed
+the budget. Turning off Disk streaming or launching with `RUSTIE_STREAMING=0`
+uses the resident decoder and disables demotion.
+
+Audio RAM reports retained resident PCM and prepared windows. The budget and
+readout use binary MB. Read-ahead rings, cached peaks, plug-ins, decoding and
+offline render buffers are outside this accounting. A live swap can temporarily
+hold the old graph's storage. `DISK` counts streaming starvation episodes
+from the media reader and is published with the engine's callback telemetry.
 
 ## Loop seam (maturity 2, second stage)
 

@@ -586,9 +586,10 @@ impl Boot {
                 .unwrap_or_default();
             self.detail(stage, name);
             let rate = self.studio.sample_rate;
+            let streaming = self.studio.settings.media_streaming;
             let counter = Arc::new(BootCounter::default());
             self.project_counter = Arc::clone(&counter);
-            let work = move || load_project_for_boot(path, rate, &counter);
+            let work = move || load_project_for_boot(path, rate, streaming, &counter);
             match spawn_boot_worker("project", work) {
                 Ok(receiver) => self.project_rx = Some(receiver),
                 Err(error) => self.seq.fail(stage, error),
@@ -888,6 +889,7 @@ fn sentence(message: &str) -> String {
 fn load_project_for_boot(
     path: PathBuf,
     rate: u32,
+    streaming: bool,
     counter: &BootCounter,
 ) -> Result<LoadedProject, String> {
     let name = path
@@ -900,7 +902,7 @@ fn load_project_for_boot(
     counter.total.store(sources.len(), Ordering::Relaxed);
     let mut media = HashMap::new();
     let mut missing = Vec::new();
-    let mut loader = Studio::new_media_loader();
+    let mut loader = Studio::new_media_loader(streaming);
     for source in sources {
         match Studio::prepare_audio_file(&mut loader, &source, rate) {
             Ok(prepared) => {
@@ -1331,7 +1333,7 @@ mod boot_tests {
         let bad = dir.join("broken.rusty");
         fs::write(&bad, b"{ not json").unwrap();
         let counter = BootCounter::default();
-        let error = load_project_for_boot(bad, 48_000, &counter)
+        let error = load_project_for_boot(bad, 48_000, true, &counter)
             .err()
             .expect("broken file is an error");
         assert!(error.contains("broken.rusty"), "{error}");
@@ -1339,7 +1341,7 @@ mod boot_tests {
         let good = dir.join("starter.rusty");
         let studio = Studio::with_sample_rate(48_000);
         fs::write(&good, serde_json::to_vec(&studio.project).unwrap()).unwrap();
-        let loaded = load_project_for_boot(good, 48_000, &counter).expect("valid project");
+        let loaded = load_project_for_boot(good, 48_000, true, &counter).expect("valid project");
         assert_eq!(loaded.project.tracks.len(), studio.project.tracks.len());
         assert!(loaded.missing.is_empty());
         let _ = fs::remove_dir_all(dir);

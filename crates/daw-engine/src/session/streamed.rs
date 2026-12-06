@@ -25,6 +25,9 @@ pub(super) struct StreamedLoop {
 }
 
 impl StreamedLoop {
+    pub(super) fn account_windows(&self, memory: &mut crate::media::MediaMemory) {
+        self.voice.account_windows(memory);
+    }
     pub(super) fn new(
         asset: &Arc<StreamedAsset>,
         transport: &MediaTransport,

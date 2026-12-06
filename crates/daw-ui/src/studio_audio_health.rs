@@ -312,6 +312,12 @@ impl Studio {
             telemetry.health.reset_xruns();
             self.audio_health.logged_xruns = 0;
         }
+        let disk = telemetry.stream_underruns.load(Ordering::Relaxed);
+        if self.media_loader.streaming_enabled() {
+            ui.label(egui::RichText::new(format!("DISK {disk}")).small()
+                .color(if disk == 0 { STUDIO_DIM } else { EG_AMBER }))
+                .help("DISK UNDERRUNS", "Times a streamed clip ran out of read-ahead audio. The counter belongs to this project's media reader.");
+        }
         let dropped = dropped_commands(&telemetry);
         if dropped > 0 {
             ui.add(egui::Label::new(egui::RichText::new(format!("DROPPED {dropped}")).small()
@@ -379,7 +385,8 @@ mod audio_health_tests {
                 },
                 frames: vec![StereoFrame::default(); (rate / 1000) as usize].into(),
             }))),
-            peaks: Vec::new(),
+            peaks: Arc::from([]),
+            peak_windows: RefCell::default(),
             resident_pcm: RefCell::default(),
         };
         studio.media.insert(path.clone(), prepared(48_000));

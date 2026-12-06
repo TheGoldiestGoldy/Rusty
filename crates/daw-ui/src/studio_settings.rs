@@ -16,6 +16,8 @@ const AUDIO_DRIVER_CHOICES: [(Backend, &str, &str); 3] = [
 ];
 /// Autosave counts offered in Settings > GENERAL.
 const AUTOSAVE_KEEP_CHOICES: [usize; 4] = [3, 5, 10, 20];
+const MEDIA_BUDGET_MB: [usize; 5] = [256, 512, 1024, 2048, 4096];
+const DEFAULT_MEDIA_BUDGET_MB: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SettingsSection {
@@ -96,6 +98,8 @@ struct AppSettings {
     config_dir: Option<PathBuf>,
     /// None = AUTO: follow the sound server.
     preferred_sample_rate: Option<u32>,
+    media_streaming: bool,
+    media_budget_mb: usize,
     autosave_keep: usize,
     /// Plug-in folders the user added, scanned after the standard ones.
     plugin_folders: Vec<PathBuf>,
@@ -114,6 +118,8 @@ impl Default for AppSettings {
             section: SettingsSection::default(),
             config_dir: None,
             preferred_sample_rate: None,
+            media_streaming: true,
+            media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
             autosave_keep: AUTOSAVE_KEEP_DEFAULT,
             plugin_folders: Vec::new(),
             library_side: LibrarySide::default(),
@@ -167,6 +173,11 @@ impl AppSettings {
         let preferred_sample_rate = read_pref(dir, "sample-rate")
             .and_then(|text| text.trim().parse().ok())
             .filter(|rate| SETTINGS_SAMPLE_RATES.contains(rate));
+        let media_streaming = read_pref(dir, "media-streaming").as_deref().map(str::trim) != Some("0");
+        let media_budget_mb = read_pref(dir, "media-budget-mb")
+            .and_then(|text| text.trim().parse().ok())
+            .filter(|mb| MEDIA_BUDGET_MB.contains(mb))
+            .unwrap_or(DEFAULT_MEDIA_BUDGET_MB);
         let autosave_keep = read_pref(dir, "autosave-keep")
             .and_then(|text| text.trim().parse().ok())
             .filter(|keep| AUTOSAVE_KEEP_CHOICES.contains(keep))
@@ -181,11 +192,15 @@ impl AppSettings {
             })
             .unwrap_or_default();
         let library_side = load_library_side(dir);
-        Self { config_dir, preferred_sample_rate, autosave_keep, plugin_folders, library_side, ..Self::default() }
+        Self { config_dir, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
         write_pref(self.config_dir.as_deref(), name, contents)
+    }
+
+    fn media_budget_bytes(&self) -> usize {
+        self.media_budget_mb * 1024 * 1024
     }
 }
 
@@ -618,6 +633,8 @@ impl Studio {
         eg_scanlines(&painter, rect);
         response.help("STREAM STATUS", "What the audio device runs at now: driver, rate, buffer, output delay and dropouts (XRUN). Amber means the device runs at another rate than you chose.");
         self.settings_anchor(ui, "Stream status", rect);
+        ui.add_space(8.0);
+        self.settings_media(ui);
     }
 
     fn settings_devices(&mut self, ui: &mut egui::Ui) {

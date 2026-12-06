@@ -188,6 +188,11 @@ impl SessionAudio {
 }
 
 impl SessionVoice {
+    pub fn account_windows(&self, memory: &mut crate::media::MediaMemory) {
+        if let Some(SessionAudio::Streamed(voice)) = &self.audio {
+            voice.account_windows(memory);
+        }
+    }
     pub fn new(clip: &Clip) -> Self {
         Self::new_grooved(clip, None, None, &TempoMap::default())
     }

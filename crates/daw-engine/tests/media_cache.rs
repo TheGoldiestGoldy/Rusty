@@ -340,6 +340,30 @@ fn environment_switch_is_captured_without_mutating_the_parent() {
 }
 
 #[test]
+fn budget_demotion_keeps_the_current_alias_until_accepted() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source.wav");
+    let alias = fixture.0.join("alias.wav");
+    wave(&source, 8_000, 2, 24_000);
+    fs::hard_link(&source, &alias).unwrap();
+    let mut loader = MediaLoader::new(fixture.cache(), true);
+    let original = loader.load(&source, 8_000).unwrap();
+    let AudioAsset::Resident(resident) = original.as_ref() else {
+        panic!("the short fixture starts resident");
+    };
+
+    let rejected = loader.demote(&source, resident).unwrap();
+    drop(rejected);
+    assert!(Arc::ptr_eq(&original, &loader.load(&alias, 8_000).unwrap()));
+
+    let accepted = loader.demote(&source, resident).unwrap();
+    assert!(matches!(accepted.as_ref(), AudioAsset::Streamed(_)));
+    loader.remember_demotion(&accepted);
+    assert!(Arc::ptr_eq(&accepted, &loader.load(&alias, 8_000).unwrap()));
+    assert_eq!(loader.decoder_calls(), 2);
+}
+
+#[test]
 fn fresh_loader_reuses_by_content_and_rate_without_decoding() {
     let fixture = Fixture::new();
     let source = fixture.0.join("a.wav");
