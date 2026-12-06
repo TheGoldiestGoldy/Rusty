@@ -214,7 +214,8 @@ adopt their running voices during engine graph replacement. App-side Session
 structural edits still use the existing restart workflow.
 
 A WAV take is promoted from its exclusive partial path after its writer drains
-and finalizes the header. Publication rejects a destination collision. The
+and finalizes the header. Both the atomic rename and its hard-link fallback
+reject a destination collision. The
 writer indexes exact mono or stereo float blocks and base peaks during
 capture. Studio verifies the writer-owned descriptor against the published
 path and header before adding the clip. Long takes at the session rate serve

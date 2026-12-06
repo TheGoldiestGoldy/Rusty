@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use futures::executor::block_on;
 use pulseaudio::protocol::{self as pulse, stream::StreamFlags};
-use std::os::unix::{ffi::OsStrExt, net::UnixStream};
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream};
 
 struct ActiveRecording {
     input_stream: Option<PinnedCaptureStream>,
@@ -690,20 +690,56 @@ fn partial_path(path: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn finalize_take(partial: &Path, final_path: &Path) -> Result<(), String> {
-    let publish = || -> std::io::Result<()> {
-        let partial = std::ffi::CString::new(partial.as_os_str().as_bytes())?;
-        let destination = std::ffi::CString::new(final_path.as_os_str().as_bytes())?;
-        // SAFETY: both paths are live, nul-terminated C strings. The kernel
-        // atomically refuses to replace an existing destination.
-        let status = unsafe {
-            libc::renameat2(libc::AT_FDCWD, partial.as_ptr(), libc::AT_FDCWD,
-                destination.as_ptr(), libc::RENAME_NOREPLACE)
-        };
-        if status != 0 { return Err(std::io::Error::last_os_error()); }
-        Ok(())
+fn rename_take_noreplace(partial: &Path, final_path: &Path) -> std::io::Result<()> {
+    let partial = std::ffi::CString::new(partial.as_os_str().as_bytes())?;
+    let destination = std::ffi::CString::new(final_path.as_os_str().as_bytes())?;
+    // SAFETY: both paths are live, nul-terminated C strings. The kernel
+    // atomically refuses to replace an existing destination.
+    let status = unsafe {
+        libc::renameat2(libc::AT_FDCWD, partial.as_ptr(), libc::AT_FDCWD,
+            destination.as_ptr(), libc::RENAME_NOREPLACE)
     };
-    publish().map_err(|error| format!(
+    if status != 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(())
+}
+
+fn publish_take(
+    partial: &Path,
+    final_path: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match rename(partial, final_path) {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) => {
+            // Some filesystems reject RENAME_NOREPLACE. A link publishes the
+            // finished inode atomically and still refuses an occupied name.
+            let original = fs::symlink_metadata(partial)?;
+            if !original.is_file() {
+                return Err(std::io::Error::other("the partial take is no longer a regular file"));
+            }
+            fs::hard_link(partial, final_path)?;
+            let identity = (original.dev(), original.ino());
+            let published = fs::symlink_metadata(final_path)?;
+            if (published.dev(), published.ino()) != identity {
+                return Err(std::io::Error::other("the published take path changed"));
+            }
+            let cleanup = fs::symlink_metadata(partial).and_then(|current| {
+                if (current.dev(), current.ino()) != identity {
+                    return Err(std::io::Error::other("the partial take path changed"));
+                }
+                fs::remove_file(partial)
+            });
+            if let Err(error) = cleanup {
+                eprintln!("Published the take at {} but could not remove {}: {error}",
+                    final_path.display(), partial.display());
+            }
+            Ok(())
+        }
+        outcome => outcome,
+    }
+}
+
+fn finalize_take(partial: &Path, final_path: &Path) -> Result<(), String> {
+    publish_take(partial, final_path, rename_take_noreplace).map_err(|error| format!(
         "Recording finished but could not be published ({} → {}): {error}",
         partial.display(), final_path.display()
     ))
@@ -1998,6 +2034,30 @@ mod recorder_tests {
         assert!(finalize_take(&partial, &take).is_err());
         assert_eq!(fs::read(&take).unwrap(), b"prior take");
         assert_eq!(fs::read(&partial).unwrap(), b"unpublished take");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn take_publication_falls_back_to_an_atomic_no_clobber_link() {
+        let dir = std::env::temp_dir().join(format!("rusty-take-link-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let take = dir.join("take.wav");
+        let partial = partial_path(&take);
+        let unsupported = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        let (mut producer, consumer) = rtrb::RingBuffer::<StereoFrame>::new(8);
+        producer.push(StereoFrame { left: 0.125, right: -0.25 }).unwrap();
+        let writer = spawn_wav_writer(partial.clone(), consumer, Arc::new(AtomicBool::new(true)),
+            48_000, 2, Arc::new(CapturePreview::new())).unwrap();
+        let finalized = writer.join().unwrap().unwrap();
+        let original = fs::read(&partial).unwrap();
+        publish_take(&partial, &take, unsupported).unwrap();
+        finalized.verify_path(&take).unwrap();
+        assert!(!partial.exists());
+        fs::write(&partial, b"next take").unwrap();
+        let error = publish_take(&partial, &take, unsupported).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&take).unwrap(), original);
+        assert_eq!(fs::read(&partial).unwrap(), b"next take");
         fs::remove_dir_all(dir).unwrap();
     }
 
