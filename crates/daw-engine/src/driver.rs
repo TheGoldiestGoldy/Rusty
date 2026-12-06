@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! CPAL native Linux audio layer: PulseAudio, JACK via PipeWire, and ALSA.
+//! CPAL native Linux audio layer: PulseAudio, JACK, and ALSA.
 //! Default preference is PulseAudio on hosts where it owns physical playback.
 //!
 //! The render callback does not allocate, lock, log, call D-Bus, or touch files.
@@ -323,6 +323,17 @@ impl AudioDriver {
     }
 
     pub fn stop(self) {}
+}
+
+/// Read the JACK server's rate without starting a server.
+pub fn jack_sample_rate() -> Option<u32> {
+    let host = cpal::host_from_id(cpal::HostId::Jack).ok()?;
+    Some(
+        host.default_output_device()?
+            .default_output_config()
+            .ok()?
+            .sample_rate(),
+    )
 }
 
 fn select_device(

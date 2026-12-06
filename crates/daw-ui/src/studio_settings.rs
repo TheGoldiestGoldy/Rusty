@@ -12,7 +12,7 @@ const SETTINGS_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
 const AUDIO_DRIVER_CHOICES: [(Backend, &str, &str); 3] = [
     (Backend::Alsa, "ALSA", "Talks to the sound card directly. Lowest delay, but the card must be free."),
     (Backend::PulseAudio, "PULSEAUDIO", "Plays through the desktop sound server. Works alongside other apps."),
-    (Backend::Jack, "PIPEWIRE-JACK", "Plays through JACK or PipeWire-JACK. The server sets the rate and buffer."),
+    (Backend::Jack, "JACK", "Plays through standalone JACK or PipeWire-JACK. The server sets the rate and buffer."),
 ];
 /// Autosave counts offered in Settings > GENERAL.
 const AUTOSAVE_KEEP_CHOICES: [usize; 4] = [3, 5, 10, 20];
@@ -598,18 +598,8 @@ impl Studio {
         eg_group_row(ui, "buffer", None);
         ui.add_space(4.0);
         let mut frames = self.buffer_frames;
-        let rate = self.sample_rate;
         let (buffer, restart) = ui.horizontal(|ui| {
-            let buffer = egui::ComboBox::from_id_salt("settings_buffer_frames")
-                .selected_text(format!("{frames} · {:.1} ms", buffer_latency_ms(frames, rate)))
-                .show_ui(ui, |ui| {
-                    for size in AUDIO_BUFFER_SIZES {
-                        ui.selectable_value(&mut frames, size,
-                            format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
-                    }
-                })
-                .response
-                .help("BUFFER SIZE", "Smaller buffers lower the delay between playing and hearing, but need more CPU. If the XRUN counter climbs, pick a larger size. JACK and PipeWire-JACK use the server's size.");
+            let buffer = self.audio_buffer_picker(ui, "settings_buffer_frames", &mut frames);
             let restart = eg_key(ui, "settings-restart-audio", Vec2::new(132.0, 28.0), "RESTART AUDIO",
                 self.audio_health.engine_failed, EgKeyStyle::Toggle)
                 .help("RESTART AUDIO", "Close and reopen the audio device. Your project is unchanged.");
@@ -953,8 +943,7 @@ mod settings_tests {
         studio.backend = Backend::Alsa;
         assert!(studio.follows_stream_rate());
         studio.backend = Backend::Jack;
-        assert!(!studio.follows_stream_rate());
-        assert_eq!(studio.play_sample_rate(), 44_100, "JACK sets the rate");
+        assert!(studio.follows_stream_rate(), "JACK sets its own rate");
         studio.backend = Backend::PulseAudio;
         studio.set_preferred_sample_rate(None);
         assert_eq!(studio.play_sample_rate(), 44_100, "AUTO falls back to the server rate");
