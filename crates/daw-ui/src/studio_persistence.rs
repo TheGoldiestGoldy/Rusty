@@ -146,6 +146,15 @@ impl Studio {
     /// Save on a background thread from a shared snapshot. The UI thread
     /// only brings the snapshot up to date (changed tracks are copied).
     fn start_save(&mut self, path: PathBuf) {
+        if let (Some(reason), Some(original)) = (&self.read_only, &self.project_path)
+            && (path == *original
+                || fs::canonicalize(original).is_ok_and(|original| {
+                    fs::canonicalize(&path).is_ok_and(|destination| destination == original)
+                }))
+        {
+            self.error = Some(format!("{reason} Save did not overwrite it."));
+            return;
+        }
         let snapshot = self.history.snapshot(&mut self.project);
         let (tx, rx) = autosave_mpsc::channel();
         let target = path.clone();
