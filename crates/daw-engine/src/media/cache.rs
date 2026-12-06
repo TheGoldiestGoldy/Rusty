@@ -328,8 +328,17 @@ impl MediaLoader {
         if asset.frame_count() != resident.frames.len() as u64 {
             return Err(invalid_cache("source frame count changed before demotion").into());
         }
-        self.assets.insert(source.id, Arc::downgrade(&asset));
         Ok(asset)
+    }
+
+    /// Share a demotion only after the control thread accepts its graph budget.
+    /// Dropping an unaccepted candidate must leave the resident alias intact.
+    pub fn remember_demotion(&mut self, asset: &Arc<AudioAsset>) {
+        if let AudioAsset::Streamed(streamed) = asset.as_ref()
+            && streamed.publication.is_some()
+        {
+            self.assets.insert(streamed.id, Arc::downgrade(asset));
+        }
     }
 
     /// High-water capacity of PCM collected while classifying a source.

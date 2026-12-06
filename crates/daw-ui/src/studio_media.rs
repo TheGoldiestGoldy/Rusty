@@ -253,6 +253,9 @@ impl Studio {
                 |error| format!("{budget_error} {error}"),
             ));
         }
+        for replacement in replacements.values() {
+            self.media_loader.remember_demotion(&replacement.asset);
+        }
         for media in self.media.values_mut() {
             if let Some(replacement) = replacements.get(&media.asset.id()) {
                 *media = replacement.clone();
