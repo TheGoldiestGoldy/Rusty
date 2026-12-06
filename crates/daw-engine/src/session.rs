@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Session intentions cross the control boundary as one fixed-size ring item.
 //! The render thread chooses the grid line when it observes that item.
-use crate::graph::{NodeSpec, Source, StereoFrame, deliver_live_midi};
+use crate::graph::{LaneClipPlacement, NodeSpec, Source, StereoFrame, deliver_live_midi};
 use crate::live_plugin::LiveMidiMessage;
+use crate::media::{MediaTransport, StreamedAsset};
 use daw_core::{
     Clip, ClipKind, ControllerTarget, GroovePlan, PPQ, PitchGrooves, TempoMap,
     clip_controller_events, groove_clip_notes,
@@ -11,6 +12,9 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
+
+mod streamed;
+use streamed::StreamedLoop;
 
 /// Lane actions per launch, one per track position (the project's track limit).
 pub const SESSION_TRACKS: usize = daw_core::session::MAX_TRACKS;
@@ -156,8 +160,7 @@ pub fn controller_message(target: ControllerTarget, raw: u16) -> LiveMidiMessage
 
 /// One Session clip, prepared on the control thread: its sorted MIDI events,
 /// controller rest values, loop length and, for audio, its looped source.
-/// A [`SessionLane`] holds every clip of one track; the voice itself carries
-/// no playback state.
+/// A [`SessionLane`] owns the voices and their playback state.
 #[derive(Debug)]
 pub struct SessionVoice {
     clip: u64,
@@ -166,8 +169,22 @@ pub struct SessionVoice {
     /// Rest values for the controllers this clip moves, sent when it stops.
     resets: Vec<LiveMidiMessage>,
     duration: i64,
-    /// Audio clips: a [`Source::LoopedSamples`] re-anchored every cycle.
-    audio: Option<Source>,
+    audio: Option<SessionAudio>,
+}
+
+#[derive(Debug)]
+enum SessionAudio {
+    Resident(Source),
+    Streamed(Box<StreamedLoop>),
+}
+
+impl SessionAudio {
+    fn sample(&mut self, frame: u64, rate: u32, block: u64) -> StereoFrame {
+        match self {
+            Self::Resident(source) => source.sample(frame, rate),
+            Self::Streamed(source) => source.sample(frame, block),
+        }
+    }
 }
 
 impl SessionVoice {
@@ -230,8 +247,23 @@ impl SessionVoice {
     /// [`Source::LoopedSamples`]; its anchor and loop length are set at
     /// every cycle start.
     pub fn with_audio(mut self, source: Source) -> Self {
-        self.audio = Some(source);
+        self.audio = Some(SessionAudio::Resident(source));
         self
+    }
+
+    /// Prepare a disk-backed slot on the control thread. The placement gives
+    /// the initial cycle length and source edit parameters. The Session clock
+    /// supplies each cycle's actual length at render time.
+    pub fn with_streamed_audio(
+        mut self,
+        asset: &Arc<StreamedAsset>,
+        transport: &MediaTransport,
+        placement: LaneClipPlacement,
+    ) -> std::io::Result<Self> {
+        self.audio = Some(SessionAudio::Streamed(Box::new(StreamedLoop::new(
+            asset, transport, placement,
+        )?)));
+        Ok(self)
     }
 
     pub fn clip_id(&self) -> u64 {
@@ -269,6 +301,7 @@ pub struct SessionLane {
     cycle_end: u64,
     next_event: usize,
     next_frame: u64,
+    block: u64,
 }
 
 /// Length of every Session gain ramp.
@@ -309,6 +342,7 @@ impl SessionLane {
             cycle_end: 0,
             next_event: 0,
             next_frame: u64::MAX,
+            block: 0,
         }
     }
 
@@ -332,21 +366,31 @@ impl SessionLane {
                 event.message.hash(&mut h);
             }
             voice.resets.hash(&mut h);
-            if let Some(Source::LoopedSamples {
-                frames,
-                source_offset_frames,
-                gain,
-                fade_in_frames,
-                fade_out_frames,
-                ..
-            }) = &voice.audio
-            {
-                (frames.as_ptr() as usize).hash(&mut h);
-                frames.len().hash(&mut h);
-                source_offset_frames.hash(&mut h);
-                gain.to_bits().hash(&mut h);
-                fade_in_frames.hash(&mut h);
-                fade_out_frames.hash(&mut h);
+            match &voice.audio {
+                Some(SessionAudio::Resident(Source::LoopedSamples {
+                    frames,
+                    source_offset_frames,
+                    gain,
+                    fade_in_frames,
+                    fade_out_frames,
+                    play,
+                    ..
+                })) => {
+                    1_u8.hash(&mut h);
+                    (frames.as_ptr() as usize).hash(&mut h);
+                    frames.len().hash(&mut h);
+                    source_offset_frames.hash(&mut h);
+                    gain.to_bits().hash(&mut h);
+                    fade_in_frames.hash(&mut h);
+                    fade_out_frames.hash(&mut h);
+                    play.reversed.hash(&mut h);
+                    play.rate.to_bits().hash(&mut h);
+                }
+                Some(SessionAudio::Streamed(source)) => {
+                    2_u8.hash(&mut h);
+                    source.hash_content(&mut h);
+                }
+                _ => 0_u8.hash(&mut h),
             }
         }
         h.finish()
@@ -357,7 +401,7 @@ impl SessionLane {
     /// loop position, a pending launch and the gain ramps carry over, and
     /// this lane's meters take over the old meters' readings. Audio thread;
     /// no allocation.
-    pub(crate) fn take_state_from(&mut self, old: &SessionLane) {
+    pub(crate) fn take_state_from(&mut self, old: &mut SessionLane) {
         if old.voices.len() != self.voices.len() {
             return;
         }
@@ -370,22 +414,30 @@ impl SessionLane {
         self.cycle_end = old.cycle_end;
         self.next_event = old.next_event;
         self.next_frame = old.next_frame;
-        for (new, old) in self.voices.iter_mut().zip(&old.voices) {
-            if let (
-                Some(Source::LoopedSamples {
-                    start_frame,
-                    loop_frames,
-                    ..
-                }),
-                Some(Source::LoopedSamples {
-                    start_frame: old_start,
-                    loop_frames: old_loop,
-                    ..
-                }),
-            ) = (&mut new.audio, &old.audio)
-            {
-                *start_frame = *old_start;
-                *loop_frames = *old_loop;
+        self.block = old.block;
+        for (new, old) in self.voices.iter_mut().zip(&mut old.voices) {
+            match (&mut new.audio, &mut old.audio) {
+                (
+                    Some(SessionAudio::Resident(Source::LoopedSamples {
+                        start_frame,
+                        loop_frames,
+                        ..
+                    })),
+                    Some(SessionAudio::Resident(Source::LoopedSamples {
+                        start_frame: old_start,
+                        loop_frames: old_loop,
+                        ..
+                    })),
+                ) => {
+                    *start_frame = *old_start;
+                    *loop_frames = *old_loop;
+                }
+                (Some(SessionAudio::Streamed(new)), Some(SessionAudio::Streamed(old))) => {
+                    // The running ring and cursor move together. The unused
+                    // replacement goes back with the retiring graph.
+                    std::mem::swap(new, old);
+                }
+                _ => {}
             }
             for (to, from) in [
                 (&new.meter.origin, &old.meter.origin),
@@ -437,6 +489,17 @@ impl SessionLane {
                 let tick = self.clock.next_grid(now, launch.grid_ticks.max(1));
                 (self.clock.frame(tick), tick, target)
             });
+        if let Some((at, tick, Some(index))) = self.pending
+            && !self
+                .outgoing
+                .is_some_and(|(outgoing, _, _)| outgoing == index)
+        {
+            let voice = &mut self.voices[index];
+            if let Some(SessionAudio::Streamed(source)) = &mut voice.audio {
+                let end = self.clock.frame(tick.saturating_add(voice.duration));
+                source.prime(end.saturating_sub(at).max(1));
+            }
+        }
         self.publish(previous);
         self.publish(self.active);
         self.publish(self.pending.and_then(|(_, _, target)| target));
@@ -469,14 +532,19 @@ impl SessionLane {
             .clock
             .frame(self.cycle_tick.saturating_add(voice.duration))
             .max(frame.saturating_add(1));
-        if let Some(Source::LoopedSamples {
-            start_frame,
-            loop_frames,
-            ..
-        }) = &mut voice.audio
-        {
-            *start_frame = frame;
-            *loop_frames = self.cycle_end - frame;
+        match &mut voice.audio {
+            Some(SessionAudio::Resident(Source::LoopedSamples {
+                start_frame,
+                loop_frames,
+                ..
+            })) => {
+                *start_frame = frame;
+                *loop_frames = self.cycle_end - frame;
+            }
+            Some(SessionAudio::Streamed(source)) => {
+                source.begin_cycle(frame, self.cycle_end - frame);
+            }
+            _ => {}
         }
         voice
             .meter
@@ -594,7 +662,7 @@ impl SessionLane {
             if let Some(looped) = &mut self.voices[index].audio {
                 self.fade_in = self.fade_in.saturating_add(1).min(GATE_FRAMES);
                 audio = looped
-                    .sample(frame, rate)
+                    .sample(frame, rate, self.block)
                     .scaled(f32::from(self.fade_in) / f32::from(GATE_FRAMES));
             }
         } else {
@@ -607,7 +675,7 @@ impl SessionLane {
             if let Some(looped) = &mut self.voices[*index].audio {
                 audio.add(
                     looped
-                        .sample(frame, rate)
+                        .sample(frame, rate, self.block)
                         .scaled(f32::from(*gain) / f32::from(GATE_FRAMES)),
                 );
             }
@@ -616,6 +684,10 @@ impl SessionLane {
             }
         }
         (f32::from(self.envelope) / f32::from(GATE_FRAMES), audio)
+    }
+
+    pub(crate) fn begin_block(&mut self) {
+        self.block = self.block.wrapping_add(1);
     }
 }
 

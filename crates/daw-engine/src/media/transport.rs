@@ -417,6 +417,15 @@ impl VoiceReader {
         self.reposition(position, direction, false);
     }
 
+    /// Begin a fresh, externally enveloped playback pass. Neither buffered
+    /// PCM nor a starvation fade from the last pass belongs in this one.
+    pub(crate) fn restart(&mut self, position: u64, direction: Direction) {
+        self.reposition(position, direction, false);
+        self.starving = false;
+        self.at_boundary = false;
+        self.output = Recovery::default();
+    }
+
     fn reposition(&mut self, position: u64, direction: Direction, smooth: bool) {
         self.generation = self.generation.wrapping_add(1);
         self.reversed = direction == Direction::Reverse;

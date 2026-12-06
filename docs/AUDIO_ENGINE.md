@@ -43,8 +43,8 @@ UI / control thread
   available for reuse until removal. Streamed handles offer checksummed blocking PCM reads and on-disk waveform
   peaks at 256 frames per bucket with fourfold mip levels. These APIs run off
   the audio callback.
-  Arrangement, Session, waveform drawing, recording and export still use the
-  existing application paths until the later integration stages.
+  The app uses this loader for Arrangement, Session, waveform overviews and
+  finalized takes. Offline export still materializes PCM.
 
 - Launch 24C adds one normal-priority disk reader and one SPSC ring per
   playback voice. Each ring covers two seconds of source frames plus segment
@@ -189,7 +189,7 @@ Launch 02B automates those parameters from the arrangement sequencer. A `PluginP
 
 Stage 03c compiles enabled CLAP/VST3 inserts into that same Arrangement graph with fresh isolated worker processes. Before compilation the UI captures the running instances' current opaque state; each fresh worker restores the matching saved class/state. Unlike the callback, an offline bridge waits for each 128-frame response with a five-second deadline. Node latency remains the sum of every 512-frame bridge and plug-in-reported latency, so normal graph PDC aligns parallel audio and sidechain routes. The WAV writer renders and discards the longest latency path, then writes the song plus the longest summed finite track-to-group tail. CLAP tail length comes from `clap.tail`; VST3 uses its host report. Infinite tails, activation/state errors and any offline fallback fail the export and delete its partial file. The realtime callback keeps the lock-free behavior and release allocation guards it had before this stage.
 
-## Arrangement disk streaming
+## Arrangement, Session and take streaming
 
 The app loads audio through `MediaLoader`. Sources at or above the 30-second
 threshold use a validated session-rate PCM cache on disk. Imported waveform
@@ -205,10 +205,21 @@ resident clip position and gain calculations. A live graph replacement carries
 any changed loop bracket together with its prepared windows. Unchanged lanes
 adopt their running source and retire through the existing graph return queue.
 
-Session playback and offline export materialize the validated PCM off the
-callback. The cache keeps a weak reference to this fallback so overlapping
-graphs share it while active. Album-length Session streaming, disk-backed
-offline rendering and project-wide PCM accounting are separate work.
+The Session compiler uses the same worker and gives each long slot a prepared
+voice. A queued launch publishes the upcoming source position for read-ahead.
+Launch, relaunch and cycle wrap start a fresh read generation. Existing clip
+edge fades and lane ramps govern those transitions. Unchanged Session lanes
+adopt their running voices during engine graph replacement. App-side Session
+structural edits still use the existing restart workflow.
+
+A WAV take is promoted from its exclusive partial path after its writer drains
+and finalizes the header. Publication rejects a destination collision. Studio
+validates the prepared asset's frame count against the writer result before
+adding the clip. Long takes use the disk cache and short takes stay resident.
+Reopen uses the same content-keyed cache. Initial take preparation runs on the
+control thread and can delay completion of a long take. Offline export keeps
+its bounded resident fallback. Disk-backed export and project-wide PCM
+accounting are separate work.
 
 ## Loop seam (maturity 2, second stage)
 

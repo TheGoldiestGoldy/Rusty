@@ -1,5 +1,10 @@
 # Changelog
 
+## 6 December 2026: Session and recording disk streaming (brief 060)
+
+- Long Session slots launch, loop, switch and stop from the shared disk media cache. The existing quantization and gain ramps apply to resident and streamed slots.
+- Finalized long WAV takes use the same media cache for playback and reopen. A competing writer cannot overwrite an existing final WAV or claim another take’s partial file.
+
 ## 5 December 2026: Arrangement disk streaming (brief 050)
 
 - Long Arrangement imports play from a session-rate disk cache with read-ahead for edited clips and loops. Set `RUSTIE_STREAMING=0` before launch to keep the resident playback path.

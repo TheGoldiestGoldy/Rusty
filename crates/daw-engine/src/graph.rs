@@ -398,7 +398,7 @@ fn read_clip_frame(
 }
 
 #[inline]
-fn clip_source_position(
+pub(crate) fn clip_source_position(
     source_frames: u64,
     source_offset: u64,
     relative: u64,
@@ -444,7 +444,7 @@ pub struct MidiVoice(Voice);
 
 /// All operations are scalar and realtime-safe. A linear envelope decays
 /// before each clip boundary, avoiding abrupt jumps when editing vocals.
-fn envelope_gain(
+pub(crate) fn envelope_gain(
     gain: f32,
     cursor: u64,
     duration: u64,
@@ -1779,7 +1779,7 @@ impl AudioGraph {
             {
                 std::mem::swap(&mut self.nodes[index].source, &mut old.nodes[from].source);
                 if let (Some(lane), Some(old_lane)) =
-                    (&mut self.nodes[index].session, &old.nodes[from].session)
+                    (&mut self.nodes[index].session, &mut old.nodes[from].session)
                 {
                     lane.take_state_from(old_lane);
                 }
@@ -1830,6 +1830,7 @@ impl AudioGraph {
             let node = &mut self.nodes[index];
             let (gate, lane_audio) = if let Some(session) = &mut node.session {
                 if with_audio {
+                    session.begin_block();
                     session.advance(
                         project_frame,
                         self.sample_rate,
@@ -1977,6 +1978,9 @@ impl BlockJob {
             let flags = *self.curve_flags.add(index);
             node.effects.begin_block_at(self.start);
             node.source.begin_block();
+            if let Some(session) = &mut node.session {
+                session.begin_block();
+            }
             for i in 0..self.len {
                 let project_frame = self.start + i as u64;
                 // Pull inputs in the order the frame path pushes them.

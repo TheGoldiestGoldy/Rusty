@@ -195,7 +195,7 @@ pub struct Studio {
     autosave_job: Option<AutosaveJob>,
     media: HashMap<PathBuf, PreparedAudio>,
     media_loader: MediaLoader,
-    arrangement_transport: Option<(u32, MediaTransport)>,
+    media_transport: Option<(u32, MediaTransport)>,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
@@ -698,7 +698,7 @@ impl Studio {
             project,
             media: HashMap::new(),
             media_loader: Self::new_media_loader(),
-            arrangement_transport: None,
+            media_transport: None,
             media_other_rate: None,
             driver: None,
             parked_driver: None,
@@ -1008,10 +1008,18 @@ impl Studio {
         Ok(())
     }
 
-    // Recording retains its existing resident finalization in this slice.
-    fn decode_recorded_take(&mut self, path: &Path) -> Result<(), String> {
-        let mut loader = MediaLoader::new(PathBuf::new(), false);
-        let prepared = Self::prepare_audio_file(&mut loader, path, self.sample_rate)?;
+    /// Prepare a freshly finalized take before adding its clip. Reopen the
+    /// path even if it already has a cache entry, and verify the writer's
+    /// frame count before publishing the replacement asset to the project.
+    fn prepare_recorded_take(&mut self, path: &Path, frames: u64) -> Result<(), String> {
+        let prepared = Self::prepare_audio_file(&mut self.media_loader, path, self.sample_rate)?;
+        if prepared.frames() != frames {
+            return Err(format!(
+                "Finalized take has {} frames, expected {frames}: {}",
+                prepared.frames(),
+                path.display()
+            ));
+        }
         self.media.insert(path.to_path_buf(), prepared);
         Ok(())
     }
@@ -1404,14 +1412,14 @@ impl Studio {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let stream_arrangement = !session && plugin_mode == PluginGraphMode::Realtime;
+        let stream_live = plugin_mode == PluginGraphMode::Realtime;
         let mut resident_pcm = HashMap::new();
         let mut needs_transport = false;
         for path in paths {
             self.decode_cached(&path)?;
             let prepared = &self.media[&path];
             if matches!(prepared.asset.as_ref(), AudioAsset::Streamed(_)) {
-                if stream_arrangement {
+                if stream_live {
                     needs_transport = true;
                 } else if let std::collections::hash_map::Entry::Vacant(entry) =
                     resident_pcm.entry(path)
@@ -1421,15 +1429,11 @@ impl Studio {
             }
         }
         if needs_transport
-            && self.arrangement_transport.as_ref().map(|(rate, _)| *rate) != Some(self.sample_rate)
+            && self.media_transport.as_ref().map(|(rate, _)| *rate) != Some(self.sample_rate)
         {
-            self.arrangement_transport =
-                Some((self.sample_rate, MediaTransport::new(self.sample_rate)));
+            self.media_transport = Some((self.sample_rate, MediaTransport::new(self.sample_rate)));
         }
-        let arrangement_transport = self
-            .arrangement_transport
-            .as_ref()
-            .map(|(_, worker)| worker);
+        let media_transport = self.media_transport.as_ref().map(|(_, worker)| worker);
         let loop_start = self
             .project
             .arrangement_loop
@@ -1932,9 +1936,9 @@ impl Studio {
                                         placement.resident(Arc::clone(&asset.frames)),
                                     )
                                 }
-                                AudioAsset::Streamed(asset) if stream_arrangement => {
-                                    let transport = arrangement_transport
-                                        .ok_or("Arrangement media reader is unavailable")?;
+                                AudioAsset::Streamed(asset) if stream_live => {
+                                    let transport = media_transport
+                                        .ok_or("Audio media reader is unavailable")?;
                                     let voice = daw_engine::StreamedLaneClip::new(
                                         placement,
                                         asset,
@@ -1990,7 +1994,9 @@ impl Studio {
                             return Err(format!("Audio not cached: {}", audio.source.display()));
                         };
                         let loop_frames = self.tick_to_frame(clip.duration.ticks()).max(1);
-                        let source = Source::LoopedSamples {
+                        let placement = daw_engine::LaneClipPlacement {
+                            start_frame: self.playhead_frame,
+                            end_frame: self.playhead_frame.saturating_add(loop_frames),
                             source_offset_frames: audio.source_offset_frames,
                             gain: audio.gain,
                             fade_in_frames: (audio.fade_in_ms as u64 * self.sample_rate as u64
@@ -1999,19 +2005,37 @@ impl Studio {
                             fade_out_frames: (audio.fade_out_ms as u64 * self.sample_rate as u64
                                 / 1000)
                                 .max(32.min(loop_frames / 2)),
-                            frames: match prepared.asset.as_ref() {
-                                AudioAsset::Resident(asset) => Arc::clone(&asset.frames),
-                                AudioAsset::Streamed(_) => Arc::clone(&resident_pcm[&audio.source]),
-                            },
-                            start_frame: self.playhead_frame,
-                            loop_frames,
                             play: daw_engine::ClipPlayback::new(
                                 audio.reversed,
                                 audio.playback_rate(),
                             ),
                         };
-                        voices
-                            .push(daw_engine::session::SessionVoice::new(clip).with_audio(source));
+                        let voice = daw_engine::session::SessionVoice::new(clip);
+                        let voice = match prepared.asset.as_ref() {
+                            AudioAsset::Streamed(asset) if stream_live => voice
+                                .with_streamed_audio(
+                                    asset,
+                                    media_transport.ok_or("Audio media reader is unavailable")?,
+                                    placement,
+                                )
+                                .map_err(|error| format!("{}: {error}", audio.source.display()))?,
+                            asset => voice.with_audio(Source::LoopedSamples {
+                                frames: match asset {
+                                    AudioAsset::Resident(asset) => Arc::clone(&asset.frames),
+                                    AudioAsset::Streamed(_) => {
+                                        Arc::clone(&resident_pcm[&audio.source])
+                                    }
+                                },
+                                start_frame: placement.start_frame,
+                                loop_frames,
+                                source_offset_frames: placement.source_offset_frames,
+                                gain: placement.gain,
+                                fade_in_frames: placement.fade_in_frames,
+                                fade_out_frames: placement.fade_out_frames,
+                                play: placement.play,
+                            }),
+                        };
+                        voices.push(voice);
                     }
                     let id = Self::track_audio_node(track.id)?;
                     let mut spec = NodeSpec::audio(id, Source::Silence);

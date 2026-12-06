@@ -124,7 +124,7 @@ mod arrangement_streaming_tests {
     }
 
     #[test]
-    fn streamed_import_keeps_session_state_identity_and_resident_export_available() {
+    fn streamed_session_compiles_without_resident_pcm_and_keeps_state_identity() {
         let fixture = Fixture::new(12_000);
         let mut studio = fixture.studio(true, View::Session);
         let path = fixture.0.join("reference.wav");
@@ -135,10 +135,8 @@ mod arrangement_streaming_tests {
             node == Studio::track_audio_node(studio.project.tracks[0].id).unwrap()
         }));
         let prepared = &studio.media[&path];
-        let backing = prepared.resident_pcm.borrow().clone().unwrap();
-        assert!(backing.upgrade().is_some());
-        drop((first, second));
-        assert!(backing.upgrade().is_none());
+        assert!(prepared.resident_pcm.borrow().is_none());
+        assert!(studio.media_transport.is_some());
 
         // The same cache works for the normal offline Arrangement compiler.
         let mut studio = fixture.studio(true, View::Arrangement);
@@ -146,7 +144,70 @@ mod arrangement_streaming_tests {
             .compiled_graph_with_plugins(PluginGraphMode::Offline, false)
             .unwrap();
         assert_ne!(offline.render_frame(0), StereoFrame::ZERO);
-        assert!(studio.arrangement_transport.is_none());
+        assert!(studio.media_transport.is_none());
+    }
+
+    #[test]
+    fn long_session_slots_match_resident_across_launch_swap_stop_and_relaunch() {
+        use daw_engine::session::{SessionLaunch, TrackLaunch};
+
+        let fixture = Fixture::new(31 * u64::from(RATE));
+        let path = fixture.0.join("reference.wav");
+        let mut streamed = fixture.import_with(MediaLoader::new(fixture.0.join("cache"), true), View::Session);
+        let mut resident = fixture.import_with(MediaLoader::new(PathBuf::new(), false), View::Session);
+        for studio in [&mut streamed, &mut resident] {
+            studio.project.metronome_enabled = false;
+            let scene = studio.project.session.as_ref().unwrap().scenes[1];
+            let track = studio.project.tracks[0].id;
+            studio.import_audio_cell(track, Some(scene), path.clone());
+            let second = studio.project.tracks[0].session_slots.get_mut(&scene).unwrap();
+            second.duration = MusicalTime::from_ticks(8 * PPQ);
+            let ClipKind::Audio(audio) = &mut second.kind else { panic!("expected audio slot") };
+            audio.source_offset_frames = 190_003;
+            audio.reversed = true;
+            audio.pitch_semitones = 7.0;
+        }
+        let mut slot_ids = streamed.project.tracks[0].session_slots.values().map(|clip| clip.id);
+        let first = slot_ids.next().unwrap();
+        let second = slot_ids.next().unwrap();
+        assert!(matches!(streamed.media[&path].asset.as_ref(), AudioAsset::Streamed(_)));
+        let (mut streamed_control, mut streamed_engine) = daw_engine::create_engine(streamed.compiled_graph().unwrap());
+        let (mut resident_control, mut resident_engine) = daw_engine::create_engine(resident.compiled_graph().unwrap());
+        assert!(streamed.media[&path].resident_pcm.borrow().is_none());
+        for control in [&mut streamed_control, &mut resident_control] {
+            control.immediate(EngineCommand::Play).unwrap();
+        }
+        let launch = |target, controls: [&mut daw_engine::Controller; 2]| {
+            for control in controls {
+                let mut launch = SessionLaunch::new(1);
+                launch.tracks[0] = target;
+                control.launch_session(launch).unwrap();
+            }
+        };
+        let mut compare = |blocks, is_silent| {
+            let mut a = [0.0_f32; 512];
+            let mut b = a;
+            for block in 0..blocks {
+                streamed_engine.process_interleaved(&mut a, 2);
+                resident_engine.process_interleaved(&mut b, 2);
+                assert!(a.iter().zip(b).all(|(got, expected)| (got - expected).abs() <= 2e-7),
+                    "resident and streamed Session PCM diverged at block {block}");
+                if blocks > 32 { std::thread::sleep(Duration::from_millis(1)); }
+            }
+            assert_eq!(a.iter().all(|sample| *sample == 0.0), is_silent);
+        };
+        launch(TrackLaunch::Clip(first), [&mut streamed_control, &mut resident_control]);
+        // Continue beyond the prepared two-second head into the real reader ring.
+        compare(400, false);
+        assert!(streamed_control.replace_graph_live(streamed.compiled_graph().unwrap(), 1).is_ok());
+        compare(8, false);
+        assert_eq!(streamed_control.collect_retired(), 1);
+        launch(TrackLaunch::Clip(second), [&mut streamed_control, &mut resident_control]);
+        compare(8, false);
+        launch(TrackLaunch::Stop, [&mut streamed_control, &mut resident_control]);
+        compare(8, true);
+        launch(TrackLaunch::Clip(first), [&mut streamed_control, &mut resident_control]);
+        compare(8, false);
     }
 
     #[test]
@@ -163,7 +224,7 @@ mod arrangement_streaming_tests {
         assert!(matches!(asset.as_ref(), AudioAsset::Streamed(_)));
         assert_eq!(asset.frame_count(), frames);
         let mut a = streamed.compiled_graph().unwrap();
-        let reader = &streamed.arrangement_transport.as_ref().unwrap().1;
+        let reader = &streamed.media_transport.as_ref().unwrap().1;
         let retained = asset.retained_pcm_bytes().unwrap();
         let ring = reader.ring_storage_bytes();
         let candidate = streamed.media_loader.largest_candidate_pcm();
