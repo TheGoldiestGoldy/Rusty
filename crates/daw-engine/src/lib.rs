@@ -50,7 +50,8 @@ pub use engine::{
 };
 pub use graph::{
     AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, LaneClipPlacement,
-    LaneClipSource, MAX_BLOCK, NodeKind, NodeSpec, Route, Source, StereoFrame, StreamedLaneClip,
+    LaneClipSource, MAX_BLOCK, NodeKind, NodeSpec, OfflineLaneClip, Route, Source, StereoFrame,
+    StreamedLaneClip,
 };
 pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{
@@ -73,7 +74,7 @@ pub use native::{
     MAX_NATIVE_PARAMS, NativeCredit, NativeKind, NativePage, NativeParamHandle, NativeParamSpec,
     NativeParamStore, NativePreset, build_native_instrument,
 };
-pub use offline::{OFFLINE_BLOCK, render_offline};
+pub use offline::{OFFLINE_BLOCK, OfflineRenderError, render_offline, render_offline_checked};
 pub use params::EffectParams;
 pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
 pub use sequencer::ArrangementSequencer;

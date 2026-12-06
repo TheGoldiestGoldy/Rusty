@@ -40,7 +40,7 @@ impl LaneClipPlacement {
         self.end_frame.saturating_sub(self.start_frame)
     }
 
-    fn source_position(self, frames: u64, position: u64) -> Option<f64> {
+    pub(super) fn source_position(self, frames: u64, position: u64) -> Option<f64> {
         let relative = position.checked_sub(self.start_frame)?;
         if relative >= self.length() {
             return None;
@@ -54,7 +54,7 @@ impl LaneClipPlacement {
         )
     }
 
-    fn apply_envelope(self, pcm: StereoFrame, position: u64) -> StereoFrame {
+    pub(super) fn apply_envelope(self, pcm: StereoFrame, position: u64) -> StereoFrame {
         pcm.scaled(envelope_gain(
             self.gain,
             position - self.start_frame,

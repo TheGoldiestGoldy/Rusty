@@ -191,6 +191,22 @@ Launch 02B automates those parameters from the arrangement sequencer. A `PluginP
 
 Stage 03c compiles enabled CLAP/VST3 inserts into that same Arrangement graph with fresh isolated worker processes. Before compilation the UI captures the running instances' current opaque state; each fresh worker restores the matching saved class/state. Unlike the callback, an offline bridge waits for each 128-frame response with a five-second deadline. Node latency remains the sum of every 512-frame bridge and plug-in-reported latency, so normal graph PDC aligns parallel audio and sidechain routes. The WAV writer renders and discards the longest latency path, then writes the song plus the longest summed finite track-to-group tail. CLAP tail length comes from `clap.tail`; VST3 uses its host report. Infinite tails, activation/state errors and any offline fallback fail the export and delete its partial file. The realtime callback keeps the lock-free behavior and release allocation guards it had before this stage.
 
+Offline Arrangement WAV export reads long clips from their checked disk
+backing through `render_offline_checked`. Each clip keeps two bounded PCM
+windows and one reader scratch block. The second window covers distant
+loop-seam look-back without displacing the current playback window. Reverse,
+varispeed, trim, fades and clip overlap share the resident sample coordinates
+and envelope. Source read errors stop the WAV export and remove the failed
+output. Device startup and graph-swap entry points reject graphs containing
+blocking sources. Export still renders the full Arrangement independently
+of the live transport's current playhead and loop toggle.
+
+Changes to warp timing or sampling must re-run the streamed/resident WAV
+comparison on modified clips at several speeds, seek and loop-seam parity,
+the 20-minute PCM accounting fixture, the paced 32-track test, and the release
+allocation guard. A software pace test reports disk misses and scheduler gaps
+independently. Physical XRUN and acoustic timing remain device measurements.
+
 ## Arrangement, Session and take streaming
 
 The app loads audio through `MediaLoader`. Sources at or above the 30-second

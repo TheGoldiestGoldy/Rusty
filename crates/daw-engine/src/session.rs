@@ -313,6 +313,12 @@ pub struct SessionLane {
 pub const GATE_FRAMES: u8 = 128;
 
 impl SessionLane {
+    pub(crate) fn has_blocking_media(&self) -> bool {
+        self.voices.iter().any(|voice| {
+            matches!(&voice.audio, Some(SessionAudio::Resident(source)) if source.has_blocking_media())
+        })
+    }
+
     /// `active` names the clip already playing (by id) and the frame it
     /// started from; used when a graph is rebuilt during a performance.
     pub fn new(

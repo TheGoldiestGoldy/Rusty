@@ -68,9 +68,8 @@ impl PreparedAudio {
         self.asset.frame_count()
     }
 
-    /// Existing Session playback and offline editing still request resident
-    /// PCM. Read from the same validated asset without pinning a full copy in
-    /// the Arrangement cache.
+    /// Resident-only editing consumers can read from the validated asset
+    /// without pinning a full copy in the Arrangement cache.
     fn resident_frames(&self) -> Result<Arc<[StereoFrame]>, String> {
         match self.asset.as_ref() {
             AudioAsset::Resident(asset) => Ok(Arc::clone(&asset.frames)),
@@ -1381,10 +1380,11 @@ impl Studio {
             })
             .collect::<Vec<_>>();
         let stream_live = plugin_mode == PluginGraphMode::Realtime;
+        let stream_offline = plugin_mode == PluginGraphMode::Offline && !session;
         let mut resident_pcm = HashMap::new();
         for path in paths {
             self.decode_cached(&path)?;
-            if !stream_live {
+            if !stream_live && !stream_offline {
                 let prepared = &self.media[&path];
                 if matches!(prepared.asset.as_ref(), AudioAsset::Streamed(_))
                     && let std::collections::hash_map::Entry::Vacant(entry) =
@@ -1914,6 +1914,17 @@ impl Studio {
                                         .remove(&clip.id)
                                         .ok_or("Missing prepared Arrangement voice")?;
                                     daw_engine::LaneClipSource::Streamed(Box::new(voice))
+                                }
+                                AudioAsset::Streamed(asset) if stream_offline => {
+                                    let source = daw_engine::OfflineLaneClip::new(
+                                        placement,
+                                        asset,
+                                        audio.source.clone(),
+                                    )
+                                    .map_err(|error| {
+                                        format!("{}: {error}", audio.source.display())
+                                    })?;
+                                    daw_engine::LaneClipSource::Offline(Box::new(source))
                                 }
                                 AudioAsset::Streamed(_) => daw_engine::LaneClipSource::Resident(
                                     placement.resident(Arc::clone(&resident_pcm[&audio.source])),

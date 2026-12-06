@@ -12,7 +12,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod offline_clip;
 mod streamed_clip;
+pub use offline_clip::OfflineLaneClip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
 
 // A track may need clip and monitor nodes, an insert bus, and a tap
@@ -208,6 +210,7 @@ impl LaneClip {
 pub enum LaneClipSource {
     Resident(LaneClip),
     Streamed(Box<StreamedLaneClip>),
+    Offline(Box<OfflineLaneClip>),
 }
 
 impl LaneClipSource {
@@ -223,6 +226,7 @@ impl LaneClipSource {
                 play: clip.play,
             },
             Self::Streamed(clip) => clip.placement,
+            Self::Offline(clip) => clip.placement,
         }
     }
 
@@ -230,13 +234,15 @@ impl LaneClipSource {
         match self {
             Self::Resident(clip) => clip.sample(position),
             Self::Streamed(clip) => clip.sample(position, block, wrapped),
+            Self::Offline(clip) => clip.sample(position, false),
         }
     }
 
-    fn seam_sample(&self, position: u64) -> StereoFrame {
+    fn seam_sample(&mut self, position: u64) -> StereoFrame {
         match self {
             Self::Resident(clip) => clip.sample(position),
             Self::Streamed(clip) => clip.seam_sample(position),
+            Self::Offline(clip) => clip.sample(position, true),
         }
     }
 }
@@ -323,7 +329,7 @@ impl ClipLane {
 
     /// Lane output at `position` without moving the cursor (for the seam's
     /// look-back). Walks back from the last clip starting at or before it.
-    fn sample_at(&self, position: u64) -> StereoFrame {
+    fn sample_at(&mut self, position: u64) -> StereoFrame {
         let mut out = StereoFrame::ZERO;
         let started = self
             .clips
@@ -332,7 +338,7 @@ impl ClipLane {
             if self.max_end[index] <= position {
                 break;
             }
-            let clip = &self.clips[index];
+            let clip = &mut self.clips[index];
             if position < clip.placement().end_frame {
                 out.add(clip.seam_sample(position));
             }
@@ -502,6 +508,23 @@ pub(crate) fn metronome_click(
 }
 
 impl Source {
+    fn offline_lane_clips(&self) -> impl Iterator<Item = &OfflineLaneClip> {
+        match self {
+            Self::ClipLane(lane) => Some(lane.clips.iter()),
+            _ => None,
+        }
+        .into_iter()
+        .flatten()
+        .filter_map(|clip| match clip {
+            LaneClipSource::Offline(clip) => Some(clip.as_ref()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn has_blocking_media(&self) -> bool {
+        self.offline_lane_clips().next().is_some()
+    }
+
     /// One node's worth of Arrangement clips (see [`ClipLane`]).
     pub fn clip_lane(clips: Vec<LaneClip>) -> Self {
         Self::prepared_clip_lane(clips.into_iter().map(LaneClipSource::Resident).collect())
@@ -878,6 +901,10 @@ impl Source {
                             clip.asset_id.hash(h);
                             clip.loop_start.hash(h);
                         }
+                        LaneClipSource::Offline(clip) => {
+                            2_u8.hash(h);
+                            clip.asset_id.hash(h);
+                        }
                     }
                     let clip = clip.placement();
                     clip.start_frame.hash(h);
@@ -1013,6 +1040,8 @@ pub enum GraphError {
     RoutingCycle,
     ExcessiveLatency,
     NonFiniteParameter,
+    /// An offline-only clip source in a Session lane.
+    BlockingSessionMedia(u32),
     /// Sidechain to or from an unknown node, a self-key, or a bad slot.
     InvalidSidechain,
 }
@@ -1138,6 +1167,7 @@ impl Edge {
 }
 
 pub struct AudioGraph {
+    has_blocking_media: bool,
     sample_rate: u32,
     media_underruns: Option<Arc<AtomicU64>>,
     nodes: Vec<NodeSpec>,
@@ -1212,6 +1242,32 @@ pub struct AudioGraph {
 }
 
 impl AudioGraph {
+    /// Allocated PCM windows and reader scratch for checked offline media.
+    /// Excludes prepared asset heads, effects and output buffers.
+    pub fn offline_media_scratch_bytes(&self) -> usize {
+        self.offline_media_sources()
+            .map(OfflineLaneClip::scratch_bytes)
+            .sum()
+    }
+
+    pub(crate) fn has_blocking_media(&self) -> bool {
+        self.has_blocking_media
+    }
+
+    pub(crate) fn media_read_error(&self) -> Option<&std::io::Error> {
+        if !self.has_blocking_media {
+            return None;
+        }
+        self.offline_media_sources()
+            .find_map(OfflineLaneClip::error)
+    }
+
+    fn offline_media_sources(&self) -> impl Iterator<Item = &OfflineLaneClip> {
+        self.nodes
+            .iter()
+            .flat_map(|node| node.source.offline_lane_clips())
+    }
+
     /// Bind the reader's episode counter before handing the graph to playback.
     pub fn set_media_underruns(&mut self, counter: Arc<AtomicU64>) {
         self.media_underruns = Some(counter);
@@ -1596,8 +1652,8 @@ impl AudioGraph {
     /// Render `out.len()` (at most [`MAX_BLOCK`]) consecutive frames starting
     /// at `project_frame`, node by node: each node runs its whole block before
     /// the next, keeping its DSP state hot in cache. Bit-identical to calling
-    /// [`Self::render_frame`] once per frame. Realtime-safe: buffers are sized
-    /// at build time.
+    /// [`Self::render_frame`] once per frame. Realtime graphs use buffers
+    /// sized at build time. Offline clip sources can read files here.
     pub fn render_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
         self.render_block_scoped(project_frame, out, true);
     }
@@ -2170,6 +2226,13 @@ impl GraphBuilder {
 
     pub fn build(mut self) -> Result<AudioGraph, GraphError> {
         for node in &mut self.nodes {
+            if node
+                .session
+                .as_ref()
+                .is_some_and(crate::session::SessionLane::has_blocking_media)
+            {
+                return Err(GraphError::BlockingSessionMedia(node.id));
+            }
             if node.state_key == 0 {
                 node.state_key = node.source.derived_state_key();
             }
@@ -2431,7 +2494,12 @@ impl GraphBuilder {
         for &node in &order {
             levels[depth[node]].push(node);
         }
+        let has_blocking_media = self
+            .nodes
+            .iter()
+            .any(|node| node.source.has_blocking_media());
         Ok(AudioGraph {
+            has_blocking_media,
             media_underruns: None,
             sample_rate: self.sample_rate,
             scratch: vec![StereoFrame::ZERO; count],
