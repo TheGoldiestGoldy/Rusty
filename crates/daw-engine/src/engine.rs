@@ -484,6 +484,9 @@ impl Controller {
     /// new PulseAudio stream costs up to ~2 s before the server starts pulling
     /// audio, so playback restarts reuse the open stream through this path.
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
+        if graph.has_blocking_media() {
+            return Err(Box::new(graph));
+        }
         self.collect_retired();
         let keys = graph.node_keys();
         self.graphs
@@ -509,6 +512,9 @@ impl Controller {
         mut graph: AudioGraph,
         revision: u64,
     ) -> Result<(), Box<AudioGraph>> {
+        if graph.has_blocking_media() {
+            return Err(Box::new(graph));
+        }
         self.collect_retired();
         graph.live_swap = Some(revision);
         graph.set_previous(&self.last_nodes);
@@ -652,6 +658,14 @@ pub struct RenderEngine {
 pub const LOOP_SEAM_MS: u64 = 5;
 
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
+    assert!(
+        !graph.has_blocking_media(),
+        "blocking media requires the offline renderer"
+    );
+    create_render_engine(graph)
+}
+
+pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     let loop_seam_frames = u64::from(graph.sample_rate()) * LOOP_SEAM_MS / 1000;
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);

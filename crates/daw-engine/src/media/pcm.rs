@@ -186,6 +186,10 @@ impl BlockingReader {
         }
     }
 
+    pub(crate) fn scratch_bytes(&self) -> usize {
+        self.scratch.len()
+    }
+
     /// Return the number of frames available from `start`. Normal EOF yields
     /// a short count and leaves the rest of the output untouched. Discard
     /// output from a failed read.
