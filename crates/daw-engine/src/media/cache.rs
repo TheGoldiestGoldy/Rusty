@@ -16,7 +16,7 @@ use crate::audio_file::{AudioLoadError, MAX_FRAMES, decode_open_file_to_chunks, 
 use crate::graph::{Source, StereoFrame};
 
 use super::pcm::{BlockingReader, CheckedPcm, FRAME_BYTES, FileVersion, decode_frame};
-use super::{AssetId, PeakFile, ResidentAsset, peaks};
+use super::{AssetId, FinalizedRecording, PeakFile, ResidentAsset, peaks};
 
 const HEAD_SECONDS: u64 = 2;
 const RESIDENT_SECONDS: u32 = 30;
@@ -60,7 +60,7 @@ pub struct StreamedAsset {
     pub id: AssetId,
     frames: u64,
     pcm: Arc<CheckedPcm>,
-    publication: CacheVersions,
+    publication: Option<CacheVersions>,
     head: Arc<SampleWindow>,
     peaks: PeakFile,
 }
@@ -107,7 +107,7 @@ impl StreamedAsset {
         frames: u64,
         pcm: CheckedPcm,
         peaks: PeakFile,
-        publication: CacheVersions,
+        publication: Option<CacheVersions>,
     ) -> io::Result<Self> {
         let pcm = Arc::new(pcm);
         let prepared = PreparedWindows::for_asset(id)?;
@@ -312,6 +312,27 @@ impl MediaLoader {
         self.largest_candidate_pcm
     }
 
+    /// Play a completed session-rate float WAV from its writer-owned file.
+    /// Other modes keep the usual loader and whole-file cache identity.
+    pub fn load_recording(
+        &mut self,
+        path: &Path,
+        sample_rate: u32,
+        take: FinalizedRecording,
+    ) -> Result<Arc<AudioAsset>, AudioLoadError> {
+        let frames = take.frames();
+        let threshold = u64::from(sample_rate) * u64::from(self.resident_seconds);
+        if self.streaming && take.rate() == sample_rate && frames >= threshold && frames > 0 {
+            let (id, pcm, peaks) = take.readers(path)?;
+            let asset = StreamedAsset::new(id, frames, pcm, peaks, None)?;
+            return Ok(Arc::new(AudioAsset::Streamed(Arc::new(asset))));
+        }
+        take.verify_path(path)?;
+        let asset = self.load(path, sample_rate)?;
+        take.verify_path(path)?;
+        Ok(asset)
+    }
+
     pub fn load(
         &mut self,
         path: &Path,
@@ -324,7 +345,7 @@ impl MediaLoader {
                 AudioAsset::Resident(_) => true,
                 AudioAsset::Streamed(stream) => CachePaths::new(&self.cache_dir, source.id)
                     .versions()
-                    .is_ok_and(|current| current == stream.publication),
+                    .is_ok_and(|current| stream.publication.as_ref() == Some(&current)),
             };
             if reusable {
                 return Ok(asset);
@@ -586,7 +607,7 @@ impl CachePaths {
         if self.versions()? != publication {
             return Err(invalid_cache("media cache changed during validation"));
         }
-        StreamedAsset::new(id, frames, pcm, peaks, publication).map(Some)
+        StreamedAsset::new(id, frames, pcm, peaks, Some(publication)).map(Some)
     }
 }
 
@@ -679,7 +700,7 @@ impl CacheWriter {
             frames,
             CheckedPcm::new(pcm_file, checksum_file, frames)?,
             peak_file,
-            files.versions()?,
+            Some(files.versions()?),
         )
     }
 }

@@ -12,7 +12,7 @@ use crate::graph::StereoFrame;
 use super::cache::{IO_BYTES, invalid_cache, pcm_bytes};
 
 pub(super) const FRAME_BYTES: usize = 8;
-const BLOCK_FRAMES: u64 = (IO_BYTES / FRAME_BYTES) as u64;
+pub(super) const BLOCK_FRAMES: u64 = (IO_BYTES / FRAME_BYTES) as u64;
 const CHECKSUM_BYTES: u64 = 32;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -52,9 +52,17 @@ impl FileVersion {
 #[derive(Debug)]
 pub(super) struct CheckedPcm {
     pcm: File,
-    checksums: File,
+    checksums: Checksums,
     frames: u64,
-    version: (FileVersion, FileVersion),
+    offset: u64,
+    stride: usize,
+    version: FileVersion,
+}
+
+#[derive(Debug)]
+enum Checksums {
+    Cache(File, FileVersion),
+    Take(Box<[[u8; 32]]>),
 }
 
 impl CheckedPcm {
@@ -68,29 +76,61 @@ impl CheckedPcm {
         }
         Ok(Self {
             pcm,
-            checksums,
+            checksums: Checksums::Cache(checksums, integrity),
             frames,
+            offset: 0,
+            stride: FRAME_BYTES,
+            version: data,
+        })
+    }
+
+    pub(super) fn take(
+        pcm: File,
+        offset: u64,
+        frames: u64,
+        channels: u16,
+        checksums: Box<[[u8; 32]]>,
+    ) -> io::Result<Self> {
+        let version = FileVersion::from(pcm.metadata()?);
+        let stride = usize::from(channels) * size_of::<f32>();
+        if !matches!(channels, 1 | 2)
+            || frames
+                .checked_mul(stride as u64)
+                .and_then(|bytes| offset.checked_add(bytes))
+                != Some(version.len)
+            || checksums.len() as u64 != frames.div_ceil(BLOCK_FRAMES)
+        {
+            return Err(invalid_cache(
+                "invalid finalized WAV extent or checksum count",
+            ));
+        }
+        Ok(Self {
+            pcm,
+            checksums: Checksums::Take(checksums),
+            frames,
+            offset,
+            stride,
             version,
         })
     }
 
     pub(super) fn verify_version(&self) -> io::Result<()> {
-        let current: (FileVersion, FileVersion) = (
-            self.pcm.metadata()?.into(),
-            self.checksums.metadata()?.into(),
-        );
-        if self.version.0.len != current.0.len || self.version.1.len != current.1.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "media cache payload length changed",
-            ));
+        fn verify(file: &File, version: FileVersion) -> io::Result<()> {
+            let current = FileVersion::from(file.metadata()?);
+            if version.len != current.len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "media PCM payload length changed",
+                ));
+            }
+            if !version.same_open_contents(current) {
+                return Err(invalid_cache("media PCM payload changed after validation"));
+            }
+            Ok(())
         }
-        if !self.version.0.same_open_contents(current.0)
-            || !self.version.1.same_open_contents(current.1)
-        {
-            return Err(invalid_cache(
-                "media cache payload changed after validation",
-            ));
+        verify(&self.pcm, self.version)?;
+        if let Checksums::Cache(file, version) = &self.checksums {
+            verify(file, *version)?;
         }
         Ok(())
     }
@@ -106,12 +146,19 @@ impl CheckedPcm {
 
     fn read_block(&self, block: u64, scratch: &mut [u8]) -> io::Result<()> {
         let start = block * BLOCK_FRAMES;
-        let size = (self.frames - start).min(BLOCK_FRAMES) as usize * FRAME_BYTES;
+        let size = (self.frames - start).min(BLOCK_FRAMES) as usize * self.stride;
         let data = &mut scratch[..size];
-        self.pcm.read_exact_at(data, pcm_bytes(start)?)?;
-        let mut expected = [0; CHECKSUM_BYTES as usize];
-        self.checksums
-            .read_exact_at(&mut expected, block * CHECKSUM_BYTES)?;
+        // The entire extent was validated at construction.
+        self.pcm
+            .read_exact_at(data, self.offset + start * self.stride as u64)?;
+        let expected = match &self.checksums {
+            Checksums::Cache(file, _) => {
+                let mut expected = [0; CHECKSUM_BYTES as usize];
+                file.read_exact_at(&mut expected, block * CHECKSUM_BYTES)?;
+                expected
+            }
+            Checksums::Take(values) => values[block as usize],
+        };
         let mut hash = Sha256::new();
         hash.update(data);
         if hash.finish() != expected {
@@ -161,13 +208,22 @@ impl BlockingReader {
                 self.load_block(block)?;
             }
             let batch = (count - written).min(BLOCK_FRAMES as usize - block_offset);
-            let bytes =
-                &self.scratch[block_offset * FRAME_BYTES..(block_offset + batch) * FRAME_BYTES];
+            let stride = self.pcm.stride;
+            let bytes = &self.scratch[block_offset * stride..(block_offset + batch) * stride];
             for (frame, encoded) in output[written..written + batch]
                 .iter_mut()
-                .zip(bytes.chunks_exact(FRAME_BYTES))
+                .zip(bytes.chunks_exact(stride))
             {
-                *frame = decode_frame(encoded);
+                *frame = if stride == FRAME_BYTES {
+                    decode_frame(encoded)
+                } else {
+                    let mono =
+                        f32::from_le_bytes(encoded.try_into().expect("four-byte mono frame"));
+                    StereoFrame {
+                        left: mono,
+                        right: mono,
+                    }
+                };
             }
             written += batch;
         }

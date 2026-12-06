@@ -43,8 +43,9 @@ UI / control thread
   available for reuse until removal. Streamed handles offer checksummed blocking PCM reads and on-disk waveform
   peaks at 256 frames per bucket with fourfold mip levels. These APIs run off
   the audio callback.
-  The app uses this loader for Arrangement, Session, waveform overviews and
-  finalized takes. Offline export still materializes PCM.
+  The app uses this loader for Arrangement, Session and waveform overviews.
+  Finalized session-rate WAVs also support direct playback. Offline export
+  still materializes PCM.
 
 - Launch 24C adds one normal-priority disk reader and one SPSC ring per
   playback voice. Each ring covers two seconds of source frames plus segment
@@ -213,12 +214,17 @@ adopt their running voices during engine graph replacement. App-side Session
 structural edits still use the existing restart workflow.
 
 A WAV take is promoted from its exclusive partial path after its writer drains
-and finalizes the header. Publication rejects a destination collision. Studio
-validates the prepared asset's frame count against the writer result before
-adding the clip. Long takes use the disk cache and short takes stay resident.
-Reopen uses the same content-keyed cache. Initial take preparation runs on the
-control thread and can delay completion of a long take. Offline export keeps
-its bounded resident fallback. Disk-backed export and project-wide PCM
+and finalizes the header. Publication rejects a destination collision. The
+writer indexes exact mono or stereo float blocks and base peaks during
+capture. Studio verifies the writer-owned descriptor against the published
+path and header before adding the clip. Long takes at the session rate serve
+PCM directly from that WAV, using the existing per-read version and block hash
+checks. The live identity binds the PCM blocks and format and is scoped to
+that backing. Short takes and the disabled streaming path stay resident.
+
+The first cold reopen converts the WAV in bounded chunks into the canonical
+whole-file SHA-256 cache. Later opens reuse the verified cache. Offline export
+keeps its bounded resident fallback. Disk-backed export and project-wide PCM
 accounting are separate work.
 
 ## Loop seam (maturity 2, second stage)

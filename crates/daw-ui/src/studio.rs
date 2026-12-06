@@ -29,7 +29,7 @@ use daw_engine::{
     effects::EffectRack,
     live_plugin::LivePluginControl,
     load_sound_font,
-    media::{AudioAsset, MediaLoader, MediaTransport, Peak},
+    media::{AudioAsset, FinalizedRecording, MediaLoader, MediaTransport, Peak},
     monitor::RecordingMonitor,
 };
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -959,6 +959,10 @@ impl Studio {
         let asset = loader
             .load(path, sample_rate)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::prepare_audio_asset(path, asset)
+    }
+
+    fn prepare_audio_asset(path: &Path, asset: Arc<AudioAsset>) -> Result<PreparedAudio, String> {
         let peaks = match asset.as_ref() {
             AudioAsset::Resident(asset) => {
                 let step = (asset.frames.len() / 1200).max(1);
@@ -1011,8 +1015,17 @@ impl Studio {
     /// Prepare a freshly finalized take before adding its clip. Reopen the
     /// path even if it already has a cache entry, and verify the writer's
     /// frame count before publishing the replacement asset to the project.
-    fn prepare_recorded_take(&mut self, path: &Path, frames: u64) -> Result<(), String> {
-        let prepared = Self::prepare_audio_file(&mut self.media_loader, path, self.sample_rate)?;
+    fn prepare_recorded_take(
+        &mut self,
+        path: &Path,
+        take: FinalizedRecording,
+    ) -> Result<(), String> {
+        let frames = take.frames();
+        let asset = self
+            .media_loader
+            .load_recording(path, self.sample_rate, take)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let prepared = Self::prepare_audio_asset(path, asset)?;
         if prepared.frames() != frames {
             return Err(format!(
                 "Finalized take has {} frames, expected {frames}: {}",
