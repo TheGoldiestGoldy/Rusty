@@ -9,11 +9,13 @@
 mod cache;
 mod pcm;
 mod peaks;
+mod recording;
 mod transport;
 
 pub use cache::{AudioAsset, MediaLoader, SampleWindow, StreamedAsset};
 pub use pcm::BlockingReader;
 pub use peaks::{Peak, PeakFile};
+pub use recording::{FinalizedRecording, RecordingIndex};
 pub use transport::{
     Direction, FillReport, FrameStatus, MediaTransport, SeamReader, SeamStatus, VoiceControl,
     VoiceProducer, VoiceReader,

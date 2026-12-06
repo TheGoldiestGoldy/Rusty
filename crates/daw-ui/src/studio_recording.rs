@@ -3,19 +3,20 @@
 // separate WAV worker without disk access, locks, or allocations.
 // All files are saved outside the application/repository under ~/Music.
 use daw_core::model::RecordInputChannels;
+use daw_engine::media::RecordingIndex;
 use daw_engine::track_capture::{TrackCapture, TrackCaptureStatus};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use futures::executor::block_on;
 use pulseaudio::protocol::{self as pulse, stream::StreamFlags};
-use std::os::unix::net::UnixStream;
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream};
 
 struct ActiveRecording {
     input_stream: Option<PinnedCaptureStream>,
     tap: Option<Arc<TrackCaptureStatus>>,
     timing: Option<RecordingPlan>,
     stop: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<Result<u64, String>>>,
+    worker: Option<std::thread::JoinHandle<Result<FinalizedRecording, String>>>,
     dropped: Arc<AtomicU64>,
     path: PathBuf,
     track_id: u64,
@@ -145,63 +146,88 @@ fn spawn_wav_writer(
     rate: u32,
     channels: u16,
     preview: Arc<CapturePreview>,
-) -> Result<std::thread::JoinHandle<Result<u64, String>>, String> {
+) -> Result<std::thread::JoinHandle<Result<FinalizedRecording, String>>, String> {
     spawn_wav_writer_until(path, consumer, move || stopped.load(Ordering::Acquire), rate, channels, preview, None)
 }
 
 fn spawn_wav_writer_until(
     path: PathBuf,
-    mut consumer: rtrb::Consumer<StereoFrame>,
+    consumer: rtrb::Consumer<StereoFrame>,
     stopped: impl Fn() -> bool + Send + 'static,
     rate: u32,
     channels: u16,
     preview: Arc<CapturePreview>,
     capture_clock: Option<Arc<CaptureClock>>,
-) -> Result<std::thread::JoinHandle<Result<u64, String>>, String> {
+) -> Result<std::thread::JoinHandle<Result<FinalizedRecording, String>>, String> {
+    // Claim the partial path before starting capture. An existing partial
+    // can belong to another writer or a take the owner wants to recover.
+    let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)
+        .map_err(|error| format!("Create recording {}: {error}", path.display()))?;
     std::thread::Builder::new().name("rustie-wav-recorder".into())
-        .spawn(move || -> Result<u64, String> {
-            let spec = hound::WavSpec { channels, sample_rate: rate,
-                bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
-            let mut wav = hound::WavWriter::create(path, spec)
-                .map_err(|e| format!("Create recording: {e}"))?;
-            let mut frames = 0_u64;
-            let mut frames_per_bin = preview.0.lock().unwrap().frames_per_bin;
-            let mut peak = 0.0_f32;
-            loop {
-                // Read the stop flag before checking the ring. Once stop is
-                // visible, all frames published by the retired input stream
-                // must be visible to this pop too.
-                let stopping = stopped();
-                match consumer.pop() {
-                    Ok(frame) => {
-                        if frames == 0 && let Some(clock) = &capture_clock {
-                            let padding = clock.timed_first_offset.load(Ordering::Acquire);
-                            for _ in 0..padding.saturating_mul(u64::from(channels)) {
-                                wav.write_sample(0.0_f32).map_err(|e| e.to_string())?;
-                            }
-                            frames = padding;
-                            for _ in 0..padding / frames_per_bin {
-                                frames_per_bin = preview.0.lock().unwrap().push(0.0);
-                            }
+        .spawn(move || -> Result<FinalizedRecording, String> {
+            write_take(file, consumer, stopped, rate, channels, preview, capture_clock)
+        }).map_err(|e| {
+            let _ = fs::remove_file(path);
+            format!("Start WAV writer: {e}")
+        })
+}
+
+fn write_take(
+    file: fs::File,
+    mut consumer: rtrb::Consumer<StereoFrame>,
+    stopped: impl Fn() -> bool,
+    rate: u32,
+    channels: u16,
+    preview: Arc<CapturePreview>,
+    capture_clock: Option<Arc<CaptureClock>>,
+) -> Result<FinalizedRecording, String> {
+    let index_file = file.try_clone().map_err(|error| error.to_string())?;
+    let mut index = RecordingIndex::new(rate, channels).map_err(|error| error.to_string())?;
+    let spec = hound::WavSpec { channels, sample_rate: rate,
+        bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    let mut wav = hound::WavWriter::new(std::io::BufWriter::new(file), spec)
+        .map_err(|e| format!("Create recording: {e}"))?;
+    let mut frames = 0_u64;
+    let mut frames_per_bin = preview.0.lock().unwrap().frames_per_bin;
+    let mut peak = 0.0_f32;
+    loop {
+        // Read the stop flag before checking the ring. Once stop is
+        // visible, all frames published by the retired input stream
+        // must be visible to this pop too.
+        let stopping = stopped();
+        match consumer.pop() {
+            Ok(frame) => {
+                if frames == 0 && let Some(clock) = &capture_clock {
+                    let padding = clock.timed_first_offset.load(Ordering::Acquire);
+                    for _ in 0..padding {
+                        for _ in 0..channels {
+                            wav.write_sample(0.0_f32).map_err(|e| e.to_string())?;
                         }
-                        wav.write_sample(frame.left).map_err(|e| e.to_string())?;
-                        if channels == 2 {
-                            wav.write_sample(frame.right).map_err(|e| e.to_string())?;
-                        }
-                        frames += 1;
-                        peak = peak.max(frame.left.abs()).max(frame.right.abs());
-                        if frames.is_multiple_of(frames_per_bin) {
-                            frames_per_bin = preview.0.lock().unwrap().push(peak);
-                            peak = 0.0;
-                        }
+                        index.push(StereoFrame::ZERO);
                     }
-                    Err(_) if stopping => break,
-                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                    frames = padding;
+                    for _ in 0..padding / frames_per_bin {
+                        frames_per_bin = preview.0.lock().unwrap().push(0.0);
+                    }
+                }
+                wav.write_sample(frame.left).map_err(|e| e.to_string())?;
+                if channels == 2 {
+                    wav.write_sample(frame.right).map_err(|e| e.to_string())?;
+                }
+                index.push(frame);
+                frames += 1;
+                peak = peak.max(frame.left.abs()).max(frame.right.abs());
+                if frames.is_multiple_of(frames_per_bin) {
+                    frames_per_bin = preview.0.lock().unwrap().push(peak);
+                    peak = 0.0;
                 }
             }
-            wav.finalize().map_err(|e| e.to_string())?;
-            Ok(frames)
-        }).map_err(|e| format!("Start WAV writer: {e}"))
+            Err(_) if stopping => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    wav.finalize().map_err(|e| e.to_string())?;
+    index.finish(index_file).map_err(|error| error.to_string())
 }
 
 const CAPTURE_FRAGMENT_FRAMES: u32 = 512;
@@ -621,7 +647,7 @@ impl CaptureInput {
 struct CaptureSession {
     stream: PinnedCaptureStream,
     stopped: Arc<AtomicBool>,
-    writer: std::thread::JoinHandle<Result<u64, String>>,
+    writer: std::thread::JoinHandle<Result<FinalizedRecording, String>>,
     dropped: Arc<AtomicU64>,
     clock: Arc<CaptureClock>,
     preview: Arc<CapturePreview>,
@@ -664,14 +690,59 @@ fn partial_path(path: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
+fn rename_take_noreplace(partial: &Path, final_path: &Path) -> std::io::Result<()> {
+    let partial = std::ffi::CString::new(partial.as_os_str().as_bytes())?;
+    let destination = std::ffi::CString::new(final_path.as_os_str().as_bytes())?;
+    // SAFETY: both paths are live, nul-terminated C strings. The kernel
+    // atomically refuses to replace an existing destination.
+    let status = unsafe {
+        libc::renameat2(libc::AT_FDCWD, partial.as_ptr(), libc::AT_FDCWD,
+            destination.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if status != 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(())
+}
+
+fn publish_take(
+    partial: &Path,
+    final_path: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match rename(partial, final_path) {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) => {
+            // Some filesystems reject RENAME_NOREPLACE. A link publishes the
+            // finished inode atomically and still refuses an occupied name.
+            let original = fs::symlink_metadata(partial)?;
+            if !original.is_file() {
+                return Err(std::io::Error::other("the partial take is no longer a regular file"));
+            }
+            fs::hard_link(partial, final_path)?;
+            let identity = (original.dev(), original.ino());
+            let published = fs::symlink_metadata(final_path)?;
+            if (published.dev(), published.ino()) != identity {
+                return Err(std::io::Error::other("the published take path changed"));
+            }
+            let cleanup = fs::symlink_metadata(partial).and_then(|current| {
+                if (current.dev(), current.ino()) != identity {
+                    return Err(std::io::Error::other("the partial take path changed"));
+                }
+                fs::remove_file(partial)
+            });
+            if let Err(error) = cleanup {
+                eprintln!("Published the take at {} but could not remove {}: {error}",
+                    final_path.display(), partial.display());
+            }
+            Ok(())
+        }
+        outcome => outcome,
+    }
+}
+
 fn finalize_take(partial: &Path, final_path: &Path) -> Result<(), String> {
-    std::fs::rename(partial, final_path).map_err(|e| {
-        format!(
-            "Recording finished but could not be published ({} → {}): {e}",
-            partial.display(),
-            final_path.display()
-        )
-    })
+    publish_take(partial, final_path, rename_take_noreplace).map_err(|error| format!(
+        "Recording finished but could not be published ({} → {}): {error}",
+        partial.display(), final_path.display()
+    ))
 }
 
 /// Convert a sample count at a constant tempo to musical ticks.
@@ -1292,7 +1363,8 @@ impl Studio {
         let interrupted = tapped.is_some_and(TrackCaptureStatus::interrupted);
         let partial = partial_path(&recording.path);
         match result {
-            Ok(frames) if frames > 0 => {
+            Ok(take) if take.frames() > 0 => {
+                let frames = take.frames();
                 let path = recording.path.clone();
                 let first_capture = recording.clock.first_capture.load(Ordering::Acquire);
                 let first_buffer_frames = if first_capture == u64::MAX {
@@ -1314,7 +1386,10 @@ impl Studio {
                 // A finalized WAV only becomes a project take after a clean
                 // rename. A failed rename/finalize leaves the .partial file in
                 // place and never exposes a plausible complete clip.
-                if let Err(error) = finalize_take(&partial, &path) {
+                let publication = take.verify_path(&partial)
+                    .map_err(|error| format!("Verify the finalized take {}: {error}", partial.display()))
+                    .and_then(|_| finalize_take(&partial, &path));
+                if let Err(error) = publication {
                     self.error = Some(error);
                     self.status = "Recording not added to the project".into();
                     return;
@@ -1324,8 +1399,11 @@ impl Studio {
                     self.status = format!("WAV take saved • {dropped} dropped input frames");
                     return;
                 }
-                let decoded = self.decode_recorded_take(&path);
-                if let Err(error) = decoded { self.error = Some(error); return; }
+                if let Err(error) = self.prepare_recorded_take(&path, take) {
+                    self.status = format!("WAV take saved at {}", path.display());
+                    self.error = Some(format!("Could not prepare the saved take: {error}"));
+                    return;
+                }
                 let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() {
                     self.tap_take_placement(start_frame, frames)
                 } else {
@@ -1793,7 +1871,7 @@ mod recorder_tests {
                 wav_channels,
                 Arc::new(CapturePreview::new()),
             ).unwrap();
-            assert_eq!(writer.join().unwrap().unwrap(), 2);
+            assert_eq!(writer.join().unwrap().unwrap().frames(), 2);
             let mut wav = hound::WavReader::open(&path).unwrap();
             assert_eq!(wav.spec().channels, wav_channels);
             let samples = wav.samples::<f32>().collect::<Result<Vec<_>, _>>().unwrap();
@@ -1931,15 +2009,183 @@ mod recorder_tests {
         let take = base.join("Take.wav");
         let partial = partial_path(&take);
         assert_eq!(partial.file_name().unwrap(), "Take.wav.partial");
-        // A missing parent directory makes WavWriter::create fail inside the
-        // worker; the returned error must surface on join and nothing may be
-        // published under the final take name.
+        // A missing parent directory makes the exclusive claim fail before
+        // the worker starts, and nothing appears under the final take name.
         let (_producer, consumer) = rtrb::RingBuffer::<StereoFrame>::new(8);
         let stopped = Arc::new(AtomicBool::new(false));
-        let writer = spawn_wav_writer(partial.clone(), consumer, stopped, 48_000, 2, Arc::new(CapturePreview::new())).unwrap();
-        assert!(writer.join().unwrap().is_err());
+        let writer = spawn_wav_writer(partial.clone(), consumer, stopped, 48_000, 2, Arc::new(CapturePreview::new()));
+        assert!(writer.is_err());
         assert!(!take.exists());
         assert!(!partial.exists());
+    }
+
+    #[test]
+    fn concurrent_take_paths_preserve_the_existing_partial_and_final_files() {
+        let dir = std::env::temp_dir().join(format!("rusty-take-collision-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let take = dir.join("take.wav");
+        let partial = partial_path(&take);
+        fs::write(&partial, b"unpublished take").unwrap();
+        let (_producer, consumer) = rtrb::RingBuffer::<StereoFrame>::new(8);
+        let collision = spawn_wav_writer(partial.clone(), consumer, Arc::new(AtomicBool::new(true)),
+            48_000, 2, Arc::new(CapturePreview::new()));
+        assert!(collision.is_err());
+        fs::write(&take, b"prior take").unwrap();
+        assert!(finalize_take(&partial, &take).is_err());
+        assert_eq!(fs::read(&take).unwrap(), b"prior take");
+        assert_eq!(fs::read(&partial).unwrap(), b"unpublished take");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn take_publication_falls_back_to_an_atomic_no_clobber_link() {
+        let dir = std::env::temp_dir().join(format!("rusty-take-link-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let take = dir.join("take.wav");
+        let partial = partial_path(&take);
+        let unsupported = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        let (mut producer, consumer) = rtrb::RingBuffer::<StereoFrame>::new(8);
+        producer.push(StereoFrame { left: 0.125, right: -0.25 }).unwrap();
+        let writer = spawn_wav_writer(partial.clone(), consumer, Arc::new(AtomicBool::new(true)),
+            48_000, 2, Arc::new(CapturePreview::new())).unwrap();
+        let finalized = writer.join().unwrap().unwrap();
+        let original = fs::read(&partial).unwrap();
+        publish_take(&partial, &take, unsupported).unwrap();
+        finalized.verify_path(&take).unwrap();
+        assert!(!partial.exists());
+        fs::write(&partial, b"next take").unwrap();
+        let error = publish_take(&partial, &take, unsupported).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&take).unwrap(), original);
+        assert_eq!(fs::read(&partial).unwrap(), b"next take");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes and reopens a 30-minute WAV and disk cache"]
+    fn thirty_minute_take_finalizes_and_reopens_without_resident_decode() {
+        let rate = 48_000;
+        let frames = 30 * 60 * u64::from(rate);
+        let dir = std::env::temp_dir().join(format!("rusty-long-take-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let take = dir.join("take.wav");
+        let cache = dir.join("media");
+        let project_file = dir.join("long-take.rusty");
+        let mut studio = Studio::with_sample_rate(rate);
+        studio.project = Project::new("Long take", Tempo::from_bpm(120.0).unwrap());
+        studio.project.prepare_session().unwrap();
+        studio.project.metronome_enabled = false;
+        studio.project.tracks = vec![Track::new(1, "Take", TrackKind::Audio)];
+        studio.next_id = 2;
+        studio.media_loader = MediaLoader::new(cache.clone(), true);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let preview = Arc::new(CapturePreview::new());
+        let (mut producer, consumer) = rtrb::RingBuffer::new(rate as usize * 2);
+        let partial = partial_path(&take);
+        let worker = spawn_wav_writer(partial.clone(), consumer, Arc::clone(&stop), rate, 2,
+            Arc::clone(&preview)).unwrap();
+        studio.recorder = Some(ActiveRecording {
+            input_stream: None, tap: None, timing: None, stop, worker: Some(worker),
+            dropped: Arc::new(AtomicU64::new(0)), path: take.clone(), track_id: 1,
+            start_frame: 0, arm_frame: 0, armed_ns: 0, clock: Arc::new(CaptureClock::default()),
+            output_delay_frames: 0, preview, alignment: RecordingAlignment::default(),
+            progress_frames: 0, progress_at: Instant::now(),
+        });
+        let pattern: [StereoFrame; 2048] = std::array::from_fn(|i| StereoFrame {
+            left: (i as f32 + 1.0) / 8192.0,
+            right: -(i as f32 + 3.0) / 16384.0,
+        });
+        let mut remaining = frames;
+        while remaining != 0 {
+            let mut chunk = &pattern[..remaining.min(pattern.len() as u64) as usize];
+            remaining -= chunk.len() as u64;
+            while !chunk.is_empty() {
+                (_, chunk) = producer.push_partial_slice(chunk);
+                if !chunk.is_empty() {
+                    assert!(!studio.recorder.as_ref().unwrap().worker.as_ref().unwrap().is_finished());
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+        }
+        drop(producer);
+        assert!(partial.is_file() && !take.exists());
+        let began = Instant::now();
+        studio.finish_recording();
+        let finalize_ms = began.elapsed().as_millis();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(!partial.exists());
+        let mut wav = hound::WavReader::open(&take).unwrap();
+        assert_eq!(u64::from(wav.duration()), frames);
+        assert_eq!(wav.spec().channels, 2);
+        let prepared = &studio.media[&take];
+        let AudioAsset::Streamed(asset) = prepared.asset.as_ref() else { panic!("take must stream") };
+        assert!(prepared.resident_pcm.borrow().is_none());
+        assert_eq!(asset.source_frame_count(), frames);
+        let live_id = asset.id;
+        let retained_pcm = prepared.asset.retained_pcm_bytes().unwrap();
+        assert!(retained_pcm < 50_000_000);
+        assert_eq!(studio.media_loader.decoder_calls(), 0);
+        assert_eq!(studio.media_loader.largest_candidate_pcm(), 0);
+        assert!(!cache.exists(), "Stop must not build the converted cache");
+
+        let mut graph = studio.compiled_graph().unwrap();
+        let mut head = [StereoFrame::ZERO; daw_engine::MAX_BLOCK];
+        graph.render_block(0, &mut head);
+        let mut reference = GraphBuilder::new(rate);
+        reference.add_node(NodeSpec::audio(1, Source::Samples {
+            frames: Arc::from(&pattern[..daw_engine::MAX_BLOCK]), start_frame: 0,
+        })).add_node(NodeSpec::master(2));
+        reference.route(1, 2, 1.0);
+        let mut expected = [StereoFrame::ZERO; daw_engine::MAX_BLOCK];
+        reference.build().unwrap().render_block(0, &mut expected);
+        assert!(expected.iter().any(|frame| frame.left > 0.0 && frame.right < 0.0));
+        assert_eq!(head, expected);
+        assert!(studio.media[&take].resident_pcm.borrow().is_none());
+        fs::write(&project_file, serde_json::to_vec(&studio.project).unwrap()).unwrap();
+        drop((graph, studio));
+
+        let mut reopened = Studio::with_sample_rate(rate);
+        reopened.media_loader = MediaLoader::new(cache.clone(), true);
+        let reopen_started = Instant::now();
+        reopened.load_project_path(project_file.clone());
+        let first_reopen_ms = reopen_started.elapsed().as_millis();
+        assert!(reopened.error.is_none(), "{:?}", reopened.error);
+        assert_eq!(reopened.media_loader.decoder_calls(), 1);
+        let classification_pcm = reopened.media_loader.largest_candidate_pcm();
+        assert!(retained_pcm + classification_pcm < 50_000_000);
+        let prepared = &reopened.media[&take];
+        let AudioAsset::Streamed(asset) = prepared.asset.as_ref() else { panic!("reopened take must stream") };
+        let canonical_id = asset.id;
+        assert_ne!(canonical_id, live_id);
+        assert_eq!(asset.source_frame_count(), frames);
+        let mut reader = asset.blocking_reader().unwrap();
+        for at in [0, 2047, frames / 2 + 321, frames - 1] {
+            wav.seek(at as u32).unwrap();
+            let mut samples = wav.samples::<f32>();
+            let expected = pattern[at as usize % pattern.len()];
+            assert_eq!(samples.next().unwrap().unwrap().to_bits(), expected.left.to_bits());
+            assert_eq!(samples.next().unwrap().unwrap().to_bits(), expected.right.to_bits());
+            let mut pcm = [StereoFrame::ZERO];
+            assert_eq!(reader.read_at(at, &mut pcm).unwrap(), 1);
+            assert_eq!(pcm[0], expected);
+        }
+        let mut graph = reopened.compiled_graph().unwrap();
+        let mut reopened_head = [StereoFrame::ZERO; daw_engine::MAX_BLOCK];
+        graph.render_block(0, &mut reopened_head);
+        assert_eq!(reopened_head, head);
+        drop((graph, reopened, reader, wav));
+        let mut warm = Studio::with_sample_rate(rate);
+        warm.media_loader = MediaLoader::new(cache, true);
+        warm.load_project_path(project_file);
+        assert!(warm.error.is_none(), "{:?}", warm.error);
+        assert_eq!(warm.media_loader.decoder_calls(), 0);
+        assert_eq!(warm.media[&take].asset.id(), canonical_id);
+        let source = canonical_id.content_digest;
+        let temporary = live_id.content_digest;
+        eprintln!("take_frames={frames} canonical_sha256={source:02x?} live_pcm_id={temporary:02x?} finalize_ms={finalize_ms} first_reopen_ms={first_reopen_ms} retained_pcm_bytes={retained_pcm} classification_peak_pcm_bytes={classification_pcm} first_reopen_decodes=1 second_reopen_decodes=0");
+        drop(warm);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1960,7 +2206,7 @@ mod recorder_tests {
         }
         drop(producer);
         stopped.store(true, Ordering::Release);
-        let written = writer.join().unwrap().unwrap();
+        let written = writer.join().unwrap().unwrap().frames();
         let wav = hound::WavReader::open(&take).unwrap();
         let _ = fs::remove_file(&take);
         assert_eq!(written, 128);
@@ -1975,8 +2221,12 @@ mod recorder_tests {
             producer.push(StereoFrame::ZERO).unwrap();
         }
         let stopped = Arc::new(AtomicBool::new(false));
-        let writer = spawn_wav_writer(PathBuf::from("/dev/full"), consumer, Arc::clone(&stopped), 48_000, 2, Arc::new(CapturePreview::new()))
-            .unwrap();
+        let stop = Arc::clone(&stopped);
+        let output = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let writer = std::thread::spawn(move || {
+            write_take(output, consumer, || stop.load(Ordering::Acquire), 48_000, 2,
+                Arc::new(CapturePreview::new()), None)
+        });
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while !writer.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
@@ -2000,7 +2250,7 @@ mod recorder_tests {
                 right: -(i as f32 / 320.0) }).unwrap();
         }
         done.store(true, Ordering::Release);
-        assert_eq!(writer.join().unwrap().unwrap(), 160);
+        assert_eq!(writer.join().unwrap().unwrap().frames(), 160);
         let mut source = hound::WavReader::open(&file).unwrap();
         assert_eq!(source.spec().channels, 2);
         assert_eq!(source.spec().sample_rate, 48_000);
@@ -2051,7 +2301,7 @@ mod recorder_tests {
                 .unwrap();
         }
         stopped.store(true, Ordering::Release);
-        assert_eq!(writer.join().unwrap().unwrap(), frames);
+        assert_eq!(writer.join().unwrap().unwrap().frames(), frames);
         finalize_take(&partial, &take).unwrap();
 
         // Header and sample-count evidence from the actual file.
@@ -2193,7 +2443,7 @@ mod recorder_tests {
         let (_producer, consumer) = rtrb::RingBuffer::<StereoFrame>::new(8);
         let stopped = Arc::new(AtomicBool::new(true));
         let writer = spawn_wav_writer(partial.clone(), consumer, stopped, 44_100, 2, Arc::new(CapturePreview::new())).unwrap();
-        assert_eq!(writer.join().unwrap().unwrap(), 0);
+        assert_eq!(writer.join().unwrap().unwrap().frames(), 0);
         let _ = fs::remove_file(&partial);
         assert!(!file.exists());
     }
@@ -2260,7 +2510,7 @@ pub fn probe_live_capture() -> Result<(), String> {
         drop(parts.stream); // stop hardware callback before draining and finalizing WAV
         let capture_elapsed_ms=started_at.elapsed().as_millis();
         parts.stopped.store(true,Ordering::Release);
-        let frames=parts.writer.join().map_err(|_|"WAV writer panicked".to_string())??;
+        let frames=parts.writer.join().map_err(|_|"WAV writer panicked".to_string())??.frames();
         finalize_take(&partial, &path)?;
         let wav=hound::WavReader::open(&path).map_err(|e|e.to_string())?;
         if frames<rate as u64 / 10 || wav.spec().sample_rate!=rate {
@@ -2321,7 +2571,7 @@ pub fn probe_synthetic_recording() -> Result<(), String> {
                 .map_err(|_| "Synthetic capture ring unexpectedly full".to_string())?;
         }
         stopped.store(true, Ordering::Release);
-        let written = writer.join().map_err(|_| "WAV writer panicked".to_string())??;
+        let written = writer.join().map_err(|_| "WAV writer panicked".to_string())??.frames();
         finalize_take(&partial, &path)?;
         let mut wav = hound::WavReader::open(&path).map_err(|e| e.to_string())?;
         let spec = wav.spec();
