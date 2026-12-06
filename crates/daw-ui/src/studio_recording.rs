@@ -239,6 +239,7 @@ const INPUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 enum PinnedCaptureStream {
     Pulse { _stream: PulseCaptureStream },
     Alsa { _stream: cpal::Stream },
+    Jack { _stream: cpal::Stream },
 }
 
 struct PulseCaptureStream {
@@ -502,19 +503,21 @@ fn open_pinned_capture(
 
 // The ALSA default PCM can be pinned to a hardware device in the user's
 // ALSA configuration. CPAL negotiates this stream without a sound server.
-fn open_alsa_capture(
+fn open_cpal_capture(
+    host_id: cpal::HostId,
     mut sink: CaptureSink,
     rate: u32,
     buffer_frames: u32,
 ) -> Result<PinnedCaptureStream, String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-    let host = cpal::host_from_id(cpal::HostId::Alsa).map_err(|e| e.to_string())?;
-    let device = host.default_input_device().ok_or("No ALSA default input")?;
+    let jack = host_id == cpal::HostId::Jack;
+    let host = cpal::host_from_id(host_id).map_err(|e| e.to_string())?;
+    let device = host.default_input_device().ok_or_else(|| format!("No {} default input", host_id.name()))?;
     let config = cpal::StreamConfig {
         channels: sink.physical_channels as u16,
         sample_rate: rate,
-        buffer_size: cpal::BufferSize::Fixed(buffer_frames),
+        buffer_size: if jack { cpal::BufferSize::Default } else { cpal::BufferSize::Fixed(buffer_frames) },
     };
     let clock = Arc::clone(&sink.clock);
     let stream = device.build_input_stream_raw(
@@ -532,9 +535,9 @@ fn open_alsa_capture(
             }
         },
         None,
-    ).map_err(|e| format!("Open ALSA default input: {e}"))?;
-    stream.play().map_err(|e| format!("Start ALSA input: {e}"))?;
-    Ok(PinnedCaptureStream::Alsa { _stream: stream })
+    ).map_err(|e| format!("Open {} default input: {e}", host_id.name()))?;
+    stream.play().map_err(|e| format!("Start {} input: {e}", host_id.name()))?;
+    Ok(if jack { PinnedCaptureStream::Jack { _stream: stream } } else { PinnedCaptureStream::Alsa { _stream: stream } })
 }
 
 type CaptureReady = std::sync::mpsc::Receiver<Result<(), String>>;
@@ -572,11 +575,12 @@ impl CaptureInput {
             dropped: Arc::clone(&dropped),
             clock: Arc::clone(&clock),
         };
-        let (stream, ready) = if source.id.host() == cpal::HostId::Alsa {
-            (open_alsa_capture(sink, rate, buffer_frames)?, None)
-        } else {
-            let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
-            (stream, Some(ready))
+        let (stream, ready) = match source.id.host() {
+            host @ (cpal::HostId::Alsa | cpal::HostId::Jack) => (open_cpal_capture(host, sink, rate, buffer_frames)?, None),
+            _ => {
+                let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
+                (stream, Some(ready))
+            }
         };
         Ok(Self { stream, ready, consumer, dropped, clock })
     }
@@ -763,10 +767,15 @@ struct CaptureSource {
 }
 
 const ALSA_DEFAULT_INPUT: &str = "alsa:default";
+const JACK_DEFAULT_INPUT: &str = "jack:input";
 
 impl CaptureSource {
     fn saved_id(&self) -> &str {
-        if self.id.host() == cpal::HostId::Alsa { ALSA_DEFAULT_INPUT } else { self.id.id() }
+        match self.id.host() {
+            cpal::HostId::Alsa => ALSA_DEFAULT_INPUT,
+            cpal::HostId::Jack => JACK_DEFAULT_INPUT,
+            _ => self.id.id(),
+        }
     }
 }
 
@@ -801,7 +810,7 @@ fn select_capture_source<'a>(
         .find(|source| source.label.to_lowercase().contains("air 192"))
         .or_else(|| sources.first())
         .ok_or_else(|| {
-            "No microphone input found in PulseAudio. Check Devices and audio permissions".into()
+            "No recording input found. Check Devices and the selected audio server.".into()
         })
 }
 
@@ -846,6 +855,21 @@ impl InputProbe {
 }
 
 impl Studio {
+    fn discover_capture_devices(backend: Backend) -> Result<Vec<CaptureSource>, String> {
+        if backend == Backend::Jack {
+            use cpal::traits::{DeviceTrait, HostTrait};
+            let host = cpal::host_from_id(cpal::HostId::Jack).map_err(|error| error.to_string())?;
+            let device = host.default_input_device().ok_or("JACK input unavailable. Start the server and check its capture ports.")?;
+            let config = device.default_input_config().map_err(|error| error.to_string())?;
+            return Ok(vec![CaptureSource {
+                id: device.id().map_err(|error| error.to_string())?,
+                label: "JACK capture (stereo)".into(),
+                channels: usize::from(config.channels()),
+            }]);
+        }
+        capture_sources_for_backend(backend, Self::available_input_devices())
+    }
+
     fn available_input_devices() -> Result<Vec<CaptureSource>, String> {
         let server = pulseaudio::socket_path_from_env()
             .ok_or("PulseAudio server socket unavailable")?;
@@ -875,7 +899,7 @@ impl Studio {
         }).collect())
     }
 
-    /// The last known PulseAudio inputs. Discovery runs on a helper thread;
+    /// The last known inputs for the selected backend. Discovery runs on a helper thread;
     /// the UI thread only collects finished results, so opening an input
     /// drop-down or redrawing a meter never waits on the sound server.
     fn capture_device_cache(&mut self) -> Option<&Result<Vec<CaptureSource>, String>> {
@@ -898,7 +922,7 @@ impl Studio {
             let spawned = std::thread::Builder::new()
                 .name("rusty-input-discovery".into())
                 .spawn(move || {
-                    let _ = sender.send(capture_sources_for_backend(backend, Self::available_input_devices()));
+                    let _ = sender.send(Self::discover_capture_devices(backend));
                 });
             if spawned.is_ok() {
                 self.capture_refresh = Some(receiver);

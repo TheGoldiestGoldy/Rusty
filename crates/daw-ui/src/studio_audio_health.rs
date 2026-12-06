@@ -78,6 +78,11 @@ impl Studio {
     /// reading; only falls back to asking the server directly when nothing
     /// has been probed yet. JACK always runs at the server's rate.
     fn play_sample_rate(&mut self) -> u32 {
+        if self.backend == Backend::Jack
+            && let Some(rate) = daw_engine::driver::jack_sample_rate()
+        {
+            return rate;
+        }
         if self.backend != Backend::Jack
             && let Some(rate) = self.settings.preferred_sample_rate
         {
@@ -94,12 +99,11 @@ impl Studio {
     }
 
     /// True when each new stream picks its rate through `play_sample_rate`:
-    /// PulseAudio follows the server, and ALSA follows a fixed rate chosen in
-    /// Settings. JACK and ALSA on AUTO keep the current rate.
+    /// PulseAudio and JACK follow their server. ALSA follows a fixed rate
+    /// chosen in Settings, or keeps the current rate on AUTO.
     fn follows_stream_rate(&self) -> bool {
         match self.backend {
-            Backend::PulseAudio => true,
-            Backend::Jack => false,
+            Backend::PulseAudio | Backend::Jack => true,
             _ => self.settings.preferred_sample_rate.is_some(),
         }
     }
@@ -143,19 +147,9 @@ impl Studio {
     fn audio_output_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("AUDIO OUTPUT").size(11.0).color(STUDIO_DIM));
         let mut frames = self.buffer_frames;
-        let rate = self.sample_rate;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("BUFFER").size(10.0).color(STUDIO_DIM));
-            egui::ComboBox::from_id_salt("audio_buffer_frames")
-                .selected_text(format!("{frames} · {:.1} ms", buffer_latency_ms(frames, rate)))
-                .show_ui(ui, |ui| {
-                    for size in AUDIO_BUFFER_SIZES {
-                        ui.selectable_value(&mut frames, size,
-                            format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
-                    }
-                })
-                .response
-                .help("BUFFER SIZE", "Smaller buffers lower the delay between playing and hearing, but need more CPU. If the XRUN counter climbs, pick a larger size. JACK and PipeWire-JACK use the server's size.");
+            self.audio_buffer_picker(ui, "audio_buffer_frames", &mut frames);
         });
         if let Some(driver) = &self.driver {
             let info = driver.info();
@@ -165,6 +159,22 @@ impl Studio {
                 .size(10.0).color(STUDIO_DIM));
         }
         self.set_buffer_frames(frames);
+    }
+
+    fn audio_buffer_picker(&self, ui: &mut egui::Ui, id: &str, frames: &mut u32) -> egui::Response {
+        let rate = self.sample_rate;
+        let jack = self.backend == Backend::Jack;
+        let label = if jack { "Server controlled".into() } else {
+            format!("{frames} · {:.1} ms", buffer_latency_ms(*frames, rate))
+        };
+        ui.add_enabled_ui(!jack, |ui| {
+            egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| {
+                for size in AUDIO_BUFFER_SIZES {
+                    ui.selectable_value(frames, size,
+                        format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
+                }
+            }).response
+        }).inner.help("BUFFER SIZE", "Smaller buffers lower delay but need more CPU. JACK and PipeWire-JACK use the server's period.")
     }
 
     /// Read the stream's health counters once per frame.
