@@ -398,7 +398,7 @@ fn audio_loop(
         if want_state {
             link.send([MainJob::SaveState]);
         }
-        let collected = link.collect(false);
+        let collected = link.collect();
         if collected.report_received {
             params.report_in_flight = false;
         }

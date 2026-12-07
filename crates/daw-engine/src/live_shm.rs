@@ -42,6 +42,8 @@ pub const FLAG_PARAMS_REPORT: u32 = 1;
 pub const FLAG_SKIPPED: u32 = 2;
 /// Output flag: an ordered state reply follows this block's other trailers.
 pub const FLAG_STATE_REPLY: u32 = 4;
+/// Output flag: editor notices follow the other trailers.
+pub const FLAG_EDITOR_NOTICES: u32 = 8;
 /// Native state markers on stdout in shared-memory mode (after a block the
 /// host asked state for): saved, then a sized blob; or failed.
 pub const STATE_SAVED_MARKER: u8 = 1;

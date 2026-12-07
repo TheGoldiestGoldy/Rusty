@@ -278,7 +278,6 @@ impl MainLoop {
                 break;
             }
             if self.state.callback_requested.swap(false, Ordering::AcqRel) {
-                let _busy = self.link.busy();
                 plugin.call_on_main_thread_callback();
             }
             self.handle_gui_requests(plugin);
@@ -323,7 +322,6 @@ impl MainLoop {
                         flags |= FdFlags::ERROR;
                     }
                     if !flags.is_empty() {
-                        let _busy = self.link.busy();
                         posix_fd.on_fd(&plugin.plugin_handle(), *fd, flags);
                     }
                 }
@@ -362,7 +360,6 @@ impl MainLoop {
             Err(_) => return,
         };
         for id in due {
-            let _busy = self.link.busy();
             timer_ext.on_timer(&plugin.plugin_handle(), TimerId(id));
         }
     }
@@ -401,7 +398,7 @@ impl MainLoop {
         let Some(gui) = self.gui else {
             return self.fail(EditorFailure::NoEditor);
         };
-        let _busy = self.link.busy();
+
         let handle = plugin.plugin_handle();
         let embedded = GuiConfiguration {
             api_type: GuiApiType::X11,
@@ -473,7 +470,6 @@ impl MainLoop {
             return;
         };
         if let Some(gui) = self.gui {
-            let _busy = self.link.busy();
             let handle = plugin.plugin_handle();
             let _ = gui.hide(&handle);
             gui.destroy(&handle);
@@ -513,7 +509,6 @@ impl MainLoop {
         }) = &mut self.editor
         {
             if requests.hints_changed {
-                let _busy = self.link.busy();
                 *resizable = gui.can_resize(&plugin.plugin_handle());
                 let _ = window.set_resizable(*resizable);
             }
@@ -563,7 +558,7 @@ impl MainLoop {
         if !*resizable {
             return;
         }
-        let _busy = self.link.busy();
+
         let handle = plugin.plugin_handle();
         let wanted = GuiSize { width, height };
         let size = gui.adjust_size(&handle, wanted).unwrap_or(wanted);

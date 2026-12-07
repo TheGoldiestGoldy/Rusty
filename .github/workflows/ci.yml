@@ -56,6 +56,7 @@ jobs:
           gate=$(mktemp -d)
           trap 'rm -f -- "$gate/entered" "$gate/hold"; rmdir "$gate"' EXIT
           RUSTY_TEST_CLAP_STATE_GATE="$gate" cargo test --workspace --locked stopped_clap_saves_keep_polling_after_the_first_reply_on_both_transports -- --ignored
+          RUSTY_TEST_CLAP_STATE_GATE="$gate" xvfb-run -a cargo test --locked -p daw-plugin-host --test stream_params active_clap_audio_survives_held_control_work_on_both_transports -- --ignored
       - name: VST3 editor playback and state under Xvfb
         run: xvfb-run -a python3 crates/daw-plugin-host/tests/vst3_editor_playback.py --worker target/debug/daw-plugin-host --target-dir target
       - name: Audio thread allocation guard (release build)

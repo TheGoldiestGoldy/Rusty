@@ -745,7 +745,7 @@ fn audio_loop(
                         jobs.push(MainJob::Editor(command));
                     }
                     link.send(jobs);
-                    let collected = link.collect(true);
+                    let collected = link.collect();
                     let mut status = daw_engine::plugin_editor::STATUS_CONTROL;
                     let mut reply = Vec::new();
                     if let Some(state) = collected.state {
@@ -959,7 +959,7 @@ fn audio_loop(
                 });
             }
             link.send(jobs);
-            let collected = link.collect(true);
+            let collected = link.collect();
             let report = crate::stream_params::report_bytes(&collected.report);
             let mut output_flags = 0;
             if report.is_some() {
@@ -967,6 +967,9 @@ fn audio_loop(
             }
             if collected.state.is_some() {
                 output_flags |= daw_engine::live_shm::FLAG_STATE_REPLY;
+            }
+            if !collected.notices.is_empty() {
+                output_flags |= daw_engine::live_shm::FLAG_EDITOR_NOTICES;
             }
             job.output(&out_frames);
             if !job.finish(output_flags) {
@@ -994,6 +997,13 @@ fn audio_loop(
                         .write_all(&state)
                         .map_err(|e| format!("Write live CLAP state: {e}"))?;
                 }
+            }
+            if !collected.notices.is_empty() {
+                reply.clear();
+                encode_notices(&collected.notices, &mut reply);
+                output
+                    .write_all(&reply)
+                    .map_err(|e| format!("Write shared CLAP editor notices: {e}"))?;
             }
             output
                 .flush()
@@ -1180,12 +1190,12 @@ fn audio_loop(
                 refresh,
             });
         }
-        let wait = !jobs.is_empty() && command.is_none();
+
         if let Some(command) = command {
             jobs.push(MainJob::Editor(command));
         }
         link.send(jobs);
-        let collected = link.collect(wait);
+        let collected = link.collect();
 
         let mut status = if control { STATUS_CONTROL } else { 0 };
         reply.clear();

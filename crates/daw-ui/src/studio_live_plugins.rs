@@ -170,32 +170,39 @@ fn read_reply_trailers(
             table.apply_report(&report);
         });
     }
-    if status & STATUS_NOTICES != 0 {
-        let mut count = [0_u8; 1];
-        if !read_live_block(output, &mut count, timeout) {
-            return false;
-        }
-        let mut bytes = vec![0_u8; usize::from(count[0]) * daw_engine::plugin_editor::NOTICE_BYTES];
-        if !read_live_block(output, &mut bytes, timeout) {
-            return false;
-        }
-        let mut packet = Vec::with_capacity(1 + bytes.len());
-        packet.push(count[0]);
-        packet.extend_from_slice(&bytes);
-        let Ok(notices) = read_notices(&mut packet.as_slice()) else {
-            return false;
-        };
-        for news in notices {
-            match news.kind {
-                notice::EDITOR_OPEN => control.set_editor_state(EditorState::Open),
-                notice::EDITOR_CLOSED => control.set_editor_state(EditorState::Closed),
-                notice::EDITOR_FAILED => {
-                    control.set_editor_failed(EditorFailure::from_value(news.value));
-                }
-                _ => {}
+    status & STATUS_NOTICES == 0 || read_editor_notices(output, control, timeout)
+}
+
+fn read_editor_notices(
+    output: &mut std::process::ChildStdout,
+    control: &LivePluginControl,
+    timeout: Duration,
+) -> bool {
+    let mut count = [0_u8; 1];
+    if !read_live_block(output, &mut count, timeout) {
+        return false;
+    }
+    let mut bytes = vec![0_u8; usize::from(count[0]) * daw_engine::plugin_editor::NOTICE_BYTES];
+    if !read_live_block(output, &mut bytes, timeout) {
+        return false;
+    }
+    let mut packet = Vec::with_capacity(1 + bytes.len());
+    packet.push(count[0]);
+    packet.extend_from_slice(&bytes);
+    let Ok(notices) = read_notices(&mut packet.as_slice()) else {
+        return false;
+    };
+    for news in notices {
+        match news.kind {
+            notice::EDITOR_OPEN => control.set_editor_state(EditorState::Open),
+            notice::EDITOR_CLOSED => control.set_editor_state(EditorState::Closed),
+            notice::EDITOR_FAILED => {
+                control.set_editor_failed(EditorFailure::from_value(news.value));
             }
+            _ => {}
         }
     }
+
     true
 }
 
@@ -561,7 +568,9 @@ fn prepare_live_plugin(
                     daw_engine::realtime::DEFAULT_RT_PRIORITY,
                 );
                 while !worker.stopped() {
-                    let Some(block) = worker.recv() else {
+                    // Editor commands must reach the worker even with a full audio queue.
+                    let block = if control.editor_command_pending() { None } else { worker.recv() };
+                    let Some(block) = block else {
                         if last_child_check.elapsed() >= Duration::from_millis(20) {
                             if !matches!(child.try_wait(), Ok(None)) {
                                 break;
@@ -613,7 +622,7 @@ fn prepare_live_plugin(
                     };
                     let want_state = claim_state_request(&control, &mut pending_state);
                     let refresh = worker.control().take_param_refresh();
-                    use daw_engine::live_shm::{FLAG_PARAMS_REPORT, FLAG_STATE_REPLY, FLAG_WANT_REFRESH, FLAG_WANT_STATE};
+                    use daw_engine::live_shm::{FLAG_EDITOR_NOTICES, FLAG_PARAMS_REPORT, FLAG_STATE_REPLY, FLAG_WANT_REFRESH, FLAG_WANT_STATE};
                     let flags = (if want_state { FLAG_WANT_STATE } else { 0 })
                         | (if refresh { FLAG_WANT_REFRESH } else { 0 });
                     let timeout = if first_block { Duration::from_millis(2_500) } else { Duration::from_millis(150) };
@@ -624,9 +633,9 @@ fn prepare_live_plugin(
                         break;
                     };
                     first_block = false;
-                    last_exchange = std::time::Instant::now();
                     processed.sequence = block.sequence;
                     processed.transport = block.transport;
+                    let _ = worker.send(processed);
                     if output_flags & FLAG_PARAMS_REPORT != 0 {
                         let Some(report) = read_sized_message(&mut output, MAX_PARAM_REPORT_BYTES, timeout)
                             .and_then(|bytes| decode_param_report(&bytes).ok()) else {
@@ -638,7 +647,10 @@ fn prepare_live_plugin(
                     if output_flags & FLAG_STATE_REPLY != 0 && !deliver_shm_state(&mut output, &control, &mut pending_state) {
                         break;
                     }
-                    let _ = worker.send(processed);
+                    if output_flags & FLAG_EDITOR_NOTICES != 0 && !read_editor_notices(&mut output, &control, timeout) {
+                        eprintln!("Live CLAP worker sent a broken editor notice");
+                        break;
+                    }
                 }
             } else {
                 while !worker.stopped() {
@@ -772,10 +784,6 @@ fn prepare_live_plugin(
                 }
                 first_block = false;
                 last_exchange = std::time::Instant::now();
-                if !is_vst3 && !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state) {
-                    eprintln!("Live plugin worker sent a broken reply trailer");
-                    break;
-                }
                 let mut processed = block;
                 for (i, frame) in processed.frames.iter_mut().enumerate() {
                     let at = i * 8;
@@ -793,8 +801,8 @@ fn prepare_live_plugin(
                 } else {
                     let _ = worker.send(processed);
                 }
-                if is_vst3 && !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state) {
-                    eprintln!("Live VST3 worker sent a broken reply trailer");
+                if !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state) {
+                    eprintln!("Live plugin worker sent a broken reply trailer");
                     break;
                 }
             }

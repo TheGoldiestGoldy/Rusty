@@ -6,18 +6,14 @@
 //! thread owns the plug-in instance, its editor window, timers and file
 //! descriptors. Work that CLAP reserves for the main thread (state, value
 //! text, the editor) travels as a [`MainJob`]; answers come back as
-//! [`MainReply`]. The audio thread waits briefly for an answer only while the
-//! main thread is idle, so building a plug-in window never delays audio.
+//! [`MainReply`]. The audio thread never waits for the main thread to finish a job.
 use daw_engine::plugin_editor::{EditorCommand, Notice};
 use daw_engine::plugin_params::PluginParamValue;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::{Duration, Instant};
-
-/// How long the audio thread waits for an idle main thread's answer.
-const IDLE_ANSWER_WAIT: Duration = Duration::from_millis(20);
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 pub enum MainJob {
     /// Save the plug-in's native state.
@@ -78,22 +74,26 @@ pub fn wake_pipe() -> Result<(Waker, WakeReader), String> {
     Ok((Waker(Arc::new(write)), WakeReader(read)))
 }
 
+#[derive(Default)]
+struct QueuedReport {
+    values: Vec<(u32, f64)>,
+    refresh: bool,
+}
+
 /// Audio-thread end.
 pub struct AudioLink {
     jobs: Sender<MainJob>,
     replies: Receiver<MainReply>,
     waker: Waker,
-    busy: Arc<AtomicBool>,
-    /// Jobs sent whose answer has not arrived.
-    outstanding: usize,
     state_in_flight: bool,
+    report_in_flight: bool,
+    queued_report: Option<QueuedReport>,
 }
 
 /// Main-thread end.
 pub struct MainLink {
     pub jobs: Receiver<MainJob>,
     replies: Sender<MainReply>,
-    busy: Arc<AtomicBool>,
     pub done: Arc<AtomicBool>,
 }
 
@@ -109,20 +109,18 @@ pub struct Collected {
 pub fn link(waker: Waker) -> (AudioLink, MainLink) {
     let (job_tx, job_rx) = channel();
     let (reply_tx, reply_rx) = channel();
-    let busy = Arc::new(AtomicBool::new(false));
     (
         AudioLink {
             jobs: job_tx,
             replies: reply_rx,
             waker,
-            busy: Arc::clone(&busy),
-            outstanding: 0,
             state_in_flight: false,
+            report_in_flight: false,
+            queued_report: None,
         },
         MainLink {
             jobs: job_rx,
             replies: reply_tx,
-            busy,
             done: Arc::new(AtomicBool::new(false)),
         },
     )
@@ -138,9 +136,28 @@ impl AudioLink {
                 MainJob::SaveState if self.state_in_flight => continue,
                 MainJob::SaveState => {
                     self.state_in_flight = true;
-                    self.outstanding += 1;
                 }
-                MainJob::ParamReport { .. } => self.outstanding += 1,
+                MainJob::ParamReport { touched, refresh } if self.report_in_flight => {
+                    let queued = self.queued_report.get_or_insert_with(Default::default);
+                    queued.refresh |= refresh;
+                    for (id, value) in touched {
+                        if let Some((_, last)) =
+                            queued.values.iter_mut().find(|(pending, _)| *pending == id)
+                        {
+                            *last = value;
+                        } else if queued.values.len()
+                            < daw_engine::plugin_params::LIVE_PARAM_CAPACITY
+                        {
+                            queued.values.push((id, value));
+                        } else {
+                            queued.refresh = true;
+                        }
+                    }
+                    continue;
+                }
+                MainJob::ParamReport { .. } => {
+                    self.report_in_flight = true;
+                }
                 MainJob::Editor(_) => {}
             }
             if self.jobs.send(job).is_ok() {
@@ -152,34 +169,11 @@ impl AudioLink {
         }
     }
 
-    /// Collect what the main thread answered. When `wait` and the main
-    /// thread is idle, wait (bounded) until every outstanding job answered.
-    pub fn collect(&mut self, wait: bool) -> Collected {
+    /// Drain ready owner-thread replies without holding up audio or control.
+    pub fn collect(&mut self) -> Collected {
         let mut out = Collected::default();
-        let deadline = Instant::now() + IDLE_ANSWER_WAIT;
-        loop {
-            match self.replies.try_recv() {
-                Ok(reply) => {
-                    self.take(reply, &mut out);
-                    continue;
-                }
-                Err(_) if !wait || self.outstanding == 0 => break,
-                Err(_) => {}
-            }
-            if self.busy.load(Ordering::Acquire) {
-                break;
-            }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            match self
-                .replies
-                .recv_timeout(left.min(Duration::from_millis(2)))
-            {
-                Ok(reply) => self.take(reply, &mut out),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
+        while let Ok(reply) = self.replies.try_recv() {
+            self.take(reply, &mut out);
         }
         out
     }
@@ -187,13 +181,18 @@ impl AudioLink {
     fn take(&mut self, reply: MainReply, out: &mut Collected) {
         match reply {
             MainReply::State(state) => {
-                self.outstanding = self.outstanding.saturating_sub(1);
                 self.state_in_flight = false;
                 out.state = Some(state);
             }
             MainReply::Report(values) => {
                 out.report_received = true;
-                self.outstanding = self.outstanding.saturating_sub(1);
+                self.report_in_flight = false;
+                if let Some(QueuedReport { values, refresh }) = self.queued_report.take() {
+                    self.send([MainJob::ParamReport {
+                        touched: values,
+                        refresh,
+                    }]);
+                }
                 // A later value for the same parameter replaces an earlier one.
                 for value in values {
                     match out.report.iter_mut().find(|old| old.id == value.id) {
@@ -215,20 +214,6 @@ impl AudioLink {
 impl MainLink {
     pub fn reply(&self, reply: MainReply) {
         let _ = self.replies.send(reply);
-    }
-
-    /// Mark the main thread busy (in plug-in GUI code) for the guard's life.
-    pub fn busy(&self) -> BusyGuard<'_> {
-        self.busy.store(true, Ordering::Release);
-        BusyGuard(&self.busy)
-    }
-}
-
-pub struct BusyGuard<'a>(&'a AtomicBool);
-
-impl Drop for BusyGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
     }
 }
 

@@ -24,7 +24,7 @@ The Xvfb fixture opened and closed the editor 20 times for each dual- and single
 
 ## Remaining limits
 
-The VST3 playback result is for in-tree fixtures. Hardware listening and an editor from a production VST3 bundle remain unqualified. The shipped IPC still carries completed control payloads over the worker pipe. A slow transfer can delay later PCM, and the CLAP playing path still needs its separate gated control-work acceptance. VST3 shared memory and dynamic latency compensation remain separate work.
+The VST3 playback result is for in-tree fixtures. Hardware listening and an editor from a production VST3 bundle remain unqualified. The shipped IPC still carries completed control payloads over the worker pipe. A slow transfer can delay later PCM. A follow-up removed CLAP owner-thread waits from both transports and added a held-state playback test plus active shared-memory editor notice coverage. VST3 shared memory and dynamic latency compensation remain separate work.
 
 ## Git and resume
 

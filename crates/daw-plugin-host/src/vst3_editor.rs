@@ -100,7 +100,7 @@ impl MainLoop {
         if self.editor.is_some() {
             return self.notice(notice::EDITOR_OPEN, 0);
         }
-        let _busy = self.link.busy();
+
         if !plugin.has_editor() {
             return self.notice(notice::EDITOR_FAILED, EditorFailure::NoEditor as u32);
         }
@@ -137,7 +137,6 @@ impl MainLoop {
 
     fn close(&mut self, plugin: &mut LiveControl, tell: bool) {
         if let Some(editor) = self.editor.take() {
-            let _busy = self.link.busy();
             let _ = plugin.close_editor();
             // The window goes only after the view was detached from it.
             drop(editor);
