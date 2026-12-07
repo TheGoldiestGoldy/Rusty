@@ -15,7 +15,7 @@ use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 
 use crate::beat_effects::{Bitcrusher, Delay, Filter, Limiter, RackTempo, Saturator};
 use crate::graph::StereoFrame;
-use crate::live_plugin::{LiveMidiMessage, LivePluginEffect};
+use crate::live_plugin::{LiveMidiMessage, LivePluginEffect, PluginTransport};
 use crate::params::{EffectParams, Geometric, Linear};
 
 /// Most built-in inserts a rack holds; also the number of key slots.
@@ -180,6 +180,15 @@ impl EffectRack {
             seen: 0,
             unit: EffectUnit::Live(Box::new(effect)),
         });
+    }
+
+    /// Publish one coherent block-start transport snapshot to every live insert.
+    pub fn set_plugin_transport(&mut self, transport: PluginTransport) {
+        for unit in &mut self.units {
+            if let EffectUnit::Live(effect) = &mut unit.unit {
+                effect.set_transport(transport);
+            }
+        }
     }
 
     /// Put the instrument before all its channel effects, where Pre FX can

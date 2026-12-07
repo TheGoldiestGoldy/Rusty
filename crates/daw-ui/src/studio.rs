@@ -1446,6 +1446,7 @@ impl Studio {
             self.session_meters.clear();
         }
         let mut builder = GraphBuilder::new(self.sample_rate);
+        builder.plugin_transport(&self.project.tempo_map, self.project.time_signature);
         let bpm = self
             .project
             .tempo_map

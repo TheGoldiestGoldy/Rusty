@@ -4,6 +4,7 @@
 //! build). The test starts its own Xvfb so it never opens windows on the
 //! desktop. Without Xvfb it is skipped, unless `RUSTY_REQUIRE_X11_TEST` is
 //! set (CI sets it), then it fails.
+use daw_engine::live_plugin::PluginTransport;
 use daw_engine::plugin_editor::{
     EditorCommand, Notice, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, notice,
     read_notices,
@@ -180,6 +181,7 @@ fn exchange(
     if control {
         packet[0] |= OPCODE_CONTROL;
     } else {
+        packet.extend_from_slice(&PluginTransport::default().encode());
         packet.extend_from_slice(&[0_u8; AUDIO_BYTES]);
     }
     if let Some(command) = command {

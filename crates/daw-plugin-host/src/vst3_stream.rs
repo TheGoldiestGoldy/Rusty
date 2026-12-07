@@ -6,12 +6,15 @@
 //! Third-party binaries load only in this child process. Two threads: the
 //! audio thread here, the editor and its `IRunLoop` on the main thread
 //! (`vst3_editor`).
-use daw_engine::live_plugin::{LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage};
+use daw_engine::live_plugin::{
+    LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage, PluginTransport,
+};
 use daw_engine::plugin_params::{
     LiveParamEvent, OPCODE_REFRESH, PluginParamInfo, PluginParamValue, flags as param_flags,
 };
 use std::collections::HashMap;
 use vst3_host::midi::{MidiChannel, MidiEvent};
+use vst3_host::plugin::TransportPosition;
 
 use crate::worker_link::{AudioLink, MainJob};
 use daw_engine::plugin_editor::{
@@ -328,7 +331,9 @@ fn audio_loop<'plugin>(
         }
         let opcode = opcode[0];
         let control = opcode & OPCODE_CONTROL != 0;
+        let mut transport = None;
         if !control {
+            transport = Some(PluginTransport::read_from(&mut input)?);
             if !read_block(&mut input, &mut audio, "audio")? {
                 break;
             }
@@ -356,6 +361,25 @@ fn audio_loop<'plugin>(
         match guard {
             Some(mut plugin) => {
                 if !control {
+                    let transport = transport.expect("audio blocks have transport");
+                    plugin
+                        .set_tempo(transport.tempo)
+                        .map_err(|e| format!("Set VST3 tempo: {e}"))?;
+                    plugin
+                        .set_time_signature(
+                            i32::from(transport.time_signature_numerator),
+                            i32::from(transport.time_signature_denominator),
+                        )
+                        .map_err(|e| format!("Set VST3 time signature: {e}"))?;
+                    plugin
+                        .set_playing(transport.playing())
+                        .map_err(|e| format!("Set VST3 playing state: {e}"))?;
+                    plugin
+                        .set_transport_position(TransportPosition {
+                            samples: transport.project_frame.min(i64::MAX as u64) as i64,
+                            quarter_notes: transport.song_pos_beats,
+                        })
+                        .map_err(|e| format!("Set VST3 transport position: {e}"))?;
                     params.apply(&mut plugin)?;
                     buffers.clear();
                     if instrument {
@@ -715,6 +739,7 @@ mod tests {
         for instrument in [false, true] {
             let dry = [0x3e; BYTES];
             let mut packets = vec![1 | OPCODE_REFRESH];
+            packets.extend_from_slice(&PluginTransport::default().encode());
             packets.extend_from_slice(&dry);
             if instrument {
                 packets.extend_from_slice(&[0; LIVE_MIDI_PACKET_BYTES]);

@@ -4,8 +4,9 @@
 
 use crate::effects::{EffectRack, KEY_SLOTS, KeyInputs};
 use crate::instruments::Instrument;
-use crate::live_plugin::LiveMidiMessage;
+use crate::live_plugin::{LiveMidiMessage, PluginTransportTimeline};
 use crate::monitor::{MonitorCursor, RecordingMonitor};
+use daw_core::{TempoMap, TimeSignature};
 use std::f32::consts::TAU;
 use std::sync::{
     Arc,
@@ -1169,6 +1170,7 @@ impl Edge {
 pub struct AudioGraph {
     has_blocking_media: bool,
     sample_rate: u32,
+    plugin_transport: PluginTransportTimeline,
     media_underruns: Option<Arc<AtomicU64>>,
     nodes: Vec<NodeSpec>,
     edges: Vec<Edge>,
@@ -1242,6 +1244,23 @@ pub struct AudioGraph {
 }
 
 impl AudioGraph {
+    /// Set one coherent block-start transport snapshot on every live insert.
+    /// The timeline was compiled with the graph, so this does no allocation.
+    pub fn prepare_plugin_transport(
+        &mut self,
+        frame: u64,
+        playing: bool,
+        recording: bool,
+        loop_range: Option<(u64, u64)>,
+    ) {
+        let transport = self
+            .plugin_transport
+            .at(frame, playing, recording, loop_range);
+        for node in &mut self.nodes {
+            node.effects.set_plugin_transport(transport);
+        }
+    }
+
     /// Allocated PCM windows and reader scratch for checked offline media.
     /// Excludes prepared asset heads, effects and output buffers.
     pub fn offline_media_scratch_bytes(&self) -> usize {
@@ -2141,6 +2160,7 @@ impl BlockJob {
 
 pub struct GraphBuilder {
     sample_rate: u32,
+    plugin_transport: PluginTransportTimeline,
     nodes: Vec<NodeSpec>,
     routes: Vec<(Route, RouteTap)>,
     sidechains: Vec<(u32, u32, usize)>,
@@ -2150,6 +2170,11 @@ impl GraphBuilder {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate,
+            plugin_transport: PluginTransportTimeline::new(
+                sample_rate,
+                &TempoMap::default(),
+                TimeSignature::default(),
+            ),
             nodes: Vec::new(),
             routes: Vec::new(),
             sidechains: Vec::new(),
@@ -2162,6 +2187,17 @@ impl GraphBuilder {
     pub fn add_node(&mut self, mut node: NodeSpec) -> &mut Self {
         node.latency_samples += node.effects.latency_samples();
         self.nodes.push(node);
+        self
+    }
+
+    /// Compile the project's tempo/signature map for live plug-in transport.
+    pub fn plugin_transport(
+        &mut self,
+        tempo_map: &TempoMap,
+        time_signature: TimeSignature,
+    ) -> &mut Self {
+        self.plugin_transport =
+            PluginTransportTimeline::new(self.sample_rate, tempo_map, time_signature);
         self
     }
 
@@ -2502,6 +2538,7 @@ impl GraphBuilder {
             has_blocking_media,
             media_underruns: None,
             sample_rate: self.sample_rate,
+            plugin_transport: self.plugin_transport,
             scratch: vec![StereoFrame::ZERO; count],
             node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],

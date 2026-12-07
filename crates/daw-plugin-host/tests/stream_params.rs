@@ -2,7 +2,7 @@
 //! Launch 02: the stream worker's parameter protocol, end to end against the
 //! in-tree test CLAP (`tests/fixtures/rusty-test-clap`), whose output is its
 //! Level parameter as DC.
-use daw_engine::live_plugin::LiveAudioBlock;
+use daw_engine::live_plugin::{LiveAudioBlock, PluginTransport};
 use daw_engine::live_shm::{FLAG_PARAMS_REPORT, FLAG_WANT_STATE, HostShm, STATE_SAVED_MARKER};
 use daw_engine::plugin_params::{
     LiveParamEvent, OPCODE_PARAMS, OPCODE_REFRESH, PluginParamValue, STATUS_PARAMS,
@@ -176,6 +176,7 @@ struct Reply {
 
 fn block(worker: &mut Worker, opcode: u8, events: &[LiveParamEvent], instrument: bool) -> Reply {
     let mut packet = vec![opcode];
+    packet.extend_from_slice(&PluginTransport::default().encode());
     packet.extend_from_slice(&[0_u8; AUDIO_BYTES]);
     if instrument {
         packet.extend_from_slice(&[0_u8; daw_engine::live_plugin::LIVE_MIDI_PACKET_BYTES]);

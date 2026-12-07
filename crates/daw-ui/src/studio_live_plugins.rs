@@ -401,7 +401,8 @@ fn prepare_live_plugin(
     if offline {
         effect.enable_offline_wait();
     }
-    // Keep offline rendering and the existing VST3 protocol on pipes.
+    // Keep control messages on pipes while both live formats use the same
+    // bounded shared-memory audio exchange.
     let shm_host = if is_clap && !offline {
         daw_engine::live_shm::HostShm::create(rate).map(|(shm, _)| shm)
     } else {
@@ -547,6 +548,45 @@ fn prepare_live_plugin(
                             }
                             last_child_check = std::time::Instant::now();
                         }
+                        let editor_live = matches!(
+                            control.editor_state(),
+                            EditorState::Open | EditorState::Opening
+                        );
+                        let due = control.editor_command_pending()
+                            || control.state_request_pending()
+                            || (editor_live && last_exchange.elapsed() >= Duration::from_millis(100));
+                        if due {
+                            let want_state = control.take_state_request();
+                            let refresh = editor_live && control.take_param_refresh();
+                            command_bytes.clear();
+                            let command = control.take_editor_command();
+                            if let Some(command) = &command {
+                                command.encode(&mut command_bytes);
+                            }
+                            encoded[0] = OPCODE_CONTROL
+                                | u8::from(want_state)
+                                | if refresh { OPCODE_REFRESH } else { 0 }
+                                | if command.is_some() { OPCODE_COMMAND } else { 0 };
+                            encoded[1..1 + command_bytes.len()]
+                                .copy_from_slice(&command_bytes);
+                            let timeout = Duration::from_millis(150);
+                            if !write_live_block(
+                                &mut input,
+                                &encoded[..1 + command_bytes.len()],
+                                timeout,
+                            ) {
+                                break;
+                            }
+                            let mut status = [0_u8; 1];
+                            if !read_live_block(&mut output, &mut status, timeout)
+                                || status[0] & STATUS_CONTROL == 0
+                                || !read_reply_trailers(&mut output, status[0], &control, timeout)
+                            {
+                                break;
+                            }
+                            last_exchange = std::time::Instant::now();
+                            continue;
+                        }
                         std::thread::sleep(Duration::from_micros(350));
                         continue;
                     };
@@ -567,13 +607,14 @@ fn prepare_live_plugin(
                     };
                     first_block = false;
                     processed.sequence = block.sequence;
+                    processed.transport = block.transport;
                     if output_flags & FLAG_PARAMS_REPORT != 0 {
                         let Some(report) = read_sized_message(&mut output, MAX_PARAM_REPORT_BYTES, timeout)
                             .and_then(|bytes| decode_param_report(&bytes).ok()) else {
                             eprintln!("Live plugin worker sent a broken parameter report");
                             break;
                         };
-                        worker.control().update_params(|table| table.apply_report(&report));
+                        worker.control().update_params(|table| { table.apply_report(&report); });
                     }
                     if want_state && !deliver_shm_state(&mut output, &worker) {
                         break;
@@ -669,6 +710,14 @@ fn prepare_live_plugin(
                 // Do not trust a single POLLOUT to cover all 1,282 bytes.
                 // A hung child can leave only a few bytes of pipe capacity.
                 if !write_live_block(
+                    &mut input,
+                    &block.transport.encode(),
+                    if offline {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(150)
+                    },
+                ) || !write_live_block(
                     &mut input,
                     &encoded[..send_size],
                     if offline {

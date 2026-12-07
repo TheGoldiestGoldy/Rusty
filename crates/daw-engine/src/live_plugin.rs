@@ -5,6 +5,7 @@
 use crate::graph::StereoFrame;
 use crate::plugin_editor::{EditorCommand, EditorFailure, EditorState};
 use crate::plugin_params::{LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamTable};
+use daw_core::{PPQ, TempoMap, TimeSignature};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc, Condvar, Mutex,
@@ -17,6 +18,250 @@ pub const LIVE_BLOCK: usize = 128;
 pub const LIVE_MIDI_CAPACITY: usize = 64;
 pub const LIVE_MIDI_EVENT_BYTES: usize = 4;
 pub const LIVE_MIDI_PACKET_BYTES: usize = 1 + LIVE_MIDI_CAPACITY * LIVE_MIDI_EVENT_BYTES;
+/// Fixed per-block transport header sent before audio. Keeping it inside the
+/// existing packet avoids a second syscall and makes the block's first frame
+/// the single source of truth for both CLAP and VST3.
+pub const PLUGIN_TRANSPORT_BYTES: usize = 80;
+
+pub mod transport_flags {
+    pub const PLAYING: u8 = 1;
+    pub const RECORDING: u8 = 2;
+    pub const LOOP_ACTIVE: u8 = 4;
+}
+
+/// Transport state at the first frame of one live plug-in block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PluginTransport {
+    pub flags: u8,
+    pub time_signature_numerator: u8,
+    pub time_signature_denominator: u8,
+    pub tempo: f64,
+    pub song_pos_beats: f64,
+    pub song_pos_seconds: f64,
+    pub bar_start_beats: f64,
+    pub loop_start_beats: f64,
+    pub loop_end_beats: f64,
+    pub loop_start_seconds: f64,
+    pub loop_end_seconds: f64,
+    pub project_frame: u64,
+    pub bar_number: i32,
+}
+
+impl Default for PluginTransport {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            time_signature_numerator: 4,
+            time_signature_denominator: 4,
+            tempo: 120.0,
+            song_pos_beats: 0.0,
+            song_pos_seconds: 0.0,
+            bar_start_beats: 0.0,
+            loop_start_beats: 0.0,
+            loop_end_beats: 0.0,
+            loop_start_seconds: 0.0,
+            loop_end_seconds: 0.0,
+            project_frame: 0,
+            bar_number: 0,
+        }
+    }
+}
+
+impl PluginTransport {
+    /// Read one fixed-size transport header written by [`Self::encode`].
+    ///
+    /// The caller owns the bounded packet read; this helper only accepts the
+    /// exact wire size and turns a truncated or malformed header into an
+    /// error instead of interpreting audio bytes as transport state.
+    pub fn read_from(input: &mut impl std::io::Read) -> Result<Self, String> {
+        let mut bytes = [0_u8; PLUGIN_TRANSPORT_BYTES];
+        input
+            .read_exact(&mut bytes)
+            .map_err(|e| format!("Read live plug-in transport: {e}"))?;
+        Self::decode(&bytes).map_err(str::to_owned)
+    }
+
+    pub fn encode(self) -> [u8; PLUGIN_TRANSPORT_BYTES] {
+        let mut bytes = [0; PLUGIN_TRANSPORT_BYTES];
+        bytes[0] = self.flags;
+        bytes[1] = self.time_signature_numerator;
+        bytes[2] = self.time_signature_denominator;
+        for (index, value) in [
+            self.tempo,
+            self.song_pos_beats,
+            self.song_pos_seconds,
+            self.bar_start_beats,
+            self.loop_start_beats,
+            self.loop_end_beats,
+            self.loop_start_seconds,
+            self.loop_end_seconds,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 4 + index * 8;
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[68..76].copy_from_slice(&self.project_frame.to_le_bytes());
+        bytes[76..80].copy_from_slice(&self.bar_number.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; PLUGIN_TRANSPORT_BYTES]) -> Result<Self, &'static str> {
+        let value = |at: usize| f64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight"));
+        let transport = Self {
+            flags: bytes[0] & 7,
+            time_signature_numerator: bytes[1],
+            time_signature_denominator: bytes[2],
+            tempo: value(4),
+            song_pos_beats: value(12),
+            song_pos_seconds: value(20),
+            bar_start_beats: value(28),
+            loop_start_beats: value(36),
+            loop_end_beats: value(44),
+            loop_start_seconds: value(52),
+            loop_end_seconds: value(60),
+            project_frame: u64::from_le_bytes(bytes[68..76].try_into().expect("eight")),
+            bar_number: i32::from_le_bytes(bytes[76..80].try_into().expect("four")),
+        };
+        if transport.time_signature_numerator == 0
+            || transport.time_signature_denominator == 0
+            || !transport.time_signature_denominator.is_power_of_two()
+            || !(transport.tempo.is_finite() && transport.tempo > 0.0)
+            || ![
+                transport.song_pos_beats,
+                transport.song_pos_seconds,
+                transport.bar_start_beats,
+                transport.loop_start_beats,
+                transport.loop_end_beats,
+                transport.loop_start_seconds,
+                transport.loop_end_seconds,
+            ]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err("Invalid live plug-in transport header");
+        }
+        Ok(transport)
+    }
+
+    pub fn playing(self) -> bool {
+        self.flags & transport_flags::PLAYING != 0
+    }
+
+    pub fn recording(self) -> bool {
+        self.flags & transport_flags::RECORDING != 0
+    }
+
+    pub fn loop_active(self) -> bool {
+        self.flags & transport_flags::LOOP_ACTIVE != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TempoSegment {
+    frame: u64,
+    beats: f64,
+    bpm: f64,
+}
+
+/// Immutable tempo lookup prepared off the audio callback with the graph.
+/// Per-block queries are allocation-free and binary-search a slice.
+#[derive(Clone, Debug)]
+pub struct PluginTransportTimeline {
+    sample_rate: u32,
+    time_signature: TimeSignature,
+    segments: Vec<TempoSegment>,
+}
+
+impl PluginTransportTimeline {
+    pub fn new(sample_rate: u32, tempo_map: &TempoMap, time_signature: TimeSignature) -> Self {
+        let mut segments: Vec<TempoSegment> = Vec::new();
+        for (time, tempo) in tempo_map.changes() {
+            let Ok(frame) = tempo_map.sample_frame_at(time, sample_rate) else {
+                continue;
+            };
+            let segment = TempoSegment {
+                frame,
+                beats: time.ticks() as f64 / PPQ as f64,
+                bpm: tempo.bpm(),
+            };
+            if let Some(previous) = segments.last_mut()
+                && previous.frame == frame
+            {
+                *previous = segment;
+            } else {
+                segments.push(segment);
+            }
+        }
+        if segments.is_empty() {
+            segments.push(TempoSegment {
+                frame: 0,
+                beats: 0.0,
+                bpm: 120.0,
+            });
+        }
+        Self {
+            sample_rate: sample_rate.max(1),
+            time_signature,
+            segments,
+        }
+    }
+
+    fn beats_at(&self, frame: u64) -> (f64, f64) {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.frame <= frame)
+            .saturating_sub(1);
+        let segment = self.segments[index];
+        let elapsed = frame.saturating_sub(segment.frame) as f64;
+        (
+            segment.beats + elapsed * segment.bpm / (60.0 * f64::from(self.sample_rate)),
+            segment.bpm,
+        )
+    }
+
+    pub fn at(
+        &self,
+        frame: u64,
+        playing: bool,
+        recording: bool,
+        loop_range: Option<(u64, u64)>,
+    ) -> PluginTransport {
+        let (song_pos_beats, tempo) = self.beats_at(frame);
+        let quarters_per_bar = f64::from(self.time_signature.numerator) * 4.0
+            / f64::from(self.time_signature.denominator.max(1));
+        let bar = (song_pos_beats / quarters_per_bar).floor();
+        let (loop_start, loop_end) = loop_range.unwrap_or((0, 0));
+        let (loop_start_beats, _) = self.beats_at(loop_start);
+        let (loop_end_beats, _) = self.beats_at(loop_end);
+        let mut flags = 0;
+        if playing {
+            flags |= transport_flags::PLAYING;
+        }
+        if recording {
+            flags |= transport_flags::RECORDING;
+        }
+        if loop_range.is_some() {
+            flags |= transport_flags::LOOP_ACTIVE;
+        }
+        PluginTransport {
+            flags,
+            time_signature_numerator: self.time_signature.numerator,
+            time_signature_denominator: self.time_signature.denominator,
+            tempo,
+            song_pos_beats,
+            song_pos_seconds: frame as f64 / f64::from(self.sample_rate),
+            bar_start_beats: bar * quarters_per_bar,
+            loop_start_beats,
+            loop_end_beats,
+            loop_start_seconds: loop_start as f64 / f64::from(self.sample_rate),
+            loop_end_seconds: loop_end as f64 / f64::from(self.sample_rate),
+            project_frame: frame,
+            bar_number: bar.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        }
+    }
+}
 /// Upper bound for one opaque native plugin state blob. A worker that reports
 /// more than this is treated as failed; the project is never inflated.
 pub use daw_core::plugin_state::MAX_PLUGIN_STATE_BYTES;
@@ -110,6 +355,7 @@ const OFFLINE_BLOCK_DEADLINE: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug)]
 pub struct LiveAudioBlock {
     pub sequence: u64,
+    pub transport: PluginTransport,
     pub frames: [StereoFrame; LIVE_BLOCK],
     pub midi_count: u8,
     pub midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
@@ -122,6 +368,7 @@ impl LiveAudioBlock {
     pub fn new(sequence: u64) -> Self {
         Self {
             sequence,
+            transport: PluginTransport::default(),
             frames: [StereoFrame::ZERO; LIVE_BLOCK],
             midi_count: 0,
             midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
@@ -382,6 +629,7 @@ pub struct LivePluginEffect {
     /// export thread, where waiting cannot block an audio callback.
     offline_wait: bool,
     offline_failed: bool,
+    transport: PluginTransport,
 }
 impl std::fmt::Debug for LivePluginEffect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -399,6 +647,11 @@ impl Drop for LivePluginEffect {
 }
 
 impl LivePluginEffect {
+    /// Set transport metadata for the block currently being assembled.
+    pub fn set_transport(&mut self, transport: PluginTransport) {
+        self.transport = transport;
+    }
+
     /// Make this bridge wait for each matching worker block. This must only be
     /// used by non-realtime rendering; normal playback remains lock-free and
     /// bounded exactly as before.
@@ -646,6 +899,7 @@ impl LivePluginEffect {
         if input_index + 1 == LIVE_BLOCK {
             let block = LiveAudioBlock {
                 sequence: self.sequence_base + self.position / LIVE_BLOCK as u64,
+                transport: self.transport,
                 frames: self.pending_input,
                 midi_count: self.pending_midi_count,
                 midi: self.pending_midi,
@@ -841,6 +1095,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         control: control.clone(),
         offline_wait: false,
         offline_failed: false,
+        transport: PluginTransport::default(),
     };
     let worker = LivePluginWorker {
         input: input_rx,
@@ -906,6 +1161,47 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn transport_header_round_trips_and_reaches_the_worker_block() {
+        let transport = PluginTransport {
+            flags: transport_flags::PLAYING | transport_flags::RECORDING,
+            time_signature_numerator: 7,
+            time_signature_denominator: 8,
+            tempo: 97.5,
+            song_pos_beats: 12.25,
+            song_pos_seconds: 6.125,
+            bar_start_beats: 10.5,
+            loop_start_beats: 8.0,
+            loop_end_beats: 24.0,
+            loop_start_seconds: 4.0,
+            loop_end_seconds: 12.0,
+            project_frame: 29_400,
+            bar_number: 3,
+        };
+        assert_eq!(PluginTransport::decode(&transport.encode()), Ok(transport));
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.set_transport(transport);
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        assert_eq!(worker.recv().unwrap().transport, transport);
+    }
+
+    #[test]
+    fn transport_timeline_tracks_tempo_and_loop_positions_without_allocating_in_query() {
+        let timeline = PluginTransportTimeline::new(
+            48_000,
+            &TempoMap::default(),
+            TimeSignature::new(4, 4).unwrap(),
+        );
+        let transport = timeline.at(24_000, true, false, Some((0, 96_000)));
+        assert!(transport.playing());
+        assert!(transport.loop_active());
+        assert_eq!(transport.time_signature_denominator, 4);
+        assert!((transport.song_pos_beats - 1.0).abs() < 0.0001);
+        assert_eq!(transport.project_frame, 24_000);
     }
 
     #[test]

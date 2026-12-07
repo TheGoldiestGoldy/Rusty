@@ -14,7 +14,9 @@
 //! bridge thread (host) and the child's audio thread do.
 
 use crate::graph::StereoFrame;
-use crate::live_plugin::{LIVE_BLOCK, LIVE_MIDI_PACKET_BYTES};
+use crate::live_plugin::{
+    LIVE_BLOCK, LIVE_MIDI_PACKET_BYTES, PLUGIN_TRANSPORT_BYTES, PluginTransport,
+};
 use crate::plugin_params::LIVE_PARAM_PACKET_BYTES;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -59,10 +61,16 @@ struct SlotHeader {
     output_flags: AtomicU32,
 }
 const SLOT_HEADER_BYTES: usize = 24;
+const INPUT_TRANSPORT_AT: usize = SLOT_HEADER_BYTES;
 /// The output frames follow the input packets, padded to 4 bytes so the
 /// `StereoFrame` copies stay aligned.
-const OUTPUT_FRAMES_AT: usize =
-    (SLOT_HEADER_BYTES + FRAMES_BYTES + LIVE_MIDI_PACKET_BYTES + LIVE_PARAM_PACKET_BYTES + 3) & !3;
+const OUTPUT_FRAMES_AT: usize = (SLOT_HEADER_BYTES
+    + PLUGIN_TRANSPORT_BYTES
+    + FRAMES_BYTES
+    + LIVE_MIDI_PACKET_BYTES
+    + LIVE_PARAM_PACKET_BYTES
+    + 3)
+    & !3;
 const SLOT_FIXED: usize = OUTPUT_FRAMES_AT + FRAMES_BYTES;
 const SLOT_BYTES: usize = (SLOT_FIXED + 7) & !7;
 /// Full region size in bytes.
@@ -73,7 +81,7 @@ const fn slot_offset(index: u32) -> usize {
     HEADER_BYTES + index as usize * SLOT_BYTES
 }
 const fn input_frames_at() -> usize {
-    SLOT_HEADER_BYTES
+    INPUT_TRANSPORT_AT + PLUGIN_TRANSPORT_BYTES
 }
 const fn input_midi_at() -> usize {
     input_frames_at() + FRAMES_BYTES
@@ -420,6 +428,11 @@ impl HostShm {
         unsafe {
             let base = std::ptr::from_ref(slot).cast_mut().cast::<u8>();
             std::ptr::copy_nonoverlapping(
+                block.transport.encode().as_ptr(),
+                base.add(INPUT_TRANSPORT_AT),
+                PLUGIN_TRANSPORT_BYTES,
+            );
+            std::ptr::copy_nonoverlapping(
                 block.frames.as_ptr().cast::<u8>(),
                 base.add(input_frames_at()),
                 FRAMES_BYTES,
@@ -581,9 +594,9 @@ impl ChildShm {
         eventfd_read(self.ready_event, true)
     }
 
-    /// Also watch the control pipe, so a worker exits when its parent is gone
-    /// even though it holds a local reference to the eventfd.
-    pub fn wait_ready_with_control(&mut self, control: BorrowedFd<'_>) -> bool {
+    /// Also watch the control pipe, so a worker can service editor/state
+    /// messages while no audio block is in flight.
+    pub fn wait_ready_with_control(&mut self, control: BorrowedFd<'_>) -> ChildWake {
         let mut sources = [
             libc::pollfd {
                 fd: self.ready_event,
@@ -603,10 +616,16 @@ impl ChildShm {
             if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return result > 0
-                && sources[1].revents == 0
-                && sources[0].revents == libc::POLLIN
-                && eventfd_read(self.ready_event, false);
+            if result <= 0 {
+                return ChildWake::Closed;
+            }
+            if sources[1].revents != 0 {
+                return ChildWake::Control;
+            }
+            if sources[0].revents == libc::POLLIN && eventfd_read(self.ready_event, false) {
+                return ChildWake::Audio;
+            }
+            return ChildWake::Closed;
         }
     }
 
@@ -702,6 +721,14 @@ impl ChildShm {
     }
 }
 
+/// What woke a shared-memory worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChildWake {
+    Audio,
+    Control,
+    Closed,
+}
+
 impl Drop for ChildShm {
     fn drop(&mut self) {
         // SAFETY: unmaps this side's mapping and closes the event fds; the
@@ -736,6 +763,19 @@ impl BlockJob<'_> {
         // SAFETY: the header lives inside the mapped region, which outlives
         // this job.
         unsafe { (*self.slot).header.input_flags.load(Ordering::Acquire) }
+    }
+
+    /// Copy and validate the transport header published with this block.
+    pub fn transport(&self) -> Option<PluginTransport> {
+        let mut bytes = [0_u8; PLUGIN_TRANSPORT_BYTES];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (self.slot as *const u8).add(INPUT_TRANSPORT_AT),
+                bytes.as_mut_ptr(),
+                PLUGIN_TRANSPORT_BYTES,
+            );
+        }
+        PluginTransport::decode(&bytes).ok()
     }
 
     /// Copy the input audio out (the child works on its own buffers).

@@ -740,6 +740,11 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
 }
 
 impl RenderEngine {
+    fn recording(&self) -> bool {
+        let start = self.telemetry.recording_start.load(Ordering::Acquire);
+        start != 0 && self.engine_frame >= start
+    }
+
     pub fn graph(&self) -> &AudioGraph {
         &self.graph
     }
@@ -1288,6 +1293,12 @@ impl RenderEngine {
         self.advance_gain_ramps();
         let sample = if self.playing {
             let frame = self.project_frame;
+            let recording = self.recording();
+            self.graph
+                .prepare_plugin_transport(frame, true, recording, self.loop_range);
+            if let Some(old) = &mut self.fading {
+                old.prepare_plugin_transport(frame, true, recording, self.loop_range);
+            }
             let fading = self.fading.is_some();
             let result = self.graph.render_frame(frame);
             let result = self.crossfade(result, |old, new| {
@@ -1308,6 +1319,11 @@ impl RenderEngine {
             result
         } else if self.monitoring {
             let frame = self.project_frame;
+            self.graph
+                .prepare_plugin_transport(frame, false, false, self.loop_range);
+            if let Some(old) = &mut self.fading {
+                old.prepare_plugin_transport(frame, false, false, self.loop_range);
+            }
             let result = self.graph.render_midi_frame(frame);
             self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, false, new.source_frames())
@@ -1338,6 +1354,12 @@ impl RenderEngine {
     /// Render one block of the current graph into `self.block[..len]`.
     fn render_graph_block(&mut self, len: usize, with_audio: bool) {
         let start = self.project_frame;
+        self.graph.prepare_plugin_transport(
+            start,
+            with_audio && self.playing,
+            with_audio && self.recording(),
+            self.loop_range,
+        );
         let Some(pool) = self.pool.as_mut() else {
             let out = &mut self.block[..len];
             if with_audio {
