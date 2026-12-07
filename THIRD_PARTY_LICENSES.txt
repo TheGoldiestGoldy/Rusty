@@ -89,7 +89,7 @@ GNU Compiler Collection runtime (libgcc_s)
   Source: https://gcc.gnu.org/
 
 
-PART 3. RUST CRATES (293)
+PART 3. RUST CRATES (294)
 ------------------------
 
 ab_glyph 0.2.32
