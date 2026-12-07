@@ -201,13 +201,14 @@ mod record_timing_tests {
             device_id: "jack:output".into(),
             sample_rate: 48_000,
             channels: 2,
+            physical_output_channels: 2,
             requested_fixed_buffer_frames: None,
             jack_buffer_frames_at_open: Some(512),
             jack_route: None,
             rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,
             render_workers: 0,
         };
-        let channels = RecordInputChannels::Stereo;
+        let channels = InputChannelMap::Stereo(0);
         let key = calibration_key_for_output(&source, channels, &info, 512, 128).unwrap();
         let mut settings = AppSettings::default();
         settings.confirmed_input_calibrations.insert(key.clone());
@@ -266,7 +267,7 @@ mod record_timing_tests {
         let mut sink = CaptureSink {
             timed_next_frame: None,
             physical_channels: 1,
-            selected_channels: RecordInputChannels::Mono1,
+            selected_channels: InputChannelMap::Mono(0).byte_offsets(),
             producer,
             dropped: Arc::default(),
             monitor: Arc::new(RecordingMonitor::new()),

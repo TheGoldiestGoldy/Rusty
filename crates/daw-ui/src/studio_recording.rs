@@ -284,7 +284,7 @@ struct TimedInputGate {
 struct TimedHardwareInput<'a> {
     clock: &'a CaptureClock,
     source: &'a CaptureSource,
-    channels: RecordInputChannels,
+    channels: InputChannelMap,
 }
 
 struct CaptureClock {
@@ -331,10 +331,78 @@ impl CaptureClock {
     }
 }
 
+/// Live capture mapping. Only the original three choices have a project
+/// representation; additional physical routes remain session-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputChannelMap {
+    Mono(usize),
+    Stereo(usize),
+}
+
+impl Default for InputChannelMap {
+    fn default() -> Self { Self::Stereo(0) }
+}
+
+impl From<RecordInputChannels> for InputChannelMap {
+    fn from(value: RecordInputChannels) -> Self {
+        match value {
+            RecordInputChannels::Mono1 => Self::Mono(0),
+            RecordInputChannels::Mono2 => Self::Mono(1),
+            RecordInputChannels::Stereo => Self::Stereo(0),
+        }
+    }
+}
+
+impl InputChannelMap {
+    fn legacy(self) -> Option<RecordInputChannels> {
+        match self {
+            Self::Mono(0) => Some(RecordInputChannels::Mono1),
+            Self::Mono(1) => Some(RecordInputChannels::Mono2),
+            Self::Stereo(0) => Some(RecordInputChannels::Stereo),
+            _ => None,
+        }
+    }
+
+    fn options(channels: usize) -> impl Iterator<Item = Self> {
+        (0..channels).map(Self::Mono).chain((0..channels / 2).map(|pair| Self::Stereo(pair * 2)))
+    }
+
+    fn for_source(self, channels: usize) -> Self {
+        if self == Self::Stereo(0) && channels == 1 { Self::Mono(0) } else { self }
+    }
+
+    fn supported_by(self, channels: usize) -> bool {
+        match self { Self::Mono(first) => first < channels, Self::Stereo(first) => first + 1 < channels }
+    }
+
+    fn wav_channels(self) -> u16 {
+        match self { Self::Mono(_) => 1, Self::Stereo(_) => 2 }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Mono(first) => format!("Input {} (Mono)", first + 1),
+            Self::Stereo(first) => format!("Stereo {}–{}", first + 1, first + 2),
+        }
+    }
+
+    fn menu_label(self) -> String {
+        let label = self.label();
+        if self.legacy().is_some() { label } else { format!("{label} (session only)") }
+    }
+
+    fn byte_offsets(self) -> [usize; 2] {
+        match self {
+            Self::Mono(first) => [first * 4; 2],
+            Self::Stereo(first) => [first * 4, (first + 1) * 4],
+        }
+    }
+}
+
 struct CaptureSink {
     timed_next_frame: Option<i64>,
     physical_channels: usize,
-    selected_channels: RecordInputChannels,
+    selected_channels: [usize; 2],
     producer: rtrb::Producer<StereoFrame>,
     dropped: Arc<AtomicU64>,
     monitor: Arc<RecordingMonitor>,
@@ -348,22 +416,9 @@ impl Drop for CaptureSink {
     }
 }
 
-fn capture_frame(bytes: &[u8], channels: RecordInputChannels) -> StereoFrame {
-    let read = |index: usize| {
-        let offset = index * 4;
-        f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-    };
-    match channels {
-        RecordInputChannels::Mono1 => {
-            let sample = read(0);
-            StereoFrame { left: sample, right: sample }
-        }
-        RecordInputChannels::Mono2 => {
-            let sample = read(1);
-            StereoFrame { left: sample, right: sample }
-        }
-        RecordInputChannels::Stereo => StereoFrame { left: read(0), right: read(1) },
-    }
+fn capture_frame(bytes: &[u8], [left, right]: [usize; 2]) -> StereoFrame {
+    let read = |offset| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    StereoFrame { left: read(left), right: read(right) }
 }
 
 impl pulseaudio::RecordSink for CaptureSink {
@@ -540,13 +595,38 @@ fn open_cpal_capture(
     use cpal::traits::{DeviceTrait, StreamTrait};
 
     let jack = id.host() == cpal::HostId::Jack;
-    let before = jack.then(daw_engine::driver::JackGraph::open).flatten()
-        .map(|graph| graph.stream_clients(true));
+    let graph = jack.then(daw_engine::driver::JackGraph::open).flatten();
+    let before = graph.as_ref().map(|graph| graph.stream_clients(true));
+    let expected_ports = graph.as_ref().and_then(|graph| graph.system_ports(true));
     let device = daw_engine::driver::direct_input_device(id)
         .ok_or_else(|| format!("The selected input {id} is unavailable"))?;
-    let opened = device.id().map_err(|e| e.to_string())?;
+    let opened = device.id().map_err(|error| error.to_string())?;
+    let minimum = sink.selected_channels[0].max(sink.selected_channels[1]) / 4 + 1;
+    let channels = if jack {
+        let width = expected_ports.as_ref().filter(|ports| !ports.is_empty()).map_or(2, Vec::len);
+        if width < minimum {
+            return Err(format!("The selected JACK input needs {minimum} channels, but only {width} remain"));
+        }
+        width
+    } else {
+        // A plug PCM can accept several channel counts. Request stereo for
+        // the legacy first pair and the smallest real width for higher inputs.
+        let preferred = minimum.max(sink.physical_channels.min(2));
+        let width_limit = daw_engine::driver::alsa_input_channels(id, rate);
+        if minimum > width_limit.unwrap_or(2) {
+            return Err(format!("The selected input {id} no longer has physical channel {minimum}"));
+        }
+        device.supported_input_configs().map_err(|error| format!("Query {id}: {error}"))?
+            .filter(|config| config.sample_format() == cpal::SampleFormat::F32
+                && (config.min_sample_rate()..=config.max_sample_rate()).contains(&rate))
+            .map(|config| usize::from(config.channels()))
+            .filter(|&count| count >= minimum && width_limit.is_none_or(|limit| count <= limit))
+            .min_by_key(|&count| (count < preferred, count))
+            .ok_or_else(|| format!("The selected input {id} no longer supports the requested channels at {rate} Hz"))?
+    };
+    sink.physical_channels = channels;
     let config = cpal::StreamConfig {
-        channels: sink.physical_channels as u16,
+        channels: u16::try_from(channels).map_err(|error| error.to_string())?,
         sample_rate: rate,
         buffer_size: if jack { cpal::BufferSize::Default } else { cpal::BufferSize::Fixed(buffer_frames) },
     };
@@ -577,6 +657,11 @@ fn open_cpal_capture(
         let route = before.as_ref().and_then(|before| {
             daw_engine::driver::JackRoute::opened(before, true, usize::from(config.channels))
         });
+        if let Some(expected) = &expected_ports && !expected.is_empty()
+            && !route.as_ref().is_some_and(|route| route.matches_system_ports(expected))
+        {
+            return Err("The JACK capture ports changed or did not match their channel numbers".into());
+        }
         PinnedCaptureStream::Jack { _stream: stream, route }
     } else {
         PinnedCaptureStream::Alsa { _stream: stream }
@@ -596,7 +681,7 @@ struct CaptureInput {
 impl CaptureInput {
     fn open(
         source: &CaptureSource,
-        channels: RecordInputChannels,
+        channels: InputChannelMap,
         rate: u32,
         buffer_frames: u32,
         monitor: Arc<RecordingMonitor>,
@@ -611,7 +696,7 @@ impl CaptureInput {
         let sink = CaptureSink {
             timed_next_frame: None,
             physical_channels: source.channels,
-            selected_channels: channels,
+            selected_channels: channels.byte_offsets(),
             producer,
             monitor,
             done,
@@ -670,14 +755,14 @@ impl CaptureInput {
         self,
         path: &Path,
         rate: u32,
-        channels: RecordInputChannels,
+        channels: InputChannelMap,
     ) -> Result<CaptureSession, String> {
         let stopped = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(CapturePreview::new());
         let writer_stop = Arc::clone(&stopped);
         let writer = spawn_wav_writer_until(
             partial_path(path), self.consumer, move || writer_stop.load(Ordering::Acquire), rate,
-            if channels == RecordInputChannels::Stereo { 2 } else { 1 },
+            channels.wav_channels(),
             Arc::clone(&preview), Some(Arc::clone(&self.clock)),
         )?;
         Ok(CaptureSession {
@@ -869,7 +954,8 @@ fn select_track_capture_source<'a>(
         return sources.iter().find(|source| source.saved_id() == id).or_else(|| {
             sources.iter().find(|source| {
                 matches!(source.saved_id().as_ref(), ALSA_DEFAULT_INPUT | JACK_DEFAULT_INPUT)
-                    && source.id.id() == id && legacy_label == Some(source.label.as_str())
+                    && source.id.id() == id && (legacy_label == Some(source.label.as_str())
+                        || (source.saved_id() == JACK_DEFAULT_INPUT && legacy_label == Some("JACK capture (stereo)")))
             })
         }).ok_or_else(|| {
             "The selected recording device is unavailable. Choose a new input in Devices.".into()
@@ -878,7 +964,8 @@ fn select_track_capture_source<'a>(
     let Some(label) = legacy_label else {
         return select_capture_source(None, sources);
     };
-    let mut matches = sources.iter().filter(|source| source.label == label);
+    let mut matches = sources.iter().filter(|source| source.label == label
+        || (source.saved_id() == JACK_DEFAULT_INPUT && label == "JACK capture (stereo)"));
     match (matches.next(), matches.next()) {
         (Some(source), None) => Ok(source),
         _ => Err("The saved recording label is missing or ambiguous. Choose its input in Devices.".into()),
@@ -893,38 +980,51 @@ enum TrackInputStatus<'a> {
 
 struct InputProbe {
     source_id: cpal::DeviceId,
-    channels: RecordInputChannels,
+    channels: InputChannelMap,
     rate: u32,
     input: Result<CaptureInput, String>,
     attempted_at: Instant,
 }
 
 impl InputProbe {
-    fn matches(&self, source: &CaptureSource, channels: RecordInputChannels, rate: u32) -> bool {
+    fn matches(&self, source: &CaptureSource, channels: InputChannelMap, rate: u32) -> bool {
         self.source_id == source.id && self.channels == channels && self.rate == rate
     }
 }
 
+fn jack_capture_source(physical_channels: usize) -> CaptureSource {
+    CaptureSource {
+        id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
+        label: if physical_channels == 2 { "JACK capture (stereo)" } else { "JACK capture" }.into(),
+        // Retain a stereo manual patch point on unnumbered or empty graphs.
+        channels: if physical_channels == 0 { 2 } else { physical_channels },
+    }
+}
+
+fn alsa_capture_source(device: daw_engine::driver::DeviceChoice, rate: u32) -> CaptureSource {
+    CaptureSource {
+        label: format!("ALSA · {}", device.label),
+        channels: daw_engine::driver::alsa_input_channels(&device.id, rate).unwrap_or(2),
+        id: device.id,
+    }
+}
+
 impl Studio {
-    fn discover_capture_devices(backend: Backend) -> Result<Vec<CaptureSource>, String> {
+    fn discover_capture_devices(backend: Backend, rate: u32) -> Result<Vec<CaptureSource>, String> {
         if backend == Backend::Jack {
-            daw_engine::driver::JackGraph::open()
+            let graph = daw_engine::driver::JackGraph::open()
                 .ok_or("JACK input unavailable. Start the server and check its capture ports.")?;
-            return Ok(vec![CaptureSource {
-                id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
-                label: "JACK capture (stereo)".into(),
-                channels: 2,
-            }]);
+            let channels = graph.system_ports(true).map_or(0, |ports| ports.len());
+            return Ok(vec![jack_capture_source(channels)]);
         }
         let mut sources = capture_sources_for_backend(backend, Self::available_input_devices())?;
         if backend == Backend::Alsa {
             sources.extend(daw_engine::driver::direct_input_devices(cpal::HostId::Alsa).into_iter()
                 .filter(|device| device.id.id() != "default")
-                .map(|device| CaptureSource {
-                    label: format!("ALSA · {}", device.label),
-                    id: device.id,
-                    channels: 2,
-                }));
+                .map(|device| alsa_capture_source(device, rate)));
+            if let Some(default) = sources.iter_mut().find(|source| source.saved_id() == ALSA_DEFAULT_INPUT) {
+                default.channels = daw_engine::driver::alsa_input_channels(&default.id, rate).unwrap_or(2);
+            }
         }
         Ok(sources)
     }
@@ -967,7 +1067,16 @@ impl Studio {
         }
         if let Some(receiver) = &self.capture_refresh {
             match receiver.try_recv() {
-                Ok(result) => {
+                Ok(mut result) => {
+                    if let Ok(devices) = &mut result
+                        && let Some((_, Ok(previous))) = &self.capture_devices
+                    {
+                        for source in devices.iter_mut().filter(|source| source.channels == 0) {
+                            if let Some(known) = previous.iter().find(|known| known.id == source.id) {
+                                source.channels = known.channels;
+                            }
+                        }
+                    }
                     self.capture_devices = Some((Instant::now(), result));
                     self.capture_refresh = None;
                 }
@@ -985,10 +1094,11 @@ impl Studio {
         if stale && self.capture_refresh.is_none() {
             let (sender, receiver) = std::sync::mpsc::channel();
             let backend = self.backend;
+            let rate = self.sample_rate;
             let spawned = std::thread::Builder::new()
                 .name("rusty-input-discovery".into())
                 .spawn(move || {
-                    let _ = sender.send(Self::discover_capture_devices(backend));
+                    let _ = sender.send(Self::discover_capture_devices(backend, rate));
                 });
             if spawned.is_ok() {
                 self.capture_refresh = Some(receiver);
@@ -1013,7 +1123,7 @@ impl Studio {
     fn track_capture_settings(
         &self,
         track_id: Option<u64>,
-    ) -> Result<(&CaptureSource, RecordInputChannels), String> {
+    ) -> Result<(&CaptureSource, InputChannelMap), String> {
         let devices = self.capture_devices.as_ref()
             .ok_or("Recording inputs have not been discovered")?.1.as_ref()
             .map_err(|error| format!("Cannot query recording inputs: {error}"))?;
@@ -1025,8 +1135,8 @@ impl Studio {
             track.and_then(|track| track.record_input.as_deref()),
             devices,
         )?;
-        let channels = track.map_or(RecordInputChannels::default(), |track| {
-            track.record_input_channels
+        let channels = track.map_or(InputChannelMap::default(), |track| {
+            self.live_input_channels(track)
         }).for_source(source.channels);
         if !channels.supported_by(source.channels) {
             return Err(format!("{} is unavailable on {}", channels.label(), source.label));
@@ -1106,7 +1216,7 @@ impl Studio {
         Ok(())
     }
 
-    fn open_track_capture(&mut self, track_id: u64, source: &CaptureSource, channels: RecordInputChannels, monitor: Arc<RecordingMonitor>) -> Result<CaptureInput, String> {
+    fn open_track_capture(&mut self, track_id: u64, source: &CaptureSource, channels: InputChannelMap, monitor: Arc<RecordingMonitor>) -> Result<CaptureInput, String> {
         let input = CaptureInput::open(source, channels, self.sample_rate, self.buffer_frames, monitor)?;
         input.stream.restore_jack_route(self.audio_health.jack_capture_to_restore.get(&track_id))?;
         self.audio_health.jack_capture_to_restore.remove(&track_id);
@@ -1409,7 +1519,7 @@ impl Studio {
                     // this track then refuse an accidental silent substitution.
                     track.record_input = Some(input_name.clone());
                     track.record_input_id = Some(source.saved_id().into_owned());
-                    track.record_input_channels = channels;
+                    if let Some(legacy) = channels.legacy() { track.record_input_channels = legacy; }
                     self.dirty = true;
                 }
                 if started_transport && timing.is_none() {
@@ -2007,9 +2117,9 @@ mod recorder_tests {
         let lanes = [0.125_f32, -0.375, -0.0625, 0.25];
         let bytes = lanes.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
         for (channels, expected_peak, expected_samples) in [
-            (RecordInputChannels::Mono1, 0.125, vec![lanes[0], lanes[2]]),
-            (RecordInputChannels::Mono2, 0.375, vec![lanes[1], lanes[3]]),
-            (RecordInputChannels::Stereo, 0.375, lanes.to_vec()),
+            (InputChannelMap::Mono(0), 0.125, vec![lanes[0], lanes[2]]),
+            (InputChannelMap::Mono(1), 0.375, vec![lanes[1], lanes[3]]),
+            (InputChannelMap::Stereo(0), 0.375, lanes.to_vec()),
         ] {
             let (producer, mut consumer) = rtrb::RingBuffer::<StereoFrame>::new(4);
             let (done, _callback_done) = std::sync::mpsc::sync_channel(1);
@@ -2018,7 +2128,7 @@ mod recorder_tests {
             let mut sink = CaptureSink {
                 timed_next_frame: None,
                 physical_channels: 2,
-                selected_channels: channels,
+                selected_channels: channels.byte_offsets(),
                 producer,
                 dropped: Arc::new(AtomicU64::new(0)),
                 monitor: Arc::clone(&monitor),
@@ -2048,9 +2158,10 @@ mod recorder_tests {
             assert_eq!(
                 monitor.take(&mut cursor),
                 match channels {
-                    RecordInputChannels::Mono1 => StereoFrame { left: lanes[0], right: lanes[0] },
-                    RecordInputChannels::Mono2 => StereoFrame { left: lanes[1], right: lanes[1] },
-                    RecordInputChannels::Stereo => StereoFrame { left: lanes[0], right: lanes[1] },
+                    InputChannelMap::Mono(0) => StereoFrame { left: lanes[0], right: lanes[0] },
+                    InputChannelMap::Mono(1) => StereoFrame { left: lanes[1], right: lanes[1] },
+                    InputChannelMap::Stereo(0) => StereoFrame { left: lanes[0], right: lanes[1] },
+                    _ => unreachable!("legacy test channel"),
                 },
             );
             drop(sink);
@@ -2059,7 +2170,7 @@ mod recorder_tests {
                 "rusty-capture-channel-{}-{channels:?}.wav",
                 std::process::id(),
             ));
-            let wav_channels = if channels == RecordInputChannels::Stereo { 2 } else { 1 };
+            let wav_channels = channels.wav_channels();
             let writer = spawn_wav_writer(
                 path.clone(),
                 consumer,
@@ -2696,7 +2807,7 @@ pub fn probe_live_capture() -> Result<(), String> {
     let result = (|| -> Result<(),String> {
         let open_at=std::time::Instant::now();
         let monitor = Arc::new(RecordingMonitor::new());
-        let channels = RecordInputChannels::default().for_source(source.channels);
+        let channels = InputChannelMap::default().for_source(source.channels);
         let mut input = CaptureInput::open(source, channels, rate, CAPTURE_FRAGMENT_FRAMES, Arc::clone(&monitor))?;
         input.wait_ready()?;
         let parts = input.prepare_take(&path, rate, channels)?;
