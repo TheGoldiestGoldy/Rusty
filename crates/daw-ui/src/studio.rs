@@ -2984,6 +2984,16 @@ impl Studio {
         missing: Vec<String>,
     ) {
         self.error = None;
+        // A parked graph can keep the old workers alive until the next start.
+        for runtime in self.live_plugin_runtimes.values() {
+            if matches!(
+                runtime.control.editor_state(),
+                EditorState::Opening | EditorState::Open
+            ) {
+                runtime.control.close_editor();
+            }
+        }
+        self.plugin_editors.clear();
         self.stop_playback();
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;

@@ -319,6 +319,45 @@ mod plugin_editor_tests {
     }
 
     #[test]
+    fn opening_another_project_clears_editor_wishes_for_matching_inserts() {
+        let ctx = eg_test_context();
+        let creation = eframe::CreationContext::_new_kittest(ctx);
+        let mut studio = Studio::new(&creation, None);
+        studio.plugin_autoload = false;
+        let mut project = Project::new("First project", Tempo::default());
+        let mut track = Track::new(5, "Bass", TrackKind::Midi);
+        track.live_inserts.push(ClapLiveInsert {
+            uid: 101,
+            bundle: PathBuf::from("/no/such/Rusty Test.clap"),
+            class_id: "x".into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+        });
+        project.tracks.push(track);
+        studio.install_project(
+            PathBuf::from("first.rusty"),
+            project.clone(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        studio.plugin_editors.insert((5, 101), EditorWish::default());
+        studio.sync_plugin_editors();
+        assert!(studio.plugin_editor_wanted(5, 0));
+
+        project.name = "Second project".into();
+        studio.install_project(
+            PathBuf::from("second.rusty"),
+            project,
+            HashMap::new(),
+            Vec::new(),
+        );
+        studio.sync_plugin_editors();
+        assert_eq!(studio.project.name, "Second project");
+        assert!(!studio.plugin_editor_wanted(5, 0));
+    }
+
+    #[test]
     fn editor_wishes_follow_insert_uids_after_removal_and_reordering() {
         let ctx = eg_test_context();
         let creation = eframe::CreationContext::_new_kittest(ctx);
