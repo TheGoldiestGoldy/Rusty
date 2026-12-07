@@ -1864,7 +1864,7 @@ impl Studio {
                         NodeSpec::audio(
                             monitor_id,
                             Source::LiveInput {
-                                cursor: monitor.next_index(),
+                                cursor: monitor.clocked_cursor(self.buffer_frames),
                                 monitor,
                             },
                         )
@@ -2283,8 +2283,12 @@ impl Studio {
         &mut self,
         select_first_scene: bool,
         capture: Option<TrackCapture>,
-        recording: Option<(RecordingPlan, Option<&CaptureClock>)>,
+        recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
     ) {
+        if self.settings.calibration_job.is_some() {
+            self.error = Some("Finish the latency measurement before playing".into());
+            return;
+        }
         self.live_swap_pending = false;
         self.playback_view = self.view;
         self.midi_reset_routing();
@@ -2371,11 +2375,13 @@ impl Studio {
             let telemetry = driver.telemetry();
             telemetry.recording_start.store(0, Ordering::Release);
             telemetry.count_in_remaining.store(0, Ordering::Release);
-            if let Some(clock) = clock {
-                let _ = clock.timed_gate.set(TimedInputGate {
+            if let Some(input) = clock {
+                let offset = self.input_offset(input.source, input.channels, &driver);
+                let _ = input.clock.timed_gate.set(TimedInputGate {
                     telemetry: Arc::clone(telemetry),
                     rate: self.sample_rate,
                     limit: plan.end.map_or(u64::MAX, |end| end - plan.start),
+                    offset,
                 });
             }
             EngineCommand::BeginRecording {
@@ -2796,6 +2802,7 @@ impl Studio {
                 return;
             }
         };
+        self.cancel_input_calibration();
         // Prepared peaks are necessary for visible waveforms before Play.
         // Missing media is reported, not silently drawn as empty audio.
         let mut media = HashMap::new();
@@ -3140,6 +3147,7 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
             self.warm_output_once();
         }
@@ -3685,6 +3693,7 @@ include!("studio_midi_files.rs");
 include!("studio_session.rs");
 include!("studio_hover_help.rs");
 include!("studio_recording.rs");
+include!("studio_input_calibration.rs");
 include!("studio_record_timing.rs");
 include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");

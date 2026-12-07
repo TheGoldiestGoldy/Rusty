@@ -25,6 +25,7 @@ struct ActiveRecording {
     armed_ns: u64,
     clock: Arc<CaptureClock>,
     output_delay_frames: u64,
+    calibration: Option<CalibratedTake>,
     preview: Arc<CapturePreview>,
     alignment: RecordingAlignment,
     progress_frames: u64,
@@ -260,6 +261,13 @@ struct TimedInputGate {
     telemetry: Arc<EngineTelemetry>,
     rate: u32,
     limit: u64,
+    offset: Option<i64>,
+}
+
+struct TimedHardwareInput<'a> {
+    clock: &'a CaptureClock,
+    source: &'a CaptureSource,
+    channels: RecordInputChannels,
 }
 
 struct CaptureClock {
@@ -272,6 +280,7 @@ struct CaptureClock {
     first_capture: AtomicU64,
     first_callback: AtomicU64,
     input_age_ns: AtomicU64,
+    xruns: AtomicU64,
     failed: AtomicBool,
     last_buffer_ns: AtomicU64,
     meter_peak: AtomicU32,
@@ -290,6 +299,7 @@ impl Default for CaptureClock {
             first_capture: AtomicU64::new(u64::MAX),
             first_callback: AtomicU64::new(0),
             input_age_ns: AtomicU64::new(0),
+            xruns: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             last_buffer_ns: AtomicU64::new(u64::MAX),
             meter_peak: AtomicU32::new(0),
@@ -354,12 +364,13 @@ impl CaptureSink {
         let armed_ns = self.clock.armed_ns.load(Ordering::Acquire);
         let mut recording = armed_ns != u64::MAX;
         let len = data.len() / stride;
+        self.monitor.note_input_buffer(len);
         let mut slice = 0..len;
         let mut timed_finished = false;
         if let Some(gate) = self.clock.timed_gate.get() {
             let captured = callback_ns.saturating_sub(self.clock.input_age_ns.load(Ordering::Relaxed));
             let stamp = self.clock.live_origin_ns.saturating_add(captured);
-            let position = self.timed_next_frame.or_else(|| input_frame_from_record_start(&gate.telemetry, stamp, gate.rate));
+            let position = self.timed_next_frame.or_else(|| input_frame_from_record_start(&gate.telemetry, stamp, gate.rate, gate.offset));
             recording = position.is_some();
             if let Some(position) = position {
                 slice = input_record_slice(position, len, gate.limit);
@@ -530,7 +541,9 @@ fn open_cpal_capture(
             sink.write_at(data.bytes(), sink.clock.elapsed_ns());
         },
         move |error| {
-            if error.kind() != cpal::ErrorKind::Xrun {
+            if error.kind() == cpal::ErrorKind::Xrun {
+                clock.xruns.fetch_add(1, Ordering::Relaxed);
+            } else {
                 clock.failed.store(true, Ordering::Release);
             }
         },
@@ -903,6 +916,9 @@ impl Studio {
     /// the UI thread only collects finished results, so opening an input
     /// drop-down or redrawing a meter never waits on the sound server.
     fn capture_device_cache(&mut self) -> Option<&Result<Vec<CaptureSource>, String>> {
+        if self.settings.calibration_job.is_some() {
+            return self.capture_devices.as_ref().map(|(_, result)| result);
+        }
         if let Some(receiver) = &self.capture_refresh {
             match receiver.try_recv() {
                 Ok(result) => {
@@ -1041,6 +1057,9 @@ impl Studio {
     }
 
     fn poll_track_input(&mut self, ctx: &egui::Context) {
+        if self.settings.calibration_job.is_some() {
+            return;
+        }
         let recording_track = self.recorder.as_ref().map(|recording| recording.track_id);
         let wanted = self.wanted_input_tracks();
         // Close inputs nobody needs any more (disarmed and deselected).
@@ -1101,6 +1120,10 @@ impl Studio {
     /// through its channel right away: the monitor node is already in the
     /// graph, so this is a gain ramp, with no restart of playback.
     fn toggle_arm(&mut self, track_id: u64) {
+        if self.settings.calibration_job.is_some() {
+            self.error = Some("Finish the latency measurement before recording".into());
+            return;
+        }
         let changes_tapped_monitor = self.project.tracks.iter().any(|track| {
             matches!(track.input_tap, Some(AudioInputTap::Track { track_id: source, .. }) if source == track_id)
         });
@@ -1127,6 +1150,9 @@ impl Studio {
     /// With the transport stopped, keep an output stream running so armed
     /// inputs are audible. Playback already renders the monitor nodes.
     fn ensure_input_monitoring(&mut self) {
+        if self.settings.calibration_job.is_some() {
+            return;
+        }
         if self.playing || !self.any_audio_armed() {
             return;
         }
@@ -1157,7 +1183,7 @@ impl Studio {
             input_stream: None, tap: Some(status), timing, stop: Arc::new(AtomicBool::new(false)),
             worker: Some(worker), dropped: Arc::new(AtomicU64::new(0)),
             path, track_id, start_frame: self.playhead_frame, arm_frame: 0,
-            armed_ns: 0, clock: Arc::new(CaptureClock::default()), output_delay_frames: 0,
+            armed_ns: 0, clock: Arc::new(CaptureClock::default()), output_delay_frames: 0, calibration: None,
             preview, alignment: RecordingAlignment::default(), progress_frames: 0,
             progress_at: Instant::now(),
         };
@@ -1206,6 +1232,10 @@ impl Studio {
 
     fn start_recording(&mut self) {
         if self.recorder.is_some() { return; }
+        if self.settings.calibration_job.is_some() {
+            self.error = Some("Finish the latency measurement before recording".into());
+            return;
+        }
         if self.clip_count() >= MAX_CLIPS {
             self.error = Some(format!("Free an Arrangement clip slot before recording (limit {MAX_CLIPS})"));
             return;
@@ -1278,7 +1308,8 @@ impl Studio {
                 if let Some(plan) = timing {
                     let previous = self.playhead_frame;
                     self.playhead_frame = plan.play_from;
-                    self.start_playback_with_capture(true, None, Some((plan, Some(&parts.clock))));
+                    let input = TimedHardwareInput { clock: &parts.clock, source: &source, channels };
+                    self.start_playback_with_capture(true, None, Some((plan, Some(input))));
                     if !self.playing {
                         self.playhead_frame = previous;
                         drop(parts.stream);
@@ -1312,6 +1343,12 @@ impl Studio {
                         .load(Ordering::Relaxed);
                     ns_to_frames(micros.saturating_mul(1_000), self.sample_rate)
                 });
+                let calibration = self.driver.as_ref().filter(|_| timing.is_none()).and_then(|driver| {
+                    Some(CalibratedTake {
+                        clock: driver.telemetry().live_clock().filter(|clock| clock.playing)?,
+                        offset: self.input_offset(&source, channels, driver)?,
+                    })
+                });
                 // Provisional start; the true first-buffer offset is resolved
                 // when the callback delivers its first accepted buffer.
                 let start_frame = timing.map_or_else(|| aligned_start_frame(arm_frame, 0, output_delay_frames), |plan| plan.start);
@@ -1328,6 +1365,7 @@ impl Studio {
                     armed_ns,
                     clock: parts.clock,
                     output_delay_frames,
+                    calibration,
                     preview: parts.preview, alignment,
                     progress_frames: 0, progress_at: std::time::Instant::now(),
                 });
@@ -1399,11 +1437,15 @@ impl Studio {
                         self.sample_rate,
                     )
                 };
-                let start_frame = tapped.and_then(TrackCaptureStatus::first_frame).unwrap_or_else(|| {
+                let calibrated_start = recording.calibration.filter(|_| first_capture != u64::MAX).map(|calibration| {
+                    calibration.start(recording.clock.live_origin_ns.saturating_add(first_capture))
+                });
+                let start_frame = calibrated_start.map(|frame| frame.max(0) as u64).unwrap_or_else(|| tapped.and_then(TrackCaptureStatus::first_frame).unwrap_or_else(|| {
                     recording.timing.map_or_else(|| {
                         aligned_start_frame(recording.arm_frame, first_buffer_frames, recording.output_delay_frames)
                     }, |plan| plan.start)
-                });
+                }));
+                let source_trim = calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
                 let first_callback = recording.clock.first_callback.load(Ordering::Relaxed);
                 let mut alignment = recording.alignment;
                 alignment.first_buffer_frames = first_buffer_frames;
@@ -1418,6 +1460,11 @@ impl Studio {
                     self.status = "Recording not added to the project".into();
                     return;
                 }
+                if source_trim >= frames {
+                    self.error = Some("The corrected take ends before the project starts".into());
+                    self.status = format!("WAV take saved at {}", path.display());
+                    return;
+                }
                 if self.clip_count() >= MAX_CLIPS {
                     self.error = Some(format!("Arrangement clip limit reached. Free a slot and import the saved take at {}", path.display()));
                     self.status = format!("WAV take saved • {dropped} dropped input frames");
@@ -1428,8 +1475,8 @@ impl Studio {
                     self.error = Some(format!("Could not prepare the saved take: {error}"));
                     return;
                 }
-                let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() {
-                    self.tap_take_placement(start_frame, frames)
+                let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() || calibrated_start.is_some() {
+                    self.tap_take_placement(start_frame, frames - source_trim)
                 } else {
                     let tempo = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
                         .map_or(120.0, |t| t.bpm());
@@ -1440,6 +1487,7 @@ impl Studio {
                 if let Some(track) = self.project.track_mut(recording.track_id) {
                     let mut audio = AudioClip::new(path.clone());
                     audio.placement_offset_ns = placement_offset_ns;
+                    audio.source_offset_frames = source_trim;
                     track.clips.push(Clip {
                         id, start: MusicalTime::from_ticks(start_ticks),
                         duration: MusicalTime::from_ticks(ticks),
@@ -1573,11 +1621,11 @@ impl Studio {
                         ns_to_frames(first.saturating_sub(recording.armed_ns), rate);
                     if offset != recording.alignment.first_buffer_frames {
                         recording.alignment.first_buffer_frames = offset;
-                        recording.start_frame = aligned_start_frame(
-                            recording.arm_frame,
-                            offset,
-                            recording.output_delay_frames,
-                        );
+                        recording.start_frame = recording.calibration.map_or_else(|| {
+                            aligned_start_frame(recording.arm_frame, offset, recording.output_delay_frames)
+                        }, |calibration| {
+                            calibration.start(recording.clock.live_origin_ns.saturating_add(first)).max(0) as u64
+                        });
                     }
                 }
                 return;
@@ -1599,6 +1647,10 @@ impl Studio {
     }
 
     fn toggle_recording(&mut self) {
+        if self.settings.calibration_job.is_some() {
+            self.error = Some("Finish the latency measurement before recording".into());
+            return;
+        }
         if self.waiting_for_record_start() {
             self.pause_playback();
             return;
@@ -2112,7 +2164,7 @@ mod recorder_tests {
         studio.recorder = Some(ActiveRecording {
             input_stream: None, tap: None, timing: None, stop, worker: Some(worker),
             dropped: Arc::new(AtomicU64::new(0)), path: take.clone(), track_id: 1,
-            start_frame: 0, arm_frame: 0, armed_ns: 0, clock: Arc::new(CaptureClock::default()),
+            start_frame: 0, arm_frame: 0, armed_ns: 0, clock: Arc::new(CaptureClock::default()), calibration: None,
             output_delay_frames: 0, preview, alignment: RecordingAlignment::default(),
             progress_frames: 0, progress_at: Instant::now(),
         });
