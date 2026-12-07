@@ -68,6 +68,16 @@ def check_spdx(root: Path, problems: list[str], rust_files: list[Path] | None = 
     for path in files:
         lines = path.read_text(errors="replace").splitlines()[:16]
         relative = path.relative_to(root).as_posix()
+        if relative.startswith("third_party/vst3-host/src/"):
+            if not (root / "third_party/vst3-host/LICENSE").is_file():
+                problems.append(f"missing upstream MIT licence: {relative}")
+            continue
+        if relative == "crates/daw-plugin-host/tests/fixtures/rusty-test-vst3/src/lib.rs":
+            if "// SPDX-License-Identifier: MIT OR Apache-2.0" not in lines or not all(
+                (path.parent.parent / name).is_file() for name in ("LICENSE-MIT", "LICENSE-APACHE")
+            ):
+                problems.append(f"missing upstream VST3 fixture attribution: {relative}")
+            continue
         if SPDX not in lines:
             problems.append(f"missing Rust SPDX header: {relative}")
         required = PORTED_SOURCE_NOTICES.get(relative)
