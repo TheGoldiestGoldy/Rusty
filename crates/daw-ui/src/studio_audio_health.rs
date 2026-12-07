@@ -86,7 +86,8 @@ impl Studio {
             sample_rate: self.sample_rate,
             backend_preference: self.backend,
             buffer_frames: self.buffer_frames,
-            device_id: self.audio_health.pinned_output.clone().or_else(|| {
+            device_id: self.hardware_outputs.device.clone()
+                .or_else(|| self.audio_health.pinned_output.clone()).or_else(|| {
                 if self.backend == Backend::Jack && self.audio_health.jack_output_to_restore.is_some() {
                     Some(cpal::DeviceId::new(cpal::HostId::Jack, "output"))
                 } else if self.backend == Backend::Alsa {
@@ -209,6 +210,7 @@ impl Studio {
             return;
         }
         self.settings.alsa_output = id;
+        self.hardware_outputs = HardwareOutputRouting::default();
         self.clear_device_recovery();
         self.error = None;
         self.input_probes.clear();

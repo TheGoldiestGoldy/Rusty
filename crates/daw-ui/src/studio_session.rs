@@ -446,7 +446,10 @@ impl Studio {
                         stop_track = Some(track.id);
                     }
                     if track.kind == TrackKind::Audio {
-                        let view = TrackInputView::of(track);
+                        let mut view = TrackInputView::of(track);
+                        if let Some(&channels) = self.session_input_channels.get(&track.id) {
+                            view.channels = channels;
+                        }
                         ui.put(Rect::from_min_size(
                             header.min + Vec2::new(track_w - 106.0, 25.0), Vec2::new(33.0, 22.0)),
                             |ui: &mut egui::Ui| {

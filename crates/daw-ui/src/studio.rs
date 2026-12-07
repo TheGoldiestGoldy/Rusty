@@ -228,6 +228,8 @@ pub struct Studio {
     /// Open capture streams: every armed audio track, plus the selected one
     /// for its input meter. Each feeds that track's monitor ring.
     input_probes: HashMap<u64, InputProbe>,
+    session_input_channels: HashMap<u64, InputChannelMap>,
+    hardware_outputs: HardwareOutputRouting,
     fx_rebuild_pending: bool,
     /// The MASTER strip is selected (its chain shows in the CHANNEL tab).
     /// Holds the track selection at that moment: selecting any track
@@ -725,6 +727,8 @@ impl Studio {
             capture_devices: None,
             capture_refresh: None,
             input_probes: HashMap::new(),
+            session_input_channels: HashMap::new(),
+            hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
             master_focus: None,
             live_routes: Vec::new(),
@@ -2126,11 +2130,17 @@ impl Studio {
             rack_tempo,
         );
         builder.add_node(master);
+        let hardware_nodes = if enable_live {
+            self.hardware_outputs.compile(&mut builder, &send_nodes, &return_nodes)
+        } else {
+            HashMap::new()
+        };
         // A soloed return (and no soloed track) cuts the channels' direct
         // path to the master; their sends keep feeding the return.
         let cut = self.project.direct_outputs_cut();
-        for (from, to) in routes {
-            let direct = to == MASTER_ID
+        for (from, destination) in routes {
+            let to = hardware_nodes.get(&from).copied().unwrap_or(destination);
+            let direct = (to == MASTER_ID || to != destination)
                 && from != METRONOME_ID
                 && !return_nodes.iter().any(|&(_, node)| node == from);
             let gain = if cut && direct { 0.0 } else { 1.0 };
@@ -2880,6 +2890,8 @@ impl Studio {
         self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
+        self.session_input_channels.clear();
+        self.hardware_outputs = HardwareOutputRouting::default();
         self.folded_arrangement_groups.clear();
         self.instrument_tones.clear();
         self.clear_instrument_handles();
@@ -3727,6 +3739,7 @@ include!("studio_factory.rs");
 
 include!("studio_track_node_tests.rs");
 include!("studio_input_picker.rs");
+include!("studio_hardware_output.rs");
 include!("studio_plugins_menu.rs");
 include!("studio_channel.rs");
 include!("studio_stress_tests.rs");
