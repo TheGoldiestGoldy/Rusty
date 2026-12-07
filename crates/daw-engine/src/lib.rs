@@ -54,8 +54,8 @@ pub use engine::{
 };
 pub use graph::{
     AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, LaneClipPlacement,
-    LaneClipSource, MAX_BLOCK, NodeKind, NodeSpec, OfflineLaneClip, Route, Source, StereoFrame,
-    StreamedLaneClip,
+    LaneClipSource, MAX_BLOCK, MAX_OUTPUT_PAIRS, NodeKind, NodeSpec, OfflineLaneClip, Route,
+    Source, StereoFrame, StreamedLaneClip,
 };
 pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{

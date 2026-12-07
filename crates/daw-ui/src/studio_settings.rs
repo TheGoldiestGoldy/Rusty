@@ -284,6 +284,8 @@ impl Studio {
         self.capture_devices = None;
         self.capture_refresh = None;
         self.input_probes.clear();
+        self.session_input_channels.clear();
+        self.hardware_outputs = HardwareOutputRouting::default();
         self.settings.confirmed_input_calibrations.clear();
         self.clear_device_recovery();
         self.backend = backend;

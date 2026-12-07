@@ -39,6 +39,7 @@ fn buffer_latency_ms(frames: u32, rate: u32) -> f32 {
 /// What the background probe found.
 #[derive(Default)]
 struct DeviceProbe {
+    jack_capture_channels: Option<usize>,
     outputs: Option<(Backend, Vec<daw_engine::driver::DeviceChoice>)>,
     /// The sound server's rate (PulseAudio/PipeWire), when it could be read.
     server_rate: Option<u32>,
@@ -86,7 +87,8 @@ impl Studio {
             sample_rate: self.sample_rate,
             backend_preference: self.backend,
             buffer_frames: self.buffer_frames,
-            device_id: self.audio_health.pinned_output.clone().or_else(|| {
+            device_id: self.hardware_outputs.device.clone()
+                .or_else(|| self.audio_health.pinned_output.clone()).or_else(|| {
                 if self.backend == Backend::Jack && self.audio_health.jack_output_to_restore.is_some() {
                     Some(cpal::DeviceId::new(cpal::HostId::Jack, "output"))
                 } else if self.backend == Backend::Alsa {
@@ -209,6 +211,7 @@ impl Studio {
             return;
         }
         self.settings.alsa_output = id;
+        self.hardware_outputs = HardwareOutputRouting::default();
         self.clear_device_recovery();
         self.error = None;
         self.input_probes.clear();
@@ -480,6 +483,7 @@ impl Studio {
                 available.then_some(id)
             });
             let probe = DeviceProbe {
+                jack_capture_channels: graph.as_ref().map(|graph| graph.system_ports(true).map_or(0, |ports| ports.len())),
                 outputs,
                 server_rate: read_rate.then(Studio::negotiate_sample_rate),
                 returned_output,
@@ -495,6 +499,9 @@ impl Studio {
     }
 
     fn apply_device_probe(&mut self, probe: DeviceProbe) {
+        if self.backend == Backend::Jack && let Some(channels) = probe.jack_capture_channels {
+            self.capture_devices = Some((Instant::now(), Ok(vec![jack_capture_source(channels)])));
+        }
         if probe.server_rate.is_some() {
             self.audio_health.server_rate = probe.server_rate;
         }

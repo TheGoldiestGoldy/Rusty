@@ -1,5 +1,10 @@
 # Changelog
 
+## 7 December 2026: Physical channel routing (brief 095)
+
+- ALSA and JACK inputs expose mono channels and complete stereo pairs when the route reports them. The Mixer can route Master, tracks and returns to a verified physical output pair for the current project session.
+- Stereo defaults, legacy input selections and stereo export remain available. Unassigned physical channels are silent.
+
 ## 7 December 2026: Direct device recovery (brief 092)
 
 - Audio Settings can pin an ALSA output by PCM identity. Devices resolves saved ALSA inputs across card renumbering and shows the active input.

@@ -425,6 +425,9 @@ impl Studio {
         let tap_sources = input_tap_sources(&self.project);
         let input_editable = self.recorder.is_none();
         let mut input_pick: Option<(u64, InputChoice)> = None;
+        let mut output_pick = None;
+        let output_pairs = self.hardware_output_device().map_or(0, |(_, pairs)| pairs);
+        let output_editable = input_editable && self.midi_take.is_none() && self.settings.calibration_job.is_none();
         // One send knob per return on every channel that can send.
         let returns: Vec<(u64, String)> = self.project.returns().enumerate()
             .map(|(index, ret)| (ret.id, return_letter(&ret.name, index))).collect();
@@ -501,7 +504,10 @@ impl Studio {
                                         else if kind == TrackKind::Midi { "INSTRUMENT" }
                                         else { "AUDIO" }).font(eg_mono(8.5)).color(EG_ASH));
                                     if kind == TrackKind::Audio {
-                                        let view = TrackInputView::of(track);
+                                        let mut view = TrackInputView::of(track);
+                                        if let Some(&channels) = self.session_input_channels.get(&track.id) {
+                                            view.channels = channels;
+                                        }
                                         if let Some(choice) = input_dropdown(ui, ("mixer-input", id),
                                             &view, input_devices.as_ref(), &tap_sources, input_editable) {
                                             input_pick = Some((id, choice));
@@ -510,6 +516,11 @@ impl Studio {
                                         let elapsed = recording.as_ref().filter(|(track, _)| *track == id)
                                             .map(|(_, elapsed)| elapsed.as_str());
                                         paint_input_meter(ui, meter_rect, id, input_meter.as_ref(), elapsed);
+                                    }
+                                    if let Some(pair) = hardware_output_picker(ui, ("mixer-output", id),
+                                        self.hardware_outputs.tracks.get(&id).copied(), output_pairs, "To Master", output_editable)
+                                    {
+                                        output_pick = Some((Some(id), pair));
                                     }
                                     ui.add_space(5.0);
                                     ui.horizontal(|ui| {
@@ -611,6 +622,12 @@ impl Studio {
                                 if name.clicked() { master_click = true; }
                                 ui.label(egui::RichText::new("STEREO OUT")
                                     .font(eg_mono(8.5)).color(EG_ASH));
+                                if (output_pairs > 1 || self.hardware_outputs.master.is_some())
+                                    && let Some(pair) = hardware_output_picker(ui, "master-output",
+                                        self.hardware_outputs.master, output_pairs, "Out 1–2", output_editable)
+                                {
+                                    output_pick = Some((None, pair));
+                                }
                                 ui.add_space(14.0);
                                 ui.label(egui::RichText::new("LEVEL · PEAK")
                                     .font(eg_mono(8.5)).color(EG_ASH));
@@ -676,6 +693,7 @@ impl Studio {
         if let Some(action) = action { self.apply_track_action(action); }
         if let Some((id, item)) = strip_drop { self.apply_library_drop(Some(id), item); }
         if let Some((id, choice)) = input_pick { self.apply_track_input(id, choice); }
+        if let Some((track, pair)) = output_pick { self.set_hardware_output(track, pair); }
     }
 
 }

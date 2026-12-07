@@ -13,7 +13,7 @@ enum InputChoice {
     Source {
         id: String,
         label: String,
-        channels: RecordInputChannels,
+        channels: InputChannelMap,
     },
 }
 
@@ -41,22 +41,18 @@ fn input_tap_label(tap: AudioInputTap, sources: &[(u64, String)]) -> Option<Stri
     }
 }
 
-fn input_channel_short(channels: RecordInputChannels) -> &'static str {
+fn input_channel_short(channels: InputChannelMap) -> String {
     match channels {
-        RecordInputChannels::Mono1 => "In 1",
-        RecordInputChannels::Mono2 => "In 2",
-        RecordInputChannels::Stereo => "In 1+2 (stereo)",
+        InputChannelMap::Mono(first) => format!("In {}", first + 1),
+        InputChannelMap::Stereo(first) => format!("In {}+{} (stereo)", first + 1, first + 2),
     }
 }
 
-fn input_button_text(channels: RecordInputChannels, auto: bool) -> &'static str {
-    if auto {
-        return "AUTO";
-    }
+fn input_button_text(channels: InputChannelMap, auto: bool) -> String {
+    if auto { return "AUTO".into(); }
     match channels {
-        RecordInputChannels::Mono1 => "IN 1",
-        RecordInputChannels::Mono2 => "IN 2",
-        RecordInputChannels::Stereo => "1+2",
+        InputChannelMap::Mono(first) => format!("IN {}", first + 1),
+        InputChannelMap::Stereo(first) => format!("{}+{}", first + 1, first + 2),
     }
 }
 
@@ -74,9 +70,10 @@ fn input_menu_entries(devices: &[CaptureSource]) -> Vec<(String, InputChoice)> {
         } else {
             source.label.clone()
         };
-        for &channels in RecordInputChannels::options(source.channels) {
+        for channels in InputChannelMap::options(source.channels) {
             entries.push((
-                format!("{name} · {}", input_channel_short(channels)),
+                format!("{name} · {}{}", input_channel_short(channels),
+                    if channels.legacy().is_some() { "" } else { " (session only)" }),
                 InputChoice::Source {
                     id: source.saved_id().into_owned(),
                     label: source.label.clone(),
@@ -95,7 +92,7 @@ struct TrackInputView {
     auto: bool,
     id: Option<String>,
     label: Option<String>,
-    channels: RecordInputChannels,
+    channels: InputChannelMap,
 }
 
 impl TrackInputView {
@@ -106,7 +103,7 @@ impl TrackInputView {
             auto: track.input_tap.is_none() && track.record_input_id.is_none() && track.record_input.is_none(),
             id: track.record_input_id.clone(),
             label: track.record_input.clone(),
-            channels: track.record_input_channels,
+            channels: track.record_input_channels.into(),
         }
     }
 
@@ -167,8 +164,8 @@ fn input_dropdown(
     let tap_label = current.tap.and_then(|tap| input_tap_label(tap, tap_sources));
     let missing = current.missing(list) || (current.tap.is_some() && tap_label.is_none());
     let button = match current.tap {
-        Some(AudioInputTap::Master) => "MST",
-        Some(AudioInputTap::Track { .. }) => "TAP",
+        Some(AudioInputTap::Master) => "MST".to_owned(),
+        Some(AudioInputTap::Track { .. }) => "TAP".to_owned(),
         None => input_button_text(current.channels, current.auto),
     };
     let text = egui::RichText::new(button)
@@ -253,6 +250,17 @@ fn input_dropdown(
 }
 
 impl Studio {
+    fn live_input_channels(&self, track: &Track) -> InputChannelMap {
+        self.session_input_channels.get(&track.id).copied()
+            .unwrap_or_else(|| track.record_input_channels.into())
+    }
+
+    fn track_input_view(&self, track: &Track) -> TrackInputView {
+        let mut view = TrackInputView::of(track);
+        view.channels = self.live_input_channels(track);
+        view
+    }
+
     /// Non-blocking snapshot of the known inputs for drawing a drop-down.
     fn input_devices_snapshot(&mut self) -> Option<Result<Vec<CaptureSource>, String>> {
         self.capture_device_cache().cloned()
@@ -287,6 +295,7 @@ impl Studio {
         }
         let routing_changed = track.input_tap != tap;
         track.input_tap = tap;
+        self.session_input_channels.remove(&track_id);
         match choice {
             InputChoice::Tap(_) => {
                 self.status = format!("{} · {}", track.name, tap_label.unwrap_or_default());
@@ -298,10 +307,14 @@ impl Studio {
                 self.status = format!("{} • input: Auto", track.name);
             }
             InputChoice::Source { id, label, channels } => {
-                self.status = format!("{} • {label} · {}", track.name, input_channel_short(channels));
+                self.status = format!("{} • {label} · {}", track.name, channels.menu_label());
                 track.record_input = Some(label);
                 track.record_input_id = Some(id);
-                track.record_input_channels = channels;
+                if let Some(legacy) = channels.legacy() {
+                    track.record_input_channels = legacy;
+                } else {
+                    self.session_input_channels.insert(track_id, channels);
+                }
             }
         }
         self.dirty = true;
@@ -319,7 +332,7 @@ impl Studio {
             .tracks
             .iter()
             .find(|track| track.id == track_id && track.kind == TrackKind::Audio)
-            .map(TrackInputView::of)
+            .map(|track| self.track_input_view(track))
         else {
             return;
         };
