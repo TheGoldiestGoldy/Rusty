@@ -84,11 +84,15 @@ impl Studio {
         self.open_playback_route(graph, config)
     }
 
-    fn open_playback_route(&self, graph: daw_engine::AudioGraph, config: &DriverConfig) -> Result<AudioDriver, String> {
+    fn open_playback_route(&mut self, graph: daw_engine::AudioGraph, config: &DriverConfig) -> Result<AudioDriver, String> {
         let driver = AudioDriver::start(graph, config).map_err(|error| error.to_string())?;
         if let Some(previous) = &self.audio_health.jack_output_to_restore {
             let current = driver.info().jack_route.as_ref().ok_or("Cannot reopen the previous JACK playback route")?;
             current.restore(previous, false)?;
+            self.audio_health.jack_output_to_restore = None;
+        }
+        if config.backend_preference == Backend::Jack {
+            self.audio_health.pinned_output = None;
         }
         Ok(driver)
     }

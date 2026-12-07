@@ -975,8 +975,12 @@ impl Studio {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let stale = self.capture_devices.as_ref().is_none_or(|(checked, _)| {
+        // JACK exposes one logical input per server. Reuse its successful
+        // discovery while this backend is selected. Opening still checks
+        // server availability.
+        let stale = self.capture_devices.as_ref().is_none_or(|(checked, result)| {
             checked.elapsed() >= INPUT_DISCOVERY_INTERVAL
+                && (self.backend != Backend::Jack || result.is_err())
         });
         if stale && self.capture_refresh.is_none() {
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -1102,9 +1106,10 @@ impl Studio {
         Ok(())
     }
 
-    fn open_track_capture(&self, track_id: u64, source: &CaptureSource, channels: RecordInputChannels, monitor: Arc<RecordingMonitor>) -> Result<CaptureInput, String> {
+    fn open_track_capture(&mut self, track_id: u64, source: &CaptureSource, channels: RecordInputChannels, monitor: Arc<RecordingMonitor>) -> Result<CaptureInput, String> {
         let input = CaptureInput::open(source, channels, self.sample_rate, self.buffer_frames, monitor)?;
         input.stream.restore_jack_route(self.audio_health.jack_capture_to_restore.get(&track_id))?;
+        self.audio_health.jack_capture_to_restore.remove(&track_id);
         Ok(input)
     }
 

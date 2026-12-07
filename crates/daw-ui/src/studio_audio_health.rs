@@ -217,6 +217,20 @@ impl Studio {
         self.restart_stream();
     }
 
+    fn use_jack_default_connections(&mut self) {
+        if self.backend != Backend::Jack || self.playing || self.recorder.is_some()
+            || self.midi_take.is_some() || self.settings.calibration_job.is_some()
+        {
+            return;
+        }
+        self.clear_device_recovery();
+        self.error = None;
+        self.input_probes.clear();
+        self.drop_all_drivers();
+        self.output_warm_attempted = false;
+        self.status = "Using JACK default connections".into();
+    }
+
     fn audio_route_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(format!("Selected driver · {}", backend_key(self.backend)));
         if self.backend == Backend::Alsa {
@@ -242,6 +256,16 @@ impl Studio {
                 }).response.help("ALSA OUTPUT", "Choose a remembered PCM identity or let Rusty use the system default.");
             });
             if let Some(choice) = picked { self.set_alsa_output(choice); }
+        }
+        if self.backend == Backend::Jack
+            && (self.audio_health.lost_device.is_some() || self.audio_health.jack_output_to_restore.is_some()
+                || self.audio_health.missing_jack_capture.is_some() || !self.audio_health.jack_capture_to_restore.is_empty())
+            && ui.add_enabled(!self.playing && self.recorder.is_none() && self.midi_take.is_none()
+                && self.settings.calibration_job.is_none(), egui::Button::new("Use JACK default connections"))
+                .help("JACK DEFAULT CONNECTIONS", "Discard the saved connections and open the server's default ports.")
+                .clicked()
+        {
+            self.use_jack_default_connections();
         }
         if let Some(driver) = self.driver.as_ref().or_else(|| self.parked_driver.as_ref().map(|driver| &driver.driver)) {
             let info = driver.info();
@@ -398,20 +422,27 @@ impl Studio {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.audio_health.probe = None,
             }
         }
-        // Probe while a device is missing (to notice it coming back) and,
-        // for PulseAudio, while stopped so Play has a fresh server rate.
-        let jack_output = self.driver.as_ref().or_else(|| self.parked_driver.as_ref().map(|driver| &driver.driver))
-            .and_then(|driver| Some((Arc::clone(driver.telemetry()), driver.info().jack_route.clone()?)));
-        let jack_inputs = self.jack_capture_routes();
+        // A parked stream alone does not need polling. While its routes are
+        // visible, update them on the slower device-discovery interval.
+        let monitoring = self.playing || self.recorder.is_some()
+            || self.any_audio_armed() || self.midi_connection.is_some();
+        let routes_visible = self.settings.open || self.show_devices;
+        let (jack_output, jack_inputs) = if monitoring || routes_visible {
+            let output = self.driver.as_ref().or_else(|| self.parked_driver.as_ref().map(|driver| &driver.driver))
+                .and_then(|driver| Some((Arc::clone(driver.telemetry()), driver.info().jack_route.clone()?)));
+            (output, self.jack_capture_routes())
+        } else {
+            (None, Vec::new())
+        };
         let jack_active = jack_output.is_some() || !jack_inputs.is_empty();
-        let list_outputs = self.backend == Backend::Alsa && (self.settings.open || self.show_devices);
+        let list_outputs = self.backend == Backend::Alsa && routes_visible;
         let wanted = self.audio_health.lost_device.is_some() || self.audio_health.missing_jack_capture.is_some()
             || jack_active || list_outputs
             || (self.backend == Backend::PulseAudio && !self.playing && self.recorder.is_none());
         if !wanted || cfg!(test) {
             return;
         }
-        let interval = if jack_active { JACK_ROUTE_PROBE_INTERVAL } else { DEVICE_PROBE_INTERVAL };
+        let interval = if jack_active && monitoring { JACK_ROUTE_PROBE_INTERVAL } else { DEVICE_PROBE_INTERVAL };
         if self.audio_health.probed_at.is_some_and(|at| at.elapsed() < interval) {
             ctx.request_repaint_after(interval);
             return;
@@ -544,6 +575,26 @@ fn dropped_commands(telemetry: &daw_engine::EngineTelemetry) -> u64 {
 #[cfg(test)]
 mod audio_health_tests {
     use super::*;
+
+    #[test]
+    fn jack_default_connections_release_a_lost_route_when_stopped() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.backend = Backend::Jack;
+        let id = cpal::DeviceId::new(cpal::HostId::Jack, "output");
+        studio.audio_health.pinned_output = Some(id.clone());
+        studio.audio_health.lost_device = Some(LostOutput {
+            id: Some(id), label: "JACK Output".into(), backend: Backend::Jack, jack_route: None,
+        });
+        studio.output_warm_attempted = true;
+        studio.playing = true;
+        studio.use_jack_default_connections();
+        assert!(studio.audio_health.lost_device.is_some());
+        studio.playing = false;
+        studio.use_jack_default_connections();
+        assert!(studio.audio_health.lost_device.is_none());
+        assert!(studio.driver_config().device_id.is_none());
+        assert!(!studio.output_warm_attempted);
+    }
 
     #[test]
     fn dropped_commands_add_both_engine_queues() {
