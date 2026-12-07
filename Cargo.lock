@@ -800,6 +800,7 @@ dependencies = [
  "cpal",
  "daw-core",
  "hound",
+ "jack",
  "libc",
  "pipewire",
  "rtrb 0.4.1",

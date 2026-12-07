@@ -100,6 +100,7 @@ struct AppSettings {
     confirmed_input_calibrations: BTreeSet<String>,
     calibration_job: Option<CalibrationJob>,
     calibration_status: Option<String>,
+    alsa_output: Option<cpal::DeviceId>,
     /// None = AUTO: follow the sound server.
     preferred_sample_rate: Option<u32>,
     media_streaming: bool,
@@ -125,6 +126,7 @@ impl Default for AppSettings {
             confirmed_input_calibrations: BTreeSet::new(),
             calibration_job: None,
             calibration_status: None,
+            alsa_output: None,
             preferred_sample_rate: None,
             media_streaming: true,
             media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
@@ -201,7 +203,9 @@ impl AppSettings {
             .unwrap_or_default();
         let library_side = load_library_side(dir);
         let input_calibrations = load_input_calibrations(dir);
-        Self { config_dir, input_calibrations, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
+        let alsa_output = read_pref(dir, "alsa-output").and_then(|text| text.trim().parse::<cpal::DeviceId>().ok())
+            .filter(|id| id.host() == cpal::HostId::Alsa && !id.id().is_empty());
+        Self { config_dir, input_calibrations, alsa_output, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
@@ -281,6 +285,7 @@ impl Studio {
         self.capture_refresh = None;
         self.input_probes.clear();
         self.settings.confirmed_input_calibrations.clear();
+        self.clear_device_recovery();
         self.backend = backend;
         if let Err(error) = self.settings.save("audio-backend", backend_key(backend)) {
             self.error = Some(format!("Could not save the audio driver: {error}"));
@@ -378,8 +383,9 @@ impl Studio {
         } else {
             buffer_latency_ms(info.requested_fixed_buffer_frames.unwrap_or(self.buffer_frames), info.sample_rate)
         };
-        let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
-        let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS · XRUN {xruns}",
+        let xruns = telemetry.health.backend_xruns.load(Ordering::Relaxed);
+        let gaps = telemetry.health.timing_gaps.load(Ordering::Relaxed);
+        let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS · XRUN {xruns} · GAPS {gaps}",
             info.backend.to_uppercase(), info.sample_rate);
         // The device may run at another rate than asked: ALSA opens what it
         // can, PulseAudio resamples to the server's rate.
@@ -570,6 +576,7 @@ impl Studio {
         if let Some(backend) = backend {
             self.set_backend(backend);
         }
+        self.audio_route_controls(ui);
         ui.add_space(8.0);
         eg_group_row(ui, "sample rate", None);
         ui.add_space(4.0);
@@ -636,7 +643,7 @@ impl Studio {
         painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, line,
             eg_mono(10.0), if warning { EG_AMBER } else { EG_EMBER });
         eg_scanlines(&painter, rect);
-        response.help("STREAM STATUS", "What the audio device runs at now: driver, rate, buffer, output delay and dropouts (XRUN). Amber means the device runs at another rate than you chose.");
+        response.help("STREAM STATUS", "Current playback driver, rate, buffer and delay. XRUN reports come from the backend. GAPS counts inferred missed callback periods.");
         self.settings_anchor(ui, "Stream status", rect);
         ui.add_space(8.0);
         self.settings_input_calibration(ui);
@@ -971,6 +978,21 @@ mod settings_tests {
         let (line, warning) = studio.audio_status_line();
         assert!(line.starts_with("IDLE · 44100 HZ"), "{line}");
         assert!(!warning);
+        fs::remove_dir_all(config).unwrap();
+    }
+
+    #[test]
+    fn pinned_alsa_output_preferences_survive_restart_and_auto_clears_the_pin() {
+        let config = temp_config("alsa-output");
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.backend = Backend::Alsa;
+        studio.settings.config_dir = Some(config.clone());
+        let id = cpal::DeviceId::new(cpal::HostId::Alsa, "plughw:CARD=A6,DEV=0");
+        studio.set_alsa_output(Some(id.clone()));
+        assert_eq!(studio.driver_config().device_id.as_ref(), Some(&id));
+        assert_eq!(AppSettings::load(Some(config.clone())).alsa_output, Some(id));
+        studio.set_alsa_output(None);
+        assert!(AppSettings::load(Some(config.clone())).alsa_output.is_none());
         fs::remove_dir_all(config).unwrap();
     }
 

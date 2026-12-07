@@ -269,6 +269,7 @@ fn measure_input_latency(
     source: &CaptureSource,
     channels: RecordInputChannels,
     config: &DriverConfig,
+    recovery: &(Option<daw_engine::driver::JackRoute>, Option<daw_engine::driver::JackRoute>),
     cancelled: &AtomicBool,
 ) -> Result<(String, i64, i64), String> {
     let mut config = config.clone();
@@ -304,6 +305,10 @@ fn measure_input_latency(
         .build()
         .map_err(|error| format!("Build test signal: {error:?}"))?;
     let mut driver = AudioDriver::start(graph, &config).map_err(|error| error.to_string())?;
+    if let Some(previous) = &recovery.0 {
+        let actual = driver.info().jack_route.as_ref().ok_or("Cannot reopen the previous JACK playback route")?;
+        actual.restore(previous, false)?;
+    }
     if !driver
         .info()
         .backend
@@ -320,6 +325,7 @@ fn measure_input_latency(
         config.buffer_frames,
         Arc::new(RecordingMonitor::new()),
     )?;
+    input.stream.restore_jack_route(recovery.1.as_ref())?;
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Err("Measurement cancelled".into());
@@ -464,6 +470,14 @@ impl Studio {
         {
             return;
         }
+        if self.audio_health.lost_device.is_some() || self.audio_health.missing_jack_capture.is_some() {
+            self.settings.calibration_status = Some("Wait for the selected route to return before measuring".into());
+            return;
+        }
+        let recovery = (
+            self.audio_health.jack_output_to_restore.clone(),
+            self.selected_track.and_then(|id| self.audio_health.jack_capture_to_restore.get(&id)).cloned(),
+        );
         let mut config = self.driver_config();
         if self.backend != Backend::Jack && self.follows_stream_rate() {
             config.sample_rate = self.play_sample_rate();
@@ -477,7 +491,7 @@ impl Studio {
             .name("rusty-input-calibration".into())
             .spawn(move || {
                 let measurement =
-                    measure_input_latency(&source, channels, &config, &worker_cancelled);
+                    measure_input_latency(&source, channels, &config, &recovery, &worker_cancelled);
                 let _ = sender.send(measurement);
             }) {
             Ok(worker) => {

@@ -182,6 +182,7 @@ impl Studio {
                 .unwrap_or_else(|| "Selected input unavailable".into())
         };
         let mut changed = false;
+        let mut route_changed = false;
         let input = ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("INPUT").size(10.0).color(STUDIO_DIM));
             ui.add_enabled_ui(!recording_active && target_track.is_some(), |ui| {
@@ -199,9 +200,10 @@ impl Studio {
                             input_id = None;
                             input_label = None;
                             changed = true;
+                            route_changed = true;
                         }
                         for source in devices {
-                            let is_selected = input_id.as_deref() == Some(source.id.id());
+                            let is_selected = input_id.as_deref() == Some(source.saved_id().as_ref());
                             let label = if devices
                                 .iter()
                                 .filter(|other| other.label == source.label)
@@ -213,9 +215,10 @@ impl Studio {
                                 source.label.clone()
                             };
                             if ui.selectable_label(is_selected, label).clicked() {
-                                input_id = Some(source.id.id().to_owned());
+                                input_id = Some(source.saved_id().into_owned());
                                 input_label = Some(source.label.clone());
                                 changed = true;
+                                route_changed = true;
                             }
                         }
                     })
@@ -280,16 +283,32 @@ impl Studio {
                 channels.for_source(physical_channels).label()
             );
         }
+        if let Some(track_id) = target_track {
+            let active = self.recorder.as_ref().filter(|take| take.track_id == track_id)
+                .and_then(|take| take.input_stream.as_ref());
+            let meter = self.input_probes.get(&track_id).and_then(|probe| probe.input.as_ref().ok())
+                .filter(|input| input.clock.last_buffer_ns.load(Ordering::Acquire) != u64::MAX)
+                .map(|input| &input.stream);
+            if let Some(stream) = active.or(meter) {
+                let path = stream.jack_route().map(daw_engine::driver::JackRoute::peer_label);
+                let name = match path.as_deref() {
+                    Some("") => Some("Awaiting manual JACK connections"),
+                    Some(ports) => Some(ports),
+                    None => selected_source.map(|selected| selected.id.id()),
+                };
+                if let Some(name) = name { ui.label(format!("Actual input · {name}")); }
+            }
+        }
 
         if !recording_active && let Some(error) = discovery_error {
             ui.colored_label(
                 RECORDING_RED,
-                format!("Cannot query PulseAudio recording inputs: {error}"),
+                format!("Cannot query recording inputs: {error}"),
             );
         } else if !recording_active && source_count == 0 {
             ui.colored_label(
                 RECORDING_RED,
-                "No physical PulseAudio recording inputs found. Connect or enable an interface, then return here.",
+                "No recording inputs found. Connect or enable an interface, then return here.",
             );
         } else if !recording_active && missing_selected_input {
             ui.colored_label(
@@ -322,6 +341,9 @@ impl Studio {
                 ACCENT_BRIGHT,
                 format!("Recording MIDI · {} completed notes", take.notes.len()),
             );
+        }
+        if route_changed && let Some(track_id) = target_track {
+            self.clear_track_capture_recovery(track_id);
         }
         if in_settings {
             self.settings_anchor(ui, "Audio input", input.response.rect);

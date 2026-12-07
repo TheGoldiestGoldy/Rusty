@@ -203,6 +203,7 @@ mod record_timing_tests {
             channels: 2,
             requested_fixed_buffer_frames: None,
             jack_buffer_frames_at_open: Some(512),
+            jack_route: None,
             rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,
             render_workers: 0,
         };

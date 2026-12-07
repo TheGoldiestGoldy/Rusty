@@ -2867,6 +2867,9 @@ impl Studio {
     ) {
         self.error = None;
         self.stop_playback();
+        self.audio_health.jack_capture_to_restore.clear();
+        self.audio_health.missing_jack_capture = None;
+        self.input_probes.clear();
         self.factory.previewer.clear();
         self.history = ProjectHistory::new(&project);
         if let Some(job) = &mut self.autosave_job {
