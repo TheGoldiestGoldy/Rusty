@@ -71,16 +71,36 @@ fn calibration_key(
     driver: &AudioDriver,
     buffer_frames: u32,
 ) -> Option<String> {
-    let info = driver.info();
+    let observed_buffer = driver
+        .telemetry()
+        .health
+        .last_buffer_frames
+        .load(Ordering::Relaxed);
+    calibration_key_for_output(
+        source,
+        channels,
+        driver.info(),
+        observed_buffer,
+        buffer_frames,
+    )
+}
+
+fn calibration_key_for_output(
+    source: &CaptureSource,
+    channels: RecordInputChannels,
+    info: &daw_engine::DriverInfo,
+    observed_buffer: u32,
+    buffer_frames: u32,
+) -> Option<String> {
     if info.device_id.is_empty() {
         return None;
     }
     let buffer = if info.backend == "Jack" {
-        driver
-            .telemetry()
-            .health
-            .last_buffer_frames
-            .load(Ordering::Relaxed)
+        if observed_buffer > 0 {
+            observed_buffer
+        } else {
+            info.jack_buffer_frames_at_open?
+        }
     } else {
         buffer_frames
     };
@@ -120,9 +140,26 @@ fn input_route_key(
     .to_string()
 }
 
-fn uses_default_audio_route(source: &CaptureSource, driver: &AudioDriver) -> bool {
+fn uses_default_audio_route(source: &CaptureSource, info: &daw_engine::DriverInfo) -> bool {
     matches!(source.id.host(), cpal::HostId::Alsa | cpal::HostId::Jack)
-        || matches!(driver.info().backend.as_str(), "Alsa" | "Jack")
+        || matches!(info.backend.as_str(), "Alsa" | "Jack")
+}
+
+fn input_offset_for_output(
+    settings: &AppSettings,
+    source: &CaptureSource,
+    channels: RecordInputChannels,
+    info: &daw_engine::DriverInfo,
+    observed_buffer: u32,
+    buffer_frames: u32,
+) -> Option<i64> {
+    let key = calibration_key_for_output(source, channels, info, observed_buffer, buffer_frames)?;
+    if uses_default_audio_route(source, info)
+        && !settings.confirmed_input_calibrations.contains(&key)
+    {
+        return None;
+    }
+    settings.input_calibrations.get(&key)?.offset()
 }
 
 fn project_frame_at_capture(clock: LiveClockSnapshot, time_ns: u64) -> i64 {
@@ -294,6 +331,8 @@ fn measure_input_latency(
     }
     let telemetry = Arc::clone(driver.telemetry());
     let baseline_errors = telemetry.health.stream_errors.load(Ordering::Relaxed);
+    let initial_key = calibration_key(source, channels, &driver, config.buffer_frames)
+        .ok_or("The audio backend did not identify this route.")?;
     let _ = arm_capture(&input.clock);
     driver
         .controller()
@@ -348,6 +387,9 @@ fn measure_input_latency(
     }
     let key = calibration_key(source, channels, &driver, config.buffer_frames)
         .ok_or("The audio backend did not identify this route.")?;
+    if initial_key != key {
+        return Err("The audio route changed during the loopback. Measure it again.".into());
+    }
     let predicted_us = telemetry
         .predicted_playback_delay_us
         .load(Ordering::Relaxed);
@@ -368,13 +410,19 @@ impl Studio {
         channels: RecordInputChannels,
         driver: &AudioDriver,
     ) -> Option<i64> {
-        let key = calibration_key(source, channels, driver, self.buffer_frames)?;
-        if uses_default_audio_route(source, driver)
-            && !self.settings.confirmed_input_calibrations.contains(&key)
-        {
-            return None;
-        }
-        self.settings.input_calibrations.get(&key)?.offset()
+        let observed_buffer = driver
+            .telemetry()
+            .health
+            .last_buffer_frames
+            .load(Ordering::Relaxed);
+        input_offset_for_output(
+            &self.settings,
+            source,
+            channels,
+            driver.info(),
+            observed_buffer,
+            self.buffer_frames,
+        )
     }
 
     fn write_input_calibration(
@@ -572,7 +620,7 @@ impl Studio {
                     ));
                 }
                 let editable = !self.playing && self.recorder.is_none() && self.midi_take.is_none();
-                if uses_default_audio_route(&source, driver)
+                if uses_default_audio_route(&source, info)
                     && entry.offset().is_some()
                     && !self.settings.confirmed_input_calibrations.contains(&key)
                 {

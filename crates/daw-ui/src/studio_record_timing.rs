@@ -188,6 +188,37 @@ mod record_timing_tests {
         check_punch_input_alignment(Some(7), 124_000_000, 1_000_000);
     }
 
+    #[test]
+    fn jack_punch_uses_the_server_quantum_before_the_first_callback_and_when_parked() {
+        let source = CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
+            label: "JACK capture".into(),
+            channels: 2,
+        };
+        let info = daw_engine::DriverInfo {
+            backend: "Jack".into(),
+            device: "JACK Output".into(),
+            device_id: "jack:output".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            requested_fixed_buffer_frames: None,
+            jack_buffer_frames_at_open: Some(512),
+            rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,
+            render_workers: 0,
+        };
+        let channels = RecordInputChannels::Stereo;
+        let key = calibration_key_for_output(&source, channels, &info, 512, 128).unwrap();
+        let mut settings = AppSettings::default();
+        settings.confirmed_input_calibrations.insert(key.clone());
+        settings.input_calibrations.insert(key, InputCalibration { measured: Some(7), ..InputCalibration::default() });
+        for observed in [0, 512] {
+            let offset = input_offset_for_output(&settings, &source, channels, &info, observed, 128);
+            assert_eq!(offset, Some(7));
+            check_punch_input_alignment(offset, 124_000_000, 1_000_000);
+        }
+        assert_eq!(input_offset_for_output(&settings, &source, channels, &info, 256, 128), None);
+    }
+
     fn check_punch_input_alignment(offset: Option<i64>, callback_ns: u64, input_age_ns: u64) {
         use rtrb::RingBuffer;
         let mut builder = GraphBuilder::new(1_000);

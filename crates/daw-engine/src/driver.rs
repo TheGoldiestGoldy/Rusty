@@ -66,6 +66,8 @@ pub struct DriverInfo {
     pub channels: u16,
     /// None = server/driver selects quantum.
     pub requested_fixed_buffer_frames: Option<u32>,
+    /// JACK's quantum reported by the selected server before callbacks start.
+    pub jack_buffer_frames_at_open: Option<u32>,
     pub rt_scheduling: PriorityStatus,
     /// Real-time worker threads rendering alongside the callback (0 = one core).
     pub render_workers: usize,
@@ -425,6 +427,12 @@ fn select_device(
         if let Some(frames) = fixed {
             config.buffer_size = cpal::BufferSize::Fixed(frames);
         }
+        let jack_buffer_frames_at_open = match (backend, selected.buffer_size()) {
+            (Backend::Jack, SupportedBufferSize::Range { min, max }) if min == max && *min > 0 => {
+                Some(*min)
+            }
+            _ => None,
+        };
         let info = DriverInfo {
             backend: format!("{backend:?}"),
             device: name,
@@ -432,6 +440,7 @@ fn select_device(
             sample_rate: config.sample_rate,
             channels: config.channels,
             requested_fixed_buffer_frames: fixed,
+            jack_buffer_frames_at_open,
             rt_scheduling: PriorityStatus::Unavailable,
             render_workers: 0,
         };
