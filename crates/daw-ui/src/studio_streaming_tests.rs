@@ -530,6 +530,7 @@ mod arrangement_streaming_tests {
             &DriverConfig {
                 backend_preference: Backend::PulseAudio,
                 device_name_contains: Some("rustyqa".into()),
+                device_id: None,
                 sample_rate: RATE,
                 buffer_frames: 256,
                 promote_realtime: false,

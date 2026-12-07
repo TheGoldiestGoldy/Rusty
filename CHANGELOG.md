@@ -1,5 +1,11 @@
 # Changelog
 
+## 7 December 2026: Direct device recovery (brief 092)
+
+- Audio Settings can pin an ALSA output by PCM identity. Devices resolves saved ALSA inputs across card renumbering and shows the active input.
+- JACK capture and playback detect lost connections independently. An interrupted take is finalized to its WAV and can be reopened in the project.
+- The audio status distinguishes backend XRUN reports from inferred callback gaps.
+
 ## 7 December 2026: Recording input calibration (brief 090)
 
 - Audio Settings measures the selected recording route's loopback and saves a per-route offset with a manual override.

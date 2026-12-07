@@ -2185,7 +2185,7 @@ fn guarded_callbacks_xrun_accounting_and_the_silent_panic_path_do_not_allocate()
                     .xruns
                     .fetch_add(missed, std::sync::atomic::Ordering::Relaxed);
             }
-            health.record_stream_error(false);
+            health.record_cpal_error(&cpal::ErrorKind::Xrun.into());
             health.guarded_process(&mut engine, &mut output, 2);
         }
         // After a panic the guard only writes silence.

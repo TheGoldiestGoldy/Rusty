@@ -240,7 +240,24 @@ const INPUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 enum PinnedCaptureStream {
     Pulse { _stream: PulseCaptureStream },
     Alsa { _stream: cpal::Stream },
-    Jack { _stream: cpal::Stream },
+    Jack { _stream: cpal::Stream, route: Option<daw_engine::driver::JackRoute> },
+}
+
+impl PinnedCaptureStream {
+    fn jack_route(&self) -> Option<&daw_engine::driver::JackRoute> {
+        match self {
+            Self::Jack { route, .. } => route.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn restore_jack_route(&self, previous: Option<&daw_engine::driver::JackRoute>) -> Result<(), String> {
+        if let Some(previous) = previous {
+            let current = self.jack_route().ok_or("Cannot reopen the previous JACK capture route")?;
+            current.restore(previous, true)?;
+        }
+        Ok(())
+    }
 }
 
 struct PulseCaptureStream {
@@ -515,16 +532,19 @@ fn open_pinned_capture(
 // The ALSA default PCM can be pinned to a hardware device in the user's
 // ALSA configuration. CPAL negotiates this stream without a sound server.
 fn open_cpal_capture(
-    host_id: cpal::HostId,
+    id: &cpal::DeviceId,
     mut sink: CaptureSink,
     rate: u32,
     buffer_frames: u32,
 ) -> Result<PinnedCaptureStream, String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
 
-    let jack = host_id == cpal::HostId::Jack;
-    let host = cpal::host_from_id(host_id).map_err(|e| e.to_string())?;
-    let device = host.default_input_device().ok_or_else(|| format!("No {} default input", host_id.name()))?;
+    let jack = id.host() == cpal::HostId::Jack;
+    let before = jack.then(daw_engine::driver::JackGraph::open).flatten()
+        .map(|graph| graph.stream_clients(true));
+    let device = daw_engine::driver::direct_input_device(id)
+        .ok_or_else(|| format!("The selected input {id} is unavailable"))?;
+    let opened = device.id().map_err(|e| e.to_string())?;
     let config = cpal::StreamConfig {
         channels: sink.physical_channels as u16,
         sample_rate: rate,
@@ -548,9 +568,19 @@ fn open_cpal_capture(
             }
         },
         None,
-    ).map_err(|e| format!("Open {} default input: {e}", host_id.name()))?;
-    stream.play().map_err(|e| format!("Start {} input: {e}", host_id.name()))?;
-    Ok(if jack { PinnedCaptureStream::Jack { _stream: stream } } else { PinnedCaptureStream::Alsa { _stream: stream } })
+    ).map_err(|e| format!("Open {id}: {e}"))?;
+    stream.play().map_err(|e| format!("Start {id}: {e}"))?;
+    if !daw_engine::driver::opened_device_matches(&opened, id) {
+        return Err(format!("The selected input changed while opening {id}"));
+    }
+    Ok(if jack {
+        let route = before.as_ref().and_then(|before| {
+            daw_engine::driver::JackRoute::opened(before, true, usize::from(config.channels))
+        });
+        PinnedCaptureStream::Jack { _stream: stream, route }
+    } else {
+        PinnedCaptureStream::Alsa { _stream: stream }
+    })
 }
 
 type CaptureReady = std::sync::mpsc::Receiver<Result<(), String>>;
@@ -589,7 +619,7 @@ impl CaptureInput {
             clock: Arc::clone(&clock),
         };
         let (stream, ready) = match source.id.host() {
-            host @ (cpal::HostId::Alsa | cpal::HostId::Jack) => (open_cpal_capture(host, sink, rate, buffer_frames)?, None),
+            cpal::HostId::Alsa | cpal::HostId::Jack => (open_cpal_capture(&source.id, sink, rate, buffer_frames)?, None),
             _ => {
                 let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
                 (stream, Some(ready))
@@ -783,11 +813,12 @@ const ALSA_DEFAULT_INPUT: &str = "alsa:default";
 const JACK_DEFAULT_INPUT: &str = "jack:input";
 
 impl CaptureSource {
-    fn saved_id(&self) -> &str {
+    fn saved_id(&self) -> std::borrow::Cow<'_, str> {
         match self.id.host() {
-            cpal::HostId::Alsa => ALSA_DEFAULT_INPUT,
-            cpal::HostId::Jack => JACK_DEFAULT_INPUT,
-            _ => self.id.id(),
+            cpal::HostId::Alsa if self.id.id() == "default" => ALSA_DEFAULT_INPUT.into(),
+            cpal::HostId::Alsa => self.id.to_string().into(),
+            cpal::HostId::Jack => JACK_DEFAULT_INPUT.into(),
+            _ => self.id.id().into(),
         }
     }
 }
@@ -833,7 +864,14 @@ fn select_track_capture_source<'a>(
     sources: &'a [CaptureSource],
 ) -> Result<&'a CaptureSource, String> {
     if let Some(id) = stable_id {
-        return sources.iter().find(|source| source.saved_id() == id).ok_or_else(|| {
+        // Earlier Devices panels wrote an unqualified default for direct routes.
+        // Accept it only with its original label, after trying exact stored IDs.
+        return sources.iter().find(|source| source.saved_id() == id).or_else(|| {
+            sources.iter().find(|source| {
+                matches!(source.saved_id().as_ref(), ALSA_DEFAULT_INPUT | JACK_DEFAULT_INPUT)
+                    && source.id.id() == id && legacy_label == Some(source.label.as_str())
+            })
+        }).ok_or_else(|| {
             "The selected recording device is unavailable. Choose a new input in Devices.".into()
         });
     }
@@ -870,17 +908,25 @@ impl InputProbe {
 impl Studio {
     fn discover_capture_devices(backend: Backend) -> Result<Vec<CaptureSource>, String> {
         if backend == Backend::Jack {
-            use cpal::traits::{DeviceTrait, HostTrait};
-            let host = cpal::host_from_id(cpal::HostId::Jack).map_err(|error| error.to_string())?;
-            let device = host.default_input_device().ok_or("JACK input unavailable. Start the server and check its capture ports.")?;
-            let config = device.default_input_config().map_err(|error| error.to_string())?;
+            daw_engine::driver::JackGraph::open()
+                .ok_or("JACK input unavailable. Start the server and check its capture ports.")?;
             return Ok(vec![CaptureSource {
-                id: device.id().map_err(|error| error.to_string())?,
+                id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
                 label: "JACK capture (stereo)".into(),
-                channels: usize::from(config.channels()),
+                channels: 2,
             }]);
         }
-        capture_sources_for_backend(backend, Self::available_input_devices())
+        let mut sources = capture_sources_for_backend(backend, Self::available_input_devices())?;
+        if backend == Backend::Alsa {
+            sources.extend(daw_engine::driver::direct_input_devices(cpal::HostId::Alsa).into_iter()
+                .filter(|device| device.id.id() != "default")
+                .map(|device| CaptureSource {
+                    label: format!("ALSA · {}", device.label),
+                    id: device.id,
+                    channels: 2,
+                }));
+        }
+        Ok(sources)
     }
 
     fn available_input_devices() -> Result<Vec<CaptureSource>, String> {
@@ -929,8 +975,12 @@ impl Studio {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let stale = self.capture_devices.as_ref().is_none_or(|(checked, _)| {
+        // JACK exposes one logical input per server. Reuse its successful
+        // discovery while this backend is selected. Opening still checks
+        // server availability.
+        let stale = self.capture_devices.as_ref().is_none_or(|(checked, result)| {
             checked.elapsed() >= INPUT_DISCOVERY_INTERVAL
+                && (self.backend != Backend::Jack || result.is_err())
         });
         if stale && self.capture_refresh.is_none() {
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -1056,6 +1106,22 @@ impl Studio {
         Ok(())
     }
 
+    fn open_track_capture(&mut self, track_id: u64, source: &CaptureSource, channels: RecordInputChannels, monitor: Arc<RecordingMonitor>) -> Result<CaptureInput, String> {
+        let input = CaptureInput::open(source, channels, self.sample_rate, self.buffer_frames, monitor)?;
+        input.stream.restore_jack_route(self.audio_health.jack_capture_to_restore.get(&track_id))?;
+        self.audio_health.jack_capture_to_restore.remove(&track_id);
+        Ok(input)
+    }
+
+    fn clear_track_capture_recovery(&mut self, track_id: u64) {
+        if let Some(previous) = self.audio_health.jack_capture_to_restore.remove(&track_id)
+            && self.audio_health.missing_jack_capture.as_ref().is_some_and(|missing| missing.same_stream(&previous))
+        {
+            self.audio_health.missing_jack_capture = None;
+        }
+        self.input_probes.remove(&track_id);
+    }
+
     fn poll_track_input(&mut self, ctx: &egui::Context) {
         if self.settings.calibration_job.is_some() {
             return;
@@ -1078,12 +1144,19 @@ impl Studio {
                 continue;
             };
             let source = source.clone();
+            if source.id.host() == cpal::HostId::Jack && self.audio_health.missing_jack_capture.is_some() {
+                continue;
+            }
             let mut probe = self.input_probes.remove(&track_id);
             if let Some(current) = probe.as_mut().filter(|probe| {
                 probe.matches(&source, channels, self.sample_rate)
             }) {
                 if let Ok(input) = &mut current.input {
                     if let Err(error) = input.poll_ready() {
+                        if let Some(route) = input.stream.jack_route().cloned() {
+                            self.audio_health.missing_jack_capture = Some(route.clone());
+                            self.audio_health.jack_capture_to_restore.insert(track_id, route);
+                        }
                         current.input = Err(error);
                         current.attempted_at = Instant::now();
                     }
@@ -1104,7 +1177,7 @@ impl Studio {
                     .or_insert_with(|| Arc::new(RecordingMonitor::new())),
             );
             let input = self.check_capture_owner(&source, track_id).and_then(|()| {
-                CaptureInput::open(&source, channels, self.sample_rate, self.buffer_frames, monitor)
+                self.open_track_capture(track_id, &source, channels, monitor)
             });
             self.input_probes.insert(track_id, InputProbe {
                 source_id: source.id.clone(),
@@ -1122,6 +1195,10 @@ impl Studio {
     fn toggle_arm(&mut self, track_id: u64) {
         if self.settings.calibration_job.is_some() {
             self.error = Some("Finish the latency measurement before recording".into());
+            return;
+        }
+        if let Some(lost) = &self.audio_health.lost_device {
+            self.error = Some(format!("Waiting for playback output {} before recording", lost.label));
             return;
         }
         let changes_tapped_monitor = self.project.tracks.iter().any(|track| {
@@ -1254,6 +1331,10 @@ impl Studio {
                 return;
             }
         };
+        if source.id.host() == cpal::HostId::Jack && self.audio_health.missing_jack_capture.is_some() {
+            self.error = Some("Waiting for the selected JACK capture ports to return".into());
+            return;
+        }
         let input_name = &source.label;
         let target = self.selected_track.and_then(|id| self.project.tracks.iter()
             .find(|t| t.id == id && t.kind == TrackKind::Audio).map(|t| t.id));
@@ -1296,9 +1377,7 @@ impl Studio {
         }
         let open_started = Instant::now();
         let input = input.filter(|_| probe_rate == Some(self.sample_rate))
-            .map_or_else(|| CaptureInput::open(
-                &source, channels, self.sample_rate, self.buffer_frames, Arc::clone(&monitor)
-            ), Ok);
+            .map_or_else(|| self.open_track_capture(track_id, &source, channels, Arc::clone(&monitor)), Ok);
         let recording = input.and_then(|mut input| {
             input.wait_ready()?;
             input.prepare_take(&path, self.sample_rate, channels)
@@ -1323,7 +1402,7 @@ impl Studio {
                     // Resolve Auto once a take actually opens. Future takes on
                     // this track then refuse an accidental silent substitution.
                     track.record_input = Some(input_name.clone());
-                    track.record_input_id = Some(source.saved_id().to_owned());
+                    track.record_input_id = Some(source.saved_id().into_owned());
                     track.record_input_channels = channels;
                     self.dirty = true;
                 }
@@ -1421,6 +1500,10 @@ impl Studio {
         let result = recording.worker.take().and_then(|worker| worker.join().ok())
             .unwrap_or_else(|| Err("Recording writer thread crashed".into()));
         let dropped = recording.dropped.load(Ordering::Relaxed);
+        let input_xruns = recording.clock.xruns.load(Ordering::Relaxed);
+        if input_xruns != 0 {
+            eprintln!("Rusty capture backend XRUNs: {input_xruns}");
+        }
         let tapped = recording.tap.as_deref();
         let interrupted = tapped.is_some_and(TrackCaptureStatus::interrupted);
         let partial = partial_path(&recording.path);
@@ -1598,12 +1681,7 @@ impl Studio {
             return;
         }
         if recording.clock.failed.load(Ordering::Acquire) {
-            self.drop_all_drivers();
-            self.playing = false;
-            self.finish_recording();
-            let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
-            self.error = Some(format!("Capture device stopped delivering audio. {outcome}"));
-            self.status = "Recording stopped: capture device failed".into();
+            self.stop_after_capture_failure("Capture device stopped delivering audio");
             return;
         }
         let rate = self.sample_rate;
@@ -1636,14 +1714,26 @@ impl Studio {
             frames
         };
         let seconds = stalled_frames as f64 / self.sample_rate as f64;
-        self.drop_all_drivers();
-        self.playing = false;
-        self.finish_recording();
+        self.stop_after_capture_failure(&format!("Recording input stopped delivering frames at {seconds:.2}s"));
+    }
+
+    fn stop_after_capture_failure(&mut self, message: &str) {
+        eprintln!("Rusty capture interrupted: {message}");
+        self.audio_health.missing_jack_capture = self.recorder.as_ref()
+            .and_then(|recording| recording.input_stream.as_ref()?.jack_route().cloned());
+        self.audio_health.probed_at = None;
+        self.stop_after_stream_failure();
         let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
-        self.error = Some(format!(
-            "Recording input stopped delivering frames at {seconds:.2}s. {outcome}"
-        ));
-        self.status = "Recording stopped: input timed out".into();
+        self.error = Some(format!("{message}. {outcome}"));
+        self.status = "Recording stopped: capture interrupted".into();
+    }
+
+    fn jack_capture_routes(&self) -> Vec<(Arc<CaptureClock>, daw_engine::driver::JackRoute)> {
+        let active = self.recorder.as_ref().and_then(|recording| Some((Arc::clone(&recording.clock), recording.input_stream.as_ref()?.jack_route()?.clone())));
+        active.into_iter().chain(self.input_probes.values().filter_map(|probe| {
+            let input = probe.input.as_ref().ok()?;
+            Some((Arc::clone(&input.clock), input.stream.jack_route()?.clone()))
+        })).collect()
     }
 
     fn toggle_recording(&mut self) {
@@ -1823,10 +1913,29 @@ mod recorder_tests {
         let sources = capture_sources_for_backend(Backend::Alsa, Err("offline".into())).unwrap();
         let source = select_track_capture_source(None, None, &sources).unwrap();
         assert_eq!(source.id.host(), cpal::HostId::Alsa);
-        let reopened = select_track_capture_source(Some(source.saved_id()), None, &sources).unwrap();
+        let reopened = select_track_capture_source(Some(&source.saved_id()), None, &sources).unwrap();
         assert_eq!(reopened.id, source.id);
         assert!(select_track_capture_source(Some("absent-pulse-source"), None, &sources).is_err());
         assert!(capture_sources_for_backend(Backend::PulseAudio, Err("offline".into())).is_err());
+    }
+
+    #[test]
+    fn a_relabelled_alsa_input_keeps_its_pcm_and_rejects_a_same_name_replacement() {
+        let source = |card: &str, label: &str| CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::Alsa, format!("hw:CARD={card},DEV=0")),
+            label: label.to_owned(),
+            channels: 2,
+        };
+        let previous = source("A6", "Original label");
+        let key = previous.saved_id();
+        let renamed = [source("A6", "New label"), source("Other", "Original label")];
+        let selected = select_track_capture_source(Some(&key), Some(&previous.label), &renamed).unwrap();
+        assert_eq!(selected.label, "New label");
+        assert!(select_track_capture_source(Some(&key), Some(&previous.label), &renamed[1..]).is_err());
+
+        let defaults = capture_sources_for_backend(Backend::Alsa, Err("offline".into())).unwrap();
+        assert_eq!(select_track_capture_source(Some("default"), Some("ALSA default PCM (stereo)"), &defaults).unwrap().saved_id(), ALSA_DEFAULT_INPUT);
+        assert!(select_track_capture_source(Some("default"), Some("Unknown input"), &defaults).is_err());
     }
 
     #[test]
