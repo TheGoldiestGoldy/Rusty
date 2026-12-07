@@ -343,6 +343,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // Errors can contain plug-in paths; keep them out of the log.
+            // Errors can contain plug-in paths; keep them out of the log.
             let _ = err;
             eprintln!("Plugin worker error: the plug-in could not be processed (details withheld)");
             ExitCode::FAILURE

@@ -711,6 +711,14 @@ fn prepare_live_plugin(
                 // A hung child can leave only a few bytes of pipe capacity.
                 if !write_live_block(
                     &mut input,
+                    &encoded[..1],
+                    if offline {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(150)
+                    },
+                ) || !write_live_block(
+                    &mut input,
                     &block.transport.encode(),
                     if offline {
                         Duration::from_secs(5)
@@ -719,7 +727,7 @@ fn prepare_live_plugin(
                     },
                 ) || !write_live_block(
                     &mut input,
-                    &encoded[..send_size],
+                    &encoded[1..send_size],
                     if offline {
                         Duration::from_secs(5)
                     } else {
