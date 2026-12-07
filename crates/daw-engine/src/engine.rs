@@ -1295,9 +1295,9 @@ impl RenderEngine {
             let frame = self.project_frame;
             let recording = self.recording();
             self.graph
-                .prepare_plugin_transport(frame, true, recording, self.loop_range);
+                .prepare_plugin_transport(frame, 1, true, recording, self.loop_range);
             if let Some(old) = &mut self.fading {
-                old.prepare_plugin_transport(frame, true, recording, self.loop_range);
+                old.prepare_plugin_transport(frame, 1, true, recording, self.loop_range);
             }
             let fading = self.fading.is_some();
             let result = self.graph.render_frame(frame);
@@ -1320,9 +1320,9 @@ impl RenderEngine {
         } else if self.monitoring {
             let frame = self.project_frame;
             self.graph
-                .prepare_plugin_transport(frame, false, false, self.loop_range);
+                .prepare_plugin_transport(frame, 1, false, false, self.loop_range);
             if let Some(old) = &mut self.fading {
-                old.prepare_plugin_transport(frame, false, false, self.loop_range);
+                old.prepare_plugin_transport(frame, 1, false, false, self.loop_range);
             }
             let result = self.graph.render_midi_frame(frame);
             self.crossfade(result, |old, new| {
@@ -1356,6 +1356,7 @@ impl RenderEngine {
         let start = self.project_frame;
         self.graph.prepare_plugin_transport(
             start,
+            len,
             with_audio && self.playing,
             with_audio && self.recording(),
             self.loop_range,
@@ -1904,6 +1905,71 @@ mod tests {
             assert_eq!(engine.project_frame(), target + 4);
             assert!(engine.playing());
         }
+    }
+
+    #[test]
+    fn plugin_transport_uses_worker_block_start_across_partial_callbacks_and_wraps() {
+        use crate::live_plugin::{LIVE_BLOCK, live_plugin_pair};
+        use daw_core::{MusicalTime, Tempo, TempoMap, TimeSignature};
+
+        let mut tempo = TempoMap::default();
+        tempo
+            .insert(
+                MusicalTime::from_quarters(4).unwrap(),
+                Tempo::from_bpm(90.0).unwrap(),
+            )
+            .unwrap();
+        let (effect, mut worker) = live_plugin_pair();
+        let mut track = NodeSpec::audio(1, Source::Silence);
+        track.effects.add_live(effect);
+        let mut builder = GraphBuilder::new(48_000);
+        builder.plugin_transport(&tempo, TimeSignature::new(7, 8).unwrap());
+        builder
+            .add_node(track)
+            .add_node(NodeSpec::master(10))
+            .route(1, 10, 1.0);
+        let (mut ui, mut engine) = create_engine(builder.build().unwrap());
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 800,
+            end: 1173,
+            enabled: true,
+        })
+        .unwrap();
+        ui.seek_arrangement(1000, 1).unwrap();
+        ui.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut [0.0; 37 * 2], 2);
+        engine.process_interleaved(&mut [0.0; LIVE_BLOCK * 2], 2);
+        engine.process_interleaved(&mut [0.0; (LIVE_BLOCK - 37) * 2], 2);
+        engine.process_interleaved(&mut [0.0; LIVE_BLOCK * 2], 2);
+        for start in [1000, 1128, 883] {
+            let transport = worker.recv().unwrap().transport;
+            assert_eq!(transport.project_frame, start);
+            assert!((transport.song_pos_beats - (start as f64 / 24_000.0)).abs() < 1e-10);
+            assert!(transport.playing() && transport.loop_active());
+            assert_eq!(transport.tempo, 120.0);
+        }
+        assert!(worker.recv().is_none());
+
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 0,
+            enabled: false,
+        })
+        .unwrap();
+        ui.seek_arrangement(96_000, 2).unwrap();
+        engine.process_interleaved(&mut [0.0; LIVE_BLOCK * 2], 2);
+        let transport = worker.recv().unwrap().transport;
+        assert_eq!(transport.project_frame, 96_000);
+        assert!(!transport.loop_active());
+        assert_eq!(transport.tempo, 90.0);
+        assert_eq!(
+            (
+                transport.time_signature_numerator,
+                transport.time_signature_denominator
+            ),
+            (7, 8)
+        );
+        assert_eq!(transport.bar_start_beats, 3.5);
     }
 
     #[test]

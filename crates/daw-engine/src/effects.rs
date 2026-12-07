@@ -182,11 +182,20 @@ impl EffectRack {
         });
     }
 
-    /// Publish one coherent block-start transport snapshot to every live insert.
-    pub fn set_plugin_transport(&mut self, transport: PluginTransport) {
+    /// A render span is at most one worker block long. Only update inserts
+    /// whose next worker block starts within it. Keep the saved header for
+    /// any insert finishing a block it started in a previous span.
+    pub(crate) fn prepare_plugin_transport(
+        &mut self,
+        frames: usize,
+        transport_at: impl Fn(usize) -> PluginTransport,
+    ) {
         for unit in &mut self.units {
             if let EffectUnit::Live(effect) = &mut unit.unit {
-                effect.set_transport(transport);
+                let offset = effect.frames_until_block_start();
+                if offset < frames {
+                    effect.set_transport(transport_at(offset));
+                }
             }
         }
     }

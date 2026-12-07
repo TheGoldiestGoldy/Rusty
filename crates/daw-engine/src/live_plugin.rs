@@ -630,6 +630,7 @@ pub struct LivePluginEffect {
     offline_wait: bool,
     offline_failed: bool,
     transport: PluginTransport,
+    next_transport: PluginTransport,
 }
 impl std::fmt::Debug for LivePluginEffect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -647,9 +648,15 @@ impl Drop for LivePluginEffect {
 }
 
 impl LivePluginEffect {
-    /// Set transport metadata for the block currently being assembled.
+    /// Distance to the first frame of the next worker block.
+    pub(crate) fn frames_until_block_start(&self) -> usize {
+        let position_in_block = (self.position % LIVE_BLOCK as u64) as usize;
+        (LIVE_BLOCK - position_in_block) % LIVE_BLOCK
+    }
+
+    /// Set transport metadata for the block starting at the next boundary.
     pub fn set_transport(&mut self, transport: PluginTransport) {
-        self.transport = transport;
+        self.next_transport = transport;
     }
 
     /// Make this bridge wait for each matching worker block. This must only be
@@ -890,6 +897,7 @@ impl LivePluginEffect {
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
         let input_index = self.position as usize % LIVE_BLOCK;
         if input_index == 0 {
+            self.transport = self.next_transport;
             self.drain_ui_params();
         }
         if self.ramps.iter().any(|ramp| ramp.active) {
@@ -1096,6 +1104,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         offline_wait: false,
         offline_failed: false,
         transport: PluginTransport::default(),
+        next_transport: PluginTransport::default(),
     };
     let worker = LivePluginWorker {
         input: input_rx,

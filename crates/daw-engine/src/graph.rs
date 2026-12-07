@@ -24,6 +24,7 @@ pub(crate) const MAX_NODES: usize = 4 * daw_core::session::MAX_TRACKS + 2;
 const MAX_VOICES: usize = 16;
 /// Longest block [`AudioGraph::render_block`] renders in one node-major pass.
 pub const MAX_BLOCK: usize = 128;
+const _: () = assert!(MAX_BLOCK <= crate::live_plugin::LIVE_BLOCK);
 /// `AudioGraph::key_out_index` value for nodes that key nothing.
 const NO_KEY: usize = usize::MAX;
 const MAX_DELAY_SAMPLES: usize = 262_144;
@@ -1244,20 +1245,26 @@ pub struct AudioGraph {
 }
 
 impl AudioGraph {
-    /// Set one coherent block-start transport snapshot on every live insert.
-    /// The timeline was compiled with the graph, so this does no allocation.
-    pub fn prepare_plugin_transport(
+    /// Prepare transport metadata for the worker blocks starting in this
+    /// render span. Insert boundaries can differ after worker adoption.
+    pub(crate) fn prepare_plugin_transport(
         &mut self,
         frame: u64,
+        frames: usize,
         playing: bool,
         recording: bool,
         loop_range: Option<(u64, u64)>,
     ) {
-        let transport = self
-            .plugin_transport
-            .at(frame, playing, recording, loop_range);
+        let timeline = &self.plugin_transport;
         for node in &mut self.nodes {
-            node.effects.set_plugin_transport(transport);
+            node.effects.prepare_plugin_transport(frames, |offset| {
+                let frame = if playing {
+                    frame.saturating_add(offset as u64)
+                } else {
+                    frame
+                };
+                timeline.at(frame, playing, recording, loop_range)
+            });
         }
     }
 
