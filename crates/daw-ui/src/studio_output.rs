@@ -45,6 +45,7 @@ impl Studio {
     fn drop_all_drivers(&mut self) {
         self.driver = None;
         self.parked_driver = None;
+        self.settings.confirmed_input_calibrations.clear();
         self.sync_live_midi();
     }
 
@@ -55,6 +56,9 @@ impl Studio {
         graph: daw_engine::AudioGraph,
         config: &DriverConfig,
     ) -> Result<AudioDriver, String> {
+        if let Some(lost) = &self.audio_health.lost_device {
+            return Err(format!("Waiting for playback output {}. Reconnect it or choose another audio route.", lost.label));
+        }
         let mut graph: daw_engine::AudioGraph = graph;
         if let Some(parked) = self.parked_driver.take() {
             let callbacks = parked.driver.telemetry().callbacks.load(Ordering::Relaxed);
@@ -63,12 +67,16 @@ impl Studio {
             let health = &parked.driver.telemetry().health;
             let healthy = !health.panicked.load(Ordering::Relaxed)
                 && !health.device_lost.load(Ordering::Relaxed);
+            if !alive || !healthy {
+                self.settings.confirmed_input_calibrations.clear();
+            }
             if alive
                 && healthy
                 && parked.buffer_frames == config.buffer_frames
                 && parked.backend == config.backend_preference
                 && (parked.backend != Backend::Jack || parked.driver.info().backend == "Jack")
                 && parked.driver.info().sample_rate == config.sample_rate
+                && config.device_id.as_ref().is_none_or(|id| parked.driver.info().device_id == id.to_string())
             {
                 let mut driver = parked.driver;
                 match driver.replace_graph(graph) {
@@ -77,12 +85,25 @@ impl Studio {
                 }
             }
         }
-        AudioDriver::start(graph, config).map_err(|error| error.to_string())
+        self.open_playback_route(graph, config)
+    }
+
+    fn open_playback_route(&mut self, graph: daw_engine::AudioGraph, config: &DriverConfig) -> Result<AudioDriver, String> {
+        let driver = AudioDriver::start(graph, config).map_err(|error| error.to_string())?;
+        if let Some(previous) = &self.audio_health.jack_output_to_restore {
+            let current = driver.info().jack_route.as_ref().ok_or("Cannot reopen the previous JACK playback route")?;
+            current.restore(previous, false)?;
+            self.audio_health.jack_output_to_restore = None;
+        }
+        if config.backend_preference == Backend::Jack {
+            self.audio_health.pinned_output = None;
+        }
+        Ok(driver)
     }
 
     /// Open a silent stream once at startup so the first Play reuses it.
     fn warm_output_once(&mut self) {
-        if self.output_warm_attempted {
+        if self.output_warm_attempted || self.settings.calibration_job.is_some() || self.audio_health.lost_device.is_some() {
             return;
         }
         self.output_warm_attempted = true;
@@ -102,7 +123,7 @@ impl Studio {
         };
         let config = self.driver_config();
         // Best effort: if no device is available the first Play reports it.
-        if let Ok(driver) = AudioDriver::start(graph, &config) {
+        if let Ok(driver) = self.open_playback_route(graph, &config) {
             self.parked_driver = Some(ParkedDriver {
                 driver,
                 backend: self.backend,

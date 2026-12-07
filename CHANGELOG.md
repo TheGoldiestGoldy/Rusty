@@ -3,6 +3,17 @@
 ## 5 December 2026 — Opt-in stereo PipeWire audio
 
 - The native PipeWire build offers stereo playback, monitoring and recording in Settings → Audio. If the native route fails to start, Rusty shows the active fallback and its reason.
+## 7 December 2026: Direct device recovery (brief 092)
+
+- Audio Settings can pin an ALSA output by PCM identity. Devices resolves saved ALSA inputs across card renumbering and shows the active input.
+- JACK capture and playback detect lost connections independently. An interrupted take is finalized to its WAV and can be reopened in the project.
+- The audio status distinguishes backend XRUN reports from inferred callback gaps.
+
+## 7 December 2026: Recording input calibration (brief 090)
+
+- Audio Settings measures the selected recording route's loopback and saves a per-route offset with a manual override.
+- Hardware takes use that correction on the timeline. Live monitoring follows small input/output clock differences independently of the WAV.
+
 ## 6 December 2026: Standalone JACK stereo capture (brief 030)
 
 - JACK playback and recording follow the running server's rate and period. Select JACK in Audio Settings and JACK capture in Devices. Restart playback to pick up a newly available server.
@@ -50,6 +61,12 @@
   playback. Starvation counts one episode per gap, and recovery fades carry
   across render blocks. Arrangement, Session and export wiring follow in
   later stages.
+
+## 4 December 2026: Track printing and Arrangement export (launch 13)
+
+- Bounce a track, group, or selected time range to a new Arrangement audio track. Freeze replays a hidden render while the original clips and devices remain available to Unfreeze. Flatten replaces the chain with its printed audio.
+- File → Export offers WAV, FLAC, MP3 and MIDI. Audio jobs can print the mix, selected channels or stems at a chosen rate, apply dither or normalization, and report true peak and integrated loudness from the written files.
+- Default stems cover direct tracks, groups and returns. They keep the same frame count, including with the optional shared tail. The export can be cancelled before publication.
 
 ## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
 

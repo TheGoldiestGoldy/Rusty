@@ -155,11 +155,17 @@ impl Studio {
             self.error = Some(format!("{reason} Save did not overwrite it."));
             return;
         }
-        let snapshot = self.history.snapshot(&mut self.project);
+        let mut snapshot = self.history.snapshot(&mut self.project);
         let (tx, rx) = autosave_mpsc::channel();
         let target = path.clone();
         std::thread::spawn(move || {
-            let result = snapshot.to_json(true)
+            let result = std::path::absolute(&target)
+                .map_err(|error| format!("Resolve save path: {error}"))
+                .and_then(|path| {
+                    let directory = path.parent().expect("save path has a file name");
+                    snapshot.relativize_frozen_renders(directory);
+                    snapshot.to_json(true)
+                })
                 .map_err(|e| format!("Serialize project: {e}"))
                 .and_then(|bytes| atomic_save_project(&target, &bytes).map(|()| bytes.len()));
             let _ = tx.send(result);

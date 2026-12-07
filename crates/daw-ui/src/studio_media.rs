@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use daw_engine::media::{AssetId, MediaMemory, StreamedAsset};
 
+enum LiveMediaClip {
+    Arrangement { id: u64, placement: daw_engine::LaneClipPlacement },
+    Session(Clip),
+}
+
 #[derive(Default)]
 struct PreparedLiveMedia {
     arrangement: HashMap<u64, daw_engine::StreamedLaneClip>,
@@ -67,10 +72,22 @@ impl Studio {
         }
     }
 
+    fn frozen_placement(end_frame: u64) -> daw_engine::LaneClipPlacement {
+        daw_engine::LaneClipPlacement {
+            start_frame: 0,
+            end_frame,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            play: daw_engine::ClipPlayback::NORMAL,
+        }
+    }
+
     fn prepare_streamed_clips(
         &self,
-        session: bool,
-        clips: &[Clip],
+        path: &Path,
+        clips: &[LiveMediaClip],
         asset: &Arc<StreamedAsset>,
     ) -> Result<PreparedLiveMedia, String> {
         let mut prepared = PreparedLiveMedia::default();
@@ -86,28 +103,28 @@ impl Studio {
             .arrangement_loop
             .filter(|range| range.active())
             .map(|range| self.tick_to_frame(range.start.ticks()));
+        let error = |error| format!("{}: {error}", path.display());
         for clip in clips {
-            let ClipKind::Audio(audio) = &clip.kind else {
-                continue;
-            };
-            let error = |error| format!("{}: {error}", audio.source.display());
-            if session {
-                let placement = self.session_audio_placement(clip, audio);
-                let voice = daw_engine::session::SessionVoice::new(clip)
-                    .with_streamed_audio(asset, transport, placement)
+            match clip {
+                LiveMediaClip::Session(clip) => {
+                    let ClipKind::Audio(audio) = &clip.kind else { continue };
+                    let placement = self.session_audio_placement(clip, audio);
+                    let voice = daw_engine::session::SessionVoice::new(clip)
+                        .with_streamed_audio(asset, transport, placement)
+                        .map_err(error)?;
+                    prepared.session.insert(clip.id, voice);
+                }
+                LiveMediaClip::Arrangement { id, placement } => {
+                    let voice = daw_engine::StreamedLaneClip::new(
+                        *placement,
+                        asset,
+                        transport,
+                        self.playhead_frame,
+                        loop_start,
+                    )
                     .map_err(error)?;
-                prepared.session.insert(clip.id, voice);
-            } else {
-                let placement = self.arrangement_audio_placement(clip, audio)?;
-                let voice = daw_engine::StreamedLaneClip::new(
-                    placement,
-                    asset,
-                    transport,
-                    self.playhead_frame,
-                    loop_start,
-                )
-                .map_err(error)?;
-                prepared.arrangement.insert(clip.id, voice);
+                    prepared.arrangement.insert(*id, voice);
+                }
             }
         }
         Ok(prepared)
@@ -116,21 +133,34 @@ impl Studio {
     /// Plan the candidate's actual windows before building effects or posting
     /// the graph. Every alias of demoted PCM changes together on success.
     fn prepare_live_media(&mut self, session: bool) -> Result<PreparedLiveMedia, String> {
-        let mut clips = HashMap::<AssetId, Vec<Clip>>::new();
-        for clip in self
-            .project
-            .tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Audio)
-            .flat_map(|track| track.playback_clips(session))
-        {
-            if let ClipKind::Audio(audio) = &clip.kind
-                && let Some(prepared) = self.media.get(&audio.source)
-            {
-                clips
-                    .entry(prepared.asset.id())
-                    .or_default()
-                    .push(clip.clone());
+        let mut clips = HashMap::<AssetId, Vec<LiveMediaClip>>::new();
+        for track in &self.project.tracks {
+            if !session && let Some(frozen) = &track.frozen {
+                let path = self.frozen_media_path(frozen);
+                let media = &self.media[&path];
+                clips.entry(media.asset.id()).or_default().push(LiveMediaClip::Arrangement {
+                    id: track.id,
+                    placement: Self::frozen_placement(media.frames()),
+                });
+                continue;
+            }
+            if track.kind != TrackKind::Audio {
+                continue;
+            }
+            for clip in track.playback_clips(session) {
+                if let ClipKind::Audio(audio) = &clip.kind
+                    && let Some(media) = self.media.get(&audio.source)
+                {
+                    let clip = if session {
+                        LiveMediaClip::Session(clip.clone())
+                    } else {
+                        LiveMediaClip::Arrangement {
+                            id: clip.id,
+                            placement: self.arrangement_audio_placement(clip, audio)?,
+                        }
+                    };
+                    clips.entry(media.asset.id()).or_default().push(clip);
+                }
             }
         }
         let mut prepared = PreparedLiveMedia::default();
@@ -160,8 +190,9 @@ impl Studio {
             self.media_transport = Some((self.sample_rate, MediaTransport::new(self.sample_rate)));
         }
         for (id, clip_group) in &clips {
-            if let AudioAsset::Streamed(asset) = assets[id].1.as_ref() {
-                prepared.include(self.prepare_streamed_clips(session, clip_group, asset)?);
+            let (path, asset) = &assets[id];
+            if let AudioAsset::Streamed(asset) = asset.as_ref() {
+                prepared.include(self.prepare_streamed_clips(path, clip_group, asset)?);
             }
         }
         if !streaming_enabled {
@@ -224,7 +255,7 @@ impl Studio {
                     unreachable!("demotion produces a disk asset")
                 };
                 let extra = self.prepare_streamed_clips(
-                    session,
+                    &path,
                     clips.get(&id).map_or(&[], Vec::as_slice),
                     asset,
                 )?;

@@ -15,6 +15,8 @@ use crate::engine::RenderEngine;
 pub struct StreamHealth {
     /// Underruns and overruns from every source below, since the last reset.
     pub xruns: AtomicU64,
+    /// XRUN events explicitly reported by the backend, excluding timing inference.
+    pub backend_xruns: AtomicU64,
     /// Callbacks that arrived much later than one buffer after the previous
     /// one (the device ran dry in between).
     pub timing_gaps: AtomicU64,
@@ -30,22 +32,24 @@ pub struct StreamHealth {
 }
 
 impl StreamHealth {
-    pub fn record_xrun(&self) {
+    fn record_xrun(&self) {
         self.xruns.fetch_add(1, Ordering::Relaxed);
+        self.backend_xruns.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Called from cpal's error callback (not the render callback).
-    pub fn record_stream_error(&self, device_lost: bool) {
+    pub fn record_cpal_error(&self, error: &cpal::Error) {
         self.stream_errors.fetch_add(1, Ordering::Relaxed);
-        if device_lost {
+        if is_device_lost(error) {
             self.device_lost.store(true, Ordering::Release);
-        } else {
+        } else if error.kind() == cpal::ErrorKind::Xrun {
             self.record_xrun();
         }
     }
 
     pub fn reset_xruns(&self) {
         self.xruns.store(0, Ordering::Relaxed);
+        self.backend_xruns.store(0, Ordering::Relaxed);
         self.timing_gaps.store(0, Ordering::Relaxed);
     }
 
@@ -175,14 +179,18 @@ mod tests {
     }
 
     #[test]
-    fn stream_errors_count_as_xruns_unless_the_device_is_gone() {
+    fn only_backend_xrun_errors_increment_the_backend_counter() {
         let health = StreamHealth::default();
-        health.record_stream_error(false);
+        health.record_cpal_error(&cpal::ErrorKind::Xrun.into());
         assert_eq!(health.xruns.load(Ordering::Relaxed), 1);
-        health.record_stream_error(true);
+        assert_eq!(health.backend_xruns.load(Ordering::Relaxed), 1);
+        health.record_cpal_error(&cpal::ErrorKind::DeviceNotAvailable.into());
         assert!(health.device_lost.load(Ordering::Relaxed));
         assert_eq!(health.xruns.load(Ordering::Relaxed), 1);
+        health.timing_gaps.store(2, Ordering::Relaxed);
+        assert_eq!(health.backend_xruns.load(Ordering::Relaxed), 1);
         health.reset_xruns();
         assert_eq!(health.xruns.load(Ordering::Relaxed), 0);
+        assert_eq!(health.backend_xruns.load(Ordering::Relaxed), 0);
     }
 }

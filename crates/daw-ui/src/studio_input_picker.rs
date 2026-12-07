@@ -78,7 +78,7 @@ fn input_menu_entries(devices: &[CaptureSource]) -> Vec<(String, InputChoice)> {
             entries.push((
                 format!("{name} · {}", input_channel_short(channels)),
                 InputChoice::Source {
-                    id: source.saved_id().to_owned(),
+                    id: source.saved_id().into_owned(),
                     label: source.label.clone(),
                     channels,
                 },
@@ -309,6 +309,7 @@ impl Studio {
         self.input_probes.remove(&track_id);
         #[cfg(feature = "native-pipewire")]
         let routing_changed = routing_changed || self.backend == Backend::PipeWire;
+        self.clear_track_capture_recovery(track_id);
         if routing_changed {
             self.restart_for_edit();
         }

@@ -126,18 +126,19 @@ fn input_frame_from_record_start(
     telemetry: &EngineTelemetry,
     stamp_ns: u64,
     rate: u32,
+    calibrated_offset: Option<i64>,
 ) -> Option<i64> {
     let start = telemetry
         .recording_start
         .load(Ordering::Acquire)
         .checked_sub(1)?;
     let clock = telemetry.live_clock()?.clock;
-    let output_delay_ns = telemetry
-        .predicted_playback_delay_us
-        .load(Ordering::Relaxed) as f64
-        * 1_000.0;
-    let input_offset = ((stamp_ns as f64 - output_delay_ns - clock.ref_ns) * f64::from(rate) / 1e9)
-        .round() as i128;
+    let input_offset = if let Some(offset) = calibrated_offset {
+        i128::from(clock.offset_at(stamp_ns, 0)) - i128::from(offset)
+    } else {
+        let output_delay_ns = telemetry.predicted_playback_delay_us.load(Ordering::Relaxed) as f64 * 1_000.0;
+        ((stamp_ns as f64 - output_delay_ns - clock.ref_ns) * f64::from(rate) / 1e9).round() as i128
+    };
     Some(
         (i128::from(clock.ref_frame) - i128::from(start) + input_offset)
             .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
@@ -179,6 +180,47 @@ mod record_timing_tests {
 
     #[test]
     fn planned_punch_crops_the_microphone_callback_at_both_boundary_samples() {
+        check_punch_input_alignment(None, 119_000_000, 0);
+    }
+
+    #[test]
+    fn calibrated_punch_uses_the_measured_offset_and_does_not_subtract_output_again() {
+        check_punch_input_alignment(Some(7), 124_000_000, 1_000_000);
+    }
+
+    #[test]
+    fn jack_punch_uses_the_server_quantum_before_the_first_callback_and_when_parked() {
+        let source = CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
+            label: "JACK capture".into(),
+            channels: 2,
+        };
+        let info = daw_engine::DriverInfo {
+            backend: "Jack".into(),
+            device: "JACK Output".into(),
+            device_id: "jack:output".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            requested_fixed_buffer_frames: None,
+            jack_buffer_frames_at_open: Some(512),
+            jack_route: None,
+            rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,
+            render_workers: 0,
+        };
+        let channels = RecordInputChannels::Stereo;
+        let key = calibration_key_for_output(&source, channels, &info, 512, 128).unwrap();
+        let mut settings = AppSettings::default();
+        settings.confirmed_input_calibrations.insert(key.clone());
+        settings.input_calibrations.insert(key, InputCalibration { measured: Some(7), ..InputCalibration::default() });
+        for observed in [0, 512] {
+            let offset = input_offset_for_output(&settings, &source, channels, &info, observed, 128);
+            assert_eq!(offset, Some(7));
+            check_punch_input_alignment(offset, 124_000_000, 1_000_000);
+        }
+        assert_eq!(input_offset_for_output(&settings, &source, channels, &info, 256, 128), None);
+    }
+
+    fn check_punch_input_alignment(offset: Option<i64>, callback_ns: u64, input_age_ns: u64) {
         use rtrb::RingBuffer;
         let mut builder = GraphBuilder::new(1_000);
         builder.add_node(NodeSpec::master(9));
@@ -205,6 +247,7 @@ mod record_timing_tests {
         engine.process_interleaved_at(&mut [0.0; 256], 2, origin);
         let clock = Arc::new(CaptureClock {
             live_origin_ns: origin,
+            input_age_ns: AtomicU64::new(input_age_ns),
             ..CaptureClock::default()
         });
         assert!(
@@ -213,7 +256,8 @@ mod record_timing_tests {
                 .set(TimedInputGate {
                     telemetry,
                     rate: 1_000,
-                    limit: 5
+                    limit: 5,
+                    offset,
                 })
                 .is_ok()
         );
@@ -233,8 +277,8 @@ mod record_timing_tests {
             .flat_map(|frame| (frame as f32).to_le_bytes())
             .collect::<Vec<_>>();
         assert_eq!(engine.project_frame(), 108);
-        // 20 virtual frames before song zero and 3 ms of reported output delay.
-        sink.write_at(&samples, 119_000_000);
+        // The sequence starts four frames before the punch boundary once aligned.
+        sink.write_at(&samples, callback_ns);
         assert_eq!(
             std::iter::from_fn(|| consumer.pop().ok())
                 .map(|frame| frame.left)

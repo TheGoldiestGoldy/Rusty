@@ -113,6 +113,18 @@ fn wait_for_probe_transport(wait_ms: u64, mut observed: impl FnMut() -> bool) ->
 
 fn main() -> eframe::Result {
     let args = std::env::args().collect::<Vec<_>>();
+    if let [_, operation, request] = args.as_slice()
+        && operation == daw_engine::driver::JACK_CONTROL_ARG
+    {
+        if let Err(error) = daw_engine::driver::run_jack_control(request) {
+            eprintln!("JACK control request failed: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        daw_engine::driver::set_jack_control_executable(exe);
+    }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("{}", rusty_full_version());
         return Ok(());

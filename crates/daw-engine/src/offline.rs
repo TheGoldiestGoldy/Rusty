@@ -60,6 +60,27 @@ pub fn render_offline_checked<E>(
     graph: AudioGraph,
     frames: u64,
     setup: &[EngineCommand],
+    write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<f32, OfflineRenderError<E>> {
+    render_offline_with_clamp(graph, frames, setup, true, write)
+}
+
+/// Checked offline rendering without the output clamp. Track prints and
+/// stems preserve pre-fader headroom, with the same disk error handling.
+pub fn render_offline_unclamped<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
+    write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<f32, OfflineRenderError<E>> {
+    render_offline_with_clamp(graph, frames, setup, false, write)
+}
+
+fn render_offline_with_clamp<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
+    clamp: bool,
     mut write: impl FnMut(&[f32]) -> Result<(), E>,
 ) -> Result<f32, OfflineRenderError<E>> {
     let (mut controller, mut engine) = create_render_engine(graph);
@@ -76,7 +97,11 @@ pub fn render_offline_checked<E>(
     while left > 0 {
         let len = left.min(OFFLINE_BLOCK as u64) as usize;
         let chunk = &mut buffer[..len * 2];
-        engine.process_interleaved(chunk, 2);
+        if clamp {
+            engine.process_interleaved(chunk, 2);
+        } else {
+            engine.process_interleaved_unclamped(chunk, 2);
+        }
         if let Some(error) = engine.graph().media_read_error() {
             return Err(OfflineRenderError::Media(std::io::Error::new(
                 error.kind(),
@@ -171,6 +196,32 @@ mod tests {
             None,
             "{:?}",
             first.map(|i| (i, exported[i], played[i]))
+        );
+    }
+
+    #[test]
+    fn intermediate_render_preserves_headroom_and_mixdown_clamps_the_same_samples() {
+        let frames = OFFLINE_BLOCK as u64 + 173;
+        let mut intermediate = Vec::new();
+        let peak = render_offline_unclamped(tone_graph(), frames, &[], |chunk| {
+            intermediate.extend_from_slice(chunk);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert!(peak > 1.0);
+        let mut mix = Vec::new();
+        render_offline(tone_graph(), frames, &[], |chunk| {
+            mix.extend_from_slice(chunk);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(mix.len(), frames as usize * 2);
+        assert_eq!(intermediate.len(), mix.len());
+        assert!(
+            intermediate
+                .iter()
+                .zip(mix)
+                .all(|(&raw, mixed)| raw.clamp(-1.0, 1.0) == mixed)
         );
     }
 

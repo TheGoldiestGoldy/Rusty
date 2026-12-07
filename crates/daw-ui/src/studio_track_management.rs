@@ -3,6 +3,9 @@
 // actual graph return buses, not labels or duplicated child faders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TrackAction {
+    Print(u64, TrackPrint),
+    Unfreeze(u64),
+    Flatten(u64),
     AddMidi,
     AddAudio,
     ImportAudioToTrack(u64),
@@ -174,6 +177,14 @@ impl Studio {
             TrackAction::CopyChannel(id) => self.copy_channel(id),
             TrackAction::DuplicateChannel(id) => self.duplicate_channel(id),
             TrackAction::PasteChannel(id) => self.paste_channel(Some(id)),
+            TrackAction::Print(id, purpose) => {
+                if let Err(error) = self.print_track(id, purpose) { self.error = Some(error); }
+            }
+            TrackAction::Unfreeze(id) | TrackAction::Flatten(id) => {
+                if let Err(error) = self.change_frozen_track(id, matches!(action, TrackAction::Flatten(_))) {
+                    self.error = Some(error);
+                }
+            }
             TrackAction::AddMidi => self.add_midi_track(),
             TrackAction::AddReturn => self.add_return_track(),
             TrackAction::AddAutomation(id, target) => self.add_automation_lane(id, target),

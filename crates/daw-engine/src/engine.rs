@@ -1558,6 +1558,26 @@ impl RenderEngine {
     /// [`Self::process_interleaved`] for a callback that started at
     /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
     pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
+        self.process_interleaved_impl(data, channels, now_ns, true);
+    }
+
+    /// Offline-only [`Self::process_interleaved`]: the same block path, but
+    /// levels above unity pass through instead of clamping to ±1.0, because
+    /// an internal render (bounce, freeze, stems) is processed again by its
+    /// channel's fader afterwards. Non-finite samples still drop to silence.
+    /// Playback and mixdown export never use this path; they keep the clamp
+    /// so export stays identical to what the listener hears.
+    pub fn process_interleaved_unclamped(&mut self, data: &mut [f32], channels: usize) {
+        self.process_interleaved_impl(data, channels, live_clock_ns(), false);
+    }
+
+    fn process_interleaved_impl(
+        &mut self,
+        data: &mut [f32],
+        channels: usize,
+        now_ns: u64,
+        clamp: bool,
+    ) {
         if channels == 0 {
             data.fill(0.0);
             return;
@@ -1588,13 +1608,24 @@ impl RenderEngine {
             let len = self.next_block(total - done);
             done += len;
             for (sample, frame) in self.block[..len].iter().zip(&mut chunks) {
+                // The unclamped path still replaces NaN/inf with silence, so a
+                // broken device cannot poison a rendered file.
+                let shaped = |x: f32| {
+                    if clamp {
+                        sanitize(x)
+                    } else if x.is_finite() {
+                        x
+                    } else {
+                        0.0
+                    }
+                };
                 // Read back after sanitizing: L/R peaks and the scope's mono sum.
                 let (left, right) = if channels == 1 {
-                    frame[0] = sanitize((sample.left + sample.right) * 0.5);
+                    frame[0] = shaped((sample.left + sample.right) * 0.5);
                     (frame[0], frame[0])
                 } else {
-                    frame[0] = sanitize(sample.left);
-                    frame[1] = sanitize(sample.right);
+                    frame[0] = shaped(sample.left);
+                    frame[1] = shaped(sample.right);
                     frame[2..].fill(0.0);
                     (frame[0], frame[1])
                 };

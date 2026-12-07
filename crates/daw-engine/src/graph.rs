@@ -5,7 +5,7 @@
 use crate::effects::{EffectRack, KEY_SLOTS, KeyInputs};
 use crate::instruments::Instrument;
 use crate::live_plugin::LiveMidiMessage;
-use crate::monitor::RecordingMonitor;
+use crate::monitor::{MonitorCursor, RecordingMonitor};
 use std::f32::consts::TAU;
 use std::sync::{
     Arc,
@@ -110,7 +110,7 @@ pub enum Source {
     /// never overwrites recorded WAV data and is disabled by default.
     LiveInput {
         monitor: std::sync::Arc<RecordingMonitor>,
-        cursor: u64,
+        cursor: MonitorCursor,
     },
     #[cfg(feature = "native-pipewire")]
     PipeWireInput {
@@ -582,6 +582,7 @@ impl Source {
                     fallback.take(fallback_cursor)
                 }
             }
+            Self::LiveInput { monitor, cursor } => monitor.take_clocked(cursor),
             Self::Metronome {
                 bpm,
                 beats_per_bar,
@@ -3545,7 +3546,13 @@ mod live_input_graph_regressions {
         });
         let mut builder = GraphBuilder::new(44_100);
         builder
-            .add_node(NodeSpec::audio(5, Source::LiveInput { monitor, cursor: 0 }))
+            .add_node(NodeSpec::audio(
+                5,
+                Source::LiveInput {
+                    monitor,
+                    cursor: MonitorCursor::default(),
+                },
+            ))
             .add_node(NodeSpec::master(10));
         builder.route(5, 10, 1.0);
         let mut graph = builder.build().unwrap();

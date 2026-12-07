@@ -631,6 +631,7 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
     use std::sync::Arc;
 
     let monitor = Arc::new(RecordingMonitor::new());
+    let cursor = monitor.clocked_cursor(128);
     for _ in 0..1024 {
         monitor.write(StereoFrame {
             left: 0.1,
@@ -643,7 +644,7 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
             1,
             Source::LiveInput {
                 monitor: Arc::clone(&monitor),
-                cursor: 0,
+                cursor,
             },
         ))
         .add_node(NodeSpec::audio(
@@ -660,15 +661,18 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
     controller.immediate(EngineCommand::Play).unwrap();
     let mut output = [0.0_f32; 256];
     let mut peak = 0.0_f32;
+    let mut stereo_input = 0.0_f32;
     assert_no_alloc(|| {
         for _ in 0..200 {
             engine.process_interleaved(&mut output, 2);
-            for sample in &output {
-                peak = peak.max(sample.abs());
+            for frame in output.chunks_exact(2) {
+                peak = peak.max(frame[0].abs()).max(frame[1].abs());
+                stereo_input = stereo_input.max((frame[0] - frame[1]).abs());
             }
         }
     });
     assert!(peak > 0.001);
+    assert!(stereo_input > 0.1);
 }
 
 #[test]
@@ -686,7 +690,7 @@ fn two_armed_monitors_render_while_stopped_and_arm_ramps_without_allocations() {
             id,
             Source::LiveInput {
                 monitor: Arc::clone(monitor),
-                cursor: 0,
+                cursor: Default::default(),
             },
         );
         node.gain = 0.0; // disarmed until the ramp below
@@ -2181,7 +2185,7 @@ fn guarded_callbacks_xrun_accounting_and_the_silent_panic_path_do_not_allocate()
                     .xruns
                     .fetch_add(missed, std::sync::atomic::Ordering::Relaxed);
             }
-            health.record_stream_error(false);
+            health.record_cpal_error(&cpal::ErrorKind::Xrun.into());
             health.guarded_process(&mut engine, &mut output, 2);
         }
         // After a panic the guard only writes silence.

@@ -96,6 +96,11 @@ struct AppSettings {
     /// never write to the real home folder unless they point it at a
     /// temporary folder.
     config_dir: Option<PathBuf>,
+    input_calibrations: InputCalibrations,
+    confirmed_input_calibrations: BTreeSet<String>,
+    calibration_job: Option<CalibrationJob>,
+    calibration_status: Option<String>,
+    alsa_output: Option<cpal::DeviceId>,
     /// None = AUTO: follow the sound server.
     preferred_sample_rate: Option<u32>,
     media_streaming: bool,
@@ -117,6 +122,11 @@ impl Default for AppSettings {
             open: false,
             section: SettingsSection::default(),
             config_dir: None,
+            input_calibrations: BTreeMap::new(),
+            confirmed_input_calibrations: BTreeSet::new(),
+            calibration_job: None,
+            calibration_status: None,
+            alsa_output: None,
             preferred_sample_rate: None,
             media_streaming: true,
             media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
@@ -194,7 +204,10 @@ impl AppSettings {
             })
             .unwrap_or_default();
         let library_side = load_library_side(dir);
-        Self { config_dir, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
+        let input_calibrations = load_input_calibrations(dir);
+        let alsa_output = read_pref(dir, "alsa-output").and_then(|text| text.trim().parse::<cpal::DeviceId>().ok())
+            .filter(|id| id.host() == cpal::HostId::Alsa && !id.id().is_empty());
+        Self { config_dir, input_calibrations, alsa_output, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
@@ -273,7 +286,7 @@ impl Studio {
 
     /// Change the audio driver, remember it and reopen the stream.
     fn set_backend(&mut self, backend: Backend) {
-        if backend == self.backend {
+        if backend == self.backend || self.settings.calibration_job.is_some() {
             return;
         }
         if self.recorder.is_some() {
@@ -283,6 +296,8 @@ impl Studio {
         self.capture_devices = None;
         self.capture_refresh = None;
         self.input_probes.clear();
+        self.settings.confirmed_input_calibrations.clear();
+        self.clear_device_recovery();
         self.backend = backend;
         if let Err(error) = self.settings.save("audio-backend", backend_key(backend)) {
             self.error = Some(format!("Could not save the audio driver: {error}"));
@@ -297,6 +312,7 @@ impl Studio {
     fn set_preferred_sample_rate(&mut self, rate: Option<u32>) {
         if rate == self.settings.preferred_sample_rate
             || rate.is_some_and(|rate| !SETTINGS_SAMPLE_RATES.contains(&rate))
+            || self.settings.calibration_job.is_some()
         {
             return;
         }
@@ -383,6 +399,9 @@ impl Studio {
             buffer_latency_ms(if measured_frames > 0 { measured_frames } else { self.buffer_frames }, info.sample_rate)
         };
         let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS",
+        let xruns = telemetry.health.backend_xruns.load(Ordering::Relaxed);
+        let gaps = telemetry.health.timing_gaps.load(Ordering::Relaxed);
+        let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS · XRUN {xruns} · GAPS {gaps}",
             info.backend.to_uppercase(), info.sample_rate);
         if info.backend != "PipeWire" {
             let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
@@ -551,6 +570,10 @@ impl Studio {
     }
 
     fn settings_audio(&mut self, ui: &mut egui::Ui) {
+        if self.settings.calibration_job.is_some() {
+            self.settings_input_calibration(ui);
+            return;
+        }
         let recording = self.recorder.is_some();
         eg_group_row(ui, "driver", None);
         ui.add_space(4.0);
@@ -580,6 +603,7 @@ impl Studio {
         {
             ui.label(format!("Using {}. Native PipeWire unavailable ({reason}).", driver.info().backend));
         }
+        self.audio_route_controls(ui);
         ui.add_space(8.0);
         eg_group_row(ui, "sample rate", None);
         ui.add_space(4.0);
@@ -659,8 +683,10 @@ impl Studio {
         painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, line,
             eg_mono(10.0), if warning { EG_AMBER } else { EG_EMBER });
         eg_scanlines(&painter, rect);
-        response.help("STREAM STATUS", "What the audio device runs at now: driver, rate, buffer, output delay and dropouts (XRUN). Amber means the device runs at another rate than you chose.");
+        response.help("STREAM STATUS", "Current playback driver, rate, buffer and delay. XRUN reports come from the backend. GAPS counts inferred missed callback periods.");
         self.settings_anchor(ui, "Stream status", rect);
+        ui.add_space(8.0);
+        self.settings_input_calibration(ui);
         ui.add_space(8.0);
         self.settings_media(ui);
     }
@@ -992,6 +1018,21 @@ mod settings_tests {
         let (line, warning) = studio.audio_status_line();
         assert!(line.starts_with("IDLE · 44100 HZ"), "{line}");
         assert!(!warning);
+        fs::remove_dir_all(config).unwrap();
+    }
+
+    #[test]
+    fn pinned_alsa_output_preferences_survive_restart_and_auto_clears_the_pin() {
+        let config = temp_config("alsa-output");
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.backend = Backend::Alsa;
+        studio.settings.config_dir = Some(config.clone());
+        let id = cpal::DeviceId::new(cpal::HostId::Alsa, "plughw:CARD=A6,DEV=0");
+        studio.set_alsa_output(Some(id.clone()));
+        assert_eq!(studio.driver_config().device_id.as_ref(), Some(&id));
+        assert_eq!(AppSettings::load(Some(config.clone())).alsa_output, Some(id));
+        studio.set_alsa_output(None);
+        assert!(AppSettings::load(Some(config.clone())).alsa_output.is_none());
         fs::remove_dir_all(config).unwrap();
     }
 

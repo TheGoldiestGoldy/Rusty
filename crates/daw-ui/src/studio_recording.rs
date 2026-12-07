@@ -27,6 +27,7 @@ struct ActiveRecording {
     armed_ns: u64,
     clock: Arc<CaptureClock>,
     output_delay_frames: u64,
+    calibration: Option<CalibratedTake>,
     preview: Arc<CapturePreview>,
     alignment: RecordingAlignment,
     progress_frames: u64,
@@ -316,7 +317,24 @@ const INPUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 enum PinnedCaptureStream {
     Pulse { _stream: PulseCaptureStream },
     Alsa { _stream: cpal::Stream },
-    Jack { _stream: cpal::Stream },
+    Jack { _stream: cpal::Stream, route: Option<daw_engine::driver::JackRoute> },
+}
+
+impl PinnedCaptureStream {
+    fn jack_route(&self) -> Option<&daw_engine::driver::JackRoute> {
+        match self {
+            Self::Jack { route, .. } => route.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn restore_jack_route(&self, previous: Option<&daw_engine::driver::JackRoute>) -> Result<(), String> {
+        if let Some(previous) = previous {
+            let current = self.jack_route().ok_or("Cannot reopen the previous JACK capture route")?;
+            current.restore(previous, true)?;
+        }
+        Ok(())
+    }
 }
 
 struct PulseCaptureStream {
@@ -337,6 +355,13 @@ struct TimedInputGate {
     telemetry: Arc<EngineTelemetry>,
     rate: u32,
     limit: u64,
+    offset: Option<i64>,
+}
+
+struct TimedHardwareInput<'a> {
+    clock: &'a CaptureClock,
+    source: &'a CaptureSource,
+    channels: RecordInputChannels,
 }
 
 struct CaptureClock {
@@ -349,6 +374,7 @@ struct CaptureClock {
     first_capture: AtomicU64,
     first_callback: AtomicU64,
     input_age_ns: AtomicU64,
+    xruns: AtomicU64,
     failed: AtomicBool,
     last_buffer_ns: AtomicU64,
     meter_peak: AtomicU32,
@@ -367,6 +393,7 @@ impl Default for CaptureClock {
             first_capture: AtomicU64::new(u64::MAX),
             first_callback: AtomicU64::new(0),
             input_age_ns: AtomicU64::new(0),
+            xruns: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             last_buffer_ns: AtomicU64::new(u64::MAX),
             meter_peak: AtomicU32::new(0),
@@ -431,12 +458,13 @@ impl CaptureSink {
         let armed_ns = self.clock.armed_ns.load(Ordering::Acquire);
         let mut recording = armed_ns != u64::MAX;
         let len = data.len() / stride;
+        self.monitor.note_input_buffer(len);
         let mut slice = 0..len;
         let mut timed_finished = false;
         if let Some(gate) = self.clock.timed_gate.get() {
             let captured = callback_ns.saturating_sub(self.clock.input_age_ns.load(Ordering::Relaxed));
             let stamp = self.clock.live_origin_ns.saturating_add(captured);
-            let position = self.timed_next_frame.or_else(|| input_frame_from_record_start(&gate.telemetry, stamp, gate.rate));
+            let position = self.timed_next_frame.or_else(|| input_frame_from_record_start(&gate.telemetry, stamp, gate.rate, gate.offset));
             recording = position.is_some();
             if let Some(position) = position {
                 slice = input_record_slice(position, len, gate.limit);
@@ -581,16 +609,19 @@ fn open_pinned_capture(
 // The ALSA default PCM can be pinned to a hardware device in the user's
 // ALSA configuration. CPAL negotiates this stream without a sound server.
 fn open_cpal_capture(
-    host_id: cpal::HostId,
+    id: &cpal::DeviceId,
     mut sink: CaptureSink,
     rate: u32,
     buffer_frames: u32,
 ) -> Result<PinnedCaptureStream, String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
 
-    let jack = host_id == cpal::HostId::Jack;
-    let host = cpal::host_from_id(host_id).map_err(|e| e.to_string())?;
-    let device = host.default_input_device().ok_or_else(|| format!("No {} default input", host_id.name()))?;
+    let jack = id.host() == cpal::HostId::Jack;
+    let before = jack.then(daw_engine::driver::JackGraph::open).flatten()
+        .map(|graph| graph.stream_clients(true));
+    let device = daw_engine::driver::direct_input_device(id)
+        .ok_or_else(|| format!("The selected input {id} is unavailable"))?;
+    let opened = device.id().map_err(|e| e.to_string())?;
     let config = cpal::StreamConfig {
         channels: sink.physical_channels as u16,
         sample_rate: rate,
@@ -607,14 +638,26 @@ fn open_cpal_capture(
             sink.write_at(data.bytes(), sink.clock.elapsed_ns());
         },
         move |error| {
-            if error.kind() != cpal::ErrorKind::Xrun {
+            if error.kind() == cpal::ErrorKind::Xrun {
+                clock.xruns.fetch_add(1, Ordering::Relaxed);
+            } else {
                 clock.failed.store(true, Ordering::Release);
             }
         },
         None,
-    ).map_err(|e| format!("Open {} default input: {e}", host_id.name()))?;
-    stream.play().map_err(|e| format!("Start {} input: {e}", host_id.name()))?;
-    Ok(if jack { PinnedCaptureStream::Jack { _stream: stream } } else { PinnedCaptureStream::Alsa { _stream: stream } })
+    ).map_err(|e| format!("Open {id}: {e}"))?;
+    stream.play().map_err(|e| format!("Start {id}: {e}"))?;
+    if !daw_engine::driver::opened_device_matches(&opened, id) {
+        return Err(format!("The selected input changed while opening {id}"));
+    }
+    Ok(if jack {
+        let route = before.as_ref().and_then(|before| {
+            daw_engine::driver::JackRoute::opened(before, true, usize::from(config.channels))
+        });
+        PinnedCaptureStream::Jack { _stream: stream, route }
+    } else {
+        PinnedCaptureStream::Alsa { _stream: stream }
+    })
 }
 
 type CaptureReady = std::sync::mpsc::Receiver<Result<(), String>>;
@@ -653,7 +696,7 @@ impl CaptureInput {
             clock: Arc::clone(&clock),
         };
         let (stream, ready) = match source.id.host() {
-            host @ (cpal::HostId::Alsa | cpal::HostId::Jack) => (open_cpal_capture(host, sink, rate, buffer_frames)?, None),
+            cpal::HostId::Alsa | cpal::HostId::Jack => (open_cpal_capture(&source.id, sink, rate, buffer_frames)?, None),
             _ => {
                 let (stream, ready) = open_pinned_capture(&source.id, rate, sink, callback_done)?;
                 (stream, Some(ready))
@@ -847,11 +890,12 @@ const ALSA_DEFAULT_INPUT: &str = "alsa:default";
 const JACK_DEFAULT_INPUT: &str = "jack:input";
 
 impl CaptureSource {
-    fn saved_id(&self) -> &str {
+    fn saved_id(&self) -> std::borrow::Cow<'_, str> {
         match self.id.host() {
-            cpal::HostId::Alsa => ALSA_DEFAULT_INPUT,
-            cpal::HostId::Jack => JACK_DEFAULT_INPUT,
-            _ => self.id.id(),
+            cpal::HostId::Alsa if self.id.id() == "default" => ALSA_DEFAULT_INPUT.into(),
+            cpal::HostId::Alsa => self.id.to_string().into(),
+            cpal::HostId::Jack => JACK_DEFAULT_INPUT.into(),
+            _ => self.id.id().into(),
         }
     }
 }
@@ -897,7 +941,14 @@ fn select_track_capture_source<'a>(
     sources: &'a [CaptureSource],
 ) -> Result<&'a CaptureSource, String> {
     if let Some(id) = stable_id {
-        return sources.iter().find(|source| source.saved_id() == id).ok_or_else(|| {
+        // Earlier Devices panels wrote an unqualified default for direct routes.
+        // Accept it only with its original label, after trying exact stored IDs.
+        return sources.iter().find(|source| source.saved_id() == id).or_else(|| {
+            sources.iter().find(|source| {
+                matches!(source.saved_id().as_ref(), ALSA_DEFAULT_INPUT | JACK_DEFAULT_INPUT)
+                    && source.id.id() == id && legacy_label == Some(source.label.as_str())
+            })
+        }).ok_or_else(|| {
             "The selected recording device is unavailable. Choose a new input in Devices.".into()
         });
     }
@@ -934,17 +985,25 @@ impl InputProbe {
 impl Studio {
     fn discover_capture_devices(backend: Backend) -> Result<Vec<CaptureSource>, String> {
         if backend == Backend::Jack {
-            use cpal::traits::{DeviceTrait, HostTrait};
-            let host = cpal::host_from_id(cpal::HostId::Jack).map_err(|error| error.to_string())?;
-            let device = host.default_input_device().ok_or("JACK input unavailable. Start the server and check its capture ports.")?;
-            let config = device.default_input_config().map_err(|error| error.to_string())?;
+            daw_engine::driver::JackGraph::open()
+                .ok_or("JACK input unavailable. Start the server and check its capture ports.")?;
             return Ok(vec![CaptureSource {
-                id: device.id().map_err(|error| error.to_string())?,
+                id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
                 label: "JACK capture (stereo)".into(),
-                channels: usize::from(config.channels()),
+                channels: 2,
             }]);
         }
-        capture_sources_for_backend(backend, Self::available_input_devices())
+        let mut sources = capture_sources_for_backend(backend, Self::available_input_devices())?;
+        if backend == Backend::Alsa {
+            sources.extend(daw_engine::driver::direct_input_devices(cpal::HostId::Alsa).into_iter()
+                .filter(|device| device.id.id() != "default")
+                .map(|device| CaptureSource {
+                    label: format!("ALSA · {}", device.label),
+                    id: device.id,
+                    channels: 2,
+                }));
+        }
+        Ok(sources)
     }
 
     fn available_input_devices() -> Result<Vec<CaptureSource>, String> {
@@ -980,6 +1039,9 @@ impl Studio {
     /// the UI thread only collects finished results, so opening an input
     /// drop-down or redrawing a meter never waits on the sound server.
     fn capture_device_cache(&mut self) -> Option<&Result<Vec<CaptureSource>, String>> {
+        if self.settings.calibration_job.is_some() {
+            return self.capture_devices.as_ref().map(|(_, result)| result);
+        }
         if let Some(receiver) = &self.capture_refresh {
             match receiver.try_recv() {
                 Ok(result) => {
@@ -990,8 +1052,12 @@ impl Studio {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let stale = self.capture_devices.as_ref().is_none_or(|(checked, _)| {
+        // JACK exposes one logical input per server. Reuse its successful
+        // discovery while this backend is selected. Opening still checks
+        // server availability.
+        let stale = self.capture_devices.as_ref().is_none_or(|(checked, result)| {
             checked.elapsed() >= INPUT_DISCOVERY_INTERVAL
+                && (self.backend != Backend::Jack || result.is_err())
         });
         if stale && self.capture_refresh.is_none() {
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -1129,7 +1195,26 @@ impl Studio {
         Ok(())
     }
 
+    fn open_track_capture(&mut self, track_id: u64, source: &CaptureSource, channels: RecordInputChannels, monitor: Arc<RecordingMonitor>) -> Result<CaptureInput, String> {
+        let input = CaptureInput::open(source, channels, self.sample_rate, self.buffer_frames, monitor)?;
+        input.stream.restore_jack_route(self.audio_health.jack_capture_to_restore.get(&track_id))?;
+        self.audio_health.jack_capture_to_restore.remove(&track_id);
+        Ok(input)
+    }
+
+    fn clear_track_capture_recovery(&mut self, track_id: u64) {
+        if let Some(previous) = self.audio_health.jack_capture_to_restore.remove(&track_id)
+            && self.audio_health.missing_jack_capture.as_ref().is_some_and(|missing| missing.same_stream(&previous))
+        {
+            self.audio_health.missing_jack_capture = None;
+        }
+        self.input_probes.remove(&track_id);
+    }
+
     fn poll_track_input(&mut self, ctx: &egui::Context) {
+        if self.settings.calibration_job.is_some() {
+            return;
+        }
         let recording_track = self.recorder.as_ref().map(|recording| recording.track_id);
         let wanted = self.wanted_input_tracks();
         #[cfg(feature = "native-pipewire")]
@@ -1154,12 +1239,19 @@ impl Studio {
                 continue;
             };
             let source = source.clone();
+            if source.id.host() == cpal::HostId::Jack && self.audio_health.missing_jack_capture.is_some() {
+                continue;
+            }
             let mut probe = self.input_probes.remove(&track_id);
             if let Some(current) = probe.as_mut().filter(|probe| {
                 probe.matches(&source, channels, self.sample_rate)
             }) {
                 if let Ok(input) = &mut current.input {
                     if let Err(error) = input.poll_ready() {
+                        if let Some(route) = input.stream.jack_route().cloned() {
+                            self.audio_health.missing_jack_capture = Some(route.clone());
+                            self.audio_health.jack_capture_to_restore.insert(track_id, route);
+                        }
                         current.input = Err(error);
                         current.attempted_at = Instant::now();
                     }
@@ -1180,7 +1272,7 @@ impl Studio {
                     .or_insert_with(|| Arc::new(RecordingMonitor::new())),
             );
             let input = self.check_capture_owner(&source, track_id).and_then(|()| {
-                CaptureInput::open(&source, channels, self.sample_rate, self.buffer_frames, monitor)
+                self.open_track_capture(track_id, &source, channels, monitor)
             });
             self.input_probes.insert(track_id, InputProbe {
                 source_id: source.id.clone(),
@@ -1196,6 +1288,20 @@ impl Studio {
     /// through its channel right away: the monitor node is already in the
     /// graph, so this is a gain ramp, with no restart of playback.
     fn toggle_arm(&mut self, track_id: u64) {
+        if self.view == View::Arrangement
+            && self.project.tracks.iter().any(|track| track.id == track_id && track.frozen.is_some())
+        {
+            self.error = Some("Unfreeze the track before arming it in Arrangement".into());
+            return;
+        }
+        if self.settings.calibration_job.is_some() {
+            self.error = Some("Finish the latency measurement before recording".into());
+            return;
+        }
+        if let Some(lost) = &self.audio_health.lost_device {
+            self.error = Some(format!("Waiting for playback output {} before recording", lost.label));
+            return;
+        }
         let changes_tapped_monitor = self.project.tracks.iter().any(|track| {
             matches!(track.input_tap, Some(AudioInputTap::Track { track_id: source, .. }) if source == track_id)
         });
@@ -1222,6 +1328,9 @@ impl Studio {
     /// With the transport stopped, keep an output stream running so armed
     /// inputs are audible. Playback already renders the monitor nodes.
     fn ensure_input_monitoring(&mut self) {
+        if self.settings.calibration_job.is_some() {
+            return;
+        }
         if self.playing || !self.any_audio_armed() {
             return;
         }
@@ -1254,7 +1363,7 @@ impl Studio {
             native: None,
             worker: Some(worker), dropped: Arc::new(AtomicU64::new(0)),
             path, track_id, start_frame: self.playhead_frame, arm_frame: 0,
-            armed_ns: 0, clock: Arc::new(CaptureClock::default()), output_delay_frames: 0,
+            armed_ns: 0, clock: Arc::new(CaptureClock::default()), output_delay_frames: 0, calibration: None,
             preview, alignment: RecordingAlignment::default(), progress_frames: 0,
             progress_at: Instant::now(),
         };
@@ -1303,6 +1412,10 @@ impl Studio {
 
     fn start_recording(&mut self) {
         if self.recorder.is_some() { return; }
+        if self.settings.calibration_job.is_some() {
+            self.error = Some("Finish the latency measurement before recording".into());
+            return;
+        }
         if self.clip_count() >= MAX_CLIPS {
             self.error = Some(format!("Free an Arrangement clip slot before recording (limit {MAX_CLIPS})"));
             return;
@@ -1331,6 +1444,10 @@ impl Studio {
                 return;
             }
         };
+        if source.id.host() == cpal::HostId::Jack && self.audio_health.missing_jack_capture.is_some() {
+            self.error = Some("Waiting for the selected JACK capture ports to return".into());
+            return;
+        }
         let input_name = &source.label;
         let target = self.selected_track.and_then(|id| self.project.tracks.iter()
             .find(|t| t.id == id && t.kind == TrackKind::Audio).map(|t| t.id));
@@ -1373,9 +1490,7 @@ impl Studio {
         }
         let open_started = Instant::now();
         let input = input.filter(|_| probe_rate == Some(self.sample_rate))
-            .map_or_else(|| CaptureInput::open(
-                &source, channels, self.sample_rate, self.buffer_frames, Arc::clone(&monitor)
-            ), Ok);
+            .map_or_else(|| self.open_track_capture(track_id, &source, channels, Arc::clone(&monitor)), Ok);
         let recording = input.and_then(|mut input| {
             input.wait_ready()?;
             input.prepare_take(&path, self.sample_rate, channels)
@@ -1385,7 +1500,8 @@ impl Studio {
                 if let Some(plan) = timing {
                     let previous = self.playhead_frame;
                     self.playhead_frame = plan.play_from;
-                    self.start_playback_with_capture(true, None, Some((plan, Some(&parts.clock))));
+                    let input = TimedHardwareInput { clock: &parts.clock, source: &source, channels };
+                    self.start_playback_with_capture(true, None, Some((plan, Some(input))));
                     if !self.playing {
                         self.playhead_frame = previous;
                         drop(parts.stream);
@@ -1399,7 +1515,7 @@ impl Studio {
                     // Resolve Auto once a take actually opens. Future takes on
                     // this track then refuse an accidental silent substitution.
                     track.record_input = Some(input_name.clone());
-                    track.record_input_id = Some(source.saved_id().to_owned());
+                    track.record_input_id = Some(source.saved_id().into_owned());
                     track.record_input_channels = channels;
                     self.dirty = true;
                 }
@@ -1419,6 +1535,12 @@ impl Studio {
                         .load(Ordering::Relaxed);
                     ns_to_frames(micros.saturating_mul(1_000), self.sample_rate)
                 });
+                let calibration = self.driver.as_ref().filter(|_| timing.is_none()).and_then(|driver| {
+                    Some(CalibratedTake {
+                        clock: driver.telemetry().live_clock().filter(|clock| clock.playing)?,
+                        offset: self.input_offset(&source, channels, driver)?,
+                    })
+                });
                 // Provisional start; the true first-buffer offset is resolved
                 // when the callback delivers its first accepted buffer.
                 let start_frame = timing.map_or_else(|| aligned_start_frame(arm_frame, 0, output_delay_frames), |plan| plan.start);
@@ -1437,6 +1559,7 @@ impl Studio {
                     armed_ns,
                     clock: parts.clock,
                     output_delay_frames,
+                    calibration,
                     preview: parts.preview, alignment,
                     progress_frames: 0, progress_at: std::time::Instant::now(),
                 });
@@ -1609,6 +1732,10 @@ impl Studio {
         let result = recording.worker.take().and_then(|worker| worker.join().ok())
             .unwrap_or_else(|| Err("Recording writer thread crashed".into()));
         let dropped = recording.dropped.load(Ordering::Relaxed);
+        let input_xruns = recording.clock.xruns.load(Ordering::Relaxed);
+        if input_xruns != 0 {
+            eprintln!("Rusty capture backend XRUNs: {input_xruns}");
+        }
         let tapped = recording.tap.as_deref();
         let interrupted = tapped.is_some_and(TrackCaptureStatus::interrupted);
         #[cfg(feature = "native-pipewire")]
@@ -1627,7 +1754,10 @@ impl Studio {
                         self.sample_rate,
                     )
                 };
-                let start_frame = tapped.and_then(TrackCaptureStatus::first_frame).unwrap_or_else(|| {
+                let calibrated_start = recording.calibration.filter(|_| first_capture != u64::MAX).map(|calibration| {
+                    calibration.start(recording.clock.live_origin_ns.saturating_add(first_capture))
+                });
+                let start_frame = calibrated_start.map(|frame| frame.max(0) as u64).unwrap_or_else(|| tapped.and_then(TrackCaptureStatus::first_frame).unwrap_or_else(|| {
                     recording.timing.map_or_else(|| {
                         aligned_start_frame(recording.arm_frame, first_buffer_frames, recording.output_delay_frames)
                     }, |plan| plan.start)
@@ -1638,6 +1768,8 @@ impl Studio {
                 let start_frame = native_start.unwrap_or(start_frame);
                 #[cfg(not(feature = "native-pipewire"))]
                 let native_start: Option<u64> = None;
+                }));
+                let source_trim = calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
                 let first_callback = recording.clock.first_callback.load(Ordering::Relaxed);
                 let mut alignment = recording.alignment;
                 alignment.first_buffer_frames = first_buffer_frames;
@@ -1650,6 +1782,11 @@ impl Studio {
                 if let Err(error) = publication {
                     self.error = Some(error);
                     self.status = "Recording not added to the project".into();
+                    return;
+                }
+                if source_trim >= frames {
+                    self.error = Some("The corrected take ends before the project starts".into());
+                    self.status = format!("WAV take saved at {}", path.display());
                     return;
                 }
                 if self.clip_count() >= MAX_CLIPS {
@@ -1665,8 +1802,8 @@ impl Studio {
                     self.error = Some(format!("Could not prepare the saved take: {error}"));
                     return;
                 }
-                let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() {
-                    self.tap_take_placement(start_frame, frames)
+                let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() || calibrated_start.is_some() {
+                    self.tap_take_placement(start_frame, frames - source_trim)
                 } else {
                     let tempo = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
                         .map_or(120.0, |t| t.bpm());
@@ -1677,6 +1814,7 @@ impl Studio {
                 if let Some(track) = self.project.track_mut(recording.track_id) {
                     let mut audio = AudioClip::new(path.clone());
                     audio.placement_offset_ns = placement_offset_ns;
+                    audio.source_offset_frames = source_trim;
                     track.clips.push(Clip {
                         id, start: MusicalTime::from_ticks(start_ticks),
                         duration: MusicalTime::from_ticks(ticks),
@@ -1793,12 +1931,7 @@ impl Studio {
             return;
         }
         if recording.clock.failed.load(Ordering::Acquire) {
-            self.drop_all_drivers();
-            self.playing = false;
-            self.finish_recording();
-            let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
-            self.error = Some(format!("Capture device stopped delivering audio. {outcome}"));
-            self.status = "Recording stopped: capture device failed".into();
+            self.stop_after_capture_failure("Capture device stopped delivering audio");
             return;
         }
         let rate = self.sample_rate;
@@ -1820,11 +1953,11 @@ impl Studio {
                         ns_to_frames(first.saturating_sub(recording.armed_ns), rate);
                     if offset != recording.alignment.first_buffer_frames {
                         recording.alignment.first_buffer_frames = offset;
-                        recording.start_frame = aligned_start_frame(
-                            recording.arm_frame,
-                            offset,
-                            recording.output_delay_frames,
-                        );
+                        recording.start_frame = recording.calibration.map_or_else(|| {
+                            aligned_start_frame(recording.arm_frame, offset, recording.output_delay_frames)
+                        }, |calibration| {
+                            calibration.start(recording.clock.live_origin_ns.saturating_add(first)).max(0) as u64
+                        });
                     }
                 }
                 return;
@@ -1845,14 +1978,33 @@ impl Studio {
         self.drop_all_drivers();
         self.playing = false;
         self.finish_recording();
+        self.stop_after_capture_failure(&format!("Recording input stopped delivering frames at {seconds:.2}s"));
+    }
+
+    fn stop_after_capture_failure(&mut self, message: &str) {
+        eprintln!("Rusty capture interrupted: {message}");
+        self.audio_health.missing_jack_capture = self.recorder.as_ref()
+            .and_then(|recording| recording.input_stream.as_ref()?.jack_route().cloned());
+        self.audio_health.probed_at = None;
+        self.stop_after_stream_failure();
         let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
-        self.error = Some(format!(
-            "Recording input stopped delivering frames at {seconds:.2}s. {outcome}"
-        ));
-        self.status = "Recording stopped: input timed out".into();
+        self.error = Some(format!("{message}. {outcome}"));
+        self.status = "Recording stopped: capture interrupted".into();
+    }
+
+    fn jack_capture_routes(&self) -> Vec<(Arc<CaptureClock>, daw_engine::driver::JackRoute)> {
+        let active = self.recorder.as_ref().and_then(|recording| Some((Arc::clone(&recording.clock), recording.input_stream.as_ref()?.jack_route()?.clone())));
+        active.into_iter().chain(self.input_probes.values().filter_map(|probe| {
+            let input = probe.input.as_ref().ok()?;
+            Some((Arc::clone(&input.clock), input.stream.jack_route()?.clone()))
+        })).collect()
     }
 
     fn toggle_recording(&mut self) {
+        if self.settings.calibration_job.is_some() {
+            self.error = Some("Finish the latency measurement before recording".into());
+            return;
+        }
         if self.waiting_for_record_start() {
             self.pause_playback();
             return;
@@ -1867,6 +2019,12 @@ impl Studio {
             // selected track is armed for the user (or a new Audio track is
             // created and armed by `start_recording`).
             if let Some(target) = record_target_track(&self.project.tracks, self.selected_track) {
+                if self.view == View::Arrangement
+                    && self.project.tracks.iter().any(|track| track.id == target && track.frozen.is_some())
+                {
+                    self.error = Some("Unfreeze the track before recording into it".into());
+                    return;
+                }
                 if !self.project.track_mut(target).is_some_and(|track| track.armed) {
                     self.toggle_arm(target);
                 }
@@ -2025,10 +2183,29 @@ mod recorder_tests {
         let sources = capture_sources_for_backend(Backend::Alsa, Err("offline".into())).unwrap();
         let source = select_track_capture_source(None, None, &sources).unwrap();
         assert_eq!(source.id.host(), cpal::HostId::Alsa);
-        let reopened = select_track_capture_source(Some(source.saved_id()), None, &sources).unwrap();
+        let reopened = select_track_capture_source(Some(&source.saved_id()), None, &sources).unwrap();
         assert_eq!(reopened.id, source.id);
         assert!(select_track_capture_source(Some("absent-pulse-source"), None, &sources).is_err());
         assert!(capture_sources_for_backend(Backend::PulseAudio, Err("offline".into())).is_err());
+    }
+
+    #[test]
+    fn a_relabelled_alsa_input_keeps_its_pcm_and_rejects_a_same_name_replacement() {
+        let source = |card: &str, label: &str| CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::Alsa, format!("hw:CARD={card},DEV=0")),
+            label: label.to_owned(),
+            channels: 2,
+        };
+        let previous = source("A6", "Original label");
+        let key = previous.saved_id();
+        let renamed = [source("A6", "New label"), source("Other", "Original label")];
+        let selected = select_track_capture_source(Some(&key), Some(&previous.label), &renamed).unwrap();
+        assert_eq!(selected.label, "New label");
+        assert!(select_track_capture_source(Some(&key), Some(&previous.label), &renamed[1..]).is_err());
+
+        let defaults = capture_sources_for_backend(Backend::Alsa, Err("offline".into())).unwrap();
+        assert_eq!(select_track_capture_source(Some("default"), Some("ALSA default PCM (stereo)"), &defaults).unwrap().saved_id(), ALSA_DEFAULT_INPUT);
+        assert!(select_track_capture_source(Some("default"), Some("Unknown input"), &defaults).is_err());
     }
 
     #[test]
@@ -2366,7 +2543,7 @@ mod recorder_tests {
         studio.recorder = Some(ActiveRecording {
             input_stream: None, tap: None, timing: None, stop, worker: Some(worker),
             dropped: Arc::new(AtomicU64::new(0)), path: take.clone(), track_id: 1,
-            start_frame: 0, arm_frame: 0, armed_ns: 0, clock: Arc::new(CaptureClock::default()),
+            start_frame: 0, arm_frame: 0, armed_ns: 0, clock: Arc::new(CaptureClock::default()), calibration: None,
             output_delay_frames: 0, preview, alignment: RecordingAlignment::default(),
             progress_frames: 0, progress_at: Instant::now(),
         });
