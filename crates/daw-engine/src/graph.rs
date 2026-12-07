@@ -4,8 +4,9 @@
 
 use crate::effects::{EffectRack, KEY_SLOTS, KeyInputs};
 use crate::instruments::Instrument;
-use crate::live_plugin::LiveMidiMessage;
+use crate::live_plugin::{LiveMidiMessage, PluginTransportTimeline};
 use crate::monitor::{MonitorCursor, RecordingMonitor};
+use daw_core::{TempoMap, TimeSignature};
 use std::f32::consts::TAU;
 use std::sync::{
     Arc,
@@ -25,6 +26,7 @@ pub(crate) const MAX_NODES: usize = 4 * daw_core::session::MAX_TRACKS + 2 + MAX_
 const MAX_VOICES: usize = 16;
 /// Longest block [`AudioGraph::render_block`] renders in one node-major pass.
 pub const MAX_BLOCK: usize = 128;
+const _: () = assert!(MAX_BLOCK <= crate::live_plugin::LIVE_BLOCK);
 /// `AudioGraph::key_out_index` value for nodes that key nothing.
 const NO_KEY: usize = usize::MAX;
 const MAX_DELAY_SAMPLES: usize = 262_144;
@@ -1171,6 +1173,7 @@ impl Edge {
 pub struct AudioGraph {
     has_blocking_media: bool,
     sample_rate: u32,
+    plugin_transport: PluginTransportTimeline,
     media_underruns: Option<Arc<AtomicU64>>,
     nodes: Vec<NodeSpec>,
     edges: Vec<Edge>,
@@ -1249,6 +1252,29 @@ pub struct AudioGraph {
 }
 
 impl AudioGraph {
+    /// Prepare transport metadata for the worker blocks starting in this
+    /// render span. Insert boundaries can differ after worker adoption.
+    pub(crate) fn prepare_plugin_transport(
+        &mut self,
+        frame: u64,
+        frames: usize,
+        playing: bool,
+        recording: bool,
+        loop_range: Option<(u64, u64)>,
+    ) {
+        let timeline = &self.plugin_transport;
+        for node in &mut self.nodes {
+            node.effects.prepare_plugin_transport(frames, |offset| {
+                let frame = if playing {
+                    frame.saturating_add(offset as u64)
+                } else {
+                    frame
+                };
+                timeline.at(frame, playing, recording, loop_range)
+            });
+        }
+    }
+
     /// Allocated PCM windows and reader scratch for checked offline media.
     /// Excludes prepared asset heads, effects and output buffers.
     pub fn offline_media_scratch_bytes(&self) -> usize {
@@ -2228,6 +2254,7 @@ impl BlockJob {
 
 pub struct GraphBuilder {
     sample_rate: u32,
+    plugin_transport: PluginTransportTimeline,
     nodes: Vec<NodeSpec>,
     routes: Vec<(Route, RouteTap)>,
     sidechains: Vec<(u32, u32, usize)>,
@@ -2239,6 +2266,11 @@ impl GraphBuilder {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate,
+            plugin_transport: PluginTransportTimeline::new(
+                sample_rate,
+                &TempoMap::default(),
+                TimeSignature::default(),
+            ),
             nodes: Vec::new(),
             routes: Vec::new(),
             sidechains: Vec::new(),
@@ -2265,6 +2297,17 @@ impl GraphBuilder {
     pub fn add_node(&mut self, mut node: NodeSpec) -> &mut Self {
         node.latency_samples += node.effects.latency_samples();
         self.nodes.push(node);
+        self
+    }
+
+    /// Compile the project's tempo/signature map for live plug-in transport.
+    pub fn plugin_transport(
+        &mut self,
+        tempo_map: &TempoMap,
+        time_signature: TimeSignature,
+    ) -> &mut Self {
+        self.plugin_transport =
+            PluginTransportTimeline::new(self.sample_rate, tempo_map, time_signature);
         self
     }
 
@@ -2643,6 +2686,7 @@ impl GraphBuilder {
             has_blocking_media,
             media_underruns: None,
             sample_rate: self.sample_rate,
+            plugin_transport: self.plugin_transport,
             scratch: vec![StereoFrame::ZERO; count],
             node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],

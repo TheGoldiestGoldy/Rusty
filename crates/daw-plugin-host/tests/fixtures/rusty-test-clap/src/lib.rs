@@ -10,6 +10,10 @@
 //!   exercise the list flags and plug-in value text.
 //!
 //! State (save/load) holds Level, Follower and Mode.
+//!
+//! Editor (launch 03): an embedded X11 GUI that is one 320x200 child window.
+//! `create` deliberately takes 50 ms, like a heavy real editor, so a test
+//! can prove that opening a window never delays audio.
 #![allow(clippy::missing_safety_doc)]
 
 use clap_sys::{
@@ -19,6 +23,9 @@ use clap_sys::{
         clap_event_param_value, clap_input_events, clap_output_events,
     },
     ext::{
+        gui::{
+            CLAP_EXT_GUI, CLAP_WINDOW_API_X11, clap_gui_resize_hints, clap_plugin_gui, clap_window,
+        },
         params::{
             CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN,
             CLAP_PARAM_IS_STEPPED, clap_param_info, clap_plugin_params,
@@ -109,9 +116,17 @@ impl State {
     }
 }
 
+/// The editor: an X11 connection and the child window in Rusty's window.
+#[derive(Default)]
+struct Gui {
+    conn: Option<x11rb::rust_connection::RustConnection>,
+    child: Option<u32>,
+}
+
 struct Plugin {
     raw: clap_plugin,
     state: State,
+    gui: Gui,
 }
 
 unsafe fn this<'a>(plugin: *const clap_plugin) -> &'a mut Plugin {
@@ -346,6 +361,21 @@ static PARAMS_EXT: clap_plugin_params = clap_plugin_params {
 };
 
 unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_ostream) -> bool {
+    if let Some(directory) = std::env::var_os("RUSTY_TEST_CLAP_STATE_GATE") {
+        let directory = std::path::PathBuf::from(directory);
+        if directory.join("hold").exists() {
+            if std::fs::write(directory.join("entered"), b"").is_err() {
+                return false;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while directory.join("hold").exists() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
     // SAFETY: valid plugin and stream for the call.
     let state = &unsafe { this(plugin) }.state;
     let mut bytes = Vec::with_capacity(24);
@@ -410,6 +440,167 @@ static STATE_EXT: clap_plugin_state = clap_plugin_state {
     load: Some(state_load),
 };
 
+pub const GUI_WIDTH: u32 = 320;
+pub const GUI_HEIGHT: u32 = 200;
+
+unsafe extern "C" fn gui_is_api_supported(
+    _: *const clap_plugin,
+    api: *const c_char,
+    is_floating: bool,
+) -> bool {
+    // SAFETY: the host passes a NUL-terminated API name.
+    !is_floating && unsafe { CStr::from_ptr(api) } == CLAP_WINDOW_API_X11
+}
+
+unsafe extern "C" fn gui_preferred_api(
+    _: *const clap_plugin,
+    api: *mut *const c_char,
+    is_floating: *mut bool,
+) -> bool {
+    // SAFETY: the host passes valid out pointers.
+    unsafe {
+        *api = CLAP_WINDOW_API_X11.as_ptr();
+        *is_floating = false;
+    }
+    true
+}
+
+unsafe extern "C" fn gui_create(
+    plugin: *const clap_plugin,
+    api: *const c_char,
+    is_floating: bool,
+) -> bool {
+    if !unsafe { gui_is_api_supported(plugin, api, is_floating) } {
+        return false;
+    }
+    // A heavy editor takes a while to build.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let Ok((conn, _)) = x11rb::connect(None) else {
+        return false;
+    };
+    // SAFETY: valid plugin for the call.
+    unsafe { this(plugin) }.gui.conn = Some(conn);
+    true
+}
+
+unsafe extern "C" fn gui_destroy(plugin: *const clap_plugin) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    // SAFETY: valid plugin for the call.
+    let gui = &mut unsafe { this(plugin) }.gui;
+    if let (Some(conn), Some(child)) = (gui.conn.as_ref(), gui.child.take()) {
+        let _ = conn.destroy_window(child);
+        let _ = conn.flush();
+    }
+    gui.conn = None;
+}
+
+unsafe extern "C" fn gui_set_scale(_: *const clap_plugin, _: f64) -> bool {
+    false
+}
+
+unsafe extern "C" fn gui_get_size(
+    _: *const clap_plugin,
+    width: *mut u32,
+    height: *mut u32,
+) -> bool {
+    // SAFETY: the host passes valid out pointers.
+    unsafe {
+        *width = GUI_WIDTH;
+        *height = GUI_HEIGHT;
+    }
+    true
+}
+
+unsafe extern "C" fn gui_can_resize(_: *const clap_plugin) -> bool {
+    false
+}
+
+unsafe extern "C" fn gui_resize_hints(
+    _: *const clap_plugin,
+    _: *mut clap_gui_resize_hints,
+) -> bool {
+    false
+}
+
+unsafe extern "C" fn gui_adjust_size(_: *const clap_plugin, _: *mut u32, _: *mut u32) -> bool {
+    false
+}
+
+unsafe extern "C" fn gui_set_size(_: *const clap_plugin, width: u32, height: u32) -> bool {
+    width == GUI_WIDTH && height == GUI_HEIGHT
+}
+
+unsafe extern "C" fn gui_set_parent(
+    plugin: *const clap_plugin,
+    window: *const clap_window,
+) -> bool {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
+    // SAFETY: valid plugin and window for the call; the API is X11.
+    let gui = &mut unsafe { this(plugin) }.gui;
+    let parent = unsafe { (*window).specific.x11 } as u32;
+    let Some(conn) = gui.conn.as_ref() else {
+        return false;
+    };
+    let Ok(child) = conn.generate_id() else {
+        return false;
+    };
+    let made = conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            child,
+            parent,
+            0,
+            0,
+            GUI_WIDTH as u16,
+            GUI_HEIGHT as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .is_ok()
+        && conn.map_window(child).is_ok()
+        && conn.flush().is_ok();
+    if made {
+        gui.child = Some(child);
+    }
+    made
+}
+
+unsafe extern "C" fn gui_set_transient(_: *const clap_plugin, _: *const clap_window) -> bool {
+    false
+}
+
+unsafe extern "C" fn gui_suggest_title(_: *const clap_plugin, _: *const c_char) {}
+
+unsafe extern "C" fn gui_show(_: *const clap_plugin) -> bool {
+    true
+}
+
+unsafe extern "C" fn gui_hide(_: *const clap_plugin) -> bool {
+    true
+}
+
+static GUI_EXT: clap_plugin_gui = clap_plugin_gui {
+    is_api_supported: Some(gui_is_api_supported),
+    get_preferred_api: Some(gui_preferred_api),
+    create: Some(gui_create),
+    destroy: Some(gui_destroy),
+    set_scale: Some(gui_set_scale),
+    get_size: Some(gui_get_size),
+    can_resize: Some(gui_can_resize),
+    get_resize_hints: Some(gui_resize_hints),
+    adjust_size: Some(gui_adjust_size),
+    set_size: Some(gui_set_size),
+    set_parent: Some(gui_set_parent),
+    set_transient: Some(gui_set_transient),
+    suggest_title: Some(gui_suggest_title),
+    show: Some(gui_show),
+    hide: Some(gui_hide),
+};
+
 unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> *const c_void {
     // SAFETY: the host passes a NUL-terminated id.
     let id = unsafe { CStr::from_ptr(id) };
@@ -417,6 +608,8 @@ unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> 
         &PARAMS_EXT as *const _ as *const c_void
     } else if id == CLAP_EXT_STATE {
         &STATE_EXT as *const _ as *const c_void
+    } else if id == CLAP_EXT_GUI {
+        &GUI_EXT as *const _ as *const c_void
     } else {
         null()
     }
@@ -458,6 +651,7 @@ unsafe extern "C" fn factory_create(
             on_main_thread: Some(on_main_thread),
         },
         state: State::default(),
+        gui: Gui::default(),
     }));
     // SAFETY: `plugin` was just allocated; `raw` is its first field's address.
     unsafe {
