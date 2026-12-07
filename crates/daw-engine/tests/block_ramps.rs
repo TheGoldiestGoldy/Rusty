@@ -195,7 +195,7 @@ fn armed_input_is_heard_while_stopped_after_its_arm_ramp_ends() {
         1,
         Source::LiveInput {
             monitor: Arc::clone(&monitor),
-            cursor: 0,
+            cursor: Default::default(),
         },
     );
     node.gain = 0.0;

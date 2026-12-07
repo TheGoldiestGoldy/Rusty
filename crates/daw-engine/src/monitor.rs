@@ -7,11 +7,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MONITOR_FRAMES: usize = 16_384;
 
+/// Reader state belongs to one live graph and is independent of take PCM.
+#[derive(Debug, Default)]
+pub struct MonitorCursor {
+    index: u64,
+    output_buffer: u32,
+    phase: f32,
+    step: f32,
+    until_update: u8,
+    primed: bool,
+}
+
 #[derive(Debug)]
 pub struct RecordingMonitor {
     frames: Box<[AtomicU64]>,
     next: AtomicU64,
     peak: AtomicU64,
+    input_buffer: AtomicU64,
 }
 impl RecordingMonitor {
     pub fn new() -> Self {
@@ -22,6 +34,7 @@ impl RecordingMonitor {
                 .into_boxed_slice(),
             next: AtomicU64::new(0),
             peak: AtomicU64::new(0),
+            input_buffer: AtomicU64::new(0),
         }
     }
     pub fn write(&self, frame: StereoFrame) {
@@ -41,6 +54,69 @@ impl RecordingMonitor {
     pub fn last_peak(&self) -> f32 {
         f32::from_bits(self.peak.load(Ordering::Relaxed) as u32)
     }
+
+    pub fn note_input_buffer(&self, frames: usize) {
+        self.input_buffer
+            .store(frames.min(2048) as u64, Ordering::Relaxed);
+    }
+
+    pub fn clocked_cursor(&self, buffer_frames: u32) -> MonitorCursor {
+        MonitorCursor {
+            index: self.next_index(),
+            output_buffer: buffer_frames.clamp(32, 2048),
+            step: 1.0,
+            ..MonitorCursor::default()
+        }
+    }
+
+    /// Smoothly steer the monitor's fractional read rate from ring fill. No
+    /// fixed recording offset can correct two independently running clocks.
+    pub fn take_clocked(&self, cursor: &mut MonitorCursor) -> StereoFrame {
+        if cursor.output_buffer == 0 {
+            return self.take(&mut cursor.index);
+        }
+        let target = self
+            .input_buffer
+            .load(Ordering::Relaxed)
+            .max(u64::from(cursor.output_buffer))
+            * 2;
+        let newest = self.next_index();
+        let fill = newest.saturating_sub(cursor.index);
+        if fill < 2 {
+            cursor.primed = false;
+        }
+        if !cursor.primed || fill > target * 3 {
+            if fill < target {
+                return StereoFrame::ZERO;
+            }
+            cursor.index = newest.saturating_sub(target);
+            cursor.phase = 0.0;
+            cursor.step = 1.0;
+            cursor.until_update = 0;
+            cursor.primed = true;
+        }
+        if cursor.until_update == 0 {
+            let fill = newest.saturating_sub(cursor.index);
+            let error = fill as f32 / target as f32 - 0.75;
+            let desired = 1.0 + (error * 0.006).clamp(-0.005, 0.005);
+            cursor.step += (desired - cursor.step) * 0.0625;
+            cursor.until_update = 64;
+        }
+        cursor.until_update -= 1;
+
+        let a = self.read(cursor.index);
+        let b = self.read(cursor.index + 1);
+        let fraction = cursor.phase;
+        cursor.phase += cursor.step;
+        let consumed = cursor.phase as u64;
+        cursor.index += consumed;
+        cursor.phase -= consumed as f32;
+        StereoFrame {
+            left: a.left + (b.left - a.left) * fraction,
+            right: a.right + (b.right - a.right) * fraction,
+        }
+    }
+
     pub fn take(&self, cursor: &mut u64) -> StereoFrame {
         let newest = self.next.load(Ordering::Acquire);
         // Live monitoring should never replay a backlog accumulated while
@@ -51,8 +127,13 @@ impl RecordingMonitor {
         if *cursor >= newest {
             return StereoFrame::ZERO;
         }
-        let value = self.frames[*cursor as usize % MONITOR_FRAMES].load(Ordering::Relaxed);
+        let frame = self.read(*cursor);
         *cursor = cursor.saturating_add(1);
+        frame
+    }
+
+    fn read(&self, index: u64) -> StereoFrame {
+        let value = self.frames[index as usize % MONITOR_FRAMES].load(Ordering::Relaxed);
         StereoFrame {
             left: f32::from_bits((value >> 32) as u32),
             right: f32::from_bits(value as u32),
@@ -89,5 +170,35 @@ mod tests {
         }
         let stale = ring.take(&mut at);
         assert!(stale.left > 1000.0);
+    }
+
+    #[test]
+    fn differing_clocks_keep_the_monitor_primed_and_fill_bounded() {
+        for ppm in [-1000_i64, 1000] {
+            let ring = RecordingMonitor::new();
+            let mut cursor = ring.clocked_cursor(128);
+            let mut captured = 0;
+            let mut max_fill = 0;
+            for block in 0..8000 {
+                let expected = 256 + (block + 1) * 128 * (1_000_000 + ppm) / 1_000_000;
+                while captured < expected {
+                    ring.write(StereoFrame {
+                        left: 0.25,
+                        right: -0.5,
+                    });
+                    captured += 1;
+                }
+                for _ in 0..128 {
+                    assert_eq!(ring.take_clocked(&mut cursor).left, 0.25);
+                }
+                let fill = ring.next_index() - cursor.index;
+                max_fill = max_fill.max(fill);
+                assert!(fill < 400, "{ppm} ppm: {fill} at block {block}");
+            }
+            assert_ne!(cursor.phase, 0.0);
+            println!(
+                "{ppm} ppm: peak end-of-block fill {max_fill} frames after 1024000 output frames"
+            );
+        }
     }
 }

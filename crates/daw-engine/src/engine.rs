@@ -274,6 +274,8 @@ pub struct EngineTelemetry {
     pub rendered_frames: AtomicU64,
     pub project_frame: AtomicU64,
     pub callbacks: AtomicU64,
+    /// Playback starvation episodes observed by the current media transport.
+    pub stream_underruns: AtomicU64,
     /// Last Arrangement seek rendered; acquire after reading this before using position.
     pub arrangement_seek_revision: AtomicU64,
     pub queue_overflows: AtomicU64,
@@ -482,6 +484,9 @@ impl Controller {
     /// new PulseAudio stream costs up to ~2 s before the server starts pulling
     /// audio, so playback restarts reuse the open stream through this path.
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
+        if graph.has_blocking_media() {
+            return Err(Box::new(graph));
+        }
         self.collect_retired();
         let keys = graph.node_keys();
         self.graphs
@@ -507,6 +512,9 @@ impl Controller {
         mut graph: AudioGraph,
         revision: u64,
     ) -> Result<(), Box<AudioGraph>> {
+        if graph.has_blocking_media() {
+            return Err(Box::new(graph));
+        }
         self.collect_retired();
         graph.live_swap = Some(revision);
         graph.set_previous(&self.last_nodes);
@@ -650,6 +658,14 @@ pub struct RenderEngine {
 pub const LOOP_SEAM_MS: u64 = 5;
 
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
+    assert!(
+        !graph.has_blocking_media(),
+        "blocking media requires the offline renderer"
+    );
+    create_render_engine(graph)
+}
+
+pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     let loop_seam_frames = u64::from(graph.sample_rate()) * LOOP_SEAM_MS / 1000;
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);
@@ -750,6 +766,11 @@ impl RenderEngine {
                 break;
             };
             self.keep_newest_sequencer(&mut next);
+            if next.live_swap.is_some()
+                && let Some(range) = next.live_arrangement_loop.take()
+            {
+                self.loop_range = range;
+            }
             next.set_loop_seam(self.loop_range, self.loop_seam_frames);
             if let Some(revision) = next.live_swap.take() {
                 let mut old = std::mem::replace(&mut self.graph, next);
@@ -1636,6 +1657,9 @@ impl RenderEngine {
             &self.telemetry.node_gain_reduction,
             &self.telemetry.node_key_level,
         );
+        self.telemetry
+            .stream_underruns
+            .store(self.graph.media_underruns(), Ordering::Relaxed);
         self.telemetry
             .rendered_frames
             .store(self.engine_frame, Ordering::Relaxed);

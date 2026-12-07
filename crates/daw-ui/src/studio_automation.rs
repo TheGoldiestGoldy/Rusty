@@ -523,10 +523,7 @@ impl Studio {
     /// Graph nodes that carry a track's fader gain and pan in Arrangement.
     fn automation_nodes(track: &Track) -> Vec<u32> {
         match track.kind {
-            TrackKind::Midi => Self::track_midi_node(track.id).ok().into_iter().collect(),
-            TrackKind::Audio if Self::audio_uses_insert_bus(track) =>
-                Self::live_audio_bus_node(track.id).ok().into_iter().collect(),
-            TrackKind::Audio => Self::track_audio_node(track.id).ok().into_iter().collect(),
+            TrackKind::Audio | TrackKind::Midi => Self::track_mix_nodes(track, false),
             TrackKind::Group => Self::group_node(track.id).ok().into_iter().collect(),
             TrackKind::Return => Self::return_node(track.id).ok().into_iter().collect(),
             TrackKind::Master => Vec::new(),
@@ -580,6 +577,9 @@ impl Studio {
                         continue;
                     }
                     AutomationTarget::DeviceParam { .. } => {
+                        if track.frozen.is_some() {
+                            continue;
+                        }
                         let nodes = if track.kind == TrackKind::Audio {
                             [Self::track_audio_node(track.id), Self::monitor_node(track.id)]
                                 .into_iter().filter_map(Result::ok).collect()
@@ -672,6 +672,16 @@ impl Studio {
             return;
         }
         if self.recorder.is_some() || self.midi_take.is_some() {
+            return;
+        }
+        if self.playback_loop_frames() != self.display_loop
+            && self.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| {
+                matches!(&clip.kind, ClipKind::Audio(audio) if self.media.get(&audio.source)
+                    .is_some_and(|prepared| matches!(prepared.asset.as_ref(), AudioAsset::Streamed(_))))
+            })
+        {
+            // The new loop's off-thread PCM windows travel with the graph.
+            self.restart_for_edit();
             return;
         }
         let visible = self.view;

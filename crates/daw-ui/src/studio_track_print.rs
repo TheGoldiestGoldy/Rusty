@@ -74,16 +74,24 @@ fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Option<TrackA
     });
 }
 
+fn group_print_descendants(project: &Project, id: u64) -> HashSet<u64> {
+    project.tracks.iter()
+        .filter(|track| project.group_ancestors(track).any(|group| group.id == id))
+        .map(|track| track.id)
+        .collect()
+}
+
 fn make_track_print_project(project: &Project, id: u64) -> Result<Project, String> {
     let source = project
         .tracks
         .iter()
         .find(|track| track.id == id)
         .ok_or("The source track was removed")?;
+    let descendants = group_print_descendants(project, id);
     let mut render = project.clone();
     render
         .tracks
-        .retain(|track| track.id == id || track.group_id == Some(id));
+        .retain(|track| track.id == id || descendants.contains(&track.id));
     for (target, _, key) in resolved_sidechains(project) {
         if let Some(track) = render
             .tracks
@@ -99,7 +107,9 @@ fn make_track_print_project(project: &Project, id: u64) -> Result<Project, Strin
     }
     for track in &mut render.tracks {
         track.armed = false;
-        track.solo = false;
+        if source.kind != TrackKind::Group {
+            track.solo = false;
+        }
         track.sends.clear();
         if track.id == id {
             track.group_id = None;
@@ -112,12 +122,6 @@ fn make_track_print_project(project: &Project, id: u64) -> Result<Project, Strin
                     AutomationTarget::Volume | AutomationTarget::Pan
                 )
             });
-        }
-    }
-    if source.kind == TrackKind::Group {
-        // Child mute, fader and pan are part of the signal feeding the group.
-        for track in &mut render.tracks {
-            track.solo = source.solo || project.tracks.iter().any(|t| t.id == track.id && t.solo);
         }
     }
     render.master = Default::default();
@@ -171,7 +175,7 @@ impl Studio {
         let mut end = 0;
         for path in paths {
             self.decode_cached(&path)?;
-            end = end.max(self.media[&path].samples.len() as u64);
+            end = end.max(self.media[&path].frames());
         }
         Ok(end)
     }
@@ -430,7 +434,11 @@ impl Studio {
             .iter()
             .position(|track| track.id == job.track)
             .ok_or("The source track was removed")?;
-        self.decode_cached(&job.wav)?;
+        let frozen_path = (job.purpose == TrackPrint::Freeze)
+            .then(|| std::path::absolute(&job.wav))
+            .transpose()
+            .map_err(|error| format!("Resolve frozen render path: {error}"))?;
+        self.decode_cached(frozen_path.as_deref().unwrap_or(&job.wav))?;
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, false);
         let rendered_start = self.tick_to_frame(job.start_tick);
@@ -455,11 +463,18 @@ impl Studio {
         } else {
             (job.start_tick, job.end_tick, 0)
         };
+        let descendants = if job.purpose == TrackPrint::Bounce
+            && self.project.tracks[index].kind == TrackKind::Group
+        {
+            group_print_descendants(&self.project, job.track)
+        } else {
+            HashSet::new()
+        };
         let source = &mut self.project.tracks[index];
         if job.purpose == TrackPrint::Freeze {
             source.armed = false;
             source.frozen = Some(daw_core::model::FrozenRender {
-                path: job.wav.clone(),
+                path: frozen_path.expect("prepared for Freeze"),
                 frames: span.frames,
             });
             self.status = format!("Frozen {}", source.name);
@@ -495,15 +510,10 @@ impl Studio {
                 source.muted = true;
                 source.solo = false;
             }
-            if job.purpose == TrackPrint::Bounce && source.kind == TrackKind::Group {
-                for child in self
-                    .project
-                    .tracks
-                    .iter_mut()
-                    .filter(|child| child.group_id == Some(job.track))
-                {
-                    track.solo |= std::mem::take(&mut child.solo);
-                }
+            for child in self.project.tracks.iter_mut()
+                .filter(|child| descendants.contains(&child.id))
+            {
+                track.solo |= std::mem::take(&mut child.solo);
             }
             self.project.tracks.insert(index + 1, track);
             self.selected_track = Some(id);
@@ -543,7 +553,7 @@ impl Studio {
             }
             let path = self.frozen_media_path(frozen);
             self.decode_cached(&path)?;
-            let frames = self.media[&path].samples.len() as u64;
+            let frames = self.media[&path].frames();
             let tick = self.tick_at_frame(frames);
             let end_tick = tick
                 .saturating_add(i64::from(self.tick_to_frame(tick) < frames))
@@ -607,6 +617,144 @@ mod track_print_tests {
         })
         .unwrap();
         pcm
+    }
+
+    #[test]
+    fn frozen_audio_keeps_mixer_automation_and_only_taps_to_active_monitors() {
+        let directory = std::env::temp_dir().join(format!("rusty-frozen-tap-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let wav = directory.join("render.wav");
+        write_export_wav(
+            &wav, 48_000, None, DitherMode::Truncation,
+            std::iter::once(Ok(vec![0.25; 4096])),
+        ).unwrap();
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("Frozen mixer", Tempo::default());
+        let source = Track::new(1, "Input", TrackKind::Audio);
+        let mut frozen = Track::new(2, "Frozen", TrackKind::Audio);
+        let mut listener = Track::new(3, "Listener", TrackKind::Audio);
+        let tap = |track_id| Some(AudioInputTap::Track { track_id, stage: TrackTapStage::PostFx });
+        frozen.input_tap = tap(source.id);
+        listener.input_tap = tap(frozen.id);
+        frozen.frozen = Some(daw_core::FrozenRender { path: wav, frames: 2048 });
+        frozen.live_inserts.push(daw_core::ClapLiveInsert {
+            uid: 4, bundle: "unused.clap".into(), class_id: "unused".into(), enabled: true,
+            state: None, last_touched: None,
+        });
+        for (target, value) in [(AutomationTarget::Volume, 0.5), (AutomationTarget::Pan, -1.0)] {
+            let mut lane = AutomationLane::new(target);
+            lane.set_point(MusicalTime::ZERO, value);
+            frozen.automation.push(lane);
+        }
+        let audio_node = Studio::track_audio_node(frozen.id).unwrap();
+        let insert_bus = Studio::live_audio_bus_node(frozen.id).unwrap();
+        let monitor = Studio::monitor_node(frozen.id).unwrap();
+        assert_eq!(Studio::track_mix_nodes(&frozen, false), [audio_node]);
+        assert_eq!(Studio::track_mix_nodes(&frozen, true), [insert_bus]);
+        studio.project.tracks = vec![source, frozen, listener];
+
+        let graph = studio.compiled_graph_with_live(true).unwrap();
+        assert!(graph.node_ids().any(|id| id == audio_node));
+        assert!(graph.node_ids().all(|id| id != monitor && id != insert_bus));
+        let listener_tap = Studio::tap_input_node(3).unwrap();
+        assert!(graph.delay_for_route(audio_node, listener_tap).is_some());
+        drop(graph);
+
+        let curves = studio.compiled_automation_curves();
+        assert_eq!(curves.len(), 2);
+        assert!(curves.iter().all(|curve| curve.node == audio_node));
+        let pcm = capture(&mut studio);
+        assert_eq!(&pcm[..2], &[0.125, 0.0]);
+
+        studio.view = View::Session;
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        assert!(graph.node_ids().any(|id| id == monitor));
+        assert!(graph.node_ids().any(|id| id == insert_bus));
+        studio.view = View::Arrangement;
+        studio.change_frozen_track(2, false).unwrap();
+        assert_eq!(studio.project.tracks[1].input_tap, tap(1));
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        assert!(graph.node_ids().any(|id| id == monitor));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn group_bounce_keeps_nested_audio_and_transfers_nested_solo() {
+        let directory = std::env::temp_dir().join(format!("rusty-nested-bounce-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let wav = directory.join("nested.wav");
+        write_export_wav(
+            &wav, 48_000, None, DitherMode::Truncation,
+            std::iter::once(Ok(vec![0.25; 4096])),
+        ).unwrap();
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("Nested bounce", Tempo::default());
+        studio.project_path = Some(directory.join("Song.rusty"));
+        studio.next_id = 100;
+        let group = Track::new(1, "Outer", TrackKind::Group);
+        let mut subgroup = Track::new(2, "Inner", TrackKind::Group);
+        subgroup.group_id = Some(1);
+        subgroup.volume = 0.5;
+        let mut nested = Track::new(3, "Nested source", TrackKind::Audio);
+        nested.group_id = Some(2);
+        nested.solo = true;
+        nested.clips.push(printed_clip(4, wav, 0, PPQ));
+        let unrelated = Track::new(5, "Unrelated", TrackKind::Audio);
+        studio.project.tracks = vec![group, subgroup, nested, unrelated];
+
+        let reference = capture(&mut studio);
+        assert_eq!(&reference[..2], &[0.125, 0.125]);
+        studio.print_track(1, TrackPrint::Bounce).unwrap();
+        wait_for_print(&mut studio);
+        assert!(!studio.project.tracks.iter().find(|track| track.id == 3).unwrap().solo);
+        assert!(studio.project.tracks.iter().find(|track| track.id == 100).unwrap().solo);
+        assert_eq!(capture(&mut studio), reference);
+        studio.history_step(false);
+        assert!(studio.project.tracks.iter().find(|track| track.id == 3).unwrap().solo);
+        assert_eq!(capture(&mut studio), reference);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn frozen_media_reopens_after_a_relative_save_project_move_and_save_as() {
+        let directory = PathBuf::from("target").join(format!("rusty-freeze-path-{}", std::process::id()));
+        let original = directory.join("original");
+        let moved = directory.join("moved");
+        fs::create_dir_all(&original).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project_path = Some(original.join("Song.rusty"));
+        let track = studio.project.tracks[0].id;
+        assert_eq!(studio.project.tracks[0].kind, TrackKind::Midi);
+        studio.print_track(track, TrackPrint::Freeze).unwrap();
+        wait_for_print(&mut studio);
+        let frozen_pcm = capture(&mut studio);
+        assert!(frozen_pcm.iter().any(|sample| sample.abs() > 0.01));
+        studio.save_project(false);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let saved = load_project_bytes(&fs::read(original.join("Song.rusty")).unwrap()).unwrap();
+        let render = saved.project.tracks[0].frozen.as_ref().unwrap();
+        assert!(render.path.starts_with("media"));
+
+        fs::rename(&original, &moved).unwrap();
+        studio.load_project_path(moved.join("Song.rusty"));
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(capture(&mut studio), frozen_pcm);
+
+        let destination = directory.join("Copy.rusty");
+        studio.start_save(destination.clone());
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(capture(&mut studio), frozen_pcm);
+        studio.load_project_path(destination);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(capture(&mut studio), frozen_pcm);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

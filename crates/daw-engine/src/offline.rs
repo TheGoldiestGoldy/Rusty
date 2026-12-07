@@ -7,12 +7,27 @@
 //! out in small interleaved chunks, so a caller can stream it to disk and
 //! memory stays bounded whatever the length.
 
-use crate::engine::{EngineCommand, create_engine};
+use crate::engine::{EngineCommand, create_render_engine};
 use crate::graph::AudioGraph;
 use crate::parallel::{RenderPool, default_workers};
 
 /// Frames per chunk handed to the writer.
 pub const OFFLINE_BLOCK: usize = 1024;
+
+#[derive(Debug)]
+pub enum OfflineRenderError<E> {
+    Media(std::io::Error),
+    Output(E),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for OfflineRenderError<E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Media(error) => error.fmt(formatter),
+            Self::Output(error) => error.fmt(formatter),
+        }
+    }
+}
 
 /// Render `frames` stereo frames of `graph`, playing from project frame 0.
 ///
@@ -28,32 +43,47 @@ pub fn render_offline<E>(
     setup: &[EngineCommand],
     write: impl FnMut(&[f32]) -> Result<(), E>,
 ) -> Result<f32, E> {
-    render_offline_impl(graph, frames, setup, write, true)
+    assert!(
+        !graph.has_blocking_media(),
+        "use render_offline_checked for blocking media"
+    );
+    render_offline_checked(graph, frames, setup, write).map_err(|error| match error {
+        OfflineRenderError::Output(error) => error,
+        OfflineRenderError::Media(_) => unreachable!("graph has no blocking media"),
+    })
 }
 
-/// [`render_offline`] without the ±1.0 output clamp, for renders whose
-/// signal is later processed again by its channel's fader or a summing bus
-/// (bounce, freeze, stems): a track that is loud pre-fader keeps its true
-/// level instead of being clipped at unity. Non-finite samples still drop
-/// to silence. Mixdown export keeps using [`render_offline`] so an
-/// exported mix stays identical to playback.
+/// Render as in [`render_offline`], with optional blocking disk sources.
+/// A checked source read failure stops the export before handing out a
+/// chunk containing those samples.
+pub fn render_offline_checked<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
+    write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<f32, OfflineRenderError<E>> {
+    render_offline_with_clamp(graph, frames, setup, true, write)
+}
+
+/// Checked offline rendering without the output clamp. Track prints and
+/// stems preserve pre-fader headroom, with the same disk error handling.
 pub fn render_offline_unclamped<E>(
     graph: AudioGraph,
     frames: u64,
     setup: &[EngineCommand],
     write: impl FnMut(&[f32]) -> Result<(), E>,
-) -> Result<f32, E> {
-    render_offline_impl(graph, frames, setup, write, false)
+) -> Result<f32, OfflineRenderError<E>> {
+    render_offline_with_clamp(graph, frames, setup, false, write)
 }
 
-fn render_offline_impl<E>(
+fn render_offline_with_clamp<E>(
     graph: AudioGraph,
     frames: u64,
     setup: &[EngineCommand],
-    mut write: impl FnMut(&[f32]) -> Result<(), E>,
     clamp: bool,
-) -> Result<f32, E> {
-    let (mut controller, mut engine) = create_engine(graph);
+    mut write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<f32, OfflineRenderError<E>> {
+    let (mut controller, mut engine) = create_render_engine(graph);
     engine.set_render_pool(RenderPool::start_offline(default_workers()));
     // A fresh engine's queue holds far more than a few setup commands.
     for &command in setup {
@@ -72,10 +102,16 @@ fn render_offline_impl<E>(
         } else {
             engine.process_interleaved_unclamped(chunk, 2);
         }
+        if let Some(error) = engine.graph().media_read_error() {
+            return Err(OfflineRenderError::Media(std::io::Error::new(
+                error.kind(),
+                error.to_string(),
+            )));
+        }
         peak = chunk
             .iter()
             .fold(peak, |peak, sample| peak.max(sample.abs()));
-        write(chunk)?;
+        write(chunk).map_err(OfflineRenderError::Output)?;
         left -= len as u64;
     }
     drop(controller);
@@ -86,6 +122,7 @@ fn render_offline_impl<E>(
 mod tests {
     use super::*;
     use crate::arrangement_schedule::ArrangementSchedule;
+    use crate::engine::create_engine;
     use crate::graph::{GraphBuilder, NodeSpec, Source};
     use crate::sequencer::ArrangementSequencer;
 

@@ -208,10 +208,10 @@ fn stream_export(
     let render = if unclamped {
         daw_engine::render_offline_unclamped(compiled.graph, render_frames, &metronome_off, consume)
     } else {
-        daw_engine::render_offline(compiled.graph, render_frames, &metronome_off, consume)
+        daw_engine::render_offline_checked(compiled.graph, render_frames, &metronome_off, consume)
     };
     let workers = finish_offline_plugins(compiled.runtimes);
-    render?;
+    render.map_err(|error| error.to_string())?;
     workers?;
     if written != output_frames {
         return Err(format!("Export wrote {written} frames instead of {output_frames}"));

@@ -10,7 +10,7 @@ use super::cache::{IO_BYTES, invalid_cache, read_pcm};
 
 const HEADER_BYTES: u64 = 12;
 const PEAK_BYTES: usize = 16;
-const BASE_FRAMES: usize = 256;
+pub(super) const BASE_FRAMES: usize = 256;
 const MIP_RATIO: usize = 4;
 const MAGIC: &[u8; 4] = b"RPK1";
 
@@ -23,7 +23,7 @@ pub struct Peak {
 }
 
 impl Peak {
-    fn from_frame(frame: StereoFrame) -> Self {
+    pub(super) fn from_frame(frame: StereoFrame) -> Self {
         let left = if frame.left.is_finite() {
             frame.left
         } else {
@@ -42,7 +42,7 @@ impl Peak {
         }
     }
 
-    fn combine(self, other: Self) -> Self {
+    pub(super) fn combine(self, other: Self) -> Self {
         Self {
             left_min: self.left_min.min(other.left_min),
             left_max: self.left_max.max(other.left_max),
@@ -109,12 +109,18 @@ fn layout(frames: u64) -> io::Result<(Vec<Level>, u64)> {
     }
 }
 
-/// Persistent min/max pyramid. Read windows from the control/loader thread.
+/// Min/max pyramid. Read windows from the control/loader thread.
 /// Reads use caller-provided storage and allocate no full-resolution PCM.
 #[derive(Debug)]
 pub struct PeakFile {
-    file: File,
+    storage: PeakStorage,
     levels: Vec<Level>,
+}
+
+#[derive(Debug)]
+enum PeakStorage {
+    Cache(File),
+    Take(Box<[Peak]>),
 }
 
 impl PeakFile {
@@ -128,7 +134,40 @@ impl PeakFile {
         {
             return Err(invalid_cache("invalid peak header or length"));
         }
-        Ok(Self { file, levels })
+        Ok(Self {
+            storage: PeakStorage::Cache(file),
+            levels,
+        })
+    }
+
+    /// The recorder prepares base peaks while it drains its input. Build
+    /// only the smaller mip levels when the completed WAV becomes a clip.
+    pub(super) fn take(frames: u64, mut peaks: Vec<Peak>) -> io::Result<Self> {
+        let (levels, bytes) = layout(frames)?;
+        if peaks.len() as u64 != levels[0].count {
+            return Err(invalid_cache("invalid recorded peak count"));
+        }
+        let count = usize::try_from((bytes - HEADER_BYTES) / PEAK_BYTES as u64)
+            .map_err(|_| invalid_cache("recorded peak length exceeds address space"))?;
+        peaks
+            .try_reserve_exact(count - peaks.len())
+            .map_err(io::Error::other)?;
+        for previous in &levels[..levels.len() - 1] {
+            let start = ((previous.offset - HEADER_BYTES) / PEAK_BYTES as u64) as usize;
+            let end = start + previous.count as usize;
+            for bucket in (start..end).step_by(MIP_RATIO) {
+                let peak = peaks[bucket..(bucket + MIP_RATIO).min(end)]
+                    .iter()
+                    .copied()
+                    .reduce(Peak::combine)
+                    .expect("nonempty mip bucket");
+                peaks.push(peak);
+            }
+        }
+        Ok(Self {
+            storage: PeakStorage::Take(peaks.into_boxed_slice()),
+            levels,
+        })
     }
 
     pub fn level_count(&self) -> usize {
@@ -139,13 +178,30 @@ impl PeakFile {
         Some(self.levels.get(level)?.count)
     }
 
+    /// Full-size source span of a bucket. The final bucket can be partial.
+    pub fn frames_per_bucket(&self, level: usize) -> Option<u64> {
+        self.levels.get(level)?;
+        Some((BASE_FRAMES as u64).saturating_mul((MIP_RATIO as u64).saturating_pow(level as u32)))
+    }
+
     /// Return the number of buckets available from `start` at `level`.
     pub fn read(&self, level: usize, start: u64, output: &mut [Peak]) -> io::Result<usize> {
         let level = *self
             .levels
             .get(level)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown peak level"))?;
-        read_level(&self.file, level, start, output)
+        match &self.storage {
+            PeakStorage::Cache(file) => read_level(file, level, start, output),
+            PeakStorage::Take(peaks) => {
+                let count = level.count.saturating_sub(start).min(output.len() as u64) as usize;
+                if count != 0 {
+                    let offset =
+                        ((level.offset - HEADER_BYTES) / PEAK_BYTES as u64 + start) as usize;
+                    output[..count].copy_from_slice(&peaks[offset..offset + count]);
+                }
+                Ok(count)
+            }
+        }
     }
 }
 

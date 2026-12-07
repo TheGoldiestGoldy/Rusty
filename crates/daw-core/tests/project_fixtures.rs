@@ -674,6 +674,8 @@ fn frozen_render_is_additive_and_round_trips_without_a_schema_bump() {
             .iter()
             .all(|track| track.frozen.is_none())
     );
+}
+
 #[test]
 fn recording_timing_defaults_off_for_v5_and_round_trips_in_v6() {
     let old = std::fs::read(fixtures().join("v5-current.slate.json")).unwrap();

@@ -424,7 +424,9 @@ mod export_format_tests {
             )
             .unwrap();
             assert!((measure.lufs.unwrap() + 14.0).abs() <= 0.2);
-            let audio = Studio::prepare_audio_file(&output, rate).unwrap();
+            let mut loader = MediaLoader::new(directory.join("cache"), false);
+            let audio = Studio::prepare_audio_file(&mut loader, &output, rate)
+                .unwrap().resident_frames().unwrap();
             // The import decoder exposes encoder delay. Align the PCM before
             // comparing the decoded signal and measuring its loudness.
             let reference = &signal[2400..12_000];
@@ -435,7 +437,7 @@ mod export_format_tests {
                 for (&a, b) in reference
                     .iter()
                     .step_by(8)
-                    .zip(audio.samples[2400 + lag..].iter().step_by(8))
+                    .zip(audio[2400 + lag..].iter().step_by(8))
                 {
                     let (a, b) = (f64::from(a), f64::from(b.left));
                     dot += a * b;
@@ -449,7 +451,7 @@ mod export_format_tests {
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .unwrap();
             assert!(correlation > 0.99, "{correlation}");
-            let decoded: Vec<_> = audio.samples[lag..lag + signal.len()]
+            let decoded: Vec<_> = audio[lag..lag + signal.len()]
                 .iter()
                 .flat_map(|frame| [frame.left, frame.right])
                 .collect();
@@ -482,13 +484,15 @@ mod export_format_tests {
                 chunks(),
             )
             .unwrap();
-            let wav = Studio::prepare_audio_file(&wav, 48_000).unwrap();
-            let flac = Studio::prepare_audio_file(&flac, 48_000).unwrap();
-            assert_eq!(flac.samples.len() * 2, samples.len());
+            let mut loader = MediaLoader::new(directory.join("cache"), false);
+            let wav = Studio::prepare_audio_file(&mut loader, &wav, 48_000)
+                .unwrap().resident_frames().unwrap();
+            let flac = Studio::prepare_audio_file(&mut loader, &flac, 48_000)
+                .unwrap().resident_frames().unwrap();
+            assert_eq!(flac.len() * 2, samples.len());
             assert!(
-                wav.samples
-                    .iter()
-                    .zip(flac.samples.iter())
+                wav.iter()
+                    .zip(flac.iter())
                     .all(|(a, b)| a.left == b.left && a.right == b.right)
             );
         }

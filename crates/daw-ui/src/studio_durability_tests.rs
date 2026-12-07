@@ -181,12 +181,39 @@ mod durability_tests {
         studio.load_project_path(path.clone());
         assert!(studio.read_only.is_some(), "{:?}", studio.error);
         assert!(studio.error.as_deref().unwrap_or("").contains("newer Rusty"));
+        assert!(studio.error.as_deref().unwrap_or("").contains("only the fields"));
         assert_eq!(studio.project.tracks.len(), 8, "known data still loads");
         studio.error = None;
         studio.project.tracks[0].name = "Edited".into();
         studio.save_project(false);
         studio.wait_for_save();
         assert!(studio.error.as_deref().unwrap_or("").contains("did not overwrite"));
+        assert_eq!(fs::read(&path).unwrap(), bytes, "file untouched");
+
+        // The Save As picker can return the original file or a path alias.
+        let subdir = dir.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        for destination in [path.clone(), subdir.join("..").join("future.rusty")] {
+            studio.error = None;
+            studio.start_save(destination);
+            studio.wait_for_save();
+            assert!(
+                fs::read(&path).unwrap() == bytes,
+                "Save As replaced the original"
+            );
+            assert!(
+                studio.error.as_deref().unwrap_or("").contains("did not overwrite")
+            );
+        }
+
+        studio.error = None;
+        let copy = dir.join("copy.rusty");
+        studio.start_save(copy.clone());
+        studio.wait_for_save();
+        let saved = daw_core::load_project_bytes(&fs::read(copy).unwrap()).unwrap();
+        assert_eq!(saved.project.tracks[0].name, "Edited");
+        assert!(saved.read_only.is_none());
+        assert!(studio.read_only.is_none());
         assert_eq!(fs::read(&path).unwrap(), bytes, "file untouched");
         fs::remove_dir_all(dir).unwrap();
     }

@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#[cfg(test)]
+mod media_budget_tests {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+
+    struct MediaFixture(PathBuf);
+
+    impl MediaFixture {
+        fn new(case: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("rusty-070-{case}-{}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn write(&self, name: &str, frames: u64, seed: i16) -> PathBuf {
+            let path = self.0.join(name);
+            let mut wav = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: RATE,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..frames {
+                let left = (i % 8192) as i16 - 4096 + seed;
+                wav.write_sample(left).unwrap();
+                wav.write_sample(-left / 2).unwrap();
+            }
+            wav.finalize().unwrap();
+            path
+        }
+
+        fn studio(&self, streaming: bool) -> Studio {
+            let mut studio = Studio::with_sample_rate(RATE);
+            studio.project.tracks.clear();
+            studio.project.metronome_enabled = false;
+            studio.media_loader = MediaLoader::new(self.0.join("media"), streaming);
+            studio
+        }
+    }
+
+    impl Drop for MediaFixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_and_waveforms_choose_mips() {
+        let fixture = MediaFixture::new("settings");
+        let source = fixture.write("clip.wav", 32768, 0);
+        let mut studio = fixture.studio(true);
+        studio.media_loader =
+            MediaLoader::new(fixture.0.join("media"), true).with_resident_threshold(0);
+        let config = fixture.0.join("config");
+        studio.settings = AppSettings::load(Some(config.clone()));
+        assert_eq!(studio.settings.media_budget_mb, DEFAULT_MEDIA_BUDGET_MB);
+        assert!(studio.settings.media_streaming);
+        studio.import_audio(source.clone());
+        let media = &studio.media[&source];
+        let overview = media.waveform_peaks(0, 32767, 8).unwrap();
+        assert_eq!(overview.bucket_frames, 4096);
+        let zoomed = media.waveform_peaks(1024, 2047, 64).unwrap();
+        assert_eq!(zoomed.bucket_frames, 256);
+        let cached = media.waveform_peaks(1280, 1791, 24).unwrap();
+        assert!(Arc::ptr_eq(&zoomed.peaks, &cached.peaks));
+        studio.settings.save("media-budget-mb", "512\n").unwrap();
+        studio.set_media_streaming(false).unwrap();
+        assert!(matches!(
+            studio.media[&source].asset.as_ref(),
+            AudioAsset::Resident(_)
+        ));
+        assert!(!studio.media_loader.streaming_enabled());
+        let reopened = AppSettings::load(Some(config));
+        assert_eq!(reopened.media_budget_bytes(), 512 * 1024 * 1024);
+        assert!(!reopened.media_streaming);
+    }
+
+    #[test]
+    fn empty_session_view_releases_demoted_aliases_and_prior_rate_pcm() {
+        let fixture = MediaFixture::new("other-view");
+        let shorter = fixture.write("shorter.wav", 150_000, 10);
+        let longer = fixture.write("longer.wav", 160_000, 20);
+        let mut studio = fixture.studio(true);
+        studio.add_audio(shorter.clone());
+        studio.add_audio(longer.clone());
+        let mut alternate = MediaLoader::new(fixture.0.join("media"), false);
+        let alternate = Studio::prepare_audio_file(&mut alternate, &longer, 44_100).unwrap();
+        studio.media_other_rate = Some((44_100, HashMap::from([(longer.clone(), alternate)])));
+        studio.settings.media_budget_mb = 2;
+        studio.view = View::Session;
+        studio.compiled_graph().unwrap();
+        assert!(studio.media_other_rate.is_none());
+        assert!(matches!(
+            studio.media[&shorter].asset.as_ref(),
+            AudioAsset::Resident(_)
+        ));
+        assert!(matches!(
+            studio.media[&longer].asset.as_ref(),
+            AudioAsset::Streamed(_)
+        ));
+        let alias = fixture.0.join("new-path.wav");
+        fs::hard_link(&longer, &alias).unwrap();
+        studio.add_audio(alias.clone());
+        assert!(Arc::ptr_eq(
+            &studio.media[&longer].asset,
+            &studio.media[&alias].asset
+        ));
+        studio.view = View::Arrangement;
+        studio.compiled_graph().unwrap();
+        assert!(studio.media_retained_bytes().unwrap() <= studio.settings.media_budget_bytes());
+    }
+
+    #[test]
+    #[ignore = "uses 512 MB of resident fixtures and validates actual demotion"]
+    fn budget_512_mb_demotes_longest_and_reuses_all_aliases() {
+        let fixture = MediaFixture::new("budget");
+        let mut studio = fixture.studio(true);
+        studio.settings.media_budget_mb = 512;
+        let mut files = Vec::new();
+        for i in 0..48 {
+            let path = fixture.write(
+                &format!("source-{i:02}.wav"),
+                1_387_000 + i * 1000,
+                i as i16,
+            );
+            studio.add_audio(path.clone());
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            files.push(path);
+        }
+        let longest = files.last().unwrap();
+        let alias = fixture.0.join("before.wav");
+        fs::hard_link(longest, &alias).unwrap();
+        studio.decode_cached(&alias).unwrap();
+        assert!(Arc::ptr_eq(
+            &studio.media[longest].asset,
+            &studio.media[&alias].asset
+        ));
+        let before = studio.media_retained_bytes().unwrap();
+        assert!(before > studio.settings.media_budget_bytes());
+        let mut graph = studio.compiled_graph().unwrap();
+        let after = studio.media_retained_bytes().unwrap();
+        assert!(after <= studio.settings.media_budget_bytes());
+        assert!(matches!(
+            studio.media[longest].asset.as_ref(),
+            AudioAsset::Streamed(_)
+        ));
+        assert!(
+            files[..47]
+                .iter()
+                .all(|path| matches!(studio.media[path].asset.as_ref(), AudioAsset::Resident(_)))
+        );
+        assert!(Arc::ptr_eq(
+            &studio.media[longest].asset,
+            &studio.media[&alias].asset
+        ));
+        let new_alias = fixture.0.join("after.wav");
+        fs::hard_link(longest, &new_alias).unwrap();
+        studio.decode_cached(&new_alias).unwrap();
+        assert!(Arc::ptr_eq(
+            &studio.media[longest].asset,
+            &studio.media[&new_alias].asset
+        ));
+        assert_eq!(studio.media_retained_bytes().unwrap(), after);
+        assert_ne!(graph.render_frame(0), StereoFrame::ZERO);
+        let mut reopened = MediaLoader::new(fixture.0.join("media"), true);
+        let cached = reopened.load(longest, RATE).unwrap();
+        assert!(matches!(cached.as_ref(), AudioAsset::Resident(_)));
+        assert_eq!(reopened.decoder_calls(), 0);
+        eprintln!(
+            "budget_bytes={} before_pcm_bytes={before} after_pcm_bytes={after} demoted=source-47.wav shared_aliases=2 short_reopen_decodes={}",
+            studio.settings.media_budget_bytes(),
+            reopened.decoder_calls()
+        );
+    }
+
+    #[test]
+    #[ignore = "imports and reopens a 60-minute WAV, then compares the full resident fallback"]
+    fn sixty_minute_reference_reopens_and_matches_environment_fallback() {
+        const CHILD: &str = "RUSTY_070_FALLBACK_FIXTURE";
+        const FRAMES: u64 = 3600 * RATE as u64;
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let source = root.join("reference.wav");
+            let mut studio = Studio::with_sample_rate(RATE);
+            assert!(studio.settings.media_streaming);
+            assert!(!studio.media_loader.streaming_enabled());
+            studio.load_project_path(root.join("reference.rusty"));
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            let AudioAsset::Resident(resident) = studio.media[&source].asset.as_ref() else {
+                panic!("expected resident fallback")
+            };
+            assert_eq!(resident.frames.len() as u64, FRAMES);
+            let mut loader = MediaLoader::new(root.join("media"), true);
+            let asset = loader.load(&source, RATE).unwrap();
+            let AudioAsset::Streamed(asset) = asset.as_ref() else {
+                panic!("expected streamed reference")
+            };
+            let mut reader = asset.blocking_reader().unwrap();
+            let mut block = vec![StereoFrame::ZERO; 8192];
+            for (index, resident) in resident.frames.chunks(block.len()).enumerate() {
+                assert_eq!(
+                    reader.read_at((index * 8192) as u64, &mut block).unwrap(),
+                    resident.len()
+                );
+                assert!(
+                    resident
+                        .iter()
+                        .zip(&block)
+                        .all(|(a, b)| a.left.to_bits() == b.left.to_bits()
+                            && a.right.to_bits() == b.right.to_bits()),
+                    "PCM differs at block {index}"
+                );
+            }
+            let first = studio.compiled_graph().unwrap().render_frame(0);
+            let frame_bits = format!("{:08x}{:08x}", first.left.to_bits(), first.right.to_bits());
+            assert_eq!(frame_bits, std::env::var("RUSTY_070_FIRST_FRAME").unwrap());
+            assert!(studio.media_transport.is_none());
+            assert!(!root.join("environment-cache/rusty/media").exists());
+            eprintln!(
+                "fallback_pcm_bytes={} identical_frames={FRAMES}",
+                studio.media_retained_bytes().unwrap()
+            );
+            return;
+        }
+        let fixture = MediaFixture::new("hour");
+        let source = fixture.write("reference.wav", FRAMES, 0);
+        let project_path = fixture.0.join("reference.rusty");
+        let mut imported = fixture.studio(true);
+        imported.import_audio(source.clone());
+        assert!(imported.error.is_none(), "{:?}", imported.error);
+        assert_eq!(imported.media_loader.decoder_calls(), 1);
+        imported.project_path = Some(project_path.clone());
+        imported.save_project(false);
+        imported.wait_for_save();
+        assert!(imported.error.is_none(), "{:?}", imported.error);
+        let before = imported.media_retained_bytes().unwrap();
+        let mut graph = imported.compiled_graph().unwrap();
+        let first = graph.render_frame(0);
+        assert!(first.left < 0.0 && first.right > 0.0);
+        let overview = imported.media[&source]
+            .waveform_peaks(0, FRAMES - 1, 433)
+            .unwrap();
+        let zoomed = imported.media[&source]
+            .waveform_peaks(FRAMES / 2, FRAMES / 2 + 2047, 128)
+            .unwrap();
+        assert!(overview.bucket_frames > zoomed.bucket_frames);
+        assert_eq!(zoomed.bucket_frames, 256);
+        assert!(zoomed.amplitude(FRAMES / 2, FRAMES / 2 + 2047) > 0.0);
+        let after = imported.media_retained_bytes().unwrap();
+        assert!(after < 50_000_000);
+        let source_id = imported.media[&source].asset.id().content_digest;
+        drop((graph, imported));
+        for budget in [DEFAULT_MEDIA_BUDGET_MB, 512] {
+            let mut reopened = fixture.studio(true);
+            reopened.settings.media_budget_mb = budget;
+            reopened.load_project_path(project_path.clone());
+            assert!(reopened.error.is_none(), "{:?}", reopened.error);
+            assert_eq!(reopened.media_loader.decoder_calls(), 0);
+            assert_eq!(reopened.compiled_graph().unwrap().render_frame(0), first);
+            assert_eq!(reopened.media[&source].frames(), FRAMES);
+            eprintln!(
+                "reopen_budget_mb={budget} decoder_calls=0 retained_pcm_bytes={}",
+                reopened.media_retained_bytes().unwrap()
+            );
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--nocapture", "--exact", "studio::media_budget_tests::sixty_minute_reference_reopens_and_matches_environment_fallback"])
+            .env(CHILD, &fixture.0)
+            .env(
+                "RUSTY_070_FIRST_FRAME",
+                format!("{:08x}{:08x}", first.left.to_bits(), first.right.to_bits()),
+            )
+            .env("RUSTIE_STREAMING", "0")
+            .env("XDG_CACHE_HOME", fixture.0.join("environment-cache"))
+            .output().unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        eprint!("{}", String::from_utf8_lossy(&result.stderr));
+        eprintln!(
+            "source_sha256={source_id:02x?} frames={FRAMES} import_pcm_bytes={before} compiled_pcm_bytes={after} overview_bucket_frames={} zoom_bucket_frames={}",
+            overview.bucket_frames, zoomed.bucket_frames
+        );
+    }
+}
