@@ -74,6 +74,8 @@ UI / control thread
 - PCM output through CPAL 0.18.2; enumerates native **ALSA**, **PulseAudio**, **JACK** hosts where present.
 - Driver validates 44.1, 48, 88.2 and 96 kHz requests. For ALSA and PulseAudio, Audio Settings offers a buffer preference from 32 to 2048 frames, saved in `~/.config/rustie/audio-buffer-frames`. When JACK is selected, Rusty follows the server's sample rate and period. The server must already be running.
 - JACK capture uses two named CPAL input ports, initially connected to the server's system capture pair when present. Choose **JACK capture (stereo)** in Devices, then select stereo or a single channel. A saved input from another backend needs to be changed explicitly. JACK connections can also be inspected and patched in the server's routing tools.
+- Audio Settings shows the selected driver and actual output. An explicit ALSA PCM selection is stored in app preferences and opens only that route. ALSA card IDs and PCM numbers keep a pinned device distinct from another card occupying the old numeric slot. A configured default may still refer to a changing route.
+- Rusty queries JACK connections through a short-lived control process. Isolating the probe keeps JACK2 client cleanup during shutdown separate from the live CPAL streams. A missing known connection stops the affected recording or playback and finalizes audio already queued. When the endpoints return, start a new take or press Play to restore the previous connections once. If a peer is gone for good, choose **Use JACK default connections** in Audio Settings. A JACK graph without system auto-connections can be patched manually. Rusty displays the first observed peers once they connect.
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
 - Linux real-time scheduling negotiation outside the callback, using existing scheduling permissions/RTKit fallback.
 
@@ -197,6 +199,10 @@ The VST3 worker flags dry or silent substitutions even when the reply is on time
 
 Stage 03c compiles enabled CLAP/VST3 inserts into that same Arrangement graph with fresh isolated worker processes. Before compilation the UI captures the running instances' current opaque state; each fresh worker restores the matching saved class/state. Unlike the callback, an offline bridge waits for each 128-frame response with a five-second deadline. Node latency remains the sum of every 512-frame bridge and plug-in-reported latency, so normal graph PDC aligns parallel audio and sidechain routes. The WAV writer renders and discards the longest latency path, then writes the song plus the longest summed finite track-to-group tail. CLAP tail length comes from `clap.tail`; VST3 uses its host report. Infinite tails, activation/state errors and any offline fallback fail the export and delete its partial file. The realtime callback keeps the lock-free behavior and release allocation guards it had before this stage.
 
+Launch 13 adds a streamed export pipeline. The default 32-bit float mix runs through the playback clamp. Stems and track prints use the offline unclamped path so individual channel files can retain headroom. Stem renders retain group, send and sidechain routes, then select which output feeds the master, so the top-level group/direct/return partition stays time-aligned. Each file is rendered with fresh worker state. With unity master gain, no master effects and no mix clipping, the undithered float stems sum to the mix.
+
+Bounce and freeze run an isolated gain-neutral track or group graph. Frozen Arrangement playback compiles a sample source for the saved WAV and uses the track's fader, pan and sends. Session compiles its normal devices. Float staging feeds Rubato resampling, BS.1770 loudness estimation, estimated true-peak measurement, optional TPDF dither and WAV/FLAC/LAME encoding off the audio callback. The export job decodes the final files for its measurement summary before publishing them.
+
 Offline Arrangement WAV export reads long clips from their checked disk
 backing through `render_offline_checked`. Each clip keeps two bounded PCM
 windows and one reader scratch block. The second window covers distant
@@ -286,7 +292,7 @@ Retrospective MIDI Capture also copies hardware events on the MIDI input thread 
 
 ## Stream health (maturity 4)
 
-- **Xruns.** `EngineTelemetry::health` (`daw-engine/src/health.rs`) counts cpal `Xrun` stream errors and callbacks that arrive more than 1.5 buffers + 2 ms after the previous one (one count per missed buffer). The status bar shows `XRUN n` (click to reset); the UI logs each new batch to stderr with the time, buffer size and rate.
+- **Xruns.** `XRUN` counts explicit playback backend reports. `INPUT XRUN` shows explicit capture reports during a take, on backends that supply them. `GAPS` counts inferred intervals above 1.5 buffers + 2 ms (one count per missed buffer). Click the playback counters to reset them. The diagnostic log records the two sources separately.
 - **Panic guard.** The callback body runs inside `catch_unwind`. After a panic the stream outputs silence, the flag is set, and the status bar shows RESTART AUDIO. The two known non-test panics on the audio path (`SoundFontInstrument` retirement push, live MIDI kind decode) were removed. The panic payload is leaked rather than freed on the audio thread; the default panic hook still formats its message on that thread.
 - **Device loss.** cpal `DeviceNotAvailable`, `HostUnavailable` and `StreamInvalidated` errors mark the device as lost. The UI stops playback at once (no 2 s stall), keeps any take recorded so far, and probes the device list every 2 s off the UI thread; when the device returns, the message clears (and the MIDI monitor stream reopens). Input loss during a take was already handled by the capture clock.
 - **Sample rate.** Play no longer runs `pactl`. A background probe reads the server rate every 2 s while stopped (PulseAudio backend), and the loading screen's reading seeds it. The stall watchdog still asks directly.
@@ -362,7 +368,7 @@ FILTER resonance and BITCRUSHER wet have graph-local linear ramps layered over i
 
 ### Stereo capture through an ALSA PCM
 
-With ALSA selected in Settings, an audio track's input menu includes **ALSA default PCM (stereo)**. Choose its stereo pair or one input channel. Both capture and playback request the project sample rate and the configured period. ALSA controls the negotiated hardware settings. Existing PulseAudio source selections keep their own identity.
+With ALSA selected in Settings, an audio track's input menu includes **ALSA default PCM (stereo)** and ALSA PCMs advertised by the system. Choose a stereo pair or one input channel. Both capture and playback request the project sample rate and the configured period. ALSA controls the negotiated hardware settings. Existing PulseAudio source selections keep their own identity.
 
 The ALSA default can itself forward to PulseAudio. For direct I/O, point the process's ALSA default PCM at the hardware, using a plug PCM for float-to-device sample conversion if needed. On the tested AIR, the plug's slave was the USB hardware PCM with S32_LE samples. A per-process ALSA_CONFIG_PATH lets the desktop keep its existing configuration. The physical PCM must be free. During a take, the Rusty process should hold both playback and capture descriptors under /dev/snd, with both PCM substreams showing RUNNING in /proc/asound.
 

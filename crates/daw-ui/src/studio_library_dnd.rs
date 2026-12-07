@@ -117,11 +117,15 @@ impl Studio {
             self.status = "Finish the take before changing devices".into();
             return;
         }
-        let kind = target.and_then(|id| self.project.tracks.iter().find(|t| t.id == id))
-            .map(|track| track.kind);
-        if target.is_some() && kind.is_none() {
+        let track = target.and_then(|id| self.project.tracks.iter().find(|track| track.id == id));
+        if target.is_some() && track.is_none() {
             return;
         }
+        if self.view == View::Arrangement && track.is_some_and(|track| track.frozen.is_some()) {
+            self.error = Some("Unfreeze the track before changing Arrangement media or devices".into());
+            return;
+        }
+        let kind = track.map(|track| track.kind);
         if !library_item_accepts(&item, kind) {
             self.status = match item {
                 LibraryItem::Instrument(_) | LibraryItem::Native(_) | LibraryItem::Device(..)

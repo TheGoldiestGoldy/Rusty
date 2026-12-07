@@ -526,6 +526,11 @@ impl Studio {
             return false;
         }
         let clip_id = clip.id;
+        if self.view == View::Arrangement && self.selected_arrangement_clips().any(|(track, clip)| {
+            track.frozen.is_some() && matches!(clip.kind, ClipKind::Midi(_))
+        }) {
+            return false;
+        }
         let arrow = if held(Key::ArrowLeft) || held(Key::ArrowDown) {
             -1
         } else if held(Key::ArrowRight) || held(Key::ArrowUp) {
