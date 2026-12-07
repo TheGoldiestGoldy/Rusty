@@ -3,6 +3,23 @@
 ## 5 December 2026 — Opt-in stereo PipeWire audio
 
 - The native PipeWire build offers stereo playback, monitoring and recording in Settings → Audio. If the native route fails to start, Rusty shows the active fallback and its reason.
+## 6 December 2026: Standalone JACK stereo capture (brief 030)
+
+- JACK playback and recording follow the running server's rate and period. Select JACK in Audio Settings and JACK capture in Devices. Restart playback to pick up a newly available server.
+
+## 6 December 2026: Media budget and cached waveforms (brief 070)
+
+- Settings > Audio stores the disk-streaming switch and the media budget. The live compiler streams the longest resident files when the budget is exceeded. Audio RAM shows shared PCM and prepared windows, and DISK shows read-ahead starvation.
+- Arrangement, Session and the clip editor read zoom-appropriate mip levels from the cached peak pyramid.
+
+## 6 December 2026: Session and recording disk streaming (brief 060)
+
+- Long Session slots launch, loop, switch and stop from the shared disk media cache. The existing quantization and gain ramps apply to resident and streamed slots.
+- Long takes start playback directly from the finalized WAV. The writer prepares hashes and waveform peaks during capture. Reopened projects use the usual media cache. A competing writer cannot overwrite an existing final WAV or claim another take’s partial file.
+
+## 5 December 2026: Arrangement disk streaming (brief 050)
+
+- Long Arrangement imports play from a session-rate disk cache with read-ahead for edited clips and loops. Set `RUSTIE_STREAMING=0` before launch to keep the resident playback path.
 
 ## 5 December 2026: Count-in and punch recording (launch 12 PR A)
 

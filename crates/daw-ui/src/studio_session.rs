@@ -103,7 +103,7 @@ impl Studio {
         if self.apply_error(decoded).is_none() {
             return;
         }
-        let seconds = self.media[&path].samples.len() as f64 / self.sample_rate as f64;
+        let seconds = self.media[&path].frames() as f64 / self.sample_rate as f64;
         let bpm = self
             .project
             .tempo_map
@@ -333,6 +333,8 @@ impl Studio {
             + if take.is_some() { 22.0 } else { 0.0 };
         let row_h = 65.0;
         let scene_ids = &self.project.session.as_ref().unwrap().scenes;
+        let tempo_map = &self.project.tempo_map;
+        let sample_rate = self.sample_rate;
         let scenes = scene_ids.len();
         let width = (scene_w + self.project.tracks.len() as f32 * track_w).max(420.0);
         let height = header_h + scenes as f32 * row_h + 66.0;
@@ -550,6 +552,20 @@ impl Studio {
                                 eg_glow_line(&painter, [Pos2::new(slot.left() + 6.0, y),
                                     Pos2::new(slot.left() + 6.0 + (slot.width() - 12.0) * progress, y)],
                                     2.0, EG_EMBER);
+                            }
+                            if let ClipKind::Audio(audio) = &clip.kind
+                                && let Some(media) = self.media.get(&audio.source)
+                            {
+                                let left = slot.left() + 6.0;
+                                let right = slot.right() - 47.0;
+                                let frames = tempo_map.sample_frame_at(clip.duration, sample_rate).unwrap_or(1).max(1);
+                                let frames_per_pixel = frames as f64 / f64::from((right - left).max(1.0));
+                                let baseline = slot.top() + 43.0;
+                                for (x, amp) in clip_waveform_columns(media, audio, left..right, left, frames_per_pixel, frames) {
+                                    let height = (amp * audio.gain).min(1.0) * 5.0;
+                                    painter.line_segment([Pos2::new(x, baseline - height), Pos2::new(x, baseline + height)],
+                                        Stroke::new(1.0_f32, tone));
+                                }
                             }
                             let clip_response = ui.interact(slot,
                                 egui::Id::new(("session_select", clip.id)), Sense::click())

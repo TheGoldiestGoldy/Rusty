@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
@@ -23,8 +24,12 @@ use daw_engine::{
     DrumRackInstrument, DrumRackShared, EngineCommand, GraphBuilder, LNF1_INSTRUMENT_BANK,
     Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamStore, NodeSpec, SamplerHandle,
     SamplerInstrument, SamplerShared, SoundFontBank, SoundFontHandle, SoundFontInstrument,
-    SoundFontTone, Source, StereoFrame, build_synth_with_tone, decode_to_source, driver::Backend,
-    effects::EffectRack, live_plugin::LivePluginControl, load_sound_font,
+    SoundFontTone, Source, StereoFrame, build_synth_with_tone, decode_to_source,
+    driver::Backend,
+    effects::EffectRack,
+    live_plugin::LivePluginControl,
+    load_sound_font,
+    media::{AudioAsset, FinalizedRecording, MediaLoader, MediaTransport, Peak},
     monitor::RecordingMonitor,
 };
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -50,8 +55,36 @@ type PluginScanResult = Result<Vec<PluginClass>, String>;
 
 #[derive(Clone)]
 struct PreparedAudio {
-    samples: Arc<[StereoFrame]>,
-    peaks: Vec<f32>,
+    asset: Arc<AudioAsset>,
+    peaks: Arc<[f32]>,
+    peak_windows: RefCell<Vec<CachedPeaks>>,
+    // Overlapping Session graphs retain the same PCM identity. Keeping only
+    // a weak handle also lets Arrangement release the full resident copy.
+    resident_pcm: RefCell<Option<Weak<[StereoFrame]>>>,
+}
+
+impl PreparedAudio {
+    fn frames(&self) -> u64 {
+        self.asset.frame_count()
+    }
+
+    /// Resident-only editing consumers can read from the validated asset
+    /// without pinning a full copy in the Arrangement cache.
+    fn resident_frames(&self) -> Result<Arc<[StereoFrame]>, String> {
+        match self.asset.as_ref() {
+            AudioAsset::Resident(asset) => Ok(Arc::clone(&asset.frames)),
+            AudioAsset::Streamed(asset) => {
+                if let Some(frames) = self.resident_pcm.borrow().as_ref().and_then(Weak::upgrade) {
+                    return Ok(frames);
+                }
+                let frames = asset
+                    .read_resident_frames()
+                    .map_err(|error| error.to_string())?;
+                self.resident_pcm.replace(Some(Arc::downgrade(&frames)));
+                Ok(frames)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,6 +194,8 @@ pub struct Studio {
     last_autosave: Instant,
     autosave_job: Option<AutosaveJob>,
     media: HashMap<PathBuf, PreparedAudio>,
+    media_loader: MediaLoader,
+    media_transport: Option<(u32, MediaTransport)>,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
@@ -664,6 +699,8 @@ impl Studio {
             autosave_job: None,
             project,
             media: HashMap::new(),
+            media_loader: Self::new_media_loader(settings.media_streaming),
+            media_transport: None,
             media_other_rate: None,
             driver: None,
             parked_driver: None,
@@ -916,34 +953,86 @@ impl Studio {
         }
     }
 
-    /// Decode one audio file at `sample_rate` and compute its overview
-    /// peaks. Pure, so the loading window can run it off the UI thread.
-    fn prepare_audio_file(path: &Path, sample_rate: u32) -> Result<PreparedAudio, String> {
-        let source = decode_to_source(path, sample_rate, 0)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let Source::Samples { frames, .. } = source else {
-            return Err("Audio decoder did not return sample data".into());
+    fn new_media_loader(streaming: bool) -> MediaLoader {
+        MediaLoader::for_session(streaming)
+            .unwrap_or_else(|_| MediaLoader::new(PathBuf::new(), false))
+    }
+
+    /// Classify and prepare one source and its overview off the audio thread.
+    fn prepare_audio_file(
+        loader: &mut MediaLoader,
+        path: &Path,
+        sample_rate: u32,
+    ) -> Result<PreparedAudio, String> {
+        let asset = loader
+            .load(path, sample_rate)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Self::prepare_audio_asset(asset))
+    }
+
+    fn prepare_audio_asset(asset: Arc<AudioAsset>) -> PreparedAudio {
+        let peaks = match asset.as_ref() {
+            AudioAsset::Resident(asset) => {
+                let step = (asset.frames.len() / 1200).max(1);
+                asset
+                    .frames
+                    .chunks(step)
+                    .map(|block| {
+                        block.iter().fold(0.0_f32, |peak, frame| {
+                            peak.max(frame.left.abs()).max(frame.right.abs())
+                        })
+                    })
+                    .collect()
+            }
+            AudioAsset::Streamed(_) => Arc::from([]),
         };
-        let step = (frames.len() / 1200).max(1);
-        let peaks = frames
-            .chunks(step)
-            .map(|block| {
-                block
-                    .iter()
-                    .fold(0.0_f32, |peak, f| peak.max(f.left.abs()).max(f.right.abs()))
-            })
-            .collect();
-        Ok(PreparedAudio {
-            samples: frames,
+        PreparedAudio {
+            asset,
             peaks,
-        })
+            peak_windows: RefCell::default(),
+            resident_pcm: RefCell::default(),
+        }
     }
 
     fn decode_cached(&mut self, path: &Path) -> Result<(), String> {
         if self.media.contains_key(path) {
             return Ok(());
         }
-        let prepared = Self::prepare_audio_file(path, self.sample_rate)?;
+        let prepared = Self::prepare_audio_file(&mut self.media_loader, path, self.sample_rate)?;
+        let prepared = self
+            .media
+            .values()
+            .find(|other| {
+                other.asset.id() == prepared.asset.id()
+                    && matches!(other.asset.as_ref(), AudioAsset::Streamed(_))
+            })
+            .cloned()
+            .unwrap_or(prepared);
+        self.media.insert(path.to_path_buf(), prepared);
+        Ok(())
+    }
+
+    /// Prepare a freshly finalized take before adding its clip. Reopen the
+    /// path even if it already has a cache entry, and verify the writer's
+    /// frame count before publishing the replacement asset to the project.
+    fn prepare_recorded_take(
+        &mut self,
+        path: &Path,
+        take: FinalizedRecording,
+    ) -> Result<(), String> {
+        let frames = take.frames();
+        let asset = self
+            .media_loader
+            .load_recording(path, self.sample_rate, take)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let prepared = Self::prepare_audio_asset(asset);
+        if prepared.frames() != frames {
+            return Err(format!(
+                "Finalized take has {} frames, expected {frames}: {}",
+                prepared.frames(),
+                path.display()
+            ));
+        }
         self.media.insert(path.to_path_buf(), prepared);
         Ok(())
     }
@@ -982,7 +1071,7 @@ impl Studio {
         let Some(cached) = self.media.get(&path) else {
             return;
         };
-        let duration_seconds = cached.samples.len() as f64 / self.sample_rate as f64;
+        let duration_seconds = cached.frames() as f64 / self.sample_rate as f64;
         let ticks = (duration_seconds
             * self
                 .project
@@ -1286,6 +1375,40 @@ impl Studio {
         self.project.ensure_insert_uids();
         self.project.keep_returns_last();
         self.project.validate_input_taps().map_err(str::to_owned)?;
+        let session = self.view == View::Session;
+        let paths = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| t.playback_clips(session))
+            .filter_map(|c| match &c.kind {
+                ClipKind::Audio(audio) => Some(audio.source.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let stream_live = plugin_mode == PluginGraphMode::Realtime;
+        let stream_offline = plugin_mode == PluginGraphMode::Offline && !session;
+        let mut resident_pcm = HashMap::new();
+        for path in paths {
+            self.decode_cached(&path)?;
+            if !stream_live && !stream_offline {
+                let prepared = &self.media[&path];
+                if matches!(prepared.asset.as_ref(), AudioAsset::Streamed(_))
+                    && let std::collections::hash_map::Entry::Vacant(entry) =
+                        resident_pcm.entry(path)
+                {
+                    entry.insert(prepared.resident_frames()?);
+                }
+            }
+        }
+        if self.visible_clip_count() > self.visible_clip_limit() {
+            return Err("Too many clips".into());
+        }
+        let mut live_media = if stream_live {
+            self.prepare_live_media(session)?
+        } else {
+            PreparedLiveMedia::default()
+        };
         if enable_live {
             self.prune_effect_params();
             self.prune_instrument_handles();
@@ -1314,7 +1437,6 @@ impl Studio {
         if enable_live {
             self.soundfont_handles.clear();
         }
-        let session = self.view == View::Session;
         let clock = if session {
             Some(Arc::new(daw_engine::session::SessionClock::new(
                 &self.project.tempo_map,
@@ -1325,22 +1447,6 @@ impl Studio {
         };
         if enable_live {
             self.session_meters.clear();
-        }
-        let paths = self
-            .project
-            .tracks
-            .iter()
-            .flat_map(|t| t.playback_clips(session))
-            .filter_map(|c| match &c.kind {
-                ClipKind::Audio(audio) => Some(audio.source.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for path in paths {
-            self.decode_cached(&path)?;
-        }
-        if self.visible_clip_count() > self.visible_clip_limit() {
-            return Err("Too many clips".into());
         }
         let mut builder = GraphBuilder::new(self.sample_rate);
         let bpm = self
@@ -1818,38 +1924,39 @@ impl Studio {
                                     audio.source.display()
                                 ));
                             };
-                            let start_frame = self
-                                .project
-                                .tempo_map
-                                .sample_frame_at(clip.start, self.sample_rate)
-                                .map_err(|e| e.to_string())?
-                                .saturating_add_signed(audio_placement_offset_frames(
-                                    audio,
-                                    self.sample_rate,
-                                ));
-                            lane.push(daw_engine::LaneClip {
-                                frames: Arc::clone(&prepared.samples),
-                                start_frame,
-                                // Convert the absolute clip end, not a duration
-                                // measured from song zero. Rounding at a nonzero
-                                // start otherwise introduces one-frame seams.
-                                end_frame: self.tick_to_frame(
-                                    clip.start.ticks().saturating_add(clip.duration.ticks()),
+                            let placement = self.arrangement_audio_placement(clip, audio)?;
+                            let clip = match prepared.asset.as_ref() {
+                                AudioAsset::Resident(asset) => {
+                                    daw_engine::LaneClipSource::Resident(
+                                        placement.resident(Arc::clone(&asset.frames)),
+                                    )
+                                }
+                                AudioAsset::Streamed(_) if stream_live => {
+                                    let voice = live_media
+                                        .arrangement
+                                        .remove(&clip.id)
+                                        .ok_or("Missing prepared Arrangement voice")?;
+                                    daw_engine::LaneClipSource::Streamed(Box::new(voice))
+                                }
+                                AudioAsset::Streamed(asset) if stream_offline => {
+                                    let source = daw_engine::OfflineLaneClip::new(
+                                        placement,
+                                        asset,
+                                        audio.source.clone(),
+                                    )
+                                    .map_err(|error| {
+                                        format!("{}: {error}", audio.source.display())
+                                    })?;
+                                    daw_engine::LaneClipSource::Offline(Box::new(source))
+                                }
+                                AudioAsset::Streamed(_) => daw_engine::LaneClipSource::Resident(
+                                    placement.resident(Arc::clone(&resident_pcm[&audio.source])),
                                 ),
-                                source_offset_frames: audio.source_offset_frames,
-                                gain: audio.gain,
-                                fade_in_frames: audio.fade_in_ms as u64 * self.sample_rate as u64
-                                    / 1000,
-                                fade_out_frames: audio.fade_out_ms as u64 * self.sample_rate as u64
-                                    / 1000,
-                                play: daw_engine::ClipPlayback::new(
-                                    audio.reversed,
-                                    audio.playback_rate(),
-                                ),
-                            });
+                            };
+                            lane.push(clip);
                         }
                         let id = Self::track_audio_node(track.id)?;
-                        let mut spec = NodeSpec::audio(id, Source::clip_lane(lane));
+                        let mut spec = NodeSpec::audio(id, Source::prepared_clip_lane(lane));
                         if post_fader_bus.is_none() {
                             spec.gain = self.project.source_gain(track);
                             spec.pan = track.pan;
@@ -1884,26 +1991,35 @@ impl Studio {
                         let Some(prepared) = self.media.get(&audio.source) else {
                             return Err(format!("Audio not cached: {}", audio.source.display()));
                         };
-                        let loop_frames = self.tick_to_frame(clip.duration.ticks()).max(1);
-                        let source = Source::LoopedSamples {
-                            source_offset_frames: audio.source_offset_frames,
-                            gain: audio.gain,
-                            fade_in_frames: (audio.fade_in_ms as u64 * self.sample_rate as u64
-                                / 1000)
-                                .max(32.min(loop_frames / 2)),
-                            fade_out_frames: (audio.fade_out_ms as u64 * self.sample_rate as u64
-                                / 1000)
-                                .max(32.min(loop_frames / 2)),
-                            frames: Arc::clone(&prepared.samples),
-                            start_frame: self.playhead_frame,
-                            loop_frames,
-                            play: daw_engine::ClipPlayback::new(
-                                audio.reversed,
-                                audio.playback_rate(),
+                        let placement = self.session_audio_placement(clip, audio);
+                        let loop_frames = placement
+                            .end_frame
+                            .saturating_sub(placement.start_frame)
+                            .max(1);
+                        let voice = match prepared.asset.as_ref() {
+                            AudioAsset::Streamed(_) if stream_live => live_media
+                                .session
+                                .remove(&clip.id)
+                                .ok_or("Missing prepared Session voice")?,
+                            asset => daw_engine::session::SessionVoice::new(clip).with_audio(
+                                Source::LoopedSamples {
+                                    frames: match asset {
+                                        AudioAsset::Resident(asset) => Arc::clone(&asset.frames),
+                                        AudioAsset::Streamed(_) => {
+                                            Arc::clone(&resident_pcm[&audio.source])
+                                        }
+                                    },
+                                    start_frame: placement.start_frame,
+                                    loop_frames,
+                                    source_offset_frames: placement.source_offset_frames,
+                                    gain: placement.gain,
+                                    fade_in_frames: placement.fade_in_frames,
+                                    fade_out_frames: placement.fade_out_frames,
+                                    play: placement.play,
+                                },
                             ),
                         };
-                        voices
-                            .push(daw_engine::session::SessionVoice::new(clip).with_audio(source));
+                        voices.push(voice);
                     }
                     let id = Self::track_audio_node(track.id)?;
                     let mut spec = NodeSpec::audio(id, Source::Silence);
@@ -2070,6 +2186,12 @@ impl Studio {
             self.live_routes = live_routes;
         } else {
             self.offline_routes = live_routes;
+        }
+        if stream_live
+            && self.media_loader.streaming_enabled()
+            && let Some((_, transport)) = &self.media_transport
+        {
+            graph.set_media_underruns(transport.underrun_counter());
         }
         Ok(graph)
     }
@@ -2705,7 +2827,7 @@ impl Studio {
         let mut media = HashMap::new();
         let mut missing = Vec::new();
         for source in Self::project_audio_sources(&project) {
-            match Self::prepare_audio_file(&source, self.sample_rate) {
+            match Self::prepare_audio_file(&mut self.media_loader, &source, self.sample_rate) {
                 Ok(prepared) => {
                     media.insert(source, prepared);
                 }
@@ -2785,6 +2907,7 @@ impl Studio {
         self.planned_live_adoptions.clear();
         self.media = media;
         self.media_other_rate = None;
+        self.media_transport = None;
         self.session_active.clear();
         self.session_meters.clear();
         self.piano_selected = None;
@@ -3623,6 +3746,8 @@ include!("studio_channel.rs");
 include!("studio_stress_tests.rs");
 include!("studio_channel_clipboard.rs");
 include!("studio_settings.rs");
+include!("studio_media.rs");
+include!("studio_media_tests.rs");
 include!("studio_tap_tempo.rs");
 include!("studio_steps.rs");
 include!("studio_sends.rs");
@@ -3686,3 +3811,5 @@ mod sample_rate_selection_tests {
         );
     }
 }
+
+include!("studio_streaming_tests.rs");

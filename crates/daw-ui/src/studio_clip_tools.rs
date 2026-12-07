@@ -321,7 +321,7 @@ impl Studio {
                 }
                 let (audio, start, duration) = (audio.clone(), found.start.ticks(), found.duration.ticks());
                 self.decode_cached(&audio.source)?;
-                let source_len = self.media.get(&audio.source).map_or(0, |m| m.samples.len() as u64);
+                let source_len = self.media.get(&audio.source).map_or(0, |m| m.frames());
                 let rate = audio.playback_rate();
                 let length_frames = self.tick_to_frame(start + duration)
                     .saturating_sub(self.tick_to_frame(start));
@@ -340,7 +340,7 @@ impl Studio {
             }
             SliceTarget::Sample(path) => {
                 self.decode_cached(path)?;
-                let len = self.media.get(path).map_or(0, |m| m.samples.len() as u64);
+                let len = self.media.get(path).map_or(0, |m| m.frames());
                 let bar = self.bar_ticks().max(1);
                 let start = self.tick_at_frame(self.playhead_frame) / bar * bar;
                 let start_frame = self.tick_to_frame(start);
@@ -373,8 +373,8 @@ impl Studio {
         if to <= from {
             return Err("There is no audio in this clip to slice".into());
         }
-        let samples = self.media.get(&source.path).map(|m| Arc::clone(&m.samples))
-            .ok_or("The audio is not decoded yet")?;
+        let samples = self.media.get(&source.path)
+            .ok_or("The audio is not decoded yet")?.resident_frames()?;
         let step_frames = |beats: f64| {
             let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO).map_or(120.0, |t| t.bpm());
             60.0 / bpm * f64::from(self.sample_rate) * beats * source.rate

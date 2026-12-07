@@ -167,7 +167,7 @@ fn render_mix_to_wav_compensated(
     let mut skipped = 0_u64;
     let mut written = 0_u64;
     let mut peak = 0.0_f32;
-    let render = daw_engine::render_offline(graph, render_frames, &metronome_off, |chunk| {
+    let render = daw_engine::render_offline_checked(graph, render_frames, &metronome_off, |chunk| {
         let chunk_frames = (chunk.len() / 2) as u64;
         let skip = latency_frames.saturating_sub(skipped).min(chunk_frames);
         skipped += skip;
@@ -185,7 +185,7 @@ fn render_mix_to_wav_compensated(
         Ok::<(), String>(())
     });
     let workers = finish_offline_plugins(runtimes);
-    render?;
+    render.map_err(|error| error.to_string())?;
     workers?;
     if written != output_frames {
         return Err(format!(

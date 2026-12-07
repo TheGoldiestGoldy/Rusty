@@ -78,7 +78,7 @@ fn input_menu_entries(devices: &[CaptureSource]) -> Vec<(String, InputChoice)> {
             entries.push((
                 format!("{name} · {}", input_channel_short(channels)),
                 InputChoice::Source {
-                    id: source.id.id().to_owned(),
+                    id: source.saved_id().to_owned(),
                     label: source.label.clone(),
                     channels,
                 },

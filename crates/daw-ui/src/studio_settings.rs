@@ -12,10 +12,12 @@ const SETTINGS_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
 const AUDIO_DRIVER_CHOICES: [(Backend, &str, &str); 3] = [
     (Backend::Alsa, "ALSA", "Talks to the sound card directly. Lowest delay, but the card must be free."),
     (Backend::PulseAudio, "PULSEAUDIO", "Plays through the desktop sound server. Works alongside other apps."),
-    (Backend::Jack, "PIPEWIRE-JACK", "Plays through JACK or PipeWire-JACK. The server sets the rate and buffer."),
+    (Backend::Jack, "JACK", "Plays through standalone JACK or PipeWire-JACK. The server sets the rate and buffer."),
 ];
 /// Autosave counts offered in Settings > GENERAL.
 const AUTOSAVE_KEEP_CHOICES: [usize; 4] = [3, 5, 10, 20];
+const MEDIA_BUDGET_MB: [usize; 5] = [256, 512, 1024, 2048, 4096];
+const DEFAULT_MEDIA_BUDGET_MB: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SettingsSection {
@@ -96,6 +98,8 @@ struct AppSettings {
     config_dir: Option<PathBuf>,
     /// None = AUTO: follow the sound server.
     preferred_sample_rate: Option<u32>,
+    media_streaming: bool,
+    media_budget_mb: usize,
     autosave_keep: usize,
     /// Plug-in folders the user added, scanned after the standard ones.
     plugin_folders: Vec<PathBuf>,
@@ -114,6 +118,8 @@ impl Default for AppSettings {
             section: SettingsSection::default(),
             config_dir: None,
             preferred_sample_rate: None,
+            media_streaming: true,
+            media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
             autosave_keep: AUTOSAVE_KEEP_DEFAULT,
             plugin_folders: Vec::new(),
             library_side: LibrarySide::default(),
@@ -169,6 +175,11 @@ impl AppSettings {
         let preferred_sample_rate = read_pref(dir, "sample-rate")
             .and_then(|text| text.trim().parse().ok())
             .filter(|rate| SETTINGS_SAMPLE_RATES.contains(rate));
+        let media_streaming = read_pref(dir, "media-streaming").as_deref().map(str::trim) != Some("0");
+        let media_budget_mb = read_pref(dir, "media-budget-mb")
+            .and_then(|text| text.trim().parse().ok())
+            .filter(|mb| MEDIA_BUDGET_MB.contains(mb))
+            .unwrap_or(DEFAULT_MEDIA_BUDGET_MB);
         let autosave_keep = read_pref(dir, "autosave-keep")
             .and_then(|text| text.trim().parse().ok())
             .filter(|keep| AUTOSAVE_KEEP_CHOICES.contains(keep))
@@ -183,11 +194,15 @@ impl AppSettings {
             })
             .unwrap_or_default();
         let library_side = load_library_side(dir);
-        Self { config_dir, preferred_sample_rate, autosave_keep, plugin_folders, library_side, ..Self::default() }
+        Self { config_dir, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
         write_pref(self.config_dir.as_deref(), name, contents)
+    }
+
+    fn media_budget_bytes(&self) -> usize {
+        self.media_budget_mb * 1024 * 1024
     }
 }
 
@@ -265,6 +280,9 @@ impl Studio {
             self.error = Some("Finish the take before changing the audio driver".into());
             return;
         }
+        self.capture_devices = None;
+        self.capture_refresh = None;
+        self.input_probes.clear();
         self.backend = backend;
         if let Err(error) = self.settings.save("audio-backend", backend_key(backend)) {
             self.error = Some(format!("Could not save the audio driver: {error}"));
@@ -618,6 +636,8 @@ impl Studio {
                 })
                 .response
                 .help("BUFFER SIZE", "Smaller buffers lower the delay between playing and hearing, but need more CPU. If the XRUN counter climbs, pick a larger size. JACK and PipeWire-JACK use the server's size.");
+        let (buffer, restart) = ui.horizontal(|ui| {
+            let buffer = self.audio_buffer_picker(ui, "settings_buffer_frames", &mut frames);
             let restart = eg_key(ui, "settings-restart-audio", Vec2::new(132.0, 28.0), "RESTART AUDIO",
                 self.audio_health.engine_failed, EgKeyStyle::Toggle)
                 .help("RESTART AUDIO", "Close and reopen the audio device. Your project is unchanged.");
@@ -641,6 +661,8 @@ impl Studio {
         eg_scanlines(&painter, rect);
         response.help("STREAM STATUS", "What the audio device runs at now: driver, rate, buffer, output delay and dropouts (XRUN). Amber means the device runs at another rate than you chose.");
         self.settings_anchor(ui, "Stream status", rect);
+        ui.add_space(8.0);
+        self.settings_media(ui);
     }
 
     fn settings_devices(&mut self, ui: &mut egui::Ui) {
@@ -959,8 +981,7 @@ mod settings_tests {
         studio.backend = Backend::Alsa;
         assert!(studio.follows_stream_rate());
         studio.backend = Backend::Jack;
-        assert!(!studio.follows_stream_rate());
-        assert_eq!(studio.play_sample_rate(), 44_100, "JACK sets the rate");
+        assert!(studio.follows_stream_rate(), "JACK sets its own rate");
         studio.backend = Backend::PulseAudio;
         studio.set_preferred_sample_rate(None);
         assert_eq!(studio.play_sample_rate(), 44_100, "AUTO falls back to the server rate");

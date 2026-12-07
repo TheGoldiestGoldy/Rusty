@@ -87,6 +87,11 @@ impl Studio {
     /// reading; only falls back to asking the server directly when nothing
     /// has been probed yet. JACK always runs at the server's rate.
     fn play_sample_rate(&mut self) -> u32 {
+        if self.backend == Backend::Jack
+            && let Some(rate) = daw_engine::driver::jack_sample_rate()
+        {
+            return rate;
+        }
         if self.backend != Backend::Jack
             && let Some(rate) = self.settings.preferred_sample_rate
         {
@@ -103,12 +108,13 @@ impl Studio {
     }
 
     /// True when each new stream picks its rate through `play_sample_rate`:
-    /// PulseAudio follows the server, and ALSA follows a fixed rate chosen in
-    /// Settings. JACK and ALSA on AUTO keep the current rate.
+    /// PulseAudio and JACK follow their server. ALSA follows a fixed rate
+    /// chosen in Settings, or keeps the current rate on AUTO.
     fn follows_stream_rate(&self) -> bool {
         match self.backend {
             Backend::PulseAudio | Backend::PipeWire => true,
             Backend::Jack => false,
+            Backend::PulseAudio | Backend::Jack => true,
             _ => self.settings.preferred_sample_rate.is_some(),
         }
     }
@@ -125,6 +131,7 @@ impl Studio {
             self.error = Some("Finish the take before changing the buffer size".into());
             return;
         }
+        self.input_probes.clear();
         self.buffer_frames = frames;
         #[cfg(feature = "native-pipewire")]
         { self.pipewire.fixed_quantum = true; }
@@ -171,6 +178,9 @@ impl Studio {
                 })
                 .response
                 .help("BUFFER SIZE", "Smaller buffers lower the delay between playing and hearing, but need more CPU. If the XRUN counter climbs, pick a larger size. JACK and PipeWire-JACK use the server's size.");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("BUFFER").size(10.0).color(STUDIO_DIM));
+            self.audio_buffer_picker(ui, "audio_buffer_frames", &mut frames);
         });
         if let Some(driver) = &self.driver {
             let info = driver.info();
@@ -180,6 +190,22 @@ impl Studio {
                 .size(10.0).color(STUDIO_DIM));
         }
         if selected { self.set_buffer_frames(frames); }
+    }
+
+    fn audio_buffer_picker(&self, ui: &mut egui::Ui, id: &str, frames: &mut u32) -> egui::Response {
+        let rate = self.sample_rate;
+        let jack = self.backend == Backend::Jack;
+        let label = if jack { "Server controlled".into() } else {
+            format!("{frames} · {:.1} ms", buffer_latency_ms(*frames, rate))
+        };
+        ui.add_enabled_ui(!jack, |ui| {
+            egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| {
+                for size in AUDIO_BUFFER_SIZES {
+                    ui.selectable_value(frames, size,
+                        format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
+                }
+            }).response
+        }).inner.help("BUFFER SIZE", "Smaller buffers lower delay but need more CPU. JACK and PipeWire-JACK use the server's period.")
     }
 
     /// Read the stream's health counters once per frame.
@@ -349,6 +375,12 @@ impl Studio {
             telemetry.health.reset_xruns();
             self.audio_health.logged_xruns = 0;
         }
+        let disk = telemetry.stream_underruns.load(Ordering::Relaxed);
+        if self.media_loader.streaming_enabled() {
+            ui.label(egui::RichText::new(format!("DISK {disk}")).small()
+                .color(if disk == 0 { STUDIO_DIM } else { EG_AMBER }))
+                .help("DISK UNDERRUNS", "Times a streamed clip ran out of read-ahead audio. The counter belongs to this project's media reader.");
+        }
         let dropped = dropped_commands(&telemetry);
         if dropped > 0 {
             ui.add(egui::Label::new(egui::RichText::new(format!("DROPPED {dropped}")).small()
@@ -413,15 +445,26 @@ mod audio_health_tests {
     fn switching_back_to_a_previous_rate_reuses_its_decoded_media() {
         let mut studio = Studio::with_sample_rate(48_000);
         let path = PathBuf::from("/take.wav");
-        let prepared = |len: usize| PreparedAudio { samples: vec![StereoFrame::default(); len].into(), peaks: Vec::new() };
-        studio.media.insert(path.clone(), prepared(48));
+        let prepared = |rate: u32| PreparedAudio {
+            asset: Arc::new(AudioAsset::Resident(Arc::new(daw_engine::media::ResidentAsset {
+                id: daw_engine::media::AssetId {
+                    content_digest: [0; 32],
+                    sample_rate: std::num::NonZeroU32::new(rate).unwrap(),
+                },
+                frames: vec![StereoFrame::default(); (rate / 1000) as usize].into(),
+            }))),
+            peaks: Arc::from([]),
+            peak_windows: RefCell::default(),
+            resident_pcm: RefCell::default(),
+        };
+        studio.media.insert(path.clone(), prepared(48_000));
         studio.switch_sample_rate(44_100);
         assert!(studio.media.is_empty(), "44.1 kHz media is decoded fresh");
-        studio.media.insert(path.clone(), prepared(44));
+        studio.media.insert(path.clone(), prepared(44_100));
         studio.switch_sample_rate(48_000);
-        assert_eq!(studio.media[&path].samples.len(), 48, "48 kHz media came back without decoding");
+        assert_eq!(studio.media[&path].frames(), 48, "48 kHz media came back without decoding");
         studio.switch_sample_rate(44_100);
-        assert_eq!(studio.media[&path].samples.len(), 44);
+        assert_eq!(studio.media[&path].frames(), 44);
     }
 
     #[test]
