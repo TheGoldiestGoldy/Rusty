@@ -917,12 +917,19 @@ impl RenderEngine {
         // The new graph rendered this frame first; sources it took over
         // lend their frames to the old one.
         let previous = render_old(old, &self.graph);
-        let previous = if self.playing || self.monitoring { old.align_hardware_master(previous) } else { previous };
+        let previous = if self.playing || self.monitoring {
+            old.align_hardware_master(previous)
+        } else {
+            previous
+        };
         let t = self.fade_left as f32 / LIVE_SWAP_FADE_FRAMES as f32;
         if self.aux_pairs > 0 && (self.playing || self.monitoring) {
             let mut previous_aux = [StereoFrame::ZERO; crate::graph::MAX_OUTPUT_PAIRS];
             old.auxiliary_frame(&mut previous_aux[..self.aux_pairs]);
-            for (current, old) in self.aux_frame[..self.aux_pairs].iter_mut().zip(previous_aux) {
+            for (current, old) in self.aux_frame[..self.aux_pairs]
+                .iter_mut()
+                .zip(previous_aux)
+            {
                 current.left = old.left + (current.left - old.left) * (1.0 - t);
                 current.right = old.right + (current.right - old.right) * (1.0 - t);
             }
@@ -1314,9 +1321,10 @@ impl RenderEngine {
     fn next_stereo_frame(&mut self) -> StereoFrame {
         self.dispatch_due();
         self.advance_gain_ramps();
-        self.aux_pairs = self.graph.aux_output_pairs().max(
-            self.fading.as_ref().map_or(0, |old| old.aux_output_pairs())
-        );
+        self.aux_pairs = self
+            .graph
+            .aux_output_pairs()
+            .max(self.fading.as_ref().map_or(0, |old| old.aux_output_pairs()));
         self.aux_frame[..self.aux_pairs].fill(StereoFrame::ZERO);
         let sample = if self.playing {
             let frame = self.project_frame;
@@ -1326,7 +1334,8 @@ impl RenderEngine {
                 capture.frame(&self.graph, frame, rendered);
             }
             let result = self.graph.align_hardware_master(rendered);
-            self.graph.auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
+            self.graph
+                .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
             let result = self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, true, new.source_frames())
             });
@@ -1344,7 +1353,8 @@ impl RenderEngine {
             let frame = self.project_frame;
             let result = self.graph.render_midi_frame(frame);
             let result = self.graph.align_hardware_master(result);
-            self.graph.auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
+            self.graph
+                .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
             self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, false, new.source_frames())
             })
@@ -1597,6 +1607,26 @@ impl RenderEngine {
     /// [`Self::process_interleaved`] for a callback that started at
     /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
     pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
+        self.process_interleaved_impl(data, channels, now_ns, true);
+    }
+
+    /// Offline-only [`Self::process_interleaved`]: the same block path, but
+    /// levels above unity pass through instead of clamping to ±1.0, because
+    /// an internal render (bounce, freeze, stems) is processed again by its
+    /// channel's fader afterwards. Non-finite samples still drop to silence.
+    /// Playback and mixdown export never use this path; they keep the clamp
+    /// so export stays identical to what the listener hears.
+    pub fn process_interleaved_unclamped(&mut self, data: &mut [f32], channels: usize) {
+        self.process_interleaved_impl(data, channels, live_clock_ns(), false);
+    }
+
+    fn process_interleaved_impl(
+        &mut self,
+        data: &mut [f32],
+        channels: usize,
+        now_ns: u64,
+        clamp: bool,
+    ) {
         if channels == 0 {
             data.fill(0.0);
             return;
@@ -1620,6 +1650,16 @@ impl RenderEngine {
         self.drain_live_midi(frames as u64);
         let mut peak_left = 0.0_f32;
         let mut peak_right = 0.0_f32;
+        // Unclamped offline renders retain headroom but discard non-finite samples.
+        let shaped = |sample: f32| {
+            if clamp {
+                sanitize(sample)
+            } else if sample.is_finite() {
+                sample
+            } else {
+                0.0
+            }
+        };
         let mut chunks = data.chunks_exact_mut(channels);
         let total = chunks.len();
         let mut done = 0;
@@ -1630,13 +1670,15 @@ impl RenderEngine {
             let rendering = self.playing || self.monitoring;
             for (offset, (sample, frame)) in self.block[..len].iter().zip(&mut chunks).enumerate() {
                 let (left, right) = if channels == 1 && master == 0 {
-                    frame[0] = sanitize((sample.left + sample.right) * 0.5);
+                    frame[0] = shaped((sample.left + sample.right) * 0.5);
                     (frame[0], frame[0])
-                } else if master == 0 && self.graph.aux_output_nodes().is_empty()
-                    && (len != 1 || self.aux_pairs == 0) && channels >= 2
+                } else if master == 0
+                    && self.graph.aux_output_nodes().is_empty()
+                    && (len != 1 || self.aux_pairs == 0)
+                    && channels >= 2
                 {
-                    frame[0] = sanitize(sample.left);
-                    frame[1] = sanitize(sample.right);
+                    frame[0] = shaped(sample.left);
+                    frame[1] = shaped(sample.right);
                     frame[2..].fill(0.0);
                     (frame[0], frame[1])
                 } else {
@@ -1651,10 +1693,16 @@ impl RenderEngine {
                         }
                     } else if rendering {
                         for &(pair, node) in self.graph.aux_output_nodes() {
-                            put_stereo_pair(frame, pair * 2, self.graph.capture_block(node, len)[offset]);
+                            put_stereo_pair(
+                                frame,
+                                pair * 2,
+                                self.graph.capture_block(node, len)[offset],
+                            );
                         }
                     }
-                    for channel in frame.iter_mut() { *channel = sanitize(*channel); }
+                    for channel in frame.iter_mut() {
+                        *channel = shaped(*channel);
+                    }
                     if frame.get(master..master + 2).is_some() {
                         (sanitize(sample.left), sanitize(sample.right))
                     } else {

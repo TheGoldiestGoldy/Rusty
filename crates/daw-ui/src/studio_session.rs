@@ -95,6 +95,9 @@ impl Studio {
     }
 
     fn import_audio_cell(&mut self, track_id: u64, scene: Option<u64>, path: PathBuf) {
+        if scene.is_none() && !self.arrangement_tracks_editable([track_id]) {
+            return;
+        }
         if self.visible_clip_count() >= self.visible_clip_limit() {
             self.error = Some(format!("Clip limit reached ({})", self.visible_clip_limit()));
             return;

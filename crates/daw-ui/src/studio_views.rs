@@ -517,8 +517,8 @@ impl Studio {
                         if ui.button("Recover this project's autosave…")
                             .help("RECOVER", "Open the latest autosave, then use Save As.")
                             .clicked() { action = Some("recover"); ui.close(); }
-                        if ui.button("Export Arrangement to WAV…")
-                            .help("EXPORT", "Exports Arrangement clips and built-in effects. Live plug-ins must be bypassed or printed to audio first.").clicked() {
+                        if ui.button("Export…")
+                            .help("EXPORT", "Render the Arrangement mix, tracks, stems or MIDI.").clicked() {
                             action = Some("export"); ui.close();
                         }
                         ui.separator();
@@ -682,7 +682,7 @@ impl Studio {
             Some("duplicate_clip") => self.duplicate_selected_clip(),
             Some("split_clip") => self.split_selected_clip(),
             Some("delete_clip") => self.delete_selected_clip(),
-            Some("export") => self.start_mix_export(),
+            Some("export") => self.open_arrangement_export(),
             Some("group") => self.apply_track_action(TrackAction::NewGroup(None)),
             _ => {}
         }
@@ -1208,7 +1208,7 @@ impl Studio {
                             }
                         }
                     }
-                    let color = eg_track_color(track.kind, track_idx);
+                    let color = if track.frozen.is_some() { EG_BONE } else { eg_track_color(track.kind, track_idx) };
                     painter.rect_filled(
                         Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_h)),
                         0.0, if track.muted { EG_SMOKE } else { color });
@@ -1271,8 +1271,10 @@ impl Studio {
                     let id = track.id;
                     let kind = track.kind;
                     let parent = track.group_id;
-                    title_response.context_menu(|ui| track_context_menu(
-                        ui, id, kind, parent, &groups, can_paste, &mut track_action));
+                    title_response.context_menu(|ui| {
+                        track_print_menu(ui, track, &mut track_action);
+                        track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut track_action);
+                    });
                     if track.kind == TrackKind::Audio {
                         // Small input drop-down right on the track (1.A).
                         let mut view = TrackInputView::of(track);

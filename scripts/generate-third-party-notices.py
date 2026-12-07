@@ -66,6 +66,12 @@ NON_CARGO_COMPONENTS = [
         "source": "https://jackaudio.org/",
     },
     {
+        "component": "LAME MP3 encoder (libmp3lame)",
+        "licence": "LGPL-2.0-or-later",
+        "linkage": "Optional system dynamic library loaded for MP3 export",
+        "source": "https://lame.sourceforge.io/",
+    },
+    {
         "component": "X11 client libraries (Xlib, Xcursor, Xi, Xinerama, Xrandr)",
         "licence": "MIT/X11 family",
         "linkage": "System dynamic libraries reached through eframe/winit/glutin",

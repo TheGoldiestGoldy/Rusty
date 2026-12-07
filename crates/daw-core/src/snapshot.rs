@@ -124,6 +124,18 @@ impl ProjectSnapshot {
         project
     }
 
+    /// Store media under the destination directory using portable paths.
+    pub fn relativize_frozen_renders(&mut self, directory: &std::path::Path) {
+        for track in &mut self.tracks {
+            if let Some(frozen) = &track.frozen
+                && let Ok(relative) = frozen.path.strip_prefix(directory)
+            {
+                let relative = relative.to_path_buf();
+                Arc::make_mut(track).frozen.as_mut().unwrap().path = relative;
+            }
+        }
+    }
+
     /// Serialize with the current schema version. Safe to call on a
     /// background thread: the snapshot never changes.
     pub fn to_json(&self, pretty: bool) -> Result<Vec<u8>, String> {

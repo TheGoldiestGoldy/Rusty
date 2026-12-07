@@ -64,6 +64,15 @@ impl Studio {
             });
             return;
         };
+        if self.view == View::Arrangement && self.project.tracks.iter().any(|track| track.id == track_id && track.frozen.is_some()) {
+            ui.label("Frozen Arrangement devices");
+            if ui.button("Unfreeze").help("UNFREEZE", "Restore the original devices for Arrangement playback.").clicked()
+                && let Err(error) = self.change_frozen_track(track_id, false)
+            {
+                self.error = Some(error);
+            }
+            return;
+        }
         // The whole tab is a drop zone for Library devices.
         let zone = ui.available_rect_before_wrap();
         if let Some(item) = library_drop_on(ui, zone, Some(kind)) {

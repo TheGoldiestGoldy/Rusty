@@ -212,6 +212,42 @@ mod arrangement_streaming_tests {
     }
 
     #[test]
+    fn frozen_arrangement_uses_streaming_for_playback_and_unclamped_export() {
+        let frames = 16_000;
+        let fixture = Fixture::new(frames);
+        let mut streamed = fixture.studio(true, View::Arrangement);
+        let mut resident = fixture.studio(false, View::Arrangement);
+        let path = fixture.0.join("reference.wav");
+        for studio in [&mut streamed, &mut resident] {
+            let track = &mut studio.project.tracks[0];
+            track.clips.clear();
+            track.frozen = Some(daw_core::FrozenRender { path: path.clone(), frames });
+        }
+        let mut playback = streamed.compiled_graph().unwrap();
+        let mut reference = resident.compiled_graph().unwrap();
+        for frame in 0..1024 {
+            assert_eq!(playback.render_frame(frame), reference.render_frame(frame));
+        }
+
+        let graph = streamed.compiled_plugin_export_graph().unwrap();
+        assert!(graph.graph.offline_media_scratch_bytes() > 0);
+        let schedule = streamed.compiled_arrangement_schedule();
+        let mut expected = Vec::new();
+        stream_export(
+            resident.compiled_plugin_export_graph().unwrap(), &schedule, 0, frames, true,
+            |chunk| { expected.extend_from_slice(chunk); Ok(()) },
+        ).unwrap();
+        let mut actual = Vec::new();
+        stream_export(graph, &schedule, 0, frames, true, |chunk| {
+            actual.extend_from_slice(chunk);
+            Ok(())
+        }).unwrap();
+        assert_eq!(actual, expected);
+        assert!(actual.iter().any(|sample| sample.abs() > 0.01));
+        assert!(streamed.media[&path].resident_pcm.borrow().is_none());
+    }
+
+    #[test]
     fn blocking_media_is_rejected_by_realtime_and_reports_export_read_failure() {
         let fixture = Fixture::new(16_000);
         let mut studio = fixture.studio(true, View::Arrangement);

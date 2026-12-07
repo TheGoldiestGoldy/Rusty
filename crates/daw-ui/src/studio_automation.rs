@@ -503,7 +503,7 @@ impl Studio {
     fn pitch_bend_range_setup(&self) -> Vec<EngineCommand> {
         let mut out = Vec::new();
         for track in &self.project.tracks {
-            if track.kind != TrackKind::Midi
+            if track.kind != TrackKind::Midi || track.frozen.is_some()
                 || track.pitch_bend_range == daw_core::DEFAULT_PITCH_BEND_RANGE
             {
                 continue;
@@ -523,10 +523,7 @@ impl Studio {
     /// Graph nodes that carry a track's fader gain and pan in Arrangement.
     fn automation_nodes(track: &Track) -> Vec<u32> {
         match track.kind {
-            TrackKind::Midi => Self::track_midi_node(track.id).ok().into_iter().collect(),
-            TrackKind::Audio if Self::audio_uses_insert_bus(track) =>
-                Self::live_audio_bus_node(track.id).ok().into_iter().collect(),
-            TrackKind::Audio => Self::track_audio_node(track.id).ok().into_iter().collect(),
+            TrackKind::Audio | TrackKind::Midi => Self::track_mix_nodes(track, false),
             TrackKind::Group => Self::group_node(track.id).ok().into_iter().collect(),
             TrackKind::Return => Self::return_node(track.id).ok().into_iter().collect(),
             TrackKind::Master => Vec::new(),
@@ -565,7 +562,7 @@ impl Studio {
                     AutomationTarget::PluginParam { insert_uid, param_id } => {
                         // The lane drives the insert's running bridge on the
                         // node that carries the track's plug-ins.
-                        if !track.live_inserts.iter().any(|i| i.uid == insert_uid && i.enabled) {
+                        if track.frozen.is_some() || !track.live_inserts.iter().any(|i| i.uid == insert_uid && i.enabled) {
                             continue;
                         }
                         let Some(node) = Self::plugin_node(track) else { continue };
@@ -580,6 +577,9 @@ impl Studio {
                         continue;
                     }
                     AutomationTarget::DeviceParam { .. } => {
+                        if track.frozen.is_some() {
+                            continue;
+                        }
                         let nodes = if track.kind == TrackKind::Audio {
                             [Self::track_audio_node(track.id), Self::monitor_node(track.id)]
                                 .into_iter().filter_map(Result::ok).collect()

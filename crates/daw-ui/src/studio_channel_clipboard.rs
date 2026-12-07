@@ -99,7 +99,7 @@ impl Studio {
         if paste {
             self.paste_clip();
         }
-        if cut && self.copy_selected_clip() {
+        if cut && self.selected_arrangement_editable() && self.copy_selected_clip() {
             self.delete_selected_clip();
         }
         if duplicate {

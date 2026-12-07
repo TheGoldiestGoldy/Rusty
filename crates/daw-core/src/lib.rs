@@ -56,8 +56,8 @@ pub use midi_file::{ExportMidiTrack, ImportedMidi, ImportedMidiTrack, export_mid
 pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, project_to_json};
 pub use model::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,
-    BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, MAX_RETURNS, MasterChannel, MidiClip,
-    MidiNote, Project, RecordInputChannels, SidechainConfig, Track, TrackKind, TrackSend,
+    BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, FrozenRender, MAX_RETURNS, MasterChannel,
+    MidiClip, MidiNote, Project, RecordInputChannels, SidechainConfig, Track, TrackKind, TrackSend,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use note_tools::{

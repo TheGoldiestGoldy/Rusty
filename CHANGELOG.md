@@ -59,6 +59,12 @@
   across render blocks. Arrangement, Session and export wiring follow in
   later stages.
 
+## 4 December 2026: Track printing and Arrangement export (launch 13)
+
+- Bounce a track, group, or selected time range to a new Arrangement audio track. Freeze replays a hidden render while the original clips and devices remain available to Unfreeze. Flatten replaces the chain with its printed audio.
+- File → Export offers WAV, FLAC, MP3 and MIDI. Audio jobs can print the mix, selected channels or stems at a chosen rate, apply dither or normalization, and report true peak and integrated loudness from the written files.
+- Default stems cover direct tracks, groups and returns. They keep the same frame count, including with the optional shared tail. The export can be cancelled before publication.
+
 ## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
 
 - **Plug-ins keep running through structural edits.** While the Arrangement

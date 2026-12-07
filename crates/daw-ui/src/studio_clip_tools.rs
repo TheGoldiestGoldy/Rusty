@@ -240,6 +240,9 @@ impl Studio {
 
     /// Reverse (or un-reverse) clips. A mixed selection becomes all reversed.
     fn toggle_reverse(&mut self, clips: &[(u64, u64)]) -> bool {
+        if !self.arrangement_tracks_editable(clips.iter().map(|(track, _)| *track)) {
+            return false;
+        }
         let states: Vec<bool> = clips.iter().filter_map(|&(track, clip)| {
             let track = self.project.tracks.iter().find(|t| t.id == track)?;
             match &track.all_clips().find(|c| c.id == clip)?.kind {
@@ -267,6 +270,9 @@ impl Studio {
     /// range, so its length changes with the speed; a Session clip keeps its
     /// loop length.
     fn set_audio_pitch(&mut self, track: u64, clip: u64, semitones: f32, cents: f32) -> bool {
+        if !self.arrangement_tracks_editable([track]) {
+            return false;
+        }
         let session = self.view == View::Session;
         let Some(target) = self.project.track_mut(track)
             .and_then(|t| t.all_clips_mut().find(|c| c.id == clip)) else { return false };
@@ -290,6 +296,9 @@ impl Studio {
     /// Ctrl+Up / Ctrl+Down on the selected audio clips (+Shift: octaves).
     fn nudge_selected_pitch(&mut self, steps: f32) -> bool {
         let clips = self.selected_audio_clips();
+        if !self.arrangement_tracks_editable(clips.iter().map(|(track, _)| *track)) {
+            return false;
+        }
         let mut changed = false;
         for (track, clip) in clips {
             let current = self.project.tracks.iter().find(|t| t.id == track)
