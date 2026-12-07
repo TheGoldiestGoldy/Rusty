@@ -622,12 +622,11 @@ impl Studio {
                                 if name.clicked() { master_click = true; }
                                 ui.label(egui::RichText::new("STEREO OUT")
                                     .font(eg_mono(8.5)).color(EG_ASH));
-                                if output_pairs > 1 || self.hardware_outputs.master.is_some() {
-                                    if let Some(pair) = hardware_output_picker(ui, "master-output",
+                                if (output_pairs > 1 || self.hardware_outputs.master.is_some())
+                                    && let Some(pair) = hardware_output_picker(ui, "master-output",
                                         self.hardware_outputs.master, output_pairs, "Out 1–2", output_editable)
-                                    {
-                                        output_pick = Some((None, pair));
-                                    }
+                                {
+                                    output_pick = Some((None, pair));
                                 }
                                 ui.add_space(14.0);
                                 ui.label(egui::RichText::new("LEVEL · PEAK")
