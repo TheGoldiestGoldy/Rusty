@@ -1120,6 +1120,10 @@ impl Studio {
     /// through its channel right away: the monitor node is already in the
     /// graph, so this is a gain ramp, with no restart of playback.
     fn toggle_arm(&mut self, track_id: u64) {
+        if self.settings.calibration_job.is_some() {
+            self.error = Some("Finish the latency measurement before recording".into());
+            return;
+        }
         let changes_tapped_monitor = self.project.tracks.iter().any(|track| {
             matches!(track.input_tap, Some(AudioInputTap::Track { track_id: source, .. }) if source == track_id)
         });

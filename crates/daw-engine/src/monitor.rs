@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn differing_clocks_keep_the_monitor_primed_and_fill_bounded() {
-        for ppm in [-1000, 1000] {
+        for ppm in [-1000_i64, 1000] {
             let ring = RecordingMonitor::new();
             let mut cursor = ring.clocked_cursor(128);
             let mut captured = 0;

@@ -19,9 +19,30 @@ impl InputCalibration {
     fn offset(self) -> Option<i64> {
         self.manual.or(self.measured)
     }
+
+    fn for_rate(self, rate: u32) -> Self {
+        let limit = input_offset_limit(rate);
+        Self {
+            measured: self.measured.filter(|v| (0..=limit).contains(v)),
+            reported: self
+                .reported
+                .filter(|v| (0..=i64::from(rate) * 2).contains(v)),
+            manual: self.manual.filter(|v| (-limit..=limit).contains(v)),
+        }
+    }
 }
 
 type InputCalibrations = BTreeMap<String, InputCalibration>;
+
+fn input_offset_limit(rate: u32) -> i64 {
+    i64::from(rate) * MAX_INPUT_OFFSET_MS / 1000
+}
+
+fn calibration_rate(key: &str) -> Option<u32> {
+    let (_, _, _, rate, _, _): (String, String, String, u32, u32, Option<String>) =
+        serde_json::from_str(key).ok()?;
+    (rate > 0).then_some(rate)
+}
 
 fn load_input_calibrations(dir: Option<&Path>) -> InputCalibrations {
     let Some(entries) = read_pref(dir, CALIBRATION_FILE)
@@ -31,16 +52,15 @@ fn load_input_calibrations(dir: Option<&Path>) -> InputCalibrations {
     };
     entries
         .into_iter()
-        .map(|(key, value)| {
-            let get = |field: &str| value[field].as_i64().filter(|v| v.unsigned_abs() <= 48_000);
-            (
-                key,
-                InputCalibration {
-                    measured: get("measured").filter(|v| *v >= 0),
-                    reported: get("reported").filter(|v| *v >= 0),
-                    manual: get("manual"),
-                },
-            )
+        .filter_map(|(key, value)| {
+            let rate = calibration_rate(&key)?;
+            let entry = InputCalibration {
+                measured: value["measured"].as_i64(),
+                reported: value["reported"].as_i64(),
+                manual: value["manual"].as_i64(),
+            }
+            .for_rate(rate);
+            entry.offset().is_some().then_some((key, entry))
         })
         .collect()
 }
@@ -191,7 +211,7 @@ fn measure_probe_delay(
     rate: u32,
 ) -> Result<i64, String> {
     let min_lag = -i64::from(rate / 100);
-    let max_lag = i64::from(rate) * MAX_INPUT_OFFSET_MS / 1000;
+    let max_lag = input_offset_limit(rate);
     let mut offsets = [0; 3];
     for (offset, expected) in offsets.iter_mut().zip(expected) {
         let first = expected.saturating_add(min_lag).max(0) as usize;
@@ -214,6 +234,11 @@ fn measure_input_latency(
     config: &DriverConfig,
     cancelled: &AtomicBool,
 ) -> Result<(String, i64, i64), String> {
+    let mut config = config.clone();
+    if config.backend_preference == Backend::Jack {
+        config.sample_rate = daw_engine::driver::jack_sample_rate()
+            .ok_or("The JACK server is unavailable. Restart JACK and try again.")?;
+    }
     let rate = config.sample_rate;
     let probe = latency_probe(rate);
     let starts = [rate, rate * 8 / 5, rate * 11 / 5].map(|frame| frame as usize);
@@ -241,7 +266,7 @@ fn measure_input_latency(
     let graph = graph
         .build()
         .map_err(|error| format!("Build test signal: {error:?}"))?;
-    let mut driver = AudioDriver::start(graph, config).map_err(|error| error.to_string())?;
+    let mut driver = AudioDriver::start(graph, &config).map_err(|error| error.to_string())?;
     if !driver
         .info()
         .backend
@@ -357,6 +382,8 @@ impl Studio {
         key: String,
         entry: InputCalibration,
     ) -> Result<(), String> {
+        let rate = calibration_rate(&key).ok_or("The calibration route has no sample rate.")?;
+        let entry = entry.for_rate(rate);
         let mut entries = self.settings.input_calibrations.clone();
         if entry.offset().is_none() {
             entries.remove(&key);
@@ -384,14 +411,17 @@ impl Studio {
         if self.playing
             || self.recorder.is_some()
             || self.midi_take.is_some()
+            || self.any_audio_armed()
             || self.settings.calibration_job.is_some()
         {
             return;
         }
-        self.prepare_recording_rate();
+        let mut config = self.driver_config();
+        if self.backend != Backend::Jack && self.follows_stream_rate() {
+            config.sample_rate = self.play_sample_rate();
+        }
         self.input_probes.clear();
         self.drop_all_drivers();
-        let config = self.driver_config();
         let (sender, result) = std::sync::mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
@@ -563,7 +593,7 @@ impl Studio {
                         let toggled = ui.checkbox(&mut manual, "Manual input offset")
                             .help("MANUAL INPUT OFFSET", "Override the measured offset for this route. Positive values move input earlier.").changed();
                         let mut value = entry.offset().unwrap_or(0);
-                        let limit = i64::from(rate) * MAX_INPUT_OFFSET_MS / 1000;
+                        let limit = input_offset_limit(rate);
                         let edited = ui.add_enabled(manual, egui::DragValue::new(&mut value).range(-limit..=limit).suffix(" frames"))
                             .help("OFFSET FRAMES", "Signed sample frames at the displayed rate.").changed();
                         if toggled || edited {
@@ -575,8 +605,14 @@ impl Studio {
                     });
                 });
             }
-            let idle = !self.playing && self.recorder.is_none() && self.midi_take.is_none();
-            ui.label("Connect a line output to the selected input at a safe level, then measure while stopped.");
+            let armed = self.any_audio_armed();
+            let idle =
+                !self.playing && self.recorder.is_none() && self.midi_take.is_none() && !armed;
+            if armed {
+                ui.label("Disarm the audio tracks for the loopback test.");
+            } else {
+                ui.label("Connect a line output to the selected input at a safe level, then measure while stopped.");
+            }
             if ui.add_enabled_ui(idle, |ui| {
                 let button = eg_key(ui, "measure_input_latency", Vec2::new(156.0, 28.0), "MEASURE LATENCY", false, EgKeyStyle::Toggle)
                     .help("MEASURE LATENCY", "Play short test pulses on an isolated audio path and measure their return.");
@@ -683,6 +719,47 @@ mod input_calibration_tests {
         assert_eq!(
             AppSettings::load(Some(dir.clone())).input_calibrations[&first].offset(),
             Some(317)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn high_rate_preferences_keep_offsets_within_the_same_time_limit_after_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-calibration-high-rate-{}",
+            std::process::id()
+        ));
+        let input = cpal::DeviceId::new(cpal::HostId::Jack, "input");
+        let key = input_route_key(
+            &input,
+            RecordInputChannels::Mono2,
+            "jack:output",
+            192_000,
+            256,
+            Some("fixture"),
+        );
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings.config_dir = Some(dir.clone());
+        studio
+            .write_input_calibration(
+                key.clone(),
+                InputCalibration {
+                    measured: Some(96_000),
+                    reported: Some(144_000),
+                    manual: Some(-95_000),
+                },
+            )
+            .unwrap();
+        let reopened = AppSettings::load(Some(dir.clone()));
+        assert_eq!(reopened.input_calibrations[&key].offset(), Some(-95_000));
+        assert_eq!(reopened.input_calibrations[&key].measured, Some(96_000));
+        assert_eq!(reopened.input_calibrations[&key].reported, Some(144_000));
+        let mut entry = reopened.input_calibrations[&key];
+        entry.manual = Some(-96_001);
+        studio.write_input_calibration(key.clone(), entry).unwrap();
+        assert_eq!(
+            AppSettings::load(Some(dir.clone())).input_calibrations[&key].offset(),
+            Some(96_000)
         );
         fs::remove_dir_all(dir).unwrap();
     }
