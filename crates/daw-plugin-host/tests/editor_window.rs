@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Launch 03A: plug-in editor windows, headless under Xvfb, against the
 //! in-tree test CLAP (its editor is one X11 child window and takes 50 ms to
-//! build). The test starts its own Xvfb so it never opens windows on the
-//! desktop. Without Xvfb it is skipped, unless `RUSTY_REQUIRE_X11_TEST` is
-//! set (CI sets it), then it fails.
+//! build). The tests start a private Xvfb unless CI supplies one explicitly
+//! with `RUSTY_EDITOR_TEST_USE_DISPLAY`. `RUSTY_REQUIRE_X11_TEST` fails the
+//! suite if it cannot start or connect to its test display.
 use daw_engine::live_plugin::PluginTransport;
 use daw_engine::plugin_editor::{
     EditorCommand, Notice, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, notice,
@@ -51,7 +51,7 @@ fn fixture_clap() -> PathBuf {
 
 /// A private Xvfb server, killed on drop.
 struct Xvfb {
-    child: Child,
+    child: Option<Child>,
     display: String,
     // Keep a client connected while the worker is killed/restarted so the
     // server does not reset while the test is inspecting its window tree.
@@ -60,8 +60,10 @@ struct Xvfb {
 
 impl Drop for Xvfb {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -79,15 +81,15 @@ fn start_xvfb() -> Option<Xvfb> {
             "tcp",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .ok()?;
     let mut server = Xvfb {
-        child,
+        child: Some(child),
         display: String::new(),
         _connection: None,
     };
-    let mut output = server.child.stdout.take()?;
+    let mut output = server.child.as_mut()?.stdout.take()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut number = Vec::new();
     while Instant::now() < deadline {
@@ -121,7 +123,7 @@ fn start_xvfb() -> Option<Xvfb> {
                 return Some(server);
             }
         }
-        if server.child.try_wait().ok().flatten().is_some() {
+        if server.child.as_mut()?.try_wait().ok().flatten().is_some() {
             return None;
         }
     }
@@ -243,11 +245,22 @@ fn editor_window_mapped(display: &str, title: &str) -> bool {
 }
 
 fn x_server() -> Option<Xvfb> {
+    if std::env::var_os("RUSTY_EDITOR_TEST_USE_DISPLAY").is_some() {
+        let display = std::env::var("DISPLAY").expect("CI must supply a private Xvfb display");
+        let (connection, screen) = x11rb::connect(Some(&display)).expect("connect to CI Xvfb");
+        let root = connection.setup().roots[screen].root;
+        connection.query_tree(root).unwrap().reply().unwrap();
+        return Some(Xvfb {
+            child: None,
+            display,
+            _connection: Some(connection),
+        });
+    }
     let server = start_xvfb();
     if server.is_none() {
         assert!(
             std::env::var_os("RUSTY_REQUIRE_X11_TEST").is_none(),
-            "Xvfb is required for the editor test"
+            "could not start the private Xvfb required for the editor test"
         );
         eprintln!("skipped: Xvfb is not installed");
     }
@@ -302,12 +315,13 @@ fn editor_opens_and_closes_twenty_times_without_a_late_audio_block() {
 
 #[test]
 fn control_packets_reach_the_editor_while_no_audio_flows() {
+    const IDLE_EDITOR_TITLE: &str = "Idle · Rusty DC Param";
     let Some(x) = x_server() else { return };
     let mut worker = spawn(&x.display);
     let (mut notices, _) = exchange(
         &mut worker,
         Some(EditorCommand::Open {
-            title: TITLE.into(),
+            title: IDLE_EDITOR_TITLE.into(),
         }),
         true,
     );
@@ -317,13 +331,13 @@ fn control_packets_reach_the_editor_while_no_audio_flows() {
         std::thread::sleep(Duration::from_millis(5));
         notices = exchange(&mut worker, None, true).0;
     }
-    assert!(editor_window_mapped(&x.display, TITLE));
+    assert!(editor_window_mapped(&x.display, IDLE_EDITOR_TITLE));
     // Audio blocks still work after control packets.
     exchange(&mut worker, None, false);
     // The worker exiting takes its window with it.
     drop(worker);
     let gone = Instant::now();
-    while editor_window_mapped(&x.display, TITLE) {
+    while editor_window_mapped(&x.display, IDLE_EDITOR_TITLE) {
         assert!(gone.elapsed() < Duration::from_secs(2));
         std::thread::sleep(Duration::from_millis(10));
     }

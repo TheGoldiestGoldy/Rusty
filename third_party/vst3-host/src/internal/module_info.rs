@@ -590,8 +590,7 @@ fn validate_compatibility(
         let exported = valid_new_class_ids.contains(&new_class_id);
         if !exported {
             log::warn!(
-                "{prefix}.New references class {new_class_id}, which is not a current audio \
-                 class; ignoring this mapping"
+                "{prefix}.New does not reference a current audio class; ignoring this mapping"
             );
         }
         if mapping.old_class_ids.len() > MAX_OLD_IDS_PER_ENTRY {
