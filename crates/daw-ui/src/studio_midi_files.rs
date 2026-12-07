@@ -50,6 +50,9 @@ impl Studio {
             self.status = "Finish the take before importing MIDI".into();
             return;
         }
+        if !self.arrangement_tracks_editable(target) {
+            return;
+        }
         let imported = match fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
             .and_then(|bytes| daw_core::import_midi(&bytes)) {
             Ok(imported) => imported,

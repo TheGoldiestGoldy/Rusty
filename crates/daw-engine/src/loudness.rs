@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! ITU-R BS.1770 loudness and true-peak measurement for export (maturity 2).
+//!
+//! The K-weighting and block gating follow BS.1770-4/5: a high-shelf
+//! pre-filter, a RLB high-pass, 400 ms blocks overlapping by 75 %, an
+//! absolute −70 LUFS gate and a −10 LU relative gate. True peak is the
+//! sample peak of the 4× oversampled signal, estimated with the same
+//! band-limited FFT resampling used for imported audio (rubato).
+//!
+//! Everything here runs on offline threads: export analysis, never a
+//! realtime callback.
+
+use crate::graph::StereoFrame;
+use rubato::Resampler;
+
+/// One biquad section in transposed-direct-form-2-free state (keep the
+/// classic direct form II transposed; it is stable under streaming).
+#[derive(Clone, Copy, Debug, Default)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    /// BS.1770 stage 1: a +4 dB high shelf at `1681.9744509555319` Hz with
+    /// Q `0.7071752369554196`, bilinear-transformed for `rate`.
+    fn high_shelf(rate: u32) -> Self {
+        let f0 = 1_681.974_450_955_532_f64;
+        let gain_db = 3.999_843_853_973_347_f64;
+        let q = 0.707_175_236_955_419_6_f64;
+        let k = (std::f64::consts::PI * f0 / f64::from(rate)).tan();
+        let vh = 10_f64.powf(gain_db / 20.0);
+        let vb = vh.powf(0.499_666_774_154_541_6);
+        let denominator = 1.0 + k / q + k * k;
+        Self {
+            b0: (vh + vb * k / q + k * k) / denominator,
+            b1: 2.0 * (k * k - vh) / denominator,
+            b2: (vh - vb * k / q + k * k) / denominator,
+            a1: 2.0 * (k * k - 1.0) / denominator,
+            a2: (1.0 - k / q + k * k) / denominator,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// BS.1770 stage 2: the RLB (revision of low-frequency-B) high-pass at
+    /// `38.13547087602444` Hz with Q `0.5003270373238773`.
+    fn rlb_high_pass(rate: u32) -> Self {
+        let f0 = 38.135_470_876_024_44_f64;
+        let q = 0.500_327_037_323_877_3_f64;
+        let k = (std::f64::consts::PI * f0 / f64::from(rate)).tan();
+        let denominator = 1.0 + k / q + k * k;
+        Self {
+            b0: 1.0 / denominator,
+            b1: -2.0 / denominator,
+            b2: 1.0 / denominator,
+            a1: 2.0 * (k * k - 1.0) / denominator,
+            a2: (1.0 - k / q + k * k) / denominator,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn process(&mut self, input: f64) -> f64 {
+        let output = self.b0 * input + self.z1;
+        self.z1 = self.b1 * input - self.a1 * output + self.z2;
+        self.z2 = self.b2 * input - self.a2 * output;
+        output
+    }
+}
+
+/// Streaming integrated-loudness meter over one stereo signal.
+///
+/// Feed the whole signal with [`Self::push`]; [`Self::integrated_lufs`]
+/// applies both gates. Channel weights are 1.0/1.0 (stereo, BS.1770).
+#[derive(Debug)]
+pub struct LoudnessMeter {
+    sample_rate: u32,
+    /// One K-weighting pair per channel: filter state never crosses
+    /// between left and right.
+    shelf: [Biquad; 2],
+    high_pass: [Biquad; 2],
+    /// Hop length in samples (100 ms); a block is four hops (400 ms).
+    hop: usize,
+    /// Mean-square energy accumulated within the current, unfinished hop.
+    hop_squares: [f64; 2],
+    filled: usize,
+    /// The last four completed hops; the oldest is dropped when a block
+    /// closes, giving the spec's 75 % block overlap exactly.
+    hops: std::collections::VecDeque<[f64; 2]>,
+    total: usize,
+    /// Block loudness values above the −70 LUFS absolute gate.
+    blocks: Vec<f64>,
+}
+
+impl LoudnessMeter {
+    pub fn new(sample_rate: u32) -> Self {
+        let hop = (f64::from(sample_rate) * 0.1).round() as usize;
+        Self {
+            sample_rate,
+            shelf: [
+                Biquad::high_shelf(sample_rate),
+                Biquad::high_shelf(sample_rate),
+            ],
+            high_pass: [
+                Biquad::rlb_high_pass(sample_rate),
+                Biquad::rlb_high_pass(sample_rate),
+            ],
+            hop: hop.max(1),
+            hop_squares: [0.0; 2],
+            filled: 0,
+            hops: std::collections::VecDeque::with_capacity(4),
+            total: 0,
+            blocks: Vec::new(),
+        }
+    }
+
+    /// Feed interleaved stereo samples.
+    pub fn push(&mut self, chunk: &[f32]) {
+        let mut iter = chunk.chunks_exact(2);
+        for frame in &mut iter {
+            for (channel, &sample) in frame.iter().enumerate() {
+                let weighted = self.shelf[channel].process(f64::from(sample));
+                let weighted = self.high_pass[channel].process(weighted);
+                self.hop_squares[channel] += weighted * weighted;
+            }
+            self.filled += 1;
+            self.total += 1;
+            if self.filled >= self.hop {
+                self.hops.push_back(self.hop_squares);
+                self.hop_squares = [0.0; 2];
+                self.filled = 0;
+                if self.hops.len() == 4 {
+                    self.close_block();
+                    self.hops.pop_front();
+                }
+            }
+        }
+    }
+
+    fn close_block(&mut self) {
+        let block_frames = (self.hops.len() * self.hop + self.filled).max(1) as f64;
+        let mut sum = 0.0;
+        for channel in 0..2 {
+            let energy: f64 = self.hops.iter().map(|hops| hops[channel]).sum();
+            sum += energy / block_frames;
+        }
+        if sum > 0.0 {
+            let loudness = -0.691 + 10.0 * sum.log10();
+            if loudness > -70.0 {
+                self.blocks.push(loudness);
+            }
+        }
+    }
+
+    /// Integrated programme loudness in LUFS, or `None` when nothing
+    /// survived the absolute gate (silence, or a signal under 400 ms).
+    pub fn integrated_lufs(&mut self) -> Option<f64> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        let power = |loudness: f64| 10_f64.powf((loudness - -0.691) / 10.0);
+        let mean_power: f64 =
+            self.blocks.iter().map(|&l| power(l)).sum::<f64>() / self.blocks.len() as f64;
+        let relative = -0.691 + 10.0 * mean_power.log10() - 10.0;
+        let kept: Vec<f64> = self
+            .blocks
+            .iter()
+            .copied()
+            .filter(|&l| l > relative)
+            .collect();
+        let pool = if kept.is_empty() { &self.blocks } else { &kept };
+        let total: f64 = pool.iter().map(|&l| power(l)).sum();
+        Some(-0.691 + 10.0 * (total / pool.len() as f64).log10())
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn frames_seen(&self) -> u64 {
+        self.total as u64
+    }
+}
+
+/// Streaming true-peak estimator: 4× oversampled sample peak, plus the
+/// plain sample peak (which can exceed it never, and matches it for DC).
+pub struct TruePeakMeter {
+    sample_rate: u32,
+    resampler: rubato::FftFixedInOut<f32>,
+    input: Vec<Vec<f32>>,
+    output: Vec<Vec<f32>>,
+    position: usize,
+    sample_peak: f32,
+    true_peak: f32,
+}
+
+impl TruePeakMeter {
+    pub fn new(sample_rate: u32) -> Self {
+        let resampler =
+            rubato::FftFixedInOut::new(sample_rate as usize, sample_rate as usize * 4, 1024, 2)
+                .expect("4× oversampling is supported for audio rates");
+        let input = vec![vec![0.0_f32; resampler.input_frames_next()]; 2];
+        let output = vec![vec![0.0_f32; resampler.output_frames_next()]; 2];
+        Self {
+            sample_rate,
+            resampler,
+            input,
+            output,
+            position: 0,
+            sample_peak: 0.0,
+            true_peak: 0.0,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[StereoFrame]) {
+        for &StereoFrame { left, right } in chunk {
+            self.sample_peak = self.sample_peak.max(left.abs()).max(right.abs());
+            let index = self.position;
+            self.input[0][index] = left;
+            self.input[1][index] = right;
+            self.position += 1;
+            if self.position == self.resampler.input_frames_next() {
+                self.flush();
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        self.position = 0;
+        self.resampler
+            .process_into_buffer(&self.input, &mut self.output, None)
+            .expect("buffers match the fixed resampler dimensions");
+        for channel in &self.output {
+            for &sample in channel {
+                self.true_peak = self.true_peak.max(sample.abs());
+            }
+        }
+    }
+
+    /// Finish the signal and return (true peak, sample peak).
+    pub fn peaks(mut self) -> (f32, f32) {
+        if self.position > 0 {
+            for channel in &mut self.input {
+                channel[self.position..].fill(0.0);
+            }
+            self.flush();
+        }
+        // FftFixedInOut retains an overlap from its last input block, even
+        // when the signal ended exactly at a block boundary.
+        for channel in &mut self.input {
+            channel.fill(0.0);
+        }
+        self.flush();
+        (self.true_peak.max(self.sample_peak), self.sample_peak)
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+}
+
+#[cfg(test)]
+mod loudness_tests {
+    use super::*;
+
+    fn sine_peak_amplitude(measured_lufs: f64, target_lufs: f64, amplitude: f64) -> f64 {
+        amplitude * 10_f64.powf((target_lufs - measured_lufs) / 20.0)
+    }
+
+    /// A continuous stereo sine: the reference signal of the standard.
+    /// Peak amplitude `amplitude`; left is +value, right is −value.
+    fn sine_chunk(
+        rate: u32,
+        amplitude: f64,
+        hz: f64,
+        frames: usize,
+        offset: &mut u64,
+        phase: f64,
+    ) -> Vec<f32> {
+        let mut chunk = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            let t = *offset as f64 / f64::from(rate);
+            let value = amplitude * (std::f64::consts::TAU * hz * t + phase).sin();
+            *offset += 1;
+            chunk.push(value as f32);
+            chunk.push((-value) as f32);
+        }
+        chunk
+    }
+
+    const RATE: u32 = 48_000;
+
+    fn measure_lufs(amplitude: f64, hz: f64, phase: f64) -> f64 {
+        let mut meter = LoudnessMeter::new(RATE);
+        let mut offset = 0_u64;
+        for _ in 0..40 {
+            meter.push(&sine_chunk(
+                RATE,
+                amplitude,
+                hz,
+                RATE as usize / 8,
+                &mut offset,
+                phase,
+            ));
+        }
+        meter.integrated_lufs().expect("audible signal")
+    }
+
+    /// A −20 dBFS peak 1 kHz sine in both channels reads about −20.0 LUFS:
+    /// per-channel mean square 0.005, −0.691 + 10·log10(0.01) = −20.69 raw,
+    /// plus the K-weighting's +0.65 dB at 1 kHz.
+    #[test]
+    fn a_minus_20_dbfs_kiloherz_sine_reads_about_minus_20_lufs() {
+        let lufs = measure_lufs(0.1, 1000.0, 0.0);
+        assert!(
+            (lufs - -20.04).abs() < 0.15,
+            "expected about -20 LUFS, measured {lufs:.3}"
+        );
+    }
+
+    #[test]
+    fn k_weighting_boosts_highs_and_rejects_rumble() {
+        let mid = measure_lufs(0.1, 1000.0, 0.0);
+        let high = measure_lufs(0.1, 5000.0, 0.0);
+        let low = measure_lufs(0.1, 40.0, 0.0);
+        assert!(
+            high > mid + 2.0,
+            "K-weighting must lift 5 kHz above 1 kHz (mid {mid:.2}, high {high:.2})"
+        );
+        assert!(
+            low < mid - 4.0,
+            "the RLB high-pass must reject 40 Hz rumble (mid {mid:.2}, low {low:.2})"
+        );
+    }
+
+    #[test]
+    fn silence_gives_no_loudness() {
+        let mut meter = LoudnessMeter::new(RATE);
+        meter.push(&vec![0.0_f32; RATE as usize * 2]);
+        assert!(meter.integrated_lufs().is_none());
+    }
+
+    #[test]
+    fn normalize_target_math_round_trips() {
+        // The gain the export applies is derived from this exact meter, so a
+        // -20 dBFS sine normalized to -14 LUFS must land within 0.2 LU.
+        let measured = measure_lufs(0.1, 1000.0, 0.0);
+        let amplitude = sine_peak_amplitude(measured, -14.0, 0.1);
+        let landed = measure_lufs(amplitude, 1000.0, 0.0);
+        assert!(
+            (landed - -14.0).abs() <= 0.2,
+            "normalized to {landed:.3} LUFS, wanted -14.0 ±0.2"
+        );
+    }
+
+    #[test]
+    fn final_signal_peak_survives_the_resampler_delay() {
+        for length in [1024, 1023, 1040] {
+            let mut frames = vec![
+                StereoFrame {
+                    left: 0.0,
+                    right: 0.0
+                };
+                length
+            ];
+            for (i, frame) in frames[length - 32..].iter_mut().enumerate() {
+                frame.right = if i % 4 < 2 { 0.5 } else { -0.5 };
+            }
+            let mut meter = TruePeakMeter::new(RATE);
+            meter.push(&frames);
+            let (oversampled, sampled) = meter.peaks();
+            assert_eq!(sampled, 0.5);
+            assert!(
+                oversampled > 0.65,
+                "missed final crest at {length} frames: {oversampled}"
+            );
+        }
+    }
+
+    #[test]
+    fn true_peak_never_falls_below_sample_peak_and_catches_inter_sample_peaks() {
+        let mut meter = TruePeakMeter::new(RATE);
+        // A sine at exactly fs/4, shifted a quarter of its sample step: every
+        // sample lands at ±0.707 of the crest, so the true peak sits between
+        // samples.
+        let frames: Vec<StereoFrame> = (0..RATE as usize / 2)
+            .map(|n| {
+                let value = (std::f64::consts::TAU * 12_000.0 * n as f64 / f64::from(RATE)
+                    + std::f64::consts::FRAC_PI_4)
+                    .sin()
+                    * 0.8;
+                StereoFrame {
+                    left: value as f32,
+                    right: value as f32,
+                }
+            })
+            .collect();
+        meter.push(&frames);
+        let (true_peak, sample_peak) = meter.peaks();
+        assert!(
+            true_peak + 1e-4 >= sample_peak,
+            "true peak {true_peak:.4} below sample peak {sample_peak:.4}"
+        );
+        assert!(
+            true_peak > sample_peak + 0.1,
+            "an inter-sample peak was expected: true {true_peak:.4}, sample {sample_peak:.4}"
+        );
+        assert!(
+            (sample_peak - 0.8 * std::f32::consts::FRAC_1_SQRT_2).abs() < 0.02,
+            "samples should sit at ±0.707 of the crest, saw {sample_peak:.4}"
+        );
+    }
+}

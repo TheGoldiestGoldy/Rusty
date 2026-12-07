@@ -381,7 +381,10 @@ pub struct Studio {
     plugin_scan_job: Option<(PathBuf, mpsc::Receiver<PluginScanResult>)>,
     plugin_scan_error: Option<String>,
     plugin_job: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
-    export_job: Option<std::sync::mpsc::Receiver<Result<(PathBuf, f32), String>>>,
+    track_print_job: Option<TrackPrintJob>,
+    export_dialog: Option<ExportOptions>,
+    export_summary: Option<Vec<(String, ExportMeasurement)>>,
+    export_job: Option<ArrangementExportJob>,
     session_active: HashMap<u64, u64>,
     playback_view: View,
     session_meters: HashMap<u64, Arc<daw_engine::session::SlotMeter>>,
@@ -850,6 +853,9 @@ impl Studio {
             plugin_scan_job: None,
             plugin_scan_error: None,
             plugin_job: None,
+            track_print_job: None,
+            export_dialog: None,
+            export_summary: None,
             export_job: None,
             session_active: HashMap::new(),
             playback_view: View::Arrangement,
@@ -1273,7 +1279,9 @@ impl Studio {
     fn track_mix_nodes(track: &Track, session: bool) -> Vec<u32> {
         let mut nodes = Vec::new();
         match track.kind {
-            TrackKind::Audio if Self::audio_uses_insert_bus(track) => {
+            TrackKind::Audio
+                if (session || track.frozen.is_none()) && Self::audio_uses_insert_bus(track) =>
+            {
                 nodes.extend(Self::live_audio_bus_node(track.id).ok())
             }
             TrackKind::Audio => nodes.extend(Self::track_audio_node(track.id).ok()),
@@ -1350,6 +1358,15 @@ impl Studio {
         plugin_mode: PluginGraphMode,
         allow_adoption: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
+        self.compiled_export_routing(plugin_mode, allow_adoption, None)
+    }
+
+    fn compiled_export_routing(
+        &mut self,
+        plugin_mode: PluginGraphMode,
+        allow_adoption: bool,
+        export_channel: Option<u64>,
+    ) -> Result<daw_engine::AudioGraph, String> {
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
         let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
         let adopt = allow_adoption && enable_live;
@@ -1373,11 +1390,18 @@ impl Studio {
             .project
             .tracks
             .iter()
+            .filter(|track| session || track.frozen.is_none())
             .flat_map(|t| t.playback_clips(session))
             .filter_map(|c| match &c.kind {
                 ClipKind::Audio(audio) => Some(audio.source.clone()),
                 _ => None,
             })
+            .chain(self.project.tracks.iter().filter_map(|track| {
+                (!session)
+                    .then_some(track.frozen.as_ref())
+                    .flatten()
+                    .map(|frozen| self.frozen_media_path(frozen))
+            }))
             .collect::<Vec<_>>();
         let stream_live = plugin_mode == PluginGraphMode::Realtime;
         let stream_offline = plugin_mode == PluginGraphMode::Offline && !session;
@@ -1570,6 +1594,51 @@ impl Studio {
                 .group_of(track)
                 .and_then(|parent| Self::group_node(parent.id).ok())
                 .unwrap_or(MASTER_ID);
+            if !session && let Some(frozen) = &track.frozen {
+                let path = self.frozen_media_path(frozen);
+                let prepared = self.media.get(&path).ok_or_else(|| {
+                    format!(
+                        "Cannot play frozen track '{}': {} is unavailable",
+                        track.name,
+                        path.display()
+                    )
+                })?;
+                let node_id = match track.kind {
+                    TrackKind::Audio => Self::track_audio_node(track.id)?,
+                    TrackKind::Midi => Self::track_midi_node(track.id)?,
+                    _ => return Err(format!("Unsupported frozen channel '{}'", track.name)),
+                };
+                let placement = Self::frozen_placement(prepared.frames());
+                let source = match prepared.asset.as_ref() {
+                    AudioAsset::Resident(asset) => daw_engine::LaneClipSource::Resident(
+                        placement.resident(Arc::clone(&asset.frames)),
+                    ),
+                    AudioAsset::Streamed(_) if stream_live => {
+                        let voice = live_media
+                            .arrangement
+                            .remove(&track.id)
+                            .ok_or("Missing prepared frozen Arrangement voice")?;
+                        daw_engine::LaneClipSource::Streamed(Box::new(voice))
+                    }
+                    AudioAsset::Streamed(asset) if stream_offline => {
+                        let source =
+                            daw_engine::OfflineLaneClip::new(placement, asset, path.clone())
+                                .map_err(|error| format!("{}: {error}", path.display()))?;
+                        daw_engine::LaneClipSource::Offline(Box::new(source))
+                    }
+                    AudioAsset::Streamed(_) => daw_engine::LaneClipSource::Resident(
+                        placement.resident(Arc::clone(&resident_pcm[&path])),
+                    ),
+                };
+                let mut spec = NodeSpec::audio(node_id, Source::prepared_clip_lane(vec![source]));
+                spec.gain = self.project.source_gain(track);
+                spec.pan = track.pan;
+                builder.add_node(spec);
+                key_nodes.insert(track.id, vec![node_id]);
+                send_nodes.insert(track.id, vec![node_id]);
+                routes.push((node_id, destination));
+                continue;
+            }
             match track.kind {
                 TrackKind::Midi => {
                     // The track node is the dedicated live-MIDI monitor. In
@@ -1855,6 +1924,8 @@ impl Studio {
                     let monitor_id = Self::monitor_node(track.id)?;
                     let mut node = if track.input_tap.is_some() {
                         NodeSpec::returns(monitor_id)
+                    } else if plugin_mode == PluginGraphMode::Offline {
+                        NodeSpec::audio(monitor_id, Source::Silence)
                     } else {
                         let monitor = Arc::clone(
                             self.track_monitors
@@ -2032,6 +2103,9 @@ impl Studio {
             }
         }
         for track in &self.project.tracks {
+            if !session && track.frozen.is_some() {
+                continue;
+            }
             let Some(AudioInputTap::Track { track_id, stage }) = track.input_tap else {
                 continue;
             };
@@ -2129,11 +2203,31 @@ impl Studio {
         // A soloed return (and no soloed track) cuts the channels' direct
         // path to the master; their sends keep feeding the return.
         let cut = self.project.direct_outputs_cut();
+        let exported_nodes = export_channel.map(|id| {
+            return_nodes
+                .iter()
+                .find(|&&(track, _)| track == id)
+                .map(|&(_, node)| vec![node])
+                .unwrap_or_else(|| send_nodes.get(&id).cloned().unwrap_or_default())
+        });
+        if let Some(nodes) = &exported_nodes {
+            for &node in nodes {
+                if !routes.contains(&(node, MASTER_ID)) {
+                    routes.push((node, MASTER_ID));
+                }
+            }
+        }
         for (from, to) in routes {
             let direct = to == MASTER_ID
                 && from != METRONOME_ID
                 && !return_nodes.iter().any(|&(_, node)| node == from);
-            let gain = if cut && direct { 0.0 } else { 1.0 };
+            let gain = match &exported_nodes {
+                Some(nodes) if to == MASTER_ID => {
+                    f32::from(nodes.contains(&from) && !(cut && direct))
+                }
+                _ if cut && direct => 0.0,
+                _ => 1.0,
+            };
             if direct {
                 live_routes.push(LiveRoute {
                     from,
@@ -2179,7 +2273,7 @@ impl Studio {
         }
         let mut events = Vec::new();
         for track in &self.project.tracks {
-            if track.kind != TrackKind::Midi {
+            if track.kind != TrackKind::Midi || track.frozen.is_some() {
                 continue;
             }
             let Ok(node) = Self::track_midi_node(track.id) else {
@@ -2552,28 +2646,30 @@ impl Studio {
                     .get(&(track.id, AutomationTarget::Pan))
                     .copied()
                     .unwrap_or(track.pan);
-                let ids = Self::track_mix_nodes(track, self.playback_view == View::Session);
+                let session = self.playback_view == View::Session;
+                let ids = Self::track_mix_nodes(track, session);
                 // An audio track's input monitor follows the fader while
                 // armed and ramps to silence when disarmed (no rebuild).
-                let monitor = (track.kind == TrackKind::Audio)
-                    .then(|| Self::monitor_node(track.id).ok())
-                    .flatten()
-                    .map(|node| {
-                        let monitor_gain =
-                            if !track.armed || track.input_tap == Some(AudioInputTap::Master) {
-                                0.0
-                            } else if Self::audio_uses_insert_bus(track) {
-                                1.0
-                            } else {
-                                gain
-                            };
-                        let monitor_pan = if Self::audio_uses_insert_bus(track) {
+                let monitor = (track.kind == TrackKind::Audio
+                    && (session || track.frozen.is_none()))
+                .then(|| Self::monitor_node(track.id).ok())
+                .flatten()
+                .map(|node| {
+                    let monitor_gain =
+                        if !track.armed || track.input_tap == Some(AudioInputTap::Master) {
                             0.0
+                        } else if Self::audio_uses_insert_bus(track) {
+                            1.0
                         } else {
-                            pan
+                            gain
                         };
-                        (node, monitor_gain, monitor_pan)
-                    });
+                    let monitor_pan = if Self::audio_uses_insert_bus(track) {
+                        0.0
+                    } else {
+                        pan
+                    };
+                    (node, monitor_gain, monitor_pan)
+                });
                 for (node, target_gain, pan) in
                     ids.into_iter().map(|node| (node, gain, pan)).chain(monitor)
                 {
@@ -2831,6 +2927,20 @@ impl Studio {
         let loaded = load_project_bytes(&bytes)?;
         let read_only = loaded.read_only;
         let mut project = loaded.project;
+        if project.tracks.iter().any(|track| track.frozen.is_some()) {
+            let project_file = std::path::absolute(path)
+                .map_err(|error| format!("Resolve project path: {error}"))?;
+            let directory = project_file.parent().expect("project path has a file name");
+            for frozen in project
+                .tracks
+                .iter_mut()
+                .filter_map(|track| track.frozen.as_mut())
+            {
+                if frozen.path.is_relative() {
+                    frozen.path = directory.join(&frozen.path);
+                }
+            }
+        }
         project
             .prepare_session()
             .map_err(|error| format!("Invalid Session project: {error}"))?;
@@ -3034,7 +3144,9 @@ impl Studio {
                         ui.weak("Track");
                     } else if let Some((track, _)) = self.selected_clip_pair() {
                         ui.label(&track.name).help("CLIP TRACK", "The track that holds the clip being edited.");
-                        if self.detail == Detail::Clip {
+                        if self.detail == Detail::Clip
+                            && (self.view == View::Session || track.frozen.is_none())
+                        {
                             self.step_view_switch(ui);
                         }
                     } else {
@@ -3054,10 +3166,18 @@ impl Studio {
                     return;
                 }
                 let selection = self.selected_clip_pair().map(|(track, clip)| (
-                    track.id, track.name.clone(), clip.clone()
+                    track.id, track.name.clone(), clip.clone(), track.frozen.is_some()
                 ));
                 match selection {
-                    Some((track_id, _, clip)) if matches!(clip.kind, ClipKind::Midi(_)) => {
+                    Some((_, _, clip, frozen)) if self.view == View::Arrangement
+                        && (frozen || (matches!(clip.kind, ClipKind::Midi(_))
+                            && self.selected_arrangement_clips().any(|(track, clip)| {
+                                track.frozen.is_some() && matches!(clip.kind, ClipKind::Midi(_))
+                            }))) =>
+                    {
+                        ui.label("Unfreeze the track to edit its Arrangement clips.");
+                    }
+                    Some((track_id, _, clip, _)) if matches!(clip.kind, ClipKind::Midi(_)) => {
                         if self.clip_shows_steps(&clip) && !self.piano_multi_clip() {
                             self.step_editor(ui, track_id, &clip);
                         } else {
@@ -3066,7 +3186,7 @@ impl Studio {
                     }
                     Some((track_id, name, clip @ Clip {
                         kind: ClipKind::Audio(_), ..
-                    })) => {
+                    }, _)) => {
                         self.audio_detail_editor(ui, track_id, &name, &clip);
                     }
                     _ => {
@@ -3357,7 +3477,9 @@ impl eframe::App for Studio {
         self.factory_credits_window(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
-        self.poll_mix_export();
+        self.poll_arrangement_export();
+        self.arrangement_export_window(ctx);
+        self.poll_track_print();
         self.poll_save(ctx);
         self.poll_autosave(ctx);
         self.recover_window(ctx);
@@ -3408,6 +3530,7 @@ impl eframe::App for Studio {
         if self.plugin_scan_job.is_some()
             || self.plugin_job.is_some()
             || self.export_job.is_some()
+            || self.track_print_job.is_some()
             || self.recorder.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -3708,6 +3831,10 @@ include!("studio_plugin_discovery.rs");
 include!("studio_plugin_render.rs");
 include!("studio_live_plugins.rs");
 include!("studio_export.rs");
+include!("studio_track_print.rs");
+include!("studio_export_dialog.rs");
+include!("studio_export_formats.rs");
+include!("studio_export_lame.rs");
 include!("studio_instruments.rs");
 include!("studio_lnf1.rs");
 include!("studio_instrument_sources.rs");
