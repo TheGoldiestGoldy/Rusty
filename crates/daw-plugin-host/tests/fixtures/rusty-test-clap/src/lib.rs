@@ -367,6 +367,9 @@ unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_
     for value in [state.level, state.follower, state.mode] {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
+    if std::env::var_os("RUSTY_TEST_CLAP_LARGE_STATE").is_some() {
+        bytes.resize(128 * 1024, 0);
+    }
     let stream = unsafe { &*stream };
     let Some(write) = stream.write else {
         return false;

@@ -14,6 +14,103 @@
 - Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
 - The card's AUTOMATED key lists only the parameters that have a lane.
 - Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
+
+## 7 December 2026: Recording input calibration (brief 090)
+
+- Audio Settings measures the selected recording route's loopback and saves a per-route offset with a manual override.
+- Hardware takes use that correction on the timeline. Live monitoring follows small input/output clock differences independently of the WAV.
+
+## 6 December 2026: Standalone JACK stereo capture (brief 030)
+
+- JACK playback and recording follow the running server's rate and period. Select JACK in Audio Settings and JACK capture in Devices. Restart playback to pick up a newly available server.
+
+## 6 December 2026: Media budget and cached waveforms (brief 070)
+
+- Settings > Audio stores the disk-streaming switch and the media budget. The live compiler streams the longest resident files when the budget is exceeded. Audio RAM shows shared PCM and prepared windows, and DISK shows read-ahead starvation.
+- Arrangement, Session and the clip editor read zoom-appropriate mip levels from the cached peak pyramid.
+
+## 6 December 2026: Session and recording disk streaming (brief 060)
+
+- Long Session slots launch, loop, switch and stop from the shared disk media cache. The existing quantization and gain ramps apply to resident and streamed slots.
+- Long takes start playback directly from the finalized WAV. The writer prepares hashes and waveform peaks during capture. Reopened projects use the usual media cache. A competing writer cannot overwrite an existing final WAV or claim another take’s partial file.
+
+## 5 December 2026: Arrangement disk streaming (brief 050)
+
+- Long Arrangement imports play from a session-rate disk cache with read-ahead for edited clips and loops. Set `RUSTIE_STREAMING=0` before launch to keep the resident playback path.
+
+## 5 December 2026: Count-in and punch recording (launch 12 PR A)
+
+- CNT cycles through 1, 2 or 4 bars of count-in or off. The transport shows a negative bar count before the take begins.
+- PUNCH enables a second Arrangement ruler bracket for bounded physical input, track-tap and MIDI recording.
+- Project schema 6 saves count-in and punch settings. Projects from schema 5 and earlier load with both modes off.
+
+## 5 December 2026: Retrospective MIDI capture (launch 12)
+
+- Capture recent hardware MIDI with CAPTURE or Ctrl+Shift+R. The result is an editable Arrangement clip with its original playback timing, or it starts at the playhead when the performance was played while stopped.
+- Estimate the tempo of a steady stopped performance in an empty project. One Undo removes the clip and restores the previous tempo.
+- Use OVR during regular MIDI recording to add notes and controllers to the clip at the take start.
+
+## 5 December 2026: Piano Roll and MIDI note tools (launch 14)
+
+- Added a quantize dialog with remembered settings, adjustable note transforms, chord stamping, Euclidean rhythms, and chord detection.
+- Edit several Arrangement MIDI clips on one timeline, display read-only ghosts from other clips, and toggle note names or velocity colors.
+- Added Piano Roll shortcuts for quantize, nudging, octave shifts, duplication, and velocity. Note tools and generators use document undo and redo.
+
+## 4 December 2026: Read-ahead transport (launch 24C)
+
+- Added the per-voice read-ahead transport in `media`: one normal-priority
+  reader thread services lock-free per-voice rings filled two seconds ahead in
+  the playback direction, forward and reverse, through the checksummed cache
+  reader. Seeks publish position, direction and generation together. Voices
+  use shared RAM windows for prepared starts and separate ring cursors.
+  Interpolated reads and loop seams use the same Hermite calculation as clip
+  playback. Starvation counts one episode per gap, and recovery fades carry
+  across render blocks. Arrangement, Session and export wiring follow in
+  later stages.
+
+## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
+
+- **Plug-ins keep running through structural edits.** While the Arrangement
+  plays, adding a device, renaming a track or editing clips no longer respawns
+  an unchanged plug-in's isolated worker: the running effect and its bridge
+  move into the new graph at the live swap (`EffectRack::adopt_live_from`,
+  keyed by the insert's stable identity). A held synth note keeps sounding;
+  the child process keeps its PID. Changed bundles, classes or chain places
+  respawn as before.
+- Adoption is planned only for live swaps; stopped edits, Session playback and
+  recording keep the full restart path. If a planned adoption misses, the UI
+  rebuilds once so the insert respawns instead of staying dry.
+- No project-format change; no new dependencies.
+## 4 December 2026: Stereo track-input recording (launch 08A)
+
+- Audio tracks can monitor and record another track at Pre FX, Post FX, or
+  Post Mixer, or capture the master mix. WAV takes use the graph's latency
+  compensation and retain their sample-aligned position when reopened.
+
+## 4 December 2026: Nested mixer groups (launch 08A)
+
+- Group buses can route into other groups. Arrangement fold arrows hide or
+  reveal descendants without changing playback. Group moves reject routing
+  cycles, and solo follows the selected channel through its parent buses.
+
+- Launch 07A: Arrangement lanes for FILTER resonance and BITCRUSHER wet, with graph-local ramps and manual fallback.
+
+## 3 December 2026: Stable native device IDs (launch 07A checkpoint)
+
+- Project format 5 adds persistent native instrument IDs and space for device, send and master automation lanes. Projects from format 4 and earlier retain their existing volume, pan and plug-in lanes.
+- Copying a channel gives its native devices new IDs and moves the copied lane links with them. Replacing a device of the same kind leaves the old lanes attached to their original ID.
+- Master volume, send levels and FILTER cutoff run in Arrangement playback and WAV export. On a track or master FILTER card, **Show cutoff automation** creates or reveals a lane at the current manual cutoff. Right-click a mixer send knob and select **Show send automation** to create a send lane. Other native effect and instrument parameters remain in development.
+- Saving an upgraded project retains tempo ramps and meter changes from brief 11 builds.
+
+## 4 December 2026: Long-audio cache foundation (launch 24B)
+
+- Added a standalone media loader with bounded decoding, reusable session-rate
+  PCM cache files, shared playback windows and persistent waveform peaks. Disk
+  playback and the Settings controls are later stages.
+- Reject incomplete fixed-block audio and FLAC with a declared sample count
+  during cache creation. Rebuild older cache manifests on access. Clips can
+  keep prepared windows and registered resident PCM across asset reloads.
+
 ## 3 December 2026: Close the licensing guard gaps (launch 29, follow-up)
 
 - Repository content now has its own explicit licence allowlist in `CONTENT_SOURCES.json` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`). The guard rejects any repository entry outside it, including `Unspecified`, and rejects an allowlist that contains non-commercial, proprietary, SSPL or BUSL terms. Previously only download sources were checked against a list.
@@ -61,7 +158,7 @@
 - **Trim and split** of a reversed or repitched clip work in source frames: trimming the right edge of a reversed clip cuts the end of what you hear.
 - **Slice to Drum Rack.** Right-click an audio clip or a Library sample, Slice to Drum Rack: 4, 8 or 16 equal slices, by grid (1/8 or 1/16 at the project tempo), or by transients (up to 16 slices at least 50 ms apart, with a sensitivity slider). One new MIDI track appears with a DRUM RACK whose pads each play a span of the one source file (nothing is copied into the project), plus a MIDI clip that plays the slices in the original order and timing. Cuts are moved to the nearest MIDI tick so the notes land on the slice starts to the sample. Undo removes the whole track in one step. A clip that is reversed has to be un-reversed first.
 - Playback, Session, export and offline plug-in rendering share the same reading code, so an export of a reversed or repitched clip is sample-identical to playback.
-- **Project files:** no format change. The new clip fields (`reversed`, `pitch_semitones`, `fine_cents`) and the pad `region` are optional and left out when unused, so files saved before open unchanged and a clip you never touch saves exactly as before. The integrated main branch writes format version 4.
+- **Project files:** no format change. The new clip fields (`reversed`, `pitch_semitones`, `fine_cents`) and the pad `region` are optional and left out when unused, so files saved before open unchanged and a clip you never touch saves exactly as before. Still format version 3.
 
 ## 2 December 2026: Sends, returns and master chain (launch 06)
 

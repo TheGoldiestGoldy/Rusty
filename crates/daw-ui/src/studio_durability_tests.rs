@@ -167,7 +167,7 @@ mod durability_tests {
     #[test]
     fn a_file_from_a_newer_rusty_opens_read_only_and_save_does_not_overwrite_it() {
         let dir = temp_dir("newer");
-        let path = dir.join("future.slate.json");
+        let path = dir.join("future.rusty");
         // Within the editor's 48-track / 48-clip limit so the loader accepts it.
         let mut project = large_project();
         project.tracks.truncate(8);
@@ -181,6 +181,7 @@ mod durability_tests {
         studio.load_project_path(path.clone());
         assert!(studio.read_only.is_some(), "{:?}", studio.error);
         assert!(studio.error.as_deref().unwrap_or("").contains("newer Rusty"));
+        assert!(studio.error.as_deref().unwrap_or("").contains("only the fields"));
         assert_eq!(studio.project.tracks.len(), 8, "known data still loads");
         studio.error = None;
         studio.project.tracks[0].name = "Edited".into();
@@ -188,28 +189,52 @@ mod durability_tests {
         studio.wait_for_save();
         assert!(studio.error.as_deref().unwrap_or("").contains("did not overwrite"));
         assert_eq!(fs::read(&path).unwrap(), bytes, "file untouched");
+
+        // The Save As picker can return the original file or a path alias.
+        let subdir = dir.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        for destination in [path.clone(), subdir.join("..").join("future.rusty")] {
+            studio.error = None;
+            studio.start_save(destination);
+            studio.wait_for_save();
+            assert!(
+                fs::read(&path).unwrap() == bytes,
+                "Save As replaced the original"
+            );
+            assert!(
+                studio.error.as_deref().unwrap_or("").contains("did not overwrite")
+            );
+        }
+
+        studio.error = None;
+        let copy = dir.join("copy.rusty");
+        studio.start_save(copy.clone());
+        studio.wait_for_save();
+        let saved = daw_core::load_project_bytes(&fs::read(copy).unwrap()).unwrap();
+        assert_eq!(saved.project.tracks[0].name, "Edited");
+        assert!(saved.read_only.is_none());
+        assert!(studio.read_only.is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes, "file untouched");
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn autosaves_rotate_and_recover_lists_them_newest_first() {
         let dir = temp_dir("autosave");
-        let legacy = dir.with_extension("slate.json");
+        let legacy = dir.join("autosave-1000.slate.json");
         fs::write(&legacy, b"{}").unwrap();
         for second in 0..8u64 {
             write_autosave(&dir, b"{}", 1_000 + second, AUTOSAVE_KEEP_DEFAULT).unwrap();
         }
-        let list = list_autosaves(&dir, &legacy);
+        let list = list_autosaves(&dir);
         let names: Vec<_> = list.iter().map(|e| e.written).collect();
-        assert_eq!(list.len(), AUTOSAVE_KEEP_DEFAULT + 1, "five rotating files plus the old single file");
-        assert_eq!(list[0].path, legacy, "the old single file was written just now");
-        assert_eq!(&names[1..], &[1007, 1006, 1005, 1004, 1003]);
+        assert_eq!(names, [1007, 1006, 1005, 1004, 1003]);
+        assert_eq!(fs::read(&legacy).unwrap(), b"{}", "old files stay on disk");
         // Two autosaves in the same second never overwrite each other.
         write_autosave(&dir, b"{}", 1007, AUTOSAVE_KEEP_DEFAULT).unwrap();
-        assert!(dir.join("autosave-1008.slate.json").is_file());
+        assert!(dir.join("autosave-1008.rusty").is_file());
         assert_eq!(age_label(1000, 1000 + 125), "2 min ago");
         fs::remove_dir_all(&dir).unwrap();
-        fs::remove_file(legacy).unwrap();
     }
 
     #[test]
@@ -221,7 +246,7 @@ mod durability_tests {
         let newest = write_autosave(&dir, &bytes, unix_now(), AUTOSAVE_KEEP_DEFAULT).unwrap();
         write_autosave(&dir, &bytes, unix_now() - 600, AUTOSAVE_KEEP_DEFAULT).unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
-        studio.recover_list = Some(list_autosaves(&dir, Path::new("")));
+        studio.recover_list = Some(list_autosaves(&dir));
         let ctx = eg_test_context();
         let mut labels = Vec::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| studio.recover_window(ctx));
@@ -239,7 +264,7 @@ mod durability_tests {
     #[test]
     fn saving_a_large_project_blocks_the_ui_thread_for_under_20_ms() {
         let dir = temp_dir("save");
-        let path = dir.join("large.slate.json");
+        let path = dir.join("large.rusty");
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = large_project();
         studio.history = ProjectHistory::new(&studio.project);
@@ -264,7 +289,7 @@ mod durability_tests {
     fn an_edit_made_during_a_background_save_stays_unsaved() {
         let dir = temp_dir("racing");
         let mut studio = Studio::with_sample_rate(48_000);
-        studio.project_path = Some(dir.join("p.slate.json"));
+        studio.project_path = Some(dir.join("p.rusty"));
         studio.dirty = true;
         studio.save_project(false);
         studio.project.name = "Changed meanwhile".into();

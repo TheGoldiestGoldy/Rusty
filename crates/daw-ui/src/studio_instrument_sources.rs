@@ -11,20 +11,48 @@
 /// The parts of `Studio` an instrument source may read or update. Built from
 /// disjoint field borrows so graph compilation can keep iterating the project's
 /// tracks while sources are created.
+type InstrumentKey = (u64, u64);
+
+impl Studio {
+    fn instrument_key(&self, track_id: u64) -> Option<InstrumentKey> {
+        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        Some((track_id, track.instrument.as_ref()?.uid))
+    }
+
+    fn prune_instrument_handles(&mut self) {
+        let keys: std::collections::HashSet<_> = self.project.tracks.iter()
+            .filter_map(|track| Some((track.id, track.instrument.as_ref()?.uid)))
+            .collect();
+        self.lnf1_handles.retain(|key, _| keys.contains(key));
+        self.native_handles.retain(|key, _| keys.contains(key));
+        self.drum_rack_handles.retain(|key, _| keys.contains(key));
+        self.sampler_handles.retain(|key, _| keys.contains(key));
+        self.multi_handles.retain(|key, _| keys.contains(key));
+    }
+
+    fn clear_instrument_handles(&mut self) {
+        self.lnf1_handles.clear();
+        self.native_handles.clear();
+        self.drum_rack_handles.clear();
+        self.sampler_handles.clear();
+        self.multi_handles.clear();
+    }
+}
+
 struct InstrumentSources<'a> {
     sample_rate: u32,
     soundfonts: &'a HashMap<String, SoundFontBank>,
     instrument_tones: &'a HashMap<u64, SoundFontTone>,
-    lnf1_handles: &'a mut HashMap<u64, Lnf1ParamHandle>,
-    native_handles: &'a mut HashMap<u64, daw_engine::NativeParamHandle>,
+    lnf1_handles: &'a mut HashMap<InstrumentKey, Lnf1ParamHandle>,
+    native_handles: &'a mut HashMap<InstrumentKey, daw_engine::NativeParamHandle>,
     soundfont_handles: &'a mut HashMap<u32, SoundFontHandle>,
     soundfont_error: &'a mut Option<String>,
     /// Decoded or synthesized DRUM RACK / SAMPLER audio, loaded off-thread.
     native_samples: &'a mut NativeSampleCache,
-    drum_rack_handles: &'a mut HashMap<u64, DrumRackHandle>,
-    sampler_handles: &'a mut HashMap<u64, SamplerHandle>,
+    drum_rack_handles: &'a mut HashMap<InstrumentKey, DrumRackHandle>,
+    sampler_handles: &'a mut HashMap<InstrumentKey, SamplerHandle>,
     multi_samples: &'a mut MultiSampleCache,
-    multi_handles: &'a mut HashMap<u64, MultiSamplerHandle>,
+    multi_handles: &'a mut HashMap<InstrumentKey, MultiSamplerHandle>,
 }
 
 impl InstrumentSources<'_> {
@@ -40,6 +68,7 @@ impl InstrumentSources<'_> {
         enable_live: bool,
     ) -> Option<Source> {
         if let Some(device) = instrument.native_device() {
+            let key = (track_id, instrument.uid);
             return match device.bank {
                 daw_core::LNF1_BANK => {
                     let params = instrument
@@ -48,7 +77,7 @@ impl InstrumentSources<'_> {
                         .unwrap_or_default();
                     let handle = self
                         .lnf1_handles
-                        .entry(track_id)
+                        .entry(key)
                         .or_insert_with(|| Lnf1ParamStore::new(params))
                         .clone();
                     handle.set_params(params);
@@ -65,7 +94,7 @@ impl InstrumentSources<'_> {
                     let values = native_values_for(instrument, kind);
                     let handle = self
                         .native_handles
-                        .entry(track_id)
+                        .entry(key)
                         .or_insert_with(|| NativeParamStore::new(&values))
                         .clone();
                     handle.set_values(&values);
@@ -83,7 +112,7 @@ impl InstrumentSources<'_> {
                     let params = daw_engine::DrumRackParams::from_state(state);
                     let handle = self
                         .drum_rack_handles
-                        .entry(track_id)
+                        .entry(key)
                         .or_insert_with(|| DrumRackShared::new(params))
                         .clone();
                     handle.set_params(params);
@@ -110,7 +139,7 @@ impl InstrumentSources<'_> {
                     self.multi_samples,
                     self.multi_handles,
                     self.sample_rate,
-                    track_id,
+                    key,
                     instrument.multisampler.as_ref()?,
                     !enable_live,
                 ),
@@ -120,7 +149,7 @@ impl InstrumentSources<'_> {
                     let params = daw_engine::SamplerParams::from_state(state);
                     let handle = self
                         .sampler_handles
-                        .entry(track_id)
+                        .entry(key)
                         .or_insert_with(|| SamplerShared::new(params))
                         .clone();
                     handle.set_params(params);
@@ -170,5 +199,101 @@ impl InstrumentSources<'_> {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod instrument_source_isolation_tests {
+    use super::*;
+
+    fn studio_with(instrument: BuiltinInstrument) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks[0].instrument = Some(instrument);
+        studio
+    }
+
+    #[test]
+    fn same_kind_replacement_has_its_own_state_key_and_live_handle() {
+        let kind = daw_engine::NativeKind::Piano;
+        let mut studio = studio_with(BuiltinInstrument::native(kind.bank(), "First", kind.default_values()));
+        studio.selected_track = Some(1);
+        let state_key = |studio: &mut Studio| {
+            midi_source_state_key(&studio.project.tracks[0], &mut studio.native_samples, true)
+        };
+        let _old_graph = studio.compiled_graph_with_live(true).unwrap();
+        let old_key = studio.instrument_key(1).unwrap();
+        let old_state = state_key(&mut studio);
+        let old_handle = studio.native_handles[&old_key].clone();
+        let mut values = kind.default_values();
+        values[0] = 0.123;
+        studio.set_native_values(1, &values, Some("Edited"));
+        assert_eq!(studio.instrument_key(1), Some(old_key));
+        assert_eq!(state_key(&mut studio), old_state);
+        assert_eq!(old_handle.get(0), 0.123);
+
+        studio.assign_native_device(kind, 0);
+        let new_key = studio.instrument_key(1).unwrap();
+        assert_ne!(new_key, old_key);
+        assert_ne!(state_key(&mut studio), old_state);
+        let _new_graph = studio.compiled_graph_with_live(true).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&studio.native_handles[&new_key], &old_handle));
+        assert_eq!(old_handle.get(0), 0.123);
+    }
+
+    #[test]
+    fn offline_graphs_do_not_share_or_reset_live_native_handles() {
+        let mut lnf = studio_with(BuiltinInstrument::lnf1(*daw_engine::Lnf1Params::default().values()));
+        let _live = lnf.compiled_graph_with_live(true).unwrap();
+        let handle = lnf.lnf1_handles[&lnf.instrument_key(1).unwrap()].clone();
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = lnf.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
+
+        let kind = daw_engine::NativeKind::Piano;
+        let mut native = studio_with(BuiltinInstrument::native(kind.bank(), "mda Piano", kind.default_values()));
+        let _live = native.compiled_graph_with_live(true).unwrap();
+        let handle = native.native_handles[&native.instrument_key(1).unwrap()].clone();
+        let mut values = kind.default_values();
+        values[0] = 0.123;
+        handle.set_values(&values);
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = native.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
+        assert_eq!(handle.get(0), 0.123);
+
+        let mut sampler = studio_with(BuiltinInstrument::sampler(SamplerState::default()));
+        let _live = sampler.compiled_graph_with_live(true).unwrap();
+        let handle = sampler.sampler_handles[&sampler.instrument_key(1).unwrap()].clone();
+        let mut params = handle.params();
+        params.gain = 0.123;
+        handle.set_params(params);
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = sampler.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
+        assert_eq!(handle.params().gain, 0.123);
+
+        let mut drum = studio_with(BuiltinInstrument::drum_rack(daw_core::DrumRackState::default()));
+        let _live = drum.compiled_graph_with_live(true).unwrap();
+        let handle = drum.drum_rack_handles[&drum.instrument_key(1).unwrap()].clone();
+        let mut params = handle.params();
+        params.pads[0].gain = 0.123;
+        handle.set_params(params);
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = drum.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
+        assert_eq!(handle.params().pads[0].gain, 0.123);
+    }
+
+    #[test]
+    fn offline_multisampler_does_not_share_the_live_handle() {
+        let sfz = SampleRef::File { path: "isolated-fixture.sfz".into() };
+        let state = MultiSamplerState { sfz: Some(sfz.clone()), ..Default::default() };
+        let mut studio = studio_with(BuiltinInstrument::multisampler(state));
+        studio.multi_samples.slots.insert(sfz, MultiSlot::Ready(std::sync::Arc::new(MultiSampleSet::default())));
+        let _live = studio.compiled_graph_with_live(true).unwrap();
+        let handle = studio.multi_handles[&studio.instrument_key(1).unwrap()].clone();
+        let before = std::sync::Arc::strong_count(&handle);
+        let _offline = studio.compiled_graph_with_live(false).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&handle), before);
     }
 }

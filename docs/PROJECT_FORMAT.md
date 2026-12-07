@@ -2,7 +2,7 @@
 
 ## Current project persistence
 
-The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The field list here is a summary; the authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v4-keys.txt`. Main fields:
+The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The field list here is a summary; the authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v5-keys.txt`. Main fields:
 
 ```text
 Project
@@ -11,10 +11,12 @@ Project
   tempo_map
   time_signature
   global_scale? (root and mode)
-  master (volume, native effects[])
+  master (volume, native effects[], automation[])
   tracks[]
     id, name, kind, volume, pan, muted, solo
     sends[] (return_id, level, pre_fader)
+    instrument? (bank, preset, native uid and payload)
+    automation[]
     clips[]
       id, start (ticks), duration (ticks), scale_override?
       kind: Audio { source: PathBuf, warped: bool }
@@ -25,12 +27,14 @@ Project
 
 ## Schema versions and migrations
 
-- `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 4** (`daw_core::CURRENT_SCHEMA_VERSION`).
+- `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 6** (`daw_core::CURRENT_SCHEMA_VERSION`).
 - Loading (`daw_core::load_project_bytes`): a current file deserializes directly. Any other file is parsed to a JSON tree, run through `migrate(value, from)` one step at a time (`v0_to_v1`, `v1_to_v2`, ...), then deserialized. Version 0 → 1 changes no shape; it makes two old fix-ups explicit: a blank `record_input`/`record_input_id` means automatic input, and a missing `name` becomes "Untitled".
 - Additive fields that do not bump the version (2 December 2026, launch 09): `AudioClip.reversed`, `pitch_semitones`, `fine_cents` and `DrumPad.region` (`start_frame`, `end_frame`, `rate`). All are `#[serde(default)]` and omitted at their defaults, so older files load unchanged and untouched clips save as before. An older Rusty that opens a file using them ignores the fields and plays the clip forward at its original pitch.
 - Version 2 → 3 (launch 06): adds an empty unity-gain `master` channel; tracks default to no sends and there are no Return tracks.
 - Version 3 → 4 (launch 02B): every plug-in insert on every track (Audio, MIDI, Group and Return alike) gets a `uid` (`legacy_insert_uid(track id, place)` for migrated inserts; new ones get a fresh id), and automation lanes may target `{"PluginParam": {"insert_uid": …, "param_id": …}}` with normalized 0..1 points. Returns, sends and the master channel from version 3 are kept unchanged. A version 2 file runs both steps. Older Rusty builds open a version 4 file read-only.
-- A file from a **newer** Rusty (higher `schema_version`) opens read-only with a message: fields this build knows load, the rest are ignored, and **Save refuses to overwrite that file**. Save As writes a copy in this build's format.
+- Version 4 → 5 (launch 07A): native instruments get a persistent nonzero `uid`. Migration assigns missing IDs deterministically while reserving existing native device IDs. Colliding native IDs are retired rather than choosing an arbitrary destination for a lane. Volume, Pan and PluginParam lanes keep their existing meaning. The new saved targets are `DeviceParam` (owning track's effect/instrument), `Send` (owning track to `return_id`), and `MasterVolume` / `MasterDevice` (stored in `master.automation`). Device parameters are normalized 0..1. Saves retain the optional `tempo_map.ramp_starts` and `meter_changes` fields written by brief 11 builds. Ramp playback, meter-aware Arrangement behavior and tempo automation are part of the brief 11 integration.
+- Version 5 → 6 (launch 12 PR A) adds `count_in_bars` (0, 1, 2 or 4) and the optional `punch_range`. A punch range has start and end ticks and an enabled flag. Older documents default to count-in off and no punch range. Both defaults are omitted from saves.
+- A file from a **newer** Rusty (higher `schema_version`) opens read-only when the known model can be decoded. An unknown enum variant, such as a schema 5 track automation target read by a schema 4 build, may instead prevent opening. A newer file is never overwritten by the older reader. Keep old originals and use Save As for migration review.
 - Saving always writes the current version (`ProjectSnapshot::to_json` / `project_to_json`). Downgrading to an older format is not supported.
 
 ### Rules for model changes (every agent)
@@ -39,13 +43,27 @@ Project
 2. **Renaming or removing** a field, or **changing what a value means** (units, ranges, enum meaning), additionally requires the migration step to rewrite old documents explicitly.
 3. `renaming_or_removing_a_saved_field_needs_a_migration` fails when a saved key disappears without these steps, and `every_fixture_opens_saves_and_reopens_identically` opens every fixture, saves it and compares the reopened project.
 
-Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every saved field: groups, mute/solo, effects with sidechain, input routing and channels, live plug-in state, drum rack, sampler, LNF-1, native params, automation, controller lanes, clip groove, Session slots, loop, tempo change, scale) and version 0 shapes derived from it: `v0-pre-group`, `v0-pre-input-channels`, `v0-pre-plugin-state`, `v0-wave1` (no loop, Session, groove or controller lanes) and `v0-blank-input-no-name`. `v2-current` (plug-in inserts without a `uid`), `v3-current` (launch 06: a Return track, sends and a master chain, inserts still without a `uid`) and `v4-current` (adds insert uids and plug-in parameter lanes, including one on a Return track) record each later version. They were generated from the model, not saved by old app builds.
+The existing optional track `group_id` also applies to Group tracks. It names
+the immediate parent bus. The project loader rejects group-routing cycles.
+Earlier builds that support only flat
+groups reject a project containing nested buses. Arrangement folding is view
+state and is reset on project load.
+
+Audio tracks can save an optional `input_tap`, either `"Master"` or a
+`Track` source with a track ID and `PreFx`, `PostFx` or `PostMixer` stage.
+The field is omitted for physical inputs. An unresolved source stays silent
+until an input is selected. An Audio clip can save `placement_offset_ns`
+for a recorded start between musical ticks. Both fields are optional under
+version 5. Earlier builds ignore them.
+
+Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every saved field: groups, mute/solo, effects with sidechain, input routing and channels, live plug-in state, drum rack, sampler, LNF-1, native params, automation, controller lanes, clip groove, Session slots, loop, tempo change, scale) and version 0 shapes derived from it: `v0-pre-group`, `v0-pre-input-channels`, `v0-pre-plugin-state`, `v0-wave1` (no loop, Session, groove or controller lanes) and `v0-blank-input-no-name`. `v2-current` adds plug-in inserts without a `uid`; `v3-current` adds a Return track, sends and a master chain; `v4-current` adds insert UIDs and plug-in parameter lanes, including one on a Return track. `v5-current` adds native instrument UIDs and native device, send and master automation targets. `v6-current` adds count-in and punch settings. The fixtures were generated from the model.
 
 ## Saving, autosave and recovery
 
+- Native projects use the `.rusty` extension. They still contain the same versioned JSON.
 - Save and autosave take a `ProjectSnapshot` on the UI thread (tracks are shared through `Arc`; only tracks changed since the last undo check are copied) and serialize and write it on a background thread. Writes stay atomic: temporary file, `sync_all`, `rename`. Quitting waits for a running save.
 - The main save is pretty JSON (readable diffs, about 23 ms and 10.6 MB for an 80-track, 50,000-note test project in a release build). Autosaves are compact JSON (about 6 ms and 3.6 MB for the same project).
-- Autosaves go to `~/.local/share/rustie/autosaves/<name>-<hash>/autosave-<unix seconds>.slate.json`, at most once a minute while there are unsaved edits, and the newest 5 are kept. File → Recover lists them (and the single autosave file older builds wrote) with their age.
+- Autosaves go to `~/.local/share/rustie/autosaves/<name>-<hash>/autosave-<unix seconds>.rusty`, at most once a minute while there are unsaved edits, and the newest 5 are kept. File → Recover lists them with their age. Failed autosaves leave the project revision eligible for a later retry.
 
 ### Portable project proposal (NOT IMPLEMENTED)
 

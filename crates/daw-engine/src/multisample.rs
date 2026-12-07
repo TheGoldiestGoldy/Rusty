@@ -494,11 +494,19 @@ impl MultiSamplerShared {
     }
 
     pub fn set(&self, state: &daw_core::MultiSamplerState) {
+        use daw_core::rack_params::MultiSamplerParam as P;
         let put = |cell: &AtomicU32, v: f32| cell.store(v.to_bits(), Ordering::Relaxed);
-        put(&self.gain, state.gain.clamp(0.0, 2.0));
-        put(&self.tune_st, state.tune_st.clamp(-24.0, 24.0));
-        put(&self.release_scale, state.release_scale.clamp(0.1, 4.0));
-        put(&self.velocity_sens, state.velocity_sens.clamp(0.0, 1.0));
+        let clamp = |param: P, value: f32| {
+            let (min, max) = param.range();
+            value.clamp(min, max)
+        };
+        put(&self.gain, clamp(P::Gain, state.gain));
+        put(&self.tune_st, clamp(P::Tune, state.tune_st));
+        put(
+            &self.release_scale,
+            clamp(P::ReleaseScale, state.release_scale),
+        );
+        put(&self.velocity_sens, clamp(P::Velocity, state.velocity_sens));
     }
 
     fn get(cell: &AtomicU32) -> f32 {
