@@ -612,11 +612,15 @@ fn open_cpal_capture(
         // A plug PCM can accept several channel counts. Request stereo for
         // the legacy first pair and the smallest real width for higher inputs.
         let preferred = minimum.max(sink.physical_channels.min(2));
+        let width_limit = daw_engine::driver::alsa_input_channels(id, rate);
+        if minimum > width_limit.unwrap_or(2) {
+            return Err(format!("The selected input {id} no longer has physical channel {minimum}"));
+        }
         device.supported_input_configs().map_err(|error| format!("Query {id}: {error}"))?
             .filter(|config| config.sample_format() == cpal::SampleFormat::F32
                 && (config.min_sample_rate()..=config.max_sample_rate()).contains(&rate))
             .map(|config| usize::from(config.channels()))
-            .filter(|&count| count >= minimum && count <= sink.physical_channels)
+            .filter(|&count| count >= minimum && width_limit.is_none_or(|limit| count <= limit))
             .min_by_key(|&count| (count < preferred, count))
             .ok_or_else(|| format!("The selected input {id} no longer supports the requested channels at {rate} Hz"))?
     };
@@ -988,21 +992,22 @@ impl InputProbe {
     }
 }
 
+fn jack_capture_source(physical_channels: usize) -> CaptureSource {
+    CaptureSource {
+        id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
+        label: if physical_channels == 2 { "JACK capture (stereo)" } else { "JACK capture" }.into(),
+        // Retain a stereo manual patch point on unnumbered or empty graphs.
+        channels: if physical_channels == 0 { 2 } else { physical_channels },
+    }
+}
+
 impl Studio {
     fn discover_capture_devices(backend: Backend, rate: u32) -> Result<Vec<CaptureSource>, String> {
         if backend == Backend::Jack {
             let graph = daw_engine::driver::JackGraph::open()
                 .ok_or("JACK input unavailable. Start the server and check its capture ports.")?;
             let channels = graph.system_ports(true).map_or(0, |ports| ports.len());
-            return Ok(vec![CaptureSource {
-                id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
-                // The stereo label appeared in some older projects. Their
-                // stable ID still resolves when the server has more ports.
-                label: if channels == 2 { "JACK capture (stereo)" } else { "JACK capture" }.into(),
-                // Keep the existing manual stereo patch point on servers
-                // with no default system ports.
-                channels: if channels == 0 { 2 } else { channels },
-            }]);
+            return Ok(vec![jack_capture_source(channels)]);
         }
         let mut sources = capture_sources_for_backend(backend, Self::available_input_devices())?;
         if backend == Backend::Alsa {

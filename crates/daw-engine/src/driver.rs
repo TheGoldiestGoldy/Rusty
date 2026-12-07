@@ -193,8 +193,12 @@ impl AudioDriver {
             Backend::PulseAudio => [Backend::PulseAudio, Backend::Alsa, Backend::Jack],
         };
         let minimum_channels = graph.required_output_channels();
-        let jack_graph = (desired.backend_preference == Backend::Jack).then(JackGraph::open).flatten();
-        let jack_ports = jack_graph.as_ref().and_then(|graph| graph.system_ports(false));
+        let jack_graph = (desired.backend_preference == Backend::Jack)
+            .then(JackGraph::open)
+            .flatten();
+        let jack_ports = jack_graph
+            .as_ref()
+            .and_then(|graph| graph.system_ports(false));
         let mut selected = None;
         let mut last_error = String::new();
         for backend in order {
@@ -203,7 +207,9 @@ impl AudioDriver {
                     selected = Some(value);
                     break;
                 }
-                Err(error) if desired.device_id.is_some() || minimum_channels > 1 => return Err(error),
+                Err(error) if desired.device_id.is_some() || minimum_channels > 1 => {
+                    return Err(error);
+                }
                 Err(error) => last_error = error.to_string(),
             }
         }
@@ -212,7 +218,9 @@ impl AudioDriver {
         })?;
         let opened_id = device.id().ok();
         let jack_before = if info.backend == "Jack" {
-            jack_graph.or_else(JackGraph::open).map(|graph| graph.stream_clients(false))
+            jack_graph
+                .or_else(JackGraph::open)
+                .map(|graph| graph.stream_clients(false))
         } else {
             None
         };
@@ -301,10 +309,16 @@ impl AudioDriver {
             .as_ref()
             .and_then(|before| JackRoute::opened(before, false, channels));
         if info.backend == "Jack"
-            && let Some(expected) = &jack_ports && !expected.is_empty()
-            && !info.jack_route.as_ref().is_some_and(|route| route.matches_system_ports(&expected[..channels]))
+            && let Some(expected) = &jack_ports
+            && !expected.is_empty()
+            && !info
+                .jack_route
+                .as_ref()
+                .is_some_and(|route| route.matches_system_ports(&expected[..channels]))
         {
-            return Err(DriverError::NoDevice("The JACK playback ports changed or did not match their channel numbers".into()));
+            return Err(DriverError::NoDevice(
+                "The JACK playback ports changed or did not match their channel numbers".into(),
+            ));
         }
         // Control-thread operation only. Never performs D-Bus or priority syscalls
         // from the real-time audio callback.
@@ -467,27 +481,40 @@ fn select_device(
                     && config.max_sample_rate() >= desired.sample_rate
             })
             .collect::<Vec<_>>();
-        let offered = compatible.iter().map(|config| usize::from(config.channels())).max().unwrap_or(0);
+        let offered = compatible
+            .iter()
+            .map(|config| usize::from(config.channels()))
+            .max()
+            .unwrap_or(0);
         let selected_id = device.id().ok().and_then(|id| device_key(&id));
         let physical_limit = match backend {
-            Backend::Jack => jack_ports.filter(|ports| !ports.is_empty()).map(<[String]>::len),
-            Backend::Alsa => selected_id.as_ref().filter(|id| id.id() != "default")
+            Backend::Jack => jack_ports
+                .filter(|ports| !ports.is_empty())
+                .map(<[String]>::len),
+            Backend::Alsa => selected_id
+                .as_ref()
+                .filter(|id| id.id() != "default")
                 .and_then(|id| alsa_channel_limit(&host, id, false, desired.sample_rate, offered)),
             Backend::PulseAudio => None,
         };
-        let width_limit = physical_limit.unwrap_or(if backend == Backend::PulseAudio { offered } else { offered.min(2) });
+        let width_limit = physical_limit.unwrap_or(offered);
+
         compatible.retain(|config| {
             let count = usize::from(config.channels());
-            count >= minimum_channels && count <= width_limit
+            count >= minimum_channels
+                && count <= width_limit
                 && (physical_limit.is_some() || minimum_channels == 1)
         });
-        if width_limit > 2 && backend != Backend::PulseAudio {
+        if physical_limit.is_some_and(|width| width > 2) {
             compatible.sort_by_key(|config| std::cmp::Reverse(config.channels()));
         } else {
             compatible.sort_by_key(|config| config.channels().abs_diff(2));
         }
         let Some(selected) = compatible.into_iter().next() else {
-            last_error = format!("{backend:?}/{name}: cannot open at least {minimum_channels} output channels at {} Hz", desired.sample_rate);
+            last_error = format!(
+                "{backend:?}/{name}: cannot open at least {minimum_channels} output channels at {} Hz",
+                desired.sample_rate
+            );
             continue;
         };
         let fixed = match (backend, selected.buffer_size()) {
@@ -525,7 +552,11 @@ fn select_device(
             device_id: selected_id.map(|id| id.to_string()).unwrap_or_default(),
             sample_rate: config.sample_rate,
             channels: config.channels,
-            physical_output_channels: if physical_limit.is_some() { config.channels } else { 0 },
+            physical_output_channels: if physical_limit.is_some() {
+                config.channels
+            } else {
+                0
+            },
             requested_fixed_buffer_frames: fixed,
             jack_buffer_frames_at_open,
             jack_route: None,

@@ -13,6 +13,53 @@ use daw_engine::{
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
 
+#[test]
+fn physical_pairs_are_isolated_and_live_edits_allocate_nothing() {
+    let graph = |direct_pair: Option<usize>, master_pair| {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut tone = |id, left, right| {
+            builder.add_node(NodeSpec::audio(
+                id,
+                Source::Samples {
+                    frames: vec![StereoFrame { left, right }; 512].into(),
+                    start_frame: 0,
+                },
+            ));
+        };
+        tone(1, 0.125, -0.25);
+        tone(2, 0.375, -0.5);
+        builder.add_node(NodeSpec::master(3));
+        builder.route(1, 3, 1.0);
+        builder.set_master_output_pair(master_pair);
+        if let Some(pair) = direct_pair {
+            builder.add_node(NodeSpec::returns(4));
+            builder.route(2, 4, 1.0);
+            builder.add_hardware_output(pair, 4);
+        }
+        builder.build().unwrap()
+    };
+    let physical = graph(Some(1), 0);
+    assert_eq!(physical.required_output_channels(), 4);
+    let (mut control, mut render) = create_engine(physical);
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0; 5 * 65];
+    assert_no_alloc(|| render.process_interleaved(&mut block, 5));
+    for frame in block.chunks_exact(5) {
+        assert_eq!(frame, [0.125, -0.25, 0.375, -0.5, 0.0]);
+    }
+    let mut single = [1.0; 5];
+    assert_no_alloc(|| render.process_interleaved(&mut single, 5));
+    assert_eq!(single, [0.125, -0.25, 0.375, -0.5, 0.0]);
+
+    assert!(control.replace_graph_live(graph(Some(1), 1), 1).is_err());
+    assert!(control.replace_graph_live(graph(None, 0), 2).is_ok());
+    let mut fade = [0.0; 5 * 257];
+    assert_no_alloc(|| render.process_interleaved(&mut fade, 5));
+    assert_eq!(fade[..5], [0.125, -0.25, 0.375, -0.5, 0.0]);
+    assert_eq!(fade[fade.len() - 5..], [0.125, -0.25, 0.0, 0.0, 0.0]);
+    assert!(fade.chunks_exact(5).all(|frame| frame[4] == 0.0));
+}
+
 #[cfg(feature = "native-pipewire")]
 #[test]
 fn provisional_pipewire_duplex_adapter_is_allocation_free() {

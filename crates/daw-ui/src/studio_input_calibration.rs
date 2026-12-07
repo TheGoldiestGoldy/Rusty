@@ -416,6 +416,9 @@ impl Studio {
         channels: InputChannelMap,
         driver: &AudioDriver,
     ) -> Option<i64> {
+        if self.hardware_outputs.master.is_some() {
+            return None;
+        }
         let observed_buffer = driver
             .telemetry()
             .health
@@ -567,6 +570,10 @@ impl Studio {
 
     fn settings_input_calibration(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "recording latency", None);
+        if self.hardware_outputs.master.is_some() {
+            ui.label("Select Out 1–2 on Master to measure or apply an input offset.");
+            return;
+        }
         if self.settings.calibration_job.is_some() {
             ui.label("Measuring the loopback…");
             if eg_key(

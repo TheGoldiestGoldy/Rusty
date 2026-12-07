@@ -131,19 +131,38 @@ pub(super) fn alsa_channel_limit(
     rate: u32,
     offered: usize,
 ) -> Option<usize> {
-    if offered <= 2 { return Some(offered); }
     let Some(raw) = alsa_raw_id(id) else {
-        return Some(if id.id() == "default" || offered >= 64 { offered.min(2) } else { offered });
+        return match offered {
+            0 | 64.. => None,
+            3.. if id.id() == "default" => None,
+            _ => Some(offered),
+        };
     };
-    let raw_width = devices_for_direction(host, input).into_iter()
+    if raw == *id {
+        return Some(offered);
+    }
+    let raw_width = devices_for_direction(host, input)
+        .into_iter()
         .find_map(|(choice, device)| (choice.id == raw).then_some(device))
         .and_then(|device| {
             let width = |config: cpal::SupportedStreamConfigRange| {
-                (config.min_sample_rate()..=config.max_sample_rate()).contains(&rate)
+                (config.min_sample_rate()..=config.max_sample_rate())
+                    .contains(&rate)
                     .then(|| usize::from(config.channels()))
             };
-            if input { device.supported_input_configs().ok()?.filter_map(width).max() }
-            else { device.supported_output_configs().ok()?.filter_map(width).max() }
+            if input {
+                device
+                    .supported_input_configs()
+                    .ok()?
+                    .filter_map(width)
+                    .max()
+            } else {
+                device
+                    .supported_output_configs()
+                    .ok()?
+                    .filter_map(width)
+                    .max()
+            }
         });
     Some(offered.min(raw_width?))
 }
@@ -151,9 +170,13 @@ pub(super) fn alsa_channel_limit(
 /// Maximum float PCM input width for an ALSA route at the live rate. ALSA's
 /// capability calls can open the PCM and belong on the control thread.
 pub fn alsa_input_channels(id: &DeviceId, rate: u32) -> Option<usize> {
-    let offered = direct_input_device(id)?.supported_input_configs().ok()?
-        .filter(|config| config.sample_format() == SampleFormat::F32
-            && (config.min_sample_rate()..=config.max_sample_rate()).contains(&rate))
+    let offered = direct_input_device(id)?
+        .supported_input_configs()
+        .ok()?
+        .filter(|config| {
+            config.sample_format() == SampleFormat::F32
+                && (config.min_sample_rate()..=config.max_sample_rate()).contains(&rate)
+        })
         .map(|config| usize::from(config.channels()))
         .max()?;
     let host = cpal::host_from_id(HostId::Alsa).ok()?;
@@ -199,9 +222,11 @@ impl JackRoute {
     /// physical names. The driver must refuse ambiguous numbering.
     pub fn matches_system_ports(&self, expected: &[String]) -> bool {
         let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        routes.len() == expected.len() && routes.iter().zip(expected).all(|((_, peers), port)| {
-            peers.as_slice() == std::slice::from_ref(port)
-        })
+        routes.len() == expected.len()
+            && routes
+                .iter()
+                .zip(expected)
+                .all(|((_, peers), port)| peers.as_slice() == std::slice::from_ref(port))
     }
 
     pub fn peer_label(&self) -> String {
@@ -312,15 +337,29 @@ impl JackGraph {
     /// The exact ordered numeric endpoints behind CPAL's automatic route.
     /// A sparse or ambiguous list cannot define physical channel numbers.
     pub fn system_ports(&self, capture: bool) -> Option<Vec<String>> {
-        let prefix = if capture { "system:capture_" } else { "system:playback_" };
-        let mut numbered = self.ports.keys().filter_map(|name| {
-            name.strip_prefix(prefix).map(|suffix| {
-                suffix.parse::<usize>().ok().map(|number| (number, name.clone()))
+        let prefix = if capture {
+            "system:capture_"
+        } else {
+            "system:playback_"
+        };
+        let mut numbered = self
+            .ports
+            .keys()
+            .filter_map(|name| {
+                name.strip_prefix(prefix).map(|suffix| {
+                    suffix
+                        .parse::<usize>()
+                        .ok()
+                        .map(|number| (number, name.clone()))
+                })
             })
-        }).collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>()?;
         numbered.sort_by_key(|(number, _)| *number);
         if numbered.len() > crate::graph::MAX_OUTPUT_PAIRS * 2
-            || numbered.iter().enumerate().any(|(index, (number, _))| *number != index + 1)
+            || numbered
+                .iter()
+                .enumerate()
+                .any(|(index, (number, _))| *number != index + 1)
         {
             return None;
         }

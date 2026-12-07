@@ -39,6 +39,7 @@ fn buffer_latency_ms(frames: u32, rate: u32) -> f32 {
 /// What the background probe found.
 #[derive(Default)]
 struct DeviceProbe {
+    jack_capture_channels: Option<usize>,
     outputs: Option<(Backend, Vec<daw_engine::driver::DeviceChoice>)>,
     /// The sound server's rate (PulseAudio/PipeWire), when it could be read.
     server_rate: Option<u32>,
@@ -482,6 +483,7 @@ impl Studio {
                 available.then_some(id)
             });
             let probe = DeviceProbe {
+                jack_capture_channels: graph.as_ref().map(|graph| graph.system_ports(true).map_or(0, |ports| ports.len())),
                 outputs,
                 server_rate: read_rate.then(Studio::negotiate_sample_rate),
                 returned_output,
@@ -497,6 +499,9 @@ impl Studio {
     }
 
     fn apply_device_probe(&mut self, probe: DeviceProbe) {
+        if self.backend == Backend::Jack && let Some(channels) = probe.jack_capture_channels {
+            self.capture_devices = Some((Instant::now(), Ok(vec![jack_capture_source(channels)])));
+        }
         if probe.server_rate.is_some() {
             self.audio_health.server_rate = probe.server_rate;
         }

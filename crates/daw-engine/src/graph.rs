@@ -1655,7 +1655,9 @@ impl AudioGraph {
             key.frames = [StereoFrame::ZERO; KEY_SLOTS];
         }
         self.hardware_master_delay.clear();
-        for delay in &mut self.hardware_output_delays { delay.clear(); }
+        for delay in &mut self.hardware_output_delays {
+            delay.clear();
+        }
     }
 
     /// Render `out.len()` (at most [`MAX_BLOCK`]) consecutive frames starting
@@ -1727,7 +1729,11 @@ impl AudioGraph {
 
     pub fn required_output_channels(&self) -> usize {
         let pairs = self.aux_output_pairs().max(self.master_output_pair + 1);
-        if self.master_output_pair == 0 && self.hardware_outputs.is_empty() { 1 } else { pairs * 2 }
+        if self.master_output_pair == 0 && self.hardware_outputs.is_empty() {
+            1
+        } else {
+            pairs * 2
+        }
     }
 
     pub(crate) fn master_output_pair(&self) -> usize {
@@ -1735,7 +1741,9 @@ impl AudioGraph {
     }
 
     pub(crate) fn aux_output_pairs(&self) -> usize {
-        self.hardware_outputs.last().map_or(0, |&(pair, _)| pair + 1)
+        self.hardware_outputs
+            .last()
+            .map_or(0, |&(pair, _)| pair + 1)
     }
 
     pub(crate) fn aux_output_nodes(&self) -> &[(usize, usize)] {
@@ -1749,16 +1757,26 @@ impl AudioGraph {
     }
 
     pub(crate) fn auxiliary_frame(&mut self, out: &mut [StereoFrame]) {
-        for (&(pair, node), delay) in self.hardware_outputs.iter().zip(&mut self.hardware_output_delays) {
+        for (&(pair, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
             out[pair].add(delay.process(self.scratch[node]));
         }
     }
 
     pub(crate) fn align_hardware_block(&mut self, master: &mut [StereoFrame]) {
         if self.hardware_master_delay.delay_samples() > 0 {
-            for frame in &mut *master { *frame = self.hardware_master_delay.process(*frame); }
+            for frame in &mut *master {
+                *frame = self.hardware_master_delay.process(*frame);
+            }
         }
-        for (&(_, node), delay) in self.hardware_outputs.iter().zip(&mut self.hardware_output_delays) {
+        for (&(_, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
             if delay.delay_samples() > 0 {
                 let start = node * MAX_BLOCK;
                 for frame in &mut self.node_out[start..start + master.len()] {
@@ -1878,11 +1896,20 @@ impl AudioGraph {
     /// and `old` plays its frames from here until it retires. Returns the
     /// number of sources taken over.
     pub(crate) fn adopt_state_from(&mut self, old: &mut AudioGraph) -> usize {
-        self.hardware_master_delay.copy_state_from(&old.hardware_master_delay);
-        for (&(pair, node), delay) in self.hardware_outputs.iter().zip(&mut self.hardware_output_delays) {
-            if let Some(position) = old.hardware_outputs.iter().position(|&(old_pair, old_node)| {
-                pair == old_pair && self.nodes[node].id == old.nodes[old_node].id
-            }) {
+        self.hardware_master_delay
+            .copy_state_from(&old.hardware_master_delay);
+        for (&(pair, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
+            if let Some(position) = old
+                .hardware_outputs
+                .iter()
+                .position(|&(old_pair, old_node)| {
+                    pair == old_pair && self.nodes[node].id == old.nodes[old_node].id
+                })
+            {
                 delay.copy_state_from(&old.hardware_output_delays[position]);
             }
         }
@@ -2365,16 +2392,29 @@ impl GraphBuilder {
         if self.master_output_pair >= MAX_OUTPUT_PAIRS {
             return Err(GraphError::InvalidRoute);
         }
-        let mut hardware_outputs = self.hardware_outputs.iter().map(|&(pair, id)| {
-            let index = self.nodes.iter().position(|node| node.id == id)
-                .filter(|&node| node != master && pair < MAX_OUTPUT_PAIRS)
-                .ok_or(GraphError::InvalidRoute)?;
-            Ok((pair, index))
-        }).collect::<Result<Vec<_>, _>>()?;
+        let mut hardware_outputs = self
+            .hardware_outputs
+            .iter()
+            .map(|&(pair, id)| {
+                let index = self
+                    .nodes
+                    .iter()
+                    .position(|node| node.id == id)
+                    .filter(|&node| node != master && pair < MAX_OUTPUT_PAIRS)
+                    .ok_or(GraphError::InvalidRoute)?;
+                Ok((pair, index))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         hardware_outputs.sort_by_key(|&(pair, _)| pair);
-        if hardware_outputs.iter().enumerate().any(|(index, &(_, node))| {
-            hardware_outputs[..index].iter().any(|&(_, previous)| previous == node)
-        }) {
+        if hardware_outputs
+            .iter()
+            .enumerate()
+            .any(|(index, &(_, node))| {
+                hardware_outputs[..index]
+                    .iter()
+                    .any(|&(_, previous)| previous == node)
+            })
+        {
             return Err(GraphError::InvalidRoute);
         }
 
@@ -2590,11 +2630,14 @@ impl GraphBuilder {
             .nodes
             .iter()
             .any(|node| node.source.has_blocking_media());
-        let hardware_latency = hardware_outputs.iter().map(|&(_, node)| arrival[node])
+        let hardware_latency = hardware_outputs
+            .iter()
+            .map(|&(_, node)| arrival[node])
             .fold(arrival[master], usize::max);
-        let hardware_output_delays = hardware_outputs.iter().map(|&(_, node)| {
-            DelayLine::new(hardware_latency - arrival[node])
-        }).collect();
+        let hardware_output_delays = hardware_outputs
+            .iter()
+            .map(|&(_, node)| DelayLine::new(hardware_latency - arrival[node]))
+            .collect();
         let hardware_master_delay = DelayLine::new(hardware_latency - arrival[master]);
         Ok(AudioGraph {
             has_blocking_media,
