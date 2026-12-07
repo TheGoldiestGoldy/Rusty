@@ -24,9 +24,9 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// `b"RSH1"` — first shared-memory exchange layout.
+/// `b"RSH1"` — Rusty shared-memory exchange magic.
 pub const SHM_MAGIC: u32 = 0x31485352;
-pub const SHM_VERSION: u32 = 1;
+pub const SHM_VERSION: u32 = 2;
 /// Slots in flight. The bridge publishes and waits for each block, so two
 /// would do; three keeps one spare while the child wakes.
 pub const SHM_SLOTS: u32 = 3;
@@ -40,6 +40,8 @@ pub const FLAG_PARAMS_REPORT: u32 = 1;
 /// the child woke). The host counts it as a miss and never reads the slot's
 /// output bytes, which may hold an older block.
 pub const FLAG_SKIPPED: u32 = 2;
+/// Output flag: an ordered state reply follows this block's other trailers.
+pub const FLAG_STATE_REPLY: u32 = 4;
 /// Native state markers on stdout in shared-memory mode (after a block the
 /// host asked state for): saved, then a sized blob; or failed.
 pub const STATE_SAVED_MARKER: u8 = 1;

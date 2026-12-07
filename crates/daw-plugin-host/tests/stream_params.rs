@@ -3,7 +3,9 @@
 //! in-tree test CLAP (`tests/fixtures/rusty-test-clap`), whose output is its
 //! Level parameter as DC.
 use daw_engine::live_plugin::{LiveAudioBlock, PluginTransport};
-use daw_engine::live_shm::{FLAG_PARAMS_REPORT, FLAG_WANT_STATE, HostShm, STATE_SAVED_MARKER};
+use daw_engine::live_shm::{
+    FLAG_PARAMS_REPORT, FLAG_STATE_REPLY, FLAG_WANT_STATE, HostShm, STATE_SAVED_MARKER,
+};
 use daw_engine::plugin_params::{
     LiveParamEvent, OPCODE_PARAMS, OPCODE_REFRESH, PluginParamValue, STATUS_PARAMS,
     decode_param_list, decode_param_report, encode_param_events, flags,
@@ -134,7 +136,10 @@ fn shared_worker_publishes_audio_before_writing_large_state() {
             output.frames[50..].iter().all(|frame| frame.left == 0.5),
             "{mode}"
         );
-        assert_eq!(ring.output_flags(sequence), FLAG_PARAMS_REPORT);
+        assert_eq!(
+            ring.output_flags(sequence),
+            FLAG_PARAMS_REPORT | FLAG_STATE_REPLY
+        );
         let values = decode_param_report(&read_sized(&mut worker.output)).unwrap();
         assert!(
             values

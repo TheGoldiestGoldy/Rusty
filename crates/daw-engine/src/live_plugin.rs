@@ -9,7 +9,7 @@ use daw_core::{PPQ, TempoMap, TimeSignature};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -412,7 +412,14 @@ struct ParamRamp {
 
 /// Control side of an isolated worker. It is used only by UI/worker threads —
 /// never by the audio callback — so a mutex and condition variable are safe.
-type StateExchange = Arc<(Mutex<Option<Result<Vec<u8>, String>>>, Condvar)>;
+#[derive(Default)]
+struct StateCapture {
+    next_id: u64,
+    active: Option<u64>,
+    answer: Option<Result<Vec<u8>, String>>,
+}
+
+type StateExchange = Arc<(Mutex<StateCapture>, Condvar)>;
 
 #[derive(Clone)]
 pub struct LivePluginControl {
@@ -430,6 +437,7 @@ pub struct LivePluginControl {
     editor_command: Arc<Mutex<Option<EditorCommand>>>,
     /// [`EditorState`] as the bridge last heard it.
     editor_state: Arc<AtomicU8>,
+    worker_id: usize,
     /// Why the last open failed ([`EditorFailure`] as u32; 0 = none).
     editor_failure: Arc<AtomicU32>,
 }
@@ -447,18 +455,22 @@ impl LivePluginControl {
     /// Ask the worker for a native state snapshot and wait (bounded) for it.
     /// Intended for project save on the UI thread, never for the audio callback.
     pub fn capture_state(&self, timeout: Duration) -> Result<Vec<u8>, String> {
-        {
-            let (slot, _) = &*self.state_slot;
-            *slot.lock().map_err(|_| "Plugin state channel poisoned")? = None;
-        }
-        self.state_request.store(true, Ordering::Release);
         let (slot, ready) = &*self.state_slot;
-        let guard = slot.lock().map_err(|_| "Plugin state channel poisoned")?;
-        let (guard, _) = ready
-            .wait_timeout_while(guard, timeout, |answer| answer.is_none())
+        let mut capture = slot.lock().map_err(|_| "Plugin state channel poisoned")?;
+        if capture.active.is_some() {
+            return Err("A plug-in state capture is already in progress".into());
+        }
+        capture.next_id = capture.next_id.wrapping_add(1);
+        capture.active = Some(capture.next_id);
+        self.state_request.store(true, Ordering::Release);
+        let (mut capture, _) = ready
+            .wait_timeout_while(capture, timeout, |capture| capture.answer.is_none())
             .map_err(|_| "Plugin state channel poisoned")?;
-        guard
-            .clone()
+        capture.active = None;
+        self.state_request.store(false, Ordering::Release);
+        capture
+            .answer
+            .take()
             .unwrap_or_else(|| Err("Plugin worker did not return state before the deadline".into()))
     }
 
@@ -467,13 +479,28 @@ impl LivePluginControl {
         self.state_request.load(Ordering::Acquire)
     }
 
-    pub fn take_state_request(&self) -> bool {
-        self.state_request.swap(false, Ordering::AcqRel)
+    /// Claim one request to keep pending across replies. The usual audio
+    /// block sees no request and never takes the state mutex.
+    pub fn take_state_request(&self) -> Option<u64> {
+        if !self.state_request_pending() {
+            return None;
+        }
+        let capture = self.state_slot.0.lock().ok()?;
+        if self.state_request.swap(false, Ordering::AcqRel) {
+            capture.active
+        } else {
+            None
+        }
     }
 
-    pub fn deliver_state(&self, answer: Result<Vec<u8>, String>) {
-        if let Ok(mut slot) = self.state_slot.0.lock() {
-            *slot = Some(answer);
+    /// Resolve only the originating request. A late reply cannot satisfy a
+    /// newer save after the original caller timed out.
+    pub fn deliver_state(&self, id: u64, answer: Result<Vec<u8>, String>) {
+        if let Ok(mut capture) = self.state_slot.0.lock()
+            && capture.active == Some(id)
+            && capture.answer.is_none()
+        {
+            capture.answer = Some(answer);
             self.state_slot.1.notify_all();
         }
     }
@@ -571,7 +598,7 @@ impl LivePluginControl {
     /// Identifies the worker behind this handle: a rebuilt graph starts new
     /// workers, each with its own id.
     pub fn worker_id(&self) -> usize {
-        Arc::as_ptr(&self.editor_state) as usize
+        self.worker_id
     }
 
     pub fn editor_state(&self) -> EditorState {
@@ -1066,9 +1093,10 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
     let stop = Arc::new(AtomicBool::new(false));
     let missed_blocks = Arc::new(AtomicU64::new(0));
     let (param_tx, param_rx) = RingBuffer::new(PARAM_QUEUE);
+    static NEXT_WORKER_ID: AtomicUsize = AtomicUsize::new(1);
     let control = LivePluginControl {
         state_request: Arc::new(AtomicBool::new(false)),
-        state_slot: Arc::new((Mutex::new(None), Condvar::new())),
+        state_slot: Arc::new((Mutex::new(StateCapture::default()), Condvar::new())),
         latency_samples: Arc::new(AtomicU32::new(0)),
         tail_samples: Arc::new(AtomicU32::new(0)),
         params: Arc::new(Mutex::new(PluginParamTable::default())),
@@ -1076,6 +1104,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         refresh_request: Arc::new(AtomicBool::new(false)),
         editor_command: Arc::new(Mutex::new(None)),
         editor_state: Arc::new(AtomicU8::new(EditorState::Closed as u8)),
+        worker_id: NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed),
         editor_failure: Arc::new(AtomicU32::new(0)),
     };
     let rt = LivePluginEffect {
@@ -1351,8 +1380,8 @@ mod live_state_control_tests {
         let thread = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < deadline {
-                if responder.take_state_request() {
-                    responder.deliver_state(Ok(b"preset-bytes".to_vec()));
+                if let Some(id) = responder.take_state_request() {
+                    responder.deliver_state(id, Ok(b"preset-bytes".to_vec()));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -1363,6 +1392,35 @@ mod live_state_control_tests {
             b"preset-bytes"
         );
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_late_state_reply_cannot_complete_the_next_capture() {
+        let (_, worker) = live_plugin_pair();
+        let control = worker.control();
+        let take_request = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(id) = control.take_state_request() {
+                    break id;
+                }
+                assert!(std::time::Instant::now() < deadline, "no capture request");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::thread::scope(|scope| {
+            let original = scope.spawn(|| control.capture_state(Duration::from_millis(150)));
+            let first_id = take_request();
+            assert!(original.join().unwrap().is_err());
+            let retry = scope.spawn(|| control.capture_state(Duration::from_secs(2)));
+            let second_id = take_request();
+            assert_ne!(first_id, second_id);
+            control.deliver_state(first_id, Ok(b"stale".to_vec()));
+            assert!(control.state_slot.0.lock().unwrap().answer.is_none());
+            control.deliver_state(second_id, Ok(b"current".to_vec()));
+            control.deliver_state(second_id, Err("duplicate".into()));
+            assert_eq!(retry.join().unwrap().unwrap(), b"current");
+        });
     }
 
     #[test]

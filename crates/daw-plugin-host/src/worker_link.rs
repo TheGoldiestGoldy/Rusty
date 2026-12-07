@@ -102,6 +102,7 @@ pub struct MainLink {
 pub struct Collected {
     pub state: Option<Result<Vec<u8>, String>>,
     pub report: Vec<PluginParamValue>,
+    pub report_received: bool,
     pub notices: Vec<Notice>,
 }
 
@@ -191,6 +192,7 @@ impl AudioLink {
                 out.state = Some(state);
             }
             MainReply::Report(values) => {
+                out.report_received = true;
                 self.outstanding = self.outstanding.saturating_sub(1);
                 // A later value for the same parameter replaces an earlier one.
                 for value in values {

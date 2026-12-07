@@ -735,6 +735,67 @@ pub struct Plugin {
     pub(crate) internal: Option<Box<dyn PluginInternal>>,
 }
 
+pub use crate::internal::plugin_impl::LiveControl;
+
+/// The processing half of a live instance. It cannot stop, reconfigure or
+/// destroy the plug-in, and never needs to take an editor lock.
+pub struct LiveProcessor<'a>(&'a mut Plugin);
+
+impl LiveProcessor<'_> {
+    /// Set the transport presented to the next processing call.
+    pub fn set_transport(
+        &mut self,
+        position: TransportPosition,
+        tempo: f64,
+        numerator: i32,
+        denominator: i32,
+        playing: bool,
+    ) -> Result<()> {
+        self.0.set_tempo(tempo)?;
+        self.0.set_time_signature(numerator, denominator)?;
+        self.0.set_playing(playing)?;
+        self.0.set_transport_position(position)
+    }
+
+    /// Queue normalized automation for the next processing block.
+    pub fn set_parameter_at(&mut self, id: u32, value: f64, offset: i32) -> Result<()> {
+        self.0.queue_processor_parameter_at(id, value, offset)
+    }
+
+    /// Queue a MIDI event at an offset within the next block.
+    pub fn send_midi_event_at(&mut self, event: MidiEvent, offset: i32) -> Result<()> {
+        self.0.send_midi_event_at(event, offset)
+    }
+
+    /// Process one block without acquiring the host meter lock.
+    pub fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()> {
+        // Match the normal API's DSP path without taking its audio meter lock.
+        self.0
+            .internal
+            .as_mut()
+            .expect("an open split has a host")
+            .process(buffers)
+    }
+}
+
+impl Plugin {
+    /// While a VST3 instance is processing, borrow a scoped audio half and
+    /// keep the controller on the calling thread. This must be called on the
+    /// initialization thread. The closure must join processing before returning
+    /// and keeps both halves alive for the life of the VST3 module.
+    pub fn with_live_split<T>(
+        &mut self,
+        run: impl FnOnce(LiveProcessor<'_>, &mut LiveControl) -> T,
+    ) -> Result<T> {
+        let mut control = self
+            .internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".into()))?
+            .scoped_live_control()?;
+        Ok(run(LiveProcessor(self), &mut control))
+    }
+}
+
 /// Project position supplied to a plugin, independent of the current tempo.
 /// Negative positions support preroll. `quarter_notes` must be finite.
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -747,6 +808,12 @@ pub struct TransportPosition {
 
 // Internal trait for hiding implementation details
 pub(crate) trait PluginInternal: Send {
+    fn scoped_live_control(&mut self) -> Result<LiveControl> {
+        Err(Error::Other(
+            "A live split requires a local VST3 instance".into(),
+        ))
+    }
+
     fn midi_controller_assignments(
         &self,
         _direction: crate::audio::BusDirection,

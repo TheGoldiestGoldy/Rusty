@@ -961,11 +961,13 @@ fn audio_loop(
             link.send(jobs);
             let collected = link.collect(true);
             let report = crate::stream_params::report_bytes(&collected.report);
-            let output_flags = if report.is_some() {
-                daw_engine::live_shm::FLAG_PARAMS_REPORT
-            } else {
-                0
-            };
+            let mut output_flags = 0;
+            if report.is_some() {
+                output_flags |= daw_engine::live_shm::FLAG_PARAMS_REPORT;
+            }
+            if collected.state.is_some() {
+                output_flags |= daw_engine::live_shm::FLAG_STATE_REPLY;
+            }
             job.output(&out_frames);
             if !job.finish(output_flags) {
                 break;

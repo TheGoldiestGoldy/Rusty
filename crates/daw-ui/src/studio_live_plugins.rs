@@ -83,7 +83,7 @@ use daw_core::model::ClapLiveInsert;
 use daw_core::plugin_state::{FORMAT_CLAP, FORMAT_VST3};
 use daw_engine::live_plugin::{
     LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect,
-    LivePluginWorker, live_plugin_pair,
+    live_plugin_pair,
 };
 use daw_engine::plugin_editor::{
     EditorFailure, EditorState, MAX_TITLE_BYTES, OPCODE_COMMAND, OPCODE_CONTROL,
@@ -113,6 +113,16 @@ fn read_sized_message(
     read_live_block(output, &mut payload, timeout).then_some(payload)
 }
 
+/// Only one capture can be in flight on a worker. Keep the ID even if the
+/// UI caller times out, so the eventual reply cannot complete a later save.
+fn claim_state_request(control: &LivePluginControl, pending: &mut Option<u64>) -> bool {
+    if pending.is_some() {
+        return false;
+    }
+    *pending = control.take_state_request();
+    pending.is_some()
+}
+
 /// Read what follows a reply's status (and audio): a state answer, a value
 /// report and notices, in that order. False when the worker broke framing.
 fn read_reply_trailers(
@@ -120,16 +130,22 @@ fn read_reply_trailers(
     status: u8,
     control: &LivePluginControl,
     timeout: Duration,
+    pending_state: &mut Option<u64>,
 ) -> bool {
+    let mut deliver_state = |answer| {
+        if let Some(id) = pending_state.take() {
+            control.deliver_state(id, answer);
+        }
+    };
     if status & 0x01 != 0 {
         let mut length = [0_u8; 4];
         if !read_live_block(output, &mut length, Duration::from_millis(1_000)) {
-            control.deliver_state(Err("Plugin state length was truncated".into()));
+            deliver_state(Err("Plugin state length was truncated".into()));
             return false;
         }
         let length = u32::from_le_bytes(length) as usize;
         if length > daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES {
-            control.deliver_state(Err(format!(
+            deliver_state(Err(format!(
                 "Plugin state is {length} bytes; limit is {}",
                 daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES
             )));
@@ -137,12 +153,12 @@ fn read_reply_trailers(
         }
         let mut state = vec![0_u8; length];
         if !read_live_block(output, &mut state, Duration::from_millis(1_000)) {
-            control.deliver_state(Err("Plugin state payload was truncated".into()));
+            deliver_state(Err("Plugin state payload was truncated".into()));
             return false;
         }
-        control.deliver_state(Ok(state));
+        deliver_state(Ok(state));
     } else if status & 0x02 != 0 {
-        control.deliver_state(Err("Plugin worker could not save native state".into()));
+        deliver_state(Err("Plugin worker could not save native state".into()));
     }
     if status & STATUS_PARAMS != 0 {
         let Some(report) = read_sized_message(output, MAX_PARAM_REPORT_BYTES, timeout)
@@ -317,7 +333,8 @@ fn decode_state_for_insert(
 /// messages cannot be safely distinguished from the rest of that frame.
 fn deliver_shm_state(
     output: &mut std::process::ChildStdout,
-    worker: &LivePluginWorker,
+    control: &LivePluginControl,
+    pending_state: &mut Option<u64>,
 ) -> bool {
     use daw_engine::live_shm::{STATE_FAILED_MARKER, STATE_SAVED_MARKER};
 
@@ -339,7 +356,9 @@ fn deliver_shm_state(
             _ => (Err("Plugin worker sent an invalid state marker".into()), false),
         }
     };
-    worker.control().deliver_state(result);
+    if let Some(id) = pending_state.take() {
+        control.deliver_state(id, result);
+    }
     complete
 }
 
@@ -401,8 +420,8 @@ fn prepare_live_plugin(
     if offline {
         effect.enable_offline_wait();
     }
-    // Keep control messages on pipes while both live formats use the same
-    // bounded shared-memory audio exchange.
+    // Live CLAP uses shared slots when available. Control payloads, VST3
+    // audio and offline audio use the paired worker's pipes.
     let shm_host = if is_clap && !offline {
         daw_engine::live_shm::HostShm::create(rate).map(|(shm, _)| shm)
     } else {
@@ -535,6 +554,7 @@ fn prepare_live_plugin(
             let mut last_child_check = std::time::Instant::now();
             let mut last_exchange = std::time::Instant::now();
             let mut command_bytes = Vec::new();
+            let mut pending_state = None;
             if let Some(mut shm) = shm {
                 let _ = daw_engine::realtime::request_realtime_for_tid(
                     daw_engine::realtime::current_kernel_tid(),
@@ -553,10 +573,11 @@ fn prepare_live_plugin(
                             EditorState::Open | EditorState::Opening
                         );
                         let due = control.editor_command_pending()
-                            || control.state_request_pending()
+                            || (pending_state.is_none() && control.state_request_pending())
+                            || (pending_state.is_some() && last_exchange.elapsed() >= Duration::from_millis(5))
                             || (editor_live && last_exchange.elapsed() >= Duration::from_millis(100));
                         if due {
-                            let want_state = control.take_state_request();
+                            let want_state = claim_state_request(&control, &mut pending_state);
                             let refresh = editor_live && control.take_param_refresh();
                             command_bytes.clear();
                             let command = control.take_editor_command();
@@ -580,7 +601,7 @@ fn prepare_live_plugin(
                             let mut status = [0_u8; 1];
                             if !read_live_block(&mut output, &mut status, timeout)
                                 || status[0] & STATUS_CONTROL == 0
-                                || !read_reply_trailers(&mut output, status[0], &control, timeout)
+                                || !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state)
                             {
                                 break;
                             }
@@ -590,9 +611,9 @@ fn prepare_live_plugin(
                         std::thread::sleep(Duration::from_micros(350));
                         continue;
                     };
-                    let want_state = worker.control().take_state_request();
+                    let want_state = claim_state_request(&control, &mut pending_state);
                     let refresh = worker.control().take_param_refresh();
-                    use daw_engine::live_shm::{FLAG_PARAMS_REPORT, FLAG_WANT_REFRESH, FLAG_WANT_STATE};
+                    use daw_engine::live_shm::{FLAG_PARAMS_REPORT, FLAG_STATE_REPLY, FLAG_WANT_REFRESH, FLAG_WANT_STATE};
                     let flags = (if want_state { FLAG_WANT_STATE } else { 0 })
                         | (if refresh { FLAG_WANT_REFRESH } else { 0 });
                     let timeout = if first_block { Duration::from_millis(2_500) } else { Duration::from_millis(150) };
@@ -600,12 +621,10 @@ fn prepare_live_plugin(
                         shm.wait_done(sequence, std::time::Instant::now() + timeout)
                             .map(|processed| (processed, shm.output_flags(sequence)))
                     }) else {
-                        if want_state {
-                            worker.control().deliver_state(Err("Plugin worker missed the state deadline".into()));
-                        }
                         break;
                     };
                     first_block = false;
+                    last_exchange = std::time::Instant::now();
                     processed.sequence = block.sequence;
                     processed.transport = block.transport;
                     if output_flags & FLAG_PARAMS_REPORT != 0 {
@@ -616,7 +635,7 @@ fn prepare_live_plugin(
                         };
                         worker.control().update_params(|table| { table.apply_report(&report); });
                     }
-                    if want_state && !deliver_shm_state(&mut output, &worker) {
+                    if output_flags & FLAG_STATE_REPLY != 0 && !deliver_shm_state(&mut output, &control, &mut pending_state) {
                         break;
                     }
                     let _ = worker.send(processed);
@@ -638,13 +657,14 @@ fn prepare_live_plugin(
                         EditorState::Open | EditorState::Opening
                     );
                     let due = control.editor_command_pending()
-                        || control.state_request_pending()
+                        || (pending_state.is_none() && control.state_request_pending())
+                        || (pending_state.is_some() && last_exchange.elapsed() >= Duration::from_millis(5))
                         || (editor_live && last_exchange.elapsed() >= Duration::from_millis(100));
                     if !due {
                         std::thread::sleep(Duration::from_micros(350));
                         continue;
                     }
-                    let want_state = control.take_state_request();
+                    let want_state = claim_state_request(&control, &mut pending_state);
                     // Values moved in the plug-in's window reach the card.
                     let refresh = editor_live && control.take_param_refresh();
                     command_bytes.clear();
@@ -662,18 +682,15 @@ fn prepare_live_plugin(
                     if !write_live_block(&mut input, &encoded[..1 + command_bytes.len()], timeout)
                         || !read_live_block(&mut output, &mut status, timeout)
                         || status[0] & STATUS_CONTROL == 0
-                        || !read_reply_trailers(&mut output, status[0], &control, timeout)
+                        || !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state)
                     {
                         eprintln!("Live plugin worker stopped answering control packets");
-                        if want_state {
-                            control.deliver_state(Err("Plugin worker stopped answering".into()));
-                        }
                         break;
                     }
                     last_exchange = std::time::Instant::now();
                     continue;
                 };
-                let want_state = control.take_state_request();
+                let want_state = claim_state_request(&control, &mut pending_state);
                 let refresh = control.take_param_refresh();
                 let command = control.take_editor_command();
                 encoded[0] = u8::from(want_state)
@@ -735,9 +752,6 @@ fn prepare_live_plugin(
                     },
                 ) {
                     eprintln!("Live plugin child stopped consuming audio; using dry fallback");
-                    if want_state {
-                        control.deliver_state(Err("Plugin worker stopped accepting audio".into()));
-                    }
                     break;
                 }
                 let timeout = if offline {
@@ -750,23 +764,15 @@ fn prepare_live_plugin(
                 let mut status = [0_u8; 1];
                 if !read_live_block(&mut output, &mut status, timeout) {
                     eprintln!("Live plugin worker missed IPC deadline or exited; using dry fallback");
-                    if want_state {
-                        control.deliver_state(Err(
-                            "Plugin worker missed the state deadline".into(),
-                        ));
-                    }
                     break;
                 }
                 if !read_live_block(&mut output, &mut encoded[..AUDIO_BYTES], timeout) {
                     eprintln!("Live plugin worker returned a truncated audio block; using dry fallback");
-                    if want_state {
-                        control.deliver_state(Err("Plugin worker returned truncated audio".into()));
-                    }
                     break;
                 }
                 first_block = false;
                 last_exchange = std::time::Instant::now();
-                if !read_reply_trailers(&mut output, status[0], &control, timeout) {
+                if !is_vst3 && !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state) {
                     eprintln!("Live plugin worker sent a broken reply trailer");
                     break;
                 }
@@ -787,7 +793,14 @@ fn prepare_live_plugin(
                 } else {
                     let _ = worker.send(processed);
                 }
+                if is_vst3 && !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state) {
+                    eprintln!("Live VST3 worker sent a broken reply trailer");
+                    break;
+                }
             }
+            }
+            if let Some(id) = pending_state {
+                control.deliver_state(id, Err("Plugin worker stopped before returning state".into()));
             }
             // The editor window lived in the worker process.
             if control.editor_state() != EditorState::Failed {

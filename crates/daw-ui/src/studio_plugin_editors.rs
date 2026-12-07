@@ -270,6 +270,46 @@ mod plugin_editor_tests {
     }
 
     #[test]
+    #[ignore = "requires a private RUSTY_TEST_CLAP_STATE_GATE directory and the workspace fixture"]
+    fn stopped_clap_saves_keep_polling_after_the_first_reply_on_both_transports() {
+        let gate = PathBuf::from(std::env::var_os("RUSTY_TEST_CLAP_STATE_GATE").unwrap());
+        let mut exercised = false;
+        super::plugin_param_tests::with_fixture(|clap| {
+            exercised = true;
+            let insert = super::plugin_param_tests::fixture_insert(clap);
+            for offline in [false, true] {
+                // Offline selects the same CLAP pipe protocol as live fallback.
+                let (effect, control, runtime) = prepare_live_plugin(&insert, 48_000, false, offline).unwrap();
+                assert_eq!(control.editor_state(), EditorState::Closed);
+                let entered = gate.join("entered");
+                let hold = gate.join("hold");
+                if entered.exists() {
+                    fs::remove_file(&entered).unwrap();
+                }
+                fs::write(&hold, b"").unwrap();
+                std::thread::scope(|scope| {
+                    let save = scope.spawn(|| control.capture_state(Duration::from_secs(1)));
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    while !entered.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let callback_entered = entered.exists();
+                    // Exceed the first control response's 20 ms collection window.
+                    std::thread::sleep(Duration::from_millis(75));
+                    fs::remove_file(&hold).unwrap();
+                    assert!(callback_entered, "no CLAP state request");
+                    assert_eq!(save.join().unwrap().unwrap().len(), 24);
+                });
+                assert_eq!(runtime.missed_blocks.load(Ordering::Relaxed), 0);
+                assert!(!runtime.bridge.is_finished());
+                drop(effect);
+                runtime.bridge.join().unwrap();
+            }
+        });
+        assert!(exercised, "the workspace CLAP worker fixture must be built");
+    }
+
+    #[test]
     fn editor_title_names_track_and_plugin() {
         let ctx = eg_test_context();
         let creation = eframe::CreationContext::_new_kittest(ctx);

@@ -361,6 +361,21 @@ static PARAMS_EXT: clap_plugin_params = clap_plugin_params {
 };
 
 unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_ostream) -> bool {
+    if let Some(directory) = std::env::var_os("RUSTY_TEST_CLAP_STATE_GATE") {
+        let directory = std::path::PathBuf::from(directory);
+        if directory.join("hold").exists() {
+            if std::fs::write(directory.join("entered"), b"").is_err() {
+                return false;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while directory.join("hold").exists() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
     // SAFETY: valid plugin and stream for the call.
     let state = &unsafe { this(plugin) }.state;
     let mut bytes = Vec::with_capacity(24);

@@ -2,7 +2,7 @@
 
 **2026-12-03 07A local checkpoint:** Inherited FILTER resonance and BITCRUSHER wet automation overlays plus device lane authoring are in the isolated 07A working tree. Workspace 713 passed / 16 ignored, strict Clippy and release allocation 40 passed; headless graph handover matched an uninterrupted render after the crossfade. A 64-lane CPU comparison missed 443/11,250 deadlines even in the manual baseline on a loaded host; realtime capacity and human listening remain unqualified. Shared Git metadata is read-only, blocking fetch/commit/push. Schema 5 remains unmerged and owner-gated. See `docs/agent-reports/2026-12-03-07a-native-implementation-report.md`.
 
-**2026-12-07 local plug-in checkpoint:** Current upstream, project-scoped editor wishes and worker block-start timestamps are verified at `99a2d92`. VST3 still substitutes audio during editor attachment and PR #55 is unmerged. See the [110–130 follow-up](docs/agent-reports/2026-12-07-plugin-editor-transport-followup.md).
+**2026-12-07 VST3 integration checkpoint:** The retained plug-in branch has a scoped, owner-approved VST3 host patch. In-tree dual- and single-component Xvfb fixtures passed 20 editor cycles each for effects and instruments, with zero late or substituted blocks. See the [VST3 verification record](docs/agent-reports/2026-12-07-vst3-live-host-split.md).
 
 **2026-12-03 isolated launch 03A:** Draft PR #55 integrates main `2c395230`. A VST3 worker checkpoint bounds editor-mutex acquisition and preserves the latest skipped automation values. Dry/silent blocks and VST3 controller ownership remain unresolved. See the [03A contention report](docs/agent-reports/2026-12-03-launch-03a-vst3-contention.md) for gates and reproduction.
 

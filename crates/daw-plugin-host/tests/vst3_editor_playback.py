@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the isolated VST3 worker under Xvfb with gated owner-thread calls."""
+
+import argparse
+import os
+import select
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+
+RATE = 48_000
+DEADLINE = 512 / RATE
+BLOCK = 128
+CONTROL = 128
+STATE = 1
+PARAMS = 2
+REPORT = 4
+COMMAND = 8
+NOTICES = 8
+SUBSTITUTED = 16
+TRANSPORT = struct.pack("<BBBB8dQi", 1, 4, 4, 0, 120.0, *([0.0] * 7), 0, 0)
+
+
+def read_exact(fd, size):
+    data = bytearray()
+    timeout = time.monotonic() + 2
+    while len(data) < size:
+        ready, _, _ = select.select([fd], [], [], max(0, timeout - time.monotonic()))
+        if not ready:
+            raise TimeoutError(f"worker returned {len(data)} of {size} bytes")
+        chunk = os.read(fd, size - len(data))
+        if not chunk:
+            raise EOFError(f"worker returned {len(data)} of {size} bytes before exit")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def sized(fd):
+    length, = struct.unpack("<I", read_exact(fd, 4))
+    assert length <= 1024 * 1024, length
+    return read_exact(fd, length)
+
+
+def editor_command(kind):
+    title = b"Rusty gated VST3 editor" if kind == 1 else b""
+    return struct.pack("<BH", kind, len(title)) + title
+
+
+class Worker:
+    def __init__(self, process, instrument):
+        self.process = process
+        self.instrument = instrument
+        self.output = process.stdout.fileno()
+        assert read_exact(self.output, 41)[0] == ord("R")
+        sized(self.output)  # Parameter list.
+        self.blocks = self.late = self.substitutions = 0
+        self.worst = 0.0
+
+    def exchange(self, level=None, *, opcode=0, command=None, note_on=False, gain=None):
+        control = level is None
+        if control:
+            opcode |= CONTROL
+        if command is not None:
+            opcode |= COMMAND
+        if gain is not None:
+            opcode |= PARAMS
+        packet = bytearray([opcode])
+        if not control:
+            packet.extend(TRANSPORT)
+            packet.extend(struct.pack(f"<{BLOCK * 2}f", *([level] * (BLOCK * 2))))
+            if self.instrument:
+                midi = bytes([1, 0, 60, 100, 1]) if note_on else b""
+                packet.extend(midi.ljust(257, b"\0"))
+            if gain is not None:
+                packet.extend(struct.pack("<BBId", 1, 0, 0, gain))
+        if command is not None:
+            packet.extend(editor_command(command))
+        start = time.monotonic()
+        self.process.stdin.write(packet)
+        self.process.stdin.flush()
+        status = read_exact(self.output, 1)[0]
+        assert bool(status & CONTROL) == control, status
+        if not control:
+            pcm = struct.unpack(f"<{BLOCK * 2}f", read_exact(self.output, BLOCK * 8))
+            took = time.monotonic() - start
+            self.blocks += 1
+            self.late += took >= DEADLINE
+            self.substitutions += bool(status & SUBSTITUTED)
+            self.worst = max(self.worst, took)
+        else:
+            pcm = ()
+        state = sized(self.output) if status & STATE else None
+        report = sized(self.output) if status & REPORT else None
+        notices = []
+        if status & NOTICES:
+            count = read_exact(self.output, 1)[0]
+            notices = [kind for kind, _ in struct.iter_unpack("<BI", read_exact(self.output, 5 * count))]
+        assert not status & 2, f"worker rejected state capture: {status:#x}"
+        assert 3 not in notices, "worker refused the editor"
+        return pcm, state, report, notices
+
+    def wet(self, level, expected_gain=1.0, **kwargs):
+        pcm, state, report, notices = self.exchange(level, **kwargs)
+        expected = 0.125 * expected_gain if self.instrument else 0.5 * expected_gain * level
+        assert set(pcm) == {expected}, (set(pcm), expected)
+        return state, report, notices
+
+
+@contextmanager
+def start_worker(executable, bundle, gate, instrument, state=None):
+    args = [executable, "stream-vst3-instrument" if instrument else "stream-vst3-effect", bundle, str(RATE)]
+    if state is not None:
+        args.append(state)
+    env = {**os.environ, "RUSTY_VST3_TEST_GATE": str(gate)}
+    if instrument:
+        env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
+    else:
+        env.pop("RUSTY_VST3_TEST_INSTRUMENT", None)
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as process:
+        try:
+            yield Worker(process, instrument)
+            if process.poll() is None:
+                process.stdin.close()
+                assert process.wait(timeout=4) == 0, "worker failed to shut down cleanly"
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=4)
+
+
+def wait_for(description, check):
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if result := check():
+            return result
+        time.sleep(0.002)
+    raise AssertionError(f"Timed out waiting for {description}")
+
+
+def arm(directory, operation):
+    (directory / f"entered-{operation}").unlink(missing_ok=True)
+    (directory / f"release-{operation}").unlink(missing_ok=True)
+    (directory / f"hold-{operation}").touch()
+
+
+def wait_entered(directory, operation):
+    wait_for(f"{operation} callback", (directory / f"entered-{operation}").exists)
+
+
+def release(directory, operation):
+    (directory / f"release-{operation}").touch()
+
+
+def check_case(executable, bundle, directory, instrument):
+    directory.mkdir()
+    with start_worker(executable, bundle, directory, instrument) as worker:
+        worker.wet(0.5, note_on=True)
+        for _ in range(20):
+            arm(directory, "attach")
+            worker.wet(0.5, command=1)
+            wait_entered(directory, "attach")
+            for level in (0.25, 0.5, 0.75, 1.0):
+                assert 1 not in worker.wet(level)[2], "attached callback is still held"
+            release(directory, "attach")
+            wait_for("editor opening", lambda: 1 in worker.wet(0.5)[2])
+            if 2 not in worker.wet(0.5, command=2)[2]:
+                wait_for("editor closing", lambda: 2 in worker.wet(0.5)[2])
+
+        arm(directory, "format")
+        gain = 0.375
+        assert worker.wet(0.5, gain, gain=gain)[1] is None
+        wait_entered(directory, "format")
+        for level in (0.25, 0.75):
+            assert worker.wet(level, gain)[1] is None, "formatting callback is still held"
+        release(directory, "format")
+        report = wait_for("formatted gain", lambda: worker.wet(0.5, gain)[1])
+        assert struct.unpack_from("<HId", report) == (1, 0, gain)
+        assert report[15:] == b"0.375", report
+
+        arm(directory, "state")
+        assert worker.wet(0.5, gain, opcode=STATE)[0] is None
+        wait_entered(directory, "state")
+        for level in (0.25, 0.75):
+            assert worker.wet(level, gain)[0] is None, "state callback is still held"
+        release(directory, "state")
+        # Poll only the control protocol, as the app does after stopping.
+        state = wait_for("state snapshot", lambda: worker.exchange()[1])
+        path = directory / "captured.state"
+        path.write_bytes(state)
+        print(
+            f"{bundle.stem} {'instrument' if instrument else 'effect'}: 20 cycles, "
+            f"{worker.blocks} blocks, {worker.late} late, {worker.substitutions} substituted, "
+            f"longest PCM reply {worker.worst * 1000:.2f} ms",
+            flush=True,
+        )
+        assert worker.late == worker.substitutions == 0
+
+    with start_worker(executable, bundle, directory, instrument, path) as worker:
+        worker.wet(0.5, gain, note_on=True, command=1)
+        wait_for("restored worker editor opening", lambda: 1 in worker.wet(0.5, gain)[2])
+        worker.process.kill()
+        worker.process.wait(timeout=4)
+    with start_worker(executable, bundle, directory, instrument, path) as worker:
+        worker.wet(0.5, gain, note_on=True, command=1)
+        wait_for("editor reopening after crash", lambda: 1 in worker.wet(0.5, gain)[2])
+    print("  owner-thread formatting and save, state restore, and crash/reopen passed", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--target-dir", type=Path, required=True)
+    options = parser.parse_args()
+    manifest = Path(__file__).resolve().parent / "fixtures/rusty-test-vst3/Cargo.toml"
+    with tempfile.TemporaryDirectory(prefix="rusty-vst3-editor-test-") as temporary:
+        root = Path(temporary)
+        for name, features in (("DualComponent", []), ("SingleComponent", ["--features", "single-component"])):
+            subprocess.run(
+                ["cargo", "build", "--locked", "--manifest-path", str(manifest),
+                 "--target-dir", str(options.target_dir.resolve()), *features],
+                check=True,
+            )
+            bundle = root / f"{name}.vst3"
+            contents = bundle / "Contents/x86_64-linux"
+            contents.mkdir(parents=True)
+            shutil.copyfile(options.target_dir / "debug/librusty_slow_view_fixture.so", contents / f"{name}.so")
+            for instrument in (False, True):
+                check_case(options.worker.resolve(), bundle, root / f"{name}-{instrument}", instrument)
+
+
+if __name__ == "__main__":
+    main()
