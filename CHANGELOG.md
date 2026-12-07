@@ -1,5 +1,10 @@
 # Changelog
 
+## 7 December 2026: Recording input calibration (brief 090)
+
+- Audio Settings measures the selected recording route's loopback and saves a per-route offset with a manual override.
+- Hardware takes use that correction on the timeline. Live monitoring follows small input/output clock differences independently of the WAV.
+
 ## 6 December 2026: Standalone JACK stereo capture (brief 030)
 
 - JACK playback and recording follow the running server's rate and period. Select JACK in Audio Settings and JACK capture in Devices. Restart playback to pick up a newly available server.

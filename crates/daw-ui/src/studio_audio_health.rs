@@ -109,7 +109,7 @@ impl Studio {
     }
 
     fn set_buffer_frames(&mut self, frames: u32) {
-        if frames == self.buffer_frames || !AUDIO_BUFFER_SIZES.contains(&frames) {
+        if frames == self.buffer_frames || !AUDIO_BUFFER_SIZES.contains(&frames) || self.settings.calibration_job.is_some() {
             return;
         }
         if self.recorder.is_some() {
@@ -236,6 +236,9 @@ impl Studio {
 
     /// RESTART AUDIO after a caught panic.
     fn restart_audio(&mut self) {
+        if self.settings.calibration_job.is_some() {
+            return;
+        }
         self.audio_health.engine_failed = false;
         self.error = None;
         self.drop_all_drivers();

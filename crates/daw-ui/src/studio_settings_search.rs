@@ -35,6 +35,7 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
         (Audio, "Media budget", "Choose the limit for resident audio and prepared heads."),
         (Audio, "Audio RAM", "Read the amount of shared resident audio and streaming heads."),
         (Audio, "Stream status", "Check the live backend, sample rate, buffer, output delay and dropouts (XRUNs)."),
+        (Audio, "Measure latency", "Measure a recording loopback or set a manual input offset for the selected route."),
         (Devices, "Audio input", "Choose the recording input saved on the selected audio track."),
         (Devices, "Channels", "Choose the physical channels recorded on the selected audio track."),
         (Devices, "MIDI input", "Choose or disconnect the MIDI keyboard used for live input."),

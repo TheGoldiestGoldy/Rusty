@@ -96,6 +96,10 @@ struct AppSettings {
     /// never write to the real home folder unless they point it at a
     /// temporary folder.
     config_dir: Option<PathBuf>,
+    input_calibrations: InputCalibrations,
+    confirmed_input_calibrations: BTreeSet<String>,
+    calibration_job: Option<CalibrationJob>,
+    calibration_status: Option<String>,
     /// None = AUTO: follow the sound server.
     preferred_sample_rate: Option<u32>,
     media_streaming: bool,
@@ -117,6 +121,10 @@ impl Default for AppSettings {
             open: false,
             section: SettingsSection::default(),
             config_dir: None,
+            input_calibrations: BTreeMap::new(),
+            confirmed_input_calibrations: BTreeSet::new(),
+            calibration_job: None,
+            calibration_status: None,
             preferred_sample_rate: None,
             media_streaming: true,
             media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
@@ -192,7 +200,8 @@ impl AppSettings {
             })
             .unwrap_or_default();
         let library_side = load_library_side(dir);
-        Self { config_dir, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
+        let input_calibrations = load_input_calibrations(dir);
+        Self { config_dir, input_calibrations, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
@@ -261,7 +270,7 @@ impl Studio {
 
     /// Change the audio driver, remember it and reopen the stream.
     fn set_backend(&mut self, backend: Backend) {
-        if backend == self.backend {
+        if backend == self.backend || self.settings.calibration_job.is_some() {
             return;
         }
         if self.recorder.is_some() {
@@ -271,6 +280,7 @@ impl Studio {
         self.capture_devices = None;
         self.capture_refresh = None;
         self.input_probes.clear();
+        self.settings.confirmed_input_calibrations.clear();
         self.backend = backend;
         if let Err(error) = self.settings.save("audio-backend", backend_key(backend)) {
             self.error = Some(format!("Could not save the audio driver: {error}"));
@@ -283,6 +293,7 @@ impl Studio {
     fn set_preferred_sample_rate(&mut self, rate: Option<u32>) {
         if rate == self.settings.preferred_sample_rate
             || rate.is_some_and(|rate| !SETTINGS_SAMPLE_RATES.contains(&rate))
+            || self.settings.calibration_job.is_some()
         {
             return;
         }
@@ -533,6 +544,10 @@ impl Studio {
     }
 
     fn settings_audio(&mut self, ui: &mut egui::Ui) {
+        if self.settings.calibration_job.is_some() {
+            self.settings_input_calibration(ui);
+            return;
+        }
         let recording = self.recorder.is_some();
         eg_group_row(ui, "driver", None);
         ui.add_space(4.0);
@@ -623,6 +638,8 @@ impl Studio {
         eg_scanlines(&painter, rect);
         response.help("STREAM STATUS", "What the audio device runs at now: driver, rate, buffer, output delay and dropouts (XRUN). Amber means the device runs at another rate than you chose.");
         self.settings_anchor(ui, "Stream status", rect);
+        ui.add_space(8.0);
+        self.settings_input_calibration(ui);
         ui.add_space(8.0);
         self.settings_media(ui);
     }
