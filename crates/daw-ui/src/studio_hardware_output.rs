@@ -201,6 +201,12 @@ mod physical_channel_tests {
     fn private_alsa_five_channels_preserve_channel_identity() {
         let path = std::env::var("ALSA_CONFIG_PATH").unwrap();
         assert!(path.contains("virtual-095"));
+        let ambiguous = alsa_capture_source(daw_engine::driver::DeviceChoice {
+            id: cpal::DeviceId::new(cpal::HostId::Alsa, "odd_095"), label: "convertible ALSA alias".into(),
+        }, VIRTUAL_RATE);
+        assert_eq!(ambiguous.channels, 2);
+        assert!(InputChannelMap::default().supported_by(ambiguous.channels));
+        assert!(fixture_capture(&ambiguous, 1024).is_err());
         let output = cpal::DeviceId::new(cpal::HostId::Alsa, "observed_095");
         let config = DriverConfig {
             backend_preference: Backend::Alsa, device_id: Some(output.clone()),

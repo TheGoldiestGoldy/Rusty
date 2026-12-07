@@ -1001,6 +1001,14 @@ fn jack_capture_source(physical_channels: usize) -> CaptureSource {
     }
 }
 
+fn alsa_capture_source(device: daw_engine::driver::DeviceChoice, rate: u32) -> CaptureSource {
+    CaptureSource {
+        label: format!("ALSA · {}", device.label),
+        channels: daw_engine::driver::alsa_input_channels(&device.id, rate).unwrap_or(2),
+        id: device.id,
+    }
+}
+
 impl Studio {
     fn discover_capture_devices(backend: Backend, rate: u32) -> Result<Vec<CaptureSource>, String> {
         if backend == Backend::Jack {
@@ -1013,11 +1021,7 @@ impl Studio {
         if backend == Backend::Alsa {
             sources.extend(daw_engine::driver::direct_input_devices(cpal::HostId::Alsa).into_iter()
                 .filter(|device| device.id.id() != "default")
-                .map(|device| CaptureSource {
-                    label: format!("ALSA · {}", device.label),
-                    channels: daw_engine::driver::alsa_input_channels(&device.id, rate).unwrap_or(0),
-                    id: device.id,
-                }));
+                .map(|device| alsa_capture_source(device, rate)));
             if let Some(default) = sources.iter_mut().find(|source| source.saved_id() == ALSA_DEFAULT_INPUT) {
                 default.channels = daw_engine::driver::alsa_input_channels(&default.id, rate).unwrap_or(2);
             }
