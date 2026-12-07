@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Saved state for the native SAMPLER device: one sample played across the
 //! keyboard with start/end, loop, ADSR, a low-pass filter and glide.
 //!

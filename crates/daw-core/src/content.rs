@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Factory content packs: third-party sample libraries installed outside the
 //! project, each in its own folder under the content root.
 //!
@@ -96,6 +97,10 @@ pub struct KitDef {
     /// How the pad layout was decided (source-supplied or inferred).
     #[serde(default)]
     pub mapping: String,
+    /// Optional explicit preview role (`kit`, `lead`, `keys`, `bass`); empty
+    /// means the preview renderer's deterministic kind/family rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview_role: String,
 }
 
 /// A playable multisampled instrument, defined by an SFZ file in the pack.
@@ -106,6 +111,9 @@ pub struct InstrumentDef {
     pub sfz: String,
     #[serde(default)]
     pub family: String,
+    /// Optional explicit preview role; empty uses the family rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview_role: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -178,6 +186,9 @@ pub struct AssetRecord {
     pub processing: Option<String>,
     #[serde(default)]
     pub duplicate_of: Option<String>,
+    /// Optional explicit preview role; empty uses the asset-kind rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview_role: String,
 }
 
 #[derive(Deserialize)]

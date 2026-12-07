@@ -27,3 +27,5 @@
 4. Verify effects, CLAP, VST3 and LV2 dependencies independently before integrating hosting. VST as a trademark is separate from permissive SDK source licensing.
 5. Do not publish private saved projects, absolute user paths, samples from commercial packs, plugin binaries, user email, audio device logs, tokens or traces.
 6. Review `git diff --cached` before every public commit; no license choice makes private data safe to publish.
+
+The current dependency/content/name audit, explicit exceptions and release obligations are recorded in [`LICENSING_COMPLIANCE.md`](LICENSING_COMPLIANCE.md).

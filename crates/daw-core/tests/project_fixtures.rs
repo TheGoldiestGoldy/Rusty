@@ -12,8 +12,8 @@ use daw_core::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationTarget, BuiltinEffect, BuiltinEffectKind,
     BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind, ControllerLane,
     ControllerPoint, ControllerTarget, MidiClip, MidiNote, MusicalTime, PitchClass, Project,
-    RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo, Track, TrackKind,
-    TrackSend, load_project_bytes, project_to_json,
+    ProjectSnapshot, RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo,
+    TimeSignature, Track, TrackKind, TrackSend, load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -33,12 +33,22 @@ fn full_project() -> Project {
         .tempo_map
         .insert(ticks(960 * 16), Tempo::from_bpm(120.0).unwrap())
         .unwrap();
+    assert!(project.tempo_map.set_ramp(MusicalTime::ZERO, true));
+    project
+        .meter_changes
+        .push((4, TimeSignature::new(7, 8).unwrap()));
     project.global_scale = Some(ScaleDefinition::new(
         PitchClass::new(9).unwrap(),
         ScaleMode::NaturalMinor,
     ));
     project.metronome_enabled = true;
     project.metronome_volume = 0.6;
+    project.count_in_bars = 2;
+    project.punch_range = Some(ArrangementLoop {
+        start: ticks(960),
+        end: ticks(1920),
+        enabled: true,
+    });
     project.session = Some(Default::default());
     project.arrangement_loop = Some(ArrangementLoop {
         start: ticks(0),
@@ -70,6 +80,7 @@ fn full_project() -> Project {
     rack.pads[2].choke = Some(1);
     rack.pads[2].muted = true;
     drums.instrument = Some(BuiltinInstrument {
+        uid: 701,
         drum_rack: Some(rack),
         ..BuiltinInstrument::new(daw_core::DRUM_RACK_BANK, "Boom")
     });
@@ -117,6 +128,7 @@ fn full_project() -> Project {
 
     let mut keys = Track::new(3, "Keys", TrackKind::Midi);
     keys.instrument = Some(BuiltinInstrument {
+        uid: 703,
         sampler: Some(SamplerState {
             sample: Some(SampleRef::File {
                 path: PathBuf::from("samples/pad.wav"),
@@ -127,8 +139,10 @@ fn full_project() -> Project {
     });
     let mut lnf = Track::new(4, "Piano", TrackKind::Midi);
     lnf.instrument = Some(BuiltinInstrument::lnf1([0.5; 20]));
+    lnf.instrument.as_mut().unwrap().uid = 704;
     let mut synth = Track::new(5, "Synth", TrackKind::Midi);
     synth.instrument = Some(BuiltinInstrument {
+        uid: 702,
         native_params: Some(vec![0.25; 8]),
         ..BuiltinInstrument::new(daw_core::SYN1_BANK, "Init")
     });
@@ -150,6 +164,21 @@ fn full_project() -> Project {
     cutoff.set_point(ticks(0), 0.2);
     cutoff.set_point(ticks(960 * 4), 0.9);
     synth.automation.push(cutoff);
+    for (target, value) in [
+        (
+            AutomationTarget::DeviceParam {
+                device_uid: 702,
+                param: 0,
+            },
+            0.6,
+        ),
+        (AutomationTarget::Send { return_id: 7 }, 0.3),
+    ] {
+        let mut lane = AutomationLane::new(target);
+        lane.set_point(ticks(0), value);
+        synth.automation.push(lane);
+    }
+    synth.sends.push(TrackSend::post_fader(7, 0.3));
 
     let mut vocal = Track::new(6, "Vocal", TrackKind::Audio);
     vocal.solo = true;
@@ -184,6 +213,7 @@ fn full_project() -> Project {
             source: PathBuf::from("Recordings/take-1.wav"),
             warped: false,
             source_offset_frames: 4410,
+            placement_offset_ns: 0,
             gain: 0.9,
             fade_in_ms: 10,
             fade_out_ms: 25,
@@ -230,7 +260,142 @@ fn full_project() -> Project {
     {
         effect.uid = 101 + n as u64;
     }
+    for target in [
+        AutomationTarget::MasterVolume,
+        AutomationTarget::MasterDevice {
+            device_uid: project.master.effects[0].uid,
+            param: daw_core::params::effect_params(BuiltinEffectKind::Limiter)[0].0,
+        },
+    ] {
+        let mut lane = AutomationLane::new(target);
+        lane.set_point(ticks(0), 0.7);
+        project.master.automation.push(lane);
+    }
     project
+}
+
+#[test]
+fn v4_migration_is_deterministic_and_preserves_legacy_lanes_and_payloads() {
+    let bytes = std::fs::read(fixtures().join("v4-current.slate.json")).unwrap();
+    let open = || load_project_bytes(&bytes).unwrap();
+    let loaded = open();
+    assert_eq!(loaded.file_version, 4);
+    assert_eq!(loaded.project, open().project);
+    let before: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let migrated = daw_core::migrate::migrate(before.clone(), 4).unwrap();
+    let mut without_ids = migrated.clone();
+    without_ids["schema_version"] = 4.into();
+    for track in without_ids["tracks"].as_array_mut().unwrap() {
+        if let Some(instrument) = track
+            .get_mut("instrument")
+            .and_then(|value| value.as_object_mut())
+        {
+            instrument.remove("uid");
+        }
+    }
+    assert_eq!(without_ids, before);
+    assert!(loaded.project.master.automation.is_empty());
+}
+
+#[test]
+fn saves_tempo_ramps_and_meter_changes_from_a_v4_project() {
+    let source = std::fs::read(fixtures().join("v4-current.slate.json")).unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&source).unwrap();
+    // These are the saved fields written by brief 11's schema 4 build.
+    let ramp_starts = serde_json::json!([0]);
+    let meter_changes = serde_json::json!([[4, { "numerator": 7, "denominator": 8 }]]);
+    document["tempo_map"]["ramp_starts"] = ramp_starts.clone();
+    document["meter_changes"] = meter_changes.clone();
+
+    let loaded = load_project_bytes(&serde_json::to_vec(&document).unwrap()).unwrap();
+    assert_eq!(loaded.file_version, 4);
+    assert!(loaded.read_only.is_none());
+    let snapshot = ProjectSnapshot::new(&loaded.project);
+    for bytes in [
+        project_to_json(&loaded.project, true).unwrap(),
+        snapshot.to_json(true).unwrap(),
+        snapshot.to_json(false).unwrap(),
+    ] {
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["tempo_map"]["ramp_starts"], ramp_starts);
+        assert_eq!(saved["meter_changes"], meter_changes);
+        let reopened = load_project_bytes(&bytes).unwrap();
+        assert_eq!(reopened.file_version, CURRENT_SCHEMA_VERSION);
+        assert!(reopened.read_only.is_none());
+        assert_eq!(reopened.project, loaded.project);
+    }
+}
+
+#[test]
+fn duplicate_native_ids_are_retired_without_adopting_orphan_lanes() {
+    let mut project = full_project();
+    let synth = &mut project.tracks[4];
+    let uid = synth.instrument.as_ref().unwrap().uid;
+    for uid in [uid, 0] {
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        effect.uid = uid;
+        synth.effects.push(effect);
+    }
+    synth
+        .automation
+        .push(AutomationLane::new(AutomationTarget::DeviceParam {
+            device_uid: 1,
+            param: 0,
+        }));
+    let bytes = project_to_json(&project, false).unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap().project;
+    let repaired = &loaded.tracks[4];
+    let ids = [
+        repaired.instrument.as_ref().unwrap().uid,
+        repaired.effects[0].uid,
+        repaired.effects[1].uid,
+    ];
+    assert_eq!(ids.into_iter().collect::<BTreeSet<_>>().len(), ids.len());
+    assert!(ids.iter().all(|id| ![0, 1, uid].contains(id)));
+    assert_eq!(repaired.automation, project.tracks[4].automation);
+    assert_eq!(loaded, load_project_bytes(&bytes).unwrap().project);
+    assert_eq!(
+        loaded,
+        load_project_bytes(&project_to_json(&loaded, false).unwrap())
+            .unwrap()
+            .project
+    );
+}
+
+#[test]
+fn native_lanes_resolve_only_on_their_owner_and_survive_reordering() {
+    use daw_core::params::automation_device_param_info as resolve;
+
+    let mut project = full_project();
+    let target = project.tracks[4].automation[1].target;
+    assert!(resolve(&project, Some(5), target).is_some());
+    assert!(resolve(&project, Some(4), target).is_none());
+    assert!(resolve(&project, None, target).is_none());
+    let master_target = project.master.automation[1].target;
+    assert!(resolve(&project, None, master_target).is_some());
+    assert!(resolve(&project, Some(5), master_target).is_none());
+
+    let synth = &mut project.tracks[4];
+    let effect = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+    let effect_target = AutomationTarget::DeviceParam {
+        device_uid: effect.uid,
+        param: 0,
+    };
+    synth
+        .effects
+        .extend([effect, BuiltinEffect::new(BuiltinEffectKind::Eq8)]);
+    let original = resolve(&project, Some(5), effect_target).unwrap();
+    project.tracks[4].effects.swap(0, 1);
+    assert_eq!(resolve(&project, Some(5), effect_target), Some(original));
+    project.tracks[4].effects.remove(1);
+    assert!(resolve(&project, Some(5), effect_target).is_none());
+
+    let old = project.tracks[4]
+        .instrument
+        .replace(BuiltinInstrument::new(daw_core::SYN1_BANK, "Init"));
+    assert!(resolve(&project, Some(5), target).is_none());
+    project.tracks[4].instrument = old;
+    assert!(resolve(&project, Some(5), target).is_some());
 }
 
 /// Every key path in a JSON document, array indices collapsed to `[]`.
@@ -457,4 +622,23 @@ fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
     assert_eq!(loaded.file_version, CURRENT_SCHEMA_VERSION);
     assert!(loaded.read_only.is_none());
     assert_eq!(loaded.project, project);
+}
+
+#[test]
+fn recording_timing_defaults_off_for_v5_and_round_trips_in_v6() {
+    let old = std::fs::read(fixtures().join("v5-current.slate.json")).unwrap();
+    let old = load_project_bytes(&old).unwrap();
+    assert_eq!(old.project.count_in_bars, 0);
+    assert!(old.project.punch_range.is_none());
+    let mut current = old.project;
+    current.count_in_bars = 4;
+    current.punch_range = Some(ArrangementLoop {
+        start: ticks(960),
+        end: ticks(1920),
+        enabled: true,
+    });
+    let snapshot = ProjectSnapshot::new(&current).to_json(false).unwrap();
+    let reopened = load_project_bytes(&snapshot).unwrap();
+    assert_eq!(reopened.project.count_in_bars, 4);
+    assert_eq!(reopened.project.punch_range, current.punch_range);
 }

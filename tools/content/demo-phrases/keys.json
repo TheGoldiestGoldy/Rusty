@@ -1,0 +1,25 @@
+{
+  "id": "chords-am-f-c-g-100-2bar-v1",
+  "description": "Original two-bar A-minor chord progression: Am - F - C - G.",
+  "role": "keys",
+  "bpm": 100,
+  "beats_per_bar": 4,
+  "bars": 2,
+  "notes": [
+    { "beat": 0.0, "note": 57, "velocity": 76, "beats": 1.9 },
+    { "beat": 0.0, "note": 60, "velocity": 78, "beats": 1.9 },
+    { "beat": 0.0, "note": 64, "velocity": 78, "beats": 1.9 },
+
+    { "beat": 2.0, "note": 53, "velocity": 76, "beats": 1.9 },
+    { "beat": 2.0, "note": 57, "velocity": 78, "beats": 1.9 },
+    { "beat": 2.0, "note": 60, "velocity": 78, "beats": 1.9 },
+
+    { "beat": 4.0, "note": 60, "velocity": 78, "beats": 1.9 },
+    { "beat": 4.0, "note": 64, "velocity": 80, "beats": 1.9 },
+    { "beat": 4.0, "note": 67, "velocity": 80, "beats": 1.9 },
+
+    { "beat": 6.0, "note": 55, "velocity": 76, "beats": 1.9 },
+    { "beat": 6.0, "note": 59, "velocity": 78, "beats": 1.9 },
+    { "beat": 6.0, "note": 62, "velocity": 78, "beats": 1.9 }
+  ]
+}

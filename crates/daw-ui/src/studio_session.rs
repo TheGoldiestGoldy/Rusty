@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use daw_core::session::{LaunchGrid, MAX_SCENES};
 use daw_engine::session::{SessionLaunch, TrackLaunch};
 
@@ -102,7 +103,7 @@ impl Studio {
         if self.apply_error(decoded).is_none() {
             return;
         }
-        let seconds = self.media[&path].samples.len() as f64 / self.sample_rate as f64;
+        let seconds = self.media[&path].frames() as f64 / self.sample_rate as f64;
         let bpm = self
             .project
             .tempo_map
@@ -118,6 +119,7 @@ impl Studio {
                 source: path,
                 warped: false,
                 source_offset_frames: 0,
+                placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
@@ -234,23 +236,61 @@ impl Studio {
             self.session_active.remove(&track);
         }
     }
+
+    /// Dropping an audio or MIDI file on a Session slot targets that slot.
+    /// Device drops continue to target the track, as on the header.
+    fn apply_session_library_drop(&mut self, track_id: u64, scene: Option<u64>, item: LibraryItem) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "Finish the take before changing devices".into();
+            return;
+        }
+        let kind = self.project.tracks.iter().find(|track| track.id == track_id).map(|track| track.kind);
+        if let Some(scene) = scene && kind == Some(TrackKind::Audio) {
+            let sample = match &item {
+                LibraryItem::Sample(path) | LibraryItem::FactorySample(_, _, path) => Some(path.clone()),
+                _ => None,
+            };
+            if let Some(path) = sample {
+                if self.project.tracks.iter().find(|track| track.id == track_id)
+                    .is_some_and(|track| track.session_slots.contains_key(&scene)) {
+                    self.status = "Drop audio on an empty Session slot".into();
+                    return;
+                }
+                self.import_audio_cell(track_id, Some(scene), path);
+                if let LibraryItem::FactorySample(pack, rel, _) = item
+                    && let Some(asset) = self.factory.library.as_ref().and_then(|l| l.pack(&pack))
+                        .and_then(|p| p.assets.iter().find(|a| a.path == rel)).map(|a| a.id.clone()) {
+                    self.factory.remember(&asset);
+                }
+                return;
+            }
+        }
+        if let Some(scene) = scene && kind == Some(TrackKind::Midi)
+            && let LibraryItem::Midi(path) = &item {
+            self.import_midi_file_to_scene(path, Some(track_id), Some(scene));
+            return;
+        }
+        self.apply_library_drop(Some(track_id), item);
+    }
+
     fn studio_session(&mut self, ui: &mut egui::Ui) {
         let mut launch_scene = None;
         let mut launch_clip = None;
         let mut stop_track = None;
         let mut select = None;
         let mut changed_tracks = Vec::new();
+        let mut solo_click = None;
         let mut stop_all = false;
         let mut append_midi = None;
         let mut append_audio = None;
         let mut track_action = None;
         let input_devices = self.input_devices_snapshot();
-        let recording_track = self.recorder.as_ref().map(|take| take.track_id);
+        let tap_sources = input_tap_sources(&self.project);
+        let input_editable = self.recorder.is_none();
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut clip_action = None;
-        let groups = self.project.tracks.iter()
-            .filter(|t| t.kind == TrackKind::Group)
-            .map(|t| (t.id, t.name.clone())).collect::<Vec<_>>();
+        let mut library_drop: Option<(u64, Option<u64>, LibraryItem)> = None;
+        let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
         let mut header_click = None;
         let mut open_channel = None;
@@ -278,10 +318,6 @@ impl Studio {
                 self.submit_session_launch(launch);
             }
             if ui.button("STOP ALL").help("STOP ALL", "Stop every playing clip.").clicked() { stop_all = true; }
-            if ui.button("MIXER").help("MIXER", "Show the mixer in the lower panel.").clicked() { self.detail = Detail::Mixer; }
-            if ui.button("+ MIDI").help("ADD MIDI", "Add a MIDI instrument track.").clicked() { track_action = Some(TrackAction::AddMidi); }
-            if ui.button("+ AUDIO").help("ADD AUDIO", "Add an empty audio track.").clicked() { track_action = Some(TrackAction::AddAudio); }
-            if ui.button("+ GROUP").help("ADD GROUP", "Add an empty group bus.").clicked() { track_action = Some(TrackAction::NewGroup(None)); }
         });
         ui.add_space(4.0);
 
@@ -297,6 +333,8 @@ impl Studio {
             + if take.is_some() { 22.0 } else { 0.0 };
         let row_h = 65.0;
         let scene_ids = &self.project.session.as_ref().unwrap().scenes;
+        let tempo_map = &self.project.tempo_map;
+        let sample_rate = self.sample_rate;
         let scenes = scene_ids.len();
         let width = (scene_w + self.project.tracks.len() as f32 * track_w).max(420.0);
         let height = header_h + scenes as f32 * row_h + 66.0;
@@ -349,11 +387,14 @@ impl Studio {
                     let header_response = ui.interact(
                         Rect::from_min_size(header.min, Vec2::new(track_w - 10.0, 26.0)),
                         egui::Id::new(("session_track_header", track.id)), Sense::click())
-                        .help("TRACK", "Click selects, double-click opens its channel. Right-click for track actions.");
+                        .help("TRACK", "Click selects, double-click opens its channel. Drag Library items here; right-click for track actions.");
                     if header_response.clicked() { header_click = Some(track.id); }
                     if header_response.double_clicked() { open_channel = Some(track.id); }
                     let id = track.id;
                     let kind = track.kind;
+                    if let Some(item) = library_drop_on(ui, header, Some(kind)) {
+                        library_drop = Some((id, None, item));
+                    }
                     let parent = track.group_id;
                     header_response.context_menu(|ui| track_context_menu(
                         ui, id, kind, parent, &groups, can_paste, &mut track_action));
@@ -383,8 +424,8 @@ impl Studio {
                         header.min + Vec2::new(track_w - 42.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-solo", track_id),
                             Vec2::new(24.0, 22.0), "S", track.solo, EgKeyStyle::Toggle))
-                        .help("SOLO", "Hear only soloed tracks.").clicked() {
-                        track.solo = !track.solo;
+                        .help("SOLO", "Solo this channel. Ctrl-click adds or removes it from the solo set.").clicked() {
+                        solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                         changed_tracks.push(track.id);
                     }
                     if ui.put(Rect::from_min_size(
@@ -410,7 +451,7 @@ impl Studio {
                             header.min + Vec2::new(track_w - 106.0, 25.0), Vec2::new(33.0, 22.0)),
                             |ui: &mut egui::Ui| {
                                 if let Some(choice) = input_dropdown(ui, ("session-input", track_id),
-                                    &view, input_devices.as_ref(), recording_track != Some(track_id)) {
+                                    &view, input_devices.as_ref(), &tap_sources, input_editable) {
                                     input_pick = Some((track_id, choice));
                                 }
                                 ui.allocate_response(Vec2::ZERO, Sense::hover())
@@ -459,7 +500,7 @@ impl Studio {
                         let lane_response = ui.interact(slot,
                             egui::Id::new(("session_lane", scene, track.id)), Sense::click());
                         let id = track.id;
-                        help_at(ui, slot, "CLIP SLOT", "A slot for one clip. Right-click for track actions.");
+                        help_at(ui, slot, "CLIP SLOT", "Drop audio or MIDI onto an empty slot, or drag a device onto the track. Right-click for track actions.");
                         lane_response.context_menu(|ui| track_context_menu(
                             ui, id, track.kind, track.group_id, &groups, can_paste, &mut track_action));
                         if !matches!(track.kind, TrackKind::Midi | TrackKind::Audio) {
@@ -467,9 +508,7 @@ impl Studio {
                             eg_hatch(&painter, slot, 7.0, Color32::from_white_alpha(10));
                             painter.text(slot.center(), egui::Align2::CENTER_CENTER,
                                 "GROUP BUS", eg_mono(9.0), EG_SMOKE);
-                            continue;
-                        }
-                        if let Some(clip) = track.session_slots.get(&scene_id) {
+                        } else if let Some(clip) = track.session_slots.get(&scene_id) {
                             let is_active = active.get(&track.id) == Some(&clip.id);
                             let (_, is_queued, _) = meters.get(&clip.id).map_or((false, false, 0), |m| m.state());
                             let is_selected = selected_clip == Some(clip.id);
@@ -513,6 +552,20 @@ impl Studio {
                                 eg_glow_line(&painter, [Pos2::new(slot.left() + 6.0, y),
                                     Pos2::new(slot.left() + 6.0 + (slot.width() - 12.0) * progress, y)],
                                     2.0, EG_EMBER);
+                            }
+                            if let ClipKind::Audio(audio) = &clip.kind
+                                && let Some(media) = self.media.get(&audio.source)
+                            {
+                                let left = slot.left() + 6.0;
+                                let right = slot.right() - 47.0;
+                                let frames = tempo_map.sample_frame_at(clip.duration, sample_rate).unwrap_or(1).max(1);
+                                let frames_per_pixel = frames as f64 / f64::from((right - left).max(1.0));
+                                let baseline = slot.top() + 43.0;
+                                for (x, amp) in clip_waveform_columns(media, audio, left..right, left, frames_per_pixel, frames) {
+                                    let height = (amp * audio.gain).min(1.0) * 5.0;
+                                    painter.line_segment([Pos2::new(x, baseline - height), Pos2::new(x, baseline + height)],
+                                        Stroke::new(1.0_f32, tone));
+                                }
                             }
                             let clip_response = ui.interact(slot,
                                 egui::Id::new(("session_select", clip.id)), Sense::click())
@@ -559,6 +612,11 @@ impl Studio {
                                 }
                             }
                         }
+                        // Keep the drop outline above the slot fill and controls.
+                        if let Some(item) = library_drop_on_target(ui, slot, Some(track.kind),
+                            !track.session_slots.contains_key(&scene_id)) {
+                            library_drop = Some((track.id, Some(scene_id), item));
+                        }
                     }
                 }
                 let bottom = rect.top() + header_h + scenes as f32 * row_h;
@@ -586,6 +644,9 @@ impl Studio {
             self.edit_focus = EditFocus::Channel;
         }
         if let Some(id) = open_channel { self.open_channel(id); }
+        if let Some((id, additive)) = solo_click {
+            self.project.toggle_track_solo(id, additive);
+        }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if stop_all {
             if playing {
@@ -605,16 +666,138 @@ impl Studio {
         if let Some(action) = track_action { self.apply_track_action(action); }
         if let Some((id, choice)) = input_pick { self.apply_track_input(id, choice); }
         if let Some(action) = clip_action { self.apply_clip_action(action); }
+        if let Some((track, scene, item)) = library_drop {
+            self.apply_session_library_drop(track, scene, item);
+        }
     }
 }
 
 #[cfg(test)]
 mod piano_tests {
     use super::*;
+
+    #[test]
+    fn library_drag_onto_a_session_track_header_inserts_the_device() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        studio.view = View::Session;
+        let target = studio.project.tracks[0].id;
+        let name = studio.project.tracks[0].name.clone();
+        let label = if name.chars().count() > 17 {
+            format!("{}…", name.chars().take(16).collect::<String>())
+        } else { name };
+        let frame = |studio: &mut Studio, events| ctx.run(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events, ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| studio.studio_session(ui)); });
+        let initial = frame(&mut studio, vec![]);
+        let title_pos = initial.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+            _ => None,
+        }).expect("Session track header is visible");
+        let target_pos = title_pos + Vec2::new(4.0, 4.0);
+        let start = Pos2::new(2.0, 2.0);
+        frame(&mut studio, vec![Event::PointerMoved(start), Event::PointerButton {
+            pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        }]);
+        egui::DragAndDrop::set_payload(&ctx, LibraryItem::Effect(BuiltinEffectKind::Eq3));
+        frame(&mut studio, vec![Event::PointerMoved(target_pos)]);
+        frame(&mut studio, vec![Event::PointerButton {
+            pos: target_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default(),
+        }]);
+        let track = studio.project.tracks.iter().find(|track| track.id == target).unwrap();
+        assert!(track.effects.iter().any(|effect| effect.kind == BuiltinEffectKind::Eq3));
+    }
+
+    #[test]
+    fn session_sample_drop_targets_empty_slot_and_never_replaces_one() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        studio.view = View::Session;
+        studio.add_audio_track();
+        let track_id = studio.selected_track.unwrap();
+        let label = studio.project.tracks.iter().find(|track| track.id == track_id).unwrap().name.clone();
+        let scene = studio.project.session.as_ref().unwrap().scenes[1];
+        let path = std::env::temp_dir().join(format!("rusty-session-drop-{}.wav", std::process::id()));
+        let mut wav = hound::WavWriter::create(&path, hound::WavSpec {
+            channels: 1, sample_rate: 44_100, bits_per_sample: 16, sample_format: hound::SampleFormat::Int,
+        }).unwrap();
+        for _ in 0..64 { wav.write_sample(100_i16).unwrap(); }
+        wav.finalize().unwrap();
+        let frame = |studio: &mut Studio, events| ctx.run(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events, ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| studio.studio_session(ui)); });
+        let initial = frame(&mut studio, vec![]);
+        let position = |label: &str| initial.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{label} is visible"));
+        let target_pos = Pos2::new(position(&label).x + 4.0, position("SCENE 02").y + 10.0);
+        let start = Pos2::new(2.0, 2.0);
+        frame(&mut studio, vec![Event::PointerMoved(start), Event::PointerButton {
+            pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        }]);
+        egui::DragAndDrop::set_payload(&ctx, LibraryItem::Sample(path.clone()));
+        frame(&mut studio, vec![Event::PointerMoved(target_pos)]);
+        frame(&mut studio, vec![Event::PointerButton {
+            pos: target_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default(),
+        }]);
+        let original = studio.project.tracks.iter().find(|track| track.id == track_id).unwrap()
+            .session_slots.get(&scene).cloned().expect("audio lands in the chosen scene");
+        frame(&mut studio, vec![Event::PointerMoved(start), Event::PointerButton {
+            pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        }]);
+        egui::DragAndDrop::set_payload(&ctx, LibraryItem::Sample(path.clone()));
+        let hover = frame(&mut studio, vec![Event::PointerMoved(target_pos)]);
+        let outline = hover.shapes.iter().rposition(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Rect(rect) if rect.rect.contains(target_pos)
+                && rect.stroke == Stroke::new(1.5_f32, EG_SMOKE)
+        )).expect("occupied slot shows a refused-drop outline");
+        let fill = hover.shapes.iter().rposition(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Rect(rect) if rect.rect.contains(target_pos)
+                && rect.fill == EG_GRAPHITE
+        )).expect("occupied slot has an opaque fill");
+        assert!(outline > fill, "drop outline must be painted over the occupied slot");
+        frame(&mut studio, vec![Event::PointerButton {
+            pos: target_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default(),
+        }]);
+        let track = studio.project.tracks.iter().find(|track| track.id == track_id).unwrap();
+        assert_eq!(track.session_slots.get(&scene), Some(&original));
+        assert!(studio.status.contains("empty Session slot"));
+        fs::remove_file(path).unwrap();
+    }
     #[test]
     fn quantization_rounds_to_nearest_positive_step() {
         assert_eq!(snap_piano_tick(270, 240), 240);
         assert_eq!(snap_piano_tick(399, 240), 480);
         assert_eq!(snap_piano_tick(-100, 240), 0);
+    }
+
+    #[test]
+    fn session_header_has_no_duplicate_mixer_or_add_track_keys() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.studio_session(ui));
+        });
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        for duplicate in ["MIXER", "+ MIDI", "+ AUDIO", "+ GROUP"] {
+            assert!(!labels.iter().any(|label| label == duplicate),
+                "Session must not duplicate {duplicate}");
+        }
+        assert!(labels.iter().any(|label| label == "+ SCENE"), "scene creation stays local");
+        assert!(labels.iter().any(|label| label == "STOP ALL"), "performance controls stay");
     }
 }

@@ -19,7 +19,7 @@ flowchart LR
 
 ## Domain and persistence
 
-`daw-core` owns musical time at 960 PPQ, tempo-map conversion, project tracks/clips/notes, scales, commands, plug-in state and instrument settings. JSON project loading preserves legacy `.slate.json` compatibility. Arrangement clips and Session slots have independent ownership. Stable IDs and migration validation protect that distinction. [Session contract](SESSION_ENGINE.md)
+`daw-core` owns musical time at 960 PPQ, tempo-map conversion, project tracks/clips/notes, scales, commands, plug-in state and instrument settings. Projects use the native `.rusty` extension and store JSON data. Arrangement clips and Session slots have independent ownership. Stable IDs and migration validation protect that distinction. [Session contract](SESSION_ENGINE.md)
 
 ## Render engine
 

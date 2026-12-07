@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // FACTORY: third-party content packs in the Library, the MULTI-SAMPLER
 // device, sample audition and the Credits & Licences window.
 //
@@ -8,6 +9,7 @@
 // its own small output stream, so it works whether or not the project plays.
 
 use daw_core::content::{AssetRecord, ContentLibrary, InstalledPack, content_root};
+use daw_core::preview::{PreviewItem, PreviewManifest, instrument_id, kit_id, native_preset_id};
 use daw_core::{MULTISAMPLER_BANK, MultiSamplerState};
 use daw_engine::multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
@@ -16,17 +18,96 @@ use daw_engine::multisample::{
 
 // ------------------------------------------------------------------ audition
 
+/// Longest audition loaded into memory. Factory previews are at most a few
+/// seconds; a long imported sample is truncated rather than allowed to grow
+/// without a bound. Decoding runs off the audio callback.
+const MAX_PREVIEW_SECONDS: usize = 60;
+
 /// Shared between the UI and the audition stream's callback. The callback
-/// only `try_lock`s, so it never waits on the UI.
+/// only reads atomics and `try_lock`s, so it never waits on the UI.
 #[derive(Default)]
 struct PreviewShared {
-    buffer: std::sync::Mutex<Option<Arc<[StereoFrame]>>>,
-    position: std::sync::atomic::AtomicUsize,
-    playing: std::sync::atomic::AtomicBool,
+    playback: std::sync::Mutex<PreviewPlayback>,
+    looping: std::sync::atomic::AtomicBool,
     volume_bits: std::sync::atomic::AtomicU32,
 }
 
+#[derive(Default)]
+struct PreviewPlayback {
+    frames: Option<Arc<[StereoFrame]>>,
+    position: usize,
+    playing: bool,
+}
+
+impl PreviewShared {
+    fn stop(&self) {
+        let mut playback = self.playback.lock().unwrap();
+        playback.playing = false;
+        playback.position = 0;
+    }
+
+    fn render(&self, data: &mut [f32], channels: usize) {
+        let Ok(mut playback) = self.playback.try_lock() else {
+            data.fill(0.0);
+            return;
+        };
+        let PreviewPlayback { frames, position, playing } = &mut *playback;
+        let Some(frames) = frames.as_deref().filter(|_| *playing) else {
+            data.fill(0.0);
+            return;
+        };
+        let volume = f32::from_bits(self.volume_bits.load(Ordering::Relaxed));
+        let looping = self.looping.load(Ordering::Relaxed);
+        // Keep the cursor and playing flag under the same guard as Stop.
+        *playing = fill_preview_block(data, channels, frames, volume, looping, position);
+    }
+}
+
 type PreviewLoad = mpsc::Receiver<Result<Arc<[StereoFrame]>, String>>;
+
+/// The item named in the player under the factory credits box.
+#[derive(Clone, Debug)]
+struct PreviewTrack {
+    id: String,
+    name: String,
+    path: PathBuf,
+}
+
+/// Fill one output callback from the audition buffer. Pure apart from the
+/// caller's position, so the end-of-buffer and loop rules are testable
+/// without an audio device. Returns whether the voice is still playing.
+fn fill_preview_block(
+    data: &mut [f32],
+    channels: usize,
+    frames: &[StereoFrame],
+    volume: f32,
+    looping: bool,
+    position: &mut usize,
+) -> bool {
+    if frames.is_empty() {
+        return false;
+    }
+    let channels = channels.max(1);
+    let mut pos = *position;
+    for out in data.chunks_mut(channels) {
+        if pos >= frames.len() {
+            if looping {
+                pos = 0;
+            } else {
+                *position = pos;
+                return false;
+            }
+        }
+        let frame = &frames[pos];
+        out[0] = frame.left * volume;
+        if channels > 1 {
+            out[1] = frame.right * volume;
+        }
+        pos += 1;
+    }
+    *position = pos;
+    true
+}
 
 struct SamplePreviewer {
     stream: Option<cpal::Stream>,
@@ -35,6 +116,11 @@ struct SamplePreviewer {
     loading: Option<(PathBuf, PreviewLoad)>,
     /// Peak envelope of the last auditioned file, for the waveform view.
     peaks: Option<(PathBuf, Arc<[f32]>, usize)>,
+    track: Option<PreviewTrack>,
+    looping: bool,
+    /// Set by the stream error callback. Polling drops the stream and lets
+    /// the next PLAY recreate it after a device change.
+    stream_error: Arc<std::sync::atomic::AtomicBool>,
     error: Option<String>,
 }
 
@@ -48,6 +134,9 @@ impl Default for SamplePreviewer {
             shared,
             loading: None,
             peaks: None,
+            track: None,
+            looping: false,
+            stream_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             error: None,
         }
     }
@@ -68,32 +157,14 @@ impl SamplePreviewer {
         let channels = usize::from(config.channels()).max(1);
         let rate = config.sample_rate();
         let shared = Arc::clone(&self.shared);
+        let stream_error = Arc::clone(&self.stream_error);
         let stream = device
             .build_output_stream(
                 config.config(),
-                move |data: &mut [f32], _| {
-                    data.fill(0.0);
-                    if !shared.playing.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let Ok(guard) = shared.buffer.try_lock() else { return };
-                    let Some(frames) = guard.as_ref() else { return };
-                    let volume = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
-                    let mut pos = shared.position.load(Ordering::Relaxed);
-                    for out in data.chunks_mut(channels) {
-                        let Some(frame) = frames.get(pos) else {
-                            shared.playing.store(false, Ordering::Relaxed);
-                            break;
-                        };
-                        out[0] = frame.left * volume;
-                        if channels > 1 {
-                            out[1] = frame.right * volume;
-                        }
-                        pos += 1;
-                    }
-                    shared.position.store(pos, Ordering::Relaxed);
+                move |data: &mut [f32], _| shared.render(data, channels),
+                move |_error| {
+                    stream_error.store(true, Ordering::Release);
                 },
-                |error| eprintln!("Audition stream error: {error}"),
                 None,
             )
             .map_err(|e| e.to_string())?;
@@ -103,8 +174,11 @@ impl SamplePreviewer {
         Ok(())
     }
 
-    fn play(&mut self, path: PathBuf) {
+    /// Start a named preview. The previous voice is stopped before the new
+    /// file is requested, so rapid clicks never layer two items.
+    fn play_track(&mut self, path: PathBuf, id: String, name: String) {
         self.stop();
+        self.track = Some(PreviewTrack { id, name, path: path.clone() });
         if let Err(error) = self.ensure_stream() {
             self.error = Some(error);
             return;
@@ -114,7 +188,15 @@ impl SamplePreviewer {
         let job = path.clone();
         let _ = std::thread::Builder::new().name("rusty-audition".into()).spawn(move || {
             let result = match decode_to_source(&job, rate, 0) {
-                Ok(Source::Samples { frames, .. }) => Ok(frames),
+                Ok(Source::Samples { frames, .. }) => {
+                    let max = rate as usize * MAX_PREVIEW_SECONDS;
+                    let frames = if frames.len() > max {
+                        frames[..max].to_vec().into()
+                    } else {
+                        frames
+                    };
+                    Ok(frames)
+                }
                 Ok(_) => Err("no audio".to_string()),
                 Err(error) => Err(error.to_string()),
             };
@@ -124,27 +206,70 @@ impl SamplePreviewer {
         self.error = None;
     }
 
+    fn replay(&mut self) {
+        let Some(track) = self.track.clone() else { return };
+        self.play_track(track.path, track.id, track.name);
+    }
+
     fn stop(&mut self) {
-        self.shared.playing.store(false, Ordering::Relaxed);
         self.loading = None;
+        self.shared.stop();
+    }
+
+    /// Stop and forget the named item (project switch or a missing preview).
+    fn clear(&mut self) {
+        self.stop();
+        self.track = None;
+        self.peaks = None;
     }
 
     fn set_volume(&self, volume: f32) {
         self.shared.volume_bits.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
+    fn set_loop(&mut self, looping: bool) {
+        self.looping = looping;
+        self.shared.looping.store(looping, Ordering::Relaxed);
+    }
+
+    fn loop_enabled(&self) -> bool {
+        self.looping
+    }
+
+    fn track(&self) -> Option<&PreviewTrack> {
+        self.track.as_ref()
+    }
+
+    fn is_playing(&self) -> bool {
+        self.shared.playback.lock().unwrap().playing
+    }
+
+    fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    fn is_active(&self) -> bool {
+        self.is_playing() || self.is_loading()
+    }
+
     /// Start playback once a decode finishes. Returns true while busy.
     fn poll(&mut self) -> bool {
+        if self.stream_error.swap(false, Ordering::AcqRel) {
+            self.stream = None;
+            self.stop();
+            self.error = Some("audio output stopped; press PLAY to retry".into());
+        }
         if let Some((path, receiver)) = &self.loading {
             match receiver.try_recv() {
                 Ok(Ok(frames)) => {
                     let peaks = native_sample_peaks(&frames);
                     let length = frames.len();
-                    if let Ok(mut slot) = self.shared.buffer.lock() {
-                        *slot = Some(frames);
-                    }
-                    self.shared.position.store(0, Ordering::Relaxed);
-                    self.shared.playing.store(true, Ordering::Relaxed);
+                    let old = std::mem::replace(&mut *self.shared.playback.lock().unwrap(), PreviewPlayback {
+                        frames: Some(frames),
+                        position: 0,
+                        playing: true,
+                    });
+                    drop(old);
                     self.peaks = Some((path.clone(), peaks, length));
                     self.loading = None;
                 }
@@ -153,18 +278,26 @@ impl SamplePreviewer {
                     self.loading = None;
                 }
                 Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Disconnected) => self.loading = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.error = Some("Preview decoding stopped unexpectedly".into());
+                    self.loading = None;
+                }
             }
         }
-        self.shared.playing.load(Ordering::Relaxed)
+        self.is_playing()
+    }
+
+    /// Playback position as a fraction of the auditioned file, including when
+    /// stopped (0 at the start, 1 at the end).
+    fn progress_fraction(&self) -> Option<f32> {
+        let (_, _, length) = self.peaks.as_ref()?;
+        let length = (*length).max(1) as f32;
+        Some((self.shared.playback.lock().unwrap().position as f32 / length).clamp(0.0, 1.0))
     }
 
     /// Playback position as a fraction of the auditioned file.
     fn progress(&self) -> Option<f32> {
-        let (_, _, length) = self.peaks.as_ref()?;
-        self.shared.playing.load(Ordering::Relaxed).then(|| {
-            self.shared.position.load(Ordering::Relaxed) as f32 / (*length).max(1) as f32
-        })
+        self.progress_fraction()
     }
 }
 
@@ -322,7 +455,9 @@ enum FactoryRow {
 
 struct FactoryUi {
     library: Option<Arc<ContentLibrary>>,
-    loading: Option<mpsc::Receiver<(ContentLibrary, f64)>>,
+    /// Generated preview manifest (empty when the install has no previews).
+    previews: Option<Arc<PreviewManifest>>,
+    loading: Option<mpsc::Receiver<(ContentLibrary, f64, PreviewManifest)>>,
     index_ms: f64,
     kind: FactoryKind,
     licence: FactoryLicence,
@@ -335,7 +470,6 @@ struct FactoryUi {
     recent: Vec<String>,
     previewer: SamplePreviewer,
     volume: f32,
-    auto_audition: bool,
     show_credits: bool,
     credits_text: Option<String>,
 }
@@ -345,6 +479,7 @@ impl Default for FactoryUi {
         let (favourites, recent) = load_factory_prefs();
         Self {
             library: None,
+            previews: None,
             loading: None,
             index_ms: 0.0,
             kind: FactoryKind::All,
@@ -358,7 +493,6 @@ impl Default for FactoryUi {
             recent,
             previewer: SamplePreviewer::default(),
             volume: 0.7,
-            auto_audition: true,
             show_credits: false,
             credits_text: None,
         }
@@ -404,7 +538,8 @@ impl FactoryUi {
         let _ = std::thread::Builder::new().name("rusty-content-index".into()).spawn(move || {
             let started = std::time::Instant::now();
             let library = ContentLibrary::load(&root);
-            let _ = sender.send((library, started.elapsed().as_secs_f64() * 1000.0));
+            let previews = PreviewManifest::load(&root).unwrap_or_default();
+            let _ = sender.send((library, started.elapsed().as_secs_f64() * 1000.0, previews));
         });
         self.loading = Some(receiver);
     }
@@ -415,8 +550,9 @@ impl FactoryUi {
         }
         if let Some(receiver) = &self.loading {
             match receiver.try_recv() {
-                Ok((library, ms)) => {
+                Ok((library, ms, previews)) => {
                     self.library = Some(Arc::new(library));
+                    self.previews = Some(Arc::new(previews));
                     self.index_ms = ms;
                     self.loading = None;
                     self.rows_key.clear();
@@ -433,6 +569,18 @@ impl FactoryUi {
         self.recent.insert(0, id.to_string());
         self.recent.truncate(40);
         self.save_prefs();
+    }
+
+    /// The generated preview record for a stable factory id, if present.
+    fn preview_item(&self, id: &str) -> Option<&PreviewItem> {
+        self.previews.as_ref()?.item(id)
+    }
+
+    /// Resolve a preview record's file against the content root. The manifest
+    /// path is validated by `PreviewManifest::item_path`.
+    fn preview_file(&self, item: &PreviewItem) -> Option<PathBuf> {
+        let root = &self.library.as_ref()?.root;
+        self.previews.as_ref()?.item_path(root, item)
     }
 
     /// Recompute the visible rows when the query or a filter changed.
@@ -638,11 +786,29 @@ own work, but include the credit above.\n");
 
 impl Studio {
     fn poll_factory(&mut self, ctx: &egui::Context) {
+        // Escape is an audition-only shortcut here: it never touches project
+        // playback, and a focused text field or modal keeps priority.
+        if self.factory.previewer.is_active()
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.factory.previewer.stop();
+            self.status = "Preview stopped".into();
+        }
         if self.factory.poll() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        let library_sample = self.factory.previewer.loading.as_ref().is_some_and(|(path, _)|
+            self.library_selected.as_deref() == Some(format!("sample:{}", path.display()).as_str()));
         if self.factory.previewer.poll() {
             ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        if library_sample && self.factory.previewer.loading.is_none() {
+            self.status = if let Some(error) = &self.factory.previewer.error {
+                format!("Sample selected · preview unavailable: {error}")
+            } else {
+                "Auditioning sample · drag it onto an audio track or pad to place it".into()
+            };
         }
         let used = project_multisamplers(&self.project);
         for sfz in &used {
@@ -689,7 +855,6 @@ impl Studio {
                 insert.enabled = false;
             }
         }
-        self.multi_handles.remove(&track_id);
         self.selected_track = Some(track_id);
         self.detail = Detail::Channel;
         self.dirty = true;
@@ -711,9 +876,141 @@ impl Studio {
             }
             track.name = kit.name.clone();
         }
-        self.drum_rack_handles.remove(&track_id);
         self.soundfont_rebuild_pending = true;
         self.status = format!("{} loaded in a DRUM RACK", kit.name);
+    }
+
+    /// Start the generated preview for a factory item, or fall back to the
+    /// raw sample file when no preview has been generated (one-shots/loops).
+    /// This never touches the project, history or audio graph.
+    fn start_factory_preview(&mut self, id: &str, name: &str, fallback: Option<PathBuf>) {
+        let generated = self.factory.preview_item(id)
+            .filter(|item| !item.silent)
+            .and_then(|item| self.factory.preview_file(item));
+        if let Some(path) = generated.filter(|path| path.is_file()) {
+            self.factory.previewer.set_volume(self.factory.volume);
+            self.factory.previewer.play_track(path, id.to_string(), name.to_string());
+            self.status = format!("Previewing {name}");
+            return;
+        }
+        if let Some(path) = fallback {
+            if path.is_file() {
+                self.factory.previewer.set_volume(self.factory.volume);
+                self.factory.previewer.play_track(path, id.to_string(), name.to_string());
+                self.status = format!("Auditioning {name} · no generated preview");
+            } else {
+                self.factory.previewer.clear();
+                self.factory.previewer.error = Some(format!("Sample file is missing: {}", path.display()));
+                self.status = format!("{name}: sample file is missing");
+            }
+            return;
+        }
+        self.factory.previewer.clear();
+        self.factory.previewer.error = Some(format!(
+            "No preview generated for {name}. Run: cargo run -p daw-engine --bin render-previews -- --set fixtures"
+        ));
+        self.status = format!("No preview for {name} yet");
+    }
+
+    /// Preview a built-in PNO-1/EPN-1/SYN-1/FM-1 preset by index.
+    fn start_native_preview(&mut self, kind: daw_engine::NativeKind, preset: usize) {
+        let Some(preset) = kind.presets().get(preset) else { return };
+        let id = native_preset_id(kind.bank(), preset.name);
+        let name = format!("{} · {}", kind.code(), preset.name);
+        self.start_factory_preview(&id, &name, None);
+    }
+
+    /// The compact transport directly beneath the factory credits/detail box.
+    fn factory_preview_player(&mut self, ui: &mut egui::Ui) {
+        let Some(track) = self.factory.previewer.track().cloned() else { return };
+        let playing = self.factory.previewer.is_playing();
+        let loading = self.factory.previewer.is_loading();
+        let mut looping = self.factory.previewer.loop_enabled();
+        let progress = self.factory.previewer.progress_fraction().unwrap_or(0.0);
+        egui::Frame::new()
+            .fill(EG_CARBON)
+            .stroke(Stroke::new(1.0_f32, EG_LINE))
+            .inner_margin(egui::Margin::same(7))
+            .corner_radius(3.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let label = if playing {
+                        "■ STOP"
+                    } else if loading {
+                        "… LOADING"
+                    } else {
+                        "▶ PLAY"
+                    };
+                    if eg_key(
+                        ui,
+                        ("factory-preview-play", &track.id),
+                        Vec2::new(46.0, 22.0),
+                        label,
+                        playing,
+                        EgKeyStyle::Primary,
+                    )
+                    .on_hover_text("Play or stop the selected factory sound. Escape also stops it.")
+                    .clicked()
+                    {
+                        if playing || loading {
+                            self.factory.previewer.stop();
+                        } else {
+                            self.factory.previewer.replay();
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                    if eg_key(
+                        ui,
+                        ("factory-preview-loop", &track.id),
+                        Vec2::new(42.0, 22.0),
+                        "LOOP",
+                        looping,
+                        EgKeyStyle::Toggle,
+                    )
+                    .on_hover_text("Repeat the preview until STOP or another sound is selected.")
+                    .clicked()
+                    {
+                        looping = !looping;
+                        self.factory.previewer.set_loop(looping);
+                        ui.ctx().request_repaint();
+                    }
+                    let name_color = if self.factory.previewer.error.is_some() { EG_REC } else { EG_BONE };
+                    let name = ui.add(
+                        egui::Label::new(egui::RichText::new(&track.name).size(11.0).color(name_color))
+                            .truncate(),
+                    );
+                    match &self.factory.previewer.error {
+                        Some(error) => name.on_hover_text(error),
+                        None => name.on_hover_text(&track.id),
+                    };
+                    let mut volume = self.factory.volume;
+                    if ui
+                        .add_sized(
+                            [58.0, 15.0],
+                            egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
+                        )
+                        .on_hover_text("Shared factory preview volume. It does not change the project master.")
+                        .changed()
+                    {
+                        self.factory.volume = volume;
+                        self.factory.previewer.set_volume(volume);
+                    }
+                });
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 3.0),
+                    Sense::hover(),
+                );
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 1.0, EG_VOID);
+                if progress > 0.0 && (playing || loading) {
+                    let filled = Rect::from_min_size(
+                        rect.min,
+                        Vec2::new(rect.width() * progress, rect.height()),
+                    );
+                    painter.rect_filled(filled, 1.0, EG_EMBER);
+                }
+            });
     }
 
     /// The FACTORY section of the Library.
@@ -796,10 +1093,9 @@ impl Studio {
         let rows = self.factory.rows.clone();
         eg_group_row(ui, &format!("factory · {} packs", library.packs.len()), Some(rows.len()));
 
-        // ---- virtualised list
-        let list_height = (ui.available_height() - 190.0).max(160.0);
-        let selected_track = self.selected_track;
-        let mut action: Option<(FactoryRow, bool)> = None; // (row, activate)
+        // Reserve room for the detail, credits and preview transport.
+        let list_height = (ui.available_height() - 258.0).max(120.0);
+        let mut selected_row: Option<FactoryRow> = None;
         egui::ScrollArea::vertical()
             .id_salt("factory_rows")
             .max_height(list_height)
@@ -814,7 +1110,7 @@ impl Studio {
                         FactoryRow::Instrument(_, i) => {
                             let inst = &pack.manifest.instruments[i as usize];
                             let r = eg_list_row(ui, EgGlyph::Square, &format!("{} · {}", pack.manifest.name, inst.name), "INSTR", selected, true)
-                                .help("INSTRUMENT", format!("{} ({}, {}). Click to select, double-click or drag onto a MIDI track to play it in a MULTI-SAMPLER.",
+                                .help("INSTRUMENT", format!("{} ({}, {}). Click to audition; drag onto a MIDI track to play it in a MULTI-SAMPLER.",
                                     inst.name, pack.manifest.name, lic));
                             r.dnd_set_drag_payload(LibraryItem::FactoryInstrument(pack.manifest.id.clone(), inst.sfz.clone(), format!("{} {}", pack.manifest.name, inst.name)));
                             r
@@ -822,7 +1118,7 @@ impl Studio {
                         FactoryRow::Kit(_, k) => {
                             let kit = &pack.manifest.kits[k as usize];
                             let r = eg_list_row(ui, EgGlyph::Circle, &kit.name, "KIT", selected, true)
-                                .help("DRUM KIT", format!("{} pads from {} ({}). Double-click or drag onto a MIDI track to load it in a DRUM RACK.",
+                                .help("DRUM KIT", format!("{} pads from {} ({}). Click to audition; drag onto a MIDI track to load it in a DRUM RACK.",
                                     kit.pads.len(), pack.manifest.name, lic));
                             r.dnd_set_drag_payload(LibraryItem::FactoryKit(pack.manifest.id.clone(), k as usize));
                             r
@@ -836,7 +1132,7 @@ impl Studio {
                                 _ => lic.clone(),
                             };
                             let r = eg_list_row(ui, EgGlyph::Wave, &format!("{star}{}", asset.name), &tag, selected, true)
-                                .help("SAMPLE", format!("{} · {} · {}. Click to audition. Drag onto an audio track, a drum pad or the Sampler. Double-click to place it on an audio track.",
+                                .help("SAMPLE", format!("{} · {} · {}. Click to audition. Drag onto an audio track, a drum pad or the Sampler.",
                                     asset.name, pack.manifest.name, lic));
                             if let Some(path) = pack.file(&asset.path) {
                                 r.dnd_set_drag_payload(LibraryItem::FactorySample(pack.manifest.id.clone(), asset.path.clone(), path));
@@ -844,41 +1140,32 @@ impl Studio {
                             r
                         }
                     };
-                    if response.double_clicked() {
-                        action = Some((*row, true));
-                    } else if response.clicked() {
-                        action = Some((*row, false));
+                    if response.clicked() {
+                        selected_row = Some(*row);
                     }
                 }
             });
-        if let Some((row, activate)) = action {
+        if let Some(row) = selected_row {
             self.factory.selected = Some(row);
             let pack = row_pack(&library, row);
-            let pack_id = pack.manifest.id.clone();
+            let pack_id = &pack.manifest.id;
             match row {
                 FactoryRow::Sound(_, a) => {
                     let asset = &pack.assets[a as usize];
-                    let id = asset.id.clone();
-                    if let Some(path) = pack.file(&asset.path) {
-                        if activate {
-                            self.import_audio(path);
-                            self.factory.remember(&id);
-                        } else if self.factory.auto_audition {
-                            self.factory.previewer.set_volume(self.factory.volume);
-                            self.factory.previewer.play(path);
-                        }
-                    }
+                    self.start_factory_preview(&asset.id, &asset.name, pack.file(&asset.path));
                 }
-                FactoryRow::Instrument(_, i) if activate => {
-                    let inst = pack.manifest.instruments[i as usize].clone();
+                FactoryRow::Instrument(_, i) => {
+                    let inst = &pack.manifest.instruments[i as usize];
                     let name = format!("{} {}", pack.manifest.name, inst.name);
-                    self.load_factory_instrument(selected_track, &pack_id, &inst.sfz, name.trim());
+                    let id = instrument_id(pack_id, &inst.sfz);
+                    self.start_factory_preview(&id, name.trim(), None);
                 }
-                FactoryRow::Kit(_, k) if activate => {
-                    let kit = pack.manifest.kits[k as usize].clone();
-                    self.load_factory_kit(selected_track, &pack_id, &kit);
+                FactoryRow::Kit(_, k) => {
+                    let kit = &pack.manifest.kits[k as usize];
+                    let name = format!("{} · {}", pack.manifest.name, kit.name);
+                    let id = kit_id(pack_id, &kit.name);
+                    self.start_factory_preview(&id, &name, None);
                 }
-                _ => {}
             }
         }
         ui.add_space(6.0);
@@ -916,13 +1203,26 @@ impl Studio {
             ui.label(egui::RichText::new(format!("{} · {}", m.name, m.publisher)).size(10.0).color(STUDIO_DIM));
             if let FactoryRow::Sound(_, a) = row {
                 let asset: &AssetRecord = &pack.assets[a as usize];
+                // On a 1280x800 window the sample facts and waveform would push
+                // the player below the panel. Keep the credits and player;
+                // the waveform returns on a taller window.
+                let compact_detail = ui.available_height() < 170.0;
                 // Waveform of the auditioned file.
-                let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                let (rect, response) = if compact_detail {
+                    (Rect::NOTHING, None)
+                } else {
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                    (rect, Some(response))
+                };
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 2.0, EG_VOID);
+                if !compact_detail {
+                    painter.rect_filled(rect, 2.0, EG_VOID);
+                }
                 let path = pack.file(&asset.path);
-                if let Some((peak_path, peaks, _)) = &self.factory.previewer.peaks
-                    && Some(peak_path) == path.as_ref()
+                let showing_current = self.factory.previewer.track()
+                    .is_some_and(|track| track.id == asset.id);
+                if let Some((_, peaks, _)) = &self.factory.previewer.peaks
+                    && showing_current
                 {
                     let n = peaks.len().max(1);
                     for (i, peak) in peaks.iter().enumerate() {
@@ -935,12 +1235,11 @@ impl Studio {
                         let x = rect.left() + progress.clamp(0.0, 1.0) * rect.width();
                         painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0_f32, EG_BONE));
                     }
-                } else {
+                } else if !compact_detail {
                     painter.text(rect.center(), egui::Align2::CENTER_CENTER, "CLICK TO AUDITION", eg_mono(9.0), EG_SMOKE);
                 }
-                if response.clicked() && let Some(path) = path.clone() {
-                    self.factory.previewer.set_volume(self.factory.volume);
-                    self.factory.previewer.play(path);
+                if response.is_some_and(|response| response.clicked()) {
+                    self.start_factory_preview(&asset.id, &asset.name, path.clone());
                 }
                 let mut facts = Vec::new();
                 if let Some(rate) = asset.sample_rate { facts.push(format!("{:.1} kHz", rate as f32 / 1000.0)); }
@@ -949,29 +1248,26 @@ impl Studio {
                 if let Some(d) = asset.duration_s { facts.push(format!("{d:.2} s")); }
                 if let Some(bpm) = asset.bpm { facts.push(format!("{bpm:.0} BPM ({})", asset.bpm_source.as_deref().unwrap_or("source"))); }
                 if let Some(key) = &asset.key { facts.push(key.clone()); }
-                ui.label(egui::RichText::new(facts.join(" · ")).font(eg_mono(9.0)).color(EG_ASH));
-                ui.label(egui::RichText::new(if asset.modified {
-                    format!("Modified upstream: {}", asset.processing.as_deref().unwrap_or("see pack"))
-                } else {
-                    "Unmodified copy of the upstream file.".into()
-                }).size(9.5).color(STUDIO_DIM));
+                if !compact_detail {
+                    ui.label(egui::RichText::new(facts.join(" · ")).font(eg_mono(9.0)).color(EG_ASH));
+                    ui.label(egui::RichText::new(if asset.modified {
+                        format!("Modified upstream: {}", asset.processing.as_deref().unwrap_or("see pack"))
+                    } else {
+                        "Unmodified copy of the upstream file.".into()
+                    }).size(9.5).color(STUDIO_DIM));
+                }
                 ui.horizontal(|ui| {
                     let fav = self.factory.favourites.contains(&asset.id);
                     if ui.small_button(if fav { "★ Favourite" } else { "☆ Favourite" }).clicked() {
                         if fav { self.factory.favourites.remove(&asset.id); } else { self.factory.favourites.insert(asset.id.clone()); }
                         self.factory.save_prefs();
                     }
-                    if ui.small_button("■ Stop").clicked() {
-                        self.factory.previewer.stop();
-                    }
-                    if ui.add(egui::Slider::new(&mut self.factory.volume, 0.0..=1.0).show_value(false))
-                        .on_hover_text("Audition volume").changed() {
-                        self.factory.previewer.set_volume(self.factory.volume);
-                    }
-                    ui.checkbox(&mut self.factory.auto_audition, "Auto").on_hover_text("Play a sound when you click it.");
+                    let role = self.factory.preview_item(&asset.id)
+                        .map_or("no preview", |item| item.role.label());
+                    ui.label(egui::RichText::new(format!("PREVIEW · {role}")).font(eg_mono(8.5)).color(STUDIO_DIM));
                 });
                 if let Some(error) = &self.factory.previewer.error {
-                    ui.label(egui::RichText::new(format!("Audition: {error}")).size(9.5).color(EG_REC));
+                    ui.label(egui::RichText::new(error).size(9.5).color(EG_REC));
                 }
             }
             let lic = &m.license;
@@ -1071,7 +1367,8 @@ the people named, each under its own licence. Rusty does not put any licence on 
             .and_then(|t| t.instrument.as_ref()).and_then(|i| i.multisampler.clone()) else { return };
         let mut edited = state.clone();
         let status = state.sfz.as_ref().map(|sfz| self.multi_samples.status(sfz));
-        let voices = self.multi_handles.get(&track_id)
+        let handle = self.instrument_key(track_id).and_then(|key| self.multi_handles.get(&key));
+        let voices = handle
             .map_or(0, |h| h.active_voices.load(Ordering::Relaxed));
         if voices > 0 || matches!(status, Some(MultiStatus::Loading(..))) {
             ui.ctx().request_repaint_after(Duration::from_millis(60));
@@ -1130,7 +1427,7 @@ the people named, each under its own licence. Rusty does not put any licence on 
             }
         });
         if changed {
-            if let Some(handle) = self.multi_handles.get(&track_id) {
+            if let Some(handle) = handle {
                 handle.set(&edited);
             }
             if let Some(instrument) = self.project.track_mut(track_id).and_then(|t| t.instrument.as_mut()) {
@@ -1144,15 +1441,15 @@ the people named, each under its own licence. Rusty does not put any licence on 
 /// Build the MULTI-SAMPLER source for a graph node (studio_instrument_sources.rs).
 fn build_multisampler_source(
     cache: &mut MultiSampleCache,
-    handles: &mut HashMap<u64, MultiSamplerHandle>,
+    handles: &mut HashMap<InstrumentKey, MultiSamplerHandle>,
     sample_rate: u32,
-    track_id: u64,
+    key: InstrumentKey,
     state: &MultiSamplerState,
     wait: bool,
 ) -> Option<Source> {
     let set = cache.get(state.sfz.as_ref()?, wait)?;
     let handle = handles
-        .entry(track_id)
+        .entry(key)
         .or_insert_with(|| MultiSamplerShared::new(state))
         .clone();
     handle.set(state);
@@ -1164,7 +1461,193 @@ fn build_multisampler_source(
 #[cfg(test)]
 mod factory_tests {
     use super::*;
-    use daw_core::content::{KitDef, KitPadDef};
+    use daw_core::content::{InstrumentDef, KitDef, KitPadDef};
+
+    #[test]
+    fn library_sample_async_decode_failure_reaches_the_status() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(44_100);
+        let path = PathBuf::from("/tmp/broken-preview.wav");
+        studio.library_selected = Some(format!("sample:{}", path.display()));
+        let (send, receive) = mpsc::channel();
+        studio.factory.previewer.loading = Some((path, receive));
+        send.send(Err("invalid WAV".into())).unwrap();
+        studio.poll_factory(&ctx);
+        assert!(studio.status.contains("preview unavailable: invalid WAV"), "{}", studio.status);
+    }
+
+    #[test]
+    fn double_clicking_factory_rows_never_changes_the_project() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        studio.factory.library = Some(Arc::new(ContentLibrary {
+            root: PathBuf::from("/test"),
+            packs: vec![InstalledPack {
+                dir: PathBuf::from("/test/p"),
+                manifest: daw_core::content::PackManifest {
+                    id: "p".into(), name: "Fixture".into(),
+                    instruments: vec![InstrumentDef { name: "Test Piano".into(), sfz: "p.sfz".into(), family: "Keys".into(), preview_role: String::new() }],
+                    kits: vec![KitDef { name: "Test Kit".into(), pads: vec![], mapping: String::new(), preview_role: String::new() }],
+                    ..Default::default()
+                },
+                assets: vec![AssetRecord { id: "p:s".into(), name: "Test Sample".into(), path: "s.wav".into(), kind: "one-shot".into(), ..Default::default() }],
+            }],
+            errors: vec![],
+        }));
+        let before = studio.project.clone();
+        let mut time = 0.0;
+        for (label, expected) in [("Fixture · Test Piano", FactoryRow::Instrument(0, 0)),
+            ("Test Kit", FactoryRow::Kit(0, 0)), ("Test Sample", FactoryRow::Sound(0, 0))] {
+            let mut frame = |events: Vec<Event>| {
+                time += 0.05;
+                ctx.run(RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 900.0))),
+                    time: Some(time), events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| studio.factory_browser(ui, ""));
+                })
+            };
+            let output = frame(vec![]);
+            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.pos + Vec2::new(4.0, 5.0)),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing factory row {label}"));
+            let _ = frame(vec![Event::PointerMoved(pos)]);
+            for _ in 0..2 {
+                let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+                let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+            }
+            assert_eq!(studio.factory.selected, Some(expected), "click must select {label}");
+            assert_eq!(studio.project, before, "double-clicking {label} must not insert content");
+        }
+    }
+
+    #[test]
+    fn a_preview_click_never_edits_the_project_or_compiles_a_graph() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut studio = Studio::new(&creation, None);
+        let before = studio.project.clone();
+        let revision = studio.history.revision();
+        let compiles = studio.graph_compiles;
+        let dirty = studio.dirty;
+        studio.start_native_preview(daw_engine::NativeKind::Poly, 0);
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.history.revision(), revision, "no undo step");
+        assert_eq!(studio.graph_compiles, compiles, "no graph rebuild");
+        assert_eq!(studio.dirty, dirty, "no dirty project");
+        assert!(studio.status.contains("No preview"), "{}", studio.status);
+        assert!(studio.factory.previewer.error.is_some());
+    }
+
+    #[test]
+    fn preview_transport_keeps_its_item_stops_at_zero_and_loops_on_request() {
+        let mut previewer = SamplePreviewer::default();
+        let path = PathBuf::from("preview.ogg");
+        previewer.track = Some(PreviewTrack {
+            id: "native:rusty-syn-1:Mono Glide".into(),
+            name: "SYN-1 · Mono Glide".into(),
+            path: path.clone(),
+        });
+        previewer.peaks = Some((path, Arc::from(vec![0.1_f32; 100]), 100));
+        previewer.shared.playback.lock().unwrap().position = 40;
+        assert_eq!(previewer.progress_fraction(), Some(0.4));
+        previewer.set_loop(true);
+        assert!(previewer.loop_enabled());
+        previewer.stop();
+        assert_eq!(previewer.shared.playback.lock().unwrap().position, 0);
+        assert!(!previewer.is_playing());
+        assert!(previewer.track().is_some(), "STOP keeps the item named for PLAY");
+    }
+
+    #[test]
+    fn stopping_wins_over_an_in_flight_preview_callback() {
+        let previewer = SamplePreviewer::default();
+        let shared = &previewer.shared;
+        // Hold the same guard a callback takes while it renders a block.
+        let mut in_flight = shared.playback.lock().unwrap();
+        in_flight.playing = true;
+        in_flight.frames = Some(Arc::from([StereoFrame { left: 1.0, right: 1.0 }; 8]));
+        let (stopping, started) = mpsc::channel();
+        let (stopped, done) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                stopping.send(()).unwrap();
+                shared.stop();
+                stopped.send(()).unwrap();
+            });
+            started.recv().unwrap();
+            let completed_before_callback = done.recv_timeout(Duration::from_millis(50));
+            in_flight.position = 4;
+            in_flight.playing = true;
+            drop(in_flight);
+            assert_eq!(completed_before_callback, Err(mpsc::RecvTimeoutError::Timeout));
+            done.recv().unwrap();
+        });
+        let mut output = [1.0; 4];
+        shared.render(&mut output, 2);
+        assert_eq!(output, [0.0; 4]);
+        assert_eq!(shared.playback.lock().unwrap().position, 0);
+        assert!(!previewer.is_playing());
+    }
+
+    #[test]
+    fn escape_cancels_a_preview_even_when_its_decode_is_ready() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(44_100);
+        let (send, receive) = mpsc::channel();
+        studio.factory.previewer.loading = Some((PathBuf::from("preview.ogg"), receive));
+        send.send(Ok(Arc::from([StereoFrame { left: 1.0, right: 1.0 }]))).unwrap();
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ctx| studio.poll_factory(ctx));
+        assert!(!studio.factory.previewer.is_active());
+        assert_eq!(studio.status, "Preview stopped");
+    }
+
+    #[test]
+    fn preview_block_stops_at_the_end_and_wraps_only_when_looping() {
+        let frames = [
+            StereoFrame { left: 1.0, right: 2.0 },
+            StereoFrame { left: 3.0, right: 4.0 },
+        ];
+        let mut position = 0;
+        let mut data = [0.0_f32; 8];
+        assert!(!fill_preview_block(&mut data, 2, &frames, 0.5, false, &mut position));
+        assert_eq!(position, 2);
+        assert_eq!(data, [0.5, 1.0, 1.5, 2.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut position = 0;
+        let mut data = [0.0_f32; 8];
+        assert!(fill_preview_block(&mut data, 2, &frames, 0.5, true, &mut position));
+        assert_eq!(position, 2, "two full loops leave the cursor at the loop end");
+        assert_eq!(data, [0.5, 1.0, 1.5, 2.0, 0.5, 1.0, 1.5, 2.0]);
+        let mut position = 0;
+        let mut mono = [0.0_f32; 4];
+        assert!(fill_preview_block(&mut mono, 1, &frames, 1.0, true, &mut position));
+        assert_eq!(mono, [1.0, 3.0, 1.0, 3.0]);
+        let mut position = 0;
+        let mut empty = [0.0_f32; 2];
+        assert!(!fill_preview_block(&mut empty, 2, &[], 1.0, true, &mut position));
+    }
+
+    #[test]
+    fn a_missing_preview_is_reported_without_fake_player_state() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut studio = Studio::new(&creation, None);
+        studio.start_factory_preview("missing:id", "Missing Sound", None);
+        assert!(studio.factory.previewer.track().is_none());
+        assert!(!studio.factory.previewer.is_playing());
+        assert!(studio.factory.previewer.error.as_deref().unwrap_or_default().contains("No preview generated"));
+        assert!(studio.status.contains("No preview for Missing Sound"));
+    }
 
     #[test]
     fn content_kits_fill_gm_pads_and_keep_chokes() {
@@ -1176,6 +1659,7 @@ mod factory_tests {
                 KitPadDef { note: 70, path: "x.wav".into(), role: "perc".into(), choke: None },
             ],
             mapping: String::new(),
+            preview_role: String::new(),
         };
         let rack = drum_rack_from_content_kit("pack", &kit);
         assert_eq!(rack.pads[0].sample, Some(SampleRef::Content { pack: "pack".into(), path: "k.wav".into() }));

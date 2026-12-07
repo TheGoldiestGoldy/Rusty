@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Non-invasive Linux audio diagnostic. Silent by default.
 //! Usage:
 //!   cargo run -p daw-engine --bin daw-audio-probe

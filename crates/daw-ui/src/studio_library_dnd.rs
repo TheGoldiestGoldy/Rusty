@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Drag and drop from the Library onto tracks, the FX chain tab and mixer
-// strips. Library rows stay clickable (click = add to the selected track);
-// dragging a row carries a `LibraryItem` that the drop targets accept.
+// strips. A single click only selects a Library row (samples also audition);
+// insertion/import happens when the row is dropped on a valid target.
 
 /// Something dragged out of the Library.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,13 +71,21 @@ fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
 /// Drop target helper: while a Library item hovers `rect`, outline it (ember
 /// when it fits, smoke when it does not). Returns the item on release.
 fn library_drop_on(ui: &egui::Ui, rect: Rect, kind: Option<TrackKind>) -> Option<LibraryItem> {
+    library_drop_on_target(ui, rect, kind, true)
+}
+
+fn library_drop_on_target(
+    ui: &egui::Ui, rect: Rect, kind: Option<TrackKind>, accepts_clip: bool,
+) -> Option<LibraryItem> {
     let ctx = ui.ctx();
     let item = egui::DragAndDrop::payload::<LibraryItem>(ctx)?;
     let pointer = ctx.input(|input| input.pointer.latest_pos())?;
     if !rect.contains(pointer) || !ui.clip_rect().contains(pointer) {
         return None;
     }
-    let fits = library_item_accepts(&item, kind);
+    let fits = library_item_accepts(&item, kind)
+        && (accepts_clip || !matches!(&*item,
+            LibraryItem::Sample(_) | LibraryItem::FactorySample(..) | LibraryItem::Midi(_)));
     ui.painter().rect_stroke(rect.shrink(1.0), 2.0,
         Stroke::new(1.5_f32, if fits { EG_EMBER } else { EG_SMOKE }), egui::StrokeKind::Inside);
     if ctx.input(|input| input.pointer.any_released()) {
@@ -126,9 +135,15 @@ impl Studio {
             return;
         }
         if let Some(id) = target {
+            // Offline VST2 rendering acts on an existing clip. Keep that
+            // selection only when the clip belongs to the target track.
+            let keep_clip = matches!(&item, LibraryItem::Plugin(path) if plugin_format(path) == Some("VST2"))
+                && self.selected_clip.is_some_and(|clip| self.project.tracks.iter()
+                    .find(|track| track.id == id)
+                    .is_some_and(|track| track.all_clips().any(|candidate| candidate.id == clip)));
             self.selected_track = Some(id);
             self.master_focus = None;
-            self.selected_clip = None;
+            if !keep_clip { self.selected_clip = None; }
         }
         match item {
             LibraryItem::Instrument(preset) => {
@@ -227,6 +242,18 @@ mod library_dnd_tests {
     }
 
     #[test]
+    fn vst2_drop_keeps_the_target_tracks_selected_clip_for_offline_render() {
+        let mut studio = Studio::with_sample_rate(44_100);
+        let (track, clip) = studio.project.tracks.iter().find_map(|track|
+            track.all_clips().next().map(|clip| (track.id, clip.id))).unwrap();
+        studio.selected_track = Some(track);
+        studio.selected_clip = Some(clip);
+        studio.apply_library_drop(Some(track), LibraryItem::Plugin(PathBuf::from("/tmp/test-vst2.so")));
+        assert_eq!(studio.selected_clip, Some(clip));
+        assert!(studio.plugin_windows.tools);
+    }
+
+    #[test]
     fn an_instrument_dropped_on_an_audio_track_is_refused() {
         let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
         let mut studio = Studio::new(&creation, None);
@@ -254,7 +281,7 @@ mod library_dnd_tests {
             }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let row = ui.put(source, |ui: &mut egui::Ui| eg_list_row(ui,
-                        EgGlyph::Circle, "EQ3", "+ ADD", false, true));
+                        EgGlyph::Circle, "EQ3", "DRAG", false, true));
                     row.dnd_set_drag_payload(LibraryItem::Effect(BuiltinEffectKind::Eq3));
                     if let Some(item) = library_drop_on(ui, zone, Some(TrackKind::Audio)) {
                         delivered.push(item);

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use serde::{Deserialize, Serialize};
 
 /// C=0, C♯=1, ... B=11. Absolute MIDI note numbers are always 0..=127.

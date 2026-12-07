@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Slate Studio built-in effects. Independent DSP code, original UI and
 // algorithms using conventional biquad/schroeder building blocks.
 // No dependency on third-party plugin binaries or proprietary audio assets.
@@ -19,6 +20,16 @@ use crate::params::{EffectParams, Geometric, Linear};
 
 /// Most built-in inserts a rack holds; also the number of key slots.
 pub const KEY_SLOTS: usize = 8;
+
+/// Parameters with a graph-local automation path. Used by the lane picker
+/// and schedule compiler so unsupported parameters stay inert on load.
+pub fn supports_native_effect_automation(kind: BuiltinEffectKind, param: u16) -> bool {
+    match kind {
+        BuiltinEffectKind::Filter => param == P::Cutoff as u16 || param == P::Resonance as u16,
+        BuiltinEffectKind::Bitcrusher => param == P::Wet as u16,
+        _ => false,
+    }
+}
 
 /// Glide time of a knob change (seconds).
 const GLIDE_S: f32 = 0.02;
@@ -52,6 +63,7 @@ impl KeyInputs {
 #[derive(Debug, Default)]
 pub struct EffectRack {
     units: Vec<RackUnit>,
+    input_instrument_latency: Option<usize>,
     /// Song position (frames) of the next frame, for tempo-synced LFOs.
     /// Set by [`Self::begin_block_at`], advanced by every processed frame.
     position: u64,
@@ -146,7 +158,11 @@ impl EffectRack {
                 }
             })
             .collect();
-        Self { units, position: 0 }
+        Self {
+            units,
+            position: 0,
+            input_instrument_latency: None,
+        }
     }
 
     /// Frames of delay the rack's built-in units add (LIMITER lookahead,
@@ -164,6 +180,49 @@ impl EffectRack {
             seen: 0,
             unit: EffectUnit::Live(Box::new(effect)),
         });
+    }
+
+    /// Put the instrument before all its channel effects, where Pre FX can
+    /// read the sound it produces. The compiler declares its bridge delay.
+    pub fn set_input_instrument(&mut self, effect: LivePluginEffect, latency: usize) {
+        self.add_live(effect);
+        self.units.rotate_right(1);
+        self.input_instrument_latency = Some(latency);
+    }
+
+    pub(crate) fn input_instrument_latency(&self) -> usize {
+        self.input_instrument_latency.unwrap_or(0)
+    }
+
+    /// The pre-insert signal and the processed signal, with one DSP pass.
+    #[inline]
+    pub(crate) fn process_tapped(
+        &mut self,
+        input: StereoFrame,
+        keys: &KeyInputs,
+    ) -> (StereoFrame, StereoFrame) {
+        let position = self.position;
+        self.position = position.wrapping_add(1);
+        let (pre_fx, inserts) = if self.input_instrument_latency.is_some()
+            && let Some((instrument, inserts)) = self.units.split_first_mut()
+        {
+            (instrument.unit.process(input, position), inserts)
+        } else {
+            (input, self.units.as_mut_slice())
+        };
+        let output = if keys.connected == 0 {
+            inserts
+                .iter_mut()
+                .fold(pre_fx, |frame, unit| unit.unit.process(frame, position))
+        } else {
+            inserts
+                .iter_mut()
+                .fold(pre_fx, |frame, unit| match &mut unit.unit {
+                    EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
+                    other => other.process(frame, position),
+                })
+        };
+        (pre_fx, output)
     }
 
     /// Pick up knob edits: once per block (or per frame on the frame path).
@@ -193,26 +252,13 @@ impl EffectRack {
 
     #[inline]
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
-        let position = self.position;
-        self.position = position.wrapping_add(1);
-        self.units
-            .iter_mut()
-            .fold(input, |frame, unit| unit.unit.process(frame, position))
+        self.process_tapped(input, &KeyInputs::default()).1
     }
 
-    /// Like [`Self::process`], but a compressor with a sidechain config whose
-    /// slot is connected detects from that key instead of its own input.
-    /// Compressors without a key, or whose source is missing, self-key.
+    /// Process this frame with external compressor keys.
     #[inline]
     pub fn process_keyed(&mut self, input: StereoFrame, keys: &KeyInputs) -> StereoFrame {
-        let position = self.position;
-        self.position = position.wrapping_add(1);
-        self.units
-            .iter_mut()
-            .fold(input, |frame, unit| match &mut unit.unit {
-                EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
-                other => other.process(frame, position),
-            })
+        self.process_tapped(input, keys).1
     }
 
     /// Effect-list positions of compressors that want an external key.
@@ -258,6 +304,43 @@ impl EffectRack {
                 && plugin.key() == insert
             {
                 plugin.automate(param, f64::from(value), frames);
+            }
+        }
+    }
+
+    pub(crate) fn automate_native_effect(
+        &mut self,
+        device: u64,
+        param: u16,
+        value: f32,
+        frames: u32,
+    ) {
+        if device != 0
+            && value.is_finite()
+            && let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == device)
+        {
+            let value = value.clamp(0.0, 1.0);
+            match &mut unit.unit {
+                EffectUnit::Filter(filter) if param == P::Cutoff as u16 => {
+                    filter.automate_cutoff(value, frames);
+                }
+                EffectUnit::Filter(filter) if param == P::Resonance as u16 => {
+                    filter.automate_resonance(value, frames);
+                }
+                EffectUnit::Bitcrusher(crusher) if param == P::Wet as u16 => {
+                    crusher.automate_wet(value, frames);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn clear_native_effect_automation(&mut self) {
+        for unit in &mut self.units {
+            match &mut unit.unit {
+                EffectUnit::Filter(filter) => filter.clear_automation(),
+                EffectUnit::Bitcrusher(crusher) => crusher.clear_automation(),
+                _ => {}
             }
         }
     }
@@ -347,6 +430,41 @@ impl EffectRack {
                 unit.seen = 0;
                 matched += 1;
             }
+        }
+        matched
+    }
+
+    /// Move each running live plug-in bridge of `other` whose stamped
+    /// [`LivePluginEffect::runtime_key`] matches a unit here into this rack,
+    /// so the worker process and its bridge survive the graph swap. The
+    /// placeholder this rack built for the swap moves the other way and dies
+    /// with `other`. Audio thread at adoption: pointer swaps only, no
+    /// allocation or free. Returns how many bridges were adopted.
+    pub fn adopt_live_from(&mut self, other: &mut EffectRack) -> usize {
+        let mut matched = 0;
+        for unit in &mut self.units {
+            let EffectUnit::Live(effect) = &mut unit.unit else {
+                continue;
+            };
+            let key = effect.runtime_key();
+            if key == 0 {
+                continue;
+            }
+            let Some(source) =
+                other
+                    .units
+                    .iter_mut()
+                    .find_map(|candidate| match &mut candidate.unit {
+                        EffectUnit::Live(other_effect) if other_effect.runtime_key() == key => {
+                            Some(other_effect)
+                        }
+                        _ => None,
+                    })
+            else {
+                continue;
+            };
+            std::mem::swap(effect, source);
+            matched += 1;
         }
         matched
     }

@@ -1,6 +1,6 @@
 # Security and responsible disclosure
 
-Slate Studio is experimental native software. No production security guarantees, stable project schema or safe processing of arbitrary plugin binaries are claimed.
+Rusty is experimental native software. No production security guarantees or safe processing of arbitrary plug-in binaries are claimed. Project schema compatibility is versioned, but hostile project input still requires defensive validation.
 
 ## Reporting
 

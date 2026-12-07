@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Standard MIDI File import and export (via the Unlicense `midly` crate).
 //!
 //! Import turns every (track, channel) pair that carries notes or controller

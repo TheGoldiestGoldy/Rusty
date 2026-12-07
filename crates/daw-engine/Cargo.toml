@@ -7,6 +7,8 @@ rust-version.workspace = true
 
 [dependencies]
 daw-core.workspace = true
+serde.workspace = true
+serde_json = "1"
 cpal = { version = "0.18.2", features = ["jack", "pulseaudio"] }
 rtrb = "0.4.1"
 symphonia = { version = "0.5.5", features = ["all"] }
@@ -17,12 +19,17 @@ hound = "3.5.1"
 
 # Band-limited resampling of imported files (MIT).
 rubato = "0.16.2"
+# Pure-Rust Ogg Vorbis encoder for factory previews (BSD-3-Clause, aoTuV port).
+vorbis-enc = "0.1.1"
 # Opt-in debugging aid: with `--features rt-guard` the audio callback runs
-# inside assert_no_alloc and reports any allocation (BSD-2-Clause).
+# inside assert_no_alloc and reports any allocation (BSD-1-Clause, dev-only
+# in the default build; see docs/LICENSING_COMPLIANCE.md).
 assert_no_alloc = { version = "1.1.2", optional = true, default-features = false, features = ["warn_debug", "warn_release"] }
+pipewire = { version = "=0.10.1", optional = true }
 
 [features]
 rt-guard = ["dep:assert_no_alloc"]
+native-pipewire = ["dep:pipewire"]
 
 
 [dev-dependencies]

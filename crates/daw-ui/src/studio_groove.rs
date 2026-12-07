@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Groove and swing controls: the per-clip GROOVE section of the piano roll
 // (with the project swing of older songs) and COMMIT GROOVE. The timing itself lives
 // in daw_core::groove and is applied when playback, Session voices and export

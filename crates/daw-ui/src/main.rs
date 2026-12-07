@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 mod studio;
 
 #[cfg(feature = "rt-guard")]
@@ -34,11 +35,20 @@ pub(crate) fn plugin_worker_path() -> Result<std::path::PathBuf, String> {
     }
 }
 
+/// A native Rusty project path uses the user-facing project suffix.
+fn is_native_project_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "rusty")
+}
+
 /// Headless preflight: validates the model and decodes its referenced audio.
 /// Does not connect to any sound device.
 fn check_project_file(path: &std::path::Path) -> Result<(), String> {
     use daw_core::{ClipKind, Project};
     use std::collections::HashSet;
+    if !is_native_project_path(path) {
+        return Err("Check a Rusty project with the .rusty extension.".into());
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let mut project: Project =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid project JSON: {e}"))?;

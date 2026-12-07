@@ -30,6 +30,17 @@ jobs:
         with:
           toolchain: 1.97.0
           components: rustfmt, clippy
+      - name: Dependency licences, bans, sources and RustSec advisories
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          # deny.toml deliberately checks the default feature graph; the
+          # action's default --all-features would pull the opt-in rt-guard
+          # dev dependency and is not the shipped configuration.
+          arguments: ""
+      - name: Compliance guard fixture tests
+        run: python3 -m unittest discover -s scripts/tests -v
+      - name: Source headers and content provenance
+        run: python3 scripts/check-license-compliance.py
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Strict Clippy

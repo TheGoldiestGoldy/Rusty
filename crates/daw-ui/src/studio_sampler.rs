@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // SAMPLER device panel: waveform with draggable START / END / LOOP markers,
 // two knob rows (pitch and level, envelope and filter) and a small keyboard.
 // Knob and marker edits reach the running sampler through `SamplerHandle`
@@ -61,7 +62,7 @@ impl Studio {
         let state = instrument.sampler.get_or_insert_with(SamplerState::default);
         edit(state);
         let params = daw_engine::SamplerParams::from_state(state);
-        if let Some(handle) = self.sampler_handles.get(&track_id) {
+        if let Some(handle) = self.sampler_handles.get(&(track_id, instrument.uid)) {
             handle.set_params(params);
         }
         self.dirty = true;
@@ -125,7 +126,9 @@ impl Studio {
         let mut load = false;
         let mut clear = false;
         let mut key_target: Option<u8> = None;
-        let playhead = self.sampler_handles.get(&track_id).and_then(|handle| handle.playhead());
+        let playhead = self.instrument_key(track_id)
+            .and_then(|key| self.sampler_handles.get(&key))
+            .and_then(|handle| handle.playhead());
         if playhead.is_some() || self.driver.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }

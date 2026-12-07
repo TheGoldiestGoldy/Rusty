@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Legacy VST 2.4 offline render compatibility. Plugins load only INSIDE
 //! daw-plugin-host, a separate subprocess, never the GUI or real-time engine.
 //! The host library is an independently maintained MIT-licensed VST2 ABI.

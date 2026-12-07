@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::{env, path::PathBuf, process::Command};
+
+mod help_index;
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo manifest"));
+    help_index::generate(&manifest_dir);
     let git_output = Command::new("git")
         .current_dir(&manifest_dir)
         .args(["rev-parse", "--short=12", "HEAD"])

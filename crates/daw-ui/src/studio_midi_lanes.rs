@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Piano-roll lane area under the note grid: one resizable lane that shows
 // VELOCITY (the default) or a controller lane (pitch bend, mod wheel,
 // expression, sustain, aftertouch or any CC). Original drawing and editing
@@ -9,6 +10,9 @@ const LANE_HEIGHT_MIN: f32 = 48.0;
 const LANE_HEIGHT_MAX: f32 = 320.0;
 const LANE_GRIP_H: f32 = 7.0;
 const LANE_HEADER_H: f32 = 30.0;
+/// Below this editor width the velocity tools move into a local `TOOLS`
+/// menu so the lane selector and DRAW stay on screen at 1280 px.
+const LANE_TOOLS_INLINE_MIN_WIDTH: f32 = 1200.0;
 /// Horizontal spread between stems of notes that start together (chords).
 const CHORD_SPREAD_PX: f32 = 4.0;
 /// Pencil resolution on controller lanes: 1/64 note.
@@ -40,17 +44,17 @@ enum LaneGesture {
     /// One stem dragged; every selected note follows (relative, or scaled
     /// with Alt). `units_per_px` converts vertical motion to velocity.
     Stems {
-        anchor: usize,
+        anchor: PianoNoteId,
         origin_y: f32,
         scale: bool,
-        base: Vec<(usize, u8)>,
+        base: Vec<(PianoNoteId, u8)>,
         units_per_px: f32,
-        preview: Vec<(usize, u8)>,
+        preview: Vec<(PianoNoteId, u8)>,
     },
     /// Pencil sweep: notes under the pointer take the pointer's height.
-    Paint { last: Pos2, preview: BTreeMap<usize, u8> },
+    Paint { last: Pos2, preview: BTreeMap<PianoNoteId, u8> },
     /// Shift-drag ramp across the notes it spans.
-    Ramp { from: Pos2, preview: Vec<(usize, u8)> },
+    Ramp { from: Pos2, preview: Vec<(PianoNoteId, u8)> },
     Controller { lane: ControllerLane, mode: CcGesture },
 }
 
@@ -69,7 +73,7 @@ impl LaneGesture {
         }
     }
 
-    fn velocity_preview(&self) -> Option<BTreeMap<usize, u8>> {
+    fn velocity_preview(&self) -> Option<BTreeMap<PianoNoteId, u8>> {
         match self {
             Self::Stems { preview, .. } | Self::Ramp { preview, .. } => {
                 Some(preview.iter().copied().collect())
@@ -80,80 +84,16 @@ impl LaneGesture {
     }
 }
 
-// ------------------------------------------------------------ velocity math
-
-fn clamp_velocity(value: f32) -> u8 {
-    if value.is_finite() {
-        value.round().clamp(1.0, 127.0) as u8
-    } else {
-        100
-    }
-}
-
-/// Move every velocity by the same amount, each clamped on its own.
-fn velocities_offset(base: &[(usize, u8)], delta: f32) -> Vec<(usize, u8)> {
-    base.iter()
-        .map(|&(index, v)| (index, clamp_velocity(f32::from(v) + delta)))
-        .collect()
-}
-
-/// Scale every velocity proportionally (Alt-drag, +/- 10%).
-fn velocities_scaled(base: &[(usize, u8)], factor: f32) -> Vec<(usize, u8)> {
-    base.iter()
-        .map(|&(index, v)| (index, clamp_velocity(f32::from(v) * factor.max(0.0))))
-        .collect()
-}
-
-/// Straight line in time from `from` (earliest note) to `to` (latest).
-fn velocities_ramp(notes: &[(usize, i64)], from: u8, to: u8) -> Vec<(usize, u8)> {
-    let first = notes.iter().map(|n| n.1).min().unwrap_or(0);
-    let last = notes.iter().map(|n| n.1).max().unwrap_or(0);
-    let span = (last - first).max(1) as f32;
-    notes
-        .iter()
-        .map(|&(index, tick)| {
-            let f = if last == first { 0.0 } else { (tick - first) as f32 / span };
-            (index, clamp_velocity(f32::from(from) + (f32::from(to) - f32::from(from)) * f))
-        })
-        .collect()
-}
-
-/// Deterministic random velocities in `lo..=hi` (order of the bounds does
-/// not matter). The same seed always gives the same values.
-fn velocities_random(indices: &[usize], lo: u8, hi: u8, seed: u64) -> Vec<(usize, u8)> {
-    let (lo, hi) = (lo.min(hi).max(1), hi.max(lo).min(127));
-    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-    indices
-        .iter()
-        .map(|&index| {
-            // xorshift64*: tiny, seeded, platform independent.
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33;
-            let span = u64::from(hi - lo) + 1;
-            (index, lo + (r % span) as u8)
-        })
-        .collect()
-}
-
-/// Compress (`factor < 1`) or expand (`factor > 1`) around the average.
-fn velocities_contrast(base: &[(usize, u8)], factor: f32) -> Vec<(usize, u8)> {
-    if base.is_empty() {
-        return Vec::new();
-    }
-    let average = base.iter().map(|b| f32::from(b.1)).sum::<f32>() / base.len() as f32;
-    base.iter()
-        .map(|&(index, v)| (index, clamp_velocity(average + (f32::from(v) - average) * factor)))
-        .collect()
-}
+use daw_core::note_tools::{
+    velocities_contrast, velocities_offset, velocities_ramp, velocities_random, velocities_scaled,
+};
 
 // --------------------------------------------------------- stem hit-testing
 
 /// One velocity stem: the note it belongs to and its x on screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Stem {
-    index: usize,
+struct Stem<Id> {
+    index: Id,
     x: f32,
     tick: i64,
 }
@@ -161,23 +101,18 @@ struct Stem {
 /// Stems for every unmuted note. Notes that start on the same tick (a chord)
 /// are spread a few pixels apart, lowest pitch on the left, so each stem
 /// can be grabbed on its own.
-fn velocity_stems(notes: &[MidiNote], x_of: impl Fn(i64) -> f32) -> Vec<Stem> {
-    let mut order: Vec<usize> = (0..notes.len()).filter(|&i| !notes[i].muted).collect();
-    order.sort_by_key(|&i| (notes[i].start.ticks(), notes[i].pitch, i));
+fn velocity_stems<'a, Id: Copy + Ord>(
+    notes: impl Iterator<Item = (Id, &'a MidiNote)>, x_of: impl Fn(i64) -> f32,
+) -> Vec<Stem<Id>> {
+    let mut order: Vec<_> = notes.filter(|(_, note)| !note.muted).collect();
+    order.sort_by_key(|&(id, note)| (note.start, note.pitch, id));
     let mut stems = Vec::with_capacity(order.len());
-    let mut group = 0;
-    while group < order.len() {
-        let tick = notes[order[group]].start.ticks();
-        let end = order[group..]
-            .iter()
-            .position(|&i| notes[i].start.ticks() != tick)
-            .map_or(order.len(), |n| group + n);
-        let count = end - group;
-        for (k, &index) in order[group..end].iter().enumerate() {
-            let offset = (k as f32 - (count as f32 - 1.0) * 0.5) * CHORD_SPREAD_PX;
+    for chord in order.chunk_by(|a, b| a.1.start == b.1.start) {
+        let tick = chord[0].1.start.ticks();
+        for (k, &(index, _)) in chord.iter().enumerate() {
+            let offset = (k as f32 - (chord.len() as f32 - 1.0) * 0.5) * CHORD_SPREAD_PX;
             stems.push(Stem { index, x: x_of(tick) + offset, tick });
         }
-        group = end;
     }
     stems
 }
@@ -185,13 +120,13 @@ fn velocity_stems(notes: &[MidiNote], x_of: impl Fn(i64) -> f32) -> Vec<Stem> {
 /// The stem under the pointer. Within `tolerance` px horizontally, the
 /// closest stem wins, with the head height as a tie-breaker so a chord's
 /// stems are told apart; a note already selected in the grid wins ties.
-fn stem_at(
-    stems: &[Stem],
+fn stem_at<Id: Copy + Ord>(
+    stems: &[Stem<Id>],
     pos: Pos2,
     tolerance: f32,
-    head_y: impl Fn(usize) -> f32,
-    selection: &BTreeSet<usize>,
-) -> Option<usize> {
+    head_y: impl Fn(Id) -> f32,
+    selection: &BTreeSet<Id>,
+) -> Option<Id> {
     stems
         .iter()
         .filter(|stem| (stem.x - pos.x).abs() <= tolerance)
@@ -207,12 +142,12 @@ fn stem_at(
 
 /// Notes whose stems lie between two pointer samples take the height of the
 /// straight line joining them, so a fast sweep never skips a note.
-fn sweep_velocities(
-    stems: &[Stem],
+fn sweep_velocities<Id: Copy>(
+    stems: &[Stem<Id>],
     from: Pos2,
     to: Pos2,
     velocity_of_y: impl Fn(f32) -> u8,
-) -> Vec<(usize, u8)> {
+) -> Vec<(Id, u8)> {
     let (lo, hi) = (from.x.min(to.x) - 1.5, from.x.max(to.x) + 1.5);
     stems
         .iter()
@@ -249,27 +184,22 @@ fn cc_point_at(
 impl Studio {
     /// Notes the velocity tools act on: the selection, or every note when
     /// nothing is selected.
-    fn velocity_targets(&self, notes: &[MidiNote]) -> Vec<(usize, u8)> {
-        let chosen: Vec<usize> = self.piano_selection.iter().copied()
-            .filter(|&i| i < notes.len() && !notes[i].muted).collect();
-        let indices: Vec<usize> = if chosen.is_empty() {
-            (0..notes.len()).filter(|&i| !notes[i].muted).collect()
-        } else {
-            chosen
-        };
-        indices.into_iter().map(|i| (i, notes[i].velocity)).collect()
+    fn velocity_targets(&self, notes: &BTreeMap<PianoNoteId, MidiNote>) -> Vec<(PianoNoteId, u8)> {
+        notes.iter().filter(|(id, note)| {
+            !note.muted && (self.piano_selection.is_empty() || self.piano_selection.contains(id))
+        }).map(|(&id, note)| (id, note.velocity)).collect()
     }
 
-    fn select_note(&mut self, index: usize, additive: bool) {
-        if additive {
-            if !self.piano_selection.remove(&index) {
-                self.piano_selection.insert(index);
-            }
-        } else {
+    fn select_note(&mut self, id: PianoNoteId, additive: bool) {
+        if !additive {
             self.piano_selection.clear();
-            self.piano_selection.insert(index);
         }
-        self.piano_selected = Some(index);
+        if additive && self.piano_selection.remove(&id) {
+            self.piano_selected = self.piano_selection.first().copied();
+        } else {
+            self.piano_selection.insert(id);
+            self.piano_selected = Some(id);
+        }
     }
 
     /// Track that owns the clip, for its pitch-bend range.
@@ -287,14 +217,21 @@ impl Studio {
         &mut self,
         ui: &mut egui::Ui,
         clip: &Clip,
-        notes: &[MidiNote],
+        roll: &PianoRoll,
+        playhead: Option<i64>,
         origin_x: f32,
         px_beat: f32,
         view: Rect,
     ) -> Option<PianoEdit> {
         let ClipKind::Midi(midi) = &clip.kind else { return None };
         let mut edit: Option<PianoEdit> = None;
+        let notes = &roll.notes;
         let lane_kind = self.piano_lane;
+        // The lane can be inside a horizontally scrollable editor, so its
+        // local available width may exceed the actual window. Use the content
+        // viewport for the inline/menu decision or narrow windows get the
+        // supposedly compact layout only after scrolling.
+        let tools_inline = ui.ctx().content_rect().width() >= LANE_TOOLS_INLINE_MIN_WIDTH;
 
         // ---- resize grip
         let (grip, grip_response) = ui.allocate_exact_size(
@@ -382,7 +319,17 @@ impl Studio {
             }
             ui.add_space(EG_GRID);
             match self.piano_lane {
-                PianoLane::Velocity => edit = self.velocity_tools(ui, notes),
+                PianoLane::Velocity => {
+                    if tools_inline {
+                        edit = self.velocity_tools(ui, notes);
+                    } else {
+                        ui.menu_button("TOOLS ▾", |ui| {
+                            ui.set_min_width(250.0);
+                            edit = self.velocity_tools(ui, notes);
+                        }).response.help("VELOCITY TOOLS",
+                            "Set, scale, randomise, ramp, compress or expand every note or the selection.");
+                    }
+                }
                 PianoLane::Controller(target) => {
                     if eg_key(ui, "piano-lane-clear", Vec2::new(58.0, 22.0), "CLEAR", false,
                         EgKeyStyle::Toggle)
@@ -446,7 +393,10 @@ impl Studio {
             data_painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)],
                 Stroke::new(1.0_f32, if bar { EG_LINE2 } else { Color32::from_rgb(20, 20, 22) }));
         }
-        let end_x = x_of(clip.duration.ticks());
+        let end_x = x_of(match lane_kind {
+            PianoLane::Velocity => roll.span,
+            PianoLane::Controller(_) => roll.active_offset().saturating_add(clip.duration.ticks()),
+        });
         if end_x < data.right() {
             data_painter.rect_filled(Rect::from_min_max(Pos2::new(end_x, lane_rect.top()), data.max),
                 0.0, Color32::from_black_alpha(150));
@@ -462,12 +412,12 @@ impl Studio {
 
         match lane_kind {
             PianoLane::Velocity => {
-                let stems = velocity_stems(notes, x_of);
+                let stems = velocity_stems(notes.iter().map(|(&id, note)| (id, note)), x_of);
                 let preview = gesture_here.as_ref().and_then(LaneGesture::velocity_preview)
                     .unwrap_or_default();
-                let velocity_of = |index: usize| preview.get(&index).copied()
-                    .unwrap_or_else(|| notes.get(index).map_or(100, |n| n.velocity));
-                let head_y = |index: usize| y_of(f32::from(velocity_of(index)) / 127.0);
+                let velocity_of = |index: PianoNoteId| preview.get(&index).copied()
+                    .unwrap_or_else(|| notes.get(&index).map_or(100, |n| n.velocity));
+                let head_y = |index: PianoNoteId| y_of(f32::from(velocity_of(index)) / 127.0);
                 let vel_of_y = |y: f32| velocity_from_lane_y(y, top, bottom);
 
                 if response.drag_started()
@@ -483,9 +433,7 @@ impl Studio {
                         } else {
                             self.piano_selected = Some(anchor);
                         }
-                        let base: Vec<(usize, u8)> = self.piano_selection.iter()
-                            .filter(|&&i| i < notes.len() && !notes[i].muted)
-                            .map(|&i| (i, notes[i].velocity)).collect();
+                        let base = self.velocity_targets(notes);
                         LaneGesture::Stems {
                             anchor, origin_y: press.y, scale: modifiers.alt, preview: base.clone(),
                             base, units_per_px: 127.0 / (bottom - top).max(1.0),
@@ -607,6 +555,9 @@ impl Studio {
                 response.clone().on_hover_text(text);
             }
             PianoLane::Controller(target) => {
+                let offset = roll.active_offset();
+                let x_of = |tick: i64| x_of(offset.saturating_add(tick));
+                let tick_of = |x: f32| tick_of(x).saturating_sub(offset);
                 let stored = midi.controller(target).cloned()
                     .unwrap_or_else(|| ControllerLane::new(target));
                 let working = match &gesture_here {
@@ -731,8 +682,7 @@ impl Studio {
         }
 
         // Playhead through the lane.
-        let clip_tick = self.tick_at_frame(self.playhead_frame) - clip.start.ticks();
-        if clip_tick >= 0 && clip_tick <= clip.duration.ticks() {
+        if let Some(clip_tick) = playhead {
             let x = x_of(clip_tick);
             if x >= data.left() && x <= data.right() {
                 data_painter.line_segment([Pos2::new(x, lane_rect.top()), Pos2::new(x, lane_rect.bottom())],
@@ -807,10 +757,10 @@ impl Studio {
     }
 
     /// SET / ±10% / RANDOMIZE / RAMP / COMPRESS / EXPAND keys in the header.
-    fn velocity_tools(&mut self, ui: &mut egui::Ui, notes: &[MidiNote]) -> Option<PianoEdit> {
+    fn velocity_tools(&mut self, ui: &mut egui::Ui, notes: &BTreeMap<PianoNoteId, MidiNote>) -> Option<PianoEdit> {
         let mut edit = None;
         let targets = self.velocity_targets(notes);
-        let scope = if self.piano_selection.is_empty() { "every note in the clip" } else { "the selected notes" };
+        let scope = if self.piano_selection.is_empty() { "every editable note" } else { "the selected notes" };
         let key = |ui: &mut egui::Ui, label: &str, width: f32, hover: String| {
             eg_key(ui, ("piano-vel", label), Vec2::new(width, 22.0), label, false, EgKeyStyle::Toggle)
                 .on_hover_text(hover).clicked()
@@ -836,7 +786,7 @@ impl Studio {
         self.piano_vel_random = (lo, hi);
         if key(ui, "RAND", 48.0, format!("Give {scope} random velocities in this range; each press rolls new values")) {
             self.piano_vel_seed = self.piano_vel_seed.wrapping_add(1);
-            let indices: Vec<usize> = targets.iter().map(|t| t.0).collect();
+            let indices: Vec<PianoNoteId> = targets.iter().map(|t| t.0).collect();
             edit = Some(velocities_random(&indices, lo, hi, self.piano_vel_seed));
         }
         if key(ui, "RAMP", 48.0, format!("Ramp {scope} in a straight line from the first note's velocity to the last's")) {
@@ -848,18 +798,18 @@ impl Studio {
         if key(ui, "EXP", 42.0, format!("Push {scope} 25% further from their average")) {
             edit = Some(velocities_contrast(&targets, 1.25));
         }
-        edit.filter(|values: &Vec<(usize, u8)>| !values.is_empty()).map(PianoEdit::Velocities)
+        edit.filter(|values: &Vec<(PianoNoteId, u8)>| !values.is_empty()).map(PianoEdit::Velocities)
     }
 
-    fn ramp_targets(&self, notes: &[MidiNote], targets: &[(usize, u8)]) -> Vec<(usize, u8)> {
-        let timed: Vec<(usize, i64)> = targets.iter().map(|t| (t.0, notes[t.0].start.ticks())).collect();
-        let first = targets.iter().min_by_key(|t| (notes[t.0].start.ticks(), notes[t.0].pitch)).map_or(100, |t| t.1);
-        let last = targets.iter().max_by_key(|t| (notes[t.0].start.ticks(), notes[t.0].pitch)).map_or(100, |t| t.1);
+    fn ramp_targets(&self, notes: &BTreeMap<PianoNoteId, MidiNote>, targets: &[(PianoNoteId, u8)]) -> Vec<(PianoNoteId, u8)> {
+        let timed: Vec<(PianoNoteId, i64)> = targets.iter().map(|t| (t.0, notes[&t.0].start.ticks())).collect();
+        let first = targets.iter().min_by_key(|t| (notes[&t.0].start.ticks(), notes[&t.0].pitch)).map_or(100, |t| t.1);
+        let last = targets.iter().max_by_key(|t| (notes[&t.0].start.ticks(), notes[&t.0].pitch)).map_or(100, |t| t.1);
         velocities_ramp(&timed, first, last)
     }
 
     /// Right-click menu on the velocity lane.
-    fn velocity_menu(&mut self, ui: &mut egui::Ui, notes: &[MidiNote]) -> Option<PianoEdit> {
+    fn velocity_menu(&mut self, ui: &mut egui::Ui, notes: &BTreeMap<PianoNoteId, MidiNote>) -> Option<PianoEdit> {
         let targets = self.velocity_targets(notes);
         let scope = if self.piano_selection.is_empty() { "all notes" } else { "selected notes" };
         ui.label(egui::RichText::new(format!("VELOCITY · {} {scope}", targets.len()))
@@ -880,7 +830,7 @@ impl Studio {
         let (lo, hi) = self.piano_vel_random;
         if ui.button(format!("Randomize {lo}–{hi}")).on_hover_text("Random velocities in the range set in the lane header").clicked() {
             self.piano_vel_seed = self.piano_vel_seed.wrapping_add(1);
-            let indices: Vec<usize> = targets.iter().map(|t| t.0).collect();
+            let indices: Vec<PianoNoteId> = targets.iter().map(|t| t.0).collect();
             values = Some(velocities_random(&indices, lo, hi, self.piano_vel_seed));
         }
         if ui.button("Ramp first → last").on_hover_text("Straight line from the first note's velocity to the last's").clicked() {
@@ -893,11 +843,12 @@ impl Studio {
             values = Some(velocities_contrast(&targets, 1.25));
         }
         ui.separator();
-        if ui.button("Select all notes    Ctrl+A").on_hover_text("Select every note in this clip").clicked() {
-            self.piano_selection = (0..notes.len()).collect();
+        if ui.button("Select all notes    Ctrl+A").on_hover_text("Select every note in the open clips").clicked() {
+            self.piano_selection = notes.keys().copied().collect();
+            self.piano_selected = self.piano_selection.first().copied();
             ui.close();
         }
-        values.filter(|v: &Vec<(usize, u8)>| !v.is_empty()).map(PianoEdit::Velocities)
+        values.filter(|v: &Vec<(PianoNoteId, u8)>| !v.is_empty()).map(PianoEdit::Velocities)
     }
 }
 
@@ -908,6 +859,67 @@ mod midi_lane_tests {
     fn note(start: i64, pitch: u8, velocity: u8) -> MidiNote {
         MidiNote { pitch, velocity, muted: false,
             start: MusicalTime::from_ticks(start), duration: MusicalTime::from_ticks(PPQ) }
+    }
+
+    fn piano_labels(width: f32) -> Vec<String> {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        let clip = studio.project.tracks.iter()
+            .flat_map(|track| track.all_clips())
+            .find(|clip| matches!(clip.kind, ClipKind::Midi(_)))
+            .cloned().expect("the starter project has a MIDI clip");
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.piano_editor(ui, &clip));
+        });
+        output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn narrow_piano_lane_header_moves_tools_behind_a_local_menu() {
+        let labels = piano_labels(1000.0);
+        assert!(labels.iter().any(|label| label == "TOOLS ▾"),
+            "1280-class editor width offers the local tools menu");
+        assert!(!labels.iter().any(|label| label == "SET"),
+            "the rejected inline row would clip here");
+    }
+
+    #[test]
+    fn wide_piano_lane_header_keeps_every_tool_inline() {
+        let labels = piano_labels(1400.0);
+        for tool in ["SET", "-10%", "+10%", "RAND", "RAMP", "COMP", "EXP"] {
+            assert!(labels.iter().any(|label| label == tool), "{tool} missing: {labels:?}");
+        }
+        assert!(!labels.iter().any(|label| label == "TOOLS ▾"));
+    }
+
+    #[test]
+    fn velocity_tools_keep_every_action_available() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 600.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(260.0);
+                studio.velocity_tools(ui, &BTreeMap::new());
+            });
+        });
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        for tool in ["SET", "-10%", "+10%", "RAND", "RAMP", "COMP", "EXP"] {
+            assert!(labels.iter().any(|label| label == tool), "{tool} missing: {labels:?}");
+        }
     }
 
     #[test]
@@ -958,14 +970,14 @@ mod midi_lane_tests {
         let base = [(0, 40), (1, 80), (2, 120)];
         assert_eq!(velocities_contrast(&base, 0.5), vec![(0, 60), (1, 80), (2, 100)]);
         assert_eq!(velocities_contrast(&base, 1.5), vec![(0, 20), (1, 80), (2, 127)]);
-        assert!(velocities_contrast(&[], 0.5).is_empty());
+        assert!(velocities_contrast::<usize>(&[], 0.5).is_empty());
     }
 
     #[test]
     fn chord_stems_spread_apart_and_hit_test_picks_each() {
         let notes = [note(0, 60, 100), note(0, 64, 40), note(0, 67, 80), note(PPQ, 60, 90)];
         let x_of = |tick: i64| 100.0 + tick as f32 / PPQ as f32 * 80.0;
-        let stems = velocity_stems(&notes, x_of);
+        let stems = velocity_stems(notes.iter().enumerate(), x_of);
         assert_eq!(stems.len(), 4);
         let chord: Vec<f32> = stems.iter().filter(|s| s.tick == 0).map(|s| s.x).collect();
         assert_eq!(chord, vec![96.0, 100.0, 104.0], "lowest pitch on the left");
@@ -985,15 +997,15 @@ mod midi_lane_tests {
         // Muted notes have no stem.
         let mut muted = notes;
         muted[3].muted = true;
-        assert_eq!(velocity_stems(&muted, x_of).len(), 3);
+        assert_eq!(velocity_stems(muted.iter().enumerate(), x_of).len(), 3);
     }
 
     #[test]
     fn sweep_interpolates_between_samples_so_fast_drags_paint_every_note() {
         let notes: Vec<MidiNote> = (0..8).map(|i| note(i * PPQ / 2, 60, 64)).collect();
-        let stems = velocity_stems(&notes, |t| t as f32 / PPQ as f32 * 40.0);
+        let stems = velocity_stems(notes.iter().enumerate(), |t| t as f32 / PPQ as f32 * 40.0);
         // Lane from y=0 (127) to y=127 (0): velocity = 127 - y.
-        let vel = |y: f32| clamp_velocity(127.0 - y);
+        let vel = |y: f32| note_tools::clamp_velocity(127.0 - y);
         let painted = sweep_velocities(&stems, Pos2::new(0.0, 117.0), Pos2::new(140.0, 47.0), vel);
         assert_eq!(painted.len(), 8);
         assert_eq!(painted[0], (0, 10));

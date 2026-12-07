@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Arrangement event schedule with loop unrolling and automation chase.
 //!
 //! Built and walked on the control thread only. The render engine wraps its
@@ -13,11 +14,20 @@ use crate::live_plugin::LiveMidiMessage;
 
 pub type TimedCommand = (u64, EngineCommand);
 
-/// Mixer parameter driven by an automation curve.
+/// Graph parameter driven by an automation curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutomationParam {
     Gain,
     Pan,
+    /// Linear gain of an outgoing send to a return node.
+    Send {
+        to: u32,
+    },
+    /// Normalized parameter of a native insert on this node.
+    NativeEffect {
+        device: u64,
+        param: u16,
+    },
     /// A plug-in parameter (normalized) of the live insert `insert`.
     Plugin {
         insert: u64,
@@ -77,6 +87,21 @@ impl AutomationCurve {
                 node: self.node,
                 pan: value,
             },
+            AutomationParam::Send { to } => EngineCommand::AutomateRouteGain {
+                from: self.node,
+                to,
+                gain: value,
+                frames: 0,
+            },
+            AutomationParam::NativeEffect { device, param } => {
+                EngineCommand::AutomateNativeEffect {
+                    node: self.node,
+                    device,
+                    param,
+                    value,
+                    frames: 0,
+                }
+            }
             AutomationParam::Plugin { insert, param } => EngineCommand::SetPluginParam {
                 node: self.node,
                 insert,
@@ -99,6 +124,21 @@ impl AutomationCurve {
                 target_pan: value,
                 duration_frames,
             },
+            AutomationParam::Send { to } => EngineCommand::AutomateRouteGain {
+                from: self.node,
+                to,
+                gain: value,
+                frames: duration_frames,
+            },
+            AutomationParam::NativeEffect { device, param } => {
+                EngineCommand::AutomateNativeEffect {
+                    node: self.node,
+                    device,
+                    param,
+                    value,
+                    frames: duration_frames,
+                }
+            }
             AutomationParam::Plugin { insert, param } => EngineCommand::RampPluginParam {
                 node: self.node,
                 insert,

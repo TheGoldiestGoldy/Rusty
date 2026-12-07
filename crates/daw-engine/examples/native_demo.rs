@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Render short audition WAVs of the built-in instruments and drum kits.
 //!
 //! `cargo run -p daw-engine --example native_demo -- OUT_DIR`

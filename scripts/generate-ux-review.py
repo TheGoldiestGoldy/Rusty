@@ -107,7 +107,7 @@ def main():
     for variant, path in enumerate([a, b]):
         if make_loop(path, variant):
             print(f"Created audio: {path}")
-    project_file = folder / "Rustie UX Review.slate.json"
+    project_file = folder / "Rustie UX Review.rusty"
     if not project_file.exists():
         project_file.write_text(json.dumps(project_for(folder, (a, b)), indent=2) + "\n")
         print(f"Created project: {project_file}")

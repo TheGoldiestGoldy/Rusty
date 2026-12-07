@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Non-destructive clip editing operations. Audio split and left trim persist a
 // source offset, so the resulting clips play the correct part of the original
 // WAV. The source file itself is never rewritten.
@@ -35,12 +36,10 @@ struct ClipMenuTarget {
 }
 
 fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
-    groups: &[(u64,String)], track_action: &mut Option<TrackAction>,
+    groups: &[GroupMenuEntry], track_action: &mut Option<TrackAction>,
     clip_action: &mut Option<ClipAction>,
 ) {
     let ClipMenuTarget { track, clip, kind, parent, can_split, can_paste_channel, audio_reversed } = target;
-    track_context_menu(ui, track, kind, parent, groups, can_paste_channel, track_action);
-    ui.separator();
     ui.label(egui::RichText::new("CLIP ACTIONS").size(10.0).color(STUDIO_DIM));
     if ui.button("Copy clip").help("COPY CLIP", 
         "Copy this clip. Ctrl+V pastes it at the playhead.").clicked() {
@@ -93,6 +92,12 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
         *clip_action = Some(ClipAction::Delete { track, clip });
         ui.close();
     }
+    ui.separator();
+    // Track-wide operations stay reachable from the clip, but as a submenu:
+    // the right-clicked clip owns the first level.
+    ui.menu_button("Track ▸", |ui| {
+        track_context_menu(ui, track, kind, parent, groups, can_paste_channel, track_action);
+    });
 }
 
 /// Convert a pointer/tick delta into a snapped tick delta. Snap stays at the
@@ -383,6 +388,7 @@ fn split_clip_in_project(
     right.duration = MusicalTime::from_ticks(end - (begin + plan.left_ticks));
     match (&mut track.clips[index].kind, &mut right.kind) {
         (ClipKind::Audio(left), ClipKind::Audio(audio)) => {
+            audio.placement_offset_ns = 0;
             let rate = audio.playback_rate();
             let scaled = |frames: u64| if rate == 1.0 { frames }
                 else { (frames as f64 * rate).round() as u64 };
@@ -412,30 +418,34 @@ fn split_clip_in_project(
     true
 }
 
+fn tick_at_project_frame(tempo_map: &daw_core::TempoMap, sample_rate: u32, frame: u64) -> i64 {
+    let frame_at = |tick| {
+        tempo_map.sample_frame_at(MusicalTime::from_ticks(tick), sample_rate)
+            .unwrap_or(u64::MAX)
+    };
+    // Find the first tick at or after the requested frame, then compare
+    // its adjacent tick. Use the full tempo map for a shared split point.
+    let mut low = 0;
+    let mut high = i64::MAX;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if frame_at(mid) < frame {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    let previous = low.saturating_sub(1).max(0);
+    if frame.abs_diff(frame_at(previous)) < frame.abs_diff(frame_at(low)) {
+        previous
+    } else {
+        low
+    }
+}
+
 impl Studio {
     fn tick_at_frame(&self, frame: u64) -> i64 {
-        let frame_at = |tick| {
-            self.project.tempo_map.sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
-                .unwrap_or(u64::MAX)
-        };
-        // Find the first tick at or after the requested frame, then compare
-        // its adjacent tick. Use the full tempo map for a shared split point.
-        let mut low = 0;
-        let mut high = i64::MAX;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if frame_at(mid) < frame {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        let previous = low.saturating_sub(1).max(0);
-        if frame.abs_diff(frame_at(previous)) < frame.abs_diff(frame_at(low)) {
-            previous
-        } else {
-            low
-        }
+        tick_at_project_frame(&self.project.tempo_map, self.sample_rate, frame)
     }
 
     /// Apply a right-edge trim or left-edge trim to one clip. The caller has
@@ -460,7 +470,7 @@ impl Studio {
                         && !audio.is_plain_playback()
                     {
                         let len = self.media.get(&audio.source)
-                            .map_or(i64::MAX as u64, |cache| cache.samples.len() as u64);
+                            .map_or(i64::MAX as u64, |cache| cache.frames());
                         let requested = duration.saturating_add(tick_delta).max(1) - duration;
                         let Some(plan) = plan_audio_trim(audio, len, edge, requested,
                             start, duration, &frame_at_tick) else { return };
@@ -469,7 +479,7 @@ impl Studio {
                     } else {
                     let max_ticks = match &clip.kind {
                         ClipKind::Audio(a) => self.media.get(&a.source).map_or(i64::MAX, |cache| {
-                            let available = (cache.samples.len() as u64)
+                            let available = (cache.frames())
                                 .saturating_sub(a.source_offset_frames);
                             let old_frame = frame_at_tick(start);
                             let desired = duration.saturating_add(tick_delta).max(1);
@@ -503,7 +513,7 @@ impl Studio {
                     match &mut clip.kind {
                         ClipKind::Audio(audio) if !audio.is_plain_playback() => {
                             let len = self.media.get(&audio.source)
-                                .map_or(i64::MAX as u64, |cache| cache.samples.len() as u64);
+                                .map_or(i64::MAX as u64, |cache| cache.frames());
                             let Some(plan) = plan_audio_trim(audio, len, edge, applied,
                                 start, duration, &frame_at_tick) else { return };
                             applied = plan.applied;
@@ -513,7 +523,7 @@ impl Studio {
                             let old_frame = frame_at_tick(start);
                             if applied > 0 {
                                 let available = self.media.get(&audio.source).map_or(
-                                    u64::MAX, |cache| (cache.samples.len() as u64)
+                                    u64::MAX, |cache| (cache.frames())
                                         .saturating_sub(audio.source_offset_frames)
                                         .saturating_sub(1),
                                 );
@@ -800,8 +810,13 @@ impl Studio {
     fn plan_clip_split(&self, track: u64, clip: &Clip, tick: i64) -> Option<ArrangementSplit> {
         let begin = clip.start.ticks();
         let end = begin.saturating_add(clip.duration.ticks());
+        let offset = match &clip.kind {
+            ClipKind::Audio(audio) => audio_placement_offset_frames(audio, self.sample_rate),
+            ClipKind::Midi(_) => 0,
+        };
         let plan = plan_split(self.playhead_frame, tick, begin, end, |tick| {
-            self.tick_to_frame(tick)
+            let frame = self.tick_to_frame(tick);
+            if tick == begin { frame.saturating_add_signed(offset) } else { frame }
         })?;
         Some(ArrangementSplit { track, clip: clip.id, begin, end, plan })
     }
@@ -1001,7 +1016,7 @@ mod clip_edit_tests {
         }
         writer.finalize().unwrap();
         let source_bytes = fs::read(&wav).unwrap();
-        let path = temp.join("editing.slate.json");
+        let path = temp.join("editing.rusty");
         let mut studio = Studio::with_sample_rate(48_000);
         assert_eq!(studio.bar_ticks(), 4 * PPQ);
         studio.project.time_signature = TimeSignature::new(6, 8).unwrap();
@@ -1020,6 +1035,7 @@ mod clip_edit_tests {
             kind: ClipKind::Audio(AudioClip {
                 source: wav.clone(),
                 source_offset_frames: 32,
+                placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
@@ -1181,6 +1197,7 @@ mod clip_edit_tests {
                 kind: ClipKind::Audio(AudioClip {
                     source: "untouched.wav".into(), warped: false,
                     source_offset_frames: original_offset,
+                    placement_offset_ns: 0,
                     gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
                 }),
                 scale_override: None,
@@ -1221,6 +1238,7 @@ mod clip_edit_tests {
             let mut history = ProjectHistory::new(&before);
             let selection = EditorSelection {
                 track: Some(1), clip: Some(2), piano_note: None, clips: vec![2],
+                piano_notes: BTreeSet::new(),
             };
             history.observe(&mut before.clone(), selection.clone(), false);
             history.observe(&mut project, selection.clone(), false);
@@ -1519,9 +1537,40 @@ mod clip_edit_tests {
     }
 
     #[test]
+    fn clip_context_menu_puts_clip_actions_before_the_track_submenu() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut track_action = None;
+        let mut clip_action = None;
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 700.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clip_context_menu(ui, ClipMenuTarget {
+                    track: 1, clip: 2, kind: TrackKind::Midi, parent: None,
+                    can_split: true, can_paste_channel: false, audio_reversed: None,
+                }, &[], &mut track_action, &mut clip_action);
+            });
+        });
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let at = |label: &str| labels.iter().position(|text| text == label)
+            .unwrap_or_else(|| panic!("{label} missing from {labels:?}"));
+        assert!(at("CLIP ACTIONS") < at("Copy clip"));
+        assert!(at("Copy clip") < at("Duplicate clip"));
+        assert!(at("Duplicate clip") < at("Delete clip…"));
+        assert!(at("Delete clip…") < at("Track ▸"),
+            "track operations are a submenu after clip actions");
+    }
+
+    #[test]
     fn track_compatibility_separates_audio_and_midi() {
         let audio = ClipKind::Audio(AudioClip {
             source: "a.wav".into(), warped: false, source_offset_frames: 0,
+            placement_offset_ns: 0,
             gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
         });
         let midi = ClipKind::Midi(MidiClip::default());

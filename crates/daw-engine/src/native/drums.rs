@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Original synthesized drum voices for Rusty's DRUM RACK factory kits.
 //!
 //! Written for Rusty (GPL-3.0-or-later); no samples and no third-party code.

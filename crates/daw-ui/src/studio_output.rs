@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Warm output stream. Opening a PulseAudio playback stream costs up to ~2 s
 // before the server starts pulling audio (measured on 2026-11-29 with both the
 // native PulseAudio and ALSA-pulse paths, at 64/128/512 frames). Rusty used to
@@ -40,6 +41,7 @@ impl Studio {
     fn drop_all_drivers(&mut self) {
         self.driver = None;
         self.parked_driver = None;
+        self.settings.confirmed_input_calibrations.clear();
         self.sync_live_midi();
     }
 
@@ -58,10 +60,14 @@ impl Studio {
             let health = &parked.driver.telemetry().health;
             let healthy = !health.panicked.load(Ordering::Relaxed)
                 && !health.device_lost.load(Ordering::Relaxed);
+            if !alive || !healthy {
+                self.settings.confirmed_input_calibrations.clear();
+            }
             if alive
                 && healthy
                 && parked.buffer_frames == config.buffer_frames
                 && parked.backend == config.backend_preference
+                && (parked.backend != Backend::Jack || parked.driver.info().backend == "Jack")
                 && parked.driver.info().sample_rate == config.sample_rate
             {
                 let mut driver = parked.driver;
@@ -76,7 +82,7 @@ impl Studio {
 
     /// Open a silent stream once at startup so the first Play reuses it.
     fn warm_output_once(&mut self) {
-        if self.output_warm_attempted {
+        if self.output_warm_attempted || self.settings.calibration_job.is_some() {
             return;
         }
         self.output_warm_attempted = true;

@@ -1,0 +1,150 @@
+# Factory previews
+
+Rusty can export a short Ogg Vorbis demo for every factory instrument, drum
+kit, one-shot, loop and built-in preset. The Library looks them up by stable id
+in `<content root>/previews/manifest.json` and plays them through the existing
+audition stream. Previews never enter the project graph, undo history or
+project file.
+
+## Generate
+
+From the repository, with the installed content as the default root:
+
+`rusty_content.py build` generates previews for installed packs and native
+presets after updating the registry. It uses `RUSTY_PREVIEW_RENDERER` or a
+`render-previews` executable on PATH, otherwise builds the renderer with Cargo.
+Rendering errors fail the content build. Packaging must include the resulting
+`previews` directory alongside the content packs.
+
+```bash
+# Small representative batch (9 items; about 0.5 MB and 20 s on this PC)
+cargo run -p daw-engine --bin render-previews -- --set fixtures
+
+# Every built-in PNO-1/EPN-1/SYN-1/FM-1 preset and synthesized drum kit
+cargo run -p daw-engine --bin render-previews -- --set native
+
+# One factory pack at a time
+cargo run -p daw-engine --bin render-previews -- --set factory --pack ganjo
+
+# Verify that every selected item still matches its manifest fingerprint
+cargo run -p daw-engine --bin render-previews -- --set fixtures --check
+
+# Use a test root instead of the user's installed content
+cargo run -p daw-engine --bin render-previews -- --root /tmp/rusty-content --set fixtures
+```
+
+A full `--set factory` or `--set all` without `--pack` or `--limit` is refused
+unless `--yes` is supplied. That is deliberate: the installed library is about
+15 GB, while all previews together are roughly 100 MB.
+
+## What is rendered
+
+| Role | Phrase | Duration |
+| --- | --- | --- |
+| lead / FX / unknown instruments | original A-minor melody | 4.8 s |
+| keys / pads / pianos / strings | original Am–F–C–G chords | 4.8 s |
+| bass | original bass line over the same progression | 4.8 s |
+| drum kit / drum rack | original 100 BPM beat with a closing fill | 4.8 s |
+| one-shot | the sample itself, peak-normalized | natural, at most 12 s |
+| loop | the loop itself, faded | natural, at most two bars (4.8 s at 100 BPM) |
+
+The four phrase files are in `tools/content/demo-phrases/` and are original
+Rusty material (GPL-3.0-or-later), not a transcription. Musical previews use
+the real `daw_engine::render_offline` path, the real native instrument, SFZ
+multisample loader or drum-rack engine. There is no fake waveform or silence
+presented as an instrument.
+
+## Encoding and level
+
+- Ogg Vorbis, average bitrate 96 kbps, stereo, 48 kHz, encoded by the
+  BSD-3-Clause pure-Rust `vorbis-enc` crate. Symphonia already decodes Ogg
+  Vorbis.
+- Non-silent previews are normalized to approximately −6 dBFS before
+  encoding. Codec overshoot measured on the fixture set is −5.5 to −6.8 dBFS.
+  Unusable or silent renders fail the build. `--check` also decodes the saved
+  Ogg files and rejects silent, invalid or legacy silence-flagged previews.
+  The manifest retains the `silent` field for reading legacy installs.
+- SFZ previews use loaded zones in the default articulation. The renderer
+  keeps the original register when possible, shifts the phrase by octaves
+  for other registers, and uses nearby mapped keys and velocities for
+  narrower instruments. Unplayable chord tones can collapse to one key.
+- Short fades prevent clicks. One-shots and loops use their natural duration;
+  musical demos use the full two bars (4.8 s at 100 BPM) rather than truncating
+  the last chord or fill to fit 4 s.
+- The encoder uses a fixed stream serial. For the same PCM and encoder version
+  the generated file is byte-identical; `--force` on the fixture set produced
+  the same SHA-256 for every file.
+
+## Manifest
+
+`previews/manifest.json` contains only paths relative to the content root:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | stable id: `native:<bank>:<preset>`, `<pack>:instrument:<sfz>`, `<pack>:kit:<name>`, or the content asset id |
+| `name` | Library display name |
+| `role` | `lead`, `keys`, `bass`, `kit`, `one-shot` or `loop` |
+| `kind` | `native-preset`, `instrument`, `kit`, `one-shot` or `loop` |
+| `pack` / `source` | pack id and source path or preset name; no user path |
+| `path` | `previews/...ogg`, validated as relative and contained |
+| `duration_s`, `peak_dbfs`, `silent` | measured after render |
+| `fingerprint` | SHA-256 of content hashes, preset values, phrase data and version, renderer version and codec id |
+| `pcm_sha256` | hash of the normalized PCM before encoding |
+| `bytes` | file size |
+
+Inputs that can change a preview are hashed: content pack version, SFZ file
+bytes and zone hashes, kit pad paths and hashes, asset SHA-256/processing, or
+native preset values. If an input changes, the old manifest entry is invalid,
+the renderer writes a new fingerprinted file and removes the old file only
+after the new manifest is saved. A failed item leaves the rest of the manifest
+valid; if its input changed, its old entry is removed rather than advertising
+stale audio.
+
+Preview files are written through a temporary file and rename. The manifest is
+also written to a temporary file and renamed. A crash cannot expose a partial
+Ogg or a half-written manifest.
+
+## Storage
+
+Measured fixture batch: 9 files, 503 KB total, 0.5 MB folder. Measured
+individual durations: eight 4.8 s musical previews, one 2.8 s one-shot and one
+4.0 s loop.
+
+The installed catalog (15 packs) has 284 multisampled instruments, 16 kits,
+925 unique one-shots and 54 loops. An isolated full-catalog run produced 1,381 previews in 50.0 MB; output varies with installed content. This is generated data, not committed to Git.
+
+## Roles and unknown content
+
+Role priority:
+
+1. explicit `preview_role` on the instrument, kit or asset metadata;
+2. family rule: bass → bass, drums/percussion/mallets → kit,
+   piano/keys/organ/pad/string/choir/vocal → keys, everything else → lead;
+3. asset kind: one-shot → one-shot, loop → loop; multisample zone → no
+   separate preview.
+
+Unknown or ambiguous families get the melody, never an invented instrument
+category. Drum phrase names (`kick`, `snare`, `closed hat`, toms, `crash`) are
+mapped to each kit's actual pad roles; only standard names fall back to General
+MIDI notes.
+
+## Library player
+
+Single-clicking a Factory row selects it and starts its preview. The small
+player below the factory credits/detail panel has PLAY/STOP, LOOP, a thin
+progress bar, the item name and the shared preview volume. Escape stops it
+unless a text field has keyboard focus. Dragging a row still inserts it; a
+drag does not start a preview. Built-in presets use the same manifest and
+start their preview on a single click; dragging still loads the device.
+
+The player has its own small output stream. It does not mutate the project,
+push undo, recompile the project graph or feed the master/export path.
+
+## Not done
+
+- Previews are generated locally; packaging them with the core content set is
+  a separate packaging task.
+- Broad catalog rendering has not been run. Only the 9-item fixture batch and
+  two native drum-kit previews were rendered and measured on this PC.
+- No human listening test was performed under Xvfb; the owner must judge the
+  musical result.

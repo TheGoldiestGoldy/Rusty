@@ -8,6 +8,8 @@
 .env
 .env.*
 !.env.example
+__pycache__/
+*.pyc
 *.pem
 *.key
 *.p12
@@ -44,6 +46,7 @@ scratch/
 *.dll
 *.dylib
 
+*.rusty
 *.rusty.json
 *.sf2
 !crates/daw-engine/tests/fixtures/qa-two-programs.sf2

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Hover-help readout: a small LCD in the top bar that describes whatever the
 // pointer is over.
 //

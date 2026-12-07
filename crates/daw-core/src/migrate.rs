@@ -12,10 +12,11 @@
 //! `crates/daw-core/tests/fixtures/projects/`.
 
 use crate::model::Project;
+use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -55,6 +56,8 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             1 => v1_to_v2(value)?,
             2 => v2_to_v3(value)?,
             3 => v3_to_v4(value)?,
+            4 => v4_to_v5(value)?,
+            5 => v5_to_v6(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -62,6 +65,45 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
         object.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
     }
     Ok(value)
+}
+
+/// Version 6 adds optional count-in and punch settings. Their serde defaults
+/// keep recording without pre-roll when older projects omit the fields.
+fn v5_to_v6(value: Value) -> Value {
+    value
+}
+
+/// Version 5 gives native instruments identities alongside their owner's
+/// effects. Use the same deterministic repair as the current-file loader
+/// and write back only IDs, retaining the rest of the original JSON.
+fn v4_to_v5(mut value: Value) -> Result<Value, String> {
+    let mut project =
+        Project::deserialize(&value).map_err(|error| format!("Invalid project: {error}"))?;
+    if !project.ensure_effect_uids() {
+        return Ok(value);
+    }
+    if let Some(tracks) = value.get_mut("tracks").and_then(Value::as_array_mut) {
+        for (stored, track) in tracks.iter_mut().zip(project.tracks) {
+            if let Some(instrument) = track.instrument
+                && instrument.native_device().is_some()
+            {
+                stored["instrument"]["uid"] = Value::from(instrument.uid);
+            }
+            write_effect_uids(stored, &track.effects);
+        }
+    }
+    if let Some(master) = value.get_mut("master") {
+        write_effect_uids(master, &project.master.effects);
+    }
+    Ok(value)
+}
+
+fn write_effect_uids(owner: &mut Value, effects: &[crate::BuiltinEffect]) {
+    if let Some(stored) = owner.get_mut("effects").and_then(Value::as_array_mut) {
+        for (stored, effect) in stored.iter_mut().zip(effects) {
+            stored["uid"] = Value::from(effect.uid);
+        }
+    }
 }
 
 /// Version 0 is every file saved before 30 Nov 2026. Its fields were only
@@ -186,7 +228,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
             project,
             file_version,
             read_only: Some(format!(
-                "This project was saved by a newer Rusty (format {file_version}; this one reads up to {CURRENT_SCHEMA_VERSION}). It is open read-only so nothing in it is lost. Use Save As to keep a copy."
+                "This project was saved by a newer Rusty (format {file_version}; this one reads up to {CURRENT_SCHEMA_VERSION}). It is open read-only. Use Save As and choose a different path to make a copy with only the fields this Rusty understands."
             )),
         });
     }

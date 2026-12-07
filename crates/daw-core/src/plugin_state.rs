@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Versioned, size-limited project representation for opaque plugin-native state.
 //!
 //! Plugin state is an untrusted byte blob produced by third-party code. It is

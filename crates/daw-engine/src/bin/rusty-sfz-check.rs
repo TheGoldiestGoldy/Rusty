@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Load an SFZ instrument the way Rusty's MULTI-SAMPLER does, report what it
 //! supports, and optionally render a short test phrase to a WAV file.
 //!

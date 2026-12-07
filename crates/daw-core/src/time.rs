@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -132,13 +133,19 @@ impl Error for TimeError {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TempoMap {
     changes: BTreeMap<i64, Tempo>,
+    /// Saved start ticks for segments that ramp into the next tempo change.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    ramp_starts: std::collections::BTreeSet<i64>,
 }
 
 impl TempoMap {
     pub fn new(initial: Tempo) -> Self {
         let mut changes = BTreeMap::new();
         changes.insert(0, initial);
-        Self { changes }
+        Self {
+            changes,
+            ramp_starts: std::collections::BTreeSet::new(),
+        }
     }
 
     pub fn insert(&mut self, at: MusicalTime, tempo: Tempo) -> Result<(), TimeError> {
@@ -147,6 +154,20 @@ impl TempoMap {
         }
         self.changes.insert(at.ticks(), tempo);
         Ok(())
+    }
+
+    /// Save whether the point at `at` starts a tempo ramp. Returns false if
+    /// there is no point at that tick.
+    pub fn set_ramp(&mut self, at: MusicalTime, ramp: bool) -> bool {
+        if !self.changes.contains_key(&at.ticks()) {
+            return false;
+        }
+        if ramp {
+            self.ramp_starts.insert(at.ticks());
+        } else {
+            self.ramp_starts.remove(&at.ticks());
+        }
+        true
     }
 
     pub fn tempo_at(&self, at: MusicalTime) -> Result<Tempo, TimeError> {

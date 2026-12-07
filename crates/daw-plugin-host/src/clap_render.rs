@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Native CLAP format offline effect worker. Third-party .clap code runs
 //! only in daw-plugin-host's child process (not the DAW UI or audio callback).
 use std::path::Path;

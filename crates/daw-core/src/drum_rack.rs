@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Saved state for the native DRUM RACK and SAMPLER devices.
 //!
 //! These are data only. The audio engine turns them into realtime voices in

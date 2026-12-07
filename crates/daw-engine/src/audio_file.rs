@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Audio asset decoding and optional offline sample-rate conversion.
 //! This module MUST be called on a worker/control thread BEFORE starting an audio stream.
 //! Symphonia decodes supported formats into immutable in-memory stereo frames.
@@ -16,7 +17,7 @@ use crate::graph::{Source, StereoFrame};
 
 /// Maximum decoded frames per audio clip (30 minutes at 96 kHz).
 /// Longer material needs a disk-streaming engine, not RAM buffering.
-const MAX_FRAMES: usize = 30 * 60 * 96_000;
+pub(crate) const MAX_FRAMES: usize = 30 * 60 * 96_000;
 
 #[derive(Debug)]
 pub enum AudioLoadError {
@@ -139,6 +140,254 @@ pub fn decode_to_source(
     })
 }
 
+/// Decode on a control thread, delivering bounded chunks at the project rate.
+///
+/// The consumer may perform blocking I/O; neither this function nor its
+/// callback is suitable for the audio thread. Chunks already delivered are not
+/// rolled back if decoding or the callback subsequently fails.
+pub fn decode_to_chunks(
+    path: &Path,
+    project_sample_rate: u32,
+    consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
+) -> Result<u64, AudioLoadError> {
+    if project_sample_rate == 0 {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    decode_open_file_to_chunks(File::open(path)?, path, project_sample_rate, consume)
+}
+
+pub(crate) fn decode_open_file_to_chunks(
+    file: File,
+    path: &Path,
+    project_sample_rate: u32,
+    mut consume: impl FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>,
+) -> Result<u64, AudioLoadError> {
+    use rubato::Resampler;
+
+    if project_sample_rate == 0 {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
+        hint.with_extension(extension);
+    }
+    let mut format = get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|error| AudioLoadError::Decode(error.to_string()))?
+        .format;
+    let track = format.default_track().ok_or(AudioLoadError::Empty)?;
+    let track_id = track.id;
+    let input_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or(AudioLoadError::InvalidSampleRate)?;
+    if input_rate == 0 {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    let mut params = std::borrow::Cow::Borrowed(&track.codec_params);
+    let flac = params.codec == symphonia::core::codecs::CODEC_TYPE_FLAC;
+    if flac {
+        // Let the FLAC decoder supply only STREAMINFO's optional sample
+        // count, even if its enclosing container provides a duration estimate.
+        params.to_mut().n_frames = None;
+    }
+    let mut decoder = get_codecs()
+        .make(&params, &DecoderOptions::default())
+        .map_err(|error| AudioLoadError::Decode(error.to_string()))?;
+    // Symphonia's RIFF/AIFF and uncompressed CAF readers derive n_frames
+    // from complete fixed-size blocks. Other demuxers may use container ticks.
+    let expected_input = if flac || params.frames_per_block.is_some() {
+        decoder.codec_params().n_frames
+    } else {
+        None
+    };
+    let mut resampler = if input_rate == project_sample_rate {
+        None
+    } else {
+        check_chunked_resampler_workspace(input_rate, project_sample_rate)?;
+        Some(
+            rubato::FftFixedInOut::<f32>::new(
+                input_rate as usize,
+                project_sample_rate as usize,
+                4096,
+                2,
+            )
+            .map_err(|_| AudioLoadError::InvalidSampleRate)?,
+        )
+    };
+    let chunk_in = resampler.as_ref().map_or(0, |r| r.input_frames_next());
+    let chunk_out = resampler.as_ref().map_or(0, |r| r.output_frames_next());
+    let mut wave_in = vec![vec![0.0_f32; chunk_in]; 2];
+    let mut wave_out = vec![vec![0.0_f32; chunk_out]; 2];
+    let mut pending = 0usize;
+    let mut input_frames = 0u64;
+    let mut emitted = 0u64;
+    let mut discard = resampler.as_ref().map_or(0, |r| r.output_delay());
+    let mut output = Vec::with_capacity(chunk_out.max(4096));
+
+    // Full resampler chunks always have enough preceding input to emit every
+    // output sample after the filter delay. The final zero-padded chunks are
+    // capped at the exact ceil(input * output_rate / input_rate) length.
+    let process = |resampler: &mut rubato::FftFixedInOut<f32>,
+                   wave_in: &mut Vec<Vec<f32>>,
+                   wave_out: &mut Vec<Vec<f32>>,
+                   limit: u64,
+                   discard: &mut usize,
+                   emitted: &mut u64,
+                   output: &mut Vec<StereoFrame>,
+                   consume: &mut dyn FnMut(&[StereoFrame]) -> Result<(), AudioLoadError>|
+     -> Result<(), AudioLoadError> {
+        resampler
+            .process_into_buffer(wave_in, wave_out, None)
+            .map_err(|error| AudioLoadError::Decode(format!("resample: {error}")))?;
+        output.clear();
+        for (&left, &right) in wave_out[0].iter().zip(&wave_out[1]) {
+            if *discard > 0 {
+                *discard -= 1;
+            } else if *emitted < limit {
+                output.push(StereoFrame { left, right });
+                *emitted += 1;
+            }
+        }
+        if !output.is_empty() {
+            consume(output)?;
+        }
+        Ok(())
+    };
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(error) => return Err(AudioLoadError::Decode(error.to_string())),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::ResetRequired) => {
+                return Err(AudioLoadError::Decode(
+                    "stream changed codec parameters".into(),
+                ));
+            }
+            Err(error) => return Err(AudioLoadError::Decode(error.to_string())),
+        };
+        let channels = decoded.spec().channels.count();
+        if channels == 0 {
+            return Err(AudioLoadError::Decode("audio has zero channels".into()));
+        }
+        let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+        samples.copy_interleaved_ref(decoded);
+        let count = samples.samples().len() / channels;
+        input_frames = input_frames
+            .checked_add(u64::try_from(count).map_err(|_| AudioLoadError::TooLong)?)
+            .ok_or(AudioLoadError::TooLong)?;
+        if let Some(resampler) = resampler.as_mut() {
+            for channel in samples.samples().chunks_exact(channels) {
+                wave_in[0][pending] = channel[0];
+                wave_in[1][pending] = channel.get(1).copied().unwrap_or(channel[0]);
+                pending += 1;
+                if pending == chunk_in {
+                    process(
+                        resampler,
+                        &mut wave_in,
+                        &mut wave_out,
+                        u64::MAX,
+                        &mut discard,
+                        &mut emitted,
+                        &mut output,
+                        &mut consume,
+                    )?;
+                    pending = 0;
+                }
+            }
+        } else {
+            let mut frames = Vec::with_capacity(count);
+            for channel in samples.samples().chunks_exact(channels) {
+                frames.push(StereoFrame {
+                    left: channel[0],
+                    right: channel.get(1).copied().unwrap_or(channel[0]),
+                });
+            }
+            // Same-rate packets are bounded by the decoder packet size.
+            consume(&frames)?;
+        }
+    }
+    if let Some(expected) = expected_input
+        && input_frames != expected
+    {
+        return Err(AudioLoadError::Decode(format!(
+            "source declared {expected} frames but decoded {input_frames}"
+        )));
+    }
+    if input_frames == 0 {
+        return Err(AudioLoadError::Empty);
+    }
+    let output_frames = chunked_output_frames(input_frames, input_rate, project_sample_rate)?;
+    if let Some(resampler) = resampler.as_mut() {
+        while emitted < output_frames {
+            for channel in &mut wave_in {
+                channel[pending..].fill(0.0);
+            }
+            process(
+                resampler,
+                &mut wave_in,
+                &mut wave_out,
+                output_frames,
+                &mut discard,
+                &mut emitted,
+                &mut output,
+                &mut consume,
+            )?;
+            pending = 0;
+        }
+    }
+    Ok(output_frames)
+}
+
+// Rubato rounds its chunk up to complete input/output rate-ratio units. A
+// small input packet can therefore request a huge FFT for a malformed rate.
+fn check_chunked_resampler_workspace(
+    input_rate: u32,
+    output_rate: u32,
+) -> Result<(), AudioLoadError> {
+    const MAX_FFT_FRAMES: u64 = 262_144;
+    let (mut divisor, mut remainder) = (u64::from(input_rate), u64::from(output_rate));
+    while remainder != 0 {
+        (divisor, remainder) = (remainder, divisor % remainder);
+    }
+    let input_unit = u64::from(input_rate) / divisor;
+    let output_unit = u64::from(output_rate) / divisor;
+    let chunks = 4096_u64.div_ceil(input_unit);
+    if chunks * input_unit.max(output_unit) > MAX_FFT_FRAMES {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
+    Ok(())
+}
+
+// Chunked decoding has no resident-allocation frame cap. Bound the total only
+// by the representable stream length, without changing the resident decoder.
+fn chunked_output_frames(
+    input: u64,
+    input_rate: u32,
+    output_rate: u32,
+) -> Result<u64, AudioLoadError> {
+    let frames = (u128::from(input) * u128::from(output_rate)).div_ceil(u128::from(input_rate));
+    u64::try_from(frames).map_err(|_| AudioLoadError::TooLong)
+}
+
 /// Band-limited (FFT, rubato) sample-rate conversion for imported files.
 /// Runs on the loader thread. Output length is `ceil(len * out / in)` and
 /// the filter delay is removed, so clip timing is unchanged.
@@ -228,6 +477,124 @@ fn resample_linear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_chunked_lengths_are_not_limited_by_resident_cap() {
+        let long_96k = 96_000_u64 * 60 * 60;
+        assert!(long_96k > MAX_FRAMES as u64);
+        assert_eq!(
+            chunked_output_frames(long_96k, 96_000, 96_000).unwrap(),
+            long_96k
+        );
+        assert_eq!(
+            chunked_output_frames(long_96k, 96_000, 48_000).unwrap(),
+            48_000 * 60 * 60
+        );
+        assert_eq!(chunked_output_frames(1, 48_000, 44_100).unwrap(), 1);
+        assert!(matches!(
+            chunked_output_frames(u64::MAX, 1, u32::MAX),
+            Err(AudioLoadError::TooLong)
+        ));
+    }
+
+    // This scans 345.6 MB of sparse PCM; run explicitly for long-file changes.
+    #[test]
+    #[ignore = "long-file integration check"]
+    fn media_chunked_decodes_past_resident_limit_at_96khz() {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!(
+            "rusty-long-chunk-{}-{:?}.wav",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let frames = MAX_FRAMES as u32 + 1;
+        let data_bytes = frames * 2;
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16_u32.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&96_000_u32.to_le_bytes()).unwrap();
+        file.write_all(&192_000_u32.to_le_bytes()).unwrap();
+        file.write_all(&2_u16.to_le_bytes()).unwrap();
+        file.write_all(&16_u16.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&data_bytes.to_le_bytes()).unwrap();
+        file.set_len(u64::from(data_bytes) + 44).unwrap();
+        drop(file);
+        let mut seen = 0_u64;
+        let result = decode_to_chunks(&path, 96_000, |chunk| {
+            seen += chunk.len() as u64;
+            Ok(())
+        });
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), u64::from(frames));
+        assert_eq!(seen, u64::from(frames));
+    }
+
+    #[test]
+    fn media_chunked_decode_matches_resident_pcm() {
+        use std::io::Write;
+
+        let path =
+            std::env::temp_dir().join(format!("rusty-chunk-parity-{}.wav", std::process::id()));
+        for &(input_rate, output_rate, channels) in &[
+            (48_000_u32, 48_000_u32, 1_u16),
+            (48_000, 48_000, 2),
+            (44_100, 48_000, 2),
+            (48_000, 44_100, 2),
+        ] {
+            for frames in [1_u32, 4096, 4097, 12_345] {
+                let data_bytes = frames * u32::from(channels) * 2;
+                let mut file = File::create(&path).unwrap();
+                file.write_all(b"RIFF").unwrap();
+                file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+                file.write_all(b"WAVEfmt ").unwrap();
+                file.write_all(&16_u32.to_le_bytes()).unwrap();
+                file.write_all(&1_u16.to_le_bytes()).unwrap();
+                file.write_all(&channels.to_le_bytes()).unwrap();
+                file.write_all(&input_rate.to_le_bytes()).unwrap();
+                file.write_all(&(input_rate * u32::from(channels) * 2).to_le_bytes())
+                    .unwrap();
+                file.write_all(&(channels * 2).to_le_bytes()).unwrap();
+                file.write_all(&16_u16.to_le_bytes()).unwrap();
+                file.write_all(b"data").unwrap();
+                file.write_all(&data_bytes.to_le_bytes()).unwrap();
+                for n in 0..frames {
+                    for ch in 0..channels {
+                        let sample = ((n * 71 + u32::from(ch) * 13_577) as i16).to_le_bytes();
+                        file.write_all(&sample).unwrap();
+                    }
+                }
+                drop(file);
+                let Source::Samples {
+                    frames: expected, ..
+                } = decode_to_source(&path, output_rate, 0).unwrap()
+                else {
+                    unreachable!()
+                };
+                let mut actual = Vec::new();
+                let count = decode_to_chunks(&path, output_rate, |chunk| {
+                    actual.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(count as usize, expected.len());
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(expected.iter()) {
+                    assert_eq!(
+                        (a.left.to_bits(), a.right.to_bits()),
+                        (b.left.to_bits(), b.right.to_bits()),
+                        "{input_rate} -> {output_rate}, channels={channels}, frames={frames}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// THD+N of a 1 kHz sine after conversion, in dB: residual after
     /// removing the best-fit 1 kHz sine, relative to that sine. Edges skipped.

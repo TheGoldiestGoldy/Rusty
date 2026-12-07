@@ -1,5 +1,141 @@
 # Changelog
 
+## 7 December 2026: Recording input calibration (brief 090)
+
+- Audio Settings measures the selected recording route's loopback and saves a per-route offset with a manual override.
+- Hardware takes use that correction on the timeline. Live monitoring follows small input/output clock differences independently of the WAV.
+
+## 6 December 2026: Standalone JACK stereo capture (brief 030)
+
+- JACK playback and recording follow the running server's rate and period. Select JACK in Audio Settings and JACK capture in Devices. Restart playback to pick up a newly available server.
+
+## 6 December 2026: Media budget and cached waveforms (brief 070)
+
+- Settings > Audio stores the disk-streaming switch and the media budget. The live compiler streams the longest resident files when the budget is exceeded. Audio RAM shows shared PCM and prepared windows, and DISK shows read-ahead starvation.
+- Arrangement, Session and the clip editor read zoom-appropriate mip levels from the cached peak pyramid.
+
+## 6 December 2026: Session and recording disk streaming (brief 060)
+
+- Long Session slots launch, loop, switch and stop from the shared disk media cache. The existing quantization and gain ramps apply to resident and streamed slots.
+- Long takes start playback directly from the finalized WAV. The writer prepares hashes and waveform peaks during capture. Reopened projects use the usual media cache. A competing writer cannot overwrite an existing final WAV or claim another take’s partial file.
+
+## 5 December 2026: Arrangement disk streaming (brief 050)
+
+- Long Arrangement imports play from a session-rate disk cache with read-ahead for edited clips and loops. Set `RUSTIE_STREAMING=0` before launch to keep the resident playback path.
+
+## 5 December 2026: Count-in and punch recording (launch 12 PR A)
+
+- CNT cycles through 1, 2 or 4 bars of count-in or off. The transport shows a negative bar count before the take begins.
+- PUNCH enables a second Arrangement ruler bracket for bounded physical input, track-tap and MIDI recording.
+- Project schema 6 saves count-in and punch settings. Projects from schema 5 and earlier load with both modes off.
+
+## 5 December 2026: Retrospective MIDI capture (launch 12)
+
+- Capture recent hardware MIDI with CAPTURE or Ctrl+Shift+R. The result is an editable Arrangement clip with its original playback timing, or it starts at the playhead when the performance was played while stopped.
+- Estimate the tempo of a steady stopped performance in an empty project. One Undo removes the clip and restores the previous tempo.
+- Use OVR during regular MIDI recording to add notes and controllers to the clip at the take start.
+
+## 5 December 2026: Piano Roll and MIDI note tools (launch 14)
+
+- Added a quantize dialog with remembered settings, adjustable note transforms, chord stamping, Euclidean rhythms, and chord detection.
+- Edit several Arrangement MIDI clips on one timeline, display read-only ghosts from other clips, and toggle note names or velocity colors.
+- Added Piano Roll shortcuts for quantize, nudging, octave shifts, duplication, and velocity. Note tools and generators use document undo and redo.
+
+## 4 December 2026: Read-ahead transport (launch 24C)
+
+- Added the per-voice read-ahead transport in `media`: one normal-priority
+  reader thread services lock-free per-voice rings filled two seconds ahead in
+  the playback direction, forward and reverse, through the checksummed cache
+  reader. Seeks publish position, direction and generation together. Voices
+  use shared RAM windows for prepared starts and separate ring cursors.
+  Interpolated reads and loop seams use the same Hermite calculation as clip
+  playback. Starvation counts one episode per gap, and recovery fades carry
+  across render blocks. Arrangement, Session and export wiring follow in
+  later stages.
+
+## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
+
+- **Plug-ins keep running through structural edits.** While the Arrangement
+  plays, adding a device, renaming a track or editing clips no longer respawns
+  an unchanged plug-in's isolated worker: the running effect and its bridge
+  move into the new graph at the live swap (`EffectRack::adopt_live_from`,
+  keyed by the insert's stable identity). A held synth note keeps sounding;
+  the child process keeps its PID. Changed bundles, classes or chain places
+  respawn as before.
+- Adoption is planned only for live swaps; stopped edits, Session playback and
+  recording keep the full restart path. If a planned adoption misses, the UI
+  rebuilds once so the insert respawns instead of staying dry.
+- No project-format change; no new dependencies.
+## 4 December 2026: Stereo track-input recording (launch 08A)
+
+- Audio tracks can monitor and record another track at Pre FX, Post FX, or
+  Post Mixer, or capture the master mix. WAV takes use the graph's latency
+  compensation and retain their sample-aligned position when reopened.
+
+## 4 December 2026: Nested mixer groups (launch 08A)
+
+- Group buses can route into other groups. Arrangement fold arrows hide or
+  reveal descendants without changing playback. Group moves reject routing
+  cycles, and solo follows the selected channel through its parent buses.
+
+- Launch 07A: Arrangement lanes for FILTER resonance and BITCRUSHER wet, with graph-local ramps and manual fallback.
+
+## 3 December 2026: Stable native device IDs (launch 07A checkpoint)
+
+- Project format 5 adds persistent native instrument IDs and space for device, send and master automation lanes. Projects from format 4 and earlier retain their existing volume, pan and plug-in lanes.
+- Copying a channel gives its native devices new IDs and moves the copied lane links with them. Replacing a device of the same kind leaves the old lanes attached to their original ID.
+- Master volume, send levels and FILTER cutoff run in Arrangement playback and WAV export. On a track or master FILTER card, **Show cutoff automation** creates or reveals a lane at the current manual cutoff. Right-click a mixer send knob and select **Show send automation** to create a send lane. Other native effect and instrument parameters remain in development.
+- Saving an upgraded project retains tempo ramps and meter changes from brief 11 builds.
+
+## 4 December 2026: Long-audio cache foundation (launch 24B)
+
+- Added a standalone media loader with bounded decoding, reusable session-rate
+  PCM cache files, shared playback windows and persistent waveform peaks. Disk
+  playback and the Settings controls are later stages.
+- Reject incomplete fixed-block audio and FLAC with a declared sample count
+  during cache creation. Rebuild older cache manifests on access. Clips can
+  keep prepared windows and registered resident PCM across asset reloads.
+
+## 3 December 2026: Close the licensing guard gaps (launch 29, follow-up)
+
+- Repository content now has its own explicit licence allowlist in `CONTENT_SOURCES.json` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`). The guard rejects any repository entry outside it, including `Unspecified`, and rejects an allowlist that contains non-commercial, proprietary, SSPL or BUSL terms. Previously only download sources were checked against a list.
+- The content scan now covers every supported audio/content suffix, including FLAC, AIFF, M4A and MIDI, and includes the top-level `assets/` root. An unregistered FLAC can no longer pass.
+- New negative fixture tests reproduce both review findings; the guard suite grows from 18 to 24 tests. This is still an engineering check, not legal advice, and it does not approve the existing Ubuntu Font Licence, advisory or BSD-1-Clause items.
+## 2 December 2026: Factory sound previews and Library player (launch 22a)
+
+- **Hear a factory sound before loading it.** Every factory instrument, drum kit, one-shot, loop and built-in PNO-1/EPN-1/SYN-1/FM-1 preset can have a short Ogg Vorbis demo. Single-clicking a Factory row starts it immediately; dragging still inserts the sound.
+- **A real player under the factory credits panel.** PLAY/STOP, LOOP, a thin progress bar, the item name and the shared preview volume. Escape stops the preview when no text field has focus. Clicking another sound stops the previous voice.
+- **Real renders, not mock audio.** Musical previews use the normal offline engine path and the actual native instrument, SFZ multisample or drum-rack engine. Lead/FX get an original melody, keys/harmony the Am–F–C–G chords, bass the matching bass line and kits the same beat. One-shots and loops use their own audio. The four two-bar phrases are original Rusty data in `tools/content/demo-phrases/`.
+- **Bounded and reproducible.** Previews are stereo 48 kHz Ogg Vorbis at about 96 kbps, normalized to roughly −6 dBFS, with a manifest fingerprint over content/preset/phrase/renderer/codec inputs. The 9-item fixture batch is 503 KB; rerendering produced byte-identical files. One-shots are capped at 12 s; loops at two bars.
+- **No project mutation.** The preview voice has its own output stream and never enters the project graph, undo history, master settings or export. A missing preview is reported explicitly instead of showing fake playback.
+- **Content builds** generate preview files for installed packs and built-in presets; malformed packs or render failures stop the build instead of silently omitting previews.
+- **Generation CLI:** `cargo run -p daw-engine --bin render-previews -- --set fixtures`, then `--set native`, or `--set factory --pack <id>`. Full-catalog runs require `--pack`/`--limit` or an explicit `--yes`. See `tools/content/PREVIEWS.md`.
+- **New dependency:** `vorbis-enc` 0.1.1 (BSD-3-Clause, pure Rust, aoTuV port); notices regenerated. No project schema or `.slate.json` change.
+
+## 2 December 2026: Approved layout phase 2 (launch 01a)
+
+- **Library is drag-only for devices.** Single-clicking an instrument, native device, effect or plug-in row now only selects it; dragging inserts on the chosen track, group, return, master or the CHANNEL tab. Rows that used to say `+ ADD` say `DRAG`. A click never inserts, pushes an undo step or recompiles the graph. Sample rows audition through the real previewer on click; dragging a sample still places/imports it. MIDI-file rows select on click and import on drop.
+- **Session drops and feedback.** Drop Library devices onto Session tracks; audio and MIDI files dropped on a slot go to that empty slot. MIDI imports no longer overwrite an occupied Session slot. VST2 drops keep the selected clip on that track for offline rendering, and failed sample decodes report the error.
+- **Duplicate controls removed.** Session no longer repeats MIXER or `+ MIDI`/`+ AUDIO`/`+ GROUP`; Mixer no longer repeats the three add-track keys (its `+ RETURN` stays). The approved top-bar creation keys, `+ SCENE`, empty-slot creation, track context menus and mixer/master controls remain. The Arrangement header no longer repeats SNAP or LOOP; the top GRID/SNAP, transport LOOP and directly editable ruler loop bracket remain. File no longer repeats New MIDI/New Group; Edit no longer carries Import audio/Create MIDI; View no longer nests Settings (top-level Settings, Ctrl+, and F3 still work).
+- **Less permanent prose.** The Arrangement seek/loop sentence and the piano-roll draw/move sentence are gone; the existing hover help, footer and context menus carry the same guidance.
+- **Clip menu prioritises the clip.** Copy, Duplicate, Reverse/Slice (audio), Stretch (MIDI), Split and Delete come first; track-wide operations are under `Track ▸`.
+- **1280 px MIDI lane.** The velocity tools move behind a local `TOOLS ▾` menu in narrow editors, so every tool stays reachable without clipping; wide windows keep them inline.
+- **Top bar unchanged.** Row 1 and row 2 are pixel-identical at 1280×800 and 1920×1080 before/after this change; clip trim, GRID/SNAP and the approved positions did not move.
+- No project-format, audio-engine or plug-in-host change. Focused UI tests cover selection vs insertion, duplicate removal, clip-menu order and the narrow tools menu.
+
+### 3 December follow-up: Settings search (launch 01b)
+
+- **Help lives in Settings.** F1 or Ctrl+/ opens and focuses the search field. Search settings, hover explanations, manual excerpts and keyboard shortcuts. Search tolerates one-letter typos; Enter jumps to the first result when it is a setting. The destination control briefly lights up.
+- The standalone Help button and first-start quick-start window are gone. The top-bar hover readout and tooltip preferences remain.
+
+## 2 December 2026: Licensing and compliance guard (launch 29, first pass)
+
+- CI now runs `cargo deny check` against an explicit GPL-compatible licence allowlist, RustSec advisories, duplicate-version warnings and source restrictions.
+- Every tracked Rust source has an SPDX GPL-3.0-or-later header. A repository content register and guard cover factory/demo audio, mda tables and the generated QA SoundFont fixture.
+- Fixture tests negative-test the guard: uncovered and duplicate content, unsupported licences, lost mda attribution, unresolved metadata paths, malformed JSON and missing release notices all fail; the valid fixture passes.
+- Generated notices now enumerate vendored non-Cargo source and dynamically linked Linux system interfaces. Release documentation requires licence files in archives and `/usr/share/licenses/rusty/`, corresponding source at the release tag and a CycloneDX SBOM.
+- This is an engineering audit, not legal advice. The crate-scoped Ubuntu Font Licence exception, upstream maintenance advisories and the pre-existing RustyDAW/Rusty audio-name collisions remain explicit owner-review items.
+
 ## 2 December 2026: Audio clip tools: reverse, repitch, slice to Drum Rack (launch 09)
 
 - **Reverse.** Right-click an audio clip, Reverse (or press R on selected audio clips; the audio editor has a Reverse box). The clip plays backwards, nothing is rewritten, and the clip shows a REV tag with a mirrored waveform. Fades stay at the same ends of the clip. Works in Session too.

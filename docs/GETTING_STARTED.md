@@ -29,9 +29,19 @@ Files are decoded off the audio callback to in-memory stereo buffers. This is no
 3. Press **REC**. Follow the elapsed capture time and growing waveform on the recording track. **Stop** or **Pause** finalizes the WAV and places it in Arrangement.
 4. To check the take by itself, solo the track, center its pan, return to the clip, and press **Play**. A mono take plays in both channels at centered pan. Save the project, and use **File → Export Arrangement to WAV** for a stereo mixdown.
 
+**CNT** cycles off, 1, 2 and 4 bars. Press Record and wait for the negative bar count to finish. **PUNCH** enables the red bracket. Drag its ends along the lower edge of the Arrangement ruler. Playback starts before punch-in, and audio or MIDI is kept from punch-in through the frame immediately before punch-out.
+
 ## MIDI and scale-aware piano roll
 
-Select **＋ MIDI** to add a MIDI clip, or select the demo track. In the bottom **Clip editor**, click empty grid space to draw a note, drag notes to move them, drag their right edges to resize, or right-click/Delete to remove them. Choose root and scale mode; **Highlight** colors in-key notes, **Fold** hides out-of-scale rows, and **In key** prevents drawing outside the scale. Adjust note length, snap grid (1/4 to 1/32), duplicate a note or edit velocity. Press Play to hear the MIDI instrument. There is no external MIDI keyboard input yet.
+Connect a hardware keyboard in **Settings → Devices**, select a MIDI track, and play. Press **CAPTURE** or **Ctrl+Shift+R** to save recent input as an editable Arrangement clip. If you played while stopped, the first event lands at the playhead. A steady pulse can set the tempo of an empty project. During playback, Capture keeps the latest passage at its original timeline position.
+
+Select **＋ MIDI** to add a MIDI clip, or select the demo track. In the bottom **Clip editor**, click empty grid space to draw a note, drag notes to move them, drag their right edges to resize, or right-click/Delete to remove them. Choose root and scale mode; **Highlight** colors in-key notes, **Fold** hides out-of-scale rows, and **In key** prevents drawing outside the scale. Adjust note length, snap grid (1/4 to 1/32), duplicate a note or edit velocity. Press Play to hear the MIDI instrument.
+
+Shift-click MIDI clips in Arrangement to open them together. Note colors identify which clip owns each note. Use the clip selector to choose where new notes and controller edits go. **VIEW** offers note names, velocity colors, and read-only ghost notes from the active track or tracks you choose. Session ghosts align to the start of the active clip. The chord readout follows your selection or the playhead.
+
+Use **TOOLS** to quantize, change lengths, transform notes, stamp chords, or create a Euclidean rhythm from the focused note. Quantize uses **GRID** and remembers strength, swing, endpoints, and humanize settings. Swing at 50% is straight. Each applied tool can be undone in one step.
+
+With the Piano Roll focused, **Q** opens Quantize for the selection or active clip. **Alt+arrows** move selected notes by one grid step, **Shift+Alt+arrows** move them by one MIDI tick, and **Ctrl+arrows** shift them by an octave. **D** duplicates the selection after its time span, and **1–9** set velocity from 10% to 90%. **Esc** exits chord stamp mode.
 
 ## Save / Open
 
@@ -42,6 +52,7 @@ The current project format now persists track mute and solo settings but does no
 ## Shortcuts
 
 - Space: Play/Stop (unless editing text)
+- F1 or Ctrl+/: search Settings, hover explanations, manual excerpts and shortcuts. Press Enter when the top result is a setting to jump to it.
 - Tab: Arrangement/Session overview (unless editing text)
 - Shift+Tab: Clip/Device detail (unless editing text)
 - Ctrl+F: Browser search

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Track meters fed by the engine's per-node block peaks (EngineTelemetry::
 // node_peaks). A track's level is the loudest of the graph nodes it owns, so a
 // meter only moves when that track really produces output. Nothing is simulated.

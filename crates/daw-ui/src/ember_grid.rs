@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Ember/Grid design foundation: tokens, fonts, and the effect painters from
 // the approved mockup (FX-01 .. FX-09). Everything here runs on the UI thread
 // and only reads engine values that the UI already polls, so none of it can
@@ -634,7 +635,7 @@ fn eg_group_row(ui: &mut egui::Ui, label: &str, count: Option<usize>) {
     eg_label(&painter, rect.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, label, EG_ASH);
     if let Some(count) = count {
         painter.text(rect.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER,
-            count.to_string(), eg_mono(9.5), EG_SMOKE);
+            count.to_string(), eg_mono(9.5), EG_ASH);
     }
 }
 
@@ -647,7 +648,7 @@ fn eg_list_row(
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
-    // Rows can be clicked (add to the selected track) or dragged onto a track.
+    // Rows can be clicked (select only) or dragged onto a track to insert.
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), sense);
     if !ui.is_rect_visible(rect) {
@@ -682,7 +683,7 @@ fn eg_list_row(
         }
     }
     let tag_rect = painter.text(rect.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER,
-        tag, eg_mono(9.5), EG_SMOKE);
+        tag, eg_mono(9.5), if enabled { EG_ASH } else { EG_SMOKE });
     let name_left = rect.left() + 28.0;
     let max_width = (tag_rect.left() - 8.0 - name_left).max(10.0);
     let galley = ui.painter().layout(
@@ -740,6 +741,50 @@ fn eg_test_context() -> egui::Context {
 #[cfg(test)]
 mod ember_grid_tests {
     use super::*;
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        fn luminance(color: Color32) -> f64 {
+            let linear = |channel: u8| {
+                let value = f64::from(channel) / 255.0;
+                if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        }
+        let a = luminance(a);
+        let b = luminance(b);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn library_secondary_text_meets_small_text_contrast() {
+        let ctx = eg_test_context();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                eg_group_row(ui, "Audio effects", Some(37));
+                eg_list_row(ui, EgGlyph::Square, "Reverb", "FX", true, true);
+                eg_list_row(ui, EgGlyph::Circle, "Unavailable", "OFF", false, false);
+            });
+        });
+        let text_color = |label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.galley.job.sections[0].format.color)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing library label {label}"))
+        };
+
+        assert!(contrast_ratio(text_color("37"), EG_CARBON) >= 4.5);
+        for background in [EG_VOID, EG_CARBON, EG_GRAPHITE] {
+            let ratio = contrast_ratio(text_color("FX"), background);
+            assert!(ratio >= 4.5, "enabled tag contrast: {ratio:.2}:1");
+        }
+        assert_eq!(text_color("OFF"), EG_SMOKE);
+    }
 
     #[test]
     fn meter_rises_instantly_holds_peak_then_falls() {

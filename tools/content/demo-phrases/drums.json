@@ -1,0 +1,30 @@
+{
+  "id": "beat-100-2bar-v1",
+  "description": "Original two-bar 100 BPM drum beat with a fill. Drum names are mapped to each kit's pad roles.",
+  "role": "kit",
+  "bpm": 100,
+  "beats_per_bar": 4,
+  "bars": 2,
+  "notes": [
+    { "beat": 0.0, "drum": "kick", "velocity": 112 },
+    { "beat": 0.5, "drum": "closed hat", "velocity": 74 },
+    { "beat": 1.0, "drum": "snare", "velocity": 104 },
+    { "beat": 1.5, "drum": "closed hat", "velocity": 64 },
+    { "beat": 2.0, "drum": "kick", "velocity": 108 },
+    { "beat": 2.5, "drum": "closed hat", "velocity": 74 },
+    { "beat": 3.0, "drum": "snare", "velocity": 104 },
+    { "beat": 3.5, "drum": "open hat", "velocity": 72 },
+
+    { "beat": 4.0, "drum": "kick", "velocity": 112 },
+    { "beat": 4.5, "drum": "closed hat", "velocity": 70 },
+    { "beat": 5.0, "drum": "snare", "velocity": 104 },
+    { "beat": 5.5, "drum": "closed hat", "velocity": 64 },
+    { "beat": 6.0, "drum": "kick", "velocity": 108 },
+    { "beat": 6.5, "drum": "low tom", "velocity": 96 },
+    { "beat": 6.75, "drum": "mid tom", "velocity": 100 },
+    { "beat": 7.0, "drum": "snare", "velocity": 106 },
+    { "beat": 7.25, "drum": "high tom", "velocity": 102 },
+    { "beat": 7.5, "drum": "snare", "velocity": 110 },
+    { "beat": 7.75, "drum": "crash", "velocity": 96 }
+  ]
+}

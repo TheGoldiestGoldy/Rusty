@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Standard MIDI File import (File menu, Library drag, drop on a track or the
 // window) and export (selected clip or every MIDI track) through
 // `daw_core::midi_file`. Parsing and encoding are pure and fast; file IO is a
@@ -39,6 +40,12 @@ impl Studio {
     /// otherwise new tracks start at bar 1 and the file's tempo and time
     /// signature are adopted.
     fn import_midi_file(&mut self, path: &Path, target: Option<u64>) {
+        self.import_midi_file_to_scene(path, target, None);
+    }
+
+    /// A Session drop may name an empty slot. Other Session imports use the
+    /// first empty slot, never replacing an existing clip.
+    fn import_midi_file_to_scene(&mut self, path: &Path, target: Option<u64>, preferred_scene: Option<u64>) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "Finish the take before importing MIDI".into();
             return;
@@ -53,6 +60,21 @@ impl Studio {
         };
         let target = target.filter(|id| self.project.tracks.iter()
             .any(|t| t.id == *id && t.kind == TrackKind::Midi));
+        let target_scene = if self.view == View::Session && let Some(id) = target {
+            let scene = preferred_scene.or_else(|| self.first_empty_scene(id));
+            let valid = scene.is_some_and(|scene| self.project.session.as_ref()
+                .is_some_and(|session| session.scenes.contains(&scene))
+                && self.project.tracks.iter().find(|track| track.id == id)
+                    .is_some_and(|track| !track.session_slots.contains_key(&scene)));
+            if !valid {
+                self.error = Some("Choose an empty Session slot before importing MIDI".into());
+                return;
+            }
+            scene
+        } else { None };
+        let scene = (self.view == View::Session).then(|| target_scene.or_else(||
+            self.project.session.as_ref().and_then(|session| session.scenes.first().copied())
+        )).flatten();
         let room = self.visible_clip_limit().saturating_sub(self.visible_clip_count())
             .min(MAX_TRACKS.saturating_sub(self.project.tracks.len()) + usize::from(target.is_some()));
         if room == 0 {
@@ -74,7 +96,7 @@ impl Studio {
         };
         let bar = self.bar_ticks().max(1);
         let skipped = imported.tracks.len().saturating_sub(room);
-        let mut first_clip = None;
+        let mut first_selection = None;
         for (n, file_track) in imported.tracks.into_iter().take(room).enumerate() {
             let length = ((file_track.length_ticks.max(1) + bar - 1) / bar * bar).max(bar);
             let clip_id = self.next_id;
@@ -87,7 +109,6 @@ impl Studio {
                 scale_override: None,
                 groove: None,
             };
-            first_clip.get_or_insert(clip_id);
             let track_id = match target.filter(|_| n == 0) {
                 Some(id) => id,
                 None => {
@@ -99,8 +120,7 @@ impl Studio {
                     id
                 }
             };
-            let scene = (self.view == View::Session).then(|| self.project.session.as_ref()
-                .and_then(|s| s.scenes.first().copied())).flatten();
+            first_selection.get_or_insert((track_id, clip_id));
             if let Some(track) = self.project.track_mut(track_id) {
                 if let Some(range) = file_track.pitch_bend_range {
                     track.pitch_bend_range = range;
@@ -111,12 +131,14 @@ impl Studio {
                     track.clips.push(clip);
                 }
             }
-            self.selected_track = Some(track_id);
         }
         if let Some(bank) = self.default_bank_name() {
             self.ensure_soundfont_loaded(&bank);
         }
-        self.selected_clip = first_clip;
+        if let Some((track, clip)) = first_selection {
+            self.selected_track = Some(track);
+            self.selected_clip = Some(clip);
+        }
         self.detail = Detail::Clip;
         self.dirty = true;
         self.soundfont_rebuild_pending = true;
@@ -216,6 +238,34 @@ impl Studio {
 #[cfg(test)]
 mod midi_file_ui_tests {
     use super::*;
+
+    #[test]
+    fn session_midi_import_never_replaces_an_occupied_slot() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let (bytes, _) = studio.midi_export_bytes(true).unwrap();
+        let path = std::env::temp_dir().join(format!("rusty-session-import-{}.mid", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        studio.view = View::Session;
+        let (track, occupied, original) = studio.project.tracks.iter()
+            .find_map(|track| track.session_slots.iter().next()
+                .filter(|_| track.kind == TrackKind::Midi)
+                .map(|(&scene, clip)| (track.id, scene, clip.clone()))).unwrap();
+        let empty = studio.first_empty_scene(track).unwrap();
+        let before = studio.project.clone();
+        studio.import_midi_file_to_scene(&path, Some(track), Some(occupied));
+        assert_eq!(studio.project, before);
+        assert!(studio.error.as_deref().unwrap().contains("empty Session slot"));
+        studio.error = None;
+        studio.import_midi_file_to_scene(&path, Some(track), Some(empty));
+        let track = studio.project.tracks.iter().find(|t| t.id == track).unwrap();
+        assert_eq!(track.session_slots.get(&occupied), Some(&original));
+        assert_eq!(studio.selected_track, Some(track.id));
+        assert_eq!(studio.selected_clip, Some(track.session_slots[&empty].id));
+        let extra_tracks = &studio.project.tracks[before.tracks.len()..];
+        assert!(!extra_tracks.is_empty(), "the fixture imports multiple MIDI tracks");
+        assert!(extra_tracks.iter().all(|track| track.session_slots.contains_key(&empty)));
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn exported_project_imports_back_as_tracks_with_notes_and_lanes() {

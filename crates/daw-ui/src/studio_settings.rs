@@ -4,10 +4,20 @@
 // one per setting, like hover-help and audio-buffer-frames. They are app
 // state, not project state, so they are not undoable.
 
+mod studio_settings_search;
+use studio_settings_search::{Destination, Entry, MANUAL_URL, SEARCH};
+
 /// Fixed rates offered in Settings > AUDIO (AUTO follows the sound server).
 const SETTINGS_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
+const AUDIO_DRIVER_CHOICES: [(Backend, &str, &str); 3] = [
+    (Backend::Alsa, "ALSA", "Talks to the sound card directly. Lowest delay, but the card must be free."),
+    (Backend::PulseAudio, "PULSEAUDIO", "Plays through the desktop sound server. Works alongside other apps."),
+    (Backend::Jack, "JACK", "Plays through standalone JACK or PipeWire-JACK. The server sets the rate and buffer."),
+];
 /// Autosave counts offered in Settings > GENERAL.
 const AUTOSAVE_KEEP_CHOICES: [usize; 4] = [3, 5, 10, 20];
+const MEDIA_BUDGET_MB: [usize; 5] = [256, 512, 1024, 2048, 4096];
+const DEFAULT_MEDIA_BUDGET_MB: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SettingsSection {
@@ -36,6 +46,16 @@ impl LibrarySide {
     }
 }
 
+const LIBRARY_SIDE_CHOICES: [(LibrarySide, &str, &str); 2] = [
+    (LibrarySide::Left, "LEFT", "Pin the Library to the left edge of the window, beside the track names."),
+    (LibrarySide::Right, "RIGHT", "Pin the Library to the right edge of the window."),
+];
+const HOVER_MODE_CHOICES: [(HoverHelpMode, &str, &str); 3] = [
+    (HoverHelpMode::Readout, "READOUT", "Explain what the pointer is over in the readout at the top."),
+    (HoverHelpMode::Tooltips, "TOOLTIPS", "Classic floating tooltips; the readout is hidden."),
+    (HoverHelpMode::Both, "BOTH", "The readout plus floating tooltips after a short rest."),
+];
+
 /// The saved Library side. A missing, unreadable or unknown file means LEFT.
 fn load_library_side(dir: Option<&Path>) -> LibrarySide {
     match read_pref(dir, "library-side").as_deref().map(str::trim) {
@@ -63,7 +83,7 @@ impl SettingsSection {
             Self::Devices => "Recording input of the audio track and the MIDI keyboard.",
             Self::Plugins => "Folders Rusty searches for plug-ins, your own folders and what the scan found.",
             Self::Arrangement => "Where the Library menu sits: left or right of the arrangement.",
-            Self::General => "Hover help, how many autosaves to keep, and the quick-start guide.",
+            Self::General => "Hover help and how many autosaves to keep.",
         }
     }
 }
@@ -76,13 +96,23 @@ struct AppSettings {
     /// never write to the real home folder unless they point it at a
     /// temporary folder.
     config_dir: Option<PathBuf>,
+    input_calibrations: InputCalibrations,
+    confirmed_input_calibrations: BTreeSet<String>,
+    calibration_job: Option<CalibrationJob>,
+    calibration_status: Option<String>,
     /// None = AUTO: follow the sound server.
     preferred_sample_rate: Option<u32>,
+    media_streaming: bool,
+    media_budget_mb: usize,
     autosave_keep: usize,
     /// Plug-in folders the user added, scanned after the standard ones.
     plugin_folders: Vec<PathBuf>,
     /// Window edge the Library panel is pinned to.
     library_side: LibrarySide,
+    query: String,
+    results: Vec<usize>,
+    focus_search: bool,
+    highlight: Option<(&'static str, Option<f64>)>,
 }
 
 impl Default for AppSettings {
@@ -91,10 +121,20 @@ impl Default for AppSettings {
             open: false,
             section: SettingsSection::default(),
             config_dir: None,
+            input_calibrations: BTreeMap::new(),
+            confirmed_input_calibrations: BTreeSet::new(),
+            calibration_job: None,
+            calibration_status: None,
             preferred_sample_rate: None,
+            media_streaming: true,
+            media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
             autosave_keep: AUTOSAVE_KEEP_DEFAULT,
             plugin_folders: Vec::new(),
             library_side: LibrarySide::default(),
+            query: String::new(),
+            results: Vec::new(),
+            focus_search: false,
+            highlight: None,
         }
     }
 }
@@ -141,6 +181,11 @@ impl AppSettings {
         let preferred_sample_rate = read_pref(dir, "sample-rate")
             .and_then(|text| text.trim().parse().ok())
             .filter(|rate| SETTINGS_SAMPLE_RATES.contains(rate));
+        let media_streaming = read_pref(dir, "media-streaming").as_deref().map(str::trim) != Some("0");
+        let media_budget_mb = read_pref(dir, "media-budget-mb")
+            .and_then(|text| text.trim().parse().ok())
+            .filter(|mb| MEDIA_BUDGET_MB.contains(mb))
+            .unwrap_or(DEFAULT_MEDIA_BUDGET_MB);
         let autosave_keep = read_pref(dir, "autosave-keep")
             .and_then(|text| text.trim().parse().ok())
             .filter(|keep| AUTOSAVE_KEEP_CHOICES.contains(keep))
@@ -155,11 +200,16 @@ impl AppSettings {
             })
             .unwrap_or_default();
         let library_side = load_library_side(dir);
-        Self { config_dir, preferred_sample_rate, autosave_keep, plugin_folders, library_side, ..Self::default() }
+        let input_calibrations = load_input_calibrations(dir);
+        Self { config_dir, input_calibrations, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
         write_pref(self.config_dir.as_deref(), name, contents)
+    }
+
+    fn media_budget_bytes(&self) -> usize {
+        self.media_budget_mb * 1024 * 1024
     }
 }
 
@@ -180,6 +230,8 @@ impl Studio {
     fn open_settings(&mut self, section: SettingsSection) {
         self.settings.open = true;
         self.settings.section = section;
+        self.settings.query.clear();
+        self.settings.highlight = None;
     }
 
     /// The top-bar SETTINGS key, Ctrl+, and F3 (which goes to DEVICES).
@@ -194,6 +246,14 @@ impl Studio {
     }
 
     fn settings_shortcuts(&mut self, ctx: &egui::Context) {
+        let search = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::F1)
+                | input.consume_key(egui::Modifiers::COMMAND, egui::Key::Slash)
+        });
+        if search {
+            self.settings.open = true;
+            self.settings.focus_search = true;
+        }
         let (comma, f3) = ctx.input(|input| {
             (
                 input.modifiers.command && input.key_pressed(egui::Key::Comma),
@@ -210,13 +270,17 @@ impl Studio {
 
     /// Change the audio driver, remember it and reopen the stream.
     fn set_backend(&mut self, backend: Backend) {
-        if backend == self.backend {
+        if backend == self.backend || self.settings.calibration_job.is_some() {
             return;
         }
         if self.recorder.is_some() {
             self.error = Some("Finish the take before changing the audio driver".into());
             return;
         }
+        self.capture_devices = None;
+        self.capture_refresh = None;
+        self.input_probes.clear();
+        self.settings.confirmed_input_calibrations.clear();
         self.backend = backend;
         if let Err(error) = self.settings.save("audio-backend", backend_key(backend)) {
             self.error = Some(format!("Could not save the audio driver: {error}"));
@@ -229,6 +293,7 @@ impl Studio {
     fn set_preferred_sample_rate(&mut self, rate: Option<u32>) {
         if rate == self.settings.preferred_sample_rate
             || rate.is_some_and(|rate| !SETTINGS_SAMPLE_RATES.contains(&rate))
+            || self.settings.calibration_job.is_some()
         {
             return;
         }
@@ -295,14 +360,6 @@ impl Studio {
         }
     }
 
-    /// Forget that the guide was seen and open it now.
-    fn show_guide_again(&mut self) {
-        if let Some(dir) = &self.settings.config_dir {
-            let _ = fs::remove_file(dir.join("tutorial-seen"));
-        }
-        self.show_tutorial = true;
-    }
-
     /// The live stream line: backend · rate · buffer · latency · xruns, and
     /// whether it is a warning (the device does not run at the chosen rate).
     fn audio_status_line(&self) -> (String, bool) {
@@ -344,7 +401,8 @@ impl Studio {
             return;
         }
         let mut open = true;
-        egui::Window::new("SETTINGS")
+        let raise = self.settings.focus_search;
+        let window = egui::Window::new("SETTINGS")
             .id(egui::Id::new("settings_window"))
             .default_size(Vec2::new(720.0, 480.0))
             .resizable(true)
@@ -352,6 +410,21 @@ impl Studio {
             .open(&mut open)
             .show(ctx, |ui| {
                 help_region(ui, ui.max_rect(), "SETTINGS");
+                let enter = self.settings_search_field(ui);
+                if !self.settings.query.trim().is_empty() {
+                    if let Some(entry) = self.settings_search_results(ui, enter) {
+                        match entry.destination {
+                            Destination::Setting(section, target) => {
+                                self.open_settings(section);
+                                self.settings.highlight = target.map(|title| (title, None));
+                                ctx.request_repaint();
+                            }
+                            Destination::Manual => ctx.open_url(egui::OpenUrl::new_tab(MANUAL_URL)),
+                            Destination::Explanation | Destination::Shortcut => {}
+                        }
+                    }
+                    return;
+                }
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         for section in SettingsSection::ALL {
@@ -360,14 +433,14 @@ impl Studio {
                                 .help(section.label(), section.help())
                                 .clicked()
                             {
-                                self.settings.section = section;
+                                self.open_settings(section);
                             }
                             ui.add_space(4.0);
                         }
                     });
                     ui.separator();
                     egui::ScrollArea::vertical()
-                        .id_salt("settings_scroll")
+                        .id_salt(("settings_scroll", self.settings.section.label()))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             // The scroll area inherits the row's horizontal
@@ -382,29 +455,115 @@ impl Studio {
                         });
                 });
             });
+        if raise && let Some(window) = window {
+            ctx.move_to_top(window.response.layer_id);
+        }
         self.settings.open &= open;
     }
 
+    fn settings_search_field(&mut self, ui: &mut egui::Ui) -> bool {
+        // Build the immutable word index before the first keystroke.
+        std::sync::LazyLock::force(&SEARCH);
+        let id = ui.make_persistent_id("settings_search");
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut self.settings.query)
+                .id(id)
+                .desired_width(ui.available_width())
+                .hint_text("Search settings, help, and shortcuts…"),
+        ).help("SETTINGS SEARCH", "Search by keyword. Press Enter to open the first matching setting.");
+        if ui.is_visible() && std::mem::take(&mut self.settings.focus_search) {
+            field.request_focus();
+        }
+        if field.changed() {
+            self.settings.results = SEARCH.find(&self.settings.query);
+        }
+        ui.separator();
+        field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+    }
+
+    fn settings_search_results(&self, ui: &mut egui::Ui, enter: bool) -> Option<Entry> {
+        let mut selected = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("settings_results", &self.settings.query))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.settings.results.is_empty() {
+                    ui.label("No matches.");
+                }
+                for (rank, &index) in self.settings.results.iter().enumerate() {
+                    let entry = SEARCH.entries[index];
+                    let (section, action) = match entry.destination {
+                        Destination::Setting(section, _) => (section.label(), Some("Jump to setting")),
+                        Destination::Manual => ("MANUAL", Some("Open manual")),
+                        Destination::Explanation => ("HOVER HELP", None),
+                        Destination::Shortcut => ("SHORTCUT", None),
+                    };
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 25.0), Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    eg_lcd_backdrop(&painter, rect);
+                    painter.text(rect.left_center() + Vec2::new(8.0, 0.0),
+                        egui::Align2::LEFT_CENTER, entry.title, eg_mono(11.0), EG_EMBER);
+                    eg_scanlines(&painter, rect);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(section).font(eg_mono(9.0)).color(EG_ASH));
+                        if let Some(action) = action
+                            && (ui.link(action).help("OPEN SEARCH RESULT", action).clicked()
+                                || (enter && rank == 0 && matches!(entry.destination, Destination::Setting(..))))
+                        {
+                            selected = Some(entry);
+                        }
+                    });
+                    if !entry.body.is_empty() {
+                        ui.label(entry.body);
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+        selected
+    }
+
+    fn settings_anchor(&mut self, ui: &egui::Ui, title: &str, rect: Rect) {
+        let Some((target, started)) = &mut self.settings.highlight else { return };
+        if *target != title {
+            return;
+        }
+        let now = ui.input(|input| input.time);
+        if started.is_none() {
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+        }
+        let elapsed = now - *started.get_or_insert(now);
+        if elapsed < 1.1 {
+            let opacity = (1.0 - elapsed / 1.1) as f32;
+            ui.painter().rect_stroke(rect.expand(2.0), 3.0,
+                Stroke::new(2.0_f32, EG_EMBER.gamma_multiply(opacity)), egui::StrokeKind::Inside);
+            ui.ctx().request_repaint();
+        } else {
+            self.settings.highlight = None;
+        }
+    }
+
     fn settings_audio(&mut self, ui: &mut egui::Ui) {
+        if self.settings.calibration_job.is_some() {
+            self.settings_input_calibration(ui);
+            return;
+        }
         let recording = self.recorder.is_some();
         eg_group_row(ui, "driver", None);
         ui.add_space(4.0);
         let mut backend = None;
-        ui.horizontal(|ui| {
-            for (choice, label, help) in [
-                (Backend::Alsa, "ALSA", "Talks to the sound card directly. Lowest delay, but the card must be free."),
-                (Backend::PulseAudio, "PULSEAUDIO", "Plays through the desktop sound server. Works alongside other apps."),
-                (Backend::Jack, "PIPEWIRE-JACK", "Plays through JACK or PipeWire-JACK. The server sets the rate and buffer."),
-            ] {
-                if eg_key(ui, ("settings-driver", label), Vec2::new(128.0, 28.0), label,
+        let driver = ui.horizontal(|ui| {
+            for (choice, label, help) in AUDIO_DRIVER_CHOICES {
+                let key = eg_key(ui, ("settings-driver", label), Vec2::new(128.0, 28.0), label,
                     self.backend == choice, EgKeyStyle::Toggle)
-                    .help(label, help)
-                    .clicked()
-                {
+                    .help(label, help);
+                self.settings_anchor(ui, label, key.rect);
+                if key.clicked() {
                     backend = Some(choice);
                 }
             }
         });
+        self.settings_anchor(ui, "Driver", driver.response.rect);
         if recording {
             ui.label(egui::RichText::new("Finish the take to change audio settings.").font(eg_mono(9.5)).color(EG_AMBER));
         }
@@ -443,6 +602,7 @@ impl Studio {
                 }
             });
         });
+        self.settings_anchor(ui, "Sample rate", row.response.rect);
         if jack {
             help_at(ui, row.response.rect, "SAMPLE RATE", "JACK sets the rate.");
         }
@@ -453,26 +613,18 @@ impl Studio {
         eg_group_row(ui, "buffer", None);
         ui.add_space(4.0);
         let mut frames = self.buffer_frames;
-        let rate = self.sample_rate;
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("settings_buffer_frames")
-                .selected_text(format!("{frames} · {:.1} ms", buffer_latency_ms(frames, rate)))
-                .show_ui(ui, |ui| {
-                    for size in AUDIO_BUFFER_SIZES {
-                        ui.selectable_value(&mut frames, size,
-                            format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
-                    }
-                })
-                .response
-                .help("BUFFER SIZE", "Smaller buffers lower the delay between playing and hearing, but need more CPU. If the XRUN counter climbs, pick a larger size. JACK and PipeWire-JACK use the server's size.");
-            if eg_key(ui, "settings-restart-audio", Vec2::new(132.0, 28.0), "RESTART AUDIO",
+        let (buffer, restart) = ui.horizontal(|ui| {
+            let buffer = self.audio_buffer_picker(ui, "settings_buffer_frames", &mut frames);
+            let restart = eg_key(ui, "settings-restart-audio", Vec2::new(132.0, 28.0), "RESTART AUDIO",
                 self.audio_health.engine_failed, EgKeyStyle::Toggle)
-                .help("RESTART AUDIO", "Close and reopen the audio device. Your project is unchanged.")
-                .clicked()
-            {
+                .help("RESTART AUDIO", "Close and reopen the audio device. Your project is unchanged.");
+            if restart.clicked() {
                 self.restart_audio();
             }
-        });
+            (buffer.rect, restart.rect)
+        }).inner;
+        self.settings_anchor(ui, "Buffer size", buffer);
+        self.settings_anchor(ui, "Restart audio", restart);
         self.set_buffer_frames(frames);
         ui.add_space(8.0);
         eg_group_row(ui, "status", None);
@@ -485,18 +637,23 @@ impl Studio {
             eg_mono(10.0), if warning { EG_AMBER } else { EG_EMBER });
         eg_scanlines(&painter, rect);
         response.help("STREAM STATUS", "What the audio device runs at now: driver, rate, buffer, output delay and dropouts (XRUN). Amber means the device runs at another rate than you chose.");
+        self.settings_anchor(ui, "Stream status", rect);
+        ui.add_space(8.0);
+        self.settings_input_calibration(ui);
+        ui.add_space(8.0);
+        self.settings_media(ui);
     }
 
     fn settings_devices(&mut self, ui: &mut egui::Ui) {
-        self.draw_hardware_inputs(ui);
+        self.draw_hardware_inputs(ui, true);
         ui.add_space(10.0);
         eg_group_row(ui, "instruments", None);
         ui.add_space(4.0);
-        if eg_key(ui, "settings-open-devices", Vec2::new(176.0, 28.0), "OPEN DEVICE WINDOW",
+        let open = eg_key(ui, "settings-open-devices", Vec2::new(176.0, 28.0), "OPEN DEVICE WINDOW",
             self.show_devices, EgKeyStyle::Toggle)
-            .help("DEVICE WINDOW", "Open the instrument editors: SoundFont rack, LNF-1 piano and the built-in instruments.")
-            .clicked()
-        {
+            .help("DEVICE WINDOW", "Open the instrument editors: SoundFont rack, LNF-1 piano and the built-in instruments.");
+        self.settings_anchor(ui, "Open device window", open.rect);
+        if open.clicked() {
             if self.device_tab == DeviceTab::Hardware {
                 self.device_tab = DeviceTab::Instrument;
             }
@@ -510,31 +667,36 @@ impl Studio {
             *counts.entry(plugin_format(path).unwrap_or("other")).or_default() += 1;
         }
         let formats = counts.iter().map(|(format, count)| format!("{count} {format}")).collect::<Vec<_>>();
-        ui.horizontal(|ui| {
-            if eg_key(ui, "settings-scan", Vec2::new(104.0, 28.0), "SCAN NOW", false, EgKeyStyle::Toggle)
-                .help("SCAN NOW", "Look again in every folder below for CLAP, VST3, VST2 and LV2 plug-ins.")
-                .clicked()
-            {
+        let (scan, add) = ui.horizontal(|ui| {
+            let scan = eg_key(ui, "settings-scan", Vec2::new(104.0, 28.0), "SCAN NOW", false, EgKeyStyle::Toggle)
+                .help("SCAN NOW", "Look again in every folder below for CLAP, VST3, VST2 and LV2 plug-ins.");
+            if scan.clicked() {
                 self.refresh_library();
                 self.status = format!("{} plug-ins found", self.plugin_paths.len());
             }
-            if eg_key(ui, "settings-add-folder", Vec2::new(120.0, 28.0), "ADD FOLDER…", false, EgKeyStyle::Toggle)
-                .help("ADD FOLDER", "Add a folder of your own to the plug-in scan. Rusty looks in it for every format.")
-                .clicked()
+            let add = eg_key(ui, "settings-add-folder", Vec2::new(120.0, 28.0), "ADD FOLDER…", false, EgKeyStyle::Toggle)
+                .help("ADD FOLDER", "Add a folder of your own to the plug-in scan. Rusty looks in it for every format.");
+            if add.clicked()
                 && let Some(folder) = pick_folder("Choose a plug-in folder")
             {
                 self.add_plugin_folder(folder);
             }
-        });
+            (scan.rect, add.rect)
+        }).inner;
+        self.settings_anchor(ui, "Scan now", scan);
+        self.settings_anchor(ui, "Add folder", add);
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(format!("FOUND {} PLUG-INS{}{}", self.plugin_paths.len(),
+        let report = ui.label(egui::RichText::new(format!("FOUND {} PLUG-INS{}{}", self.plugin_paths.len(),
             if formats.is_empty() { "" } else { ": " }, formats.join(", ")))
             .font(eg_mono(10.0)).color(EG_BONE))
             .help("SCAN REPORT", "What the last scan found, by format. LV2 bundles are listed but cannot be loaded yet.");
+        self.settings_anchor(ui, "Scan report", report.rect);
         ui.label(egui::RichText::new("LV2 bundles are listed but cannot be loaded yet.").font(eg_mono(9.5)).color(EG_ASH));
         ui.add_space(6.0);
-        eg_group_row(ui, "folders searched", None);
+        let folders = ui.scope(|ui| eg_group_row(ui, "folders searched", None));
+        self.settings_anchor(ui, "Folders searched", folders.response.rect);
         let mut remove = None;
+        let mut first_remove = None;
         for root in plugin_scan_roots(&self.settings.plugin_folders) {
             let found = self.plugin_paths.iter().filter(|path| path.starts_with(&root.path)).count();
             let exists = root.path.is_dir();
@@ -548,16 +710,19 @@ impl Studio {
                         "This folder does not exist on this computer.".to_string()
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if root.user
-                        && ui.small_button("×").help("REMOVE FOLDER", "Stop scanning this folder. Nothing on disk is deleted.").clicked()
-                    {
-                        remove = Some(root.path.clone());
+                    if root.user {
+                        let button = ui.small_button("×").help("REMOVE FOLDER", "Stop scanning this folder. Nothing on disk is deleted.");
+                        first_remove.get_or_insert(button.rect);
+                        if button.clicked() {
+                            remove = Some(root.path.clone());
+                        }
                     }
                     ui.label(egui::RichText::new(if exists { found.to_string() } else { "—".into() })
                         .font(eg_mono(10.0)).color(EG_ASH));
                 });
             });
         }
+        self.settings_anchor(ui, "Remove folder", first_remove.unwrap_or(folders.response.rect));
         if let Some(folder) = remove {
             self.remove_plugin_folder(&folder);
         }
@@ -578,11 +743,8 @@ impl Studio {
     fn settings_arrangement(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "library menu location", None);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            for (side, label, help) in [
-                (LibrarySide::Left, "LEFT", "Pin the Library to the left edge of the window, beside the track names."),
-                (LibrarySide::Right, "RIGHT", "Pin the Library to the right edge of the window."),
-            ] {
+        let location = ui.horizontal(|ui| {
+            for (side, label, help) in LIBRARY_SIDE_CHOICES {
                 if eg_key(ui, ("settings-library-side", label), Vec2::new(96.0, 28.0), label,
                     self.settings.library_side == side, EgKeyStyle::Toggle)
                     .help("LIBRARY MENU LOCATION", help)
@@ -592,17 +754,14 @@ impl Studio {
                 }
             }
         });
+        self.settings_anchor(ui, "Library menu location", location.response.rect);
     }
 
     fn settings_general(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "hover help", None);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            for (mode, label, help) in [
-                (HoverHelpMode::Readout, "READOUT", "Explain what the pointer is over in the readout at the top."),
-                (HoverHelpMode::Tooltips, "TOOLTIPS", "Classic floating tooltips; the readout is hidden."),
-                (HoverHelpMode::Both, "BOTH", "The readout plus floating tooltips after a short rest."),
-            ] {
+        let hover = ui.horizontal(|ui| {
+            for (mode, label, help) in HOVER_MODE_CHOICES {
                 if eg_key(ui, ("settings-hover", label), Vec2::new(96.0, 28.0), label,
                     self.hover_help.mode == mode, EgKeyStyle::Toggle)
                     .help("HOVER HELP", help)
@@ -612,10 +771,11 @@ impl Studio {
                 }
             }
         });
+        self.settings_anchor(ui, "Hover help", hover.response.rect);
         ui.add_space(8.0);
         eg_group_row(ui, "autosave keep", None);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        let autosave = ui.horizontal(|ui| {
             for keep in AUTOSAVE_KEEP_CHOICES {
                 if eg_key(ui, ("settings-autosave", keep), Vec2::new(48.0, 28.0), &keep.to_string(),
                     self.settings.autosave_keep == keep, EgKeyStyle::Toggle)
@@ -626,21 +786,77 @@ impl Studio {
                 }
             }
         });
-        ui.add_space(8.0);
-        eg_group_row(ui, "guide", None);
-        ui.add_space(4.0);
-        if eg_key(ui, "settings-guide", Vec2::new(152.0, 28.0), "SHOW GUIDE AGAIN", false, EgKeyStyle::Toggle)
-            .help("SHOW GUIDE AGAIN", "Open the quick-start guide now and show it again at the next start.")
-            .clicked()
-        {
-            self.show_guide_again();
-        }
+        self.settings_anchor(ui, "Autosave keep", autosave.response.rect);
     }
 }
 
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    fn search_frame(ctx: &egui::Context, studio: &mut Studio, events: Vec<egui::Event>) -> egui::FullOutput {
+        let modifiers = events.iter().find_map(|event| match event {
+            egui::Event::Key { modifiers, .. } => Some(*modifiers),
+            _ => None,
+        }).unwrap_or_default();
+        ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events, modifiers, ..Default::default()
+        }, |ctx| {
+            studio.settings_shortcuts(ctx);
+            studio.settings_window(ctx);
+        })
+    }
+
+    fn search_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn help_keys_focus_search_and_enter_jumps_to_buffer() {
+        for (key, modifiers) in [
+            (egui::Key::F1, egui::Modifiers::NONE),
+            (egui::Key::Slash, egui::Modifiers { ctrl: true, command: true, ..Default::default() }),
+        ] {
+            let ctx = egui::Context::default();
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.settings.section = SettingsSection::General;
+            search_frame(&ctx, &mut studio, vec![search_key(key, modifiers)]);
+            search_frame(&ctx, &mut studio, vec![]);
+            search_frame(&ctx, &mut studio, vec![egui::Event::Text("buffer".into())]);
+            assert_eq!(studio.settings.query, "buffer");
+            search_frame(&ctx, &mut studio, vec![search_key(egui::Key::Enter, egui::Modifiers::NONE)]);
+            assert_eq!(studio.settings.section, SettingsSection::Audio);
+            assert!(studio.settings.query.is_empty());
+            search_frame(&ctx, &mut studio, vec![]);
+            assert!(matches!(studio.settings.highlight, Some(("Buffer size", Some(_)))));
+        }
+    }
+
+    #[test]
+    fn clicking_a_setting_result_switches_pages_and_flashes_the_control() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_sample_rate(48_000);
+        search_frame(&ctx, &mut studio, vec![search_key(egui::Key::F1, egui::Modifiers::NONE)]);
+        search_frame(&ctx, &mut studio, vec![]);
+        search_frame(&ctx, &mut studio, vec![egui::Event::Text("autosave keep".into())]);
+        let output = search_frame(&ctx, &mut studio, vec![]);
+        let link = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == "Jump to setting" => {
+                Some(text.pos + text.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        }).expect("setting result link");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: link, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        search_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(link)]);
+        search_frame(&ctx, &mut studio, vec![button(true)]);
+        search_frame(&ctx, &mut studio, vec![button(false)]);
+        assert_eq!(studio.settings.section, SettingsSection::General);
+        search_frame(&ctx, &mut studio, vec![]);
+        assert!(matches!(studio.settings.highlight, Some(("Autosave keep", Some(_)))));
+    }
 
     fn temp_config(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rustie-settings-{name}-{}", std::process::id()));
@@ -744,8 +960,7 @@ mod settings_tests {
         studio.backend = Backend::Alsa;
         assert!(studio.follows_stream_rate());
         studio.backend = Backend::Jack;
-        assert!(!studio.follows_stream_rate());
-        assert_eq!(studio.play_sample_rate(), 44_100, "JACK sets the rate");
+        assert!(studio.follows_stream_rate(), "JACK sets its own rate");
         studio.backend = Backend::PulseAudio;
         studio.set_preferred_sample_rate(None);
         assert_eq!(studio.play_sample_rate(), 44_100, "AUTO falls back to the server rate");
@@ -806,22 +1021,22 @@ mod settings_tests {
         for second in 0..6u64 {
             write_autosave(&dir, b"{}", 2_000 + second, studio.settings.autosave_keep).unwrap();
         }
-        let written: Vec<u64> = list_autosaves(&dir, Path::new("")).iter().map(|entry| entry.written).collect();
+        let written: Vec<u64> = list_autosaves(&dir).iter().map(|entry| entry.written).collect();
         assert_eq!(written, vec![2_005, 2_004, 2_003]);
         assert_eq!(AppSettings::load(None).autosave_keep, AUTOSAVE_KEEP_DEFAULT);
         fs::remove_dir_all(config).unwrap();
     }
 
     #[test]
-    fn show_guide_again_clears_the_marker_and_opens_the_guide() {
+    fn existing_tutorial_marker_is_left_alone_by_settings() {
         let config = temp_config("guide");
         fs::write(config.join("tutorial-seen"), b"1").unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.settings.config_dir = Some(config.clone());
-        studio.show_tutorial = false;
-        studio.show_guide_again();
-        assert!(studio.show_tutorial);
-        assert!(!config.join("tutorial-seen").exists());
+        studio.open_settings(SettingsSection::General);
+        let context = egui::Context::default();
+        let _ = context.run(egui::RawInput::default(), |ctx| studio.settings_window(ctx));
+        assert_eq!(fs::read(config.join("tutorial-seen")).unwrap(), b"1");
         fs::remove_dir_all(config).unwrap();
     }
 }

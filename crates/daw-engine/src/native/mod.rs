@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Rusty's built-in native instruments.
 //!
 //! Four devices are faithful Rust ports of Paul Kellett's open-source mda
@@ -32,7 +33,6 @@ mod mda_dx10;
 mod mda_epiano;
 mod mda_jx10;
 mod mda_piano;
-mod presets;
 
 pub use drums::{DrumKitTone, DrumVoice, render_drum_voice};
 
@@ -131,19 +131,19 @@ impl NativeKind {
 
     pub fn specs(self) -> &'static [NativeParamSpec] {
         match self {
-            Self::Piano => mda_piano::SPECS,
-            Self::EPiano => mda_epiano::SPECS,
-            Self::Poly => mda_jx10::SPECS,
-            Self::Fm => mda_dx10::SPECS,
+            Self::Piano => daw_core::native_params::piano::SPECS,
+            Self::EPiano => daw_core::native_params::epiano::SPECS,
+            Self::Poly => daw_core::native_params::jx10::SPECS,
+            Self::Fm => daw_core::native_params::dx10::SPECS,
         }
     }
 
     pub fn presets(self) -> &'static [NativePreset] {
         match self {
-            Self::Piano => mda_piano::PRESETS,
-            Self::EPiano => mda_epiano::PRESETS,
-            Self::Poly => presets::JX10_PRESETS,
-            Self::Fm => presets::DX10_PRESETS,
+            Self::Piano => daw_core::native_params::piano::PRESETS,
+            Self::EPiano => daw_core::native_params::epiano::PRESETS,
+            Self::Poly => daw_core::native_params::presets::JX10_PRESETS,
+            Self::Fm => daw_core::native_params::presets::DX10_PRESETS,
         }
     }
 
@@ -181,38 +181,15 @@ impl NativeKind {
     /// Group parameters into display pages of up to eight knobs.
     pub fn pages(self) -> &'static [NativePage] {
         match self {
-            Self::Piano => mda_piano::PAGES,
-            Self::EPiano => mda_epiano::PAGES,
-            Self::Poly => mda_jx10::PAGES,
-            Self::Fm => mda_dx10::PAGES,
+            Self::Piano => daw_core::native_params::piano::PAGES,
+            Self::EPiano => daw_core::native_params::epiano::PAGES,
+            Self::Poly => daw_core::native_params::jx10::PAGES,
+            Self::Fm => daw_core::native_params::dx10::PAGES,
         }
     }
 }
 
-/// How a normalized parameter is shown to the user.
-pub type ParamFormatter = fn(f32) -> String;
-
-#[derive(Clone, Copy, Debug)]
-pub struct NativeParamSpec {
-    /// Full name, used for hover help.
-    pub name: &'static str,
-    /// Up to eight characters, printed under the knob.
-    pub short: &'static str,
-    pub help: &'static str,
-    pub format: ParamFormatter,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct NativePreset {
-    pub name: &'static str,
-    pub values: &'static [f32],
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct NativePage {
-    pub label: &'static str,
-    pub params: &'static [usize],
-}
+pub use daw_core::native_params::{NativePage, NativeParamSpec, NativePreset, ParamFormatter};
 
 /// Lock-free parameter mailbox shared by the UI and one or more device
 /// instances (a track's monitor and its Session clip voices).
@@ -394,16 +371,6 @@ impl Instrument for Trimmed {
     fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
         self.inner.midi_message(channel, command, data1, data2);
     }
-}
-
-// ------------------------------------------------------------ formatters
-
-pub(crate) fn fmt_percent(value: f32) -> String {
-    format!("{:.0}%", value * 100.0)
-}
-
-pub(crate) fn fmt_bipolar(value: f32) -> String {
-    format!("{:+.0}", (value - 0.5) * 100.0)
 }
 
 #[cfg(test)]

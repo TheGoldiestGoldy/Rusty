@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Phase 2 native Linux audio engine. No WINE or proprietary plugin code.
 //! Graph is compiled off-thread; one RT thread exclusively owns the render state.
 pub mod arrangement_schedule;
 pub mod audio_file;
 pub mod beat_effects;
 pub mod driver;
+#[cfg(feature = "native-pipewire")]
+pub mod driver_pipewire;
 pub mod drum_rack;
 pub mod drum_synth;
 pub mod effects;
@@ -13,7 +16,10 @@ pub mod health;
 pub mod instruments;
 pub mod live_midi;
 pub mod live_plugin;
+pub mod live_shm;
 pub mod lnf1;
+pub mod media;
+pub mod midi_capture;
 pub mod monitor;
 pub mod multisample;
 pub mod native;
@@ -21,11 +27,13 @@ pub mod offline;
 pub mod parallel;
 pub mod params;
 pub mod plugin_params;
+pub mod preview_render;
 pub mod realtime;
 pub mod sampler;
 pub mod sequencer;
 pub mod session;
 pub mod slicing;
+pub mod track_capture;
 
 pub use arrangement_schedule::{
     ArrangementSchedule, AutomationCurve, AutomationParam, ScheduleCursor, TimedCommand,
@@ -41,8 +49,9 @@ pub use engine::{
     ScheduledCommand, ScopeRing, create_engine,
 };
 pub use graph::{
-    AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, MAX_BLOCK, NodeKind,
-    NodeSpec, Route, Source, StereoFrame,
+    AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, LaneClipPlacement,
+    LaneClipSource, MAX_BLOCK, NodeKind, NodeSpec, OfflineLaneClip, Route, Source, StereoFrame,
+    StreamedLaneClip,
 };
 pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{
@@ -65,7 +74,7 @@ pub use native::{
     MAX_NATIVE_PARAMS, NativeCredit, NativeKind, NativePage, NativeParamHandle, NativeParamSpec,
     NativeParamStore, NativePreset, build_native_instrument,
 };
-pub use offline::{OFFLINE_BLOCK, render_offline};
+pub use offline::{OFFLINE_BLOCK, OfflineRenderError, render_offline, render_offline_checked};
 pub use params::EffectParams;
 pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
 pub use sequencer::ArrangementSequencer;

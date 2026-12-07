@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Rusty: Ember/Grid theme (2026-11-29). Legacy names map onto the Ember/Grid
 // tokens in ember_grid.rs so every existing view picks up the new palette.
 // Pure OLED black panels, one orange that means "alive", square keys.

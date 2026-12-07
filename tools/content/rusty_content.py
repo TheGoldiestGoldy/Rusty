@@ -492,7 +492,8 @@ def build_group_kits(kit: dict, pool: list[str], group: int | None) -> list[dict
         n = v + 1 if group is None else group + 1
         name = kit["name"] if (kit.get("variants", 1) == 1 and group is None) else f"{kit['name']} {n}"
         kits.append({"name": name, "pads": sorted(pads.values(), key=lambda p: p["note"]),
-                     "mapping": "inferred from file and folder names by rusty_content.py"})
+                     "mapping": "inferred from file and folder names by rusty_content.py",
+                     "preview_role": kit.get("preview_role", "")})
     return kits
 
 
@@ -591,6 +592,7 @@ def build_pack(src: dict, tree: Path, content: Path, dedup: dict) -> dict:
             "duration_s": info.get("duration_s"),
             "modified": False,
             "verification": "licence-verified,header-read",
+            "preview_role": rule.get("preview_role", ""),
         }
         for key in ("loop_start", "loop_end", "root_note_file"):
             if key in info:
@@ -618,7 +620,9 @@ def build_pack(src: dict, tree: Path, content: Path, dedup: dict) -> dict:
                     skipped.append({"sfz": rel, "reason": f"upstream does not ship its samples ({missing})"})
                     log(f"{src['id']}: skipping {rel}: samples missing upstream ({missing})")
                     continue
-                instruments.append({"name": sfz.stem.replace("_", " "), "sfz": rel, "family": rule.get("family", "")})
+                instruments.append({"name": sfz.stem.replace("_", " "), "sfz": rel,
+                                    "family": rule.get("family", ""),
+                                    "preview_role": rule.get("preview_role", "")})
     kits = build_kits(spec, audio_rel)
     sharealike = "SA" in src["license"]
     licence_text = next((p for p in sorted(staging.rglob("LICENSE*"), key=lambda p: len(p.parts)) if p.is_file()), None)
@@ -705,7 +709,7 @@ def cmd_fetch(args) -> None:
 
 def cmd_build(args) -> None:
     reg = load_registry()
-    work, content = Path(args.work_dir), Path(args.content_dir)
+    work, content = Path(args.work_dir), Path(args.content_dir).resolve()
     content.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     lock = Lock(work / "sources.lock.json")
@@ -714,6 +718,13 @@ def cmd_build(args) -> None:
         tree = fetch_source(src, work, lock, int(args.budget_gb * 1e9))
         build_pack(src, tree, content, dedup)
     write_registry(content)
+    # A failed renderer must fail the build, rather than advertise a
+    # complete factory library with missing auditions.
+    renderer = os.environ.get("RUSTY_PREVIEW_RENDERER") or shutil.which("render-previews")
+    command = ([renderer] if renderer else [
+        "cargo", "run", "--release", "--locked", "-p", "daw-engine", "--bin", "render-previews", "--"
+    ])
+    subprocess.run(command + ["--root", str(content), "--set", "all", "--yes"], cwd=REPO, check=True)
 
 
 def write_registry(content: Path) -> None:

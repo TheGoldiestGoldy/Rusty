@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux-only RT scheduling negotiation. All scheduling operations run on the
 //! *control* thread, never on the audio callback. JACK is already managed by PipeWire.
 //!

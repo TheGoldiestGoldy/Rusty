@@ -7,6 +7,7 @@
 /// What the user picked in an input drop-down.
 #[derive(Clone, Debug, PartialEq)]
 enum InputChoice {
+    Tap(AudioInputTap),
     /// Let Rusty pick the preferred physical input when a take starts.
     Auto,
     Source {
@@ -14,6 +15,30 @@ enum InputChoice {
         label: String,
         channels: RecordInputChannels,
     },
+}
+
+fn tap_stage_label(stage: TrackTapStage) -> &'static str {
+    match stage {
+        TrackTapStage::PreFx => "Pre FX",
+        TrackTapStage::PostFx => "Post FX",
+        TrackTapStage::PostMixer => "Post Mixer",
+    }
+}
+
+fn input_tap_sources(project: &Project) -> Vec<(u64, String)> {
+    project.tracks.iter()
+        .filter(|track| matches!(track.kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Group | TrackKind::Return))
+        .map(|track| (track.id, track.name.clone()))
+        .collect()
+}
+
+fn input_tap_label(tap: AudioInputTap, sources: &[(u64, String)]) -> Option<String> {
+    match tap {
+        AudioInputTap::Master => Some("Master".into()),
+        AudioInputTap::Track { track_id, stage } =>
+            sources.iter().find(|(id, _)| *id == track_id)
+                .map(|(_, name)| format!("{name} · {}", tap_stage_label(stage))),
+    }
 }
 
 fn input_channel_short(channels: RecordInputChannels) -> &'static str {
@@ -53,7 +78,7 @@ fn input_menu_entries(devices: &[CaptureSource]) -> Vec<(String, InputChoice)> {
             entries.push((
                 format!("{name} · {}", input_channel_short(channels)),
                 InputChoice::Source {
-                    id: source.id.id().to_owned(),
+                    id: source.saved_id().to_owned(),
                     label: source.label.clone(),
                     channels,
                 },
@@ -65,6 +90,8 @@ fn input_menu_entries(devices: &[CaptureSource]) -> Vec<(String, InputChoice)> {
 
 /// The track's saved input, as it appears in the drop-down.
 struct TrackInputView {
+    track_id: u64,
+    tap: Option<AudioInputTap>,
     auto: bool,
     id: Option<String>,
     label: Option<String>,
@@ -74,7 +101,9 @@ struct TrackInputView {
 impl TrackInputView {
     fn of(track: &Track) -> Self {
         Self {
-            auto: track.record_input_id.is_none() && track.record_input.is_none(),
+            track_id: track.id,
+            tap: track.input_tap,
+            auto: track.input_tap.is_none() && track.record_input_id.is_none() && track.record_input.is_none(),
             id: track.record_input_id.clone(),
             label: track.record_input.clone(),
             channels: track.record_input_channels,
@@ -83,9 +112,10 @@ impl TrackInputView {
 
     fn matches(&self, choice: &InputChoice) -> bool {
         match choice {
+            InputChoice::Tap(tap) => self.tap == Some(*tap),
             InputChoice::Auto => self.auto,
             InputChoice::Source { id, label, channels } => {
-                !self.auto
+                self.tap.is_none() && !self.auto
                     && (self.id.as_deref() == Some(id.as_str())
                         || (self.id.is_none() && self.label.as_deref() == Some(label.as_str())))
                     && self.channels == *channels
@@ -95,7 +125,7 @@ impl TrackInputView {
 
     /// A saved input that the current device list does not contain.
     fn missing(&self, devices: Option<&[CaptureSource]>) -> bool {
-        !self.auto
+        self.tap.is_none() && !self.auto
             && devices.is_some_and(|devices| {
                 select_track_capture_source(self.id.as_deref(), self.label.as_deref(), devices)
                     .is_err()
@@ -130,11 +160,18 @@ fn input_dropdown(
     salt: impl std::hash::Hash,
     current: &TrackInputView,
     devices: Option<&Result<Vec<CaptureSource>, String>>,
+    tap_sources: &[(u64, String)],
     enabled: bool,
 ) -> Option<InputChoice> {
     let list = devices.and_then(|result| result.as_ref().ok()).map(Vec::as_slice);
-    let missing = current.missing(list);
-    let text = egui::RichText::new(input_button_text(current.channels, current.auto))
+    let tap_label = current.tap.and_then(|tap| input_tap_label(tap, tap_sources));
+    let missing = current.missing(list) || (current.tap.is_some() && tap_label.is_none());
+    let button = match current.tap {
+        Some(AudioInputTap::Master) => "MST",
+        Some(AudioInputTap::Track { .. }) => "TAP",
+        None => input_button_text(current.channels, current.auto),
+    };
+    let text = egui::RichText::new(button)
         .font(eg_mono(9.0))
         .color(if missing { RECORDING_RED } else { EG_BONE });
     let mut picked = None;
@@ -153,7 +190,7 @@ fn input_dropdown(
                     }
                     Some(Ok(_)) => {}
                 }
-                if missing {
+                if missing && current.tap.is_none() {
                     ui.colored_label(
                         RECORDING_RED,
                         format!(
@@ -167,8 +204,38 @@ fn input_dropdown(
                     picked = Some(choice);
                     ui.close();
                 }
+                ui.separator();
+                if ui.selectable_label(current.tap == Some(AudioInputTap::Master), "Master")
+                    .help("MASTER INPUT", "Record the stereo master mix. It already plays through the master output.")
+                    .clicked() {
+                    picked = Some(InputChoice::Tap(AudioInputTap::Master));
+                    ui.close();
+                }
+                ui.menu_button("Track inputs", |ui| {
+                    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                        for (id, name) in tap_sources.iter().filter(|(id, _)| *id != current.track_id) {
+                            ui.push_id(id, |ui| ui.menu_button(name, |ui| {
+                                for stage in [TrackTapStage::PreFx, TrackTapStage::PostFx, TrackTapStage::PostMixer] {
+                                    let tap = AudioInputTap::Track { track_id: *id, stage };
+                                    if ui.selectable_label(current.tap == Some(tap), tap_stage_label(stage))
+                                        .help("TRACK INPUT", "Record this stereo signal and hear it through this track when armed.")
+                                        .clicked() {
+                                        picked = Some(InputChoice::Tap(tap));
+                                        ui.close();
+                                    }
+                                }
+                            }));
+                        }
+                    });
+                });
             });
-            let tip = if missing {
+            let tip = if let Some(tap) = current.tap {
+                match (tap, tap_label.as_deref()) {
+                    (AudioInputTap::Master, _) => "Master · records the mix. It is already audible through Master.".into(),
+                    (_, Some(label)) => format!("{label} · stereo. Arm to monitor."),
+                    (_, None) => "Saved track input is unavailable. Pick another input.".into(),
+                }
+            } else if missing {
                 "The saved input is not connected. Pick another one here.".to_owned()
             } else if current.auto {
                 "Records and monitors the first physical input. Click to pick one.".to_owned()
@@ -194,9 +261,23 @@ impl Studio {
     /// Write a drop-down choice to the track, exactly as the Devices window
     /// does: input id, label and channel selection.
     fn apply_track_input(&mut self, track_id: u64, choice: InputChoice) {
-        if self.recorder.as_ref().is_some_and(|recording| recording.track_id == track_id) {
-            self.status = "Stop the take before changing its input".into();
+        if self.recorder.is_some() {
+            self.status = "Stop the take before changing inputs".into();
             return;
+        }
+        let tap = match &choice {
+            InputChoice::Tap(tap) => Some(*tap),
+            _ => None,
+        };
+        let sources = input_tap_sources(&self.project);
+        let tap_label = tap.and_then(|tap| input_tap_label(tap, &sources));
+        if let Some(AudioInputTap::Track { track_id: source, .. }) = tap {
+            let keys: Vec<_> = resolved_sidechains(&self.project).into_iter()
+                .map(|(keyed, _, source)| (source, keyed)).collect();
+            if tap_label.is_none() || self.project.routing_reaches(track_id, source, &keys) {
+                self.error = Some("That input is unavailable or would feed back into its source.".into());
+                return;
+            }
         }
         let Some(track) = self.project.track_mut(track_id) else {
             return;
@@ -204,7 +285,12 @@ impl Studio {
         if track.kind != TrackKind::Audio {
             return;
         }
+        let routing_changed = track.input_tap != tap;
+        track.input_tap = tap;
         match choice {
+            InputChoice::Tap(_) => {
+                self.status = format!("{} · {}", track.name, tap_label.unwrap_or_default());
+            }
             InputChoice::Auto => {
                 track.record_input = None;
                 track.record_input_id = None;
@@ -221,6 +307,9 @@ impl Studio {
         self.dirty = true;
         // The open input (if any) reopens on the new source at the next poll.
         self.input_probes.remove(&track_id);
+        if routing_changed {
+            self.restart_for_edit();
+        }
     }
 
     /// The drop-down for one audio track, applying the choice at once.
@@ -235,9 +324,9 @@ impl Studio {
             return;
         };
         let devices = self.input_devices_snapshot();
-        let recording = self.recorder.as_ref().is_some_and(|r| r.track_id == track_id);
+        let tap_sources = input_tap_sources(&self.project);
         if let Some(choice) =
-            input_dropdown(ui, ("track-input", track_id), &view, devices.as_ref(), !recording)
+            input_dropdown(ui, ("track-input", track_id), &view, devices.as_ref(), &tap_sources, self.recorder.is_none())
         {
             self.apply_track_input(track_id, choice);
         }
@@ -325,6 +414,23 @@ mod input_picker_tests {
         assert_eq!(track.record_input_id.as_deref(), Some("alsa_input.usb-AIR_192_6"));
         assert_eq!(track.record_input_channels, RecordInputChannels::Mono2);
         assert_eq!(track.record_input.as_deref(), Some("AIR 192|6"));
+    }
+
+    #[test]
+    fn picking_track_taps_prevents_feedback_and_switches_back_to_hardware() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks = vec![
+            Track::new(1, "Source", TrackKind::Audio),
+            Track::new(2, "Destination", TrackKind::Audio),
+        ];
+        let tap = |track_id| AudioInputTap::Track { track_id, stage: TrackTapStage::PostMixer };
+        studio.apply_track_input(2, InputChoice::Tap(tap(1)));
+        assert_eq!(studio.project.tracks[1].input_tap, Some(tap(1)));
+        studio.apply_track_input(1, InputChoice::Tap(tap(2)));
+        assert_eq!(studio.project.tracks[0].input_tap, None);
+        assert!(studio.error.as_deref().unwrap().contains("feed back"));
+        studio.apply_track_input(2, InputChoice::Auto);
+        assert!(TrackInputView::of(&studio.project.tracks[1]).auto);
     }
 
     #[test]

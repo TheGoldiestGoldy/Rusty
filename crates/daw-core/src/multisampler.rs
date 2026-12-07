@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Saved state for the native MULTI-SAMPLER device, which plays an SFZ
 //! multisample instrument (usually one from a factory content pack).
 //!

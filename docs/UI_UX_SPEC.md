@@ -29,8 +29,12 @@
 
 - Monitoring is never a question. An armed audio track is heard through its own channel (effects, fader, pan, group) as soon as it is armed, stopped or playing. There is no monitoring checkbox or prompt. Several audio tracks can be armed at once.
 - Every audio track has a small input drop-down on the track itself (Arrangement header, Mixer strip, Session header, empty-track panel) listing each physical input and its channels, plus Auto. A missing saved input shows in red.
-- The Library on the right is where devices come from: click to add to the selected track, or drag onto a track, lane, mixer strip or the CHANNEL tab. This covers built-in effects and instruments, native devices, SoundFonts, samples and CLAP/VST3 plug-ins (a class picker appears only when several classes fit).
+- The Library on the right is where devices come from: a single click only selects the row (samples audition), and a drag onto a track, lane, mixer strip or the CHANNEL tab inserts/imports. In Session, devices can be dropped on a track header or slot; audio and MIDI files dropped on an empty slot go to that scene without replacing an existing clip. This covers built-in effects and instruments, native devices, SoundFonts, samples and CLAP/VST3 plug-ins (a class picker appears only when several classes fit). A click never edits the project, pushes undo or recompiles the graph; the row says `DRAG` instead of `+ ADD`.
 - The bottom CHANNEL tab shows only what is on the selected track, in signal order. An empty chain shows one line: "Drop an effect or instrument from the Library". There is no row of add buttons.
+- Track creation has one persistent home: the approved top-bar `+ AUDIO`, `+ MIDI` and `+ GROUP` keys. Track context menus and empty Session/Arrangement space are shortcuts. Session and Mixer do not repeat the add-track keys; both keep their local scene, return and master controls.
+- The Arrangement header keeps its track/clip count and Zoom. Global GRID/SNAP lives in the approved top bar; LOOP lives in the transport; the ruler loop bracket remains directly editable. A right-click on the top GRID control still offers the grid-size submenu.
+- A clip's right-click menu leads with clip actions (copy, duplicate, stretch/reverse/slice where applicable, split, delete). Track-wide actions live under `Track ▸` in the same menu.
+- In a narrow window the piano-roll velocity tools move behind a local `TOOLS ▾` menu; every tool stays reachable without a global layout change.
 - Plug-in tools live in the top-bar **Plug-ins** menu: Rescan, Insert plug-in on selected track, Render selected clip through a plug-in, Plug-in folders and scan report. Audio / MIDI devices is in the View menu (F3 still works).
 
 The dock panels must be resizable, remember user intent when closed/reopened and never obscure essential transport controls.
@@ -40,7 +44,7 @@ The dock panels must be resizable, remember user intent when closed/reopened and
 - Sections: All, Instruments, Effects, Plugins, Samples, Places (optionally Packs/Presets later).
 - Search globally and within section. Display count, file type and installed/disabled state.
 - User-selected sample locations; bounded indexing with symlink loop protection and filtering. Scanning must run outside frame render and never starve audio.
-- Sample click/double-click can preview safely, drag to track imports / places clips in a later phase.
+- Sample single-click auditions through the real previewer (when an output device exists; factory Auto audition can be disabled); drag places/imports. Clicking or double-clicking factory instruments, kits or samples never inserts them into the project.
 - Plugin listing is **not plugin execution**. Disabled entry and tooltip until a genuine CLAP/VST3/LV2 host exists.
 - Avoid scanning user home recursively without explicit consent; no samples or plugin binaries in source control.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Metadata is supplied by the existing isolated host, never by loading a library in egui.
 #[derive(Clone, Debug, PartialEq)]
 struct PluginClass {

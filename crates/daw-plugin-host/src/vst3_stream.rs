@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Isolated realtime VST3 audio-effect/instrument processor.
 //! Same fixed 128-frame interleaved stereo-f32 IPC as the CLAP worker, plus the
 //! shared opcode/state extension used for native project-state recall.

@@ -1,4 +1,5 @@
-//! CPAL native Linux audio layer: PulseAudio, JACK via PipeWire, and ALSA.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! CPAL native Linux audio layer: PulseAudio, JACK, and ALSA.
 //! Default preference is PulseAudio on hosts where it owns physical playback.
 //!
 //! The render callback does not allocate, lock, log, call D-Bus, or touch files.
@@ -8,7 +9,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicI32, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -59,10 +60,14 @@ impl Default for DriverConfig {
 pub struct DriverInfo {
     pub backend: String,
     pub device: String,
+    /// Identifier reported by the backend, which may represent a default route.
+    pub device_id: String,
     pub sample_rate: u32,
     pub channels: u16,
     /// None = server/driver selects quantum.
     pub requested_fixed_buffer_frames: Option<u32>,
+    /// JACK's quantum reported by the selected server before callbacks start.
+    pub jack_buffer_frames_at_open: Option<u32>,
     pub rt_scheduling: PriorityStatus,
     /// Real-time worker threads rendering alongside the callback (0 = one core).
     pub render_workers: usize,
@@ -93,10 +98,63 @@ pub struct AudioDriver {
     _stream: Stream,
     controller: Controller,
     info: DriverInfo,
+    startup: Arc<StartupTiming>,
+}
+
+// Zero means the callback has not arrived; elapsed nanoseconds are stored plus
+// one so an immediate callback remains distinguishable from a pending stream.
+#[doc(hidden)]
+pub struct StartupTiming {
+    opened_ns: u64,
+    first_callback_plus_one_ns: AtomicU64,
+}
+
+impl StartupTiming {
+    #[doc(hidden)]
+    pub fn new(opened_ns: u64) -> Self {
+        Self {
+            opened_ns,
+            first_callback_plus_one_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn record_first_callback(&self, now_ns: u64) {
+        let elapsed = now_ns.saturating_sub(self.opened_ns).saturating_add(1);
+        let _ = self.first_callback_plus_one_ns.compare_exchange(
+            0,
+            elapsed,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Record the existing callback clock reading once; this boundary excludes
+    /// acquiring the clock and the remaining backend and rendering operations.
+    #[doc(hidden)]
+    pub fn on_callback(&self, first_callback: &mut bool, now_ns: u64) {
+        if *first_callback {
+            self.record_first_callback(now_ns);
+            *first_callback = false;
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn elapsed(&self) -> Option<Duration> {
+        self.first_callback_plus_one_ns
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(Duration::from_nanos)
+    }
 }
 
 impl AudioDriver {
     pub fn start(graph: AudioGraph, desired: &DriverConfig) -> Result<Self, DriverError> {
+        if graph.has_blocking_media() {
+            return Err(DriverError::InvalidConfig(
+                "blocking media requires the offline renderer".into(),
+            ));
+        }
+        let opened_ns = crate::health::monotonic_ns();
         if ![44_100, 48_000, 88_200, 96_000].contains(&desired.sample_rate) {
             return Err(DriverError::InvalidConfig(
                 "sample rate must be 44100, 48000, 88200 or 96000".into(),
@@ -148,6 +206,9 @@ impl AudioDriver {
         let mut xruns = crate::health::XrunDetector::default();
         let callback_tid = Arc::new(AtomicI32::new(0));
         let tid_in_callback = Arc::clone(&callback_tid);
+        let startup = Arc::new(StartupTiming::new(opened_ns));
+        let startup_in_callback = Arc::clone(&startup);
+        let mut first_callback = true;
         // Error handler runs outside the realtime render body.
         let stream = device
             .build_output_stream(
@@ -169,8 +230,9 @@ impl AudioDriver {
                     let frames = (data.len() / channels.max(1)) as u32;
                     let health = &audio_telemetry.health;
                     health.last_buffer_frames.store(frames, Ordering::Relaxed);
-                    let missed =
-                        xruns.on_callback(crate::health::monotonic_ns(), frames, sample_rate);
+                    let now_ns = crate::health::monotonic_ns();
+                    startup_in_callback.on_callback(&mut first_callback, now_ns);
+                    let missed = xruns.on_callback(now_ns, frames, sample_rate);
                     if missed > 0 {
                         health.timing_gaps.fetch_add(missed, Ordering::Relaxed);
                         health.xruns.fetch_add(missed, Ordering::Relaxed);
@@ -219,6 +281,7 @@ impl AudioDriver {
             _stream: stream,
             controller,
             info,
+            startup,
         })
     }
 
@@ -233,6 +296,12 @@ impl AudioDriver {
 
     pub fn info(&self) -> &DriverInfo {
         &self.info
+    }
+
+    /// Time from entering `start` to the first output callback. `None` means
+    /// the stream has not called back yet, including after the startup wait.
+    pub fn startup_to_first_callback(&self) -> Option<Duration> {
+        self.startup.elapsed()
     }
 
     pub fn telemetry(&self) -> &std::sync::Arc<crate::engine::EngineTelemetry> {
@@ -263,6 +332,17 @@ impl AudioDriver {
     }
 
     pub fn stop(self) {}
+}
+
+/// Read the JACK server's rate without starting a server.
+pub fn jack_sample_rate() -> Option<u32> {
+    let host = cpal::host_from_id(cpal::HostId::Jack).ok()?;
+    Some(
+        host.default_output_device()?
+            .default_output_config()
+            .ok()?
+            .sample_rate(),
+    )
 }
 
 fn select_device(
@@ -347,12 +427,20 @@ fn select_device(
         if let Some(frames) = fixed {
             config.buffer_size = cpal::BufferSize::Fixed(frames);
         }
+        let jack_buffer_frames_at_open = match (backend, selected.buffer_size()) {
+            (Backend::Jack, SupportedBufferSize::Range { min, max }) if min == max && *min > 0 => {
+                Some(*min)
+            }
+            _ => None,
+        };
         let info = DriverInfo {
             backend: format!("{backend:?}"),
             device: name,
+            device_id: device.id().map(|id| id.to_string()).unwrap_or_default(),
             sample_rate: config.sample_rate,
             channels: config.channels,
             requested_fixed_buffer_frames: fixed,
+            jack_buffer_frames_at_open,
             rt_scheduling: PriorityStatus::Unavailable,
             render_workers: 0,
         };
@@ -378,4 +466,35 @@ pub fn enumerate_device_names() -> Vec<(String, String)> {
         }
     }
     outputs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[global_allocator]
+    static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+    #[test]
+    fn startup_timing_is_pending_then_retains_first_callback() {
+        let timing = StartupTiming::new(1_000);
+        assert_eq!(timing.elapsed(), None);
+        timing.record_first_callback(1_250);
+        timing.record_first_callback(9_000);
+        assert_eq!(timing.elapsed(), Some(Duration::from_nanos(250)));
+    }
+
+    #[test]
+    fn startup_timing_distinguishes_immediate_callback_from_pending() {
+        let timing = StartupTiming::new(1_000);
+        timing.record_first_callback(1_000);
+        assert_eq!(timing.elapsed(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn startup_timing_callback_does_not_allocate() {
+        let timing = StartupTiming::new(1_000);
+        assert_no_alloc::assert_no_alloc(|| timing.record_first_callback(1_250));
+        assert_eq!(timing.elapsed(), Some(Duration::from_nanos(250)));
+    }
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Musical-domain primitives. This crate never runs untrusted plugins and has no audio I/O.
 //! Mutable edit history stays off the eventual real-time audio callback.
 #![forbid(unsafe_code)]
@@ -9,13 +10,19 @@ pub mod controllers;
 pub mod drum_rack;
 pub mod groove;
 pub mod instruments;
+pub mod lnf1_params;
 pub mod midi_file;
 pub mod migrate;
 pub mod model;
 pub mod multisampler;
+pub mod native_params;
+pub mod note_tools;
 pub mod params;
 pub mod plugin_state;
+pub mod preview;
+pub mod rack_params;
 pub mod sampler;
+pub mod sampler_params;
 pub mod scales;
 pub mod session;
 pub mod sfz;
@@ -53,6 +60,12 @@ pub use model::{
     MidiNote, Project, RecordInputChannels, SidechainConfig, Track, TrackKind, TrackSend,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
+pub use note_tools::{
+    ArpeggioPattern, ChordKind, EuclideanNotePattern, FlamDirection, QuantizePart,
+    QuantizeSettings, RandomizeOptions, StrumDirection, arpeggiate, chop, chord_name, chord_stamp,
+    euclidean_notes, euclidean_rhythm, flam, glue_adjacent, invert, legato, quantize, randomize,
+    reverse, scale_length, set_length, strum, transpose_in_scale,
+};
 pub use params::{
     EFFECT_PARAM_COUNT, EffectParam, INSTRUMENT_DEVICE, MIXER_DEVICE, ParamId, ParamInfo,
     effect_params, track_params,
@@ -60,6 +73,7 @@ pub use params::{
 pub use plugin_state::{
     FORMAT_CLAP, FORMAT_VST3, MAX_PLUGIN_STATE_BYTES, PLUGIN_STATE_VERSION, PluginStateBlob,
 };
+pub use preview::{PreviewItem, PreviewManifest, PreviewPhrase, PreviewRole};
 pub use sampler::SamplerState;
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
 pub use snapshot::ProjectSnapshot;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Durable project saves and recoverable background snapshots. No project
 // or audio data is overwritten until a complete temporary file is synced.
 use std::io::Write;
@@ -37,6 +38,12 @@ struct SaveJob {
     rx: autosave_mpsc::Receiver<Result<usize, String>>,
 }
 
+/// A pending autosave. Its revision may belong to a project that has since closed.
+struct AutosaveJob {
+    revision: Option<u64>,
+    rx: autosave_mpsc::Receiver<Result<PathBuf, String>>,
+}
+
 /// One autosave offered by File → Recover.
 #[derive(Clone, Debug, PartialEq)]
 struct AutosaveEntry {
@@ -62,33 +69,37 @@ fn age_label(written: u64, now: u64) -> String {
     }
 }
 
-/// Autosaves in `dir` plus the single-file autosave older builds wrote at
-/// `legacy`, newest first.
-fn list_autosaves(dir: &Path, legacy: &Path) -> Vec<AutosaveEntry> {
-    let entry = |path: PathBuf| {
-        let meta = std::fs::metadata(&path).ok()?;
-        let written = path.file_name()?.to_str()?
-            .strip_prefix("autosave-")
-            .and_then(|rest| rest.strip_suffix(".slate.json"))
-            .and_then(|secs| secs.parse().ok())
-            .or_else(|| meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()
-                .map(|d| d.as_secs()))?;
-        Some(AutosaveEntry { path, written, bytes: meta.len() })
-    };
-    let mut list: Vec<AutosaveEntry> = std::fs::read_dir(dir).into_iter().flatten().flatten()
-        .map(|item| item.path())
-        .filter(|path| path.file_name().and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("autosave-") && n.ends_with(".slate.json")))
-        .filter_map(entry)
+/// Timestamped Rusty autosaves in `dir`, newest first.
+fn list_autosaves(dir: &Path) -> Vec<AutosaveEntry> {
+    let mut list: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|item| {
+            if !item.file_type().ok()?.is_file() {
+                return None;
+            }
+            let written = item
+                .file_name()
+                .to_str()?
+                .strip_prefix("autosave-")?
+                .strip_suffix(".rusty")?
+                .parse()
+                .ok()?;
+            Some(AutosaveEntry {
+                path: item.path(),
+                written,
+                bytes: item.metadata().ok()?.len(),
+            })
+        })
         .collect();
-    if legacy.is_file() { list.extend(entry(legacy.to_path_buf())); }
-    list.sort_by(|a, b| b.written.cmp(&a.written).then_with(|| b.path.cmp(&a.path)));
+    list.sort_by_key(|entry| std::cmp::Reverse(entry.written));
     list
 }
 
 /// Delete all but the newest `keep` autosaves in `dir`.
 fn rotate_autosaves(dir: &Path, keep: usize) {
-    for old in list_autosaves(dir, Path::new("")).into_iter().skip(keep) {
+    for old in list_autosaves(dir).into_iter().skip(keep) {
         let _ = std::fs::remove_file(old.path);
     }
 }
@@ -97,11 +108,11 @@ fn rotate_autosaves(dir: &Path, keep: usize) {
 /// autosave thread.
 fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut path = dir.join(format!("autosave-{now}.slate.json"));
+    let mut path = dir.join(format!("autosave-{now}.rusty"));
     let mut bump = now;
     while path.exists() {
         bump += 1;
-        path = dir.join(format!("autosave-{bump}.slate.json"));
+        path = dir.join(format!("autosave-{bump}.rusty"));
     }
     atomic_save_project(&path, bytes)?;
     rotate_autosaves(dir, keep);
@@ -111,29 +122,39 @@ fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<Pat
 impl Studio {
     /// Folder holding this project's rotating autosaves.
     fn autosave_dir(&self) -> PathBuf {
-        let legacy = self.autosave_path();
-        let name = legacy.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        legacy.with_file_name(name.trim_end_matches(".slate.json"))
-    }
-
-    /// The single autosave file older builds wrote; still offered by
-    /// Recover.
-    fn autosave_path(&self)->PathBuf {
-        let base=std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
             .join(".local/share/rustie/autosaves");
-        let name=self.project.name.chars()
-            .filter(|c|c.is_ascii_alphanumeric() || *c=='-' || *c=='_')
-            .take(28).collect::<String>();
-        let name=if name.is_empty(){"Untitled"}else{&name};
-        let mut hasher=std::collections::hash_map::DefaultHasher::new();
-        self.project_path.as_ref().map(|p|p.to_string_lossy().to_string())
-            .unwrap_or_else(||self.project.name.clone()).hash(&mut hasher);
-        base.join(format!("{name}-{:016x}.slate.json",hasher.finish()))
+        let name = self
+            .project
+            .name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(28)
+            .collect::<String>();
+        let name = if name.is_empty() { "Untitled" } else { &name };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.project_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.project.name.clone())
+            .hash(&mut hasher);
+        base.join(format!("{name}-{:016x}", hasher.finish()))
     }
 
     /// Save on a background thread from a shared snapshot. The UI thread
     /// only brings the snapshot up to date (changed tracks are copied).
     fn start_save(&mut self, path: PathBuf) {
+        if let (Some(reason), Some(original)) = (&self.read_only, &self.project_path)
+            && (path == *original
+                || fs::canonicalize(original).is_ok_and(|original| {
+                    fs::canonicalize(&path).is_ok_and(|destination| destination == original)
+                }))
+        {
+            self.error = Some(format!("{reason} Save did not overwrite it."));
+            return;
+        }
         let snapshot = self.history.snapshot(&mut self.project);
         let (tx, rx) = autosave_mpsc::channel();
         let target = path.clone();
@@ -188,39 +209,60 @@ impl Studio {
         self.finish_save(job, result);
     }
 
-    fn poll_autosave(&mut self,ctx:&egui::Context){
-        if let Some(result)=self.autosave_job.as_ref().and_then(|rx|rx.try_recv().ok()){
-            self.autosave_job=None;
-            match result {
-                Ok(_) => {}, // Do not replace useful UI status text with periodic autosave noise.
-                Err(err)=>{self.error=Some(format!("Autosave warning: {err}"));}
+    fn poll_autosave(&mut self, ctx: &egui::Context) {
+        if let Some(job) = self.autosave_job.as_ref() {
+            let result = match job.rx.try_recv() {
+                Ok(result) => result,
+                Err(autosave_mpsc::TryRecvError::Disconnected) => {
+                    Err("background save stopped unexpectedly".into())
+                }
+                Err(autosave_mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    return;
+                }
+            };
+            let revision = job.revision;
+            self.autosave_job = None;
+            if let Some(revision) = revision {
+                match result {
+                    Ok(_) => self.autosaved_revision = revision,
+                    Err(err) => self.error = Some(format!("Autosave warning: {err}")),
+                }
             }
         }
-        if !self.dirty || self.autosave_job.is_some() || self.recorder.is_some(){return;}
-        if self.history.revision()==self.autosaved_revision {return;}
-        if self.last_autosave.elapsed()<Duration::from_secs(60){
+        if !self.dirty || self.recorder.is_some() {
+            return;
+        }
+        let revision = self.history.revision();
+        if revision == self.autosaved_revision {
+            return;
+        }
+        if self.last_autosave.elapsed() < Duration::from_secs(60) {
             ctx.request_repaint_after(Duration::from_secs(5));
             return;
         }
-        let snapshot=self.history.snapshot(&mut self.project);
-        let dir=self.autosave_dir();
-        let keep=self.settings.autosave_keep;
-        let (tx,rx)=autosave_mpsc::channel();
-        self.autosave_job=Some(rx);
-        self.last_autosave=Instant::now();
-        std::thread::spawn(move||{
-            // Compact JSON: autosaves are for recovery, not for reading.
-            let result=snapshot.to_json(false)
-                .and_then(|data|write_autosave(&dir,&data,unix_now(),keep));
-            let _=tx.send(result);
+        let snapshot = self.history.snapshot(&mut self.project);
+        let dir = self.autosave_dir();
+        let keep = self.settings.autosave_keep;
+        let (tx, rx) = autosave_mpsc::channel();
+        self.autosave_job = Some(AutosaveJob {
+            revision: Some(self.history.revision()),
+            rx,
         });
-        self.autosaved_revision=self.history.revision();
+        self.last_autosave = Instant::now();
+        std::thread::spawn(move || {
+            // Compact JSON: autosaves are for recovery, not for reading.
+            let result = snapshot
+                .to_json(false)
+                .and_then(|data| write_autosave(&dir, &data, unix_now(), keep));
+            let _ = tx.send(result);
+        });
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 
     /// File → Recover: list this project's autosaves to choose from.
     fn recover_autosave(&mut self){
-        let list=list_autosaves(&self.autosave_dir(),&self.autosave_path());
+        let list=list_autosaves(&self.autosave_dir());
         if list.is_empty(){
             self.error=Some("No autosave found for the current project".into());return;
         }
@@ -267,10 +309,95 @@ impl Studio {
 mod persistence_tests {
     use super::*;
     #[test]
+    fn autosave_marks_only_success_and_ignores_a_previous_project() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.dirty = true;
+        studio.last_autosave = Instant::now();
+        let ctx = egui::Context::default();
+
+        let (tx, rx) = autosave_mpsc::channel();
+        tx.send(Err("disk full".into())).unwrap();
+        studio.autosave_job = Some(AutosaveJob { revision: Some(7), rx });
+        studio.poll_autosave(&ctx);
+        assert_eq!(studio.autosaved_revision, 0);
+        assert!(studio.autosave_job.is_none());
+        assert!(studio.error.as_deref().unwrap().contains("disk full"));
+
+        let (tx, rx) = autosave_mpsc::channel();
+        drop(tx);
+        studio.autosave_job = Some(AutosaveJob { revision: Some(7), rx });
+        studio.poll_autosave(&ctx);
+        assert_eq!(studio.autosaved_revision, 0);
+        assert!(studio.autosave_job.is_none());
+        assert!(studio.error.as_deref().unwrap().contains("stopped unexpectedly"));
+
+        let (tx, rx) = autosave_mpsc::channel();
+        tx.send(Ok(PathBuf::from("autosave.rusty"))).unwrap();
+        studio.autosave_job = Some(AutosaveJob { revision: Some(7), rx });
+        studio.poll_autosave(&ctx);
+        assert_eq!(studio.autosaved_revision, 7);
+
+        let (tx, rx) = autosave_mpsc::channel();
+        studio.autosave_job = Some(AutosaveJob { revision: Some(8), rx });
+        let mut project = studio.project.clone();
+        project.name = "Next song".into();
+        studio.install_project(
+            PathBuf::from("next.rusty"),
+            project,
+            HashMap::new(),
+            Vec::new(),
+        );
+        assert!(studio.autosave_job.as_ref().unwrap().revision.is_none());
+        tx.send(Ok(PathBuf::from("old-song.rusty"))).unwrap();
+        studio.poll_autosave(&ctx);
+        assert_eq!(studio.autosaved_revision, studio.history.revision());
+        assert!(studio.autosave_job.is_none());
+    }
+
+    #[test]
+    fn native_project_open_and_save_keep_existing_data_on_invalid_paths() {
+        let dir = std::env::temp_dir().join(format!("rusty-persistence-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.name = "Safe project".into();
+        let path = dir.join("song.rusty");
+        studio.project_path = Some(path.clone());
+        studio.dirty = true;
+        studio.save_project(false);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+
+        let corrupt = dir.join("corrupt.rusty");
+        std::fs::write(&corrupt, b"{").unwrap();
+        studio.load_project_path(corrupt);
+        assert!(studio.error.is_some());
+        assert_eq!(studio.project.name, "Safe project");
+        assert_eq!(studio.project_path.as_ref(), Some(&path));
+
+        let legacy = dir.join("old.slate.json");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&legacy, &bytes).unwrap();
+        studio.load_project_path(legacy.clone());
+        assert!(studio.error.as_deref().unwrap().contains(".rusty extension"));
+        assert_eq!(studio.project_path.as_ref(), Some(&path));
+        studio.project_path = Some(legacy.clone());
+        studio.project.name = "Do not overwrite".into();
+        studio.save_project(false);
+        assert!(studio.error.as_deref().unwrap().contains(".rusty extension"));
+        assert!(studio.save_job.is_none());
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+
+        studio.load_project_path(path);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.project.name, "Safe project");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn atomic_save_preserves_complete_file_and_leaves_no_temps(){
         let base=std::env::temp_dir().join(format!("rustie-atomic-save-{}",std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
-        let dest=base.join("recording-project.slate.json");
+        let dest=base.join("recording-project.rusty");
         std::fs::write(&dest,b"{old}").unwrap();
         let next=b"{\"project\":\"new\",\"tracks\":[1,2,3]}";
         atomic_save_project(&dest,next).unwrap();

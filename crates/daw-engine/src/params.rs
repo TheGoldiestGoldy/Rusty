@@ -135,6 +135,54 @@ impl Linear {
     }
 }
 
+/// Graph-local segment ramp layered over a knob's existing manual glide.
+#[derive(Debug)]
+pub(crate) struct AutomatedLinear {
+    manual: Linear,
+    automation: Option<Linear>,
+}
+
+impl AutomatedLinear {
+    pub fn new(value: f32) -> Self {
+        Self {
+            manual: Linear::new(value),
+            automation: None,
+        }
+    }
+
+    pub fn set_manual(&mut self, value: f32, frames: u32) {
+        self.manual.set_target(value, frames);
+    }
+
+    pub fn automate(&mut self, value: f32, frames: u32) {
+        if frames == 0 {
+            self.automation = Some(Linear::new(value));
+        } else {
+            self.automation
+                .get_or_insert_with(|| Linear::new(self.manual.value))
+                .set_target(value, frames);
+        }
+    }
+
+    pub fn clear(&mut self, glide: u32) {
+        if let Some(ramp) = self.automation.take() {
+            let target = self.manual.target;
+            self.manual = Linear::new(ramp.value);
+            self.manual.set_target(target, glide);
+        }
+    }
+
+    pub fn copy_manual_from(&mut self, other: &Self) {
+        self.manual = other.manual;
+    }
+
+    #[inline]
+    pub fn next(&mut self) -> f32 {
+        let manual = self.manual.next();
+        self.automation.as_mut().map_or(manual, Linear::next)
+    }
+}
+
 /// Per-sample exponential glide for a positive linear gain: equal dB steps,
 /// so a sweep never jumps by more than `range_db / frames` per sample.
 #[derive(Clone, Copy, Debug)]

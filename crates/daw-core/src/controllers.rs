@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! MIDI controller lanes stored inside a MIDI clip: CC, pitch bend and
 //! channel pressure. Values are normalized 0..=1 (pitch bend 0.5 = centre) so
 //! the editor and file import share one representation; playback converts

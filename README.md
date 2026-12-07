@@ -10,10 +10,10 @@ OLED black, one ember accent, and every control within reach.
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-ff5a1f?style=flat-square&labelColor=000)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-eeebe4?style=flat-square&labelColor=000)](docs/RUSTY_DESKTOP_INSTALL.md)
 [![Rust 1.97](https://img.shields.io/badge/rust-1.97-ffb01f?style=flat-square&labelColor=000)](rust-toolchain.toml)
-[![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rustie/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rustie/actions)
+[![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rusty/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rusty/actions)
 [![Status: development preview](https://img.shields.io/badge/status-development%20preview-8b8780?style=flat-square&labelColor=000)](docs/PROJECT_STATUS.md)
 
-[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rustie/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rustie/manual/) ([PDF](site/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
+[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) ([PDF](site/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
 
 <br>
 
@@ -31,7 +31,7 @@ Making music on Linux shouldn't mean choosing between a tool that feels like a s
 
 Its first code was written on 16 November 2026. Two weeks later it records audio, plays MIDI through its own pianos, synths and drum rack, swings a groove, ducks a pad under the kick, launches clips, automates the mix, hosts CLAP and VST3 plug-ins in separate processes, and saves everything to a readable project file. The 1 December settings PR reports 498 passing tests (five ignored); hardware acceptance remains separate. It's not finished, and we say exactly where it falls short [further down](#where-it-stands-today). But it already feels like an instrument, and that's the part we care about most.
 
-> **Try it in your browser.** The [interactive tour](https://thegoldiestgoldy.github.io/Rustie/) has a playable drum rack built from Rusty's own factory voices, sound previews of every built-in instrument, and a clickable walk through the interface.
+> **Try it in your browser.** The [interactive tour](https://thegoldiestgoldy.github.io/Rusty/) has a playable drum rack built from Rusty's own factory voices, sound previews of every built-in instrument, and a clickable walk through the interface.
 
 <br>
 
@@ -130,11 +130,11 @@ We want Rusty to become the DAW people reach for first, on Linux and then everyw
 
 Rusty has no price, no tiers and no subscription, and it never will. The licence, **GPL-3.0-or-later**, guarantees that the code stays open: anyone can read it, change it and share it, and nobody can lock it away.
 
-Development is funded by people who choose to support it. Donations pay for development time, test hardware and, one day, a small team. Contributions of code, sounds, testing and honest feedback matter just as much.
+<br>
 
-<!-- TODO(Johnny): replace these placeholders with real links, then mirror them in .github/FUNDING.yml -->
+Development is funded by people who choose to support it. Donations pay for development time, test hardware and, one day, a small team. Contributions of code, sounds, testing and honest feedback matter just as much.
 - **Sponsor:** _GitHub Sponsors link coming soon_
-- **One-off tip:** _Ko-fi link coming soon_
+- **One-off tip:** https://ko-fi.com/rustydaw
 - **Contribute:** read the [contributing guide](CONTRIBUTING.md), then pick an issue or open one
 - **Spread the word:** a star helps more people find Rusty
 
@@ -156,8 +156,8 @@ Rusty is a **development preview**. Here is what it can't do yet, so nobody is s
 On a recent Ubuntu, Debian, Fedora or Arch system, one script installs the build packages and Rust, builds Rusty and adds it to your app menu:
 
 ```bash
-git clone https://github.com/TheGoldiestGoldy/Rustie.git
-cd Rustie
+git clone https://github.com/TheGoldiestGoldy/Rusty.git
+cd Rusty
 ./scripts/bootstrap-rusty.sh
 ```
 
@@ -209,6 +209,8 @@ Edition 01 explains the audio graph, real-time contract, multi-core renderer, pl
 ## Credits and licence
 
 Rusty is free software under the [GNU General Public License v3.0 or later](LICENSE).
+
+For every binary release, the corresponding source is the repository tree at the same release tag on [TheGoldiestGoldy/Rusty](https://github.com/TheGoldiestGoldy/Rusty/tags). Release archives must keep `LICENSE`, `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY_LICENSES.txt` beside the binaries.
 
 PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by **Paul Kellett**, via **Matthijs Hollemans**' JUCE edition. The factory drum kits are original synthesis. Interface fonts are Archivo and IBM Plex Mono under the SIL Open Font License. Every dependency is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

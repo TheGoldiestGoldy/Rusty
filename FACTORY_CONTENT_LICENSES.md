@@ -11,8 +11,15 @@ The packs themselves and their credits are listed in [`THIRD_PARTY_CONTENT.md`](
 | Creative Commons Attribution 3.0 / 4.0 | `CC-BY-3.0`, `CC-BY-4.0` | Yes | No |
 | Creative Commons Attribution-ShareAlike 3.0 / 4.0 | `CC-BY-SA-3.0`, `CC-BY-SA-4.0` | Yes | Yes |
 
-The list is enforced by `allowed_licenses` in `CONTENT_SOURCES.json`; the fetch tool refuses
-any source whose licence is not on it.
+The download list is enforced by `allowed_licenses` in `CONTENT_SOURCES.json`; the fetch tool
+refuses any source whose licence is not on it.
+
+Content already stored in this repository is separately enumerated in `repository_content` and
+limited by the separate `allowed_repository_licenses` list (`CC0-1.0`, `GPL-3.0-or-later` for
+project originals, and `MIT` for the mda tables). `scripts/check-license-compliance.py` fails if
+a repository entry uses any other licence, and if a factory/demo audio file in a supported format
+(including FLAC, AIFF, M4A, WAV, OGG and MP3), embedded instrument table or SoundFont fixture is
+not covered by exactly one entry.
 
 ## Rejected
 

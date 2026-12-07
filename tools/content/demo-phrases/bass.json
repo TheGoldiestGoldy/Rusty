@@ -1,0 +1,22 @@
+{
+  "id": "bass-am-f-c-g-100-2bar-v1",
+  "description": "Original two-bar bass line following Am - F - C - G.",
+  "role": "bass",
+  "bpm": 100,
+  "beats_per_bar": 4,
+  "bars": 2,
+  "notes": [
+    { "beat": 0.0, "note": 45, "velocity": 104, "beats": 0.9 },
+    { "beat": 1.0, "note": 45, "velocity": 90, "beats": 0.4 },
+    { "beat": 1.5, "note": 40, "velocity": 86, "beats": 0.4 },
+    { "beat": 2.0, "note": 41, "velocity": 102, "beats": 0.9 },
+    { "beat": 3.0, "note": 41, "velocity": 88, "beats": 0.4 },
+    { "beat": 3.5, "note": 48, "velocity": 84, "beats": 0.4 },
+    { "beat": 4.0, "note": 48, "velocity": 102, "beats": 0.9 },
+    { "beat": 5.0, "note": 48, "velocity": 88, "beats": 0.4 },
+    { "beat": 5.5, "note": 43, "velocity": 86, "beats": 0.4 },
+    { "beat": 6.0, "note": 43, "velocity": 104, "beats": 0.9 },
+    { "beat": 7.0, "note": 43, "velocity": 90, "beats": 0.4 },
+    { "beat": 7.5, "note": 50, "velocity": 86, "beats": 0.4 }
+  ]
+}

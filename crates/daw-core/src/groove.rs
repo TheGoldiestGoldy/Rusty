@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Groove and swing: non-destructive timing and accent templates for MIDI.
 //!
 //! The project carries one global swing (drum-machine convention: 50% is

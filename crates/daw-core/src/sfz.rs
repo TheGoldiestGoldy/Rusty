@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! A bounded SFZ reader for Rusty's native multisampler.
 //!
 //! It understands the headers `<control>`, `<global>`, `<master>`, `<group>`

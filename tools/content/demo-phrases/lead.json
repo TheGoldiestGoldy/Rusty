@@ -1,0 +1,21 @@
+{
+  "id": "melody-am-100-2bar-v1",
+  "description": "Original two-bar A-minor lead/FX melody. No third-party melody.",
+  "role": "lead",
+  "bpm": 100,
+  "beats_per_bar": 4,
+  "bars": 2,
+  "notes": [
+    { "beat": 0.0, "note": 69, "velocity": 92, "beats": 0.9 },
+    { "beat": 1.0, "note": 72, "velocity": 86, "beats": 0.4 },
+    { "beat": 1.5, "note": 76, "velocity": 92, "beats": 0.4 },
+    { "beat": 2.0, "note": 77, "velocity": 88, "beats": 0.9 },
+    { "beat": 3.0, "note": 76, "velocity": 82, "beats": 0.8 },
+    { "beat": 4.0, "note": 79, "velocity": 94, "beats": 0.9 },
+    { "beat": 5.0, "note": 76, "velocity": 84, "beats": 0.4 },
+    { "beat": 5.5, "note": 72, "velocity": 82, "beats": 0.4 },
+    { "beat": 6.0, "note": 74, "velocity": 90, "beats": 0.9 },
+    { "beat": 7.0, "note": 71, "velocity": 84, "beats": 0.6 },
+    { "beat": 7.5, "note": 69, "velocity": 80, "beats": 0.4 }
+  ]
+}

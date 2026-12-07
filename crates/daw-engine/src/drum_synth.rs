@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Factory drum voices synthesized in memory, so the DRUM RACK can ship kits
 //! with no sample files and no sample licensing.
 //!

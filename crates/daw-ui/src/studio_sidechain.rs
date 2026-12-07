@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Sidechain keys: which track keys which COMP, cycle checks, and the graph
 // routes they compile to. The engine side lives in daw-engine graph.rs
 // (`GraphBuilder::sidechain_slot`) and effects.rs (`KeyPath`).
@@ -36,31 +37,7 @@ fn sidechain_would_cycle(
     from: u64,
     to: u64,
 ) -> bool {
-    if from == to {
-        return true;
-    }
-    let mut stack = vec![to];
-    let mut seen = std::collections::HashSet::new();
-    while let Some(track_id) = stack.pop() {
-        if track_id == from {
-            return true;
-        }
-        if !seen.insert(track_id) {
-            continue;
-        }
-        if let Some(track) = project.tracks.iter().find(|t| t.id == track_id)
-            && let Some(group) = project.group_of(track)
-        {
-            stack.push(group.id);
-        }
-        stack.extend(
-            accepted
-                .iter()
-                .filter(|(source, _)| *source == track_id)
-                .map(|(_, keyed)| *keyed),
-        );
-    }
-    false
+    project.routing_reaches(to, from, accepted)
 }
 
 /// Track-level key routes that are safe to compile, as
@@ -374,6 +351,7 @@ mod sidechain_tests {
                 source,
                 warped: false,
                 source_offset_frames: 0,
+                placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,

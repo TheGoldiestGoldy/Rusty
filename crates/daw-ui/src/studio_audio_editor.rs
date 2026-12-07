@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Non-destructive audio clip editing and waveform preview.
 impl Studio {
     fn audio_detail_editor(&mut self, ui: &mut egui::Ui, track_id: u64,
@@ -122,7 +123,7 @@ impl Studio {
         let pending_scroll = self.pending_audio_scroll.take();
         let mut zoom_result: Option<(f32, f32)> = None;
         match self.media.get(&audio.source) {
-            Some(prepared) if !prepared.peaks.is_empty() => {
+            Some(prepared) if prepared.frames() > 0 => {
                 // Zoom: Ctrl+scroll or Ctrl+= / Ctrl+- over the waveform. At
                 // 1x the clip fits the panel; larger values scroll sideways.
                 let fit_width = ui.available_width().max(120.0);
@@ -156,34 +157,16 @@ impl Studio {
                     Pos2::new(rect.left(), rect.center().y),
                     Pos2::new(rect.right(), rect.center().y)
                 ], Stroke::new(0.6_f32, STUDIO_BORDER));
-                let peaks = &prepared.peaks;
-                // One column per pixel, drawn only where the view can see.
-                let count = (rect.width() as usize).max(64);
-                let first_col = (((visible.left() - rect.left()).max(0.0)) as usize).min(count);
-                let last_col = (((visible.right() - rect.left()).max(0.0)).ceil() as usize + 1).min(count);
-                let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
-                    .map_or(120.0, |t| t.bpm());
-                let clip_frames = (clip.duration.ticks() as f64 / PPQ as f64
-                    * 60.0 / bpm * self.sample_rate as f64).round().max(1.0) as u64;
-                let start_frame = audio.source_offset_frames.min(prepared.samples.len() as u64);
+                let clip_frames = self.tick_to_frame(clip.duration.ticks()).max(1);
                 let rate = audio.playback_rate();
-                // Source frames the clip shows: its timeline length times the
-                // repitch rate, cut at the end of the file.
-                let region = (((clip_frames as f64 * rate).round() as u64)
-                    .min(prepared.samples.len() as u64 - start_frame)).max(1);
-                let shown_frames = if rate == 1.0 { clip_frames.min(region) }
-                    else { ((region as f64 / rate).round() as u64).max(1) };
-                for x in first_col..last_col {
-                    let along = region.saturating_mul(x as u64) / count as u64;
-                    let source_frame = if audio.reversed {
-                        start_frame.saturating_add(region.saturating_sub(1).saturating_sub(along))
-                    } else {
-                        start_frame.saturating_add(along)
-                    };
-                    let index = ((source_frame as u128 * peaks.len() as u128)
-                        / prepared.samples.len().max(1) as u128) as usize;
-                    let peak = peaks[index.min(peaks.len()-1)].clamp(0.0, 1.0);
-                    let local_frame = shown_frames.saturating_mul(x as u64) / count as u64;
+                let available = prepared.frames().saturating_sub(audio.source_offset_frames);
+                let audible_frames = ((available as f64 / rate).ceil() as u64).min(clip_frames).max(1);
+                let frames_per_pixel = audible_frames as f64 / f64::from(rect.width().max(1.0));
+                let visible = visible.intersect(rect);
+                for (px, peak) in clip_waveform_columns(prepared, audio, visible.left()..visible.right(),
+                    rect.left(), frames_per_pixel, clip_frames)
+                {
+                    let local_frame = (f64::from(px - rect.left()) * frames_per_pixel) as u64;
                     let fade_in_frames = audio.fade_in_ms as u64 * self.sample_rate as u64 / 1000;
                     let fade_out_frames = audio.fade_out_ms as u64 * self.sample_rate as u64 / 1000;
                     let fade_in = if fade_in_frames == 0 {1.0} else {
@@ -194,16 +177,15 @@ impl Studio {
                     };
                     let h = (peak * audio.gain * fade_in.min(fade_out) * rect.height() * 0.44)
                         .min(rect.height() * 0.44);
-                    let px = rect.left() + x as f32 * rect.width() / count as f32;
                     painter.line_segment([
                         Pos2::new(px, rect.center().y - h),
                         Pos2::new(px, rect.center().y + h)
                     ], Stroke::new(1.15_f32, ACCENT_BRIGHT));
                 }
                 });
-                ui.label(format!("Decoded audio: {:.2}s · {} Hz · {} frames",
-                    prepared.samples.len() as f64 / self.sample_rate as f64,
-                    self.sample_rate, prepared.samples.len()));
+                ui.label(format!("Source audio: {:.2}s · {} Hz · {} frames",
+                    prepared.frames() as f64 / self.sample_rate as f64,
+                    self.sample_rate, prepared.frames()));
             }
             _ => {
                 ui.colored_label(SUNSET, "Waveform unavailable. Source may be missing or could not be decoded.");

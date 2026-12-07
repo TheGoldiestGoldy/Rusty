@@ -1,0 +1,67 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = false
+
+[advisories]
+# Check unmaintained advisories across the whole graph, not only direct
+# dependencies (cargo-deny >= 0.22 defaults to "workspace").
+unmaintained = "all"
+# OWNER REVIEW REQUIRED: the four ignores below are temporary engineering
+# mitigations, not approved exceptions. They keep the gate green only because
+# no patched release exists. Remove each when its remediation lands; revisit
+# all four at the next dependency refresh and before launch 34.
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "OWNER REVIEW REQUIRED (unmaintained, not a vulnerability response): ttf-parser 0.25.1 is pulled by egui 0.33; no patched release exists. https://rustsec.org/advisories/RUSTSEC-2026-0192 https://github.com/harfbuzz/ttf-parser/issues/217 Remove when egui migrates to skrifa or another maintained parser." },
+    { id = "RUSTSEC-2026-0370", reason = "OWNER REVIEW REQUIRED (unmaintained, not a vulnerability response): zvariant 5 is pulled by the current zbus 5 device-recovery path. https://rustsec.org/advisories/RUSTSEC-2026-0370 https://github.com/z-galaxy/zbus/issues/2043 Migrate the isolated non-realtime path to zbus 6, test unplug/recovery, then remove." },
+    { id = "RUSTSEC-2026-0371", reason = "OWNER REVIEW REQUIRED (unmaintained, not a vulnerability response): zbus_names 4 is pulled by zbus 5. https://rustsec.org/advisories/RUSTSEC-2026-0371 https://github.com/z-galaxy/zbus/issues/2043 Migrate the isolated non-realtime device-recovery path to zbus 6, then remove." },
+    { id = "RUSTSEC-2026-0372", reason = "OWNER REVIEW REQUIRED (unmaintained, not a vulnerability response): zvariant_derive 5 is pulled by zbus 5. https://rustsec.org/advisories/RUSTSEC-2026-0372 https://github.com/z-galaxy/zbus/issues/2043 Migrate the isolated non-realtime device-recovery path to zbus 6, then remove." },
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "Unlicense",
+    "BSL-1.0",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0",
+    "GPL-2.0-or-later",
+    "GPL-3.0",
+    "GPL-3.0-or-later",
+    "OFL-1.1",
+]
+exceptions = [
+    # OWNER REVIEW REQUIRED: not a licence approval. egui's enabled default
+    # font bundle is already distributed and includes Ubuntu Light under
+    # Ubuntu-font-1.0. Keep this exception crate- and version-scoped; do not
+    # add UFL to the general allowlist. Revisit before launch 34 or on any
+    # egui upgrade; if the owner does not approve UFL, disable egui default
+    # fonts in a UI-owned change and verify text/emoji fallback first.
+    { allow = ["Ubuntu-font-1.0"], crate = "epaint_default_fonts@0.33.3" },
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

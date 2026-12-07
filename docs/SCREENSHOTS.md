@@ -1,6 +1,29 @@
 # Actual application screenshots
 
+## 2 December 2026 — factory previews and player (launch 22a)
+
+Debug build under Xvfb/X11 with the fixture content root. No usable audio output, so the player shows the real stream error instead of pretending to play.
+
+- [`screenshots/2026-12-02-previews/factory-preview-1280x800.png`](../docs/screenshots/2026-12-02-previews/factory-preview-1280x800.png) — Factory list, sample detail, credits button and pinned player at 1280x800.
+- [`screenshots/2026-12-02-previews/factory-preview-1540x940.png`](../docs/screenshots/2026-12-02-previews/factory-preview-1540x940.png) — same state at the default window size.
+
+
 These are captures of compiled native Rusty windows. No generated concept art is presented as working UI. Images demonstrate appearance and visible state, not audio quality, measured latency or interaction correctness.
+
+## 2 December: approved layout phase 2 (launch 01a)
+
+Debug build of the 01a branch merged with `main` at `ec602d8`, captured under X11/Xvfb with no usable audio device. The demo project is the only content. These show the approved C6 phase-2 decisions: Library rows say `DRAG` and a click only selects; the Arrangement header keeps count and Zoom without duplicate SNAP/LOOP/instruction; Session/Mixer no longer repeat global track-add or Mixer keys; the permanent piano instruction line is gone; and the narrow velocity tools sit behind `TOOLS ▾`.
+
+- [Arrangement at 1280×800](screenshots/2026-12-02-layout/arrangement-1280x800.png)
+- [Arrangement at 1920×1080](screenshots/2026-12-02-layout/arrangement-1920x1080.png)
+- [Session + Mixer at 1280×800](screenshots/2026-12-02-layout/session-mixer-1280x800.png)
+- [Session + Mixer at 1920×1080](screenshots/2026-12-02-layout/session-mixer-1920x1080.png)
+- [Clip actions first, track actions in the `Track ▸` submenu, 1280×800](screenshots/2026-12-02-layout/clip-menu-1280x800.png)
+- [Local `TOOLS ▾` menu keeps every velocity tool reachable, 1280×800](screenshots/2026-12-02-layout/midi-tools-menu-1280x800.png)
+- [Before phase 2, installed `1e9bc35`, 1280×800](screenshots/2026-12-02-layout/before-1280x800.png)
+- [Before phase 2, installed `1e9bc35`, 1920×1080](screenshots/2026-12-02-layout/before-1920x1080.png)
+
+The top-bar controls keep their positions between the before (`1e9bc35`) and after (`ec602d8`) pairs; row 2 is pixel-identical and row 1 differs only in the build SHA label and hover-help text. Only the Arrangement header and lower panels changed. Xvfb had no usable audio, so no audition, playback or latency claim comes from these images.
 
 ## 29 November: velocity editor and controller lanes
 

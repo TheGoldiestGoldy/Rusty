@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! DRUM RACK: 16 one-shot sample pads rendered on the audio thread.
 //!
 //! Each pad holds an immutable sample buffer (`Arc<[StereoFrame]>`) decoded or
@@ -24,7 +25,7 @@ pub const PADS: usize = daw_core::DRUM_PADS;
 pub const VOICES_PER_PAD: usize = 4;
 /// Slots per pad: the live voices plus one for a fading, stolen voice.
 const SLOTS_PER_PAD: usize = VOICES_PER_PAD + 1;
-const PAD_FIELDS: usize = 7;
+const PAD_FIELDS: usize = daw_core::rack_params::DrumField::COUNT;
 const CELLS: usize = PADS * PAD_FIELDS;
 /// Fade used when a voice is stolen, choked or muted (seconds).
 const STEAL_FADE_S: f32 = 0.003;
@@ -129,13 +130,14 @@ impl DrumRackParams {
         let mut cells = [0.0; CELLS];
         for (index, pad) in self.pads.iter().enumerate() {
             let base = index * PAD_FIELDS;
-            cells[base] = f32::from(pad.note);
-            cells[base + 1] = pad.gain;
-            cells[base + 2] = pad.pan;
-            cells[base + 3] = pad.tune_st;
-            cells[base + 4] = pad.decay_s;
-            cells[base + 5] = f32::from(pad.choke);
-            cells[base + 6] = if pad.muted { 1.0 } else { 0.0 };
+            use daw_core::rack_params::DrumField as F;
+            cells[base + F::Note as usize] = f32::from(pad.note);
+            cells[base + F::Gain as usize] = pad.gain;
+            cells[base + F::Pan as usize] = pad.pan;
+            cells[base + F::Tune as usize] = pad.tune_st;
+            cells[base + F::Decay as usize] = pad.decay_s;
+            cells[base + F::Choke as usize] = f32::from(pad.choke);
+            cells[base + F::Muted as usize] = if pad.muted { 1.0 } else { 0.0 };
         }
         cells
     }
@@ -144,14 +146,15 @@ impl DrumRackParams {
         Self {
             pads: core::array::from_fn(|index| {
                 let base = index * PAD_FIELDS;
+                use daw_core::rack_params::DrumField as F;
                 DrumPadParams {
-                    note: cells[base].clamp(0.0, 127.0) as u8,
-                    gain: cells[base + 1],
-                    pan: cells[base + 2],
-                    tune_st: cells[base + 3],
-                    decay_s: cells[base + 4],
-                    choke: cells[base + 5].clamp(0.0, 8.0) as u8,
-                    muted: cells[base + 6] >= 0.5,
+                    note: cells[base + F::Note as usize].clamp(0.0, 127.0) as u8,
+                    gain: cells[base + F::Gain as usize],
+                    pan: cells[base + F::Pan as usize],
+                    tune_st: cells[base + F::Tune as usize],
+                    decay_s: cells[base + F::Decay as usize],
+                    choke: cells[base + F::Choke as usize].clamp(0.0, 8.0) as u8,
+                    muted: cells[base + F::Muted as usize] >= 0.5,
                 }
             }),
         }
@@ -570,6 +573,35 @@ impl Instrument for DrumRackInstrument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drum_contract_indices_address_each_pads_existing_cells() {
+        use daw_core::rack_params::DrumField as F;
+        let mut rack = DrumRackParams::default();
+        let pad = 7;
+        rack.pads[pad] = DrumPadParams {
+            note: 49,
+            gain: 1.2,
+            pan: -0.5,
+            tune_st: 3.0,
+            decay_s: 0.4,
+            choke: 2,
+            muted: true,
+        };
+        let cells = rack.to_cells();
+        for (field, value) in [
+            (F::Note, 49.0),
+            (F::Gain, 1.2),
+            (F::Pan, -0.5),
+            (F::Tune, 3.0),
+            (F::Decay, 0.4),
+            (F::Choke, 2.0),
+            (F::Muted, 1.0),
+        ] {
+            assert_eq!(cells[usize::from(field.index(pad).unwrap())], value);
+        }
+        assert_eq!(DrumRackParams::from_cells(&cells), rack);
+    }
 
     const RATE: u32 = 48_000;
 
