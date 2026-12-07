@@ -228,7 +228,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
             project,
             file_version,
             read_only: Some(format!(
-                "This project was saved by a newer Rusty (format {file_version}; this one reads up to {CURRENT_SCHEMA_VERSION}). It is open read-only so nothing in it is lost. Use Save As to keep a copy."
+                "This project was saved by a newer Rusty (format {file_version}; this one reads up to {CURRENT_SCHEMA_VERSION}). It is open read-only. Use Save As and choose a different path to make a copy with only the fields this Rusty understands."
             )),
         });
     }
