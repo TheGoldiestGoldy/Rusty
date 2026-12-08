@@ -64,6 +64,7 @@ class Worker:
         sized(self.output)  # Parameter list.
         self.blocks = self.late = self.substitutions = 0
         self.worst = 0.0
+        self.notice_records = []
 
     def exchange(self, level=None, *, opcode=0, command=None, note_on=False, gain=None, transport=TRANSPORT):
         control = level is None
@@ -105,7 +106,9 @@ class Worker:
         notices = []
         if status & NOTICES:
             count = read_exact(self.output, 1)[0]
-            notices = [kind for kind, _ in struct.iter_unpack("<BI", read_exact(self.output, 5 * count))]
+            records = list(struct.iter_unpack("<BI", read_exact(self.output, 5 * count)))
+            self.notice_records.extend(records)
+            notices = [kind for kind, _ in records]
         assert not status & 2, f"worker rejected state capture: {status:#x}"
         assert 3 not in notices, "worker refused the editor"
         return pcm, state, report, notices
@@ -118,7 +121,7 @@ class Worker:
 
 
 @contextmanager
-def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False):
+def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False):
     args = [executable, "stream-vst3-instrument" if instrument else "stream-vst3-effect", bundle, str(RATE)]
     if state is not None:
         args.append(state)
@@ -127,6 +130,8 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
         env["RUSTY_VST3_TEST_LATENCY"] = "1"
     if transport_echo:
         env["RUSTY_VST3_TEST_TRANSPORT"] = "1"
+    if edit_feedback:
+        env["RUSTY_VST3_TEST_FEEDBACK"] = "1"
     if instrument:
         env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
     else:
@@ -249,6 +254,39 @@ def check_latency(executable, bundle, directory):
         print(f"{bundle.stem} effect: 0 → 256 → 0 samples, verified PCM and same worker with editor open", flush=True)
 
 
+def check_edit_feedback(executable, bundle, directory):
+    directory.mkdir()
+    with start_worker(executable, bundle, directory, False, edit_feedback=True) as worker:
+        worker.wet(0.5, command=1)
+        reports = []
+
+        def attached():
+            # No refresh opcode or input parameter changes: the new value must
+            # arrive through the plug-in's own restartComponent notification.
+            _, report, _ = worker.wet(0.5)
+            if report is not None:
+                reports.append(report)
+            return reports and all(
+                item in worker.notice_records for item in ((1, 0), (4, 0), (5, 0))
+            )
+
+        wait_for("editor open, dirty state, begin edit, and parameter rescan", attached)
+        assert len(reports) == 1
+        assert struct.unpack_from("<HId", reports[0]) == (1, 0, 0.625)
+        assert reports[0][15:] == b"0.625", reports
+
+        worker.notice_records.clear()
+        worker.exchange(command=2)
+
+        def detached():
+            worker.exchange()
+            return all(item in worker.notice_records for item in ((2, 0), (5, 0)))
+
+        wait_for("editor close and end edit with no audio", detached)
+        assert worker.substitutions == 0
+        print(f"{bundle.stem} editor: dirty state, begin/end gestures and parameter rescan passed", flush=True)
+
+
 def check_transport(executable, bundle, directory):
     directory.mkdir()
     with start_worker(executable, bundle, directory, False, transport_echo=True) as worker:
@@ -294,6 +332,7 @@ def main():
                 check_case(options.worker.resolve(), bundle, root / f"{name}-{instrument}", instrument)
             check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
             check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")
+            check_edit_feedback(options.worker.resolve(), bundle, root / f"{name}-feedback")
 
 
 if __name__ == "__main__":

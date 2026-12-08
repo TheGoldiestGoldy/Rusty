@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::rc::Rc;
 use std::slice;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -546,7 +547,7 @@ impl IProcessContextRequirementsTrait for GainProcessor {
 }
 
 struct GainController {
-    gain: Cell<f64>,
+    gain: Rc<Cell<f64>>,
     handler: RefCell<Option<ComPtr<IComponentHandler>>>,
     dynamic_latency: bool,
 }
@@ -560,7 +561,7 @@ impl GainController {
 
     fn new() -> GainController {
         GainController {
-            gain: Cell::new(1.0),
+            gain: Rc::new(Cell::new(1.0)),
             handler: RefCell::new(None),
             dynamic_latency: std::env::var_os("RUSTY_VST3_TEST_LATENCY").is_some(),
         }
@@ -581,6 +582,18 @@ impl GainController {
                 }
             }
         }
+    }
+
+    fn create_view(&self) -> *mut IPlugView {
+        let feedback = if std::env::var_os("RUSTY_VST3_TEST_FEEDBACK").is_some() {
+            Some((Rc::clone(&self.gain), self.handler.borrow().clone().expect("component handler")))
+        } else {
+            None
+        };
+        ComWrapper::new(SlowView { feedback })
+            .to_com_ptr::<IPlugView>()
+            .unwrap()
+            .into_raw()
     }
 
     unsafe fn set_handler(&self, handler: *mut IComponentHandler) {
@@ -729,10 +742,7 @@ impl IEditControllerTrait for GainController {
     }
 
     unsafe fn createView(&self, _name: *const c_char) -> *mut IPlugView {
-        ComWrapper::new(SlowView)
-            .to_com_ptr::<IPlugView>()
-            .unwrap()
-            .into_raw()
+        self.create_view()
     }
 }
 
@@ -860,14 +870,13 @@ impl IEditControllerTrait for GainProcessor {
     }
 
     unsafe fn createView(&self, _name: *const c_char) -> *mut IPlugView {
-        ComWrapper::new(SlowView)
-            .to_com_ptr::<IPlugView>()
-            .unwrap()
-            .into_raw()
+        self.controller.create_view()
     }
 }
 
-struct SlowView;
+struct SlowView {
+    feedback: Option<(Rc<Cell<f64>>, ComPtr<IComponentHandler>)>,
+}
 
 impl Class for SlowView {
     type Interfaces = (IPlugView,);
@@ -884,15 +893,26 @@ impl IPlugViewTrait for SlowView {
 
     unsafe fn attached(&self, _parent: *mut c_void, _platform: FIDString) -> tresult {
         assert_owner();
-        if gate("attach") {
-            kResultOk
-        } else {
-            kResultFalse
+        if !gate("attach") {
+            return kResultFalse;
         }
+        if let Some((gain, handler)) = &self.feedback {
+            assert_eq!(handler.beginEdit(0), kResultOk);
+            let state_handler = handler.cast::<IComponentHandler2>().expect("dirty-state interface");
+            assert_eq!(state_handler.setDirty(1), kResultOk);
+            // A preset changes a controller value without performEdit. The
+            // host can discover it only by honoring kParamValuesChanged.
+            gain.set(0.625);
+            assert_eq!(handler.restartComponent(RestartFlags_::kParamValuesChanged), kResultOk);
+        }
+        kResultOk
     }
 
     unsafe fn removed(&self) -> tresult {
         assert_owner();
+        if let Some((_, handler)) = &self.feedback {
+            assert_eq!(handler.endEdit(0), kResultOk);
+        }
         kResultOk
     }
     unsafe fn onWheel(&self, _distance: f32) -> tresult {
