@@ -1,8 +1,8 @@
 # Rusty — Architecture Explainer
 
-**Edition 02 · 3 December 2026 · 49 pages**
+**Edition 02 · 3 December 2026 · 49-page baseline, plus 2-page supplement dated 8 December**
 
-[Read the illustrated PDF](rusty-architecture-explainer.pdf) ·
+[Read the current PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf) · [Archived 49-page PDF](rusty-architecture-explainer.pdf) ·
 [HTML source and build notes](explainer/README.md)
 
 The booklet describes the architecture at `main 5f67737` (2 December 2026): the
