@@ -21,19 +21,22 @@
   const root = document.getElementById("pads");
   if (!root) return;
   const seqEl = document.getElementById("seq");
-  const pages = document.getElementById("seqPages");
-  const pageEls = [];
-  if (pages) for (let p = 0; p < 4; p++) {
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "key";
-    b.textContent = `${p * 4 + 1}–${p * 4 + 4}`;
-    b.setAttribute("aria-label", `Edit steps ${p * 4 + 1} to ${p * 4 + 4}`);
-    b.setAttribute("aria-pressed", String(p === 0));
-    b.addEventListener("click", () => {
-      seqEl.dataset.page = String(p);
-      pageEls.forEach((el, i) => el.setAttribute("aria-pressed", String(i === p)));
+  const scroller = document.getElementById("seqScroll");
+  const countEls = [];
+  for (const [id, direction] of [["seqLeft", -1], ["seqRight", 1]]) {
+    document.getElementById(id).addEventListener("click", () => {
+      const stepWidth = seqEl.querySelector(".step").getBoundingClientRect().width + 4;
+      scroller.scrollBy({ left: direction * 4 * stepWidth, behavior: "auto" });
     });
-    pages.appendChild(b); pageEls.push(b);
+  }
+  const corner = document.createElement("span");
+  corner.className = "seq-corner"; corner.textContent = "VOICE / STEP";
+  seqEl.appendChild(corner);
+  for (let s = 0; s < 16; s++) {
+    const n = document.createElement("span");
+    n.className = "seq-count" + (s % 4 === 0 ? " beat" : "");
+    n.textContent = String(s + 1);
+    seqEl.appendChild(n); countEls.push(n);
   }
   const kitKeys = document.getElementById("kitKeys");
   const playBtn = document.getElementById("playBtn");
@@ -155,7 +158,6 @@
       const b = document.createElement("button");
       b.className = "step" + (s % 4 === 0 ? " beat" : "");
       b.type = "button";
-      b.dataset.page = String(Math.floor(s / 4));
       b.setAttribute("aria-pressed", "false");
       b.setAttribute("aria-label", `${VOICES[voice]} step ${s + 1}`);
       b.addEventListener("click", () => {
@@ -217,7 +219,7 @@
       if (lastShown >= 0) stepEls.forEach((row) => row[lastShown].classList.remove("play"));
       stepEls.forEach((row) => row[s].classList.add("play"));
       lastShown = s;
-      pageEls.forEach((el, i) => el.classList.toggle("sounding", i === Math.floor(s / 4)));
+      countEls.forEach((el, i) => el.classList.toggle("play", i === s));
     }
     requestAnimationFrame(draw);
   }
@@ -244,7 +246,7 @@
     ++startToken;
     starting = false;
     playing = false;
-    pageEls.forEach((el) => el.classList.remove("sounding"));
+    countEls.forEach((el) => el.classList.remove("play"));
     clearInterval(timer);
     visual.length = 0;
     if (lastShown >= 0) stepEls.forEach((row) => row[lastShown].classList.remove("play"));
