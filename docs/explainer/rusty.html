@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rusty — Architecture Explainer · Edition 02</title>
+<title>Rusty — Architecture Explainer · Edition 02 + December supplement</title>
 <style>
 @font-face{font-family:"Archivo";src:url(fonts/Archivo-Medium.ttf);font-weight:500}
 @font-face{font-family:"ArchivoX";src:url(fonts/ArchivoExpanded-ExtraBold.ttf);font-weight:800}
@@ -1487,7 +1487,35 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
 
 
 <div class="callout" style="margin-top:4mm">The next edition starts from <code>docs/explainer/rusty.html</code> and its <code>img/</code> and <code>fonts/</code> folders, not from this PDF. Refresh the SHA, counts, screenshots and open-PR list before release.</div>
-<div class="src">All paths verified at 5f67737 · see repository history</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>48</b></div></section><section class="page back" id="back">
+<div class="src">All paths verified at 5f67737 · see repository history</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>48</b></div></section><section class="page" id="dec08-progress">
+<div class="kicker">Supplement · 8 December 2026</div>
+<h1>What landed since Edition 02<span class="dot">.</span></h1>
+<p class="small">Evidence baseline: merged main b5ea582 (7 December). The preceding chapters and screenshots remain a dated 3 December snapshot, not fresh measurements.</p>
+<div class="split" style="margin-top:5mm">
+<div>
+<div class="panel" style="margin-bottom:4mm"><h2>Audio and recording</h2><p>Direct ALSA stereo capture on the AIR 192|6 at 48 kHz / 128 frames (#82), standalone JACK (#86), per-route input calibration (#89), interrupted-take recovery (#90), and physical mono inputs / stereo output pairs (#91). Physical loopback, listening and click-free tracking remain open.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Long sessions</h2><p>Disk-backed Arrangement and Session audio, cached peaks, media budgets and bounded offline reads (#83–87). Reported fixtures include 20-minute sample parity, a 30-minute take, and 32 tracks for 60 seconds without steady disk starvation. Sustained hardware stress remains.</p></div>
+<div class="panel"><h2>Project safety</h2><p>Save As refuses to overwrite a read-only original even through equivalent paths (#88). Desktop acceptance remains separate.</p></div>
+</div>
+<div>
+<div class="panel" style="margin-bottom:4mm"><h2>Plug-in hosting</h2><p>CLAP shared memory (#80) and VST3 processing/editor separation (#55) are merged. The 7 December report records 941 passing workspace tests and 48 allocation checks; its independent fixture review observed 770 blocks with zero late or substituted blocks. Production plug-in listening, dynamic latency and VST3 shared memory remain open.</p></div>
+<div class="panel"><h2>Export</h2><p>Arrangement bounce, freeze, flatten and stems; WAV, FLAC, optional system LAME MP3 and MIDI (#70). Freeze is Arrangement-only; external sidechain and post-fader combinations have restrictions. Listening is still required.</p></div>
+</div></div>
+<div class="callout amber">Merged does not mean release accepted. Rusty remains a Linux development preview. PipeWire desktop integration (#81) is still open.</div>
+<div class="folio"><span>RUSTY · EDITION 02 · DEVELOPMENT SUPPLEMENT</span><b>49</b></div></section>
+<section class="page" id="dec08-roadmap">
+<div class="kicker">Supplement · Next steps</div>
+<h1>From implementation to acceptance<span class="dot">.</span></h1>
+<div class="split" style="margin-top:6mm">
+<div>
+<div class="panel" style="margin-bottom:4mm"><h2>01 · Audio and recovery</h2><p>Measure analogue loopback and tracking clicks, verify ALSA/JACK routing and recovery, qualify disk streaming and recording under load. Complete dynamic plug-in delay and both-format IPC, then measure bridge delay.</p></div>
+<div class="panel"><h2>02 · Core editing</h2><p>Finish plug-in management, native parameter automation, tempo and meter maps, gesture recording, comping, portable media, time stretching, warp markers, mixer routing and LV2 hosting.</p></div>
+</div><div>
+<div class="panel" style="margin-bottom:4mm"><h2>03 · Instruments and workflows</h2><p>Device presets and racks, multi-zone sampler, drum pads, modulation and dynamics effects, spatial devices, flagship synth, controllers, clock sync, Session launching and library search.</p></div>
+<div class="panel"><h2>04 · Packaging and release</h2><p>Accessibility, performance regression checks, licence inventory, paired app/worker packages, Linux distribution installs, documentation, two-machine musical acceptance and an owner-approved release decision.</p></div>
+</div></div>
+<div class="callout">No promised release date. Each milestone must meet its engineering and musical acceptance criteria. See the <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">roadmap</a> and <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-07-vst3-live-host-split.md">7 December verification report</a>.</div>
+<div class="folio"><span>RUSTY · EDITION 02 · DEVELOPMENT SUPPLEMENT</span><b>50</b></div></section><section class="page back" id="back">
 <div style="position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center">
   <div style="font-family:ArchivoX;font-size:64pt;line-height:.9">RUSTY<span style="color:var(--ember)">.</span></div>
   <div style="font-family:Plex;font-size:8pt;letter-spacing:.24em;color:var(--ash);text-transform:uppercase;margin-top:6mm">Architecture explainer · Edition 02</div>
