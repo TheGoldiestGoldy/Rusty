@@ -679,6 +679,7 @@ impl LivePluginControl {
 }
 
 pub struct LivePluginEffect {
+    bridge_delay: usize,
     to_worker: Producer<LiveAudioBlock>,
     from_worker: Consumer<LiveAudioBlock>,
     pending_input: [StereoFrame; LIVE_BLOCK],
@@ -979,13 +980,13 @@ impl LivePluginEffect {
     /// in this span runs. Standalone bridge callers also prepare on demand.
     pub(crate) fn prepare_output(&mut self) {
         if self.prepared_output
-            || self.position < LIVE_DELAY as u64
+            || self.position < self.bridge_delay as u64
             || !self.position.is_multiple_of(LIVE_BLOCK as u64)
         {
             return;
         }
         self.prepared_output = true;
-        let output_frame = self.position - LIVE_DELAY as u64;
+        let output_frame = self.position - self.bridge_delay as u64;
         let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
         self.selected_output = None;
         // Playback performs at most 64 lock-free reads. An export may
@@ -1028,8 +1029,15 @@ impl LivePluginEffect {
 
     /// Snapshot startup latency for a graph. The matching change for a
     /// later block comes only from the selected audio reply.
+    /// Select bridge padding before the effect enters a graph.
+    pub fn set_bridge_delay_blocks(&mut self, blocks: usize) {
+        assert_eq!(self.position, 0);
+        assert!((1..=4).contains(&blocks));
+        self.bridge_delay = blocks * LIVE_BLOCK;
+    }
+
     pub fn declared_latency_samples(&mut self) -> usize {
-        LIVE_DELAY + self.audible_latency() as usize
+        self.bridge_delay + self.audible_latency() as usize
     }
 
     /// Build-time reservation for a deadline fallback with the same delay
@@ -1096,8 +1104,8 @@ impl LivePluginEffect {
             }
         }
         let dry_index = self.position as usize % self.dry.len();
-        let result = if self.position >= LIVE_DELAY as u64 {
-            let output_frame = self.position - LIVE_DELAY as u64;
+        let result = if self.position >= self.bridge_delay as u64 {
+            let output_frame = self.position - self.bridge_delay as u64;
             let index = output_frame as usize % LIVE_BLOCK;
             if index == 0 {
                 self.prepare_output();
@@ -1231,6 +1239,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         next_output: None,
         prepared_output: false,
         audible_latency: None,
+        bridge_delay: LIVE_DELAY,
         dry: vec![StereoFrame::ZERO; LIVE_DELAY].into(),
         position: 0,
         sequence_base: 0,

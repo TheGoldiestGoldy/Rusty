@@ -988,6 +988,66 @@ mod live_clap_tests {
     }
 
     #[test]
+    #[ignore = "paced capacity measurement with external fixture"]
+    fn measure_paced_bridge_capacity() {
+        let path = PathBuf::from(std::env::var_os("RUSTY_SOAK_BUNDLE").expect("bundle"));
+        let class = std::env::var("RUSTY_SOAK_CLASS").unwrap_or_default();
+        let instances: u32 = std::env::var("RUSTY_SOAK_INSTANCES").unwrap().parse().unwrap();
+        let seconds: u64 = std::env::var("RUSTY_SOAK_SECONDS").unwrap().parse().unwrap();
+        let delay: usize = std::env::var("RUSTY_SOAK_DELAY").unwrap().parse().unwrap();
+        let mut builder = GraphBuilder::new(48000);
+        builder.add_node(NodeSpec::master(MASTER_ID));
+        let mut runtimes = Vec::new();
+        let mut counters = Vec::new();
+        for id in 1..=instances {
+            let config = ClapLiveInsert {
+                uid: u64::from(id), bundle: path.clone(), class_id: class.clone(),
+                enabled: true, state: None, last_touched: None,
+            };
+            let (mut effect, _, runtime) = prepare_live_clap(&config, 48000).unwrap();
+            effect.set_bridge_delay_blocks(delay);
+            let mut spec = NodeSpec::audio(id, Source::Tone { frequency_hz: 440.0, phase: 0.0 });
+            spec.latency_samples = effect.declared_latency_samples();
+            counters.push(effect.missed_counter());
+            spec.effects.add_live(effect);
+            builder.add_node(spec).route(id, MASTER_ID, 1.0 / instances as f32);
+            runtimes.push(runtime);
+        }
+        let mut graph = builder.build().unwrap();
+        let mut output = [StereoFrame::ZERO; LIVE_BLOCK];
+        let start = std::time::Instant::now();
+        let cpu = || {
+            // SAFETY: zero initializes the output struct passed to getrusage.
+            let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: r points to valid writable storage.
+            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) }, 0);
+            let sec = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+            sec(r.ru_utime) + sec(r.ru_stime)
+        };
+        let cpu_start = cpu();
+        let mut worst = Duration::ZERO;
+        let mut overruns = 0;
+        let mut first_miss = None;
+        for block in 0..seconds * 375 {
+            let deadline = start + Duration::from_nanos(block * 8_000_000 / 3);
+            if let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let now = std::time::Instant::now();
+            graph.render_block(block * LIVE_BLOCK as u64, &mut output);
+            worst = worst.max(now.elapsed());
+            overruns += u64::from(start.elapsed() > Duration::from_nanos((block + 1) * 8_000_000 / 3));
+            if first_miss.is_none() && counters.iter().any(|c| c.load(Ordering::Relaxed) != 0) {
+                first_miss = Some(block);
+            }
+        }
+        let misses: Vec<_> = counters.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        eprintln!("soak {path:?} instances={instances} delay_blocks={delay} wall={:?} first_miss={first_miss:?} misses={misses:?} worst_callback={worst:?} schedule_overruns={overruns} host_cpu_seconds={:.6}",start.elapsed(),cpu()-cpu_start);
+        drop(graph);
+        for runtime in runtimes { runtime.bridge.join().unwrap(); }
+    }
+
+    #[test]
     fn rejects_missing_clap_without_starting_child() {
         let config = ClapLiveInsert {
             uid: 0,
