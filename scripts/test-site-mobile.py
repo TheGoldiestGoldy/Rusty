@@ -1,4 +1,4 @@
-"""Browser acceptance for the public tour; requires Playwright and a local HTTP server."""
+"""Browser acceptance for the continuous horizontal drum timeline."""
 from pathlib import Path
 import os
 from playwright.sync_api import sync_playwright, expect
@@ -15,39 +15,43 @@ with sync_playwright() as pw:
         page.goto("http://127.0.0.1:8765/#play")
         steps = page.locator("#seq .step")
         expect(steps).to_have_count(128)
-        expect(page.locator("#seq .step:visible")).to_have_count(32 if mobile else 128)
-        if mobile:
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), f"page overflow at {width}"
-            assert page.locator(".step:visible").first.bounding_box()["width"] >= 43.9
-            assert page.locator(".step:visible").first.bounding_box()["height"] >= 43.9
-        page.locator("#clearBtn").click()
+        expect(page.locator("#seq .step:visible")).to_have_count(128)
+        expect(page.locator("#seq .seq-count")).to_have_count(16)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), f"page overflow at {width}"
         first = page.get_by_role("button", name="Kick step 1", exact=True)
-        if mobile:
-            first.tap()
-        else:
-            first.click()
-        expect(first).to_have_attribute("aria-pressed", "true")
-        if mobile:
-            page.get_by_role("button", name="Edit steps 13 to 16").tap()
         last = page.get_by_role("button", name="Kick step 16", exact=True)
-        if mobile:
-            last.tap()
-            page.get_by_role("button", name="Edit steps 1 to 4").tap()
-        else:
-            last.click()
+        snare = page.get_by_role("button", name="Snare step 1", exact=True)
+        a, b, d = first.bounding_box(), last.bounding_box(), snare.bounding_box()
+        assert a["width"] >= 43.9 and a["height"] >= 43.9
+        assert abs(a["y"] - b["y"]) < 1 and b["x"] > a["x"]
+        assert abs(a["x"] - d["x"]) < 1 and d["y"] > a["y"]
+        assert page.locator("#pads").bounding_box()["y"] < page.locator("#seq").bounding_box()["y"]
+        page.locator("#clearBtn").click()
+        first.tap() if mobile else first.click()
+        expect(first).to_have_attribute("aria-pressed", "true")
+        scroller = page.locator("#seqScroll")
+        scroller.evaluate("(el) => el.scrollLeft = el.scrollWidth")
+        last.tap() if mobile else last.click()
+        expect(last).to_have_attribute("aria-pressed", "true")
+        scroller.evaluate("(el) => el.scrollLeft = 0")
         expect(first).to_have_attribute("aria-pressed", "true")
         expect(last).to_have_attribute("aria-pressed", "true")
         page.locator("#presetBtn").click()
-        page.locator("#bpm").fill("140")
-        expect(page.locator("#bpmOut")).to_have_text("140")
-        page.locator("#swing").fill("65")
-        expect(page.locator("#swingOut")).to_have_text("65%")
+        page.locator("#bpm").focus()
+        page.keyboard.press("End")
+        expect(page.locator("#bpmOut")).to_have_text("160")
+        page.locator("#swing").focus()
+        page.keyboard.press("End")
+        expect(page.locator("#swingOut")).to_have_text("75%")
+        page.locator("#seqFollow").click()
+        expect(page.locator("#seqFollow")).to_have_attribute("aria-pressed", "true")
         page.locator("#playBtn").click()
         expect(page.locator("#playBtn")).to_have_text("■ STOP", timeout=20000)
         expect(page.locator("#seq .step.play").first).to_be_attached(timeout=10000)
         page.locator("#playBtn").click()
         expect(page.locator("#playBtn")).to_have_text("▶ PLAY")
         assert not errors, errors
+        scroller.evaluate("(el) => el.scrollLeft = 0")
         page.locator(".device").screenshot(path=str(out / f"sequencer-{width}.png"))
         page.close()
     browser.close()
