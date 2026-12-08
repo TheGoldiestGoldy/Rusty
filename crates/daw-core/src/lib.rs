@@ -56,12 +56,13 @@ pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, pro
 pub use model::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,
     BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, MAX_RETURNS, MasterChannel, MidiClip,
-    MidiNote, Project, RecordInputChannels, SidechainConfig, Track, TrackKind, TrackSend,
+    MidiEffect, MidiEffectKind, MidiNote, Project, RecordInputChannels, SidechainConfig, Track,
+    TrackKind, TrackSend,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use params::{
     EFFECT_PARAM_COUNT, EffectParam, INSTRUMENT_DEVICE, MIXER_DEVICE, ParamId, ParamInfo,
-    effect_params, track_params,
+    effect_params, midi_effect_param_info, midi_effect_params, track_params,
 };
 pub use plugin_state::{
     FORMAT_CLAP, FORMAT_VST3, MAX_PLUGIN_STATE_BYTES, PLUGIN_STATE_VERSION, PluginStateBlob,

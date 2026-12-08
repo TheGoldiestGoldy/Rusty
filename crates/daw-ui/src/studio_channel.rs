@@ -11,6 +11,8 @@ enum ChannelCard {
     Input,
     /// The MIDI track's instrument (native device, SoundFont or the default sine).
     Instrument,
+    /// A MIDI processor, by index in the MIDI-FX chain.
+    MidiEffect(usize),
     /// A built-in effect, by index in the track's chain.
     Effect(usize),
     /// A live CLAP/VST3 insert, by index in the track's `live_inserts`.
@@ -23,7 +25,10 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
     let mut cards = Vec::new();
     match track.kind {
         TrackKind::Audio => cards.push(ChannelCard::Input),
-        TrackKind::Midi => cards.push(ChannelCard::Instrument),
+        TrackKind::Midi => {
+            cards.extend((0..track.midi_effects.len()).map(ChannelCard::MidiEffect));
+            cards.push(ChannelCard::Instrument);
+        }
         _ => {}
     }
     cards.extend((0..track.effects.len()).map(ChannelCard::Effect));
@@ -36,7 +41,7 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
 fn channel_device_count(track: &Track) -> usize {
     channel_cards(track)
         .into_iter()
-        .filter(|card| matches!(card, ChannelCard::Effect(_) | ChannelCard::Plugin(_)))
+        .filter(|card| matches!(card, ChannelCard::MidiEffect(_) | ChannelCard::Effect(_) | ChannelCard::Plugin(_)))
         .count()
 }
 
@@ -70,6 +75,10 @@ impl Studio {
             self.apply_library_drop(Some(track_id), item);
         }
         let has_chain = devices > 0;
+        if cards.iter().any(|card| matches!(card, ChannelCard::MidiEffect(_))) {
+            self.draw_midi_fx_chain(ui);
+            ui.label(egui::RichText::new("↓").font(eg_mono(12.0)).color(EG_ASH));
+        }
         if cards.contains(&ChannelCard::Input) {
             self.channel_input_card(ui, track_id);
             ui.add_space(4.0);

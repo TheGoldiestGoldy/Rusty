@@ -13,9 +13,9 @@ use daw_core::{
     AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument, COMMON_CONTROLLERS, Clip,
     ClipKind, ControllerLane, ControllerPoint, ControllerTarget, DEFAULT_PRESET, DRUM_PADS,
     DRUM_RACK_BANK, DrumPad, DrumRackState, InstrumentCategory, InstrumentPreset, MidiClip,
-    MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project, ProjectSnapshot, SAMPLER_BANK,
-    SampleRef, SamplerState, ScaleDefinition, ScaleMode, Tempo, TimeSignature, Track, TrackKind,
-    load_project_bytes, resolve_preset,
+    MidiEffect, MidiEffectKind, MidiNote, MusicalTime, PPQ, PRESETS, PitchClass, Project,
+    ProjectSnapshot, SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition, ScaleMode, Tempo,
+    TimeSignature, Track, TrackKind, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,
@@ -81,6 +81,7 @@ enum BrowserSection {
     All,
     Instruments,
     Effects,
+    MidiFx,
     Plugins,
     Samples,
     Places,
@@ -1489,6 +1490,13 @@ impl Studio {
                         // instances restore the same saved state independently.
                         let primary = session_lane.is_none();
                         let mut spec = NodeSpec::midi(id);
+                        spec.midi_fx = daw_engine::MidiFxChain::from_effects_with_clock_and_scale(
+                            &track.midi_effects,
+                            self.project.midi_fx_seed(),
+                            self.sample_rate,
+                            rack_tempo.bpm,
+                            self.project.global_scale,
+                        );
                         spec.gain = self.project.source_gain(track);
                         spec.session = session_lane;
                         spec.pan = track.pan;

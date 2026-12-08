@@ -633,6 +633,77 @@ mod export_tests {
     }
 
     #[test]
+    fn seeded_midi_fx_export_matches_playback_with_authored_automation() {
+        let (mut studio, frames) = automated_studio();
+        studio.project.name = "Seeded MIDI FX parity".into();
+        let track = studio.project.track_mut(91).unwrap();
+        track.automation.clear();
+        let mut random = daw_core::MidiEffect::new(daw_core::MidiEffectKind::Random);
+        random.uid = 123;
+        random.params[0] = 0.0; // The automation lane opens Chance.
+        random.params[1] = 12.0;
+        let mut note_length = daw_core::MidiEffect::new(daw_core::MidiEffectKind::NoteLength);
+        note_length.params[0] = 75.0; // 3,600 frames, spanning many playback callbacks.
+        let mut chance = AutomationLane::new(AutomationTarget::DeviceParam {
+            device_uid: random.uid,
+            param: 0,
+        });
+        chance.set_point(MusicalTime::ZERO, 1.0);
+        track.automation.push(chance);
+        track.midi_effects = vec![random, note_length];
+
+        let compiled = studio.compiled_plugin_export_graph().unwrap();
+        let export_schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
+        let file = std::env::temp_dir()
+            .join(format!("rusty-export-midi-fx-{}.wav", std::process::id()));
+        let peak = render_mix_to_wav_compensated(
+            compiled.graph,
+            &export_schedule,
+            frames,
+            compiled.latency_frames,
+            &file,
+            48_000,
+            compiled.runtimes,
+        )
+        .unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(exported.len() as u64, frames * 2);
+        assert!(peak > 0.01, "the Chance lane lets notes through");
+        let beat_samples = (studio.tick_to_frame(PPQ) * 2) as usize;
+        let note_samples = 3_600 * 2;
+        assert!(
+            exported.chunks_exact(beat_samples).all(|beat| {
+                beat[..note_samples].iter().any(|sample| sample.abs() > 0.01)
+                    && beat[note_samples..].iter().all(|sample| *sample == 0.0)
+            }),
+            "each note ends at the NOTE LEN frame"
+        );
+        assert!(
+            exported.chunks_exact(beat_samples).skip(1)
+                .any(|beat| beat[..note_samples] != exported[..note_samples]),
+            "RANDOM changes the pitch of repeated identical input notes"
+        );
+
+        for callback_frames in [63, 441, 1024] {
+            let mut graph = studio.compiled_graph().unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&studio.compiled_arrangement_schedule()));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut buffer = vec![0.0; callback_frames * 2];
+            for (block, expected) in exported.chunks(buffer.len()).enumerate() {
+                let played = &mut buffer[..expected.len()];
+                engine.process_interleaved(played, 2);
+                let first = played.iter().zip(expected).position(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(first, None, "{callback_frames}-frame callback {block}");
+            }
+        }
+    }
+
+    #[test]
     fn master_fader_automation_matches_export_and_chases_at_seek_and_loop() {
         let (mut studio, frames) = automated_studio();
         studio.project.track_mut(91).unwrap().automation.clear();

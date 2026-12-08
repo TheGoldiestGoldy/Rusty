@@ -3,6 +3,7 @@
 //! The render thread chooses the grid line when it observes that item.
 use crate::graph::{NodeSpec, Source, StereoFrame, deliver_live_midi};
 use crate::live_plugin::LiveMidiMessage;
+use crate::midi_fx::{MidiFxChain, MidiFxEventBuffer};
 use daw_core::{
     Clip, ClipKind, ControllerTarget, GroovePlan, PPQ, PitchGrooves, TempoMap,
     clip_controller_events, groove_clip_notes,
@@ -494,6 +495,7 @@ impl SessionLane {
         rate: u32,
         source: &mut Source,
         effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut MidiFxChain,
     ) {
         while self.next_frame <= frame {
             let Some(event) = self.voices[index].events.get(self.next_event) else {
@@ -501,15 +503,27 @@ impl SessionLane {
             };
             match event.message {
                 VoiceMessage::NoteOn(pitch, velocity) => {
-                    source.note_on(pitch, velocity, rate);
-                    effects.note_on(pitch, velocity);
+                    emit_midi(
+                        midi_fx,
+                        frame,
+                        LiveMidiMessage::NoteOn(pitch, velocity),
+                        source,
+                        effects,
+                        rate,
+                    );
                 }
                 VoiceMessage::NoteOff(pitch) => {
-                    source.note_off(pitch);
-                    effects.note_off(pitch);
+                    emit_midi(
+                        midi_fx,
+                        frame,
+                        LiveMidiMessage::NoteOff(pitch),
+                        source,
+                        effects,
+                        rate,
+                    );
                 }
                 VoiceMessage::Midi(message) => {
-                    deliver_live_midi(source, effects, 0, message, rate);
+                    emit_midi(midi_fx, frame, message, source, effects, rate);
                 }
             }
             self.next_event += 1;
@@ -521,14 +535,24 @@ impl SessionLane {
     fn release(
         &self,
         index: usize,
+        frame: u64,
         rate: u32,
         source: &mut Source,
         effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut MidiFxChain,
     ) {
         source.all_notes_off();
         effects.all_notes_off();
+        emit_midi(
+            midi_fx,
+            frame,
+            LiveMidiMessage::Panic,
+            source,
+            effects,
+            rate,
+        );
         for &message in &self.voices[index].resets {
-            deliver_live_midi(source, effects, 0, message, rate);
+            emit_midi(midi_fx, frame, message, source, effects, rate);
         }
     }
 
@@ -541,6 +565,7 @@ impl SessionLane {
         rate: u32,
         source: &mut Source,
         effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut MidiFxChain,
     ) -> (f32, StereoFrame) {
         if let Some((at, tick, target)) = self.pending
             && frame >= at
@@ -548,7 +573,7 @@ impl SessionLane {
             self.pending = None;
             let previous = self.active;
             if let Some(old) = previous {
-                self.release(old, rate, source, effects);
+                self.release(old, frame, rate, source, effects, midi_fx);
                 if self.voices[old].audio.is_some() {
                     // A switch crossfades; a stop holds the clip while the
                     // track gate closes.
@@ -584,11 +609,11 @@ impl SessionLane {
             if self.cycle_end == 0 {
                 self.begin_cycle(index, frame);
             }
-            self.emit_due(index, frame, rate, source, effects);
+            self.emit_due(index, frame, rate, source, effects, midi_fx);
             if frame >= self.cycle_end {
                 self.cycle_tick = self.cycle_tick.saturating_add(self.voices[index].duration);
                 self.begin_cycle(index, frame);
-                self.emit_due(index, frame, rate, source, effects);
+                self.emit_due(index, frame, rate, source, effects, midi_fx);
             }
             self.envelope = self.envelope.saturating_add(1).min(GATE_FRAMES);
             if let Some(looped) = &mut self.voices[index].audio {
@@ -616,6 +641,26 @@ impl SessionLane {
             }
         }
         (f32::from(self.envelope) / f32::from(GATE_FRAMES), audio)
+    }
+}
+
+/// Route a Session event through the track's MIDI-FX chain before it reaches
+/// the instrument and live plug-ins. The fixed-capacity buffer stays on the
+/// stack, so Session playback remains allocation-free on the render thread.
+fn emit_midi(
+    midi_fx: &mut MidiFxChain,
+    frame: u64,
+    message: LiveMidiMessage,
+    source: &mut Source,
+    effects: &mut crate::effects::EffectRack,
+    rate: u32,
+) {
+    let mut output = MidiFxEventBuffer::default();
+    midi_fx.input(frame, 0, message, &mut output);
+    for event in output.as_slice() {
+        if let Some(message) = event.message {
+            deliver_live_midi(source, effects, event.channel, message, rate);
+        }
     }
 }
 

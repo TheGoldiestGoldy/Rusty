@@ -6,8 +6,9 @@
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
     DrumRackInstrument, DrumRackParams, DrumRackShared, EngineCommand, GraphBuilder, Instrument,
-    LaneClip, Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, NodeSpec, SamplerInstrument,
-    SamplerParams, SamplerShared, ScheduledCommand, Source, StereoFrame, create_engine,
+    LaneClip, Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, MidiFxChain,
+    MidiFxEventBuffer, NodeSpec, SamplerInstrument, SamplerParams, SamplerShared, ScheduledCommand,
+    Source, StereoFrame, create_engine,
 };
 
 #[global_allocator]
@@ -2150,4 +2151,37 @@ fn track_input_capture_arm_write_stop_and_retire_are_allocation_free() {
     assert_eq!(status.frames(), 257);
     assert_eq!(status.first_frame(), Some(0));
     assert_eq!((0..257).filter(|_| captured.pop().is_ok()).count(), 257);
+}
+
+#[test]
+fn dense_midi_fx_chain_processes_without_audio_thread_allocation() {
+    use daw_core::{MidiEffect, MidiEffectKind};
+    let effects = MidiEffectKind::ALL
+        .iter()
+        .copied()
+        .map(MidiEffect::new)
+        .collect::<Vec<_>>();
+    let mut chain = MidiFxChain::from_effects_with_clock(&effects, 0x15, 48_000, 120.0);
+    let mut output = MidiFxEventBuffer::default();
+    assert_no_alloc(|| {
+        for frame in 0..10_000_u64 {
+            output.clear();
+            if frame % 2 == 0 {
+                chain.input(
+                    frame,
+                    0,
+                    daw_engine::live_plugin::LiveMidiMessage::NoteOn(60, 100),
+                    &mut output,
+                );
+            } else {
+                chain.input(
+                    frame,
+                    0,
+                    daw_engine::live_plugin::LiveMidiMessage::NoteOff(60),
+                    &mut output,
+                );
+            }
+            chain.process_frame(frame, &mut output);
+        }
+    });
 }

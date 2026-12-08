@@ -141,6 +141,7 @@ impl Studio {
                     self.factory.library.as_ref().map(|l| l.asset_count()),
                     None,
                     Some(BUILTIN_EFFECTS.len()),
+                    Some(MIDI_FX_DEVICES.len()),
                     Some(self.plugin_paths.len()),
                     Some(self.sample_paths.len()),
                     Some(self.sample_roots.len()),
@@ -150,12 +151,13 @@ impl Studio {
                     (BrowserSection::Factory, "Factory", "the factory sound library"),
                     (BrowserSection::Instruments, "Instr", "Instruments"),
                     (BrowserSection::Effects, "FX", "Effects"),
+                    (BrowserSection::MidiFx, "MIDI", "MIDI effects"),
                     (BrowserSection::Plugins, "Plug", "Plugins"),
                     (BrowserSection::Samples, "Samples", "Samples"),
                     (BrowserSection::Places, "Places", "Places"),
                     (BrowserSection::All, "All", "All content"),
                 ];
-                // Seven category tiles on a 4 x 2 grid.
+                // Eight category tiles on a 4 x 2 grid.
                 let gap = 4.0;
                 let tile_w = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
                 for row in sections.chunks(4).zip(counts.chunks(4)) {
@@ -213,6 +215,7 @@ impl Studio {
                 let show_instruments = matches!(section,
                     BrowserSection::All | BrowserSection::Instruments);
                 let show_fx = matches!(section, BrowserSection::All | BrowserSection::Effects);
+                let show_midi_fx = matches!(section, BrowserSection::All | BrowserSection::MidiFx);
                 let show_plugins = matches!(section, BrowserSection::All | BrowserSection::Plugins);
                 let show_samples = matches!(section, BrowserSection::All | BrowserSection::Samples);
                 let show_places = matches!(section, BrowserSection::All | BrowserSection::Places);
@@ -279,6 +282,22 @@ impl Studio {
                                     .help(kind.label(), format!("{} Select it, then drag it onto a track, the FX chain or a mixer strip.", effect_description(kind)))
                                     .on_disabled_hover_text("Finish the active take to add effects.");
                                 row.dnd_set_drag_payload(LibraryItem::Effect(kind));
+                                if row.clicked() {
+                                    selected_row = Some(id);
+                                }
+                            }
+                            ui.add_space(10.0);
+                        }
+                        if show_midi_fx {
+                            eg_group_row(ui, "MIDI FX", Some(MIDI_FX_DEVICES.len()));
+                            for kind in MIDI_FX_DEVICES {
+                                let id = format!("midi-fx:{}", kind.label());
+                                let is_selected = self.library_selected.as_deref() == Some(id.as_str());
+                                let idle = self.recorder.is_none() && self.midi_take.is_none();
+                                let row = eg_list_row(ui, EgGlyph::Circle, kind.label(), "DRAG", is_selected, idle)
+                                    .help(kind.label(), "MIDI processor. Drag it before a MIDI instrument.")
+                                    .on_disabled_hover_text("Finish the active take to add MIDI effects.");
+                                row.dnd_set_drag_payload(LibraryItem::MidiEffect(kind));
                                 if row.clicked() {
                                     selected_row = Some(id);
                                 }

@@ -444,6 +444,39 @@ impl Studio {
         });
     }
 
+    fn show_midi_effect_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: u16) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            return;
+        }
+        let target = AutomationTarget::DeviceParam { device_uid, param };
+        let Some(info) = self.device_automation_info(owner, target) else { return };
+        let Some(effect) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == owner)
+            .and_then(|track| track.midi_effects.iter().find(|effect| effect.uid == device_uid))
+        else {
+            return;
+        };
+        let value = info.normalize(effect.value(usize::from(param)));
+        let tick = self.tick_at_frame(self.playhead_frame).max(0);
+        let Some(lanes) = self.automation_lanes_mut(owner) else { return };
+        if !lanes.iter().any(|lane| lane.target == target) {
+            let mut lane = AutomationLane::new(target);
+            lane.set_point(MusicalTime::from_ticks(tick), value);
+            lanes.push(lane);
+            self.dirty = true;
+            self.refresh_arrangement_schedule();
+        }
+        self.change_view(View::Arrangement);
+        self.detail = Detail::Channel;
+        self.status = format!("{} automation · click to add points, drag to move", info.name);
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target));
+        });
+    }
+
     /// Loop bracket in project frames for the running Arrangement playback.
     /// Takes never loop: recording across a wrap would overwrite the take.
     fn playback_loop_frames(&self) -> Option<(u64, u64)> {
@@ -579,9 +612,25 @@ impl Studio {
                         } else {
                             Self::automation_nodes(track)
                         };
-                        self.compile_native_effect_lane(
-                            lane, Some(track.id), &track.effects, nodes, &mut curves,
-                        );
+                        let lane_device_uid = match lane.target {
+                            AutomationTarget::DeviceParam { device_uid, .. } => Some(device_uid),
+                            _ => None,
+                        };
+                        if track.midi_effects.iter().any(|effect| {
+                            lane_device_uid.is_some_and(|uid| effect.uid == uid)
+                        }) {
+                            self.compile_midi_effect_lane(
+                                lane,
+                                track.id,
+                                &track.midi_effects,
+                                nodes,
+                                &mut curves,
+                            );
+                        } else {
+                            self.compile_native_effect_lane(
+                                lane, Some(track.id), &track.effects, nodes, &mut curves,
+                            );
+                        }
                         continue;
                     }
                     // Send curves use the graph's routed endpoints.
@@ -635,6 +684,54 @@ impl Studio {
             curves.push(AutomationCurve {
                 node,
                 param: AutomationParam::NativeEffect { device, param },
+                points: points.clone(),
+            });
+        }
+    }
+
+    fn compile_midi_effect_lane(
+        &self,
+        lane: &AutomationLane,
+        track_id: u64,
+        effects: &[MidiEffect],
+        nodes: impl IntoIterator<Item = u32>,
+        curves: &mut Vec<AutomationCurve>,
+    ) {
+        let AutomationTarget::DeviceParam { device_uid, param } = lane.target else {
+            return;
+        };
+        if !lane.enabled
+            || lane.points.is_empty()
+            || !effects.iter().any(|effect| {
+                effect.uid == device_uid && effect.enabled
+                    && daw_core::params::midi_effect_param_info(effect.kind, param).is_some()
+            })
+            || daw_core::params::automation_device_param_info(
+                &self.project,
+                Some(track_id),
+                lane.target,
+            )
+            .is_none()
+        {
+            return;
+        }
+        let points: Vec<_> = lane
+            .points
+            .iter()
+            .map(|point| {
+                (
+                    self.tick_to_frame(point.time.ticks()),
+                    lane.target.clamp(point.value),
+                )
+            })
+            .collect();
+        for node in nodes {
+            curves.push(AutomationCurve {
+                node,
+                param: AutomationParam::NativeEffect {
+                    device: device_uid,
+                    param,
+                },
                 points: points.clone(),
             });
         }

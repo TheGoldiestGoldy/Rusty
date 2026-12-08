@@ -12,6 +12,7 @@ enum LibraryItem {
     /// A native device by its `NATIVE_DEVICES` sentinel bank.
     Native(&'static str),
     Effect(BuiltinEffectKind),
+    MidiEffect(MidiEffectKind),
     Plugin(PathBuf),
     Sample(PathBuf),
     /// A Standard MIDI File.
@@ -35,6 +36,7 @@ impl LibraryItem {
             Self::Native(bank) => daw_core::native_device(bank)
                 .map_or_else(|| (*bank).to_string(), |device| device.name.to_string()),
             Self::Effect(kind) => kind.label().to_string(),
+            Self::MidiEffect(kind) => kind.label().to_string(),
             Self::Plugin(path) | Self::Sample(path) | Self::Midi(path) => file(path),
             Self::FactorySample(_, _, path) => file(path),
             Self::FactoryInstrument(_, _, name) => name.clone(),
@@ -57,6 +59,8 @@ fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
         (LibraryItem::Plugin(_), Some(TrackKind::Master)) => false,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), Some(_)) => true,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), None) => false,
+        (LibraryItem::MidiEffect(_), Some(TrackKind::Midi) | None) => true,
+        (LibraryItem::MidiEffect(_), _) => false,
         (LibraryItem::Sample(_), Some(TrackKind::Audio) | None) => true,
         (LibraryItem::Sample(_), _) => false,
         (LibraryItem::Midi(_), Some(TrackKind::Midi) | None) => true,
@@ -130,6 +134,7 @@ impl Studio {
                 }
                 LibraryItem::Sample(_) | LibraryItem::FactorySample(..) => "Audio files go on Audio tracks".into(),
                 LibraryItem::Midi(_) => "MIDI files go on MIDI tracks or empty space".into(),
+                LibraryItem::MidiEffect(_) => "MIDI effects go on MIDI tracks".into(),
                 _ => "Drop effects onto a track, the FX chain or a mixer strip".into(),
             };
             return;
@@ -164,6 +169,9 @@ impl Studio {
             }
             LibraryItem::Effect(kind) => {
                 self.add_builtin_effect(kind);
+            }
+            LibraryItem::MidiEffect(kind) => {
+                self.add_midi_effect(kind);
             }
             LibraryItem::Plugin(path) => self.request_plugin_insert(path),
             LibraryItem::Sample(path) => {

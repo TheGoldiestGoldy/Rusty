@@ -1,5 +1,20 @@
 # Changelog
 
+## 5 December 2026: MIDI effects (launch 15)
+
+- Added a fixed-capacity MIDI-FX chain before every MIDI instrument: ARP,
+  CHORD, SCALE, NOTE LEN, RANDOM, VELOCITY and PITCH. Arrangement, live MIDI,
+  Session and offline export share the same sample-stamped path, with bounded
+  generated-event state and no audio-thread allocation.
+- MIDI-FX cards and the `MIDI FX` Library category are wired into the Ember/Grid
+  CHANNEL workflow. Physical parameter metadata is automatable through stable
+  device UIDs, and old projects remain byte-compatible when no MIDI FX are
+  present.
+- Stop, Arrangement loop wrap, and Session handover release generated notes.
+  Compatible live rebuilds keep pending gates and strums, and CHORD releases the
+  pitches it generated before an edit. Headless fixtures cover these transitions,
+  device removal, and sample-identical seeded MIDI-FX playback and WAV export.
+
 ## 4 December 2026: Read-ahead transport (launch 24C)
 
 - Added the per-voice read-ahead transport in `media`: one normal-priority

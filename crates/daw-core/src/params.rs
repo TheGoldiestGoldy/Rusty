@@ -7,7 +7,10 @@
 //! effects use one fixed layout for every kind ([`EffectParam`]), so the
 //! engine's lock-free parameter bank and this list agree on indices.
 
-use crate::model::{AutomationTarget, BuiltinEffect, BuiltinEffectKind, Project, Track, TrackKind};
+use crate::model::{
+    AutomationTarget, BuiltinEffect, BuiltinEffectKind, MidiEffect, MidiEffectKind, Project, Track,
+    TrackKind,
+};
 
 /// Device number of a track's instrument in a [`ParamId`].
 pub const INSTRUMENT_DEVICE: u64 = 0;
@@ -270,6 +273,84 @@ pub fn effect_params(kind: BuiltinEffectKind) -> &'static [(u16, &'static str, f
     }
 }
 
+/// Static metadata for the seven MIDI-FX devices. Values are physical units;
+/// the engine keeps a fixed-capacity copy and never reads the project model on
+/// the audio thread.
+pub fn midi_effect_params(kind: MidiEffectKind) -> &'static [(u16, &'static str, f32, f32)] {
+    match kind {
+        MidiEffectKind::Arp => &[
+            (0, "Rate", 0.0, 7.0),
+            (1, "Mode", 0.0, 8.0),
+            (2, "Gate", 0.0, 1.0),
+            (3, "Octaves", 1.0, 4.0),
+            (4, "Steps", 1.0, 8.0),
+            (5, "Transpose", -24.0, 24.0),
+            (6, "Swing", 0.0, 1.0),
+            (7, "Hold", 0.0, 1.0),
+            (8, "Latch", 0.0, 1.0),
+            (9, "Velocity", 0.0, 2.0),
+        ],
+        MidiEffectKind::Chord => &[
+            (0, "Interval 1", -36.0, 36.0),
+            (1, "Interval 2", -36.0, 36.0),
+            (2, "Interval 3", -36.0, 36.0),
+            (3, "Interval 4", -36.0, 36.0),
+            (4, "Interval 5", -36.0, 36.0),
+            (5, "Interval 6", -36.0, 36.0),
+            (6, "In key", 0.0, 1.0),
+            (7, "Strum ms", 0.0, 200.0),
+        ],
+        MidiEffectKind::Scale => &[
+            (0, "Root", 0.0, 11.0),
+            (1, "Scale", 0.0, 7.0),
+            (2, "Fold", 0.0, 1.0),
+            (3, "Project scale", 0.0, 1.0),
+        ],
+        MidiEffectKind::NoteLength => &[
+            (0, "Length ms", 1.0, 2000.0),
+            (1, "Sync", 0.0, 7.0),
+            (2, "Note-off", 0.0, 1.0),
+            (3, "Gate", 0.0, 1.0),
+        ],
+        MidiEffectKind::Random => &[
+            (0, "Chance", 0.0, 1.0),
+            (1, "Choices", 1.0, 12.0),
+            (2, "Interval", -12.0, 12.0),
+            (3, "Mode", 0.0, 1.0),
+            (4, "Scale aware", 0.0, 1.0),
+            (5, "Seed", 0.0, u32::MAX as f32),
+        ],
+        MidiEffectKind::Velocity => &[
+            (0, "Drive", -1.0, 1.0),
+            (1, "Compand", -1.0, 1.0),
+            (2, "Out low", 0.0, 127.0),
+            (3, "Out high", 0.0, 127.0),
+            (4, "Random", 0.0, 1.0),
+            (5, "Curve", -1.0, 1.0),
+        ],
+        MidiEffectKind::Pitch => &[
+            (0, "Transpose", -48.0, 48.0),
+            (1, "Range low", 0.0, 127.0),
+            (2, "Range high", 0.0, 127.0),
+        ],
+    }
+}
+
+pub fn midi_effect_param_info(kind: MidiEffectKind, index: u16) -> Option<DeviceParamInfo> {
+    midi_effect_params(kind)
+        .iter()
+        .find(|&&(candidate, ..)| candidate == index)
+        .map(|&(index, name, min, max)| DeviceParamInfo {
+            index,
+            name,
+            min,
+            max,
+            default: MidiEffect::new(kind).value(usize::from(index)),
+            unit: ParamUnit::Unitless,
+            taper: ParamTaper::Linear,
+        })
+}
+
 /// Rich metadata view of [`effect_params`]. Names and ranges come from that
 /// existing table and defaults come from the same constructor used by
 /// [`BuiltinEffect::new`], keeping one
@@ -303,6 +384,20 @@ pub fn automation_device_param_info(
     track_id: Option<u64>,
     target: AutomationTarget,
 ) -> Option<DeviceParamInfo> {
+    if let (Some(id), AutomationTarget::DeviceParam { device_uid, param }) = (track_id, target)
+        && let Some(effect) = project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .and_then(|track| {
+                track
+                    .midi_effects
+                    .iter()
+                    .find(|effect| effect.uid == device_uid)
+            })
+    {
+        return midi_effect_param_info(effect.kind, param);
+    }
     let (effects, instrument, uid, param) = match (track_id, target) {
         (Some(id), AutomationTarget::DeviceParam { device_uid, param }) => {
             let track = project.tracks.iter().find(|track| track.id == id)?;
@@ -528,6 +623,19 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
                 default: 0.5,
             }));
         }
+    }
+    for effect in &track.midi_effects {
+        params.extend(
+            midi_effect_params(effect.kind)
+                .iter()
+                .map(|&(index, name, min, max)| ParamInfo {
+                    id: id(effect.uid, index),
+                    name: format!("{} {}", effect.kind.label(), name),
+                    min,
+                    max,
+                    default: effect.value(usize::from(index)),
+                }),
+        );
     }
     for effect in &track.effects {
         params.extend(effect_param_infos(effect.kind).map(|info| ParamInfo {

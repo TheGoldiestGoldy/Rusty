@@ -978,6 +978,9 @@ impl RenderEngine {
                 self.playing = false;
                 self.graph.clear_native_effect_automation();
                 self.graph.reset();
+                if let Some(old) = &mut self.fading {
+                    old.release_midi_fx_notes();
+                }
             }
             EngineCommand::Seek { project_frame } => {
                 self.project_frame = project_frame;
@@ -1064,21 +1067,30 @@ impl RenderEngine {
                 node,
                 note,
                 velocity,
-            } => {
-                self.graph.note_on(node, note, velocity);
+            } => self
+                .graph
+                .note_on_at(self.project_frame, node, note, velocity),
+            EngineCommand::NoteOff { node, note } => {
+                self.graph.note_off_at(self.project_frame, node, note)
             }
-            EngineCommand::NoteOff { node, note } => self.graph.note_off(node, note),
             EngineCommand::LiveMidi {
                 node,
                 channel,
                 message,
-            } => self.graph.live_midi(node, channel, message),
+            } => self
+                .graph
+                .live_midi_at(self.project_frame, node, channel, message),
             EngineCommand::ControlChange {
                 node,
                 channel,
                 controller,
                 value,
-            } => self.graph.control_change(node, channel, controller, value),
+            } => self.graph.live_midi_at(
+                self.project_frame,
+                node,
+                channel,
+                LiveMidiMessage::ControlChange(controller, value),
+            ),
             EngineCommand::ProgramChange {
                 node,
                 channel,
@@ -1086,7 +1098,10 @@ impl RenderEngine {
             } => {
                 self.graph.program_change(node, channel, program);
             }
-            EngineCommand::AllNotesOff { node } => self.graph.all_notes_off(node),
+            EngineCommand::AllNotesOff { node } => {
+                self.graph
+                    .live_midi_at(self.project_frame, node, 0, LiveMidiMessage::Panic)
+            }
             EngineCommand::SetLoopStart {
                 node,
                 project_frame,
@@ -1205,15 +1220,7 @@ impl RenderEngine {
             if !fading && let Some(capture) = self.capture.as_mut() {
                 capture.frame(&self.graph, frame, result);
             }
-            self.project_frame = self.project_frame.saturating_add(1);
-            self.timeline_frame = self.timeline_frame.saturating_add(1);
-            if let Some((start, end)) = self.loop_range
-                && self.project_frame == end
-            {
-                self.project_frame = start;
-                self.wrap_pending = true;
-                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
-            }
+            self.advance_project_frames(1);
             result
         } else if self.monitoring {
             let frame = self.project_frame;
@@ -1231,6 +1238,23 @@ impl RenderEngine {
         };
         self.engine_frame = self.engine_frame.saturating_add(1);
         sample
+    }
+
+    fn advance_project_frames(&mut self, frames: u64) {
+        self.project_frame = self.project_frame.saturating_add(frames);
+        self.timeline_frame = self.timeline_frame.saturating_add(frames);
+        if let Some((start, end)) = self.loop_range
+            && self.project_frame == end
+        {
+            self.project_frame = start;
+            self.wrap_pending = true;
+            // Clear the old lap before any MIDI events at the wrapped frame.
+            self.graph.release_midi_fx_notes();
+            if let Some(old) = &mut self.fading {
+                old.release_midi_fx_notes();
+            }
+            self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Render blocks on `pool`'s workers as well as the audio thread. Call on
@@ -1366,16 +1390,7 @@ impl RenderEngine {
             if let Some(capture) = self.capture.as_mut() {
                 capture.block(&self.graph, self.project_frame, &self.block[..len]);
             }
-            let frames = len as u64;
-            self.project_frame = self.project_frame.saturating_add(frames);
-            self.timeline_frame = self.timeline_frame.saturating_add(frames);
-            if let Some((start, end)) = self.loop_range
-                && self.project_frame == end
-            {
-                self.project_frame = start;
-                self.wrap_pending = true;
-                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
-            }
+            self.advance_project_frames(len as u64);
         } else if self.monitoring {
             self.render_graph_block(len, false);
         } else {

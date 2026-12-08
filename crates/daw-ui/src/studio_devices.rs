@@ -21,6 +21,8 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
     BuiltinEffectKind::Bitcrusher,
 ];
 
+const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
+
 fn effect_description(kind: BuiltinEffectKind) -> &'static str {
     match kind {
         BuiltinEffectKind::Eq3 => "Three-band EQ: low, mid and high gain.",
@@ -68,6 +70,117 @@ impl Studio {
             self.status = "Select a track first, or drag the effect onto one".into();
         } else if self.recorder.is_none() && self.midi_take.is_none() {
             self.status = "This track already has eight effects".into();
+        }
+    }
+
+    fn can_add_midi_effect(&self) -> bool {
+        self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.selected_track.and_then(|id| {
+                self.project.tracks.iter().find(|track| track.id == id)
+            }).is_some_and(|track| track.kind == TrackKind::Midi && track.midi_effects.len() < 7)
+    }
+
+    fn add_midi_effect(&mut self, kind: MidiEffectKind) {
+        if self.selected_track.is_none() {
+            self.add_midi_track();
+        }
+        if self.can_add_midi_effect()
+            && let Some(id) = self.selected_track
+            && let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id)
+        {
+            track.midi_effects.push(MidiEffect::new(kind));
+            self.dirty = true;
+            self.fx_rebuild_pending = true;
+            self.detail = Detail::Channel;
+        } else if self.selected_track.is_none() {
+            self.status = "Select a MIDI track first, or drag the effect onto one".into();
+        } else if self.recorder.is_none() && self.midi_take.is_none() {
+            self.status = "This MIDI track already has seven MIDI effects".into();
+        }
+    }
+
+    fn draw_midi_fx_chain(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.selected_track else {
+            ui.weak("Select a MIDI track to add MIDI effects.");
+            return;
+        };
+        let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id) else {
+            return;
+        };
+        if track.kind != TrackKind::Midi {
+            return;
+        }
+        let editing = self.recorder.is_none() && self.midi_take.is_none();
+        let mut changed = false;
+        let mut operation: Option<(usize, &'static str)> = None;
+        let mut automation_request: Option<(u64, u16)> = None;
+        egui::ScrollArea::horizontal()
+            .id_salt(("midi_fx_chain_row", id))
+            .auto_shrink([false, true])
+            .show(ui, |ui| ui.horizontal_top(|ui| {
+                for (index, effect) in track.midi_effects.iter_mut().enumerate() {
+                    if index > 0 {
+                        ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
+                    }
+                    eg_panel_frame().show(ui, |ui| {
+                        ui.set_width(245.0);
+                        if !editing {
+                            ui.disable();
+                        }
+                        ui.horizontal(|ui| {
+                            if eg_key(ui, ("midi-fx-power", id, index), Vec2::new(30.0, 22.0),
+                                "ON", effect.enabled, EgKeyStyle::Toggle)
+                                .help("POWER", "Turn this MIDI effect on, or bypass it.")
+                                .clicked()
+                            {
+                                effect.enabled = !effect.enabled;
+                                changed = true;
+                            }
+                            ui.label(egui::RichText::new(format!("{:02}", index + 1))
+                                .font(eg_mono(10.0)).color(EG_ASH));
+                            ui.label(egui::RichText::new(effect.kind.label())
+                                .font(eg_display(13.0))
+                                .color(if effect.enabled { EG_BONE } else { EG_SMOKE }));
+                            if ui.button("Remove").clicked() {
+                                operation = Some((index, "remove"));
+                            }
+                        });
+                        let defaults = effect.param_values();
+                        if effect.params.len() < defaults.len() {
+                            effect.params = defaults.clone();
+                            changed = true;
+                        }
+                        for &(param, name, min, max) in daw_core::midi_effect_params(effect.kind) {
+                            let Some(value) = effect.params.get_mut(usize::from(param)) else {
+                                continue;
+                            };
+                            ui.horizontal(|ui| {
+                                changed |= eg_device_knob(ui, ("midi-fx-param", id, index, param), name,
+                                    value, min..=max, defaults[usize::from(param)],
+                                    |value| format!("{value:.1}"), "MIDI effect parameter. Double-click resets.");
+                                if ui.button("A")
+                                    .help("AUTOMATION", "Show this MIDI-FX parameter in the Arrangement automation lanes.")
+                                    .clicked()
+                                {
+                                    automation_request = Some((effect.uid, param));
+                                }
+                            });
+                        }
+                    });
+                }
+            }));
+        if let Some((index, "remove")) = operation {
+            track.midi_effects.remove(index);
+            changed = true;
+        }
+        if changed {
+            self.dirty = true;
+            self.fx_rebuild_pending = true;
+        }
+        let _ = track;
+        if let Some((uid, param)) = automation_request {
+            self.show_midi_effect_lane(ui.ctx(), id, uid, param);
         }
     }
 

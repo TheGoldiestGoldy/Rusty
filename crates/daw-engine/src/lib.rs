@@ -16,6 +16,7 @@ pub mod live_midi;
 pub mod live_plugin;
 pub mod lnf1;
 pub mod media;
+pub mod midi_fx;
 pub mod monitor;
 pub mod multisample;
 pub mod native;
@@ -61,6 +62,7 @@ pub use lnf1::{
     LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamId, Lnf1ParamSpec,
     Lnf1ParamStore, Lnf1Params, PARAM_SPECS,
 };
+pub use midi_fx::{MidiFxChain, MidiFxEvent, MidiFxEventBuffer};
 pub use multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
     load_multisample,

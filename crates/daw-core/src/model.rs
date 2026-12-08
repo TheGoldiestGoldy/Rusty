@@ -121,9 +121,10 @@ fn default_metronome_volume() -> f32 {
 
 impl Project {
     pub fn new(name: impl Into<String>, initial_tempo: Tempo) -> Self {
+        let name = name.into();
         Self {
             schema_version: crate::migrate::CURRENT_SCHEMA_VERSION,
-            name: name.into(),
+            name,
             tempo_map: TempoMap::new(initial_tempo),
             time_signature: TimeSignature::default(),
             meter_changes: Vec::new(),
@@ -136,6 +137,13 @@ impl Project {
             master: MasterChannel::default(),
             tracks: Vec::new(),
         }
+    }
+
+    /// Stable seed shared by MIDI randomizers in playback and export.
+    /// It is derived from the project identity rather than persisted, keeping
+    /// old project JSON byte-compatible when no MIDI FX are present.
+    pub fn midi_fx_seed(&self) -> u64 {
+        midi_fx_seed_for_name(&self.name)
     }
 
     pub fn track_mut(&mut self, id: u64) -> Option<&mut Track> {
@@ -180,6 +188,7 @@ impl Project {
                     .effects
                     .iter_mut()
                     .map(|effect| &mut effect.uid)
+                    .chain(track.midi_effects.iter_mut().map(|effect| &mut effect.uid))
                     .chain(
                         track
                             .instrument
@@ -236,12 +245,18 @@ impl Project {
                 .filter_map(|lane| lane.target.device_uid()),
         );
         let mut remap = std::collections::HashMap::new();
-        for uid in copy.effects.iter_mut().map(|effect| &mut effect.uid).chain(
-            copy.instrument
-                .iter_mut()
-                .filter(|instrument| instrument.native_device().is_some())
-                .map(|instrument| &mut instrument.uid),
-        ) {
+        for uid in copy
+            .effects
+            .iter_mut()
+            .map(|effect| &mut effect.uid)
+            .chain(copy.midi_effects.iter_mut().map(|effect| &mut effect.uid))
+            .chain(
+                copy.instrument
+                    .iter_mut()
+                    .filter(|instrument| instrument.native_device().is_some())
+                    .map(|instrument| &mut instrument.uid),
+            )
+        {
             let fresh = std::iter::repeat_with(fresh_effect_uid)
                 .find(|candidate| reserved.insert(*candidate))
                 .unwrap();
@@ -595,6 +610,10 @@ pub struct Track {
     /// as a transparent empty rack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<BuiltinEffect>,
+    /// MIDI processors, in signal order before the instrument. Old projects
+    /// deserialize as an empty chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_effects: Vec<MidiEffect>,
     /// Persisted capture source for this Audio track. `None` asks the app to
     /// choose the preferred physical input when a take starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -671,12 +690,16 @@ pub struct TrackSend {
 
 impl Track {
     fn native_device_uids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.effects.iter().map(|effect| effect.uid).chain(
-            self.instrument
-                .iter()
-                .filter(|instrument| instrument.native_device().is_some())
-                .map(|instrument| instrument.uid),
-        )
+        self.effects
+            .iter()
+            .map(|effect| effect.uid)
+            .chain(self.midi_effects.iter().map(|effect| effect.uid))
+            .chain(
+                self.instrument
+                    .iter()
+                    .filter(|instrument| instrument.native_device().is_some())
+                    .map(|instrument| instrument.uid),
+            )
     }
 }
 
@@ -967,6 +990,7 @@ impl Track {
             muted: false,
             solo: false,
             effects: Vec::new(),
+            midi_effects: Vec::new(),
             record_input: None,
             record_input_id: None,
             record_input_channels: RecordInputChannels::default(),
@@ -1001,6 +1025,113 @@ pub enum BuiltinEffectKind {
     Limiter,
     /// Bit depth and sample-rate reducer.
     Bitcrusher,
+}
+
+/// MIDI processors that run before a MIDI track's instrument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiEffectKind {
+    Arp,
+    Chord,
+    Scale,
+    NoteLength,
+    Random,
+    Velocity,
+    Pitch,
+}
+
+impl MidiEffectKind {
+    pub const ALL: [Self; 7] = [
+        Self::Arp,
+        Self::Chord,
+        Self::Scale,
+        Self::NoteLength,
+        Self::Random,
+        Self::Velocity,
+        Self::Pitch,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Arp => "ARP",
+            Self::Chord => "CHORD",
+            Self::Scale => "SCALE",
+            Self::NoteLength => "NOTE LEN",
+            Self::Random => "RANDOM",
+            Self::Velocity => "VELOCITY",
+            Self::Pitch => "PITCH",
+        }
+    }
+}
+
+/// A persisted MIDI-FX device. Values are physical values described by
+/// [`crate::params::midi_effect_params`]; the engine copies them to a fixed
+/// real-time representation when the graph is compiled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MidiEffect {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub uid: u64,
+    pub kind: MidiEffectKind,
+    #[serde(default = "default_effect_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<f32>,
+}
+
+impl MidiEffect {
+    pub fn new(kind: MidiEffectKind) -> Self {
+        Self {
+            uid: fresh_effect_uid(),
+            kind,
+            enabled: true,
+            params: Self::default_params(kind).to_vec(),
+        }
+    }
+
+    pub fn param_values(&self) -> Vec<f32> {
+        let defaults = Self::default_params(self.kind);
+        let mut values = defaults.to_vec();
+        for (value, input) in values.iter_mut().zip(&self.params) {
+            if input.is_finite() {
+                *value = *input;
+            }
+        }
+        values
+    }
+
+    pub fn value(&self, index: usize) -> f32 {
+        self.param_values().get(index).copied().unwrap_or(0.0)
+    }
+
+    fn default_params(kind: MidiEffectKind) -> &'static [f32] {
+        match kind {
+            // rate division index (4 = 1/16), mode, gate, octaves, steps,
+            // transpose, swing, hold, latch, velocity mode
+            MidiEffectKind::Arp => &[4.0, 0.0, 0.8, 1.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.0],
+            // Six semitone intervals followed by in-key and strum ms.
+            MidiEffectKind::Chord => &[4.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            // root, scale index (0 = chromatic), fold nearest, project scale.
+            MidiEffectKind::Scale => &[0.0, 0.0, 1.0, 0.0],
+            // free length ms, sync division index, note-off trigger, gate.
+            MidiEffectKind::NoteLength => &[100.0, 4.0, 1.0, 1.0],
+            // chance, choices, interval, random/alternate mode, scale-aware, seed.
+            MidiEffectKind::Random => &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            // drive, compand, output low, output high, random, curve.
+            MidiEffectKind::Velocity => &[0.0, 0.0, 1.0, 127.0, 0.0, 0.0],
+            // transpose, range low, range high.
+            MidiEffectKind::Pitch => &[0.0, 0.0, 127.0],
+        }
+    }
+}
+
+const DEFAULT_MIDI_FX_SEED: u64 = 0x5255_5354_594d_4944;
+
+fn midi_fx_seed_for_name(name: &str) -> u64 {
+    let mut seed = DEFAULT_MIDI_FX_SEED;
+    for byte in name.bytes() {
+        seed ^= u64::from(byte);
+        seed = seed.wrapping_mul(0x100_0000_01b3);
+    }
+    seed
 }
 
 impl BuiltinEffectKind {
