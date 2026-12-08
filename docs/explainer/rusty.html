@@ -14,7 +14,7 @@
 }
 @page{size:297mm 210mm;margin:0}
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{background:var(--void);color:var(--bone);font-family:"Archivo",sans-serif;font-size:10.6pt;line-height:1.45;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+html,body{background:var(--void);color:var(--bone);font-family:Arial,Helvetica,sans-serif;font-weight:400;font-size:10.6pt;line-height:1.45;-webkit-print-color-adjust:exact;print-color-adjust:exact}
 .page{width:297mm;height:210mm;position:relative;overflow:hidden;padding:14mm 16mm 17mm 16mm;page-break-after:always;background:var(--void)}
 .page:last-child{page-break-after:auto}
 .page::before{content:"";position:absolute;inset:0;background-image:radial-gradient(circle,#1b1b1d 0.55px,transparent 0.7px);background-size:4mm 4mm;opacity:.9;z-index:0}
@@ -148,6 +148,18 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
 .legend{display:flex;gap:9mm;align-items:center;margin-top:4mm;font-family:"Plex";font-size:7.2pt;letter-spacing:.08em;text-transform:uppercase;color:var(--ash)}
 .legend span{display:flex;align-items:center}
 .back{padding:0}
+/* Editorial reading style; retain the brand, diagrams and instrument typography. */
+html,body{font-family:Arial,Helvetica,sans-serif;font-weight:400}
+:root{--bone:#eeebe4;--ash:#aaa6a0;--smoke:#85817b}
+.page::before{display:none}
+h1{font-family:Arial,Helvetica,sans-serif;font-weight:700;letter-spacing:-.025em;text-transform:none;line-height:1.08}
+h2{font-family:Arial,Helvetica,sans-serif;font-weight:700;letter-spacing:0;text-transform:none}
+h3{font-family:Arial,Helvetica,sans-serif;font-weight:600;letter-spacing:0;text-transform:none;font-size:8.5pt}
+.kicker,.cap,.folio,.src{letter-spacing:.045em}
+.cap{text-transform:none}
+.panel{border-radius:0;background:#0d0d0e}
+.callout{border-left-width:.5mm}
+.part-title{font-family:Arial,Helvetica,sans-serif;font-weight:700;text-transform:none;letter-spacing:-.025em}
 </style>
 </head><body>
 <section class="page cover" id="cover">
@@ -171,7 +183,7 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
     <div class="panel" style="margin-bottom:5mm">
       <span class="tag">Owner / investor</span>
       <p style="margin-top:1mm">What Rusty is, why the architecture is shaped this way, what has changed, and what still stands between this build and a release.</p>
-      <p class="note"><a href="#ch-one-page">01 · Rusty in one page</a> · <a href="#ch-what-changed">02 · What changed</a> · <a href="#ch-numbers">03 · The code in numbers</a> · <a href="#ch-road">29 · The road to launch</a> · <a href="#ch-limits">28 · What still blocks a release</a></p>
+      <p class="note"><a href="#ch-one-page">01 · Rusty in one page</a> · <a href="#ch-what-changed">02 · What changed</a> · <a href="#ch-numbers">03 · How the project is tested</a> · <a href="#ch-road">29 · The road to launch</a> · <a href="#ch-limits">28 · What still blocks a release</a></p>
     </div>
     <div class="panel" style="margin-bottom:5mm">
       <span class="tag">Player / tester</span>
@@ -194,7 +206,7 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
     </div>
     <div class="panel">
       <span class="tag">What “measured” means here</span>
-      <p style="margin-top:1mm">Line counts are physical Rust lines at <code>5f67737</code>. Test counts are a fresh <code>cargo test --workspace</code> run on that commit. Benchmarks are the named stress harness, not a promise for every project.</p>
+      <p style="margin-top:1mm">Test counts are a fresh <code>cargo test --workspace</code> run on that commit. Benchmarks are the named stress harness, not a promise for every project.</p>
       <p style="margin-bottom:0">Screenshots are the compiled app at this revision. Nothing is a mock-up, and no audio claim is made from a screenshot.</p>
     </div>
     <div class="callout">A merged change is not a closed acceptance gate. The book marks both states.</div>
@@ -203,7 +215,7 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
 <div class="src">Sources: fresh workspace run and app captures, 3 Dec 2026</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>02</b></div></section><section class="page" id="contents"><div class="kicker">00 · Reading map</div><h1>Contents.</h1>
 <div class="cols c2" style="gap:14mm">
   <div>
-<div class="unit" style="margin:2mm 0 1mm">Part I · The machine</div><div class="row"><span class="no">01</span><a class="t" href="#ch-one-page">Rusty in one page</a><span class="pg">6</span></div><div class="row"><span class="no">02</span><a class="t" href="#ch-what-changed">What changed since edition 01</a><span class="pg">7</span></div><div class="row"><span class="no">03</span><a class="t" href="#ch-numbers">The code in numbers</a><span class="pg">8</span></div><div class="row"><span class="no">04</span><a class="t" href="#ch-layers">Five layers, one contract</a><span class="pg">9</span></div><div class="row"><span class="no">05</span><a class="t" href="#ch-crates">Crate boundaries</a><span class="pg">10</span></div><div class="row"><span class="no">06</span><a class="t" href="#ch-threads">Threads and ownership</a><span class="pg">11</span></div><div class="row"><span class="no">07</span><a class="t" href="#ch-rt">The real-time rule</a><span class="pg">12</span></div><div class="row"><span class="no">08</span><a class="t" href="#ch-graph">Inside the audio graph</a><span class="pg">13</span></div><div class="row"><span class="no">09</span><a class="t" href="#ch-blocks">Blocks, levels, many cores</a><span class="pg">14</span></div><div class="row"><span class="no">10</span><a class="t" href="#ch-clocks">Two clocks</a><span class="pg">15</span></div><div class="row"><span class="no">11</span><a class="t" href="#ch-knob">How a knob turn reaches the speaker</a><span class="pg">16</span></div><div class="row"><span class="no">12</span><a class="t" href="#ch-live-edits">Live edits and state keys</a><span class="pg">17</span></div>
+<div class="unit" style="margin:2mm 0 1mm">Part I · The machine</div><div class="row"><span class="no">01</span><a class="t" href="#ch-one-page">Rusty in one page</a><span class="pg">6</span></div><div class="row"><span class="no">02</span><a class="t" href="#ch-what-changed">What changed since edition 01</a><span class="pg">7</span></div><div class="row"><span class="no">03</span><a class="t" href="#ch-numbers">How the project is tested</a><span class="pg">8</span></div><div class="row"><span class="no">04</span><a class="t" href="#ch-layers">Five layers, one contract</a><span class="pg">9</span></div><div class="row"><span class="no">05</span><a class="t" href="#ch-crates">Crate boundaries</a><span class="pg">10</span></div><div class="row"><span class="no">06</span><a class="t" href="#ch-threads">Threads and ownership</a><span class="pg">11</span></div><div class="row"><span class="no">07</span><a class="t" href="#ch-rt">The real-time rule</a><span class="pg">12</span></div><div class="row"><span class="no">08</span><a class="t" href="#ch-graph">Inside the audio graph</a><span class="pg">13</span></div><div class="row"><span class="no">09</span><a class="t" href="#ch-blocks">Blocks, levels, many cores</a><span class="pg">14</span></div><div class="row"><span class="no">10</span><a class="t" href="#ch-clocks">Two clocks</a><span class="pg">15</span></div><div class="row"><span class="no">11</span><a class="t" href="#ch-knob">How a knob turn reaches the speaker</a><span class="pg">16</span></div><div class="row"><span class="no">12</span><a class="t" href="#ch-live-edits">Live edits and state keys</a><span class="pg">17</span></div>
   </div>
   <div>
 <div class="unit" style="margin:2mm 0 1mm">Part II · The instrument</div><div class="row"><span class="no">13</span><a class="t" href="#ch-arrangement">Arrangement and Session</a><span class="pg">19</span></div><div class="row"><span class="no">14</span><a class="t" href="#ch-durability">Project durability and undo</a><span class="pg">20</span></div><div class="row"><span class="no">15</span><a class="t" href="#ch-plugins">Plug-ins: the process boundary</a><span class="pg">21</span></div><div class="row"><span class="no">16</span><a class="t" href="#ch-plugin-params">Plug-in parameters and automation</a><span class="pg">22</span></div><div class="row"><span class="no">17</span><a class="t" href="#ch-sends">Sends, returns and the master</a><span class="pg">23</span></div><div class="row"><span class="no">18</span><a class="t" href="#ch-clip-tools">Audio clip tools</a><span class="pg">24</span></div><div class="row"><span class="no">19</span><a class="t" href="#ch-recording">Recording and monitoring</a><span class="pg">25</span></div><div class="row"><span class="no">20</span><a class="t" href="#ch-instruments">The instruments</a><span class="pg">26</span></div><div class="row"><span class="no">21</span><a class="t" href="#ch-effects">The effects</a><span class="pg">27</span></div><div class="row"><span class="no">22</span><a class="t" href="#ch-library">The factory library</a><span class="pg">28</span></div><div class="row"><span class="no">23</span><a class="t" href="#ch-export">Export and bounce</a><span class="pg">29</span></div><div class="row"><span class="no">24</span><a class="t" href="#ch-linux">Linux audio and device health</a><span class="pg">30</span></div><div class="row"><span class="no">25</span><a class="t" href="#ch-memory">Memory, streaming and scale</a><span class="pg">31</span></div>
@@ -264,10 +276,10 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
   <div class="part-title">The machine<span style="color:var(--ember)">.</span></div>
   <p class="part-lede">Five layers, four crates, one rule: the code that makes sound never waits for the code that draws the interface.</p>
 </div>
-<div class="part-toc"><div class="row"><span class="no">01</span><a class="t" href="#ch-one-page">Rusty in one page</a><span class="pg">6</span></div><div class="row"><span class="no">02</span><a class="t" href="#ch-what-changed">What changed since edition 01</a><span class="pg">7</span></div><div class="row"><span class="no">03</span><a class="t" href="#ch-numbers">The code in numbers</a><span class="pg">8</span></div><div class="row"><span class="no">04</span><a class="t" href="#ch-layers">Five layers, one contract</a><span class="pg">9</span></div><div class="row"><span class="no">05</span><a class="t" href="#ch-crates">Crate boundaries</a><span class="pg">10</span></div><div class="row"><span class="no">06</span><a class="t" href="#ch-threads">Threads and ownership</a><span class="pg">11</span></div><div class="row"><span class="no">07</span><a class="t" href="#ch-rt">The real-time rule</a><span class="pg">12</span></div><div class="row"><span class="no">08</span><a class="t" href="#ch-graph">Inside the audio graph</a><span class="pg">13</span></div><div class="row"><span class="no">09</span><a class="t" href="#ch-blocks">Blocks, levels, many cores</a><span class="pg">14</span></div><div class="row"><span class="no">10</span><a class="t" href="#ch-clocks">Two clocks</a><span class="pg">15</span></div><div class="row"><span class="no">11</span><a class="t" href="#ch-knob">How a knob turn reaches the speaker</a><span class="pg">16</span></div><div class="row"><span class="no">12</span><a class="t" href="#ch-live-edits">Live edits and state keys</a><span class="pg">17</span></div></div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>05</b></div></section><section class="page" id="ch-one-page"><div class="kicker">01 · On main</div><h1>Rusty in one page.</h1>
+<div class="part-toc"><div class="row"><span class="no">01</span><a class="t" href="#ch-one-page">Rusty in one page</a><span class="pg">6</span></div><div class="row"><span class="no">02</span><a class="t" href="#ch-what-changed">What changed since edition 01</a><span class="pg">7</span></div><div class="row"><span class="no">03</span><a class="t" href="#ch-numbers">How the project is tested</a><span class="pg">8</span></div><div class="row"><span class="no">04</span><a class="t" href="#ch-layers">Five layers, one contract</a><span class="pg">9</span></div><div class="row"><span class="no">05</span><a class="t" href="#ch-crates">Crate boundaries</a><span class="pg">10</span></div><div class="row"><span class="no">06</span><a class="t" href="#ch-threads">Threads and ownership</a><span class="pg">11</span></div><div class="row"><span class="no">07</span><a class="t" href="#ch-rt">The real-time rule</a><span class="pg">12</span></div><div class="row"><span class="no">08</span><a class="t" href="#ch-graph">Inside the audio graph</a><span class="pg">13</span></div><div class="row"><span class="no">09</span><a class="t" href="#ch-blocks">Blocks, levels, many cores</a><span class="pg">14</span></div><div class="row"><span class="no">10</span><a class="t" href="#ch-clocks">Two clocks</a><span class="pg">15</span></div><div class="row"><span class="no">11</span><a class="t" href="#ch-knob">How a knob turn reaches the speaker</a><span class="pg">16</span></div><div class="row"><span class="no">12</span><a class="t" href="#ch-live-edits">Live edits and state keys</a><span class="pg">17</span></div></div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>05</b></div></section><section class="page" id="ch-one-page"><div class="kicker">01 · On main</div><h1>Rusty in one page.</h1>
 <p class="lede">A native Linux workstation: record, arrange, sequence, mix and export. Written in Rust, drawn with egui, driving ALSA, PulseAudio or JACK. GPL-3.0-or-later.</p>
 <div class="statrow">
-  <div class="stat"><div class="n">80,659</div><div class="l">physical Rust lines · 4 crates</div></div>
+  <div class="stat"><div class="n">4</div><div class="l">product crates</div></div>
   <div class="stat"><div class="n e">668</div><div class="l">tests passing · 0 failing · 16 ignored</div></div>
   <div class="stat"><div class="n">10</div><div class="l">native effects · 10 instruments</div></div>
   <div class="stat"><div class="n">2.67</div><div class="l">ms in a 128-frame callback at 48 kHz</div></div>
@@ -285,7 +297,7 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
   <div class="panel"><h2>Planned</h2><p>Warp and time-stretch, recording completion, stems and bounce, native PipeWire, disk streaming, accessibility, packaging and the final QA gate.</p></div>
 </div>
 <div class="src">Sources: Cargo.toml, crates/*; fresh cargo test --workspace; docs/FEATURE_MATRIX.md</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>06</b></div></section><section class="page" id="ch-what-changed"><div class="kicker">02 · Edition 02</div><h1>What changed since edition 01.</h1>
-<p class="lede">Edition 01 described <span class="mono">main 3f9cbd8</span>: six crates, about 53,000 lines and roughly 375 tests. This edition is measured at <span class="mono">main 5f67737</span> on 2 December 2026.</p>
+<p class="lede">Edition 01 described <span class="mono">main 3f9cbd8</span>: six crates and roughly 375 tests. This edition is measured at <span class="mono">main 5f67737</span> on 2 December 2026.</p>
 <table>
 <tr><th style="width:20%">Area</th><th>What is different now</th><th style="width:14%">Where</th></tr>
 <tr><td><b>Timing</b></td><td>Arrangement notes, controllers and automation dispatch on the audio thread at their exact frame. The UI no longer supplies lookahead.</td><td><code>sequencer.rs</code></td></tr>
@@ -299,26 +311,9 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
 <tr><td><b>Durability</b></td><td>Schema v4, four migration steps, background save and rotating autosaves.</td><td><code>migrate.rs</code></td></tr>
 <tr><td><b>Interface</b></td><td>Settings window, stereo master meter and scope, GRID/SNAP, split time signature, TAP, CHANNEL tab, Plug-ins menu, Library left/right and non-destructive clip trim. The top-bar swing knob is gone.</td><td><code>studio_*.rs</code></td></tr>
 <tr><td><b>Repository</b></td><td><code>daw-parser</code> and <code>daw-host-client</code> removed. Four product crates and one test-fixture workspace member.</td><td><code>Cargo.toml</code></td></tr>
-<tr><td><b>Numbers</b></td><td>About 53k → 80,659 lines; about 375 → 668 tests; six → four product crates.</td><td>measured</td></tr>
+<tr><td><b>Numbers</b></td><td>About 375 → 668 tests; six → four product crates.</td><td>measured</td></tr>
 </table>
-<div class="src">Baseline 5f677372a706b51cc421e22d9d70f7328bbe54c0, 2 Dec 2026 · diff from 3f9cbd8</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>07</b></div></section><section class="page" id="ch-numbers"><div class="kicker">03 · Measured</div><h1>The code in numbers.</h1>
-<div class="figure">
-  <svg viewBox="0 0 1000 270" role="img" aria-label="Rust lines by crate: daw-core 8,815; daw-engine 29,857; daw-ui 38,517; daw-plugin-host 3,470.">
-    <g font-size="19" fill="var(--bone)">
-      <text x="0" y="30">daw-ui</text><text x="820" y="30" fill="var(--ember)" text-anchor="end">38,517</text>
-      <text x="0" y="100">daw-engine</text><text x="820" y="100" fill="var(--ember)" text-anchor="end">29,857</text>
-      <text x="0" y="170">daw-core</text><text x="820" y="170" fill="var(--ember)" text-anchor="end">8,815</text>
-      <text x="0" y="240">daw-plugin-host</text><text x="820" y="240" fill="var(--ember)" text-anchor="end">3,470</text>
-    </g>
-    <g>
-      <rect x="0" y="42" width="820" height="28" rx="2" fill="#141416"/><rect x="0" y="42" width="820" height="28" rx="2" fill="var(--ember)"/>
-      <rect x="0" y="112" width="820" height="28" rx="2" fill="#141416"/><rect x="0" y="112" width="635" height="28" rx="2" fill="var(--emberhi)"/>
-      <rect x="0" y="182" width="820" height="28" rx="2" fill="#141416"/><rect x="0" y="182" width="188" height="28" rx="2" fill="#c94816"/>
-      <rect x="0" y="252" width="820" height="28" rx="2" fill="#141416"/><rect x="0" y="252" width="74" height="28" rx="2" fill="#8f3210"/>
-    </g>
-  </svg>
-  <div class="cap">Physical lines · 140 Rust files · total <b>80,659</b></div>
-</div>
+<div class="src">Baseline 5f677372a706b51cc421e22d9d70f7328bbe54c0, 2 Dec 2026 · diff from 3f9cbd8</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>07</b></div></section><section class="page" id="ch-numbers"><div class="kicker">03 · Measured</div><h1>How the project is tested.</h1><p class="lede">The 3 December baseline was checked with workspace tests and release-mode real-time allocation guards. These numbers describe that revision, not the current release or its hardware acceptance.</p>
 <div class="split" style="margin-top:4mm">
   <div class="figure tight">
     <svg viewBox="0 0 1000 240" role="img" aria-label="Passing tests by crate: daw-core 105; daw-engine 261; daw-plugin-host 8; daw-ui 294.">
@@ -343,10 +338,10 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
       <div class="stat"><div class="n" style="font-size:26pt">16</div><div class="l">ignored</div></div>
       <div class="stat"><div class="n" style="font-size:26pt">37</div><div class="l">release RT</div></div>
     </div>
-    <div class="panel"><p><b>Reading the totals:</b> the fixture crate is a workspace member, not a fifth product component. The engine count includes 37 release-mode allocation guards. The 16 ignored cases are conditional hardware, plug-in, stress and fixture-regeneration runs.</p><p class="note" style="margin-top:2mm">Fresh <code>cargo test --workspace --locked</code> on 5f67737, 3 December 2026. Line count is context, not an argument.</p></div>
+    <div class="panel"><p><b>Reading the totals:</b> the fixture crate is a workspace member, not a fifth product component. The engine count includes 37 release-mode allocation guards. The 16 ignored cases are conditional hardware, plug-in, stress and fixture-regeneration runs.</p><p class="note" style="margin-top:2mm">Fresh <code>cargo test --workspace --locked</code> on 5f67737, 3 December 2026.</p></div>
   </div>
 </div>
-<div class="src">Measured with find crates -name '*.rs' and cargo test --workspace, 3 Dec 2026</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>08</b></div></section><section class="page" id="ch-layers"><div class="kicker">04 · On main</div><h1>Five layers, one contract.</h1>
+<div class="src">Measured with cargo test --workspace, 3 Dec 2026</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>08</b></div></section><section class="page" id="ch-layers"><div class="kicker">04 · On main</div><h1>Five layers, one contract.</h1>
 <p class="lede">The UI can be busy, blocked or slow. The audio callback cannot wait for it. Everything below is arranged around that one boundary.</p>
 <div class="figure">
 <svg viewBox="0 0 1000 300" role="img" aria-label="Five layers: interface, project model, graph compiler, render engine and device, with a separate plug-in host process.">
@@ -385,31 +380,31 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
 <p class="lede">Four product crates, each with one job. The in-tree CLAP fixture is a fifth workspace member for tests, not a fifth product component.</p>
 <div class="cols c2">
   <div class="panel">
-    <span class="tag">daw-core · 8,815 lines</span>
+    <span class="tag">daw-core</span>
     <h2 style="margin-top:2mm">The song as data</h2>
     <p>Project model, 960 PPQ musical time, Session limits, scales, groove, automation targets, migrations and stable parameter identities. It does not draw widgets or open a sound device.</p>
     <p class="note">model.rs · time.rs · session.rs · migrate.rs · params.rs · snapshot.rs · groove.rs · drum_rack.rs</p>
   </div>
   <div class="panel">
-    <span class="tag">daw-engine · 29,857 lines</span>
+    <span class="tag">daw-engine</span>
     <h2 style="margin-top:2mm">The real-time machine</h2>
     <p>Graph, schedule, CPU rendering, worker pool, effects, native devices, plug-in bridge, offline export, health and allocation guards.</p>
     <p class="note">graph.rs · engine.rs · sequencer.rs · parallel.rs · params.rs · beat_effects.rs · drum_rack.rs · sampler.rs · health.rs</p>
   </div>
   <div class="panel">
-    <span class="tag">daw-ui · 38,517 lines</span>
+    <span class="tag">daw-ui</span>
     <h2 style="margin-top:2mm">The workstation</h2>
     <p>egui application, Arrangement, Session, piano roll, step sequencer, CHANNEL and Mixer, persistence and graph assembly.</p>
     <p class="note">studio.rs · studio_views.rs · studio_settings.rs · studio_steps.rs · studio_live_params.rs · studio_session.rs · ember_grid.rs</p>
   </div>
   <div class="panel">
-    <span class="tag">daw-plugin-host · 3,470 lines</span>
+    <span class="tag">daw-plugin-host</span>
     <h2 style="margin-top:2mm">The process boundary</h2>
     <p>Separate executable for scanning, live CLAP/VST3 DSP, parameters and offline rendering. A worker fault must not become an unbounded wait in the callback.</p>
     <p class="note">main.rs · clap bridge · VST3 bridge · scan · offline render · stream_params tests</p>
   </div>
 </div>
-<div class="callout">80,659 physical lines across 140 Rust files. Line count is context, not an argument.</div>
+
 
 <div class="figure" style="margin-top:3mm">
   <svg viewBox="0 0 1000 120" role="img" aria-label="Dependency direction: daw-core is used by daw-engine and daw-ui; daw-ui drives daw-plugin-host.">
@@ -1464,7 +1459,7 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
   <div>
     <table>
       <tr><th>Chapter</th><th>Source</th></tr>
-      <tr><td>01–03</td><td><code>Cargo.toml</code>; per-crate line count; <code>cargo test --workspace</code></td></tr>
+      <tr><td>01–03</td><td><code>Cargo.toml</code>; <code>cargo test --workspace</code></td></tr>
       <tr><td>04–06</td><td><code>docs/ARCHITECTURE.md</code>; <code>studio.rs</code>; <code>engine.rs</code></td></tr>
       <tr><td>07</td><td><code>rt_no_alloc.rs</code>; <code>docs/AUDIO_ENGINE.md</code></td></tr>
       <tr><td>08–10</td><td><code>graph.rs</code>; <code>parallel.rs</code>; <code>sequencer.rs</code>; <code>live_midi.rs</code></td></tr>
@@ -1479,7 +1474,7 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
     </table>
   </div>
   <div>
-    <div class="panel" style="margin-bottom:4mm"><h2>Fresh measurements</h2><p><b>Lines:</b> 8,815 + 29,857 + 38,517 + 3,470 = 80,659 across 140 files. <b>Tests:</b> 105 + 261 + 8 + 294 = 668 passed, 16 ignored. <b>RT:</b> 37 release cases. All on 3 December 2026 with Rust 1.97.0.</p></div>
+    <div class="panel" style="margin-bottom:4mm"><h2>Fresh measurements</h2><p><b>Tests:</b> 105 + 261 + 8 + 294 = 668 passed, 16 ignored. <b>RT:</b> 37 release cases. All on 3 December 2026 with Rust 1.97.0.</p></div>
     <div class="panel" style="margin-bottom:4mm"><h2>Unverified in this pass</h2><p>No acoustic listening, hardware loopback, long soak or packaged artifact was available. Plugin compatibility beyond named fixtures is not claimed. The 01a layout branch and 22a preview branch are open, not part of this baseline.</p></div>
     <div class="panel"><h2>Corrections</h2><p>Edition 01 said the whole graph was rebuilt and crossfaded on every live edit, and that the sequencer queued notes 2 s ahead on the UI thread. Both are wrong at this baseline; chapters 08–12 describe the current audio-side sequencer and state-preserving swaps.</p></div>
   </div>
