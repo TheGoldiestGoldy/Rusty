@@ -301,6 +301,8 @@ fn main() -> ExitCode {
                     rate,
                     clap_stream::parse_state_path(args.get(5).map(|path| path.as_os_str())).as_deref(),
                 )),
+        Some(mode @ ("stream-vst3-shm-effect" | "stream-vst3-shm-instrument")) if (4..=6).contains(&args.len()) =>
+            args[3].to_str().and_then(|s| s.parse::<u32>().ok()).ok_or_else(|| "Invalid shared VST3 rate".to_string()).and_then(|rate| vst3_stream::run_shared(Path::new(&args[2]), rate, clap_stream::parse_state_path(args.get(4).map(|p| p.as_os_str())).as_deref(), args.get(5).and_then(|s| s.to_str()).filter(|s| !s.is_empty()), mode == "stream-vst3-shm-instrument")),
         Some("stream-vst3-instrument") if (4..=6).contains(&args.len()) =>
             args[3].to_str().and_then(|raw| raw.parse::<u32>().ok())
                 .ok_or_else(|| "Invalid live VST3 instrument rate".to_string())

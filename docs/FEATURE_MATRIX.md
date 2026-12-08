@@ -127,3 +127,9 @@ Round 2 verification: `cargo test --workspace` 43 passed; strict Clippy, format,
 ## Relevant source files
 - New: `crates/daw-ui/src/studio_browser.rs`, `studio_piano.rs`, `studio_session.rs`
 - Modified: `crates/daw-ui/src/studio.rs`, `studio_views.rs`, `crates/daw-engine/src/graph.rs`
+
+
+Manual 130: normal live CLAP/VST3 effects and instruments select the validated
+version-2 shared-memory ring, with pipe fallback and separate control messages.
+Offline export keeps the bounded pipe path. Fixed bridge delay remains 512
+frames; manual 140 owns delay/capacity qualification. See `docs/AUDIO_ENGINE.md`.

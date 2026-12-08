@@ -462,9 +462,9 @@ fn prepare_live_plugin(
     if offline {
         effect.enable_offline_wait();
     }
-    // Live CLAP uses shared slots when available. Control payloads, VST3
-    // audio and offline audio use the paired worker's pipes.
-    let shm_host = if is_clap && !offline {
+    // Live CLAP and VST3 use shared slots when available. Control payloads
+    // and offline audio use the paired worker's pipes.
+    let shm_host = if !offline {
         daw_engine::live_shm::HostShm::create(rate).map(|(shm, _)| shm)
     } else {
         None
@@ -483,10 +483,11 @@ fn prepare_live_plugin(
             let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
             if is_vst3 {
                 command
-                    .arg(if instrument {
-                        "stream-vst3-instrument"
-                    } else {
-                        "stream-vst3-effect"
+                    .arg(match (shm.is_some(), instrument) {
+                        (true, true) => "stream-vst3-shm-instrument",
+                        (true, false) => "stream-vst3-shm-effect",
+                        (false, true) => "stream-vst3-instrument",
+                        (false, false) => "stream-vst3-effect",
                     })
                     .arg(&path)
                     .arg(rate.to_string());
@@ -939,6 +940,51 @@ mod live_clap_tests {
         runtime.bridge.join().unwrap();
         assert_eq!(missed.load(Ordering::Relaxed), 0);
         assert!(peak > 0.001, "real offline plug-in returned peak {peak}");
+    }
+
+    #[test]
+    #[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
+    fn shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback() {
+        super::plugin_param_tests::with_fixture(|clap| {
+            for bundle in [clap, PathBuf::from(std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle"))] {
+                let mut insert = super::plugin_param_tests::fixture_insert(bundle.clone());
+                if bundle.extension().is_some_and(|s| s == "vst3") { insert.class_id.clear(); }
+                let (mut effect, _, runtime) = prepare_live_plugin(&insert, 48_000, false, false).unwrap();
+                let pid = runtime.pid.load(Ordering::Relaxed);
+                assert_ne!(pid, 0);
+                assert!(fs::read_to_string(format!("/proc/{pid}/maps")).unwrap().contains("memfd:rusty-live-shm"));
+                let mut worst = Duration::ZERO;
+                let render = |effect: &mut LivePluginEffect, worst: &mut Duration| {
+                    let start = std::time::Instant::now();
+                    let mut last = StereoFrame::ZERO;
+                    for _ in 0..128 { last = effect.process(StereoFrame { left: 0.25, right: 0.25 }); }
+                    *worst = (*worst).max(start.elapsed());
+                    last
+                };
+                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                // SAFETY: this test signals only the child PID it just created.
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
+                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                // SAFETY: resume the same owned child before testing process death.
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGCONT) }, 0);
+                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                // SAFETY: terminate only the isolated child of this test.
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+                for block in 0..20 {
+                    let last = render(&mut effect, &mut worst);
+                    if block > 8 { assert_eq!(last.left, 0.25, "dead effect uses latency-matched dry input"); }
+                    std::thread::sleep(Duration::from_micros(2667));
+                }
+                assert!(runtime.missed_blocks.load(Ordering::Relaxed) > 0);
+                assert!(worst < Duration::from_millis(10), "callback waited for worker: {worst:?}");
+                drop(effect);
+                let join_start = std::time::Instant::now();
+                runtime.bridge.join().unwrap();
+                assert!(join_start.elapsed() < Duration::from_secs(2));
+                eprintln!("normal shared entry {bundle:?}: PID {pid}, worst 128-frame callback {worst:?}, worker reaped");
+                assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
+            }
+        });
     }
 
     #[test]

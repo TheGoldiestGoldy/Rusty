@@ -19,10 +19,12 @@ use vst3_host::plugin::{
 };
 
 use crate::worker_link::{AudioLink, MainJob};
+use daw_engine::live_shm::*;
 use daw_engine::plugin_editor::{
     EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, encode_notices,
 };
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
@@ -202,7 +204,7 @@ pub fn run(
     state_path: Option<&Path>,
     class_id: Option<&str>,
 ) -> Result<(), String> {
-    run_stream(plugin_path, rate, state_path, class_id, false)
+    run_stream(plugin_path, rate, state_path, class_id, false, None)
 }
 
 /// Isolated VST3 MIDI instrument with a fixed 128-frame note/audio IPC protocol.
@@ -214,7 +216,20 @@ pub fn run_instrument(
     state_path: Option<&Path>,
     class_id: Option<&str>,
 ) -> Result<(), String> {
-    run_stream(plugin_path, rate, state_path, class_id, true)
+    run_stream(plugin_path, rate, state_path, class_id, true, None)
+}
+
+pub fn run_shared(
+    path: &Path,
+    rate: u32,
+    state: Option<&Path>,
+    class: Option<&str>,
+    instrument: bool,
+) -> Result<(), String> {
+    // SAFETY: the explicit shared CLI mode inherits the parent's ring/event fds.
+    let shm =
+        unsafe { ChildShm::attach(rate) }.ok_or("Invalid VST3 shared-memory descriptors/header")?;
+    run_stream(path, rate, state, class, instrument, Some(shm))
 }
 
 fn run_stream(
@@ -223,6 +238,7 @@ fn run_stream(
     state_path: Option<&Path>,
     class_id: Option<&str>,
     instrument: bool,
+    shm: Option<ChildShm>,
 ) -> Result<(), String> {
     if !(8_000..=192_000).contains(&rate) {
         return Err(format!("Unsupported VST3 sample rate: {rate}"));
@@ -275,8 +291,8 @@ fn run_stream(
                                 &mut restart,
                                 &mut link,
                                 params,
-                                rate,
-                                instrument,
+                                (rate, instrument),
+                                shm,
                             )
                         }));
                         done.store(true, Ordering::Release);
@@ -361,14 +377,19 @@ impl RestartAudio<'_> {
 }
 
 fn audio_loop(
-    mut input: impl Read,
+    mut input: impl Read + AsFd,
     mut output: impl Write,
     restart: &mut RestartAudio<'_>,
     link: &mut AudioLink,
     mut params: Vst3Params,
-    rate: u32,
-    instrument: bool,
+    format: (u32, bool),
+    mut shm: Option<ChildShm>,
 ) -> Result<(), String> {
+    let (rate, instrument) = format;
+    let _ = daw_engine::realtime::request_realtime_for_tid(
+        daw_engine::realtime::current_kernel_tid(),
+        daw_engine::realtime::DEFAULT_RT_PRIORITY,
+    );
     let mut buffers = AudioBuffers::new(if instrument { 0 } else { 2 }, 2, BLOCK, f64::from(rate));
     let mut audio = [0u8; BYTES];
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
@@ -376,25 +397,81 @@ fn audio_loop(
     let mut sustained = [false; 16];
     let mut reply = Vec::with_capacity(BYTES + 64);
     loop {
-        let mut opcode = [0u8; 1];
-        if !read_block(&mut input, &mut opcode, "opcode")? {
-            break;
-        }
-        let opcode = opcode[0];
-        let control = opcode & OPCODE_CONTROL != 0;
-        let mut transport = None;
-        if !control {
-            transport = Some(PluginTransport::read_from(&mut input)?);
-            if !read_block(&mut input, &mut audio, "audio")? {
+        let shared_mode = shm.is_some();
+        let mut shared_job = None;
+        let (opcode, transport) = if let Some(ring) = shm.as_mut() {
+            match ring.wait_ready_with_control(input.as_fd()) {
+                ChildWake::Closed => break,
+                ChildWake::Control => {
+                    let mut opcode = [0];
+                    if !read_block(&mut input, &mut opcode, "control opcode")? {
+                        break;
+                    }
+                    if opcode[0] & OPCODE_CONTROL == 0 {
+                        return Err("Audio packet on shared control pipe".into());
+                    }
+                    (opcode[0], None)
+                }
+                ChildWake::Audio => {
+                    let Some(seq) = ring.newest_ready() else {
+                        continue;
+                    };
+                    ring.resolve_skipped_before(seq);
+                    let Some(job) = ring.begin(seq) else {
+                        continue;
+                    };
+                    let Some(transport) = job.transport() else {
+                        continue;
+                    };
+                    let flags = job.input_flags();
+                    for (i, frame) in job.input_frames().iter().enumerate() {
+                        audio[i * 8..i * 8 + 4].copy_from_slice(&frame.left.to_le_bytes());
+                        audio[i * 8 + 4..i * 8 + 8].copy_from_slice(&frame.right.to_le_bytes());
+                    }
+                    notes = job.midi_packet();
+                    let packet = job.param_packet();
+                    params.events.clear();
+                    for chunk in packet[1..]
+                        .chunks_exact(daw_engine::plugin_params::LIVE_PARAM_EVENT_BYTES)
+                        .take(usize::from(packet[0]))
+                    {
+                        params.events.push(LiveParamEvent::from_wire(
+                            chunk.try_into().expect("fixed parameter record"),
+                        )?);
+                    }
+                    shared_job = Some(job);
+                    (
+                        (if flags & FLAG_WANT_STATE != 0 { 1 } else { 0 })
+                            | (if flags & FLAG_WANT_REFRESH != 0 {
+                                OPCODE_REFRESH
+                            } else {
+                                0
+                            }),
+                        Some(transport),
+                    )
+                }
+            }
+        } else {
+            let mut opcode = [0u8; 1];
+            if !read_block(&mut input, &mut opcode, "opcode")? {
                 break;
             }
-            if instrument {
-                input
-                    .read_exact(&mut notes)
-                    .map_err(|e| format!("Truncated VST3 instrument MIDI: {e}"))?;
-            }
-            crate::stream_params::read_events(opcode, &mut input, &mut params.events)?;
-        }
+            let transport = if opcode[0] & OPCODE_CONTROL == 0 {
+                let transport = PluginTransport::read_from(&mut input)?;
+                if !read_block(&mut input, &mut audio, "audio")? {
+                    break;
+                }
+                if instrument {
+                    input.read_exact(&mut notes).map_err(|e| e.to_string())?;
+                }
+                crate::stream_params::read_events(opcode[0], &mut input, &mut params.events)?;
+                Some(transport)
+            } else {
+                None
+            };
+            (opcode[0], transport)
+        };
+        let control = opcode & OPCODE_CONTROL != 0;
         let command = if opcode & OPCODE_COMMAND != 0 {
             Some(EditorCommand::read(&mut input)?)
         } else {
@@ -482,31 +559,72 @@ fn audio_loop(
         params.request_report(link);
         reply.clear();
         reply.push(0);
-        if !control {
+        if let Some(mut job) = shared_job.take() {
+            let mut frames = [daw_engine::graph::StereoFrame::ZERO; BLOCK];
+            for (i, frame) in frames.iter_mut().enumerate() {
+                frame.left = f32::from_le_bytes(audio[i * 8..i * 8 + 4].try_into().unwrap());
+                frame.right = f32::from_le_bytes(audio[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+            }
+            job.output(&frames);
+            let mut flags = 0;
+            if timing.is_some() {
+                flags |= PluginTiming::SHM_FLAG;
+            }
+            if collected.state.is_some() {
+                flags |= FLAG_STATE_REPLY;
+            }
+            if !collected.report.is_empty() {
+                flags |= FLAG_PARAMS_REPORT;
+            }
+            if !collected.notices.is_empty() {
+                flags |= FLAG_EDITOR_NOTICES;
+            }
+            if !job.finish(flags) {
+                break;
+            }
+            reply.clear();
+        } else if !control {
             reply.extend_from_slice(&audio);
         }
+        let shared_audio = shared_mode && !control;
         if let Some(timing) = timing {
             status |= PluginTiming::STATUS;
             reply.extend_from_slice(&timing.encode());
         }
+        let report = crate::stream_params::report_bytes(&collected.report);
+        if report.is_some() {
+            status |= crate::stream_params::STATUS;
+        }
+        if shared_audio && let Some(report) = &report {
+            reply.extend_from_slice(report);
+        }
         match collected.state {
             Some(Ok(state)) if state.len() <= daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES => {
                 status |= STATE_SAVED;
+                if shared_audio {
+                    reply.push(STATE_SAVED_MARKER);
+                }
                 reply.extend_from_slice(&(state.len() as u32).to_le_bytes());
                 reply.extend_from_slice(&state);
             }
-            Some(_) => status |= STATE_FAILED,
+            Some(_) => {
+                status |= STATE_FAILED;
+                if shared_audio {
+                    reply.push(STATE_FAILED_MARKER);
+                }
+            }
             None => {}
         }
-        if let Some(report) = crate::stream_params::report_bytes(&collected.report) {
-            status |= crate::stream_params::STATUS;
-            reply.extend_from_slice(&report);
+        if !shared_audio && let Some(report) = &report {
+            reply.extend_from_slice(report);
         }
         if !collected.notices.is_empty() {
             status |= STATUS_NOTICES;
             encode_notices(&collected.notices, &mut reply);
         }
-        reply[0] = status;
+        if !shared_audio {
+            reply[0] = status;
+        }
         output
             .write_all(&reply)
             .map_err(|e| format!("Write live VST3 reply: {e}"))?;

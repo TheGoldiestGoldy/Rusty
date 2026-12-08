@@ -619,9 +619,7 @@ mod plugin_param_tests {
     /// compiled graph into a live engine, so the running effect is adopted
     /// the way playback does it. The child's process id is the proof — a
     /// respawn gets a new one.
-    #[test]
-    fn twenty_structural_edits_keep_the_running_worker_and_its_pid() {
-        with_fixture(|clap| {
+    fn assert_twenty_edits_retain_worker(insert: ClapLiveInsert) {
             let mut studio = Studio::with_sample_rate(48_000);
             studio.view = View::Arrangement;
             studio.project = Project::new("worker adoption", Tempo::default());
@@ -630,7 +628,7 @@ mod plugin_param_tests {
                 .project
                 .tracks
                 .push(Track::new(1, "Limited", TrackKind::Audio));
-            studio.project.tracks[0].live_inserts = vec![fixture_insert(clap)];
+            studio.project.tracks[0].live_inserts = vec![insert];
             let first = studio
                 .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
                 .unwrap();
@@ -650,6 +648,8 @@ mod plugin_param_tests {
             controller.immediate(EngineCommand::Play).unwrap();
             let first_pid = pid(&studio);
             assert_ne!(first_pid, 0, "the worker reported its child process");
+            let maps = fs::read_to_string(format!("/proc/{first_pid}/maps")).unwrap();
+            assert!(maps.contains("memfd:rusty-live-shm"), "normal entry must select shared memory");
             let mut revision = 0_u64;
             for edit in 0..20 {
                 match edit % 3 {
@@ -686,7 +686,24 @@ mod plugin_param_tests {
                     first_pid,
                     "structural edit {edit} respawned the worker"
                 );
+                // SAFETY: signal zero only checks the child created by this test.
+                assert_eq!(unsafe { libc::kill(first_pid as i32, 0) }, 0);
+                eprintln!("edit {edit}: shared worker PID {first_pid} retained");
             }
+    }
+
+    #[test]
+    fn twenty_structural_edits_keep_the_running_worker_and_its_pid() {
+        with_fixture(|clap| assert_twenty_edits_retain_worker(fixture_insert(clap)));
+    }
+
+    #[test]
+    #[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
+    fn vst3_twenty_structural_edits_retain_the_real_pid() {
+        with_fixture(|_| {
+            let mut insert = fixture_insert(PathBuf::from(std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle")));
+            insert.class_id.clear();
+            assert_twenty_edits_retain_worker(insert);
         });
     }
 
