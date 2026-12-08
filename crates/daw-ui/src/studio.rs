@@ -230,6 +230,8 @@ pub struct Studio {
     /// Open capture streams: every armed audio track, plus the selected one
     /// for its input meter. Each feeds that track's monitor ring.
     input_probes: HashMap<u64, InputProbe>,
+    session_input_channels: HashMap<u64, InputChannelMap>,
+    hardware_outputs: HardwareOutputRouting,
     fx_rebuild_pending: bool,
     /// The MASTER strip is selected (its chain shows in the CHANNEL tab).
     /// Holds the track selection at that moment: selecting any track
@@ -446,6 +448,9 @@ pub struct Studio {
     param_automated_only: bool,
     plugin_autoload: bool,
     plugin_autoload_tried: HashSet<(u64, usize)>,
+    /// Plug-in editor windows wanted open (studio_plugin_editors.rs); app
+    /// session only, never saved.
+    plugin_editors: HashMap<(u64, u64), EditorWish>,
     /// TAP key burst (studio_tap_tempo.rs).
     tap: TapTempo,
     dirty: bool,
@@ -735,6 +740,8 @@ impl Studio {
             capture_devices: None,
             capture_refresh: None,
             input_probes: HashMap::new(),
+            session_input_channels: HashMap::new(),
+            hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
             master_focus: None,
             live_routes: Vec::new(),
@@ -902,6 +909,7 @@ impl Studio {
             param_automated_only: false,
             plugin_autoload: false,
             plugin_autoload_tried: HashSet::new(),
+            plugin_editors: HashMap::new(),
             tap: TapTempo::default(),
             dirty: false,
         };
@@ -1473,6 +1481,7 @@ impl Studio {
             self.session_meters.clear();
         }
         let mut builder = GraphBuilder::new(self.sample_rate);
+        builder.plugin_transport(&self.project.tempo_map, self.project.time_signature);
         let bpm = self
             .project
             .tempo_map
@@ -2223,6 +2232,12 @@ impl Studio {
             rack_tempo,
         );
         builder.add_node(master);
+        let hardware_nodes = if enable_live {
+            self.hardware_outputs
+                .compile(&mut builder, &send_nodes, &return_nodes)
+        } else {
+            HashMap::new()
+        };
         // A soloed return (and no soloed track) cuts the channels' direct
         // path to the master; their sends keep feeding the return.
         let cut = self.project.direct_outputs_cut();
@@ -2240,8 +2255,9 @@ impl Studio {
                 }
             }
         }
-        for (from, to) in routes {
-            let direct = to == MASTER_ID
+        for (from, destination) in routes {
+            let to = hardware_nodes.get(&from).copied().unwrap_or(destination);
+            let direct = (to == MASTER_ID || to != destination)
                 && from != METRONOME_ID
                 && !return_nodes.iter().any(|&(_, node)| node == from);
             let gain = match &exported_nodes {
@@ -2598,9 +2614,12 @@ impl Studio {
             self.playing = false;
             self.start_playback_with_sources(false);
             self.view = visible;
-        } else if self.midi_connection.is_some() || self.any_audio_armed() {
-            // Stopped with a live input open: rebuild the monitor stream's
-            // graph so new tracks or effects are heard at once.
+        } else if self.midi_connection.is_some()
+            || self.any_audio_armed()
+            || !self.plugin_editors.is_empty()
+        {
+            // Stopped with an active monitor or editor: rebuild its graph so
+            // insert changes cannot leave windows attached to stale workers.
             self.park_driver();
             self.start_monitor_driver();
         }
@@ -3002,6 +3021,16 @@ impl Studio {
         missing: Vec<String>,
     ) {
         self.error = None;
+        // A parked graph can keep the old workers alive until the next start.
+        for runtime in self.live_plugin_runtimes.values() {
+            if matches!(
+                runtime.control.editor_state(),
+                EditorState::Opening | EditorState::Open
+            ) {
+                runtime.control.close_editor();
+            }
+        }
+        self.plugin_editors.clear();
         self.stop_playback();
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;
@@ -3016,6 +3045,8 @@ impl Studio {
         self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
+        self.session_input_channels.clear();
+        self.hardware_outputs = HardwareOutputRouting::default();
         self.folded_arrangement_groups.clear();
         self.instrument_tones.clear();
         self.clear_instrument_handles();
@@ -3658,6 +3689,7 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
 
+        self.sync_plugin_editors();
         self.begin_hover_help(ctx);
         self.studio_transport(ctx);
         self.footer(ctx);
@@ -3871,6 +3903,7 @@ include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
 include!("studio_plugin_params.rs");
+include!("studio_plugin_editors.rs");
 include!("studio_editing.rs");
 include!("studio_library_dnd.rs");
 include!("studio_sidechain.rs");
@@ -3880,6 +3913,7 @@ include!("studio_factory.rs");
 
 include!("studio_track_node_tests.rs");
 include!("studio_input_picker.rs");
+include!("studio_hardware_output.rs");
 include!("studio_plugins_menu.rs");
 include!("studio_channel.rs");
 include!("studio_stress_tests.rs");

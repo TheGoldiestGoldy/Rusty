@@ -1282,7 +1282,10 @@ impl Studio {
                     });
                     if track.kind == TrackKind::Audio {
                         // Small input drop-down right on the track (1.A).
-                        let view = TrackInputView::of(track);
+                        let mut view = TrackInputView::of(track);
+                        if let Some(&channels) = self.session_input_channels.get(&track.id) {
+                            view.channels = channels;
+                        }
                         let id = track.id;
                         let picked = ui.put(
                             Rect::from_min_size(

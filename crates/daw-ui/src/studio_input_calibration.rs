@@ -67,7 +67,7 @@ fn load_input_calibrations(dir: Option<&Path>) -> InputCalibrations {
 
 fn calibration_key(
     source: &CaptureSource,
-    channels: RecordInputChannels,
+    channels: InputChannelMap,
     driver: &AudioDriver,
     buffer_frames: u32,
 ) -> Option<String> {
@@ -87,7 +87,7 @@ fn calibration_key(
 
 fn calibration_key_for_output(
     source: &CaptureSource,
-    channels: RecordInputChannels,
+    channels: InputChannelMap,
     info: &daw_engine::DriverInfo,
     observed_buffer: u32,
     buffer_frames: u32,
@@ -123,7 +123,7 @@ fn calibration_key_for_output(
 
 fn input_route_key(
     input: &cpal::DeviceId,
-    channels: RecordInputChannels,
+    channels: InputChannelMap,
     output_id: &str,
     rate: u32,
     buffer: u32,
@@ -148,7 +148,7 @@ fn uses_default_audio_route(source: &CaptureSource, info: &daw_engine::DriverInf
 fn input_offset_for_output(
     settings: &AppSettings,
     source: &CaptureSource,
-    channels: RecordInputChannels,
+    channels: InputChannelMap,
     info: &daw_engine::DriverInfo,
     observed_buffer: u32,
     buffer_frames: u32,
@@ -267,7 +267,7 @@ fn measure_probe_delay(
 
 fn measure_input_latency(
     source: &CaptureSource,
-    channels: RecordInputChannels,
+    channels: InputChannelMap,
     config: &DriverConfig,
     recovery: &(Option<daw_engine::driver::JackRoute>, Option<daw_engine::driver::JackRoute>),
     cancelled: &AtomicBool,
@@ -413,9 +413,12 @@ impl Studio {
     fn input_offset(
         &self,
         source: &CaptureSource,
-        channels: RecordInputChannels,
+        channels: InputChannelMap,
         driver: &AudioDriver,
     ) -> Option<i64> {
+        if self.hardware_outputs.master.is_some() {
+            return None;
+        }
         let observed_buffer = driver
             .telemetry()
             .health
@@ -461,7 +464,7 @@ impl Studio {
         Ok(())
     }
 
-    fn begin_input_calibration(&mut self, source: CaptureSource, channels: RecordInputChannels) {
+    fn begin_input_calibration(&mut self, source: CaptureSource, channels: InputChannelMap) {
         if self.playing
             || self.recorder.is_some()
             || self.midi_take.is_some()
@@ -567,6 +570,10 @@ impl Studio {
 
     fn settings_input_calibration(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "recording latency", None);
+        if self.hardware_outputs.master.is_some() {
+            ui.label("Select Out 1–2 on Master to measure or apply an input offset.");
+            return;
+        }
         if self.settings.calibration_job.is_some() {
             ui.label("Measuring the loopback…");
             if eg_key(
@@ -733,7 +740,7 @@ mod input_calibration_tests {
         let key = |source, output, rate, period| {
             input_route_key(
                 &input(source),
-                RecordInputChannels::Mono1,
+                InputChannelMap::Mono(0),
                 output,
                 rate,
                 period,
@@ -794,7 +801,7 @@ mod input_calibration_tests {
         let input = cpal::DeviceId::new(cpal::HostId::Jack, "input");
         let key = input_route_key(
             &input,
-            RecordInputChannels::Mono2,
+            InputChannelMap::Mono(1),
             "jack:output",
             192_000,
             256,

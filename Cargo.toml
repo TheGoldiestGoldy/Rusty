@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["third_party/vst3-host"]
 members = [
     "crates/daw-core",
     "crates/daw-engine",
@@ -17,3 +18,6 @@ rust-version = "1.89"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 daw-core = { path = "crates/daw-core" }
+
+[patch.crates-io]
+vst3-host = { path = "third_party/vst3-host" }

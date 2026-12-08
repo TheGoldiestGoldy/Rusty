@@ -94,7 +94,7 @@ GNU Compiler Collection runtime (libgcc_s)
   Source: https://gcc.gnu.org/
 
 
-PART 3. RUST CRATES (306)
+PART 3. RUST CRATES (307)
 ------------------------
 
 ab_glyph 0.2.32
@@ -306,6 +306,12 @@ cfg-if 1.0.5
   LICENSE-MIT: [378f5840b258]
 
 clack-common 0.2.0
+  Licence: MIT OR Apache-2.0
+  Repository: https://github.com/prokopyl/clack
+  LICENSE-APACHE: [bb28c48e3e07]
+  LICENSE-MIT: [5561edd4b992]
+
+clack-extensions 0.2.0
   Licence: MIT OR Apache-2.0
   Repository: https://github.com/prokopyl/clack
   LICENSE-APACHE: [bb28c48e3e07]
@@ -1240,7 +1246,7 @@ serde_derive 1.0.229
   LICENSE-APACHE: [b30df9a48463]
   LICENSE-MIT: [23f18e03dc49]
 
-serde_json 1.0.154
+serde_json 1.0.157
   Licence: MIT OR Apache-2.0
   Repository: https://github.com/serde-rs/json
   LICENSE-APACHE: [b30df9a48463]

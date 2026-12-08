@@ -3,6 +3,11 @@
 ## 5 December 2026 — Opt-in stereo PipeWire audio
 
 - The native PipeWire build offers stereo playback, monitoring and recording in Settings → Audio. If the native route fails to start, Rusty shows the active fallback and its reason.
+## 7 December 2026: Physical channel routing (brief 095)
+
+- ALSA and JACK inputs expose mono channels and complete stereo pairs when the route reports them. The Mixer can route Master, tracks and returns to a verified physical output pair for the current project session.
+- Stereo defaults, legacy input selections and stereo export remain available. Unassigned physical channels are silent.
+
 ## 7 December 2026: Direct device recovery (brief 092)
 
 - Audio Settings can pin an ALSA output by PCM identity. Devices resolves saved ALSA inputs across card renumbering and shows the active input.
@@ -116,6 +121,22 @@
 - Repository content now has its own explicit licence allowlist in `CONTENT_SOURCES.json` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`). The guard rejects any repository entry outside it, including `Unspecified`, and rejects an allowlist that contains non-commercial, proprietary, SSPL or BUSL terms. Previously only download sources were checked against a list.
 - The content scan now covers every supported audio/content suffix, including FLAC, AIFF, M4A and MIDI, and includes the top-level `assets/` root. An unregistered FLAC can no longer pass.
 - New negative fixture tests reproduce both review findings; the guard suite grows from 18 to 24 tests. This is still an engineering check, not legal advice, and it does not approve the existing Ubuntu Font Licence, advisory or BSD-1-Clause items.
+
+## 2 December 2026: Plug-in windows (launch 03A)
+
+- Every CLAP or VST3 plug-in card has an EDIT key: it opens the plug-in's own window, titled "<track> · <plug-in>", at the size the plug-in asks for (resizable when the plug-in allows it). Double-click the plug-in's name on the card for the same, or use Plug-ins > Show plug-in windows to open every window of the selected track. Instruments on MIDI tracks have the same key.
+- The window runs inside the plug-in's own worker process, on a thread of its own. A test opened and closed a CLAP editor 20 times while audio streamed, with no late block. On a Wayland desktop the window runs through XWayland, as most Linux plug-in windows are X11 only.
+- VST3 editor calls, state capture and parameter text run independently of processing. The Xvfb fixtures exercise dual- and single-component effects and instruments, including native-state restore and reopening an editor after a worker crash.
+- Closing the window from its title bar is remembered; windows also open when the transport is stopped. Which windows are open is not saved in the project: a reopened song starts with them closed. If a plug-in crashes, its window goes with it and the card shows CRASHED with a RELOAD key; the track keeps playing dry (or silent for an instrument) meanwhile.
+- No change to the project file format.
+
+## 2 December 2026: Plug-in parameter automation (launch 02B)
+
+- Any automatable plug-in parameter can now have an automation lane under its track, drawn and edited like volume and pan. Right-click a parameter knob in the plug-in card and choose Show automation, or use the track menu's Automation ▸ Show last-moved plug-in parameter.
+- Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
+- The card's AUTOMATED key lists only the parameters that have a lane.
+- Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
+
 ## 2 December 2026: Factory sound previews and Library player (launch 22a)
 
 - **Hear a factory sound before loading it.** Every factory instrument, drum kit, one-shot, loop and built-in PNO-1/EPN-1/SYN-1/FM-1 preset can have a short Ogg Vorbis demo. Single-clicking a Factory row starts it immediately; dragging still inserts the sound.

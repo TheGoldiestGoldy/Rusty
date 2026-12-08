@@ -137,6 +137,21 @@ impl Studio {
                 self.plugin_windows.tools = true;
                 ui.close();
             }
+            if ui
+                .add_enabled(
+                    self.selected_track.is_some(),
+                    egui::Button::new("Show plug-in windows"),
+                )
+                .help(
+                    "PLUG-IN WINDOWS",
+                    "Open the plug-in's own window for every plug-in on the selected track.",
+                )
+                .on_disabled_hover_text("Select a track first.")
+                .clicked()
+            {
+                self.show_track_plugin_windows();
+                ui.close();
+            }
             ui.separator();
             if ui
                 .button("Plug-in folders and scan report…")
@@ -146,10 +161,10 @@ impl Studio {
                 self.open_settings(SettingsSection::Plugins);
                 ui.close();
             }
-            // Room for maturity 3: plug-in windows, manager, recently used.
+            // Room for maturity 3: manager, recently used.
         })
         .response
-        .help("PLUG-INS", "Rescan, insert a plug-in, render through a plug-in, scan report.");
+        .help("PLUG-INS", "Rescan, insert a plug-in, show plug-in windows, render through a plug-in, scan report.");
     }
 
     /// Start inserting `path` on the selected track. Inspection runs in the

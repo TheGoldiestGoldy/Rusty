@@ -395,6 +395,7 @@ pub struct Controller {
     /// `(id, state key)` of the last graph sent, so the next live swap
     /// knows which nodes keep their state (see `AudioGraph::set_previous`).
     last_nodes: Vec<(u32, u64)>,
+    master_output_pair: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -489,12 +490,14 @@ impl Controller {
         }
         self.collect_retired();
         let keys = graph.node_keys();
+        let master_output_pair = graph.master_output_pair();
         self.graphs
             .push(Box::new(graph))
             .map_err(|error| match error {
                 rtrb::PushError::Full(graph) => graph,
             })?;
         self.last_nodes = keys;
+        self.master_output_pair = master_output_pair;
         self.epoch += 1;
         Ok(())
     }
@@ -512,7 +515,9 @@ impl Controller {
         mut graph: AudioGraph,
         revision: u64,
     ) -> Result<(), Box<AudioGraph>> {
-        if graph.has_blocking_media() {
+        // A live fade combines stereo masters before the physical write.
+        // Changing the destination needs the ordinary graph replacement.
+        if graph.has_blocking_media() || graph.master_output_pair() != self.master_output_pair {
             return Err(Box::new(graph));
         }
         self.collect_retired();
@@ -605,6 +610,14 @@ struct GainRamp {
     remaining: u32,
 }
 
+/// Mix only complete physical pairs, leaving a dangling odd channel silent.
+fn put_stereo_pair(frame: &mut [f32], first: usize, sample: StereoFrame) {
+    if let Some([left, right]) = frame.get_mut(first..first + 2) {
+        *left += sample.left;
+        *right += sample.right;
+    }
+}
+
 pub struct RenderEngine {
     graph: Box<AudioGraph>,
     commands: Consumer<(u64, QueuedCommand)>,
@@ -637,6 +650,9 @@ pub struct RenderEngine {
     fade_left: u32,
     /// Output of one rendered block.
     block: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
+    /// Direct pairs for the per-frame path, including any live graph fade.
+    aux_frame: [StereoFrame; crate::graph::MAX_OUTPUT_PAIRS],
+    aux_pairs: usize,
     /// Worker threads for multi-core block rendering, if enabled.
     pool: Option<crate::parallel::RenderPool>,
     /// The graph's sequencer must chase before its next event (after a
@@ -687,6 +703,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let last_nodes = graph.node_keys();
     let controller = Controller {
         last_nodes,
+        master_output_pair: graph.master_output_pair(),
         live_midi: LiveMidiSender::new(live_midi_queue, Arc::clone(&telemetry)),
         queue,
         sessions: session_queue,
@@ -726,6 +743,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         fading: None,
         fade_left: 0,
         block: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
+        aux_frame: [StereoFrame::ZERO; crate::graph::MAX_OUTPUT_PAIRS],
+        aux_pairs: 0,
         pool: None,
         chase_pending: true,
         wrap_pending: false,
@@ -740,6 +759,11 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
 }
 
 impl RenderEngine {
+    fn recording(&self) -> bool {
+        let start = self.telemetry.recording_start.load(Ordering::Acquire);
+        start != 0 && self.engine_frame >= start
+    }
+
     pub fn graph(&self) -> &AudioGraph {
         &self.graph
     }
@@ -898,7 +922,23 @@ impl RenderEngine {
         // The new graph rendered this frame first; sources it took over
         // lend their frames to the old one.
         let previous = render_old(old, &self.graph);
+        let previous = if self.playing || self.monitoring {
+            old.align_hardware_master(previous)
+        } else {
+            previous
+        };
         let t = self.fade_left as f32 / LIVE_SWAP_FADE_FRAMES as f32;
+        if self.aux_pairs > 0 && (self.playing || self.monitoring) {
+            let mut previous_aux = [StereoFrame::ZERO; crate::graph::MAX_OUTPUT_PAIRS];
+            old.auxiliary_frame(&mut previous_aux[..self.aux_pairs]);
+            for (current, old) in self.aux_frame[..self.aux_pairs]
+                .iter_mut()
+                .zip(previous_aux)
+            {
+                current.left = old.left + (current.left - old.left) * (1.0 - t);
+                current.right = old.right + (current.right - old.right) * (1.0 - t);
+            }
+        }
         self.fade_left -= 1;
         if self.fade_left == 0
             && let Some(old) = self.fading.take()
@@ -1286,16 +1326,30 @@ impl RenderEngine {
     fn next_stereo_frame(&mut self) -> StereoFrame {
         self.dispatch_due();
         self.advance_gain_ramps();
+        self.aux_pairs = self
+            .graph
+            .aux_output_pairs()
+            .max(self.fading.as_ref().map_or(0, |old| old.aux_output_pairs()));
+        self.aux_frame[..self.aux_pairs].fill(StereoFrame::ZERO);
         let sample = if self.playing {
             let frame = self.project_frame;
+            let recording = self.recording();
+            self.graph
+                .prepare_plugin_transport(frame, 1, true, recording, self.loop_range);
+            if let Some(old) = &mut self.fading {
+                old.prepare_plugin_transport(frame, 1, true, recording, self.loop_range);
+            }
             let fading = self.fading.is_some();
-            let result = self.graph.render_frame(frame);
+            let rendered = self.graph.render_frame(frame);
+            if !fading && let Some(capture) = self.capture.as_mut() {
+                capture.frame(&self.graph, frame, rendered);
+            }
+            let result = self.graph.align_hardware_master(rendered);
+            self.graph
+                .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
             let result = self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, true, new.source_frames())
             });
-            if !fading && let Some(capture) = self.capture.as_mut() {
-                capture.frame(&self.graph, frame, result);
-            }
             self.project_frame = self.project_frame.saturating_add(1);
             self.timeline_frame = self.timeline_frame.saturating_add(1);
             if let Some((start, end)) = self.loop_range
@@ -1308,7 +1362,15 @@ impl RenderEngine {
             result
         } else if self.monitoring {
             let frame = self.project_frame;
+            self.graph
+                .prepare_plugin_transport(frame, 1, false, false, self.loop_range);
+            if let Some(old) = &mut self.fading {
+                old.prepare_plugin_transport(frame, 1, false, false, self.loop_range);
+            }
             let result = self.graph.render_midi_frame(frame);
+            let result = self.graph.align_hardware_master(result);
+            self.graph
+                .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
             self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, false, new.source_frames())
             })
@@ -1338,6 +1400,13 @@ impl RenderEngine {
     /// Render one block of the current graph into `self.block[..len]`.
     fn render_graph_block(&mut self, len: usize, with_audio: bool) {
         let start = self.project_frame;
+        self.graph.prepare_plugin_transport(
+            start,
+            len,
+            with_audio && self.playing,
+            with_audio && self.recording(),
+            self.loop_range,
+        );
         let Some(pool) = self.pool.as_mut() else {
             let out = &mut self.block[..len];
             if with_audio {
@@ -1529,6 +1598,9 @@ impl RenderEngine {
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
         }
+        if self.playing || self.monitoring {
+            self.graph.align_hardware_block(&mut self.block[..len]);
+        }
         self.graph.clear_ramp_curves();
         self.engine_frame = self.engine_frame.saturating_add(len as u64);
         self.mix_count_in(len);
@@ -1550,7 +1622,7 @@ impl RenderEngine {
     }
 
     /// Render interleaved f32. Supports mono, stereo, and multi-channel streams;
-    /// mono folds down L/R; extra channels are silent.
+    /// mono folds down L/R; unassigned channels are silent.
     pub fn process_interleaved(&mut self, data: &mut [f32], channels: usize) {
         self.process_interleaved_at(data, channels, live_clock_ns());
     }
@@ -1601,33 +1673,64 @@ impl RenderEngine {
         self.drain_live_midi(frames as u64);
         let mut peak_left = 0.0_f32;
         let mut peak_right = 0.0_f32;
+        // Unclamped offline renders retain headroom but discard non-finite samples.
+        let shaped = |sample: f32| {
+            if clamp {
+                sanitize(sample)
+            } else if sample.is_finite() {
+                sample
+            } else {
+                0.0
+            }
+        };
         let mut chunks = data.chunks_exact_mut(channels);
         let total = chunks.len();
         let mut done = 0;
         while done < total {
             let len = self.next_block(total - done);
             done += len;
-            for (sample, frame) in self.block[..len].iter().zip(&mut chunks) {
-                // The unclamped path still replaces NaN/inf with silence, so a
-                // broken device cannot poison a rendered file.
-                let shaped = |x: f32| {
-                    if clamp {
-                        sanitize(x)
-                    } else if x.is_finite() {
-                        x
-                    } else {
-                        0.0
-                    }
-                };
-                // Read back after sanitizing: L/R peaks and the scope's mono sum.
-                let (left, right) = if channels == 1 {
+            let master = self.graph.master_output_pair() * 2;
+            let rendering = self.playing || self.monitoring;
+            for (offset, (sample, frame)) in self.block[..len].iter().zip(&mut chunks).enumerate() {
+                let (left, right) = if channels == 1 && master == 0 {
                     frame[0] = shaped((sample.left + sample.right) * 0.5);
                     (frame[0], frame[0])
-                } else {
+                } else if master == 0
+                    && self.graph.aux_output_nodes().is_empty()
+                    && (len != 1 || self.aux_pairs == 0)
+                    && channels >= 2
+                {
                     frame[0] = shaped(sample.left);
                     frame[1] = shaped(sample.right);
                     frame[2..].fill(0.0);
                     (frame[0], frame[1])
+                } else {
+                    frame.fill(0.0);
+                    if let Some([left, right]) = frame.get_mut(master..master + 2) {
+                        *left = sample.left;
+                        *right = sample.right;
+                    }
+                    if len == 1 {
+                        for (pair, &aux) in self.aux_frame[..self.aux_pairs].iter().enumerate() {
+                            put_stereo_pair(frame, pair * 2, aux);
+                        }
+                    } else if rendering {
+                        for &(pair, node) in self.graph.aux_output_nodes() {
+                            put_stereo_pair(
+                                frame,
+                                pair * 2,
+                                self.graph.capture_block(node, len)[offset],
+                            );
+                        }
+                    }
+                    for channel in frame.iter_mut() {
+                        *channel = shaped(*channel);
+                    }
+                    if frame.get(master..master + 2).is_some() {
+                        (sanitize(sample.left), sanitize(sample.right))
+                    } else {
+                        (0.0, 0.0)
+                    }
                 };
                 peak_left = peak_left.max(left.abs());
                 peak_right = peak_right.max(right.abs());
@@ -1882,6 +1985,71 @@ mod tests {
             assert_eq!(engine.project_frame(), target + 4);
             assert!(engine.playing());
         }
+    }
+
+    #[test]
+    fn plugin_transport_uses_worker_block_start_across_partial_callbacks_and_wraps() {
+        use crate::live_plugin::{LIVE_BLOCK, live_plugin_pair};
+        use daw_core::{MusicalTime, Tempo, TempoMap, TimeSignature};
+
+        let mut tempo = TempoMap::default();
+        tempo
+            .insert(
+                MusicalTime::from_quarters(4).unwrap(),
+                Tempo::from_bpm(90.0).unwrap(),
+            )
+            .unwrap();
+        let (effect, mut worker) = live_plugin_pair();
+        let mut track = NodeSpec::audio(1, Source::Silence);
+        track.effects.add_live(effect);
+        let mut builder = GraphBuilder::new(48_000);
+        builder.plugin_transport(&tempo, TimeSignature::new(7, 8).unwrap());
+        builder
+            .add_node(track)
+            .add_node(NodeSpec::master(10))
+            .route(1, 10, 1.0);
+        let (mut ui, mut engine) = create_engine(builder.build().unwrap());
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 800,
+            end: 1173,
+            enabled: true,
+        })
+        .unwrap();
+        ui.seek_arrangement(1000, 1).unwrap();
+        ui.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut [0.0; 37 * 2], 2);
+        engine.process_interleaved(&mut [0.0; LIVE_BLOCK * 2], 2);
+        engine.process_interleaved(&mut [0.0; (LIVE_BLOCK - 37) * 2], 2);
+        engine.process_interleaved(&mut [0.0; LIVE_BLOCK * 2], 2);
+        for start in [1000, 1128, 883] {
+            let transport = worker.recv().unwrap().transport;
+            assert_eq!(transport.project_frame, start);
+            assert!((transport.song_pos_beats - (start as f64 / 24_000.0)).abs() < 1e-10);
+            assert!(transport.playing() && transport.loop_active());
+            assert_eq!(transport.tempo, 120.0);
+        }
+        assert!(worker.recv().is_none());
+
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 0,
+            enabled: false,
+        })
+        .unwrap();
+        ui.seek_arrangement(96_000, 2).unwrap();
+        engine.process_interleaved(&mut [0.0; LIVE_BLOCK * 2], 2);
+        let transport = worker.recv().unwrap().transport;
+        assert_eq!(transport.project_frame, 96_000);
+        assert!(!transport.loop_active());
+        assert_eq!(transport.tempo, 90.0);
+        assert_eq!(
+            (
+                transport.time_signature_numerator,
+                transport.time_signature_denominator
+            ),
+            (7, 8)
+        );
+        assert_eq!(transport.bar_start_beats, 3.5);
     }
 
     #[test]

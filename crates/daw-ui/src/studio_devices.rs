@@ -165,7 +165,7 @@ impl Studio {
                 (
                     track.record_input_id.clone(),
                     track.record_input.clone(),
-                    track.record_input_channels,
+                    self.live_input_channels(track),
                 )
             })
             .unwrap_or_default();
@@ -229,7 +229,7 @@ impl Studio {
         let selected_source =
             select_track_capture_source(input_id.as_deref(), input_label.as_deref(), devices).ok();
         let physical_channels = selected_source.map_or(0, |source| source.channels);
-        let choices = daw_core::RecordInputChannels::options(physical_channels);
+        let choices = InputChannelMap::options(physical_channels).collect::<Vec<_>>();
         if changed
             && !channels
                 .for_source(physical_channels)
@@ -245,18 +245,19 @@ impl Studio {
                 |ui| {
                     egui::ComboBox::from_id_salt("mic_input_channels")
                         .width(153.0)
-                        .selected_text(channels.for_source(physical_channels).label())
+                        .selected_text(channels.for_source(physical_channels).menu_label())
                         .show_ui(ui, |ui| {
-                            for &choice in choices {
+                            for &choice in &choices {
                                 if ui
                                     .selectable_label(
                                         channels.for_source(physical_channels) == choice,
-                                        choice.label(),
+                                        choice.menu_label(),
                                     )
                                     .clicked()
                                 {
                                     channels = choice;
                                     changed = true;
+                                    route_changed = true;
                                 }
                             }
                         })
@@ -275,12 +276,17 @@ impl Studio {
         if changed && let Some(track) = target_track.and_then(|id| self.project.track_mut(id)) {
             track.record_input_id.clone_from(&input_id);
             track.record_input.clone_from(&input_label);
-            track.record_input_channels = channels;
+            if let Some(legacy) = channels.legacy() {
+                track.record_input_channels = legacy;
+                self.session_input_channels.remove(&track.id);
+            } else {
+                self.session_input_channels.insert(track.id, channels);
+            }
             self.dirty = true;
             self.status = format!(
                 "{} • {}",
                 track.name,
-                channels.for_source(physical_channels).label()
+                channels.for_source(physical_channels).menu_label()
             );
         }
         if let Some(track_id) = target_track {

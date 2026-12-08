@@ -4,8 +4,9 @@
 
 use crate::effects::{EffectRack, KEY_SLOTS, KeyInputs};
 use crate::instruments::Instrument;
-use crate::live_plugin::LiveMidiMessage;
+use crate::live_plugin::{LiveMidiMessage, PluginTransportTimeline};
 use crate::monitor::{MonitorCursor, RecordingMonitor};
+use daw_core::{TempoMap, TimeSignature};
 use std::f32::consts::TAU;
 use std::sync::{
     Arc,
@@ -19,10 +20,13 @@ pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
 
 // A track may need clip and monitor nodes, an insert bus, and a tap
 // bus. The two remaining slots are for the metronome and master.
-pub(crate) const MAX_NODES: usize = 4 * daw_core::session::MAX_TRACKS + 2;
+/// Maximum direct stereo pairs exposed by the supported desktop drivers.
+pub const MAX_OUTPUT_PAIRS: usize = 32;
+pub(crate) const MAX_NODES: usize = 4 * daw_core::session::MAX_TRACKS + 2 + MAX_OUTPUT_PAIRS;
 const MAX_VOICES: usize = 16;
 /// Longest block [`AudioGraph::render_block`] renders in one node-major pass.
 pub const MAX_BLOCK: usize = 128;
+const _: () = assert!(MAX_BLOCK <= crate::live_plugin::LIVE_BLOCK);
 /// `AudioGraph::key_out_index` value for nodes that key nothing.
 const NO_KEY: usize = usize::MAX;
 const MAX_DELAY_SAMPLES: usize = 262_144;
@@ -1221,6 +1225,7 @@ impl Edge {
 pub struct AudioGraph {
     has_blocking_media: bool,
     sample_rate: u32,
+    plugin_transport: PluginTransportTimeline,
     media_underruns: Option<Arc<AtomicU64>>,
     nodes: Vec<NodeSpec>,
     edges: Vec<Edge>,
@@ -1270,6 +1275,11 @@ pub struct AudioGraph {
     /// levels, so the nodes of one level can render in parallel.
     levels: Vec<Vec<usize>>,
     master: usize,
+    master_output_pair: usize,
+    /// `(physical pair index, resolved bus index)`, prepared by the builder.
+    hardware_outputs: Vec<(usize, usize)>,
+    hardware_master_delay: DelayLine,
+    hardware_output_delays: Vec<DelayLine>,
     /// Set by `Controller::replace_graph_live`: adopt without stopping the
     /// transport, crossfading from the old graph. Carries the arrangement
     /// revision the UI uses to recognise the rebase point.
@@ -1294,6 +1304,29 @@ pub struct AudioGraph {
 }
 
 impl AudioGraph {
+    /// Prepare transport metadata for the worker blocks starting in this
+    /// render span. Insert boundaries can differ after worker adoption.
+    pub(crate) fn prepare_plugin_transport(
+        &mut self,
+        frame: u64,
+        frames: usize,
+        playing: bool,
+        recording: bool,
+        loop_range: Option<(u64, u64)>,
+    ) {
+        let timeline = &self.plugin_transport;
+        for node in &mut self.nodes {
+            node.effects.prepare_plugin_transport(frames, |offset| {
+                let frame = if playing {
+                    frame.saturating_add(offset as u64)
+                } else {
+                    frame
+                };
+                timeline.at(frame, playing, recording, loop_range)
+            });
+        }
+    }
+
     /// Allocated PCM windows and reader scratch for checked offline media.
     /// Excludes prepared asset heads, effects and output buffers.
     pub fn offline_media_scratch_bytes(&self) -> usize {
@@ -1699,6 +1732,10 @@ impl AudioGraph {
         for key in &mut self.keys {
             key.frames = [StereoFrame::ZERO; KEY_SLOTS];
         }
+        self.hardware_master_delay.clear();
+        for delay in &mut self.hardware_output_delays {
+            delay.clear();
+        }
     }
 
     /// Render `out.len()` (at most [`MAX_BLOCK`]) consecutive frames starting
@@ -1766,6 +1803,65 @@ impl AudioGraph {
         let len = out.len().min(MAX_BLOCK);
         let master = self.master * MAX_BLOCK;
         out[..len].copy_from_slice(&self.node_out[master..master + len]);
+    }
+
+    pub fn required_output_channels(&self) -> usize {
+        let pairs = self.aux_output_pairs().max(self.master_output_pair + 1);
+        if self.master_output_pair == 0 && self.hardware_outputs.is_empty() {
+            1
+        } else {
+            pairs * 2
+        }
+    }
+
+    pub(crate) fn master_output_pair(&self) -> usize {
+        self.master_output_pair
+    }
+
+    pub(crate) fn aux_output_pairs(&self) -> usize {
+        self.hardware_outputs
+            .last()
+            .map_or(0, |&(pair, _)| pair + 1)
+    }
+
+    pub(crate) fn aux_output_nodes(&self) -> &[(usize, usize)] {
+        &self.hardware_outputs
+    }
+
+    /// Align all live physical pairs to the slowest hardware destination.
+    /// This happens after internal recording taps have read their graph nodes.
+    pub(crate) fn align_hardware_master(&mut self, master: StereoFrame) -> StereoFrame {
+        self.hardware_master_delay.process(master)
+    }
+
+    pub(crate) fn auxiliary_frame(&mut self, out: &mut [StereoFrame]) {
+        for (&(pair, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
+            out[pair].add(delay.process(self.scratch[node]));
+        }
+    }
+
+    pub(crate) fn align_hardware_block(&mut self, master: &mut [StereoFrame]) {
+        if self.hardware_master_delay.delay_samples() > 0 {
+            for frame in &mut *master {
+                *frame = self.hardware_master_delay.process(*frame);
+            }
+        }
+        for (&(_, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
+            if delay.delay_samples() > 0 {
+                let start = node * MAX_BLOCK;
+                for frame in &mut self.node_out[start..start + master.len()] {
+                    *frame = delay.process(*frame);
+                }
+            }
+        }
     }
 
     /// Delay from project time to a node's rendered output, including PDC.
@@ -1878,6 +1974,23 @@ impl AudioGraph {
     /// and `old` plays its frames from here until it retires. Returns the
     /// number of sources taken over.
     pub(crate) fn adopt_state_from(&mut self, old: &mut AudioGraph) -> usize {
+        self.hardware_master_delay
+            .copy_state_from(&old.hardware_master_delay);
+        for (&(pair, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
+            if let Some(position) = old
+                .hardware_outputs
+                .iter()
+                .position(|&(old_pair, old_node)| {
+                    pair == old_pair && self.nodes[node].id == old.nodes[old_node].id
+                })
+            {
+                delay.copy_state_from(&old.hardware_output_delays[position]);
+            }
+        }
         old.lend_to.fill(NONE);
         self.inherited.fill(false);
         let mut taken = 0;
@@ -2196,19 +2309,41 @@ impl BlockJob {
 
 pub struct GraphBuilder {
     sample_rate: u32,
+    plugin_transport: PluginTransportTimeline,
     nodes: Vec<NodeSpec>,
     routes: Vec<(Route, RouteTap)>,
     sidechains: Vec<(u32, u32, usize)>,
+    master_output_pair: usize,
+    hardware_outputs: Vec<(usize, u32)>,
 }
 
 impl GraphBuilder {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate,
+            plugin_transport: PluginTransportTimeline::new(
+                sample_rate,
+                &TempoMap::default(),
+                TimeSignature::default(),
+            ),
             nodes: Vec::new(),
             routes: Vec::new(),
             sidechains: Vec::new(),
+            master_output_pair: 0,
+            hardware_outputs: Vec::new(),
         }
+    }
+
+    /// Route the existing master to a zero-based stereo pair on live output.
+    /// Offline render and capture taps still read the stereo master node.
+    pub fn set_master_output_pair(&mut self, pair: usize) {
+        self.master_output_pair = pair;
+    }
+
+    /// Mark a terminal bus as an auxiliary direct output. Multiple buses may
+    /// feed the same physical pair, in graph-declaration order.
+    pub fn add_hardware_output(&mut self, pair: usize, node: u32) {
+        self.hardware_outputs.push((pair, node));
     }
 
     /// Add a node. The built-in effects' own delay (LIMITER lookahead,
@@ -2217,6 +2352,17 @@ impl GraphBuilder {
     pub fn add_node(&mut self, mut node: NodeSpec) -> &mut Self {
         node.latency_samples += node.effects.latency_samples();
         self.nodes.push(node);
+        self
+    }
+
+    /// Compile the project's tempo/signature map for live plug-in transport.
+    pub fn plugin_transport(
+        &mut self,
+        tempo_map: &TempoMap,
+        time_signature: TimeSignature,
+    ) -> &mut Self {
+        self.plugin_transport =
+            PluginTransportTimeline::new(self.sample_rate, tempo_map, time_signature);
         self
     }
 
@@ -2339,6 +2485,35 @@ impl GraphBuilder {
             if node.kind == NodeKind::Master && i != master {
                 return Err(GraphError::MultipleMasters);
             }
+        }
+
+        if self.master_output_pair >= MAX_OUTPUT_PAIRS {
+            return Err(GraphError::InvalidRoute);
+        }
+        let mut hardware_outputs = self
+            .hardware_outputs
+            .iter()
+            .map(|&(pair, id)| {
+                let index = self
+                    .nodes
+                    .iter()
+                    .position(|node| node.id == id)
+                    .filter(|&node| node != master && pair < MAX_OUTPUT_PAIRS)
+                    .ok_or(GraphError::InvalidRoute)?;
+                Ok((pair, index))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        hardware_outputs.sort_by_key(|&(pair, _)| pair);
+        if hardware_outputs
+            .iter()
+            .enumerate()
+            .any(|(index, &(_, node))| {
+                hardware_outputs[..index]
+                    .iter()
+                    .any(|&(_, previous)| previous == node)
+            })
+        {
+            return Err(GraphError::InvalidRoute);
         }
 
         let mut degrees = vec![0_usize; count];
@@ -2553,10 +2728,20 @@ impl GraphBuilder {
             .nodes
             .iter()
             .any(|node| node.source.has_blocking_media());
+        let hardware_latency = hardware_outputs
+            .iter()
+            .map(|&(_, node)| arrival[node])
+            .fold(arrival[master], usize::max);
+        let hardware_output_delays = hardware_outputs
+            .iter()
+            .map(|&(_, node)| DelayLine::new(hardware_latency - arrival[node]))
+            .collect();
+        let hardware_master_delay = DelayLine::new(hardware_latency - arrival[master]);
         Ok(AudioGraph {
             has_blocking_media,
             media_underruns: None,
             sample_rate: self.sample_rate,
+            plugin_transport: self.plugin_transport,
             scratch: vec![StereoFrame::ZERO; count],
             node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
@@ -2581,6 +2766,10 @@ impl GraphBuilder {
             keys,
             topological_order: order,
             master,
+            master_output_pair: self.master_output_pair,
+            hardware_outputs,
+            hardware_master_delay,
+            hardware_output_delays,
             live_swap: None,
             live_arrangement_loop: None,
             sequencer: None,
