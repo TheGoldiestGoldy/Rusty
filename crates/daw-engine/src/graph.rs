@@ -1147,7 +1147,8 @@ impl DelayLine {
     /// address. The fading graph keeps the ordinary fade history.
     fn inherit_timing_from(&mut self, old: &mut Self) {
         self.copy_state_from(old);
-        if self.taps.is_some() && old.taps.is_some() {
+        // Keep a larger new reservation when the edit increases required delay.
+        if self.taps.is_some() && old.taps.is_some() && self.buffer.len() <= old.buffer.len() {
             std::mem::swap(&mut self.buffer, &mut old.buffer);
             std::mem::swap(&mut self.cursor, &mut old.cursor);
             std::mem::swap(&mut self.valid_frames, &mut old.valid_frames);
