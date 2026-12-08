@@ -698,12 +698,16 @@ impl ChildShm {
         if unsafe { (*slot).header.input_sequence.load(Ordering::Acquire) } != sequence {
             return None;
         }
-        Some(BlockJob {
+        let job = BlockJob {
             shm: self,
             slot,
             sequence,
             finished: false,
-        })
+        };
+        if !job.valid_input() {
+            return None;
+        }
+        Some(job)
     }
 
     fn finish(&mut self, sequence: u64, flags: u32) -> bool {
@@ -758,6 +762,36 @@ pub struct BlockJob<'a> {
 }
 
 impl BlockJob<'_> {
+    /// Reject malformed records before either format calls plug-in code.
+    fn valid_input(&self) -> bool {
+        if self.transport().is_none()
+            || self.input_flags() & !(FLAG_WANT_STATE | FLAG_WANT_REFRESH) != 0
+        {
+            return false;
+        }
+        let midi = self.midi_packet();
+        let Ok(events) = crate::live_plugin::LiveMidiEvent::decode_packet(&midi) else {
+            return false;
+        };
+        if events.into_iter().any(|e| e.is_err()) {
+            return false;
+        }
+        let params = self.param_packet();
+        let count = usize::from(params[0]);
+        if count > crate::plugin_params::LIVE_PARAM_CAPACITY {
+            return false;
+        }
+        params[1..]
+            .chunks_exact(crate::plugin_params::LIVE_PARAM_EVENT_BYTES)
+            .take(count)
+            .all(|chunk| {
+                crate::plugin_params::LiveParamEvent::from_wire(
+                    chunk.try_into().expect("fixed parameter record"),
+                )
+                .is_ok()
+            })
+    }
+
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
@@ -1058,6 +1092,47 @@ mod tests {
             libc::close(fd);
             libc::close(ready);
             libc::close(done);
+        }
+    }
+
+    #[test]
+    fn corrupt_slot_payloads_are_misses_and_next_valid_block_recovers() {
+        for (offset, bad) in [
+            (INPUT_TRANSPORT_AT + 1, 0),
+            (input_midi_at(), 255),
+            (input_params_at(), 255),
+            (input_params_at() + 1, 255),
+        ] {
+            let (mut host, mut child) = exchange();
+            let mut input = block(0.25);
+            input.param_count = 1;
+            host.publish(&input, 0).unwrap();
+            let slot = host.slot(0) as *const ShmSlot as *mut u8;
+            // SAFETY: test exclusively mutates a published slot before the child reads it.
+            unsafe {
+                *slot.add(offset) = bad;
+            }
+            assert!(child.wait_ready());
+            assert!(child.begin(1).is_none(), "corrupt offset {offset}");
+            assert!(
+                host.wait_done(
+                    1,
+                    std::time::Instant::now() + std::time::Duration::from_millis(20)
+                )
+                .is_none()
+            );
+            assert_eq!(host.publish(&block(0.5), 0), Some(2));
+            assert!(child.wait_ready());
+            let mut job = child.begin(2).expect("valid next slot");
+            job.output(&[StereoFrame::ZERO; LIVE_BLOCK]);
+            assert!(job.finish(0));
+            assert!(
+                host.wait_done(
+                    2,
+                    std::time::Instant::now() + std::time::Duration::from_secs(1)
+                )
+                .is_some()
+            );
         }
     }
 

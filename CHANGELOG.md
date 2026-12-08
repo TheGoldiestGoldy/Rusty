@@ -332,3 +332,7 @@
 - [21 November integration change log](docs/CHANGELOG_2026-11-21.md)
 - [17 November UI change log](docs/CHANGELOG_2026-11-17.md)
 - [Chronology and report index](docs/DEVELOPMENT_STORY.md)
+
+- Manual 130: extend validated shared-memory live audio to VST3 effects and
+  instruments, reject malformed transport/event slots as misses, and cover
+  both VST3 component layouts plus worker retention and fault handling.

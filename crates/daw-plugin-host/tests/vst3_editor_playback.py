@@ -3,6 +3,8 @@
 """Exercise the isolated VST3 worker under Xvfb with gated owner-thread calls."""
 
 import argparse
+import fcntl
+import mmap
 import os
 import select
 import shutil
@@ -53,8 +55,57 @@ def editor_command(kind):
     return struct.pack("<BH", kind, len(title)) + title
 
 
+SHARED = False
+
+class SharedRing:
+    # Version 2 fixed wire geometry, independently checked against the worker.
+    output_at = (24 + 80 + 1024 + 257 + 833 + 3) & ~3
+    slot_bytes = (output_at + 1024 + 7) & ~7
+
+    def __init__(self):
+        self.fd = os.memfd_create("rusty-vst3-test", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        os.ftruncate(self.fd, 64 + 3 * self.slot_bytes)
+        fcntl.fcntl(self.fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK)
+        self.ready = os.eventfd(0, os.EFD_CLOEXEC)
+        self.done = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+        self.map = mmap.mmap(self.fd, 0)
+        struct.pack_into("<7I", self.map, 0, 0x31485352, 2, RATE, 2, BLOCK, 3, self.slot_bytes)
+        self.sequence = 0
+        self.sources = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 6) for fd in (self.fd, self.ready, self.done)]
+
+    def inherit(self):
+        for source, dest in zip(self.sources, (3, 4, 5)):
+            os.dup2(source, dest)
+
+    def exchange(self, level, opcode, note_on, gain, transport):
+        self.sequence += 1
+        at = 64 + (self.sequence - 1) % 3 * self.slot_bytes
+        struct.pack_into("<I", self.map, at + 16, (opcode & STATE) | (2 if opcode & 4 else 0))
+        self.map[at+24:at+104] = transport
+        self.map[at+104:at+1128] = struct.pack(f"<{BLOCK*2}f", *([level]*(BLOCK*2)))
+        midi = bytes([1, 0, 60, 100, 1]) if note_on else b""
+        self.map[at+1128:at+1385] = midi.ljust(257, b"\0")
+        params = struct.pack("<BBId", 1, 0, 0, gain) if gain is not None else b""
+        self.map[at+1385:at+2218] = params.ljust(833, b"\0")
+        struct.pack_into("<Q", self.map, at, self.sequence)
+        os.eventfd_write(self.ready, 1)
+        assert select.select([self.done], [], [], 2)[0], "shared worker deadline"
+        os.eventfd_read(self.done)
+        assert struct.unpack_from("<Q", self.map, at+8)[0] == self.sequence
+        flags = struct.unpack_from("<I", self.map, at+20)[0]
+        assert not flags & 2, "valid slot skipped"
+        pcm = struct.unpack_from(f"<{BLOCK*2}f", self.map, at+self.output_at)
+        return pcm, flags
+
+    def close(self):
+        self.map.close()
+        for fd in (self.fd, self.ready, self.done, *self.sources):
+            os.close(fd)
+
+
 class Worker:
-    def __init__(self, process, instrument):
+    def __init__(self, process, instrument, ring=None):
+        self.ring = ring
         self.process = process
         self.instrument = instrument
         self.output = process.stdout.fileno()
@@ -67,6 +118,10 @@ class Worker:
         self.notice_records = []
 
     def exchange(self, level=None, *, opcode=0, command=None, note_on=False, gain=None, transport=TRANSPORT):
+        command_notices = []
+        if self.ring is not None and level is not None and command is not None:
+            command_notices = self.exchange(command=command)[3]
+            command = None
         control = level is None
         if control:
             opcode |= CONTROL
@@ -86,23 +141,33 @@ class Worker:
         if command is not None:
             packet.extend(editor_command(command))
         start = time.monotonic()
-        self.process.stdin.write(packet)
-        self.process.stdin.flush()
-        status = read_exact(self.output, 1)[0]
-        assert bool(status & CONTROL) == control, status
+        if self.ring is not None and not control:
+            assert command is None, "shared editor commands use the control pipe"
+            pcm, flags = self.ring.exchange(level, opcode, note_on, gain, transport)
+            status = (TIMING if flags & 16 else 0) | (REPORT if flags & 1 else 0) | (NOTICES if flags & 8 else 0)
+            if status & TIMING:
+                self.latency, self.tail = struct.unpack("<II", read_exact(self.output, 8))
+            report = sized(self.output) if status & REPORT else None
+            state = None
+            if flags & 4:
+                assert read_exact(self.output, 1) == b"\1"
+                state = sized(self.output)
+        else:
+            self.process.stdin.write(packet)
+            self.process.stdin.flush()
+            status = read_exact(self.output, 1)[0]
+            assert bool(status & CONTROL) == control, status
+            pcm = struct.unpack(f"<{BLOCK*2}f", read_exact(self.output, BLOCK*8)) if not control else ()
+            if status & TIMING:
+                self.latency, self.tail = struct.unpack("<II", read_exact(self.output, 8))
+            state = sized(self.output) if status & STATE else None
+            report = sized(self.output) if status & REPORT else None
         if not control:
-            pcm = struct.unpack(f"<{BLOCK * 2}f", read_exact(self.output, BLOCK * 8))
             took = time.monotonic() - start
             self.blocks += 1
             self.late += took >= DEADLINE
             self.substitutions += bool(status & SUBSTITUTED)
             self.worst = max(self.worst, took)
-        else:
-            pcm = ()
-        if status & TIMING:
-            self.latency, self.tail = struct.unpack("<II", read_exact(self.output, 8))
-        state = sized(self.output) if status & STATE else None
-        report = sized(self.output) if status & REPORT else None
         notices = []
         if status & NOTICES:
             count = read_exact(self.output, 1)[0]
@@ -111,7 +176,7 @@ class Worker:
             notices = [kind for kind, _ in records]
         assert not status & 2, f"worker rejected state capture: {status:#x}"
         assert 3 not in notices, "worker refused the editor"
-        return pcm, state, report, notices
+        return pcm, state, report, command_notices + notices
 
     def wet(self, level, expected_gain=1.0, **kwargs):
         pcm, state, report, notices = self.exchange(level, **kwargs)
@@ -122,7 +187,9 @@ class Worker:
 
 @contextmanager
 def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False):
-    args = [executable, "stream-vst3-instrument" if instrument else "stream-vst3-effect", bundle, str(RATE)]
+    ring = SharedRing() if SHARED else None
+    mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
+    args = [executable, mode, bundle, str(RATE)]
     if state is not None:
         args.append(state)
     env = {**os.environ, "RUSTY_VST3_TEST_GATE": str(gate)}
@@ -136,9 +203,9 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
         env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
     else:
         env.pop("RUSTY_VST3_TEST_INSTRUMENT", None)
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as process:
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, preexec_fn=ring.inherit if ring else None, close_fds=not bool(ring)) as process:
         try:
-            yield Worker(process, instrument)
+            yield Worker(process, instrument, ring)
             if process.poll() is None:
                 process.stdin.close()
                 assert process.wait(timeout=4) == 0, "worker failed to shut down cleanly"
@@ -146,6 +213,8 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=4)
+            if ring:
+                ring.close()
 
 
 def wait_for(description, check):
@@ -314,7 +383,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--target-dir", type=Path, required=True)
+    parser.add_argument("--shared", action="store_true")
     options = parser.parse_args()
+    global SHARED
+    SHARED = options.shared
     manifest = Path(__file__).resolve().parent / "fixtures/rusty-test-vst3/Cargo.toml"
     with tempfile.TemporaryDirectory(prefix="rusty-vst3-editor-test-") as temporary:
         root = Path(temporary)

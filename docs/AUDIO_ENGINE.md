@@ -394,3 +394,29 @@ While stopped, disarm audio tracks and select the recording track's hardware inp
 The app stores settings by input, channel selection, output, rate and period. ALSA and JACK expose default route aliases through the current device API. Confirm the same connection to apply a saved offset after restarting or changing drivers. Re-measure after rewiring either default route. Physical input takes use the correction at the punch boundary or at final placement, preserving sub-tick timing on reopen. A take that begins before zero keeps its full WAV and trims only the clip's leading portion. Internal taps and MIDI keep their own timing.
 
 The live monitor targets a small amount of queued input relative to the larger stream buffer. Its fractional reader adjusts gradually to actual ring fill and re-primes after a stall. This clock correction affects the monitored signal. The WAV writer continues to receive the original capture samples.
+
+
+### Both-format shared-memory audio (manual 130)
+
+Normal live CLAP and VST3 effects/instruments select the same version-2 memfd
+exchange: 48/44.1 kHz (or the selected supported rate), stereo f32, 128 frames,
+three fixed slots, and an 80-byte block-start transport header. Two eventfds
+announce ready/done. The region geometry and rate are checked at attachment;
+slot sequences, flags, transport, MIDI and parameter records are checked before
+processing. Invalid payloads publish a skipped result and release the slot.
+The parent translates ring sequences back to engine sequences.
+
+Editor commands, parameter lists/reports, timing changes and state blobs retain
+the existing control-pipe framing, separate from the shared PCM. VST3 publishes
+PCM before variable-length control payloads. Control-pipe backpressure can still
+delay later bridge exchanges; the audio callback always uses its lock-free
+queue and latency-matched fallback. This change does not claim independent
+control-transfer throughput or reduce the fixed 512-frame bridge delay. Offline
+export retains the bounded pipe protocol. Manual 140 owns delay tuning and the
+16-instance ten-minute capacity measurements.
+
+Both component layouts use the scoped VST3 processor/controller split from 110
+and the timing/PDC contract from 120. CI exercises shared and pipe editor/state,
+transport and dynamic-latency fixtures, and production graph worker retention,
+SIGSTOP/SIGCONT/SIGKILL, callback fallback and child reaping. Physical listening
+and release-target plug-in compatibility remain separate acceptance evidence.
