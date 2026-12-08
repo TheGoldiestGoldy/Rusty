@@ -104,6 +104,10 @@ pub mod notice {
     pub const EDITOR_CLOSED: u8 = 2;
     /// The editor could not open; `value` is a [`super::EditorFailure`].
     pub const EDITOR_FAILED: u8 = 3;
+    /// The plug-in changed its opaque saved state.
+    pub const STATE_DIRTY: u8 = 4;
+    /// A native editor gesture began or ended for this parameter ID.
+    pub const PARAM_TOUCHED: u8 = 5;
 }
 
 /// Why an editor could not open (the value of an `EDITOR_FAILED` notice).

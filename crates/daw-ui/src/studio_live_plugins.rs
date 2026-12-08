@@ -82,7 +82,7 @@ fn read_live_block(
 use daw_core::model::ClapLiveInsert;
 use daw_core::plugin_state::{FORMAT_CLAP, FORMAT_VST3};
 use daw_engine::live_plugin::{
-    LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect,
+    LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect, PluginTiming,
     live_plugin_pair,
 };
 use daw_engine::plugin_editor::{
@@ -94,6 +94,22 @@ use daw_engine::plugin_params::{
     LIVE_PARAM_PACKET_BYTES, MAX_PARAM_LIST_BYTES, MAX_PARAM_REPORT_BYTES, OPCODE_PARAMS,
     OPCODE_REFRESH, STATUS_PARAMS, decode_param_list, decode_param_report, encode_param_events,
 };
+
+/// A timing trailer belongs to the audio block immediately before it.
+fn read_plugin_timing(
+    output: &mut std::process::ChildStdout,
+    control: &LivePluginControl,
+    timeout: Duration,
+    timing: &mut PluginTiming,
+) -> bool {
+    let mut bytes = [0; 8];
+    if !read_live_block(output, &mut bytes, timeout) {
+        return false;
+    }
+    *timing = PluginTiming::decode(bytes);
+    control.set_reported_latency(timing.latency, timing.tail);
+    true
+}
 
 /// Read a `len:u32` + payload message from the worker, bounded by `limit`.
 fn read_sized_message(
@@ -123,6 +139,17 @@ fn claim_state_request(control: &LivePluginControl, pending: &mut Option<u64>) -
     pending.is_some()
 }
 
+fn read_param_replacement(
+    output: &mut std::process::ChildStdout,
+    control: &LivePluginControl,
+    timeout: Duration,
+) -> bool {
+    let Some(list) = read_sized_message(output, MAX_PARAM_LIST_BYTES, timeout)
+        .and_then(|bytes| decode_param_list(&bytes).ok()) else { return false; };
+    control.update_params(|table| table.load(list));
+    true
+}
+
 /// Read what follows a reply's status (and audio): a state answer, a value
 /// report and notices, in that order. False when the worker broke framing.
 fn read_reply_trailers(
@@ -132,6 +159,11 @@ fn read_reply_trailers(
     timeout: Duration,
     pending_state: &mut Option<u64>,
 ) -> bool {
+    if status & daw_engine::plugin_params::STATUS_PARAM_LIST != 0
+        && !read_param_replacement(output, control, timeout)
+    {
+        return false;
+    }
     let mut deliver_state = |answer| {
         if let Some(id) = pending_state.take() {
             control.deliver_state(id, answer);
@@ -194,6 +226,8 @@ fn read_editor_notices(
     };
     for news in notices {
         match news.kind {
+            notice::STATE_DIRTY => control.mark_state_dirty(),
+            notice::PARAM_TOUCHED => control.mark_param_touched(news.value),
             notice::EDITOR_OPEN => control.set_editor_state(EditorState::Open),
             notice::EDITOR_CLOSED => control.set_editor_state(EditorState::Closed),
             notice::EDITOR_FAILED => {
@@ -285,8 +319,9 @@ pub(crate) fn live_adoption_key(
 /// graph's live effect (same key) moves in and this pair dies with the old
 /// graph. Before adoption it renders the same silence-then-dry fallback as
 /// any workerless bridge, so a swap that never happens cannot crash.
-pub(crate) fn live_adoption_placeholder(key: u64) -> LivePluginEffect {
+pub(crate) fn live_adoption_placeholder(key: u64, latency: u32) -> LivePluginEffect {
     let (mut effect, worker) = live_plugin_pair();
+    worker.control().set_reported_latency(latency, 0);
     drop(worker);
     effect.set_runtime_key(key);
     effect
@@ -476,7 +511,7 @@ fn prepare_live_plugin(
             let spawn = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::inherit())
                 .spawn();
             drop(command);
             let Ok(mut child) = spawn else { return; };
@@ -524,9 +559,8 @@ fn prepare_live_plugin(
                 let _ = child.wait();
                 return;
             }
-            let latency = u32::from_le_bytes(ready[1..5].try_into().unwrap());
-            let tail = u32::from_le_bytes(ready[5..9].try_into().unwrap());
-            worker.control().set_reported_latency(latency, tail);
+            let mut timing = PluginTiming::decode(ready[1..].try_into().unwrap());
+            worker.control().set_reported_latency(timing.latency, timing.tail);
             let resolved_class = if is_vst3 {
                 let mut uid = [0_u8; 32];
                 if !read_live_block(&mut output, &mut uid, Duration::from_millis(150))
@@ -635,7 +669,18 @@ fn prepare_live_plugin(
                     first_block = false;
                     processed.sequence = block.sequence;
                     processed.transport = block.transport;
+                    if output_flags & PluginTiming::SHM_FLAG != 0
+                        && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
+                    {
+                        break;
+                    }
+                    processed.timing = Some(timing);
                     let _ = worker.send(processed);
+                    if output_flags & daw_engine::plugin_params::SHM_PARAM_LIST != 0
+                        && !read_param_replacement(&mut output, &control, timeout)
+                    {
+                        break;
+                    }
                     if output_flags & FLAG_PARAMS_REPORT != 0 {
                         let Some(report) = read_sized_message(&mut output, MAX_PARAM_REPORT_BYTES, timeout)
                             .and_then(|bytes| decode_param_report(&bytes).ok()) else {
@@ -796,6 +841,12 @@ fn prepare_live_plugin(
                         frame.right = 0.0;
                     }
                 }
+                if status[0] & PluginTiming::STATUS != 0
+                    && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
+                {
+                    break;
+                }
+                processed.timing = Some(timing);
                 if status[0] & STATUS_AUDIO_SUBSTITUTED != 0 {
                     let _ = worker.send_substituted(processed);
                 } else {

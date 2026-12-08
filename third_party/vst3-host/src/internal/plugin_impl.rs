@@ -813,6 +813,7 @@ fn save_state(
 /// Main-thread half of a scoped live plug-in. The module stays owned by
 /// `Plugin` until this handle has closed its view and released its interfaces.
 pub struct LiveControl {
+    handler: Option<ComWrapper<ComponentHandler>>,
     component: ComPtr<IComponent>,
     controller: Option<ComPtr<IEditController>>,
     single_component: bool,
@@ -874,6 +875,24 @@ impl LiveControl {
             &self.output_param_feedback,
             &self.gui_param_changes_for_host,
         )
+    }
+
+    /// Consume parameter-value invalidation without claiming latency requests.
+    pub fn take_parameter_values_changed(&self) -> bool {
+        self.handler.as_ref().is_some_and(|handler|
+            handler.take_restart_mask(RestartFlags_::kParamValuesChanged))
+    }
+
+    /// Drain the latest native touch and any dirty state notification.
+    pub fn take_live_edit_feedback(&self) -> (Option<u32>, bool) {
+        use crate::plugin::{HostNotification, ParameterEditKind};
+        let Some(handler) = &self.handler else { return (None, false); };
+        let touched = handler.take_parameter_edits().into_iter().rev()
+            .find(|edit| matches!(edit.kind, ParameterEditKind::BeginGesture | ParameterEditKind::EndGesture))
+            .map(|edit| edit.id);
+        let dirty = handler.take_host_notifications().into_iter()
+            .any(|notice| matches!(notice, HostNotification::DirtyChanged(true)));
+        (touched, dirty)
     }
 
     /// Read a normalized controller parameter on the owner thread.
@@ -2241,6 +2260,8 @@ impl PluginImpl {
             )));
         }
         self.is_active = true;
+        self.latency = unsafe { self.processor.getLatencySamples() };
+        self.tail = unsafe { self.processor.getTailSamples() };
         Ok(())
     }
 
@@ -3128,6 +3149,20 @@ impl PluginInternal for PluginImpl {
         }
         Ok(())
     }
+
+    fn set_live_transport_context(
+        &mut self,
+        context: crate::plugin::LiveTransportContext,
+    ) -> Result<()> {
+        if let Some(data) = self.process_data.as_mut() {
+            apply_live_transport_context(
+                &mut data.process_context,
+                data.process_context_requirements,
+                context,
+            );
+        }
+        Ok(())
+    }
     fn transport_position(&self) -> Result<crate::plugin::TransportPosition> {
         Ok(self.position)
     }
@@ -3712,6 +3747,33 @@ impl PluginInternal for PluginImpl {
         }
     }
 
+    fn take_live_latency_change(&self) -> bool {
+        self.component_handler.as_ref().is_some_and(|handler| handler.take_latency_change())
+    }
+
+    fn set_live_processing(&mut self, processing: bool) -> Result<()> {
+        let result = unsafe { self.processor.setProcessing(u8::from(processing)) };
+        if result != kResultOk && result != kNotImplemented {
+            return Err(Error::Other(format!("Failed to switch VST3 processing for latency change: {result:#x}")));
+        }
+        self.is_processing = processing;
+        Ok(())
+    }
+
+    fn reactivate_live_latency(&mut self) -> Result<(u32, u32)> {
+        if thread::current().id() != self.control_thread || self.is_processing {
+            return Err(Error::Other("VST3 latency restart requires its suspended processor on the control thread".into()));
+        }
+        let result = self.set_component_active(false);
+        if result != kResultOk {
+            return Err(Error::Other(format!("Failed to deactivate for VST3 latency change: {result:#x}")));
+        }
+        self.is_active = false;
+        self.active_notes.clear();
+        self.activate()?;
+        Ok((self.latency, self.tail))
+    }
+
     fn scoped_live_control(&mut self) -> Result<LiveControl> {
         if thread::current().id() != self.control_thread
             || !self.is_processing
@@ -3722,6 +3784,7 @@ impl PluginInternal for PluginImpl {
             ));
         }
         Ok(LiveControl {
+            handler: self.component_handler.clone(),
             component: self.component.clone(),
             controller: self.controller.clone(),
             single_component: self.single_component,
@@ -5227,6 +5290,37 @@ fn process_context_needs(requirements: Option<u32>, flag: u32) -> bool {
     match requirements {
         Some(requirements) => requirements & flag != 0,
         None => true,
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn apply_live_transport_context(
+    ctx: &mut ProcessContext,
+    requirements: Option<u32>,
+    transport: crate::plugin::LiveTransportContext,
+) {
+    use IProcessContextRequirements_::Flags_ as R;
+    use ProcessContext_::StatesAndFlags_ as S;
+
+    let mask = (S::kRecording | S::kCycleActive | S::kCycleValid | S::kBarPositionValid) as u32;
+    ctx.state &= !mask;
+    if transport.recording {
+        ctx.state |= S::kRecording as u32;
+    }
+    if process_context_needs(requirements, R::kNeedBarPositionMusic as u32) {
+        ctx.barPositionMusic = transport.bar_start_quarters;
+        ctx.state |= S::kBarPositionValid as u32;
+    }
+    if let Some((start, end)) = transport.cycle_quarters {
+        ctx.state |= S::kCycleActive as u32;
+        if process_context_needs(requirements, R::kNeedCycleMusic as u32) {
+            ctx.cycleStartMusic = start;
+            ctx.cycleEndMusic = end;
+            ctx.state |= S::kCycleValid as u32;
+        }
+    } else {
+        ctx.cycleStartMusic = 0.0;
+        ctx.cycleEndMusic = 0.0;
     }
 }
 

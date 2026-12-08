@@ -167,8 +167,19 @@ control pipe, which lets the bridge drain a state larger than the pipe buffer.
 The bridge keeps the original playback block sequence through the exchange.
 An unrecoverable deadline or control-frame error ends the child stream and
 uses the existing aligned dry path. VST3 and offline rendering use the existing
-pipe transport. The bridge delay remains 512 frames while the lower delay and
-transport headers await qualification.
+pipe transport. Both live worker formats receive transport at each 128-frame
+worker block start. CLAP gets the transport event and VST3 gets the
+corresponding process context, including bar, loop, and record state.
+
+A worker can report changed latency and tail with its audio reply. The
+engine takes latency from the reply it actually plays and adjusts preallocated
+compensation on parallel audio, sends, sidechains, and hardware outputs.
+The DAW transport keeps running while the worker handles a plug-in lifecycle
+change. The bridge still has a fixed 512-frame delay. Changes beyond the
+graph's reserved history can lose alignment and cause export to fail.
+Compensated export writes project frames in order and preserves dry audio
+where a latency decrease causes the wet path to skip a position. Export
+length still uses the tail measured when its fresh workers start.
 
 
 ## Live parameters and state-preserving swaps (marathon 05)

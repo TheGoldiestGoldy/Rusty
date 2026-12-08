@@ -1464,7 +1464,7 @@ impl RenderEngine {
         {
             len = len.min(next.saturating_sub(self.project_frame));
         }
-        len.max(1) as usize
+        self.graph.limit_latency_span(len.max(1) as usize)
     }
 
     /// Dispatch the graph's arrangement events due at the current project
@@ -1630,7 +1630,7 @@ impl RenderEngine {
     /// [`Self::process_interleaved`] for a callback that started at
     /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
     pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
-        self.process_interleaved_impl(data, channels, now_ns, true);
+        self.process_interleaved_impl(data, channels, now_ns, true, None);
     }
 
     /// Offline-only [`Self::process_interleaved`]: the same block path, but
@@ -1640,7 +1640,16 @@ impl RenderEngine {
     /// Playback and mixdown export never use this path; they keep the clamp
     /// so export stays identical to what the listener hears.
     pub fn process_interleaved_unclamped(&mut self, data: &mut [f32], channels: usize) {
-        self.process_interleaved_impl(data, channels, live_clock_ns(), false);
+        self.process_interleaved_impl(data, channels, live_clock_ns(), false, None);
+    }
+
+    pub(crate) fn process_export_interleaved(
+        &mut self,
+        data: &mut [f32],
+        latency: &mut [u64],
+        clamp: bool,
+    ) {
+        self.process_interleaved_impl(data, 2, live_clock_ns(), clamp, Some(latency));
     }
 
     fn process_interleaved_impl(
@@ -1649,6 +1658,7 @@ impl RenderEngine {
         channels: usize,
         now_ns: u64,
         clamp: bool,
+        mut latency: Option<&mut [u64]>,
     ) {
         if channels == 0 {
             data.fill(0.0);
@@ -1688,6 +1698,10 @@ impl RenderEngine {
         let mut done = 0;
         while done < total {
             let len = self.next_block(total - done);
+            if let Some(latency) = &mut latency {
+                self.graph
+                    .copy_master_latency(&mut latency[done..done + len]);
+            }
             done += len;
             let master = self.graph.master_output_pair() * 2;
             let rendering = self.playing || self.monitoring;
