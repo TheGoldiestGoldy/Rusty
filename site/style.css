@@ -225,7 +225,7 @@ footer {
 .step, .seq-pages button, .kit-keys button, .seq-controls button { touch-action: manipulation; }
 .step:focus-visible, .pad:focus-visible, .seq-pages button:focus-visible, .seq .row-name:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
 .seq .row-name { border: 0; padding: 0; background: transparent; text-align: left; }
-@media (max-width: 760px) {
+@media (max-width: 900px) {
   .device-body { grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 12px; }
   .device-head { gap: 10px; padding: 12px; }
   .kit-keys { order: 3; flex-basis: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); }
