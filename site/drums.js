@@ -23,6 +23,8 @@
   const seqEl = document.getElementById("seq");
   const scroller = document.getElementById("seqScroll");
   const countEls = [];
+  const followBtn = document.getElementById("seqFollow");
+  followBtn.addEventListener("click", () => followBtn.setAttribute("aria-pressed", String(followBtn.getAttribute("aria-pressed") !== "true")));
   for (const [id, direction] of [["seqLeft", -1], ["seqRight", 1]]) {
     document.getElementById(id).addEventListener("click", () => {
       const stepWidth = seqEl.querySelector(".step").getBoundingClientRect().width + 4;
@@ -220,6 +222,14 @@
       stepEls.forEach((row) => row[s].classList.add("play"));
       lastShown = s;
       countEls.forEach((el, i) => el.classList.toggle("play", i === s));
+      if (followBtn.getAttribute("aria-pressed") === "true") {
+        const rect = countEls[s].getBoundingClientRect();
+        const viewport = scroller.getBoundingClientRect();
+        const labelWidth = corner.getBoundingClientRect().width + 4;
+        if (rect.left < viewport.left + labelWidth || rect.right > viewport.right) {
+          scroller.scrollLeft += rect.left - viewport.left - labelWidth;
+        }
+      }
     }
     requestAnimationFrame(draw);
   }
