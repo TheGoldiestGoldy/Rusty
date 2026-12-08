@@ -1248,7 +1248,6 @@ mod export_tests {
         let schedule = studio.compiled_arrangement_schedule();
 
         let compiled = studio.compiled_plugin_export_graph().unwrap();
-        let latency = compiled.latency_frames as usize;
         render_mix_to_wav_compensated(
             compiled.graph,
             &schedule,
@@ -1275,19 +1274,41 @@ mod export_tests {
             .unwrap();
         controller.seek_arrangement(0, 1).unwrap();
         controller.immediate(EngineCommand::Play).unwrap();
-        let block = 256_usize;
+        let runtime = studio.live_plugin_runtimes.values().next().unwrap();
+        // One worker block per callback so the graph's last delay applies
+        // to the entire callback, even when LSP changes latency after startup.
+        let block = daw_engine::live_plugin::LIVE_BLOCK;
         let block_time = std::time::Duration::from_secs_f64(block as f64 / f64::from(RATE));
         let mut played = Vec::new();
         let mut buffer = vec![0.0_f32; block * 2];
-        while played.len() < (FRAMES as usize + latency) * 2 {
+        let mut delays = HashSet::new();
+        let max_callbacks = (FRAMES as usize + RATE as usize).div_ceil(block);
+        for callback in 0..max_callbacks {
             let started = std::time::Instant::now();
             engine.process_interleaved(&mut buffer, 2);
-            played.extend_from_slice(&buffer);
+            let delay = engine.graph().node_output_latency(MASTER_ID).unwrap() as usize;
+            delays.insert(delay);
+            for (offset, frame) in buffer.chunks_exact(2).enumerate() {
+                let Some(position) = (callback * block + offset).checked_sub(delay) else {
+                    continue;
+                };
+                if position >= FRAMES as usize {
+                    break;
+                }
+                let index = position * 2;
+                if index >= played.len() {
+                    played.resize(index, 0.0);
+                    played.extend_from_slice(frame);
+                }
+            }
+            if played.len() == exported.len() {
+                break;
+            }
             if let Some(rest) = block_time.checked_sub(started.elapsed()) {
                 std::thread::sleep(rest);
             }
         }
-        let played = &played[latency * 2..(FRAMES as usize + latency) * 2];
+        assert_eq!(runtime.missed_blocks.load(Ordering::Relaxed), 0);
         assert_eq!(exported.len(), played.len());
 
         let peak = exported.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
@@ -1297,7 +1318,7 @@ mod export_tests {
             .zip(played)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
-        println!("LSP limiter parity: latency {latency} frames, peak {peak:.4}, max diff {worst:.2e}");
+        println!("LSP limiter parity: delays {delays:?}, peak {peak:.4}, max diff {worst:.2e}");
         assert!(worst < 1e-4, "export and playback differ by {worst}");
         fs::remove_dir_all(dir).unwrap();
     }
