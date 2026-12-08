@@ -273,7 +273,7 @@ h3 { font-family: var(--body); font-weight: 600; letter-spacing: -.015em; }
 /* One unbroken horizontal timeline at every viewport. Scroll only this region. */
 .device-body { grid-template-columns: minmax(0,1fr); align-items: start; }
 .pads { width: 100%; max-width: 390px; justify-self: center; grid-template-columns: repeat(4,minmax(0,1fr)); }
-.pad { aspect-ratio: auto; min-height: 64px; }
+.pad { aspect-ratio: 1; min-height: 56px; }
 .seq-wrap { width: 100%; min-width: 0; }
 .seq-guide { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--ash); margin: 0 0 8px; }
 .seq-scroll-keys { display: flex; gap: 6px; flex: none; }
