@@ -1,0 +1,35 @@
+name: Website and manual checks
+on:
+  pull_request:
+    paths: ["site/**", "docs/explainer/**", "scripts/test-site-mobile.py", ".github/workflows/site-checks.yml", ".github/workflows/pages.yml"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check JavaScript and browser interactions
+        run: |
+          node --check site/drums.js
+          python -m pip install playwright==1.56.0
+          export CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          python -m http.server 8765 --directory site >/tmp/rusty-site-server.log 2>&1 &
+          python scripts/test-site-mobile.py
+      - name: Render manual and verify both supplement pages
+        run: |
+          mkdir -p /tmp/rusty-site-checks
+          browser="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          "$browser" --headless --no-sandbox --disable-gpu --no-pdf-header-footer --virtual-time-budget=15000 --print-to-pdf=/tmp/rusty-site-checks/rusty-architecture-explainer.pdf "file://$PWD/docs/explainer/rusty.html"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq poppler-utils
+          test "$(pdfinfo /tmp/rusty-site-checks/rusty-architecture-explainer.pdf | awk '/^Pages:/ {print $2}')" = 51
+          pdftotext /tmp/rusty-site-checks/rusty-architecture-explainer.pdf /tmp/manual.txt
+          grep -q 'What landed since Edition 02' /tmp/manual.txt
+          grep -q 'From implementation to acceptance' /tmp/manual.txt
+          pdftoppm -f 49 -l 50 -r 120 -png /tmp/rusty-site-checks/rusty-architecture-explainer.pdf /tmp/rusty-site-checks/supplement
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: website-and-manual-verification
+          path: /tmp/rusty-site-checks/
