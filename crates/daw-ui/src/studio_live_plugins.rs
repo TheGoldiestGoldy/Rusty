@@ -956,8 +956,10 @@ mod live_clap_tests {
                 let mut worst = Duration::ZERO;
                 let render = |effect: &mut LivePluginEffect, worst: &mut Duration| {
                     let start = std::time::Instant::now();
-                    for _ in 0..128 { effect.process(StereoFrame { left: 0.25, right: 0.25 }); }
+                    let mut last = StereoFrame::ZERO;
+                    for _ in 0..128 { last = effect.process(StereoFrame { left: 0.25, right: 0.25 }); }
                     *worst = (*worst).max(start.elapsed());
+                    last
                 };
                 for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
                 // SAFETY: this test signals only the child PID it just created.
@@ -968,7 +970,11 @@ mod live_clap_tests {
                 for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
                 // SAFETY: terminate only the isolated child of this test.
                 assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
-                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                for block in 0..20 {
+                    let last = render(&mut effect, &mut worst);
+                    if block > 8 { assert_eq!(last.left, 0.25, "dead effect uses latency-matched dry input"); }
+                    std::thread::sleep(Duration::from_micros(2667));
+                }
                 assert!(runtime.missed_blocks.load(Ordering::Relaxed) > 0);
                 assert!(worst < Duration::from_millis(10), "callback waited for worker: {worst:?}");
                 drop(effect);
