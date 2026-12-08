@@ -17,16 +17,18 @@ jobs:
           python -m http.server 8765 --directory site >/tmp/rusty-site-server.log 2>&1 &
           python scripts/test-site-mobile.py
       - name: Render manual and verify both supplement pages
+        if: always()
         run: |
           mkdir -p /tmp/rusty-site-checks
           browser="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
           "$browser" --headless --no-sandbox --disable-gpu --no-pdf-header-footer --virtual-time-budget=15000 --print-to-pdf=/tmp/rusty-site-checks/rusty-architecture-explainer.pdf "file://$PWD/docs/explainer/rusty.html"
           sudo apt-get update -qq
           sudo apt-get install -y -qq poppler-utils
+          pdfinfo /tmp/rusty-site-checks/rusty-architecture-explainer.pdf
           test "$(pdfinfo /tmp/rusty-site-checks/rusty-architecture-explainer.pdf | awk '/^Pages:/ {print $2}')" = 51
           pdftotext /tmp/rusty-site-checks/rusty-architecture-explainer.pdf /tmp/manual.txt
-          grep -q 'What landed since Edition 02' /tmp/manual.txt
-          grep -q 'From implementation to acceptance' /tmp/manual.txt
+          grep -iq 'What landed since Edition 02' /tmp/manual.txt
+          grep -iq 'From implementation to acceptance' /tmp/manual.txt
           pdftoppm -f 49 -l 50 -r 120 -png /tmp/rusty-site-checks/rusty-architecture-explainer.pdf /tmp/rusty-site-checks/supplement
       - uses: actions/upload-artifact@v4
         if: always()

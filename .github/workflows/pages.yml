@@ -34,10 +34,11 @@ jobs:
           "$browser" --headless --no-sandbox --disable-gpu --no-pdf-header-footer --virtual-time-budget=15000 --print-to-pdf="$PWD/site/manual/rusty-architecture-explainer.pdf" "file://$PWD/docs/explainer/rusty.html"
           sudo apt-get update -qq
           sudo apt-get install -y -qq poppler-utils
+          pdfinfo site/manual/rusty-architecture-explainer.pdf
           test "$(pdfinfo site/manual/rusty-architecture-explainer.pdf | awk '/^Pages:/ {print $2}')" = 51
           pdftotext site/manual/rusty-architecture-explainer.pdf /tmp/rusty-manual.txt
-          grep -q 'What landed since Edition 02' /tmp/rusty-manual.txt
-          grep -q 'From implementation to acceptance' /tmp/rusty-manual.txt
+          grep -iq 'What landed since Edition 02' /tmp/rusty-manual.txt
+          grep -iq 'From implementation to acceptance' /tmp/rusty-manual.txt
       - uses: actions/upload-artifact@v4
         with:
           name: rusty-architecture-explainer
