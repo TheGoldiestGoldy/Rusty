@@ -255,3 +255,10 @@ footer {
   .tour-grid { grid-template-columns: minmax(0,1fr); }
   h1 { font-size: clamp(26px,8vw,48px); overflow-wrap: anywhere; }
 }
+
+/* Very narrow phones: preserve 44px steps without clipping the instrument label. */
+@media (max-width: 340px) {
+  .device-body { padding: 8px; }
+  .seq { grid-template-columns: minmax(48px,1fr) repeat(4,minmax(44px,1fr)); gap: 4px; }
+  .topbar nav { gap: 4px; }
+}
