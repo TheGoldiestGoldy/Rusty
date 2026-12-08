@@ -37,8 +37,8 @@
     <div class="lcd"><span class="lcd-label">LICENCE</span><span class="lcd-value">GPL-3.0+</span></div>
     <div class="lcd"><span class="lcd-label">PRICE</span><span class="lcd-value ember">0.00</span></div>
   </div>
-  <h1>A DAW that feels<br>like an instrument.</h1>
-  <p class="lede">Rusty is a native music workstation for Linux, written in Rust. Black glass, one ember accent, and every control within reach. It is free for life, open source, and built in public.</p>
+  <h1>A music workstation<br>for Linux.</h1>
+  <p class="lede">Record, arrange, sequence and mix on Linux. Rusty is a free, open-source DAW written in Rust. It is still in development.</p>
   <div class="cta">
     <a class="btn ember" href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">BUILD IT</a>
     <a class="btn" href="#play">PLAY THE DRUMS ↓</a>
@@ -51,13 +51,10 @@
   </figure>
 </section>
 
-<!-- STATS -->
-<section class="stats" aria-label="Project numbers">
-  <div><b>16 NOV</b><span>FIRST CODE · 2026</span></div>
-  <div><b>941</b><span>WORKSPACE TESTS PASSED · 7 DEC CHECKPOINT</span></div>
-  <div><b>48</b><span>REALTIME ALLOCATION CHECKS · SAME REPORT</span></div>
-  <div><b>4+5</b><span>BUILT-IN INSTRUMENTS + DRUM KITS</span></div>
-  <div><b>0</b><span>SUBSCRIPTIONS, EVER</span></div>
+<!-- DEVELOPMENT NOTE -->
+<section class="release-note" aria-label="Development status">
+  <p><strong>Development preview</strong> · Linux · Free and open source</p>
+  <a href="#story">Read the latest development notes</a>
 </section>
 
 <!-- TOUR -->
@@ -97,9 +94,16 @@
           <label class="knob-label">SWING <input type="range" id="swing" min="50" max="75" value="54"><output id="swingOut">54%</output></label>
           <label class="knob-label">TEMPO <input type="range" id="bpm" min="70" max="160" value="112"></label>
         </div>
-        <div class="seq-pages" id="seqPages" role="group" aria-label="Choose four sequencer steps"></div>
-        <p class="seq-help">Choose a beat to edit four large steps. All 16 steps continue playing.</p>
-        <div class="seq" id="seq" data-page="0" aria-label="16-step drum sequencer"></div>
+        <div class="seq-guide">
+          <span>16-step pattern · swipe sideways to see every step</span>
+          <div class="seq-scroll-keys">
+            <button type="button" class="key small" id="seqLeft" aria-label="Scroll to earlier steps">←</button>
+            <button type="button" class="key small" id="seqRight" aria-label="Scroll to later steps">→</button>
+          </div>
+        </div>
+        <div class="seq-scroll" id="seqScroll" tabindex="0" role="region" aria-label="Scrollable horizontal drum timeline">
+          <div class="seq" id="seq" aria-label="16-step drum sequencer"></div>
+        </div>
       </div>
     </div>
     <p class="device-foot">Keys <kbd>1</kbd>–<kbd>4</kbd>, <kbd>Q</kbd>–<kbd>R</kbd>, <kbd>A</kbd>–<kbd>F</kbd>, <kbd>Z</kbd>–<kbd>V</kbd> hit the pads. In Rusty the same rack takes your own samples per pad, with tune, decay, pan and choke groups.</p>
@@ -142,11 +146,11 @@
 
 <!-- THINKING -->
 <section class="thinking">
-  <h2><span class="idx">04</span> WHAT WE'RE PROUD OF</h2>
+  <h2><span class="idx">04</span> DESIGN NOTES</h2>
   <div class="ideas">
     <article>
       <span class="code">BLACK GLASS</span>
-      <h3>One colour means "this matters"</h3>
+      <h3>An interface for making music</h3>
       <p>The screen is true OLED black. Ember orange appears only where something is live: the playhead, a selected clip, a lit key. Your eye goes where the music is.</p>
     </article>
     <article>
@@ -156,22 +160,22 @@
     </article>
     <article>
       <span class="code">REAL METERS</span>
-      <h3>Nothing on screen is decoration</h3>
+      <h3>Meters driven by audio</h3>
       <p>Track meters, the output scope and the compressor needle read real peaks from the audio engine. If it moves, sound is moving.</p>
     </article>
     <article>
       <span class="code">SAFE AUDIO</span>
-      <h3>A realtime thread that never waits</h3>
+      <h3>Real-time audio design</h3>
       <p>The audio callback talks to the app only through bounded lock-free queues, and allocation-guard tests cover 48 cases at the 7 December checkpoint. Each plug-in runs in its own process: if one crashes, its insert goes dry and the song keeps playing.</p>
     </article>
     <article>
       <span class="code">BATTERIES IN</span>
-      <h3>Sound on first launch</h3>
+      <h3>Built-in instruments</h3>
       <p>Pianos, synths and five drum kits are built in. No sample packs to hunt for, no licence keys, no account.</p>
     </article>
     <article>
       <span class="code">IN THE OPEN</span>
-      <h3>We publish the failures too</h3>
+      <h3>Development in public</h3>
       <p>Every feature lands with tests and a dated report, and our release gates are public, including the ones still failing. You can check every claim on this page in the repository.</p>
     </article>
   </div>
@@ -214,9 +218,9 @@
   <h2><span class="idx">07</span> FREE FOR LIFE</h2>
   <div class="free-grid">
     <div>
-      <h3>No price. No tiers. No subscription.</h3>
+      <h3>Free and open source.</h3>
       <p>Rusty will stay free for everyone, for good. The licence (GPL-3.0-or-later) guarantees the code stays open: anyone can read it, change it and share it, and nobody can lock it away.</p>
-      <p>The plan is simple. Build the DAW we always wanted, in the open, and let the people who use it decide whether to support it. Donations pay for development time, test hardware and, one day, a team. Contributions of code, sounds, testing and feedback matter just as much.</p>
+      <p>Development is open to contributions from musicians and developers. Donations pay for development time, test hardware and, one day, a team. Contributions of code, sounds, testing and feedback matter just as much.</p>
     </div>
     <div class="support">
       <a class="btn ember" href="#" data-donate="primary">SUPPORT RUSTY</a>
@@ -232,7 +236,7 @@
 <footer>
   <span class="wordmark small">RUSTY<span>.</span></span>
   <span>GPL-3.0-or-later · Made on Linux, in Rust</span>
-  <span>Fonts: Archivo and IBM Plex Mono (SIL OFL)</span>
+  <span>Display and control fonts: Archivo and IBM Plex Mono (SIL OFL)</span>
 </footer>
 
 <script src="tour.js"></script>
