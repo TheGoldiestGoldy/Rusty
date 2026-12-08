@@ -219,7 +219,7 @@ footer {
 
 /* Touch sequencer: keep the complete pattern, edit four steps at phone widths. */
 .seq-wrap, .device-body > *, .kit-keys { min-width: 0; }
-.seq-pages, .seq-help { display: none; }
+
 .step, .seq-pages button, .kit-keys button, .seq-controls button { touch-action: manipulation; }
 .step:focus-visible, .pad:focus-visible, .seq-pages button:focus-visible, .seq .row-name:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
 .seq .row-name { border: 0; padding: 0; background: transparent; text-align: left; }
@@ -234,14 +234,10 @@ footer {
   .seq-controls .key { min-height: 44px; padding: 8px 4px; font-size: 11px; letter-spacing: .03em; }
   .seq-controls .knob-label { grid-column: 1 / -1; display: grid; grid-template-columns: 58px minmax(0,1fr) 4ch; min-height: 44px; gap: 8px; }
   .seq-controls input[type=range] { width: 100%; min-width: 0; height: 44px; margin: 0; }
-  .seq-pages { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; margin-bottom: 8px; }
-  .seq-pages .key { min-height: 44px; padding: 6px 2px; letter-spacing: 0; font-size: 12px; }
-  .seq-pages .key.sounding { box-shadow: inset 0 -3px 0 var(--amber); }
-  .seq-help { display: block; font-size: 12px; color: var(--ash); margin: 0 0 12px; }
-  .seq { grid-template-columns: minmax(58px, 1fr) repeat(4, minmax(44px, 1fr)); gap: 5px; }
+
   .seq .row-name { min-height: 44px; white-space: normal; overflow-wrap: anywhere; font-size: 10px; }
   .step { aspect-ratio: auto; min-height: 44px; min-width: 44px; }
-  .seq[data-page="0"] .step:not([data-page="0"]), .seq[data-page="1"] .step:not([data-page="1"]), .seq[data-page="2"] .step:not([data-page="2"]), .seq[data-page="3"] .step:not([data-page="3"]) { display: none; }
+
   .device-foot { padding: 12px; }
   .topbar { position: static; flex-wrap: wrap; gap: 8px; }
   .topbar nav { flex: 1 1 100%; justify-content: flex-start; gap: 8px; }
@@ -257,7 +253,6 @@ footer {
 /* Very narrow phones: preserve 44px steps without clipping the instrument label. */
 @media (max-width: 340px) {
   .device-body { padding: 8px; }
-  .seq { grid-template-columns: minmax(48px,1fr) repeat(4,minmax(44px,1fr)); gap: 4px; }
   .topbar nav { gap: 4px; }
 }
 
@@ -295,3 +290,6 @@ h3 { font-family: var(--body); font-weight: 600; letter-spacing: -.015em; }
 .seq-count.play { color: var(--ember-hi); background: var(--ember-lo); }
 .seq-corner { font: 500 11px var(--mono); color: var(--ash); align-content: center; }
 @media (max-width: 900px) { .pad { min-height: 56px; } .seq-guide { font-size: 12px; } }
+
+.seq-scroll-keys #seqFollow { letter-spacing: 0; }
+@media (max-width: 560px) { .seq-guide { flex-wrap: wrap; } .seq-scroll-keys { width: 100%; } .seq-scroll-keys #seqFollow { flex: 1; } }
