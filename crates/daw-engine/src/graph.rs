@@ -1148,19 +1148,9 @@ impl DelayLine {
     fn inherit_timing_from(&mut self, old: &mut Self) {
         self.copy_state_from(old);
         if self.taps.is_some() && old.taps.is_some() {
-            if self.buffer.len() <= old.buffer.len() {
-                std::mem::swap(&mut self.buffer, &mut old.buffer);
-                std::mem::swap(&mut self.cursor, &mut old.cursor);
-                std::mem::swap(&mut self.valid_frames, &mut old.valid_frames);
-            } else {
-                let kept = old.valid_frames;
-                let start = (old.cursor + old.buffer.len() - kept) % old.buffer.len();
-                let first = kept.min(old.buffer.len() - start);
-                self.buffer[..first].copy_from_slice(&old.buffer[start..start + first]);
-                self.buffer[first..kept].copy_from_slice(&old.buffer[..kept - first]);
-                self.cursor = kept;
-                self.valid_frames = kept;
-            }
+            std::mem::swap(&mut self.buffer, &mut old.buffer);
+            std::mem::swap(&mut self.cursor, &mut old.cursor);
+            std::mem::swap(&mut self.valid_frames, &mut old.valid_frames);
         }
     }
 
