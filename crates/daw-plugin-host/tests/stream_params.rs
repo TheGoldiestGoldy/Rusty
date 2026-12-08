@@ -655,3 +655,17 @@ fn transport_and_host_notifications_cross_both_clap_paths() {
         }
     }
 }
+
+#[test]
+fn rejected_processor_start_never_announces_readiness() {
+    let output = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"))
+        .arg("stream-clap-effect")
+        .arg(fixture_clap())
+        .arg(rusty_test_clap::PLUGIN_ID)
+        .arg("48000")
+        .env("RUSTY_TEST_CLAP_REJECT_START", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "worker announced readiness");
+}

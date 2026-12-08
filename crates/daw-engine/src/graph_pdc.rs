@@ -23,6 +23,7 @@ pub(super) struct Stage {
     seen: usize,
     first_input: Option<usize>,
     declared_bias: usize,
+    worker_key: u64,
 }
 
 impl Stage {
@@ -43,6 +44,7 @@ impl Stage {
             seen: 0,
             first_input: Some(input),
             declared_bias: 0,
+            worker_key: 0,
         }
     }
 
@@ -113,6 +115,16 @@ impl TapTimeline {
         }
     }
 
+    fn inherit(&mut self, old: &mut Self, clock: usize) {
+        if old.clock_by_phase.is_empty() && !self.clock_by_phase.is_empty() {
+            self.first = old.first;
+            self.steady_until = clock;
+            self.steady_arrival = old.arrival;
+        } else {
+            std::mem::swap(self, old);
+        }
+    }
+
     pub(super) fn delay_to(&self, clock: usize, target: usize) -> Option<usize> {
         if self.arrival == target || self.clock_by_phase.is_empty() {
             return Some(target - self.arrival);
@@ -152,7 +164,8 @@ impl NodeTiming {
         let described = layout.iter().map(|&(_, delay, _)| delay).sum::<usize>();
         let mut excess = described.saturating_sub(declared);
         let mut arrival = input;
-        for (index, delay, live) in layout {
+        for (index, delay, worker_key) in layout {
+            let live = worker_key.is_some();
             // Some engine clients declare the fixed part of a rack's delay
             // separately. Only the worker's change is added to that base.
             let bias = if live { excess.min(delay) } else { 0 };
@@ -160,6 +173,7 @@ impl NodeTiming {
             let mut stage = Stage::new(live.then_some(index), delay - bias, varies, arrival);
             arrival += delay - bias;
             stage.declared_bias = bias;
+            stage.worker_key = worker_key.unwrap_or(0);
             varies |= live;
             stages.push(stage);
         }
@@ -175,6 +189,42 @@ impl NodeTiming {
             output: TapTimeline::new(output, variable_output, history),
             stages,
             instrument: is_instrument,
+        }
+    }
+
+    pub(super) fn live_delay_changed(&self, old: &Self) -> bool {
+        self.stages.iter().any(|stage| {
+            stage.worker_key != 0
+                && old.stages.iter().any(|previous| {
+                    stage.worker_key == previous.worker_key && stage.delay != previous.delay
+                })
+        })
+    }
+
+    pub(super) fn inherit(&mut self, old: &mut Self, clock: usize) {
+        // Old tap history describes the actual PCM in surviving route delay
+        // lines, even when those routes now feed a different mix.
+        self.pre_fx.inherit(&mut old.pre_fx, clock);
+        self.output.inherit(&mut old.output, clock);
+        // Move the input history with each live worker, including when a
+        // device or an upstream route has been added or removed.
+        for (index, stage) in self.stages.iter_mut().enumerate() {
+            let previous = if stage.worker_key != 0 {
+                old.stages.iter_mut().find(|old| {
+                    old.worker_key == stage.worker_key && old.declared_bias == stage.declared_bias
+                })
+            } else {
+                old.stages.get_mut(index).filter(|old| {
+                    old.unit.is_none() && stage.unit.is_none() && old.delay == stage.delay
+                })
+            };
+            if let Some(previous) = previous {
+                if !previous.input.is_empty() {
+                    std::mem::swap(&mut stage.input, &mut previous.input);
+                    std::mem::swap(&mut stage.seen, &mut previous.seen);
+                }
+                std::mem::swap(&mut stage.first_input, &mut previous.first_input);
+            }
         }
     }
 

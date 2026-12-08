@@ -449,6 +449,7 @@ pub struct Studio {
     /// Plug-in editor windows wanted open (studio_plugin_editors.rs); app
     /// session only, never saved.
     plugin_editors: HashMap<(u64, u64), EditorWish>,
+    last_plugin_touch: HashMap<u64, (u64, u64, u32)>,
     /// TAP key burst (studio_tap_tempo.rs).
     tap: TapTempo,
     dirty: bool,
@@ -903,6 +904,7 @@ impl Studio {
             plugin_autoload: false,
             plugin_autoload_tried: HashSet::new(),
             plugin_editors: HashMap::new(),
+            last_plugin_touch: HashMap::new(),
             tap: TapTempo::default(),
             dirty: false,
         };
@@ -3005,6 +3007,7 @@ impl Studio {
             }
         }
         self.plugin_editors.clear();
+        self.last_plugin_touch.clear();
         self.stop_playback();
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;

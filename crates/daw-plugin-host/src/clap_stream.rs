@@ -561,27 +561,13 @@ fn run_mode(
     let param_list = params_ext
         .map(|ext| ext.list(plugin.plugin_shared_handle().as_raw()))
         .unwrap_or_default();
-    {
-        let stdout = io::stdout();
-        let mut output = stdout.lock();
-        let mut ready = [0_u8; READY_BYTES];
-        ready[0] = b'R';
-        ready[1..].copy_from_slice(&timing.encode());
-        output
-            .write_all(&ready)
-            .map_err(|e| format!("CLAP worker readiness: {e}"))?;
-        output
-            .flush()
-            .map_err(|e| format!("Flush CLAP worker readiness: {e}"))?;
-        crate::stream_params::write_list(&mut output, &param_list)?;
-    }
     let mut reported = crate::stream_params::Reported::default();
     for (_, value) in &param_list {
         reported.remember(value.id, value.value);
     }
     let infos: HashMap<u32, PluginParamInfo> = param_list
-        .into_iter()
-        .map(|(info, _)| (info.id, info))
+        .iter()
+        .map(|(info, _)| (info.id, info.clone()))
         .collect();
 
     // The audio thread owns stdin/stdout and the processor from here on;
@@ -613,6 +599,21 @@ fn run_mode(
                         .start_processing()
                         .map_err(|e| format!("Start live CLAP: {e}"))?,
                 );
+                // Publish readiness only after the processor accepted startup.
+                {
+                    let stdout = io::stdout();
+                    let mut output = stdout.lock();
+                    let mut ready = [0_u8; READY_BYTES];
+                    ready[0] = b'R';
+                    ready[1..].copy_from_slice(&timing.encode());
+                    output
+                        .write_all(&ready)
+                        .map_err(|e| format!("CLAP worker readiness: {e}"))?;
+                    output
+                        .flush()
+                        .map_err(|e| format!("Flush CLAP worker readiness: {e}"))?;
+                    crate::stream_params::write_list(&mut output, &param_list)?;
+                }
                 audio_loop(
                     &mut restart,
                     &mut link,

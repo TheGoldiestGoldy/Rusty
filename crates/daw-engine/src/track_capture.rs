@@ -19,6 +19,7 @@ pub struct TrackCaptureStatus {
     first_frame_plus_one: AtomicU64,
     frames: AtomicU64,
     interrupted: AtomicBool,
+    latency_changed: AtomicBool,
 }
 
 impl TrackCaptureStatus {
@@ -34,6 +35,10 @@ impl TrackCaptureStatus {
 
     pub fn interrupted(&self) -> bool {
         self.interrupted.load(Ordering::Acquire)
+    }
+
+    pub fn latency_changed(&self) -> bool {
+        self.latency_changed.load(Ordering::Acquire)
     }
 
     pub fn stop(&self) {
@@ -128,6 +133,7 @@ impl TrackCapture {
 
     fn capture(&mut self, frame: u64, latency: u64, samples: &[StereoFrame]) {
         if self.latency.is_some_and(|expected| expected != latency) {
+            self.status.latency_changed.store(true, Ordering::Release);
             self.interrupt();
             return;
         }
@@ -260,6 +266,27 @@ mod tests {
             assert_eq!(out.as_slice(), graph.capture_block(mixer, 128));
         }
         assert!(peak_pre > 0.1 && peak_post > 0.1);
+    }
+
+    #[test]
+    fn tap_preserves_contiguous_samples_and_reports_latency_change() {
+        let (mut capture, mut queue, status) = TrackCapture::new(1, false, 16);
+        let sample = StereoFrame {
+            left: 0.25,
+            right: -0.5,
+        };
+        capture.capture(100, 0, &[sample; 4]);
+        capture.capture(104, 2, &[StereoFrame::default(); 4]);
+
+        assert!(status.interrupted());
+        assert!(status.latency_changed());
+        assert_eq!(status.first_frame(), Some(100));
+        assert_eq!(status.frames(), 4);
+        for _ in 0..4 {
+            let frame = queue.pop().unwrap();
+            assert_eq!((frame.left, frame.right), (sample.left, sample.right));
+        }
+        assert!(queue.pop().is_err());
     }
 
     #[test]

@@ -453,7 +453,7 @@ type StateExchange = Arc<(Mutex<StateCapture>, Condvar)>;
 pub struct LivePluginControl {
     state_request: Arc<AtomicBool>,
     dirty_notice: Arc<AtomicBool>,
-    touched_notice: Arc<AtomicU64>,
+    touched_notice: Arc<Mutex<Option<(u64, u32)>>>,
     state_slot: StateExchange,
     latency_samples: Arc<AtomicU32>,
     tail_samples: Arc<AtomicU32>,
@@ -598,16 +598,20 @@ impl LivePluginControl {
         self.dirty_notice.swap(false, Ordering::AcqRel)
     }
 
-    pub fn mark_param_touched(&self, id: u32) {
-        self.touched_notice
-            .store(u64::from(id) + 1, Ordering::Release);
+    /// Sequence shared by worker notices and direct parameter gestures.
+    pub fn next_touch_sequence() -> u64 {
+        static TOUCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        TOUCH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn take_touched_notice(&self) -> Option<u32> {
-        self.touched_notice
-            .swap(0, Ordering::AcqRel)
-            .checked_sub(1)
-            .map(|id| id as u32)
+    pub fn mark_param_touched(&self, id: u32) {
+        if let Ok(mut notice) = self.touched_notice.lock() {
+            *notice = Some((Self::next_touch_sequence(), id));
+        }
+    }
+
+    pub fn take_touched_notice(&self) -> Option<(u64, u32)> {
+        self.touched_notice.lock().ok()?.take()
     }
 
     /// Whether a value moved since the last call (then clear the mark).
@@ -1196,7 +1200,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
     let control = LivePluginControl {
         state_request: Arc::new(AtomicBool::new(false)),
         dirty_notice: Arc::new(AtomicBool::new(false)),
-        touched_notice: Arc::new(AtomicU64::new(0)),
+        touched_notice: Arc::new(Mutex::new(None)),
         state_slot: Arc::new((Mutex::new(StateCapture::default()), Condvar::new())),
         latency_samples: Arc::new(AtomicU32::new(0)),
         tail_samples: Arc::new(AtomicU32::new(0)),

@@ -214,16 +214,22 @@ impl EffectRack {
         })
     }
 
-    pub(crate) fn timing_stages(&mut self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+    pub(crate) fn timing_stages(
+        &mut self,
+    ) -> impl Iterator<Item = (usize, usize, Option<u64>)> + '_ {
         self.units
             .iter_mut()
             .enumerate()
             .filter_map(|(index, unit)| match &mut unit.unit {
                 EffectUnit::Live(effect) => {
                     effect.prepare_dry_history();
-                    Some((index, effect.declared_latency_samples(), true))
+                    Some((
+                        index,
+                        effect.declared_latency_samples(),
+                        Some(effect.runtime_key()),
+                    ))
                 }
-                unit => (unit.latency() != 0).then(|| (index, unit.latency(), false)),
+                unit => (unit.latency() != 0).then(|| (index, unit.latency(), None)),
             })
     }
 

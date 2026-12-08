@@ -1143,6 +1143,27 @@ impl DelayLine {
         self.valid_frames = kept;
     }
 
+    /// Transfer the retained PCM that a migrated phase timeline may still
+    /// address. The fading graph keeps the ordinary fade history.
+    fn inherit_timing_from(&mut self, old: &mut Self) {
+        self.copy_state_from(old);
+        if self.taps.is_some() && old.taps.is_some() {
+            if self.buffer.len() <= old.buffer.len() {
+                std::mem::swap(&mut self.buffer, &mut old.buffer);
+                std::mem::swap(&mut self.cursor, &mut old.cursor);
+                std::mem::swap(&mut self.valid_frames, &mut old.valid_frames);
+            } else {
+                let kept = old.valid_frames;
+                let start = (old.cursor + old.buffer.len() - kept) % old.buffer.len();
+                let first = kept.min(old.buffer.len() - start);
+                self.buffer[..first].copy_from_slice(&old.buffer[start..start + first]);
+                self.buffer[first..kept].copy_from_slice(&old.buffer[..kept - first]);
+                self.cursor = kept;
+                self.valid_frames = kept;
+            }
+        }
+    }
+
     /// Constant-time reset: stale buffer values are ignored until re-primed.
     fn clear(&mut self) {
         self.cursor = 0;
@@ -2102,8 +2123,45 @@ impl AudioGraph {
     /// and `old` plays its frames from here until it retires. Returns the
     /// number of sources taken over.
     pub(crate) fn adopt_state_from(&mut self, old: &mut AudioGraph) -> usize {
-        self.hardware_master_delay
-            .copy_state_from(&old.hardware_master_delay);
+        let inherit_timing = old.has_live_latency()
+            && self.has_live_latency()
+            && self.export_input_latency.is_none()
+            && old.export_input_latency.is_none()
+            && (old.timing_active
+                || self
+                    .previous_index
+                    .iter()
+                    .enumerate()
+                    .any(|(index, &from)| {
+                        old.nodes
+                            .get(from)
+                            .is_some_and(|node| node.id == self.nodes[index].id)
+                            && self.timings[index].live_delay_changed(&old.timings[from])
+                    }));
+        if inherit_timing {
+            self.timing_clock = old.timing_clock;
+            self.timing_active = true;
+            if !old.timing_active {
+                for timing in &mut old.timings {
+                    timing.begin_transition(self.timing_clock);
+                }
+            }
+            old.timing_active = false;
+            for timing in &mut self.timings {
+                timing.clear(self.timing_clock);
+            }
+        }
+        let adopt_delay = |new: &mut DelayLine, old: &mut DelayLine| {
+            if inherit_timing {
+                new.inherit_timing_from(old);
+            } else {
+                new.copy_state_from(old);
+            }
+        };
+        adopt_delay(
+            &mut self.hardware_master_delay,
+            &mut old.hardware_master_delay,
+        );
         for (&(pair, node), delay) in self
             .hardware_outputs
             .iter()
@@ -2116,7 +2174,7 @@ impl AudioGraph {
                     pair == old_pair && self.nodes[node].id == old.nodes[old_node].id
                 })
             {
-                delay.copy_state_from(&old.hardware_output_delays[position]);
+                adopt_delay(delay, &mut old.hardware_output_delays[position]);
             }
         }
         old.lend_to.fill(NONE);
@@ -2126,6 +2184,9 @@ impl AudioGraph {
             let from = self.previous_index[index];
             if from >= old.nodes.len() || old.nodes[from].id != self.nodes[index].id {
                 continue;
+            }
+            if inherit_timing {
+                self.timings[index].inherit(&mut old.timings[from], self.timing_clock);
             }
             self.nodes[index]
                 .effects
@@ -2147,7 +2208,7 @@ impl AudioGraph {
                 {
                     lane.take_state_from(old_lane);
                 }
-                self.source_delays[index].copy_state_from(&old.source_delays[from]);
+                adopt_delay(&mut self.source_delays[index], &mut old.source_delays[from]);
                 old.lend_to[from] = index;
                 self.inherited[index] = true;
                 taken += 1;
@@ -2158,10 +2219,7 @@ impl AudioGraph {
                     old.nodes[old.edges[e].source].id == source_id
                         && old.edges[e].tap == self.edges[edge].tap
                 }) {
-                    let (new_edges, old_edges) = (&mut self.edges, &old.edges);
-                    new_edges[edge]
-                        .delay
-                        .copy_state_from(&old_edges[old_edge].delay);
+                    adopt_delay(&mut self.edges[edge].delay, &mut old.edges[old_edge].delay);
                 }
             }
             for (route, &(key_from, slot)) in self.key_incoming[index].iter().enumerate() {
@@ -2170,7 +2228,10 @@ impl AudioGraph {
                     .iter()
                     .position(|&(f, s)| s == slot && old.nodes[f].id == source_id)
                 {
-                    self.key_delays[index][route].copy_state_from(&old.key_delays[from][old_route]);
+                    adopt_delay(
+                        &mut self.key_delays[index][route],
+                        &mut old.key_delays[from][old_route],
+                    );
                 }
             }
         }

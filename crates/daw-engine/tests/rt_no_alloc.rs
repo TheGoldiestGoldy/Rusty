@@ -2670,10 +2670,18 @@ fn count_in_transition_and_punch_bounds_do_not_allocate() {
 
 #[test]
 fn dynamic_latency_propagates_through_serial_inserts_without_allocating() {
+    for swap_frame in [2496, 2592] {
+        assert_serial_insert_latency_through_live_swap(swap_frame);
+    }
+}
+
+fn assert_serial_insert_latency_through_live_swap(swap_frame: usize) {
     use daw_engine::live_plugin::{LIVE_DELAY, PluginTiming, live_plugin_pair};
 
-    let (a, mut worker_a) = live_plugin_pair();
-    let (b, mut worker_b) = live_plugin_pair();
+    let (mut a, mut worker_a) = live_plugin_pair();
+    let (mut b, mut worker_b) = live_plugin_pair();
+    a.set_runtime_key(10);
+    b.set_runtime_key(20);
     let impulse = |left, right| {
         let mut frames = vec![StereoFrame::ZERO; 4096];
         frames[1900] = StereoFrame { left, right };
@@ -2682,25 +2690,46 @@ fn dynamic_latency_propagates_through_serial_inserts_without_allocating() {
             start_frame: 0,
         }
     };
-    let mut wet = NodeSpec::audio(1, impulse(0.125, 0.0));
-    wet.latency_samples = 2 * LIVE_DELAY;
-    wet.effects.add_live(a);
-    wet.effects.add_live(b);
-    let mut builder = GraphBuilder::new(48_000);
-    builder
-        .add_node(wet)
-        .add_node(NodeSpec::audio(2, impulse(0.0, 0.125)))
-        .add_node(NodeSpec::master(3))
-        .route(1, 3, 1.0)
-        .route(2, 3, 1.0);
-    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    let graph = |a, b, delta, add_track| {
+        let mut wet = NodeSpec::audio(1, impulse(0.125, 0.0));
+        wet.latency_samples = 2 * LIVE_DELAY + delta;
+        wet.effects.add_live(a);
+        wet.effects.add_live(b);
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(wet)
+            .add_node(NodeSpec::audio(2, impulse(0.0, 0.125)))
+            .add_node(NodeSpec::master(3))
+            .route(1, 3, 1.0)
+            .route(2, 3, 1.0);
+        if add_track {
+            builder
+                .add_node(NodeSpec::audio(4, Source::Silence))
+                .route(4, 3, 0.0);
+        }
+        builder.build().unwrap()
+    };
+    let (mut controller, mut engine) = create_engine(graph(a, b, 0, false));
+    let (mut a, placeholder_a) = live_plugin_pair();
+    let (mut b, _placeholder_b) = live_plugin_pair();
+    a.set_runtime_key(10);
+    b.set_runtime_key(20);
+    placeholder_a.control().set_reported_latency(256, 0);
+    let mut replacement = Some(graph(a, b, 256, true));
     controller.immediate(EngineCommand::Play).unwrap();
     let mut output = [0.0; 8192];
     let mut history = [StereoFrame::ZERO; 256];
     let mut position = 0;
-    assert_no_alloc(|| {
-        for callback in output.chunks_mut(192) {
-            engine.process_interleaved(callback, 2);
+    {
+        for (i, callback) in output.chunks_mut(192).enumerate() {
+            if i * 96 == swap_frame {
+                assert!(
+                    controller
+                        .replace_graph_live(replacement.take().unwrap(), 1)
+                        .is_ok()
+                );
+            }
+            assert_no_alloc(|| engine.process_interleaved(callback, 2));
             while let Some(mut block) = worker_a.recv() {
                 let latency = if position >= 2048 { 256 } else { 0 };
                 block.timing = Some(PluginTiming { latency, tail: 0 });
@@ -2717,7 +2746,7 @@ fn dynamic_latency_propagates_through_serial_inserts_without_allocating() {
                 assert!(worker_b.send(block));
             }
         }
-    });
+    }
     let nonzero: Vec<_> = output
         .chunks_exact(2)
         .enumerate()

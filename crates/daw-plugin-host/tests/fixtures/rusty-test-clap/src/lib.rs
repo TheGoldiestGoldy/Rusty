@@ -290,7 +290,7 @@ unsafe extern "C" fn activate(plugin: *const clap_plugin, _: f64, _: u32, _: u32
 }
 unsafe extern "C" fn deactivate(_: *const clap_plugin) {}
 unsafe extern "C" fn start_processing(_: *const clap_plugin) -> bool {
-    true
+    std::env::var_os("RUSTY_TEST_CLAP_REJECT_START").is_none()
 }
 unsafe extern "C" fn stop_processing(_: *const clap_plugin) {}
 unsafe extern "C" fn reset(_: *const clap_plugin) {}
