@@ -5,16 +5,25 @@
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::slice;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use vst3::{uid, Class, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
+use vst3::{uid, Class, ComPtr, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
 
 static OWNER: OnceLock<std::thread::ThreadId> = OnceLock::new();
+
+// A worker loads exactly one fixture instance. For its dual-component
+// class this stands in for the component/controller message connection.
+static REQUESTED_LATENCY: AtomicU32 = AtomicU32::new(0);
+
+struct Lookahead {
+    frames: [[f32; 2]; 256],
+    cursor: usize,
+}
 
 fn assert_owner() {
     assert_eq!(
@@ -114,6 +123,9 @@ struct GainProcessor {
     gain: AtomicU64,
     instrument: bool,
     note_held: AtomicBool,
+    latency: AtomicU32,
+    lookahead: Option<RefCell<Lookahead>>,
+    transport_echo: bool,
     #[cfg(feature = "single-component")]
     controller: GainController,
 }
@@ -138,6 +150,14 @@ impl GainProcessor {
             gain: AtomicU64::new(1.0f64.to_bits()),
             instrument: std::env::var_os("RUSTY_VST3_TEST_INSTRUMENT").is_some(),
             note_held: AtomicBool::new(false),
+            latency: AtomicU32::new(0),
+            transport_echo: std::env::var_os("RUSTY_VST3_TEST_TRANSPORT").is_some(),
+            lookahead: std::env::var_os("RUSTY_VST3_TEST_LATENCY").map(|_| {
+                RefCell::new(Lookahead {
+                    frames: [[0.0; 2]; 256],
+                    cursor: 0,
+                })
+            }),
             #[cfg(feature = "single-component")]
             controller: GainController::new(),
         }
@@ -263,7 +283,12 @@ impl IComponentTrait for GainProcessor {
         kResultOk
     }
 
-    unsafe fn setActive(&self, _state: TBool) -> tresult {
+    unsafe fn setActive(&self, state: TBool) -> tresult {
+        assert_owner();
+        if self.lookahead.is_some() && state != 0 {
+            self.latency
+                .store(REQUESTED_LATENCY.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         kResultOk
     }
 
@@ -342,7 +367,8 @@ impl IAudioProcessorTrait for GainProcessor {
     }
 
     unsafe fn getLatencySamples(&self) -> u32 {
-        0
+        assert_owner();
+        self.latency.load(Ordering::Relaxed)
     }
 
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
@@ -449,6 +475,48 @@ impl IAudioProcessorTrait for GainProcessor {
         let output_l = slice::from_raw_parts_mut(output_channels[0], num_samples);
         let output_r = slice::from_raw_parts_mut(output_channels[1], num_samples);
 
+        if self.transport_echo {
+            let context = &*process_data.processContext;
+            use ProcessContext_::StatesAndFlags_ as F;
+            let flag = |bit| if context.state & bit as u32 != 0 { 1.0 } else { 0.0 };
+            let values = [
+                context.projectTimeSamples as f32 / 48_000.0,
+                context.projectTimeMusic as f32 / 16.0,
+                context.tempo as f32 / 100.0,
+                context.timeSigNumerator as f32 / 16.0,
+                context.timeSigDenominator as f32 / 16.0,
+                context.barPositionMusic as f32 / 16.0,
+                context.cycleStartMusic as f32 / 16.0,
+                context.cycleEndMusic as f32 / 16.0,
+                flag(F::kPlaying),
+                flag(F::kRecording),
+                flag(F::kCycleActive),
+                flag(F::kCycleValid),
+                flag(F::kBarPositionValid),
+                flag(F::kProjectTimeMusicValid),
+            ];
+            output_l.fill(0.0);
+            output_r.fill(0.0);
+            output_l[..values.len()].copy_from_slice(&values);
+            output_r[..values.len()].copy_from_slice(&values);
+            return kResultOk;
+        }
+
+        if let Some(history) = &self.lookahead {
+            let mut history = history.borrow_mut();
+            let delayed = self.latency.load(Ordering::Relaxed) != 0;
+            for i in 0..num_samples {
+                let input = [input_l[i], input_r[i]];
+                let cursor = history.cursor;
+                let old = std::mem::replace(&mut history.frames[cursor], input);
+                history.cursor = (cursor + 1) % history.frames.len();
+                let [left, right] = if delayed { old } else { input };
+                output_l[i] = left;
+                output_r[i] = right;
+            }
+            return kResultOk;
+        }
+
         for i in 0..num_samples {
             output_l[i] = 0.5 * gain * input_l[i];
             output_r[i] = 0.5 * gain * input_r[i];
@@ -464,12 +532,23 @@ impl IAudioProcessorTrait for GainProcessor {
 
 impl IProcessContextRequirementsTrait for GainProcessor {
     unsafe fn getProcessContextRequirements(&self) -> u32 {
-        0
+        if self.transport_echo {
+            use IProcessContextRequirements_::Flags_ as R;
+            (R::kNeedProjectTimeMusic
+                | R::kNeedTempo
+                | R::kNeedTimeSignature
+                | R::kNeedBarPositionMusic
+                | R::kNeedCycleMusic) as u32
+        } else {
+            0
+        }
     }
 }
 
 struct GainController {
     gain: Cell<f64>,
+    handler: RefCell<Option<ComPtr<IComponentHandler>>>,
+    dynamic_latency: bool,
 }
 
 impl Class for GainController {
@@ -482,7 +561,31 @@ impl GainController {
     fn new() -> GainController {
         GainController {
             gain: Cell::new(1.0),
+            handler: RefCell::new(None),
+            dynamic_latency: std::env::var_os("RUSTY_VST3_TEST_LATENCY").is_some(),
         }
+    }
+}
+
+impl GainController {
+    unsafe fn set_gain(&self, gain: f64) {
+        self.gain.set(gain);
+        if self.dynamic_latency {
+            let requested = if gain == 0.75 { 256 } else { 0 };
+            if REQUESTED_LATENCY.swap(requested, Ordering::Relaxed) != requested {
+                if let Some(handler) = self.handler.borrow().as_ref() {
+                    assert_eq!(
+                        handler.restartComponent(RestartFlags_::kLatencyChanged),
+                        kResultOk
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe fn set_handler(&self, handler: *mut IComponentHandler) {
+        self.handler
+            .replace(ComRef::from_raw(handler).map(|handler| handler.to_com_ptr()));
     }
 }
 
@@ -613,14 +716,15 @@ impl IEditControllerTrait for GainController {
         assert_owner();
         match id {
             0 => {
-                self.gain.set(value);
+                self.set_gain(value);
                 kResultOk
             }
             _ => kInvalidArgument,
         }
     }
 
-    unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        self.set_handler(handler);
         kResultOk
     }
 
@@ -743,14 +847,15 @@ impl IEditControllerTrait for GainProcessor {
         assert_owner();
         match id {
             0 => {
-                self.controller.gain.set(value);
+                self.controller.set_gain(value);
                 kResultOk
             }
             _ => kInvalidArgument,
         }
     }
 
-    unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        self.controller.set_handler(handler);
         kResultOk
     }
 

@@ -190,6 +190,23 @@ fn stream_export(
     }
     compiled.graph.set_sequencer(ArrangementSequencer::new(schedule));
     let metronome_off = [EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }];
+    if compiled.graph.has_live_latency() {
+        let mut peak = 0.0_f32;
+        let render = daw_engine::offline::render_offline_aligned(
+            compiled.graph,
+            start_frame..start_frame + output_frames,
+            &metronome_off,
+            !unclamped,
+            |samples| {
+                peak = samples.iter().fold(peak, |current, sample| current.max(sample.abs()));
+                write(samples)
+            },
+        );
+        let workers = finish_offline_plugins(compiled.runtimes);
+        render.map_err(|error| error.to_string())?;
+        workers?;
+        return Ok(peak);
+    }
     let mut skipped = 0;
     let mut written = 0;
     let mut peak = 0.0_f32;
@@ -1086,6 +1103,98 @@ mod export_tests {
         let wav = hound::WavReader::open(&output).unwrap();
         assert_eq!(wav.duration(), (1_024 + compiled.tail_frames) as u32);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changing_clap_latency_preserves_paced_playback_and_export_positions() {
+        super::plugin_param_tests::with_fixture(|clap| {
+            const RATE: u32 = 48_000;
+            const FRAMES: u64 = 6_400;
+            const PULSES: [u64; 4] = [512, 2200, 3300, 4700];
+            const DRY_ONLY: u64 = 3968;
+            let dir = std::env::temp_dir().join(format!(
+                "rusty-dynamic-latency-{}", std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let mut studio = Studio::with_sample_rate(RATE);
+            studio.view = View::Arrangement;
+            studio.project = Project::new("dynamic latency", Tempo::default());
+            for (name, left) in [("wet", true), ("dry", false)] {
+                let path = dir.join(format!("{name}.wav"));
+                let mut wav = hound::WavWriter::create(&path, hound::WavSpec {
+                    channels: 2, sample_rate: RATE, bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                }).unwrap();
+                for frame in 0..FRAMES {
+                    let pulse = if PULSES.contains(&frame) || (!left && frame == DRY_ONLY) {
+                        0.125_f32
+                    } else { 0.0 };
+                    wav.write_sample(if left { pulse } else { 0.0 }).unwrap();
+                    wav.write_sample(if left { 0.0 } else { pulse }).unwrap();
+                }
+                wav.finalize().unwrap();
+                studio.add_audio(path);
+                if left {
+                    let mut insert = super::plugin_param_tests::fixture_insert(clap.clone());
+                    insert.class_id = "org.rusty.test.dynamic-latency".into();
+                    studio.project.track_mut(studio.selected_track.unwrap()).unwrap().live_inserts.push(insert);
+                }
+            }
+
+            let schedule = studio.compiled_arrangement_schedule();
+            let compiled = studio.compiled_plugin_export_graph().unwrap();
+            let output = dir.join("export.wav");
+            render_mix_to_wav_compensated(
+                compiled.graph, &schedule, FRAMES, compiled.latency_frames, &output, RATE, compiled.runtimes,
+            ).unwrap();
+            let exported: Vec<f32> = hound::WavReader::open(&output).unwrap()
+                .into_samples::<f32>().map(Result::unwrap).collect();
+            assert_eq!(exported.len(), FRAMES as usize * 2);
+            let impulses = |samples: &[f32]| samples.chunks_exact(2).enumerate()
+                .filter(|(_, s)| s[0].abs() > 0.001 || s[1].abs() > 0.001)
+                .map(|(i, s)| (i as u64, s[0], s[1])).collect::<Vec<_>>();
+            let export = impulses(&exported);
+            assert_eq!(export.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(),
+                [PULSES[0], PULSES[1], PULSES[2], DRY_ONLY, PULSES[3]]);
+            for (frame, left, right) in &export {
+                if *frame == DRY_ONLY {
+                    assert_eq!(*left, 0.0);
+                    assert!(*right > 0.0);
+                } else {
+                    assert_eq!(left.to_bits(), right.to_bits(), "export at {frame}");
+                }
+            }
+
+            let mut graph = studio.compiled_graph_with_live(true).unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            let runtime = studio.live_plugin_runtimes.values().next().unwrap();
+            let pid = runtime.pid.load(Ordering::Relaxed);
+            controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut played = Vec::new();
+            let mut buffer = [0.0; 128 * 2];
+            while played.len() < (FRAMES as usize + 1024) * 2 {
+                let before = std::time::Instant::now();
+                engine.process_interleaved(&mut buffer, 2);
+                played.extend_from_slice(&buffer);
+                assert!(engine.playing());
+                assert_eq!(engine.project_frame(), played.len() as u64 / 2);
+                let period = std::time::Duration::from_secs_f64(128.0 / f64::from(RATE));
+                std::thread::sleep(period.saturating_sub(before.elapsed()));
+            }
+            assert_ne!(pid, 0);
+            assert_eq!(runtime.pid.load(Ordering::Relaxed), pid);
+            assert_eq!(runtime.missed_blocks.load(Ordering::Relaxed), 0);
+            let playback = impulses(&played);
+            assert_eq!(playback.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(),
+                [PULSES[0] + 512, PULSES[1] + 768, PULSES[2] + 768, PULSES[3] + 512]);
+            for (frame, left, right) in playback {
+                assert_eq!(left.to_bits(), right.to_bits(), "playback at {frame}");
+            }
+            fs::remove_dir_all(dir).unwrap();
+        });
     }
 
     /// Export of a real LSP CLAP limiter matches a paced playback capture

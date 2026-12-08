@@ -1664,6 +1664,15 @@ impl ComponentHandler {
         }
     }
 
+    pub fn take_latency_change(&self) -> bool {
+        self.take_restart_mask(RestartFlags_::kLatencyChanged)
+    }
+
+    pub fn take_restart_mask(&self, mask: i32) -> bool {
+        self.restart_flags.load(Ordering::Acquire) & mask != 0
+            && self.restart_flags.fetch_and(!mask, Ordering::AcqRel) & mask != 0
+    }
+
     /// Take the accumulated `restartComponent` flags, clearing them.
     pub fn take_restart_flags(&self) -> crate::plugin::RestartFlags {
         crate::plugin::RestartFlags::from_bits(self.restart_flags.swap(0, Ordering::AcqRel))

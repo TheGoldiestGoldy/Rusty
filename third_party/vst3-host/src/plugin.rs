@@ -737,9 +737,38 @@ pub struct Plugin {
 
 pub use crate::internal::plugin_impl::LiveControl;
 
-/// The processing half of a live instance. It cannot stop, reconfigure or
-/// destroy the plug-in, and never needs to take an editor lock.
+/// The processing half of a live instance. It never takes an editor lock.
 pub struct LiveProcessor<'a>(&'a mut Plugin);
+
+/// A between-block handoff to the instance's owner thread for a latency
+/// restart. The audio half is exclusively borrowed until processing resumes.
+pub struct SuspendedLiveProcessor<'a>(&'a mut Plugin);
+
+impl<'a> SuspendedLiveProcessor<'a> {
+    /// Apply the requested latency change on the original control thread.
+    pub fn reactivate(&mut self) -> Result<(u32, u32)> {
+        self.0.internal.as_mut().expect("an open split has a host").reactivate_live_latency()
+    }
+
+    /// Resume on the audio thread after the owner reactivated the component.
+    pub fn resume(self) -> Result<LiveProcessor<'a>> {
+        self.0.internal.as_mut().expect("an open split has a host").set_live_processing(true)?;
+        Ok(LiveProcessor(self.0))
+    }
+}
+
+impl<'a> LiveProcessor<'a> {
+    /// Consume only the latency flag, leaving unrelated host requests intact.
+    pub fn take_latency_change(&self) -> bool {
+        self.0.internal.as_ref().expect("an open split has a host").take_live_latency_change()
+    }
+
+    /// Stop the processor at a block boundary and hand it to the owner.
+    pub fn suspend_for_latency(self) -> Result<SuspendedLiveProcessor<'a>> {
+        self.0.internal.as_mut().expect("an open split has a host").set_live_processing(false)?;
+        Ok(SuspendedLiveProcessor(self.0))
+    }
+}
 
 impl LiveProcessor<'_> {
     /// Set the transport presented to the next processing call.
@@ -755,6 +784,15 @@ impl LiveProcessor<'_> {
         self.0.set_time_signature(numerator, denominator)?;
         self.0.set_playing(playing)?;
         self.0.set_transport_position(position)
+    }
+
+    /// Set bar, recording, and cycle information for the next live block.
+    pub fn set_transport_context(&mut self, context: LiveTransportContext) -> Result<()> {
+        self.0
+            .internal
+            .as_mut()
+            .expect("an open split has a host")
+            .set_live_transport_context(context)
     }
 
     /// Queue normalized automation for the next processing block.
@@ -806,12 +844,38 @@ pub struct TransportPosition {
     pub quarter_notes: f64,
 }
 
+/// Additional project transport fields supplied at each live block boundary.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LiveTransportContext {
+    /// Start of the current bar in quarter notes.
+    pub bar_start_quarters: f64,
+    /// Active cycle start and end in quarter notes, or no active cycle.
+    pub cycle_quarters: Option<(f64, f64)>,
+    /// Whether the transport is recording.
+    pub recording: bool,
+}
+
 // Internal trait for hiding implementation details
 pub(crate) trait PluginInternal: Send {
+    fn set_live_transport_context(&mut self, _context: LiveTransportContext) -> Result<()> {
+        Err(Error::Other("live transport context is not supported".into()))
+    }
     fn scoped_live_control(&mut self) -> Result<LiveControl> {
         Err(Error::Other(
             "A live split requires a local VST3 instance".into(),
         ))
+    }
+
+    fn take_live_latency_change(&self) -> bool {
+        false
+    }
+
+    fn set_live_processing(&mut self, _processing: bool) -> Result<()> {
+        Err(Error::Other("A latency restart requires a local VST3 instance".into()))
+    }
+
+    fn reactivate_live_latency(&mut self) -> Result<(u32, u32)> {
+        Err(Error::Other("A latency restart requires a local VST3 instance".into()))
     }
 
     fn midi_controller_assignments(

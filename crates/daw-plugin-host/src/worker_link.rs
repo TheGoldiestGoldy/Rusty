@@ -8,7 +8,7 @@
 //! text, the editor) travels as a [`MainJob`]; answers come back as
 //! [`MainReply`]. The audio thread never waits for the main thread to finish a job.
 use daw_engine::plugin_editor::{EditorCommand, Notice};
-use daw_engine::plugin_params::PluginParamValue;
+use daw_engine::plugin_params::{PluginParamInfo, PluginParamValue};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -30,6 +30,7 @@ pub enum MainJob {
 pub enum MainReply {
     State(Result<Vec<u8>, String>),
     Report(Vec<PluginParamValue>),
+    ParamList(Vec<(PluginParamInfo, PluginParamValue)>),
     Notice(Notice),
 }
 
@@ -103,6 +104,7 @@ pub struct Collected {
     pub state: Option<Result<Vec<u8>, String>>,
     pub report: Vec<PluginParamValue>,
     pub report_received: bool,
+    pub param_list: Option<Vec<(PluginParamInfo, PluginParamValue)>>,
     pub notices: Vec<Notice>,
 }
 
@@ -200,6 +202,10 @@ impl AudioLink {
                         None => out.report.push(value),
                     }
                 }
+            }
+            MainReply::ParamList(list) => {
+                out.param_list = Some(list);
+                out.report.clear();
             }
             MainReply::Notice(notice) => out.notices.push(notice),
         }

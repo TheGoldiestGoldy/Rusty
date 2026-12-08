@@ -32,6 +32,23 @@ impl Studio {
         (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
     }
 
+    /// Poll the mapped worker for each insert. Session lane workers may be
+    /// separate instances and must not overwrite the monitor insert's state.
+    fn poll_native_plugin_edits(&mut self) {
+        for (&(track, index), key) in &self.live_clap_controls {
+            let Some(runtime) = self.live_plugin_runtimes.get(key) else { continue; };
+            self.dirty |= runtime.control.take_dirty_notice();
+            if let Some(id) = runtime.control.take_touched_notice()
+                && let Some(insert) = self.project.track_mut(track)
+                    .and_then(|track| track.live_inserts.get_mut(index))
+                && insert.last_touched != Some(id)
+            {
+                insert.last_touched = Some(id);
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Keep values that moved in running workers before they are replaced.
     fn capture_moved_plugin_states(&mut self) {
         let mut moved: Vec<u64> = self

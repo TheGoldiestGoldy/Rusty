@@ -1555,9 +1555,8 @@ impl Studio {
                         )
                     };
                     match prepared {
-                        Ok((effect, control, runtime)) => {
-                            latency += daw_engine::live_plugin::LIVE_DELAY
-                                + control.latency_samples() as usize;
+                        Ok((mut effect, _, runtime)) => {
+                            latency += effect.declared_latency_samples();
                             Self::register_live_insert(
                                 &mut self.live_plugin_runtimes,
                                 &mut self.live_clap_controls,
@@ -1718,12 +1717,11 @@ impl Studio {
                                 )
                             };
                             match prepared {
-                                Ok((instrument, control, runtime)) => {
+                                Ok((mut instrument, _, runtime)) => {
                                     // The external plugin is the sound source: no doubled sine.
                                     spec.source = Source::Silence;
                                     uses_live_instrument = true;
-                                    spec.latency_samples = daw_engine::live_plugin::LIVE_DELAY
-                                        + control.latency_samples() as usize;
+                                    spec.latency_samples = instrument.declared_latency_samples();
                                     // State capture addresses the track's monitor
                                     // instance; transient Session voices restore the
                                     // same saved state independently.
@@ -1771,9 +1769,8 @@ impl Studio {
                                     )
                                 };
                                 match prepared {
-                                    Ok((effect, control, runtime)) => {
-                                        spec.latency_samples += daw_engine::live_plugin::LIVE_DELAY
-                                            + control.latency_samples() as usize;
+                                    Ok((mut effect, _, runtime)) => {
+                                        spec.latency_samples += effect.declared_latency_samples();
                                         Self::register_live_insert(
                                             &mut self.live_plugin_runtimes,
                                             &mut self.live_clap_controls,
@@ -1896,9 +1893,8 @@ impl Studio {
                                 )
                             };
                             match prepared {
-                                Ok((effect, control, runtime)) => {
-                                    bus.latency_samples += daw_engine::live_plugin::LIVE_DELAY
-                                        + control.latency_samples() as usize;
+                                Ok((mut effect, _, runtime)) => {
+                                    bus.latency_samples += effect.declared_latency_samples();
                                     Self::register_live_insert(
                                         &mut self.live_plugin_runtimes,
                                         &mut self.live_clap_controls,
@@ -2780,7 +2776,11 @@ impl Studio {
             && !runtime.bridge.is_finished()
         {
             let control = runtime.control.clone();
-            return Ok((live_adoption_placeholder(key), control, runtime));
+            return Ok((
+                live_adoption_placeholder(key, control.latency_samples()),
+                control,
+                runtime,
+            ));
         }
         let (mut effect, control, mut runtime) = if instrument {
             prepare_live_instrument(insert, rate)
@@ -3663,6 +3663,7 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
 
+        self.poll_native_plugin_edits();
         self.sync_plugin_editors();
         self.begin_hover_help(ctx);
         self.studio_transport(ctx);

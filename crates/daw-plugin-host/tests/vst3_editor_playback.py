@@ -24,6 +24,7 @@ REPORT = 4
 COMMAND = 8
 NOTICES = 8
 SUBSTITUTED = 16
+TIMING = 32
 TRANSPORT = struct.pack("<BBBB8dQi", 1, 4, 4, 0, 120.0, *([0.0] * 7), 0, 0)
 
 
@@ -57,12 +58,14 @@ class Worker:
         self.process = process
         self.instrument = instrument
         self.output = process.stdout.fileno()
-        assert read_exact(self.output, 41)[0] == ord("R")
+        ready = read_exact(self.output, 41)
+        assert ready[0] == ord("R")
+        self.latency, self.tail = struct.unpack_from("<II", ready, 1)
         sized(self.output)  # Parameter list.
         self.blocks = self.late = self.substitutions = 0
         self.worst = 0.0
 
-    def exchange(self, level=None, *, opcode=0, command=None, note_on=False, gain=None):
+    def exchange(self, level=None, *, opcode=0, command=None, note_on=False, gain=None, transport=TRANSPORT):
         control = level is None
         if control:
             opcode |= CONTROL
@@ -72,7 +75,7 @@ class Worker:
             opcode |= PARAMS
         packet = bytearray([opcode])
         if not control:
-            packet.extend(TRANSPORT)
+            packet.extend(transport)
             packet.extend(struct.pack(f"<{BLOCK * 2}f", *([level] * (BLOCK * 2))))
             if self.instrument:
                 midi = bytes([1, 0, 60, 100, 1]) if note_on else b""
@@ -95,6 +98,8 @@ class Worker:
             self.worst = max(self.worst, took)
         else:
             pcm = ()
+        if status & TIMING:
+            self.latency, self.tail = struct.unpack("<II", read_exact(self.output, 8))
         state = sized(self.output) if status & STATE else None
         report = sized(self.output) if status & REPORT else None
         notices = []
@@ -113,11 +118,15 @@ class Worker:
 
 
 @contextmanager
-def start_worker(executable, bundle, gate, instrument, state=None):
+def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False):
     args = [executable, "stream-vst3-instrument" if instrument else "stream-vst3-effect", bundle, str(RATE)]
     if state is not None:
         args.append(state)
     env = {**os.environ, "RUSTY_VST3_TEST_GATE": str(gate)}
+    if dynamic_latency:
+        env["RUSTY_VST3_TEST_LATENCY"] = "1"
+    if transport_echo:
+        env["RUSTY_VST3_TEST_TRANSPORT"] = "1"
     if instrument:
         env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
     else:
@@ -212,6 +221,57 @@ def check_case(executable, bundle, directory, instrument):
     print("  owner-thread formatting and save, state restore, and crash/reopen passed", flush=True)
 
 
+def check_latency(executable, bundle, directory):
+    directory.mkdir()
+    with start_worker(executable, bundle, directory, False, dynamic_latency=True) as worker:
+        pid = worker.process.pid
+        assert worker.latency == 0
+        worker.exchange(0.0, command=1)
+        wait_for("dynamic fixture editor opening", lambda: 1 in worker.exchange(0.0)[3])
+        assert set(worker.exchange(0.5)[0]) == {0.5}
+
+        def change(gain, latency):
+            worker.exchange(0.0, gain=gain)
+            def updated():
+                worker.exchange(0.0)
+                return worker.latency == latency
+            wait_for(f"new VST3 latency of {latency}", updated)
+
+        change(0.75, 256)
+        assert set(worker.exchange(0.0)[0]) == {0.0}
+        assert set(worker.exchange(0.0)[0]) == {0.0}
+        assert set(worker.exchange(0.25)[0]) == {0.0}
+        assert set(worker.exchange(0.0)[0]) == {0.0}
+        assert set(worker.exchange(0.0)[0]) == {0.25}
+        change(0.5, 0)
+        assert set(worker.exchange(0.5)[0]) == {0.5}
+        assert worker.process.pid == pid and worker.substitutions == 0
+        print(f"{bundle.stem} effect: 0 → 256 → 0 samples, verified PCM and same worker with editor open", flush=True)
+
+
+def check_transport(executable, bundle, directory):
+    directory.mkdir()
+    with start_worker(executable, bundle, directory, False, transport_echo=True) as worker:
+        # Each tuple is a block-start header and the values the actual plug-in must see.
+        cases = [
+            (1, 4, 4, 120.0, 0.0, 0, 0.0, None),
+            (7, 7, 8, 90.0, 6.0, 48_000, 3.5, (2.0, 8.0)),
+            (5, 7, 8, 90.0, 2.0, 16_000, 0.0, (2.0, 8.0)),
+            (0, 4, 4, 120.0, 0.0, 0, 0.0, None),
+        ]
+        for flags, num, den, tempo, beats, frame, bar, cycle in cases:
+            start, end = cycle or (0.0, 0.0)
+            header = struct.pack("<BBBB8dQi", flags, num, den, 0, tempo, beats,
+                                 frame / RATE, bar, start, end, start, end, frame, 0)
+            pcm = worker.exchange(0.0, transport=header)[0][::2]
+            expected = [frame / RATE, beats / 16, tempo / 100, num / 16, den / 16,
+                        bar / 16, start / 16, end / 16,
+                        bool(flags & 1), bool(flags & 2), bool(flags & 4),
+                        bool(cycle), True, True]
+            assert all(abs(a - b) < 1e-6 for a, b in zip(pcm, expected)), (pcm[:14], expected)
+        print(f"{bundle.stem} transport: start, seek, loop wrap, recording and stop passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, required=True)
@@ -232,6 +292,8 @@ def main():
             shutil.copyfile(options.target_dir / "debug/librusty_slow_view_fixture.so", contents / f"{name}.so")
             for instrument in (False, True):
                 check_case(options.worker.resolve(), bundle, root / f"{name}-{instrument}", instrument)
+            check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
+            check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")
 
 
 if __name__ == "__main__":

@@ -352,10 +352,37 @@ const LIVE_QUEUE_BLOCKS: usize = 64;
 /// hung third-party process fails the export rather than hanging Rusty.
 const OFFLINE_BLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Timing reported for the plug-in audio in a worker reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PluginTiming {
+    pub latency: u32,
+    pub tail: u32,
+}
+
+impl PluginTiming {
+    pub const STATUS: u8 = 32;
+    pub const SHM_FLAG: u32 = 16;
+
+    pub fn encode(self) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&self.latency.to_le_bytes());
+        bytes[4..].copy_from_slice(&self.tail.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: [u8; 8]) -> Self {
+        Self {
+            latency: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            tail: u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LiveAudioBlock {
     pub sequence: u64,
     pub transport: PluginTransport,
+    pub timing: Option<PluginTiming>,
     pub frames: [StereoFrame; LIVE_BLOCK],
     pub midi_count: u8,
     pub midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
@@ -369,6 +396,7 @@ impl LiveAudioBlock {
         Self {
             sequence,
             transport: PluginTransport::default(),
+            timing: None,
             frames: [StereoFrame::ZERO; LIVE_BLOCK],
             midi_count: 0,
             midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
@@ -424,6 +452,8 @@ type StateExchange = Arc<(Mutex<StateCapture>, Condvar)>;
 #[derive(Clone)]
 pub struct LivePluginControl {
     state_request: Arc<AtomicBool>,
+    dirty_notice: Arc<AtomicBool>,
+    touched_notice: Arc<AtomicU64>,
     state_slot: StateExchange,
     latency_samples: Arc<AtomicU32>,
     tail_samples: Arc<AtomicU32>,
@@ -559,6 +589,27 @@ impl LivePluginControl {
         self.refresh_request.swap(false, Ordering::AcqRel)
     }
 
+    pub fn mark_state_dirty(&self) {
+        self.dirty_notice.store(true, Ordering::Release);
+        self.update_params(|table| table.dirty = true);
+    }
+
+    pub fn take_dirty_notice(&self) -> bool {
+        self.dirty_notice.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn mark_param_touched(&self, id: u32) {
+        self.touched_notice
+            .store(u64::from(id) + 1, Ordering::Release);
+    }
+
+    pub fn take_touched_notice(&self) -> Option<u32> {
+        self.touched_notice
+            .swap(0, Ordering::AcqRel)
+            .checked_sub(1)
+            .map(|id| id as u32)
+    }
+
     /// Whether a value moved since the last call (then clear the mark).
     pub fn take_params_dirty(&self) -> bool {
         self.params
@@ -646,7 +697,9 @@ pub struct LivePluginEffect {
     memory_next: usize,
     selected_output: Option<LiveAudioBlock>,
     next_output: Option<LiveAudioBlock>,
-    dry: [StereoFrame; LIVE_DELAY],
+    prepared_output: bool,
+    audible_latency: Option<u32>,
+    dry: Box<[StereoFrame]>,
     position: u64,
     sequence_base: u64,
     stop: Arc<AtomicBool>,
@@ -918,6 +971,79 @@ impl LivePluginEffect {
         self.midi(0, LiveMidiMessage::Panic);
     }
 
+    /// Choose the same sequenced reply for PDC and audio, before any node
+    /// in this span runs. Standalone bridge callers also prepare on demand.
+    pub(crate) fn prepare_output(&mut self) {
+        if self.prepared_output
+            || self.position < LIVE_DELAY as u64
+            || !self.position.is_multiple_of(LIVE_BLOCK as u64)
+        {
+            return;
+        }
+        self.prepared_output = true;
+        let output_frame = self.position - LIVE_DELAY as u64;
+        let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
+        self.selected_output = None;
+        // Playback performs at most 64 lock-free reads. An export may
+        // wait for its fresh worker, but only to a fixed deadline.
+        let deadline = self
+            .offline_wait
+            .then(|| std::time::Instant::now() + OFFLINE_BLOCK_DEADLINE);
+        loop {
+            let next = self
+                .next_output
+                .take()
+                .or_else(|| self.from_worker.pop().ok());
+            if let Some(block) = next {
+                if block.sequence < expected {
+                    continue;
+                }
+                if block.sequence == expected {
+                    if let Some(timing) = block.timing {
+                        self.audible_latency = Some(timing.latency);
+                    }
+                    self.selected_output = Some(block);
+                } else {
+                    self.next_output = Some(block);
+                }
+                break;
+            }
+            if self.offline_failed
+                || deadline.is_none_or(|limit| std::time::Instant::now() >= limit)
+            {
+                break;
+            }
+            // This branch is unreachable in a realtime graph.
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        if self.selected_output.is_none() {
+            self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+            self.offline_failed |= self.offline_wait;
+        }
+    }
+
+    /// Snapshot startup latency for a graph. The matching change for a
+    /// later block comes only from the selected audio reply.
+    pub fn declared_latency_samples(&mut self) -> usize {
+        LIVE_DELAY + self.audible_latency() as usize
+    }
+
+    /// Build-time reservation for a deadline fallback with the same delay
+    /// as the worker output. Neither reporting latency nor seeking allocates.
+    pub(crate) fn prepare_dry_history(&mut self) {
+        let delay = self.declared_latency_samples();
+        let capacity = crate::graph::pdc::history_capacity(delay);
+        if capacity > self.dry.len() {
+            self.dry = vec![StereoFrame::ZERO; capacity].into();
+        }
+    }
+
+    pub(crate) fn audible_latency(&mut self) -> u32 {
+        *self
+            .audible_latency
+            .get_or_insert_with(|| self.control.latency_samples())
+    }
+
     /// One sample, strictly constant-time apart from bounded ring reads.
     /// The unprocessed dry fallback is delayed by the same fixed 512 frames,
     /// never an unaligned immediate bypass. Late plugin blocks are discarded.
@@ -935,6 +1061,7 @@ impl LivePluginEffect {
             let block = LiveAudioBlock {
                 sequence: self.sequence_base + self.position / LIVE_BLOCK as u64,
                 transport: self.transport,
+                timing: None,
                 frames: self.pending_input,
                 midi_count: self.pending_midi_count,
                 midi: self.pending_midi,
@@ -964,56 +1091,28 @@ impl LivePluginEffect {
                 self.missed_blocks.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let dry_index = self.position as usize % LIVE_DELAY;
-        let fallback = self.dry[dry_index];
-        self.dry[dry_index] = input;
-
+        let dry_index = self.position as usize % self.dry.len();
         let result = if self.position >= LIVE_DELAY as u64 {
             let output_frame = self.position - LIVE_DELAY as u64;
             let index = output_frame as usize % LIVE_BLOCK;
             if index == 0 {
-                let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
-                self.selected_output = None;
-                // Playback performs at most 64 lock-free reads. An export may
-                // wait for its fresh worker, but only to a fixed deadline.
-                let deadline = self
-                    .offline_wait
-                    .then(|| std::time::Instant::now() + OFFLINE_BLOCK_DEADLINE);
-                loop {
-                    let next = self
-                        .next_output
-                        .take()
-                        .or_else(|| self.from_worker.pop().ok());
-                    if let Some(block) = next {
-                        if block.sequence < expected {
-                            continue;
-                        }
-                        if block.sequence == expected {
-                            self.selected_output = Some(block);
-                        } else {
-                            self.next_output = Some(block);
-                        }
-                        break;
-                    }
-                    if self.offline_failed
-                        || deadline.is_none_or(|limit| std::time::Instant::now() >= limit)
-                    {
-                        break;
-                    }
-                    // This branch is unreachable in a realtime graph.
-                    std::thread::sleep(Duration::from_micros(100));
-                }
-                if self.selected_output.is_none() {
-                    self.missed_blocks.fetch_add(1, Ordering::Relaxed);
-                    self.offline_failed |= self.offline_wait;
+                self.prepare_output();
+                self.prepared_output = false;
+            }
+            if let Some(block) = &self.selected_output {
+                block.frames[index]
+            } else {
+                let delay = self.declared_latency_samples();
+                if self.position >= delay as u64 && delay <= self.dry.len() {
+                    self.dry[(self.position as usize - delay) % self.dry.len()]
+                } else {
+                    StereoFrame::ZERO
                 }
             }
-            self.selected_output
-                .as_ref()
-                .map_or(fallback, |block| block.frames[index])
         } else {
             StereoFrame::ZERO
         };
+        self.dry[dry_index] = input;
         self.position = self.position.saturating_add(1);
         result
     }
@@ -1046,8 +1145,8 @@ impl LivePluginEffect {
             event.offset = 0;
         }
         self.position = 0;
+        self.prepared_output = false;
         self.all_notes_off();
-        self.dry.fill(StereoFrame::ZERO);
         self.selected_output = None;
         self.next_output = None;
         self.offline_failed = false;
@@ -1096,6 +1195,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
     static NEXT_WORKER_ID: AtomicUsize = AtomicUsize::new(1);
     let control = LivePluginControl {
         state_request: Arc::new(AtomicBool::new(false)),
+        dirty_notice: Arc::new(AtomicBool::new(false)),
+        touched_notice: Arc::new(AtomicU64::new(0)),
         state_slot: Arc::new((Mutex::new(StateCapture::default()), Condvar::new())),
         latency_samples: Arc::new(AtomicU32::new(0)),
         tail_samples: Arc::new(AtomicU32::new(0)),
@@ -1124,7 +1225,9 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         memory_next: 0,
         selected_output: None,
         next_output: None,
-        dry: [StereoFrame::ZERO; LIVE_DELAY],
+        prepared_output: false,
+        audible_latency: None,
+        dry: vec![StereoFrame::ZERO; LIVE_DELAY].into(),
         position: 0,
         sequence_base: 0,
         stop: Arc::clone(&stop),
