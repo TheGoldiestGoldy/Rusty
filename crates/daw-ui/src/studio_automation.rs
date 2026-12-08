@@ -297,6 +297,8 @@ fn loop_bracket_ui(
     zoom: f32,
     beat_grid: f32,
     drag: &mut Option<LoopDrag>,
+    punch: bool,
+    editable: bool,
 ) -> (Option<Option<ArrangementLoop>>, bool) {
     let beat_x = |beat: f32| lane_left + beat * zoom;
     let to_beat = |x: f32| ((x - lane_left) / zoom.max(1.0)).max(0.0);
@@ -305,7 +307,7 @@ fn loop_bracket_ui(
     let zone = Rect::from_min_max(Pos2::new(lane_left, ruler.top()),
         Pos2::new(ruler.right(), ruler.top() + LOOP_ZONE_H));
     if let Some(range) = current.filter(|r| r.is_valid()) {
-        let color = if range.enabled { EG_AMBER } else { EG_SMOKE };
+        let color = if !range.enabled { EG_SMOKE } else if punch { EG_REC } else { EG_AMBER };
         let (x0, x1) = (beat_x(beats(range.start)), beat_x(beats(range.end)));
         let band = Rect::from_min_max(Pos2::new(x0, ruler.top()), Pos2::new(x1, ruler.top() + 6.0));
         painter.rect_filled(band, 0.0, color.gamma_multiply(0.18));
@@ -314,8 +316,13 @@ fn loop_bracket_ui(
             painter.rect_filled(Rect::from_min_size(Pos2::new(x, ruler.top()), Vec2::new(2.0, 10.0)), 0.0, color);
         }
     }
-    let response = ui.interact(zone, egui::Id::new("arrangement_loop_zone"), Sense::click_and_drag())
-        .help("LOOP BRACKET", "Drag to draw or move the loop. Double-click: on/off.");
+    if !editable { return (None, false); }
+    let (id, name, help) = if punch {
+        ("arrangement_punch_zone", "PUNCH BRACKET", "Drag to set the punch-in and punch-out points. Double-click to enable or disable.")
+    } else {
+        ("arrangement_loop_zone", "LOOP BRACKET", "Drag to draw or move the loop. Double-click: on/off.")
+    };
+    let response = ui.interact(zone, egui::Id::new(id), Sense::click_and_drag()).help(name, help);
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
     let edge_hit = |pos: Pos2| -> Option<LoopDragKind> {
         let range = current.filter(|r| r.is_valid())?;
@@ -529,7 +536,7 @@ impl Studio {
     fn pitch_bend_range_setup(&self) -> Vec<EngineCommand> {
         let mut out = Vec::new();
         for track in &self.project.tracks {
-            if track.kind != TrackKind::Midi
+            if track.kind != TrackKind::Midi || track.frozen.is_some()
                 || track.pitch_bend_range == daw_core::DEFAULT_PITCH_BEND_RANGE
             {
                 continue;
@@ -549,10 +556,7 @@ impl Studio {
     /// Graph nodes that carry a track's fader gain and pan in Arrangement.
     fn automation_nodes(track: &Track) -> Vec<u32> {
         match track.kind {
-            TrackKind::Midi => Self::track_midi_node(track.id).ok().into_iter().collect(),
-            TrackKind::Audio if Self::audio_uses_insert_bus(track) =>
-                Self::live_audio_bus_node(track.id).ok().into_iter().collect(),
-            TrackKind::Audio => Self::track_audio_node(track.id).ok().into_iter().collect(),
+            TrackKind::Audio | TrackKind::Midi => Self::track_mix_nodes(track, false),
             TrackKind::Group => Self::group_node(track.id).ok().into_iter().collect(),
             TrackKind::Return => Self::return_node(track.id).ok().into_iter().collect(),
             TrackKind::Master => Vec::new(),
@@ -591,7 +595,7 @@ impl Studio {
                     AutomationTarget::PluginParam { insert_uid, param_id } => {
                         // The lane drives the insert's running bridge on the
                         // node that carries the track's plug-ins.
-                        if !track.live_inserts.iter().any(|i| i.uid == insert_uid && i.enabled) {
+                        if track.frozen.is_some() || !track.live_inserts.iter().any(|i| i.uid == insert_uid && i.enabled) {
                             continue;
                         }
                         let Some(node) = Self::plugin_node(track) else { continue };
@@ -606,6 +610,9 @@ impl Studio {
                         continue;
                     }
                     AutomationTarget::DeviceParam { .. } => {
+                        if track.frozen.is_some() {
+                            continue;
+                        }
                         let nodes = if track.kind == TrackKind::Audio {
                             [Self::track_audio_node(track.id), Self::monitor_node(track.id)]
                                 .into_iter().filter_map(Result::ok).collect()
@@ -762,6 +769,16 @@ impl Studio {
             return;
         }
         if self.recorder.is_some() || self.midi_take.is_some() {
+            return;
+        }
+        if self.playback_loop_frames() != self.display_loop
+            && self.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| {
+                matches!(&clip.kind, ClipKind::Audio(audio) if self.media.get(&audio.source)
+                    .is_some_and(|prepared| matches!(prepared.asset.as_ref(), AudioAsset::Streamed(_))))
+            })
+        {
+            // The new loop's off-thread PCM windows travel with the graph.
+            self.restart_for_edit();
             return;
         }
         let visible = self.view;

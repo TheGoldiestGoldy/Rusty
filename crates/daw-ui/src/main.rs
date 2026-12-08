@@ -35,11 +35,20 @@ pub(crate) fn plugin_worker_path() -> Result<std::path::PathBuf, String> {
     }
 }
 
+/// A native Rusty project path uses the user-facing project suffix.
+fn is_native_project_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "rusty")
+}
+
 /// Headless preflight: validates the model and decodes its referenced audio.
 /// Does not connect to any sound device.
 fn check_project_file(path: &std::path::Path) -> Result<(), String> {
     use daw_core::{ClipKind, Project};
     use std::collections::HashSet;
+    if !is_native_project_path(path) {
+        return Err("Check a Rusty project with the .rusty extension.".into());
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let mut project: Project =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid project JSON: {e}"))?;
@@ -104,6 +113,18 @@ fn wait_for_probe_transport(wait_ms: u64, mut observed: impl FnMut() -> bool) ->
 
 fn main() -> eframe::Result {
     let args = std::env::args().collect::<Vec<_>>();
+    if let [_, operation, request] = args.as_slice()
+        && operation == daw_engine::driver::JACK_CONTROL_ARG
+    {
+        if let Err(error) = daw_engine::driver::run_jack_control(request) {
+            eprintln!("JACK control request failed: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        daw_engine::driver::set_jack_control_executable(exe);
+    }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("{}", rusty_full_version());
         return Ok(());

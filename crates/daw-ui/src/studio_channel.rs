@@ -69,6 +69,15 @@ impl Studio {
             });
             return;
         };
+        if self.view == View::Arrangement && self.project.tracks.iter().any(|track| track.id == track_id && track.frozen.is_some()) {
+            ui.label("Frozen Arrangement devices");
+            if ui.button("Unfreeze").help("UNFREEZE", "Restore the original devices for Arrangement playback.").clicked()
+                && let Err(error) = self.change_frozen_track(track_id, false)
+            {
+                self.error = Some(error);
+            }
+            return;
+        }
         // The whole tab is a drop zone for Library devices.
         let zone = ui.available_rect_before_wrap();
         if let Some(item) = library_drop_on(ui, zone, Some(kind)) {
@@ -204,19 +213,29 @@ impl Studio {
                     action = Some("toggle");
                 }
                 let name = saved.bundle.file_stem().unwrap_or_default().to_string_lossy();
-                ui.label(
-                    egui::RichText::new(name.to_uppercase())
-                        .font(eg_display(13.0))
-                        .color(if saved.enabled { EG_BONE } else { EG_SMOKE }),
-                )
-                .help(
-                    "LIVE PLUG-IN",
-                    if saved.class_id.is_empty() {
-                        saved.bundle.display().to_string()
-                    } else {
-                        saved.class_id.clone()
-                    },
-                );
+                let name_label = ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(name.to_uppercase())
+                                .font(eg_display(13.0))
+                                .color(if saved.enabled { EG_BONE } else { EG_SMOKE }),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .help(
+                        "LIVE PLUG-IN",
+                        format!(
+                            "{}. Double-click to open or close its window.",
+                            if saved.class_id.is_empty() {
+                                saved.bundle.display().to_string()
+                            } else {
+                                saved.class_id.clone()
+                            }
+                        ),
+                    );
+                if name_label.double_clicked() && saved.enabled {
+                    action = Some("editor");
+                }
                 ui.label(
                     egui::RichText::new(if midi { "INSTRUMENT" } else { "PLUG-IN" })
                         .font(eg_mono(9.0))
@@ -238,9 +257,11 @@ impl Studio {
                     "No saved state"
                 });
             });
+            self.plugin_editor_row(ui, track_id, index, saved.enabled);
             self.plugin_param_section(ui, track_id, index, saved.enabled);
         });
         match action {
+            Some("editor") => self.toggle_plugin_editor(track_id, index),
             Some("toggle") => {
                 if saved.enabled {
                     self.capture_live_plugin_states(Some(track_id));

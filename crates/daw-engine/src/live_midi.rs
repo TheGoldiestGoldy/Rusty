@@ -80,6 +80,12 @@ impl LiveMidiSender {
         sent
     }
 
+    /// Read the callback clock from the MIDI input thread so retrospective
+    /// recording can keep the position at arrival, across later seeks.
+    pub fn clock_snapshot(&self) -> Option<LiveClockSnapshot> {
+        self.telemetry.live_clock()
+    }
+
     /// True when both send to the same engine.
     pub fn same_engine(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.producer, &other.producer)

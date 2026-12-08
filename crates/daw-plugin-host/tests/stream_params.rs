@@ -2,6 +2,15 @@
 //! Launch 02: the stream worker's parameter protocol, end to end against the
 //! in-tree test CLAP (`tests/fixtures/rusty-test-clap`), whose output is its
 //! Level parameter as DC.
+use daw_engine::live_plugin::{LiveAudioBlock, PluginTransport};
+use daw_engine::live_shm::{
+    FLAG_EDITOR_NOTICES, FLAG_PARAMS_REPORT, FLAG_STATE_REPLY, FLAG_WANT_STATE, HostShm,
+    STATE_SAVED_MARKER,
+};
+use daw_engine::plugin_editor::{
+    EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, notice,
+    read_notices,
+};
 use daw_engine::plugin_params::{
     LiveParamEvent, OPCODE_PARAMS, OPCODE_REFRESH, PluginParamValue, STATUS_PARAMS,
     decode_param_list, decode_param_report, encode_param_events, flags,
@@ -9,6 +18,7 @@ use daw_engine::plugin_params::{
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 const BLOCK: usize = 128;
 const AUDIO_BYTES: usize = BLOCK * 2 * 4;
@@ -59,14 +69,34 @@ impl Drop for Worker {
 }
 
 fn spawn(mode: &str, state: Option<&Path>) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
+    spawn_transport(mode, state, None, None, false)
+}
+
+fn spawn_transport(
+    mode: &str,
+    state: Option<&Path>,
+    shared: Option<&HostShm>,
+    gate: Option<&Path>,
+    transport_fixture: bool,
+) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
     command
         .arg(mode)
         .arg(fixture_clap())
         .arg(rusty_test_clap::PLUGIN_ID)
         .arg("48000");
+    if transport_fixture {
+        command.env("RUSTY_TEST_CLAP_TRANSPORT", "1");
+    }
     if let Some(state) = state {
         command.arg(state);
+    }
+    if let Some(shared) = shared {
+        shared.configure_child(&mut command).unwrap();
+        command.env("RUSTY_TEST_CLAP_LARGE_STATE", "1");
+    }
+    if let Some(gate) = gate {
+        command.env("RUSTY_TEST_CLAP_STATE_GATE", gate);
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -95,6 +125,195 @@ fn spawn(mode: &str, state: Option<&Path>) -> (Worker, Vec<(u32, PluginParamValu
     )
 }
 
+#[test]
+fn shared_worker_publishes_audio_before_writing_large_state() {
+    for mode in ["stream-clap-shm-effect", "stream-clap-shm-instrument"] {
+        let (mut ring, _) = HostShm::create(48_000).unwrap();
+        let (mut worker, _) = spawn_transport(mode, None, Some(&ring), None, false);
+        let mut audio = LiveAudioBlock::new(0);
+        audio.params[0] = LiveParamEvent {
+            offset: 50,
+            id: 7,
+            value: 0.75,
+        };
+        audio.param_count = 1;
+        let sequence = ring.publish(&audio, FLAG_WANT_STATE).unwrap();
+        let output = ring
+            .wait_done(sequence, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            output.frames[..50].iter().all(|frame| frame.left == 0.0),
+            "{mode}"
+        );
+        assert!(
+            output.frames[50..].iter().all(|frame| frame.left == 0.5),
+            "{mode}"
+        );
+        let flags = ring.output_flags(sequence);
+        let mut reply = Reply::default();
+        if flags & FLAG_PARAMS_REPORT != 0 {
+            reply.report = decode_param_report(&read_sized(&mut worker.output)).unwrap();
+        }
+        if flags & FLAG_STATE_REPLY != 0 {
+            let mut marker = [0];
+            worker.output.read_exact(&mut marker).unwrap();
+            assert_eq!(marker, [STATE_SAVED_MARKER]);
+            reply.state = Some(read_sized(&mut worker.output));
+        }
+        let reply = wait_for_control_reply(&mut worker, reply, |reply| {
+            reply.state.is_some() && reply.report.iter().any(|value| value.id == 7)
+        });
+        assert!(
+            reply
+                .report
+                .iter()
+                .any(|value| value.id == 7 && value.value == 0.75)
+        );
+        let state = reply.state.unwrap();
+        assert_eq!(state.len(), 128 * 1024);
+        assert_eq!(f64::from_le_bytes(state[..8].try_into().unwrap()), 0.5);
+
+        let next = ring.publish(&LiveAudioBlock::new(1), 0).unwrap();
+        let output = ring
+            .wait_done(next, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            output.frames.iter().all(|frame| frame.left == 0.5),
+            "{mode}"
+        );
+        assert_eq!(ring.output_flags(next), 0);
+    }
+}
+
+#[test]
+#[ignore = "requires RUSTY_TEST_CLAP_STATE_GATE and an Xvfb display"]
+fn active_clap_audio_survives_held_control_work_on_both_transports() {
+    let gate = PathBuf::from(std::env::var_os("RUSTY_TEST_CLAP_STATE_GATE").unwrap());
+    let limit = Duration::from_secs_f64(512.0 / 48_000.0);
+    let gain = LiveParamEvent {
+        offset: 0,
+        id: 7,
+        value: 0.75,
+    };
+    for shared in [false, true] {
+        let mut ring = shared.then(|| HostShm::create(48_000).unwrap().0);
+        let mode = if shared {
+            "stream-clap-shm-effect"
+        } else {
+            "stream-clap-effect"
+        };
+        let (mut worker, _) = spawn_transport(mode, None, ring.as_ref(), Some(&gate), false);
+        let mut sequence = 0;
+        let mut process = |worker: &mut Worker, want_state: bool, param: bool| {
+            let start = Instant::now();
+            if let Some(ring) = ring.as_mut() {
+                let mut packet = LiveAudioBlock::new(sequence);
+                sequence += 1;
+                if param {
+                    packet.params[0] = gain;
+                    packet.param_count = 1;
+                }
+                let flags = if want_state { FLAG_WANT_STATE } else { 0 };
+                let seq = ring.publish(&packet, flags).unwrap();
+                let output = ring.wait_done(seq, start + Duration::from_secs(2)).unwrap();
+                let elapsed = start.elapsed();
+                assert!(output.frames.iter().all(|frame| frame.left == 0.5));
+                let flags = ring.output_flags(seq);
+                if flags & FLAG_PARAMS_REPORT != 0 {
+                    read_sized(&mut worker.output);
+                }
+                assert_eq!(flags & FLAG_STATE_REPLY, 0, "state callback is held");
+                let notices = if flags & FLAG_EDITOR_NOTICES != 0 {
+                    read_notices(&mut worker.output)
+                        .unwrap()
+                        .into_iter()
+                        .map(|value| value.kind)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (elapsed, notices)
+            } else {
+                let opcode = u8::from(want_state) | if param { OPCODE_PARAMS } else { 0 };
+                let reply = block(worker, opcode, &[gain], false);
+                assert!(reply.state.is_none(), "state callback is held");
+                assert!(reply.left.iter().all(|value| *value == 0.5));
+                (start.elapsed(), reply.notices)
+            }
+        };
+        // Warm DSP before making wall-clock assertions.
+        process(&mut worker, false, true);
+        let entered = gate.join("entered");
+        let hold = gate.join("hold");
+        if entered.exists() {
+            std::fs::remove_file(&entered).unwrap();
+        }
+        std::fs::write(&hold, b"").unwrap();
+        let requested = process(&mut worker, true, false).0;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !entered.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let callback_entered = entered.exists();
+        let control_start = Instant::now();
+        worker
+            .input
+            .write_all(&[OPCODE_CONTROL | OPCODE_REFRESH])
+            .unwrap();
+        worker.input.flush().unwrap();
+        let mut status = [0];
+        worker.output.read_exact(&mut status).unwrap();
+        assert_ne!(status[0] & STATUS_CONTROL, 0);
+        assert!(read_trailers(&mut worker, status[0]).state.is_none());
+        let control_elapsed = control_start.elapsed();
+        let next = process(&mut worker, false, false).0;
+        let third = process(&mut worker, false, false).0;
+        std::fs::remove_file(&hold).unwrap();
+        assert!(callback_entered, "no CLAP state callback in {mode}");
+        assert!(
+            [requested, control_elapsed, next, third]
+                .iter()
+                .all(|&elapsed| elapsed < limit),
+            "{mode} missed the {limit:?} deadline: {requested:?}, {control_elapsed:?}, {next:?}, {third:?}"
+        );
+        let state =
+            wait_for_control_reply(&mut worker, Reply::default(), |reply| reply.state.is_some());
+        assert_eq!(
+            f64::from_le_bytes(state.state.unwrap()[..8].try_into().unwrap()),
+            0.5
+        );
+
+        if shared {
+            let mut command = vec![OPCODE_CONTROL | OPCODE_COMMAND];
+            EditorCommand::Open {
+                title: "CLAP ring editor".into(),
+            }
+            .encode(&mut command);
+            worker.input.write_all(&command).unwrap();
+            worker.input.flush().unwrap();
+            let mut status = [0];
+            worker.output.read_exact(&mut status).unwrap();
+            let reply = read_trailers(&mut worker, status[0]);
+            assert!(reply.notices.is_empty(), "the editor is still opening");
+            // No control packets while playback runs. The open notice must
+            // travel with an audio slot once the real X11 view is mapped.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let (_, notices) = process(&mut worker, false, false);
+                assert!(!notices.contains(&notice::EDITOR_FAILED));
+                if notices.contains(&notice::EDITOR_OPEN) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "SHM playback lost the editor open notice"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
 fn read_sized(output: &mut ChildStdout) -> Vec<u8> {
     let mut length = [0_u8; 4];
     output.read_exact(&mut length).unwrap();
@@ -103,14 +322,17 @@ fn read_sized(output: &mut ChildStdout) -> Vec<u8> {
     payload
 }
 
+#[derive(Default)]
 struct Reply {
     left: Vec<f32>,
     state: Option<Vec<u8>>,
     report: Vec<PluginParamValue>,
+    notices: Vec<u8>,
 }
 
 fn block(worker: &mut Worker, opcode: u8, events: &[LiveParamEvent], instrument: bool) -> Reply {
     let mut packet = vec![opcode];
+    packet.extend_from_slice(&PluginTransport::default().encode());
     packet.extend_from_slice(&[0_u8; AUDIO_BYTES]);
     if instrument {
         packet.extend_from_slice(&[0_u8; daw_engine::live_plugin::LIVE_MIDI_PACKET_BYTES]);
@@ -129,17 +351,56 @@ fn block(worker: &mut Worker, opcode: u8, events: &[LiveParamEvent], instrument:
     let left = (0..BLOCK)
         .map(|i| f32::from_le_bytes(audio[i * 8..i * 8 + 4].try_into().unwrap()))
         .collect();
-    let state = (status[0] & 1 != 0).then(|| read_sized(&mut worker.output));
-    let report = if status[0] & STATUS_PARAMS != 0 {
-        decode_param_report(&read_sized(&mut worker.output)).unwrap()
-    } else {
-        Vec::new()
-    };
     Reply {
         left,
-        state,
-        report,
+        ..read_trailers(worker, status[0])
     }
+}
+
+fn read_trailers(worker: &mut Worker, status: u8) -> Reply {
+    assert_eq!(status & 2, 0, "worker refused state capture");
+    Reply {
+        state: (status & 1 != 0).then(|| read_sized(&mut worker.output)),
+        report: if status & STATUS_PARAMS != 0 {
+            decode_param_report(&read_sized(&mut worker.output)).unwrap()
+        } else {
+            Vec::new()
+        },
+        notices: if status & STATUS_NOTICES != 0 {
+            read_notices(&mut worker.output)
+                .unwrap()
+                .into_iter()
+                .map(|value| value.kind)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        ..Reply::default()
+    }
+}
+
+fn wait_for_control_reply(
+    worker: &mut Worker,
+    mut reply: Reply,
+    complete: impl Fn(&Reply) -> bool,
+) -> Reply {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !complete(&reply) {
+        assert!(
+            Instant::now() < deadline,
+            "worker did not return the control result"
+        );
+        worker.input.write_all(&[OPCODE_CONTROL]).unwrap();
+        worker.input.flush().unwrap();
+        let mut status = [0];
+        worker.output.read_exact(&mut status).unwrap();
+        assert_ne!(status[0] & STATUS_CONTROL, 0);
+        let next = read_trailers(worker, status[0]);
+        reply.report.extend(next.report);
+        reply.state = reply.state.or(next.state);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    reply
 }
 
 #[test]
@@ -172,6 +433,11 @@ fn worker_lists_params_applies_sample_stamped_values_and_reports_plugin_changes(
         );
         assert!(reply.left[..50].iter().all(|s| *s == 0.0), "{mode}");
         assert!(reply.left[50..].iter().all(|s| *s == 0.5), "{mode}");
+        let reply = wait_for_control_reply(&mut worker, reply, |reply| {
+            [7, 8]
+                .into_iter()
+                .all(|id| reply.report.iter().any(|value| value.id == id))
+        });
         let level = reply.report.iter().find(|v| v.id == 7).unwrap();
         assert_eq!((level.value, level.text.as_str()), (0.75, "0.50 V"));
         // Follower moved inside the plug-in (output event): Rusty hears of it.
@@ -203,6 +469,9 @@ fn worker_lists_params_applies_sample_stamped_values_and_reports_plugin_changes(
             }],
             instrument,
         );
+        let reply = wait_for_control_reply(&mut worker, reply, |reply| {
+            reply.report.iter().any(|value| value.id == 21)
+        });
         let mode_value = reply.report.iter().find(|v| v.id == 21).unwrap();
         assert_eq!(mode_value.text, "Mode 2");
     }
@@ -221,7 +490,8 @@ fn values_set_live_survive_the_native_state_blob() {
         }],
         false,
     );
-    let state = block(&mut worker, 1, &[], false)
+    let reply = block(&mut worker, 1, &[], false);
+    let state = wait_for_control_reply(&mut worker, reply, |reply| reply.state.is_some())
         .state
         .expect("state saved");
     drop(worker);
@@ -239,4 +509,163 @@ fn values_set_live_survive_the_native_state_blob() {
             .iter()
             .all(|s| *s == -0.5)
     );
+}
+
+#[test]
+fn transport_and_host_notifications_cross_both_clap_paths() {
+    use daw_engine::live_plugin::{PluginTiming, transport_flags::*};
+    use daw_engine::plugin_params::{SHM_PARAM_LIST, STATUS_PARAM_LIST};
+    for mode in ["stream-clap-effect", "stream-clap-shm-effect"] {
+        let mut ring = mode
+            .contains("shm")
+            .then(|| HostShm::create(48_000).unwrap().0);
+        let (mut worker, _) = spawn_transport(mode, None, ring.as_ref(), None, true);
+        let mut announced = false;
+        let mut dirty = false;
+        let mut touched = false;
+        let mut observe = |worker: &mut Worker, has_list, has_notices| {
+            if has_list {
+                let list = decode_param_list(&read_sized(&mut worker.output)).unwrap();
+                assert!(
+                    list.iter()
+                        .any(|(info, _)| info.id == rusty_test_clap::LEVEL)
+                );
+                announced = true;
+            }
+            if has_notices {
+                for notice in read_notices(&mut worker.output).unwrap() {
+                    dirty |= notice.kind == notice::STATE_DIRTY;
+                    touched |= notice.kind == notice::PARAM_TOUCHED
+                        && notice.value == rusty_test_clap::LEVEL;
+                }
+            }
+        };
+        // With no audio submitted, request_flush must still deliver gestures.
+        for _ in 0..10 {
+            worker.input.write_all(&[OPCODE_CONTROL]).unwrap();
+            worker.input.flush().unwrap();
+            let mut status = [0];
+            worker.output.read_exact(&mut status).unwrap();
+            observe(
+                &mut worker,
+                status[0] & STATUS_PARAM_LIST != 0,
+                status[0] & STATUS_NOTICES != 0,
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            announced && dirty && touched,
+            "{mode}: {announced} {dirty} {touched}"
+        );
+        for (sequence, (flags, frame, beats, tempo, num, den, bar)) in [
+            (PLAYING, 0, 0.0, 120.0, 4, 4, 0.0),
+            (
+                PLAYING | RECORDING | LOOP_ACTIVE,
+                48_000,
+                6.0,
+                90.0,
+                7,
+                8,
+                3.5,
+            ),
+            (PLAYING | LOOP_ACTIVE, 16_000, 2.0, 90.0, 7, 8, 0.0),
+            (0, 0, 0.0, 120.0, 4, 4, 0.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let looping = flags & LOOP_ACTIVE != 0;
+            let (start, end) = if looping { (2.0, 8.0) } else { (0.0, 0.0) };
+            let seconds = frame as f64 / 48_000.0;
+            let transport = PluginTransport {
+                flags,
+                project_frame: frame,
+                song_pos_beats: beats,
+                song_pos_seconds: seconds,
+                tempo,
+                time_signature_numerator: num,
+                time_signature_denominator: den,
+                bar_start_beats: bar,
+                loop_start_beats: start,
+                loop_end_beats: end,
+                ..PluginTransport::default()
+            };
+            let (pcm, has_timing) = if let Some(ring) = ring.as_mut() {
+                let mut packet = LiveAudioBlock::new(sequence as u64);
+                packet.transport = transport;
+                let seq = ring.publish(&packet, 0).unwrap();
+                let pcm = ring
+                    .wait_done(seq, Instant::now() + Duration::from_secs(2))
+                    .unwrap();
+                let flags = ring.output_flags(seq);
+                assert_eq!(
+                    flags & (SHM_PARAM_LIST | FLAG_EDITOR_NOTICES | FLAG_PARAMS_REPORT),
+                    0
+                );
+                (
+                    pcm.frames
+                        .iter()
+                        .map(|frame| frame.left)
+                        .collect::<Vec<_>>(),
+                    flags & PluginTiming::SHM_FLAG != 0,
+                )
+            } else {
+                let mut packet = vec![0];
+                packet.extend_from_slice(&transport.encode());
+                packet.extend_from_slice(&[0; AUDIO_BYTES]);
+                worker.input.write_all(&packet).unwrap();
+                worker.input.flush().unwrap();
+                let mut status = [0];
+                let mut pcm = [0; AUDIO_BYTES];
+                worker.output.read_exact(&mut status).unwrap();
+                worker.output.read_exact(&mut pcm).unwrap();
+                assert_eq!(status[0] & !PluginTiming::STATUS, 0);
+                (
+                    pcm.chunks_exact(8)
+                        .map(|p| f32::from_le_bytes(p[..4].try_into().unwrap()))
+                        .collect(),
+                    status[0] & PluginTiming::STATUS != 0,
+                )
+            };
+            assert_eq!(has_timing, sequence == 0);
+            if has_timing {
+                let mut timing = [0; 8];
+                worker.output.read_exact(&mut timing).unwrap();
+                assert_eq!(PluginTiming::decode(timing).tail, 256);
+            }
+            let expected = [
+                tempo / 100.0,
+                beats / 16.0,
+                seconds,
+                bar / 16.0,
+                start / 16.0,
+                end / 16.0,
+                f64::from(num) / 16.0,
+                f64::from(den) / 16.0,
+                f64::from(flags & PLAYING != 0),
+                f64::from(flags & RECORDING != 0),
+                f64::from(looping),
+            ];
+            for (actual, expected) in pcm.iter().zip(expected) {
+                assert!(
+                    (f64::from(*actual) - expected).abs() < 1e-6,
+                    "{mode}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_processor_start_never_announces_readiness() {
+    let output = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"))
+        .arg("stream-clap-effect")
+        .arg(fixture_clap())
+        .arg(rusty_test_clap::PLUGIN_ID)
+        .arg("48000")
+        .env("RUSTY_TEST_CLAP_REJECT_START", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "worker announced readiness");
 }

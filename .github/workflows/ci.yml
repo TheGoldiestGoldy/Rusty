@@ -22,7 +22,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config build-essential libasound2-dev libjack-jackd2-dev \
             libpulse-dev libxkbcommon-dev libwayland-dev libx11-dev \
-            libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
+            libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
+            xvfb xauth xfonts-base libmp3lame-dev
       # Pinned so a new stable release cannot turn CI red with new lints.
       # Bump deliberately: update the version, fix any new Clippy lints, commit.
       - name: Install Rust 1.97.0
@@ -46,7 +47,19 @@ jobs:
       - name: Strict Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run unit and integration tests
-        run: cargo test --workspace --locked
+        # Share the private CI X server across the editor fixtures.
+        env:
+          RUSTY_REQUIRE_X11_TEST: "1"
+          RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
+        run: xvfb-run -a -e /dev/stderr cargo test --workspace --locked
+      - name: Stopped CLAP state capture on both transports
+        run: |
+          gate=$(mktemp -d)
+          trap 'rm -f -- "$gate/entered" "$gate/hold"; rmdir "$gate"' EXIT
+          RUSTY_TEST_CLAP_STATE_GATE="$gate" cargo test --workspace --locked stopped_clap_saves_keep_polling_after_the_first_reply_on_both_transports -- --ignored
+          RUSTY_TEST_CLAP_STATE_GATE="$gate" xvfb-run -a -e /dev/stderr cargo test --locked -p daw-plugin-host --test stream_params active_clap_audio_survives_held_control_work_on_both_transports -- --ignored
+      - name: VST3 editor playback and state under Xvfb
+        run: xvfb-run -a -e /dev/stderr python3 crates/daw-plugin-host/tests/vst3_editor_playback.py --worker target/debug/daw-plugin-host --target-dir target
       - name: Audio thread allocation guard (release build)
         run: cargo test -p daw-engine --release --locked --test rt_no_alloc
       - name: Third-party licence bundle matches Cargo.lock

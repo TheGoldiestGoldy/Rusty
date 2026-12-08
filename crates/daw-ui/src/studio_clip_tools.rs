@@ -240,6 +240,9 @@ impl Studio {
 
     /// Reverse (or un-reverse) clips. A mixed selection becomes all reversed.
     fn toggle_reverse(&mut self, clips: &[(u64, u64)]) -> bool {
+        if !self.arrangement_tracks_editable(clips.iter().map(|(track, _)| *track)) {
+            return false;
+        }
         let states: Vec<bool> = clips.iter().filter_map(|&(track, clip)| {
             let track = self.project.tracks.iter().find(|t| t.id == track)?;
             match &track.all_clips().find(|c| c.id == clip)?.kind {
@@ -267,6 +270,9 @@ impl Studio {
     /// range, so its length changes with the speed; a Session clip keeps its
     /// loop length.
     fn set_audio_pitch(&mut self, track: u64, clip: u64, semitones: f32, cents: f32) -> bool {
+        if !self.arrangement_tracks_editable([track]) {
+            return false;
+        }
         let session = self.view == View::Session;
         let Some(target) = self.project.track_mut(track)
             .and_then(|t| t.all_clips_mut().find(|c| c.id == clip)) else { return false };
@@ -290,6 +296,9 @@ impl Studio {
     /// Ctrl+Up / Ctrl+Down on the selected audio clips (+Shift: octaves).
     fn nudge_selected_pitch(&mut self, steps: f32) -> bool {
         let clips = self.selected_audio_clips();
+        if !self.arrangement_tracks_editable(clips.iter().map(|(track, _)| *track)) {
+            return false;
+        }
         let mut changed = false;
         for (track, clip) in clips {
             let current = self.project.tracks.iter().find(|t| t.id == track)
@@ -321,7 +330,7 @@ impl Studio {
                 }
                 let (audio, start, duration) = (audio.clone(), found.start.ticks(), found.duration.ticks());
                 self.decode_cached(&audio.source)?;
-                let source_len = self.media.get(&audio.source).map_or(0, |m| m.samples.len() as u64);
+                let source_len = self.media.get(&audio.source).map_or(0, |m| m.frames());
                 let rate = audio.playback_rate();
                 let length_frames = self.tick_to_frame(start + duration)
                     .saturating_sub(self.tick_to_frame(start));
@@ -340,7 +349,7 @@ impl Studio {
             }
             SliceTarget::Sample(path) => {
                 self.decode_cached(path)?;
-                let len = self.media.get(path).map_or(0, |m| m.samples.len() as u64);
+                let len = self.media.get(path).map_or(0, |m| m.frames());
                 let bar = self.bar_ticks().max(1);
                 let start = self.tick_at_frame(self.playhead_frame) / bar * bar;
                 let start_frame = self.tick_to_frame(start);
@@ -373,8 +382,8 @@ impl Studio {
         if to <= from {
             return Err("There is no audio in this clip to slice".into());
         }
-        let samples = self.media.get(&source.path).map(|m| Arc::clone(&m.samples))
-            .ok_or("The audio is not decoded yet")?;
+        let samples = self.media.get(&source.path)
+            .ok_or("The audio is not decoded yet")?.resident_frames()?;
         let step_frames = |beats: f64| {
             let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO).map_or(120.0, |t| t.bpm());
             60.0 / bpm * f64::from(self.sample_rate) * beats * source.rate

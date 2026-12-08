@@ -43,6 +43,12 @@ fn full_project() -> Project {
     ));
     project.metronome_enabled = true;
     project.metronome_volume = 0.6;
+    project.count_in_bars = 2;
+    project.punch_range = Some(ArrangementLoop {
+        start: ticks(960),
+        end: ticks(1920),
+        enabled: true,
+    });
     project.session = Some(Default::default());
     project.arrangement_loop = Some(ArrangementLoop {
         start: ticks(0),
@@ -616,4 +622,75 @@ fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
     assert_eq!(loaded.file_version, CURRENT_SCHEMA_VERSION);
     assert!(loaded.read_only.is_none());
     assert_eq!(loaded.project, project);
+}
+
+/// Launch 13: the frozen render is additive. A live project writes none of
+/// the new keys (existing fixtures stay byte-stable), a frozen track round-
+/// trips through save and load, and pre-13 projects without the key load
+/// with `frozen == None`.
+#[test]
+fn frozen_render_is_additive_and_round_trips_without_a_schema_bump() {
+    let plain = String::from_utf8(project_to_json(&full_project(), false).unwrap()).unwrap();
+    assert!(
+        !plain.contains("\"frozen\""),
+        "frozen must be omitted at its default"
+    );
+
+    let mut project = full_project();
+    let track = project
+        .tracks
+        .iter_mut()
+        .find(|track| track.kind == TrackKind::Midi)
+        .expect("the fixture has a MIDI track");
+    track.frozen = Some(daw_core::FrozenRender {
+        path: PathBuf::from("media/Drums frozen.wav"),
+        frames: 48_000,
+    });
+    let saved = project_to_json(&project, true).unwrap();
+    let loaded = load_project_bytes(&saved).unwrap();
+    assert_eq!(loaded.file_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(loaded.project, project);
+    // A pre-13 project without the key loads with `frozen == None`.
+    let json = String::from_utf8(saved).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let tracks = value
+        .as_object_mut()
+        .expect("project JSON is an object")
+        .get_mut("tracks")
+        .expect("project has tracks")
+        .as_array_mut()
+        .expect("tracks is an array");
+    for track in tracks {
+        if let Some(object) = track.as_object_mut() {
+            object.remove("frozen");
+        }
+    }
+    let raw = serde_json::to_vec(&value).unwrap();
+    let old = load_project_bytes(&raw).unwrap();
+    assert_eq!(old.file_version, CURRENT_SCHEMA_VERSION);
+    assert!(
+        old.project
+            .tracks
+            .iter()
+            .all(|track| track.frozen.is_none())
+    );
+}
+
+#[test]
+fn recording_timing_defaults_off_for_v5_and_round_trips_in_v6() {
+    let old = std::fs::read(fixtures().join("v5-current.slate.json")).unwrap();
+    let old = load_project_bytes(&old).unwrap();
+    assert_eq!(old.project.count_in_bars, 0);
+    assert!(old.project.punch_range.is_none());
+    let mut current = old.project;
+    current.count_in_bars = 4;
+    current.punch_range = Some(ArrangementLoop {
+        start: ticks(960),
+        end: ticks(1920),
+        enabled: true,
+    });
+    let snapshot = ProjectSnapshot::new(&current).to_json(false).unwrap();
+    let reopened = load_project_bytes(&snapshot).unwrap();
+    assert_eq!(reopened.project.count_in_bars, 4);
+    assert_eq!(reopened.project.punch_range, current.punch_range);
 }

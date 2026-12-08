@@ -7,12 +7,30 @@
 //! out in small interleaved chunks, so a caller can stream it to disk and
 //! memory stays bounded whatever the length.
 
-use crate::engine::{EngineCommand, create_engine};
+use crate::engine::{Controller, EngineCommand, RenderEngine, create_render_engine};
 use crate::graph::AudioGraph;
 use crate::parallel::{RenderPool, default_workers};
 
 /// Frames per chunk handed to the writer.
 pub const OFFLINE_BLOCK: usize = 1024;
+
+#[derive(Debug)]
+pub enum OfflineRenderError<E> {
+    Media(std::io::Error),
+    Output(E),
+    ExcessivePluginLatency,
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for OfflineRenderError<E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Media(error) => error.fmt(formatter),
+            Self::Output(error) => error.fmt(formatter),
+            Self::ExcessivePluginLatency => formatter
+                .write_str("Plug-in latency exceeded the export graph's compensation limit"),
+        }
+    }
+}
 
 /// Render `frames` stereo frames of `graph`, playing from project frame 0.
 ///
@@ -26,9 +44,80 @@ pub fn render_offline<E>(
     graph: AudioGraph,
     frames: u64,
     setup: &[EngineCommand],
-    mut write: impl FnMut(&[f32]) -> Result<(), E>,
+    write: impl FnMut(&[f32]) -> Result<(), E>,
 ) -> Result<f32, E> {
-    let (mut controller, mut engine) = create_engine(graph);
+    assert!(
+        !graph.has_blocking_media(),
+        "use render_offline_checked for blocking media"
+    );
+    render_offline_checked(graph, frames, setup, write).map_err(|error| match error {
+        OfflineRenderError::Output(error) => error,
+        OfflineRenderError::Media(_) => unreachable!("graph has no blocking media"),
+        OfflineRenderError::ExcessivePluginLatency => {
+            unreachable!("raw render has no latency check")
+        }
+    })
+}
+
+/// Render as in [`render_offline`], with optional blocking disk sources.
+/// A checked source read failure stops the export before handing out a
+/// chunk containing those samples.
+pub fn render_offline_checked<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
+    write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<f32, OfflineRenderError<E>> {
+    render_offline_with_clamp(graph, frames, setup, true, write)
+}
+
+/// Checked offline rendering without the output clamp. Track prints and
+/// stems preserve pre-fader headroom, with the same disk error handling.
+pub fn render_offline_unclamped<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
+    write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<f32, OfflineRenderError<E>> {
+    render_offline_with_clamp(graph, frames, setup, false, write)
+}
+
+fn render_offline_with_clamp<E>(
+    graph: AudioGraph,
+    frames: u64,
+    setup: &[EngineCommand],
+    clamp: bool,
+    mut write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<f32, OfflineRenderError<E>> {
+    let (_controller, mut engine) = start_offline(graph, setup);
+    let mut buffer = vec![0.0_f32; OFFLINE_BLOCK * 2];
+    let mut left = frames;
+    let mut peak = 0.0_f32;
+    while left > 0 {
+        let len = left.min(OFFLINE_BLOCK as u64) as usize;
+        let chunk = &mut buffer[..len * 2];
+        if clamp {
+            engine.process_interleaved(chunk, 2);
+        } else {
+            engine.process_interleaved_unclamped(chunk, 2);
+        }
+        if let Some(error) = engine.graph().media_read_error() {
+            return Err(OfflineRenderError::Media(std::io::Error::new(
+                error.kind(),
+                error.to_string(),
+            )));
+        }
+        peak = chunk
+            .iter()
+            .fold(peak, |peak, sample| peak.max(sample.abs()));
+        write(chunk).map_err(OfflineRenderError::Output)?;
+        left -= len as u64;
+    }
+    Ok(peak)
+}
+
+fn start_offline(graph: AudioGraph, setup: &[EngineCommand]) -> (Controller, RenderEngine) {
+    let (mut controller, mut engine) = create_render_engine(graph);
     engine.set_render_pool(RenderPool::start_offline(default_workers()));
     // A fresh engine's queue holds far more than a few setup commands.
     for &command in setup {
@@ -36,27 +125,78 @@ pub fn render_offline<E>(
     }
     let _ = controller.seek_arrangement(0, 1);
     let _ = controller.immediate(EngineCommand::Play);
+    (controller, engine)
+}
+
+/// Render the requested project range with the master's current processing
+/// delay removed. A longer delay repeats project positions; write each once.
+/// A shorter delay can omit positions; preserve the export clock with silence.
+pub fn render_offline_aligned<E>(
+    mut graph: AudioGraph,
+    range: std::ops::Range<u64>,
+    setup: &[EngineCommand],
+    clamp: bool,
+    mut write: impl FnMut(&[f32]) -> Result<(), E>,
+) -> Result<(), OfflineRenderError<E>> {
+    graph.keep_export_mix_clock();
+    let (_controller, mut engine) = start_offline(graph, setup);
     let mut buffer = vec![0.0_f32; OFFLINE_BLOCK * 2];
-    let mut left = frames;
-    let mut peak = 0.0_f32;
-    while left > 0 {
-        let len = left.min(OFFLINE_BLOCK as u64) as usize;
-        let chunk = &mut buffer[..len * 2];
-        engine.process_interleaved(chunk, 2);
-        peak = chunk
-            .iter()
-            .fold(peak, |peak, sample| peak.max(sample.abs()));
-        write(chunk)?;
-        left -= len as u64;
+    let mut latency = vec![0; OFFLINE_BLOCK];
+    let silence = [0.0_f32; OFFLINE_BLOCK * 2];
+    let mut render_frame = 0_u64;
+    let mut output_frame = range.start;
+    while output_frame < range.end {
+        let len = (range.end - output_frame).min(OFFLINE_BLOCK as u64) as usize;
+        engine.process_export_interleaved(&mut buffer[..len * 2], &mut latency[..len], clamp);
+        if let Some(error) = engine.graph().media_read_error() {
+            return Err(OfflineRenderError::Media(std::io::Error::new(
+                error.kind(),
+                error.to_string(),
+            )));
+        }
+        if engine.graph().excessive_live_latency() {
+            return Err(OfflineRenderError::ExcessivePluginLatency);
+        }
+        let mut offset = 0;
+        while offset < len && output_frame < range.end {
+            let delay = latency[offset];
+            let length = latency[offset..len]
+                .iter()
+                .take_while(|&&value| value == delay)
+                .count();
+            let from = render_frame + offset as u64;
+            let position = from.saturating_sub(delay);
+            let skip = (output_frame + delay)
+                .saturating_sub(from)
+                .min(length as u64);
+            if position > output_frame {
+                let mut gap = (position - output_frame).min(range.end - output_frame);
+                output_frame += gap;
+                while gap != 0 {
+                    let chunk = gap.min(OFFLINE_BLOCK as u64);
+                    write(&silence[..chunk as usize * 2]).map_err(OfflineRenderError::Output)?;
+                    gap -= chunk;
+                }
+            }
+            let take = (length as u64 - skip).min(range.end - output_frame);
+            if take != 0 {
+                let begin = offset + skip as usize;
+                write(&buffer[begin * 2..(begin + take as usize) * 2])
+                    .map_err(OfflineRenderError::Output)?;
+                output_frame += take;
+            }
+            offset += length;
+        }
+        render_frame += len as u64;
     }
-    drop(controller);
-    Ok(peak)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::arrangement_schedule::ArrangementSchedule;
+    use crate::engine::create_engine;
     use crate::graph::{GraphBuilder, NodeSpec, Source};
     use crate::sequencer::ArrangementSequencer;
 
@@ -130,6 +270,32 @@ mod tests {
             None,
             "{:?}",
             first.map(|i| (i, exported[i], played[i]))
+        );
+    }
+
+    #[test]
+    fn intermediate_render_preserves_headroom_and_mixdown_clamps_the_same_samples() {
+        let frames = OFFLINE_BLOCK as u64 + 173;
+        let mut intermediate = Vec::new();
+        let peak = render_offline_unclamped(tone_graph(), frames, &[], |chunk| {
+            intermediate.extend_from_slice(chunk);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert!(peak > 1.0);
+        let mut mix = Vec::new();
+        render_offline(tone_graph(), frames, &[], |chunk| {
+            mix.extend_from_slice(chunk);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(mix.len(), frames as usize * 2);
+        assert_eq!(intermediate.len(), mix.len());
+        assert!(
+            intermediate
+                .iter()
+                .zip(mix)
+                .all(|(&raw, mixed)| raw.clamp(-1.0, 1.0) == mixed)
         );
     }
 

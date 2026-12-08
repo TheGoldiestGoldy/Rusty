@@ -10,10 +10,10 @@ OLED black, one ember accent, and every control within reach.
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-ff5a1f?style=flat-square&labelColor=000)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-eeebe4?style=flat-square&labelColor=000)](docs/RUSTY_DESKTOP_INSTALL.md)
 [![Rust 1.97](https://img.shields.io/badge/rust-1.97-ffb01f?style=flat-square&labelColor=000)](rust-toolchain.toml)
-[![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rustie/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rustie/actions)
+[![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rusty/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rusty/actions)
 [![Status: development preview](https://img.shields.io/badge/status-development%20preview-8b8780?style=flat-square&labelColor=000)](docs/PROJECT_STATUS.md)
 
-[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rustie/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rustie/manual/) ([PDF](site/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
+[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) ([PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
 
 <br>
 
@@ -31,7 +31,7 @@ Making music on Linux shouldn't mean choosing between a tool that feels like a s
 
 Its first code was written on 16 November 2026. Two weeks later it records audio, plays MIDI through its own pianos, synths and drum rack, swings a groove, ducks a pad under the kick, launches clips, automates the mix, hosts CLAP and VST3 plug-ins in separate processes, and saves everything to a readable project file. The 1 December settings PR reports 498 passing tests (five ignored); hardware acceptance remains separate. It's not finished, and we say exactly where it falls short [further down](#where-it-stands-today). But it already feels like an instrument, and that's the part we care about most.
 
-> **Try it in your browser.** The [interactive tour](https://thegoldiestgoldy.github.io/Rustie/) has a playable drum rack built from Rusty's own factory voices, sound previews of every built-in instrument, and a clickable walk through the interface.
+> **Try it in your browser.** The [interactive tour](https://thegoldiestgoldy.github.io/Rusty/) has a playable drum rack built from Rusty's own factory voices, sound previews of every built-in instrument, and a clickable walk through the interface.
 
 <br>
 
@@ -92,6 +92,22 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 
 <br>
 
+## Development update — 8 December 2026
+
+**Development preview; release acceptance remains open.** Evidence baseline: merged main `b5ea582` (7 December). The numbers below are reported by the cited test runs, not a new benchmark on the release build.
+
+| Workstream | Merged implementation and evidence | Still open |
+|---|---|---|
+| Direct ALSA and JACK | [#82](https://github.com/TheGoldiestGoldy/Rusty/pull/82), [#86](https://github.com/TheGoldiestGoldy/Rusty/pull/86): AIR 192\|6 stereo capture at 48 kHz/128 frames; standalone JACK recording fixture | Physical listening, timing and backend acceptance |
+| Disk streaming | [#83](https://github.com/TheGoldiestGoldy/Rusty/pull/83)–[#87](https://github.com/TheGoldiestGoldy/Rusty/pull/87): 20-minute PCM parity; 30-minute take; cached peaks; bounded export; 32-track, 60-second run with no steady disk starvation | Sustained hardware stress and listening |
+| Recording calibration and recovery | [#89](https://github.com/TheGoldiestGoldy/Rusty/pull/89), [#90](https://github.com/TheGoldiestGoldy/Rusty/pull/90): measured/manual per-route offset, monitor drift handling, preservation of interrupted takes | Analogue loopback, audible alignment and recovery |
+| Physical routing | [#91](https://github.com/TheGoldiestGoldy/Rusty/pull/91): selectable mono inputs and stereo output pairs; five-channel fixtures | Physical interface routing and listening |
+| Plug-ins | [#55](https://github.com/TheGoldiestGoldy/Rusty/pull/55), [#80](https://github.com/TheGoldiestGoldy/Rusty/pull/80): VST3 editor/processor split, transport block timing, CLAP shared memory; 941 workspace tests and 48 allocation checks at the [reported checkpoint](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-07-vst3-live-host-split.md) | Production VST3 listening, dynamic latency, VST3 shared memory and soak |
+| Export | [#70](https://github.com/TheGoldiestGoldy/Rusty/pull/70): Arrangement bounce/freeze, aligned stems, WAV, FLAC, optional system LAME MP3, MIDI | Listening and documented freeze/sidechain restrictions |
+| Project safety | [#88](https://github.com/TheGoldiestGoldy/Rusty/pull/88): Save As protects a read-only original even through equivalent paths | Desktop acceptance |
+
+Next: close the physical audio and plug-in acceptance gates, then complete plug-in management, native automation, tempo/meter maps, comping and warping. Device racks, sampler/drum rack, instruments and effects, Session workflows, library improvements, accessibility, packaging and release qualification follow. No date or feature-completion percentage is promised. Native PipeWire desktop integration [#81](https://github.com/TheGoldiestGoldy/Rusty/pull/81) remains open.
+
 ## Development progress
 
 | Date | Milestone |
@@ -116,9 +132,9 @@ The full record, with every report and screenshot, is in the [development story]
 
 We want Rusty to become the DAW people reach for first, on Linux and then everywhere. Not by copying the big names feature for feature, but by being the one that feels best to play, never gets in the way, and never asks for money to unlock your own music.
 
-1. **Beta 1: make and save a song.** Record, edit, mix, save, reopen and export on real hardware. Most of the work is done; what's left is hardware listening and packaging. ([release decision](docs/BETA1_RELEASE_DECISION.md))
+1. **Beta 1: make and save a song.** Record, edit, mix, save, reopen and export on real hardware. Physical recording-to-export, hardware listening, reliability and packaging acceptance remain. ([release decision](docs/BETA1_RELEASE_DECISION.md))
 2. **Beta 2: make it dependable.** Device recovery, measured latency, long sessions, clean installs on more than one distribution.
-3. **Engine 2.0: scale to real sessions.** Core milestones are merged: track-based graph nodes, block processing, multi-core rendering, engine-owned Arrangement sequencing and shared offline rendering. Next: knobs and edits that keep every other sound playing, a Session View without the 48-clip limit, disk streaming for long audio and a native PipeWire backend, then hardware validation.
+3. **Engine 2.0: scale to real sessions.** Core milestones are merged: track-based graph nodes, block processing, multi-core rendering, engine-owned Arrangement sequencing and shared offline rendering. Session capacity, live block ramps and disk streaming have landed. Native PipeWire desktop integration and physical-device qualification remain.
 4. **v1: a production tool.** Plug-in editor windows and parameter automation, sends and returns, time-stretching, MIDI and stem interchange, automation in exports.
 5. **Beyond.** More instruments, macOS and Windows builds, and [Autonatural](docs/AUTONATURAL.md), our research into pitch correction that keeps a singer's expression.
 
@@ -144,9 +160,9 @@ Development is funded by people who choose to support it. Donations pay for deve
 
 Rusty is a **development preview**. Here is what it can't do yet, so nobody is surprised:
 
-- **Mid-size sessions.** Up to 128 tracks and 4,096 Arrangement clips (48 in the Session view). The engine renders blocks across real-time workers when scheduling permits, falling back to one core otherwise. Session playback and recording edits can still restart playback.
-- **Plug-in support is partial.** Live CLAP/VST3 instruments and effects, including multiple inserts on audio tracks and groups, are implemented for limited tested combinations. Native editor windows, parameter control and automation remain unfinished.
-- **Export compatibility is still narrow.** WAV export follows the Arrangement graph, automation and enabled CLAP/VST3 inserts with fresh isolated instances, summed latency compensation and finite reported tails. Only named LSP/Surge fixtures have passed headless PCM tests; this is not a broad plug-in or heard-audio parity claim.
+- **Mid-size sessions.** Up to 128 tracks and 4,096 Arrangement clips; Session has 1,024 scenes and 8,192 slots. The engine renders blocks across real-time workers when scheduling permits, falling back to one core otherwise. Session playback and recording edits can still restart playback.
+- **Plug-in support is partial.** Live CLAP/VST3 instruments and effects, including multiple inserts on audio tracks and groups, are implemented for limited tested combinations. Editor and parameter infrastructure is merged for tested combinations; dynamic latency, production plug-in listening and VST3 shared memory remain unfinished.
+- **Export compatibility is still being qualified.** Arrangement bounce, freeze, flatten and stem export are merged, with WAV, FLAC, optional system LAME MP3 and MIDI. Freeze is Arrangement-only; some external sidechain and post-fader combinations are restricted. Named fixtures do not establish broad compatibility or heard-audio parity.
 - Linux only for now. Beta 1 is waiting on hardware listening tests. ([status](docs/PROJECT_STATUS.md) · [known limitations](docs/KNOWN_LIMITATIONS.md))
 
 <br>
@@ -156,8 +172,8 @@ Rusty is a **development preview**. Here is what it can't do yet, so nobody is s
 On a recent Ubuntu, Debian, Fedora or Arch system, one script installs the build packages and Rust, builds Rusty and adds it to your app menu:
 
 ```bash
-git clone https://github.com/TheGoldiestGoldy/Rustie.git
-cd Rustie
+git clone https://github.com/TheGoldiestGoldy/Rusty.git
+cd Rusty
 ./scripts/bootstrap-rusty.sh
 ```
 
@@ -185,9 +201,9 @@ cargo test --workspace --locked
 
 ## Architecture explainer
 
-[**Read the illustrated 27-page architecture guide**](docs/ARCHITECTURE_EXPLAINER.md) · [Open the PDF](docs/rusty-architecture-explainer.pdf)
+[**Read the illustrated architecture guide**](docs/ARCHITECTURE_EXPLAINER.md) · [Open the current PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf) · [Archived Edition 02 PDF](docs/rusty-architecture-explainer.pdf)
 
-Edition 01 explains the audio graph, real-time contract, multi-core renderer, plug-in isolation, recording, instruments and Ember/Grid interface. It is a dated snapshot (1 December 2026, commit `3f9cbd8`), not the latest feature matrix. The companion page records subsequent merged work and remaining release gates.
+Edition 02 explains the audio graph, real-time contract, multi-core renderer, plug-in isolation, recording, instruments and Ember/Grid interface. The original Edition 02 is a dated 3 December snapshot of `5f67737`; the December 8 development supplement records later merged work separately. The companion page records subsequent merged work and remaining release gates.
 
 <br>
 

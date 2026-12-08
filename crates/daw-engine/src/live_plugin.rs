@@ -3,11 +3,13 @@
 //! A worker thread owns child-process stdin/stdout; the callback owns ONLY
 //! the ring endpoints and does not block, allocate, lock, or invoke plugin code.
 use crate::graph::StereoFrame;
+use crate::plugin_editor::{EditorCommand, EditorFailure, EditorState};
 use crate::plugin_params::{LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamTable};
+use daw_core::{PPQ, TempoMap, TimeSignature};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -16,6 +18,250 @@ pub const LIVE_BLOCK: usize = 128;
 pub const LIVE_MIDI_CAPACITY: usize = 64;
 pub const LIVE_MIDI_EVENT_BYTES: usize = 4;
 pub const LIVE_MIDI_PACKET_BYTES: usize = 1 + LIVE_MIDI_CAPACITY * LIVE_MIDI_EVENT_BYTES;
+/// Fixed per-block transport header sent before audio. Keeping it inside the
+/// existing packet avoids a second syscall and makes the block's first frame
+/// the single source of truth for both CLAP and VST3.
+pub const PLUGIN_TRANSPORT_BYTES: usize = 80;
+
+pub mod transport_flags {
+    pub const PLAYING: u8 = 1;
+    pub const RECORDING: u8 = 2;
+    pub const LOOP_ACTIVE: u8 = 4;
+}
+
+/// Transport state at the first frame of one live plug-in block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PluginTransport {
+    pub flags: u8,
+    pub time_signature_numerator: u8,
+    pub time_signature_denominator: u8,
+    pub tempo: f64,
+    pub song_pos_beats: f64,
+    pub song_pos_seconds: f64,
+    pub bar_start_beats: f64,
+    pub loop_start_beats: f64,
+    pub loop_end_beats: f64,
+    pub loop_start_seconds: f64,
+    pub loop_end_seconds: f64,
+    pub project_frame: u64,
+    pub bar_number: i32,
+}
+
+impl Default for PluginTransport {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            time_signature_numerator: 4,
+            time_signature_denominator: 4,
+            tempo: 120.0,
+            song_pos_beats: 0.0,
+            song_pos_seconds: 0.0,
+            bar_start_beats: 0.0,
+            loop_start_beats: 0.0,
+            loop_end_beats: 0.0,
+            loop_start_seconds: 0.0,
+            loop_end_seconds: 0.0,
+            project_frame: 0,
+            bar_number: 0,
+        }
+    }
+}
+
+impl PluginTransport {
+    /// Read one fixed-size transport header written by [`Self::encode`].
+    ///
+    /// The caller owns the bounded packet read; this helper only accepts the
+    /// exact wire size and turns a truncated or malformed header into an
+    /// error instead of interpreting audio bytes as transport state.
+    pub fn read_from(input: &mut impl std::io::Read) -> Result<Self, String> {
+        let mut bytes = [0_u8; PLUGIN_TRANSPORT_BYTES];
+        input
+            .read_exact(&mut bytes)
+            .map_err(|e| format!("Read live plug-in transport: {e}"))?;
+        Self::decode(&bytes).map_err(str::to_owned)
+    }
+
+    pub fn encode(self) -> [u8; PLUGIN_TRANSPORT_BYTES] {
+        let mut bytes = [0; PLUGIN_TRANSPORT_BYTES];
+        bytes[0] = self.flags;
+        bytes[1] = self.time_signature_numerator;
+        bytes[2] = self.time_signature_denominator;
+        for (index, value) in [
+            self.tempo,
+            self.song_pos_beats,
+            self.song_pos_seconds,
+            self.bar_start_beats,
+            self.loop_start_beats,
+            self.loop_end_beats,
+            self.loop_start_seconds,
+            self.loop_end_seconds,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 4 + index * 8;
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[68..76].copy_from_slice(&self.project_frame.to_le_bytes());
+        bytes[76..80].copy_from_slice(&self.bar_number.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; PLUGIN_TRANSPORT_BYTES]) -> Result<Self, &'static str> {
+        let value = |at: usize| f64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight"));
+        let transport = Self {
+            flags: bytes[0] & 7,
+            time_signature_numerator: bytes[1],
+            time_signature_denominator: bytes[2],
+            tempo: value(4),
+            song_pos_beats: value(12),
+            song_pos_seconds: value(20),
+            bar_start_beats: value(28),
+            loop_start_beats: value(36),
+            loop_end_beats: value(44),
+            loop_start_seconds: value(52),
+            loop_end_seconds: value(60),
+            project_frame: u64::from_le_bytes(bytes[68..76].try_into().expect("eight")),
+            bar_number: i32::from_le_bytes(bytes[76..80].try_into().expect("four")),
+        };
+        if transport.time_signature_numerator == 0
+            || transport.time_signature_denominator == 0
+            || !transport.time_signature_denominator.is_power_of_two()
+            || !(transport.tempo.is_finite() && transport.tempo > 0.0)
+            || ![
+                transport.song_pos_beats,
+                transport.song_pos_seconds,
+                transport.bar_start_beats,
+                transport.loop_start_beats,
+                transport.loop_end_beats,
+                transport.loop_start_seconds,
+                transport.loop_end_seconds,
+            ]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err("Invalid live plug-in transport header");
+        }
+        Ok(transport)
+    }
+
+    pub fn playing(self) -> bool {
+        self.flags & transport_flags::PLAYING != 0
+    }
+
+    pub fn recording(self) -> bool {
+        self.flags & transport_flags::RECORDING != 0
+    }
+
+    pub fn loop_active(self) -> bool {
+        self.flags & transport_flags::LOOP_ACTIVE != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TempoSegment {
+    frame: u64,
+    beats: f64,
+    bpm: f64,
+}
+
+/// Immutable tempo lookup prepared off the audio callback with the graph.
+/// Per-block queries are allocation-free and binary-search a slice.
+#[derive(Clone, Debug)]
+pub struct PluginTransportTimeline {
+    sample_rate: u32,
+    time_signature: TimeSignature,
+    segments: Vec<TempoSegment>,
+}
+
+impl PluginTransportTimeline {
+    pub fn new(sample_rate: u32, tempo_map: &TempoMap, time_signature: TimeSignature) -> Self {
+        let mut segments: Vec<TempoSegment> = Vec::new();
+        for (time, tempo) in tempo_map.changes() {
+            let Ok(frame) = tempo_map.sample_frame_at(time, sample_rate) else {
+                continue;
+            };
+            let segment = TempoSegment {
+                frame,
+                beats: time.ticks() as f64 / PPQ as f64,
+                bpm: tempo.bpm(),
+            };
+            if let Some(previous) = segments.last_mut()
+                && previous.frame == frame
+            {
+                *previous = segment;
+            } else {
+                segments.push(segment);
+            }
+        }
+        if segments.is_empty() {
+            segments.push(TempoSegment {
+                frame: 0,
+                beats: 0.0,
+                bpm: 120.0,
+            });
+        }
+        Self {
+            sample_rate: sample_rate.max(1),
+            time_signature,
+            segments,
+        }
+    }
+
+    fn beats_at(&self, frame: u64) -> (f64, f64) {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.frame <= frame)
+            .saturating_sub(1);
+        let segment = self.segments[index];
+        let elapsed = frame.saturating_sub(segment.frame) as f64;
+        (
+            segment.beats + elapsed * segment.bpm / (60.0 * f64::from(self.sample_rate)),
+            segment.bpm,
+        )
+    }
+
+    pub fn at(
+        &self,
+        frame: u64,
+        playing: bool,
+        recording: bool,
+        loop_range: Option<(u64, u64)>,
+    ) -> PluginTransport {
+        let (song_pos_beats, tempo) = self.beats_at(frame);
+        let quarters_per_bar = f64::from(self.time_signature.numerator) * 4.0
+            / f64::from(self.time_signature.denominator.max(1));
+        let bar = (song_pos_beats / quarters_per_bar).floor();
+        let (loop_start, loop_end) = loop_range.unwrap_or((0, 0));
+        let (loop_start_beats, _) = self.beats_at(loop_start);
+        let (loop_end_beats, _) = self.beats_at(loop_end);
+        let mut flags = 0;
+        if playing {
+            flags |= transport_flags::PLAYING;
+        }
+        if recording {
+            flags |= transport_flags::RECORDING;
+        }
+        if loop_range.is_some() {
+            flags |= transport_flags::LOOP_ACTIVE;
+        }
+        PluginTransport {
+            flags,
+            time_signature_numerator: self.time_signature.numerator,
+            time_signature_denominator: self.time_signature.denominator,
+            tempo,
+            song_pos_beats,
+            song_pos_seconds: frame as f64 / f64::from(self.sample_rate),
+            bar_start_beats: bar * quarters_per_bar,
+            loop_start_beats,
+            loop_end_beats,
+            loop_start_seconds: loop_start as f64 / f64::from(self.sample_rate),
+            loop_end_seconds: loop_end as f64 / f64::from(self.sample_rate),
+            project_frame: frame,
+            bar_number: bar.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        }
+    }
+}
 /// Upper bound for one opaque native plugin state blob. A worker that reports
 /// more than this is treated as failed; the project is never inflated.
 pub use daw_core::plugin_state::MAX_PLUGIN_STATE_BYTES;
@@ -106,9 +352,37 @@ const LIVE_QUEUE_BLOCKS: usize = 64;
 /// hung third-party process fails the export rather than hanging Rusty.
 const OFFLINE_BLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Timing reported for the plug-in audio in a worker reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PluginTiming {
+    pub latency: u32,
+    pub tail: u32,
+}
+
+impl PluginTiming {
+    pub const STATUS: u8 = 32;
+    pub const SHM_FLAG: u32 = 16;
+
+    pub fn encode(self) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&self.latency.to_le_bytes());
+        bytes[4..].copy_from_slice(&self.tail.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: [u8; 8]) -> Self {
+        Self {
+            latency: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            tail: u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LiveAudioBlock {
     pub sequence: u64,
+    pub transport: PluginTransport,
+    pub timing: Option<PluginTiming>,
     pub frames: [StereoFrame; LIVE_BLOCK],
     pub midi_count: u8,
     pub midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
@@ -121,6 +395,8 @@ impl LiveAudioBlock {
     pub fn new(sequence: u64) -> Self {
         Self {
             sequence,
+            transport: PluginTransport::default(),
+            timing: None,
             frames: [StereoFrame::ZERO; LIVE_BLOCK],
             midi_count: 0,
             midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
@@ -164,11 +440,20 @@ struct ParamRamp {
 
 /// Control side of an isolated worker. It is used only by UI/worker threads —
 /// never by the audio callback — so a mutex and condition variable are safe.
-type StateExchange = Arc<(Mutex<Option<Result<Vec<u8>, String>>>, Condvar)>;
+#[derive(Default)]
+struct StateCapture {
+    next_id: u64,
+    active: Option<u64>,
+    answer: Option<Result<Vec<u8>, String>>,
+}
+
+type StateExchange = Arc<(Mutex<StateCapture>, Condvar)>;
 
 #[derive(Clone)]
 pub struct LivePluginControl {
     state_request: Arc<AtomicBool>,
+    dirty_notice: Arc<AtomicBool>,
+    touched_notice: Arc<Mutex<Option<(u64, u32)>>>,
     state_slot: StateExchange,
     latency_samples: Arc<AtomicU32>,
     tail_samples: Arc<AtomicU32>,
@@ -178,6 +463,13 @@ pub struct LivePluginControl {
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
     refresh_request: Arc<AtomicBool>,
+    /// Editor command waiting for the bridge (the latest one wins).
+    editor_command: Arc<Mutex<Option<EditorCommand>>>,
+    /// [`EditorState`] as the bridge last heard it.
+    editor_state: Arc<AtomicU8>,
+    worker_id: usize,
+    /// Why the last open failed ([`EditorFailure`] as u32; 0 = none).
+    editor_failure: Arc<AtomicU32>,
 }
 
 impl std::fmt::Debug for LivePluginControl {
@@ -193,28 +485,52 @@ impl LivePluginControl {
     /// Ask the worker for a native state snapshot and wait (bounded) for it.
     /// Intended for project save on the UI thread, never for the audio callback.
     pub fn capture_state(&self, timeout: Duration) -> Result<Vec<u8>, String> {
-        {
-            let (slot, _) = &*self.state_slot;
-            *slot.lock().map_err(|_| "Plugin state channel poisoned")? = None;
-        }
-        self.state_request.store(true, Ordering::Release);
         let (slot, ready) = &*self.state_slot;
-        let guard = slot.lock().map_err(|_| "Plugin state channel poisoned")?;
-        let (guard, _) = ready
-            .wait_timeout_while(guard, timeout, |answer| answer.is_none())
+        let mut capture = slot.lock().map_err(|_| "Plugin state channel poisoned")?;
+        if capture.active.is_some() {
+            return Err("A plug-in state capture is already in progress".into());
+        }
+        capture.next_id = capture.next_id.wrapping_add(1);
+        capture.active = Some(capture.next_id);
+        self.state_request.store(true, Ordering::Release);
+        let (mut capture, _) = ready
+            .wait_timeout_while(capture, timeout, |capture| capture.answer.is_none())
             .map_err(|_| "Plugin state channel poisoned")?;
-        guard
-            .clone()
+        capture.active = None;
+        self.state_request.store(false, Ordering::Release);
+        capture
+            .answer
+            .take()
             .unwrap_or_else(|| Err("Plugin worker did not return state before the deadline".into()))
     }
 
-    pub fn take_state_request(&self) -> bool {
-        self.state_request.swap(false, Ordering::AcqRel)
+    /// Whether a state request waits for the bridge.
+    pub fn state_request_pending(&self) -> bool {
+        self.state_request.load(Ordering::Acquire)
     }
 
-    pub fn deliver_state(&self, answer: Result<Vec<u8>, String>) {
-        if let Ok(mut slot) = self.state_slot.0.lock() {
-            *slot = Some(answer);
+    /// Claim one request to keep pending across replies. The usual audio
+    /// block sees no request and never takes the state mutex.
+    pub fn take_state_request(&self) -> Option<u64> {
+        if !self.state_request_pending() {
+            return None;
+        }
+        let capture = self.state_slot.0.lock().ok()?;
+        if self.state_request.swap(false, Ordering::AcqRel) {
+            capture.active
+        } else {
+            None
+        }
+    }
+
+    /// Resolve only the originating request. A late reply cannot satisfy a
+    /// newer save after the original caller timed out.
+    pub fn deliver_state(&self, id: u64, answer: Result<Vec<u8>, String>) {
+        if let Ok(mut capture) = self.state_slot.0.lock()
+            && capture.active == Some(id)
+            && capture.answer.is_none()
+        {
+            capture.answer = Some(answer);
             self.state_slot.1.notify_all();
         }
     }
@@ -273,11 +589,92 @@ impl LivePluginControl {
         self.refresh_request.swap(false, Ordering::AcqRel)
     }
 
+    pub fn mark_state_dirty(&self) {
+        self.dirty_notice.store(true, Ordering::Release);
+        self.update_params(|table| table.dirty = true);
+    }
+
+    pub fn take_dirty_notice(&self) -> bool {
+        self.dirty_notice.swap(false, Ordering::AcqRel)
+    }
+
+    /// Sequence shared by worker notices and direct parameter gestures.
+    pub fn next_touch_sequence() -> u64 {
+        static TOUCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        TOUCH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn mark_param_touched(&self, id: u32) {
+        if let Ok(mut notice) = self.touched_notice.lock() {
+            *notice = Some((Self::next_touch_sequence(), id));
+        }
+    }
+
+    pub fn take_touched_notice(&self) -> Option<(u64, u32)> {
+        self.touched_notice.lock().ok()?.take()
+    }
+
     /// Whether a value moved since the last call (then clear the mark).
     pub fn take_params_dirty(&self) -> bool {
         self.params
             .lock()
             .is_ok_and(|mut table| std::mem::take(&mut table.dirty))
+    }
+
+    /// Ask the worker to show the plug-in's editor in a window titled
+    /// `title` (UI thread). Opening never touches the audio callback.
+    pub fn open_editor(&self, title: impl Into<String>) {
+        if let Ok(mut slot) = self.editor_command.lock() {
+            *slot = Some(EditorCommand::Open {
+                title: title.into(),
+            });
+            self.editor_state
+                .store(EditorState::Opening as u8, Ordering::Release);
+        }
+    }
+
+    /// Ask the worker to close the editor window (UI thread).
+    pub fn close_editor(&self) {
+        if let Ok(mut slot) = self.editor_command.lock() {
+            *slot = Some(EditorCommand::Close);
+        }
+    }
+
+    /// Bridge side: the command to send next, if any.
+    pub fn take_editor_command(&self) -> Option<EditorCommand> {
+        self.editor_command.lock().ok()?.take()
+    }
+
+    /// Whether a command is waiting for the bridge.
+    pub fn editor_command_pending(&self) -> bool {
+        self.editor_command.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    /// Identifies the worker behind this handle: a rebuilt graph starts new
+    /// workers, each with its own id.
+    pub fn worker_id(&self) -> usize {
+        self.worker_id
+    }
+
+    pub fn editor_state(&self) -> EditorState {
+        EditorState::from_u8(self.editor_state.load(Ordering::Acquire))
+    }
+
+    /// Bridge side: record what the worker reported.
+    pub fn set_editor_state(&self, state: EditorState) {
+        self.editor_state.store(state as u8, Ordering::Release);
+    }
+
+    /// Bridge side: the editor could not open.
+    pub fn set_editor_failed(&self, failure: EditorFailure) {
+        self.editor_failure.store(failure as u32, Ordering::Relaxed);
+        self.set_editor_state(EditorState::Failed);
+    }
+
+    /// Why the last open failed, when it did.
+    pub fn editor_failure(&self) -> Option<EditorFailure> {
+        (self.editor_state() == EditorState::Failed)
+            .then(|| EditorFailure::from_value(self.editor_failure.load(Ordering::Relaxed)))
     }
 }
 
@@ -304,7 +701,9 @@ pub struct LivePluginEffect {
     memory_next: usize,
     selected_output: Option<LiveAudioBlock>,
     next_output: Option<LiveAudioBlock>,
-    dry: [StereoFrame; LIVE_DELAY],
+    prepared_output: bool,
+    audible_latency: Option<u32>,
+    dry: Box<[StereoFrame]>,
     position: u64,
     sequence_base: u64,
     stop: Arc<AtomicBool>,
@@ -314,6 +713,8 @@ pub struct LivePluginEffect {
     /// export thread, where waiting cannot block an audio callback.
     offline_wait: bool,
     offline_failed: bool,
+    transport: PluginTransport,
+    next_transport: PluginTransport,
 }
 impl std::fmt::Debug for LivePluginEffect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -331,6 +732,17 @@ impl Drop for LivePluginEffect {
 }
 
 impl LivePluginEffect {
+    /// Distance to the first frame of the next worker block.
+    pub(crate) fn frames_until_block_start(&self) -> usize {
+        let position_in_block = (self.position % LIVE_BLOCK as u64) as usize;
+        (LIVE_BLOCK - position_in_block) % LIVE_BLOCK
+    }
+
+    /// Set transport metadata for the block starting at the next boundary.
+    pub fn set_transport(&mut self, transport: PluginTransport) {
+        self.next_transport = transport;
+    }
+
     /// Make this bridge wait for each matching worker block. This must only be
     /// used by non-realtime rendering; normal playback remains lock-free and
     /// bounded exactly as before.
@@ -563,12 +975,86 @@ impl LivePluginEffect {
         self.midi(0, LiveMidiMessage::Panic);
     }
 
+    /// Choose the same sequenced reply for PDC and audio, before any node
+    /// in this span runs. Standalone bridge callers also prepare on demand.
+    pub(crate) fn prepare_output(&mut self) {
+        if self.prepared_output
+            || self.position < LIVE_DELAY as u64
+            || !self.position.is_multiple_of(LIVE_BLOCK as u64)
+        {
+            return;
+        }
+        self.prepared_output = true;
+        let output_frame = self.position - LIVE_DELAY as u64;
+        let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
+        self.selected_output = None;
+        // Playback performs at most 64 lock-free reads. An export may
+        // wait for its fresh worker, but only to a fixed deadline.
+        let deadline = self
+            .offline_wait
+            .then(|| std::time::Instant::now() + OFFLINE_BLOCK_DEADLINE);
+        loop {
+            let next = self
+                .next_output
+                .take()
+                .or_else(|| self.from_worker.pop().ok());
+            if let Some(block) = next {
+                if block.sequence < expected {
+                    continue;
+                }
+                if block.sequence == expected {
+                    if let Some(timing) = block.timing {
+                        self.audible_latency = Some(timing.latency);
+                    }
+                    self.selected_output = Some(block);
+                } else {
+                    self.next_output = Some(block);
+                }
+                break;
+            }
+            if self.offline_failed
+                || deadline.is_none_or(|limit| std::time::Instant::now() >= limit)
+            {
+                break;
+            }
+            // This branch is unreachable in a realtime graph.
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        if self.selected_output.is_none() {
+            self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+            self.offline_failed |= self.offline_wait;
+        }
+    }
+
+    /// Snapshot startup latency for a graph. The matching change for a
+    /// later block comes only from the selected audio reply.
+    pub fn declared_latency_samples(&mut self) -> usize {
+        LIVE_DELAY + self.audible_latency() as usize
+    }
+
+    /// Build-time reservation for a deadline fallback with the same delay
+    /// as the worker output. Neither reporting latency nor seeking allocates.
+    pub(crate) fn prepare_dry_history(&mut self) {
+        let delay = self.declared_latency_samples();
+        let capacity = crate::graph::pdc::history_capacity(delay);
+        if capacity > self.dry.len() {
+            self.dry = vec![StereoFrame::ZERO; capacity].into();
+        }
+    }
+
+    pub(crate) fn audible_latency(&mut self) -> u32 {
+        *self
+            .audible_latency
+            .get_or_insert_with(|| self.control.latency_samples())
+    }
+
     /// One sample, strictly constant-time apart from bounded ring reads.
     /// The unprocessed dry fallback is delayed by the same fixed 512 frames,
     /// never an unaligned immediate bypass. Late plugin blocks are discarded.
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
         let input_index = self.position as usize % LIVE_BLOCK;
         if input_index == 0 {
+            self.transport = self.next_transport;
             self.drain_ui_params();
         }
         if self.ramps.iter().any(|ramp| ramp.active) {
@@ -578,6 +1064,8 @@ impl LivePluginEffect {
         if input_index + 1 == LIVE_BLOCK {
             let block = LiveAudioBlock {
                 sequence: self.sequence_base + self.position / LIVE_BLOCK as u64,
+                transport: self.transport,
+                timing: None,
                 frames: self.pending_input,
                 midi_count: self.pending_midi_count,
                 midi: self.pending_midi,
@@ -607,56 +1095,28 @@ impl LivePluginEffect {
                 self.missed_blocks.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let dry_index = self.position as usize % LIVE_DELAY;
-        let fallback = self.dry[dry_index];
-        self.dry[dry_index] = input;
-
+        let dry_index = self.position as usize % self.dry.len();
         let result = if self.position >= LIVE_DELAY as u64 {
             let output_frame = self.position - LIVE_DELAY as u64;
             let index = output_frame as usize % LIVE_BLOCK;
             if index == 0 {
-                let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
-                self.selected_output = None;
-                // Playback performs at most 64 lock-free reads. An export may
-                // wait for its fresh worker, but only to a fixed deadline.
-                let deadline = self
-                    .offline_wait
-                    .then(|| std::time::Instant::now() + OFFLINE_BLOCK_DEADLINE);
-                loop {
-                    let next = self
-                        .next_output
-                        .take()
-                        .or_else(|| self.from_worker.pop().ok());
-                    if let Some(block) = next {
-                        if block.sequence < expected {
-                            continue;
-                        }
-                        if block.sequence == expected {
-                            self.selected_output = Some(block);
-                        } else {
-                            self.next_output = Some(block);
-                        }
-                        break;
-                    }
-                    if self.offline_failed
-                        || deadline.is_none_or(|limit| std::time::Instant::now() >= limit)
-                    {
-                        break;
-                    }
-                    // This branch is unreachable in a realtime graph.
-                    std::thread::sleep(Duration::from_micros(100));
-                }
-                if self.selected_output.is_none() {
-                    self.missed_blocks.fetch_add(1, Ordering::Relaxed);
-                    self.offline_failed |= self.offline_wait;
+                self.prepare_output();
+                self.prepared_output = false;
+            }
+            if let Some(block) = &self.selected_output {
+                block.frames[index]
+            } else {
+                let delay = self.declared_latency_samples();
+                if self.position >= delay as u64 && delay <= self.dry.len() {
+                    self.dry[(self.position as usize - delay) % self.dry.len()]
+                } else {
+                    StereoFrame::ZERO
                 }
             }
-            self.selected_output
-                .as_ref()
-                .map_or(fallback, |block| block.frames[index])
         } else {
             StereoFrame::ZERO
         };
+        self.dry[dry_index] = input;
         self.position = self.position.saturating_add(1);
         result
     }
@@ -689,8 +1149,8 @@ impl LivePluginEffect {
             event.offset = 0;
         }
         self.position = 0;
+        self.prepared_output = false;
         self.all_notes_off();
-        self.dry.fill(StereoFrame::ZERO);
         self.selected_output = None;
         self.next_output = None;
         self.offline_failed = false;
@@ -713,6 +1173,12 @@ impl LivePluginWorker {
     pub fn send(&mut self, block: LiveAudioBlock) -> bool {
         self.output.push(block).is_ok()
     }
+    /// Deliver the worker's time-aligned fallback and count it as a missed
+    /// processing block even when the process replied on time.
+    pub fn send_substituted(&mut self, block: LiveAudioBlock) -> bool {
+        self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+        self.send(block)
+    }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -730,14 +1196,21 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
     let stop = Arc::new(AtomicBool::new(false));
     let missed_blocks = Arc::new(AtomicU64::new(0));
     let (param_tx, param_rx) = RingBuffer::new(PARAM_QUEUE);
+    static NEXT_WORKER_ID: AtomicUsize = AtomicUsize::new(1);
     let control = LivePluginControl {
         state_request: Arc::new(AtomicBool::new(false)),
-        state_slot: Arc::new((Mutex::new(None), Condvar::new())),
+        dirty_notice: Arc::new(AtomicBool::new(false)),
+        touched_notice: Arc::new(Mutex::new(None)),
+        state_slot: Arc::new((Mutex::new(StateCapture::default()), Condvar::new())),
         latency_samples: Arc::new(AtomicU32::new(0)),
         tail_samples: Arc::new(AtomicU32::new(0)),
         params: Arc::new(Mutex::new(PluginParamTable::default())),
         param_sender: Arc::new(Mutex::new(param_tx)),
         refresh_request: Arc::new(AtomicBool::new(false)),
+        editor_command: Arc::new(Mutex::new(None)),
+        editor_state: Arc::new(AtomicU8::new(EditorState::Closed as u8)),
+        worker_id: NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed),
+        editor_failure: Arc::new(AtomicU32::new(0)),
     };
     let rt = LivePluginEffect {
         to_worker: input_tx,
@@ -756,7 +1229,9 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         memory_next: 0,
         selected_output: None,
         next_output: None,
-        dry: [StereoFrame::ZERO; LIVE_DELAY],
+        prepared_output: false,
+        audible_latency: None,
+        dry: vec![StereoFrame::ZERO; LIVE_DELAY].into(),
         position: 0,
         sequence_base: 0,
         stop: Arc::clone(&stop),
@@ -764,6 +1239,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         control: control.clone(),
         offline_wait: false,
         offline_failed: false,
+        transport: PluginTransport::default(),
+        next_transport: PluginTransport::default(),
     };
     let worker = LivePluginWorker {
         input: input_rx,
@@ -832,6 +1309,47 @@ mod tests {
     }
 
     #[test]
+    fn transport_header_round_trips_and_reaches_the_worker_block() {
+        let transport = PluginTransport {
+            flags: transport_flags::PLAYING | transport_flags::RECORDING,
+            time_signature_numerator: 7,
+            time_signature_denominator: 8,
+            tempo: 97.5,
+            song_pos_beats: 12.25,
+            song_pos_seconds: 6.125,
+            bar_start_beats: 10.5,
+            loop_start_beats: 8.0,
+            loop_end_beats: 24.0,
+            loop_start_seconds: 4.0,
+            loop_end_seconds: 12.0,
+            project_frame: 29_400,
+            bar_number: 3,
+        };
+        assert_eq!(PluginTransport::decode(&transport.encode()), Ok(transport));
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.set_transport(transport);
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        assert_eq!(worker.recv().unwrap().transport, transport);
+    }
+
+    #[test]
+    fn transport_timeline_tracks_tempo_and_loop_positions_without_allocating_in_query() {
+        let timeline = PluginTransportTimeline::new(
+            48_000,
+            &TempoMap::default(),
+            TimeSignature::new(4, 4).unwrap(),
+        );
+        let transport = timeline.at(24_000, true, false, Some((0, 96_000)));
+        assert!(transport.playing());
+        assert!(transport.loop_active());
+        assert_eq!(transport.time_signature_denominator, 4);
+        assert!((transport.song_pos_beats - 1.0).abs() < 0.0001);
+        assert_eq!(transport.project_frame, 24_000);
+    }
+
+    #[test]
     fn queue_overflow_carries_panic_until_a_block_is_admitted() {
         let (mut audio, mut worker) = live_plugin_pair();
         for _ in 0..LIVE_QUEUE_BLOCKS * LIVE_BLOCK {
@@ -879,6 +1397,31 @@ mod tests {
         assert!(!worker.stopped());
         drop(callback);
         assert!(worker.stopped());
+    }
+
+    #[test]
+    fn on_time_worker_substitution_is_counted_and_stays_aligned() {
+        let (mut callback, mut worker) = live_plugin_pair();
+        let missed = callback.missed_counter();
+        for n in 0..(LIVE_DELAY + LIVE_BLOCK) {
+            let value = StereoFrame {
+                left: n as f32 + 1.0,
+                right: 0.0,
+            };
+            let output = callback.process(value);
+            if n >= LIVE_DELAY {
+                assert_eq!(output.left, (n - LIVE_DELAY) as f32 + 1.0);
+            }
+            if n % LIVE_BLOCK == LIVE_BLOCK - 1 {
+                let block = worker.recv().unwrap();
+                if n == LIVE_BLOCK - 1 {
+                    assert!(worker.send_substituted(block));
+                } else {
+                    assert!(worker.send(block));
+                }
+            }
+        }
+        assert_eq!(missed.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -944,8 +1487,8 @@ mod live_state_control_tests {
         let thread = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < deadline {
-                if responder.take_state_request() {
-                    responder.deliver_state(Ok(b"preset-bytes".to_vec()));
+                if let Some(id) = responder.take_state_request() {
+                    responder.deliver_state(id, Ok(b"preset-bytes".to_vec()));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -956,6 +1499,35 @@ mod live_state_control_tests {
             b"preset-bytes"
         );
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_late_state_reply_cannot_complete_the_next_capture() {
+        let (_, worker) = live_plugin_pair();
+        let control = worker.control();
+        let take_request = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(id) = control.take_state_request() {
+                    break id;
+                }
+                assert!(std::time::Instant::now() < deadline, "no capture request");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::thread::scope(|scope| {
+            let original = scope.spawn(|| control.capture_state(Duration::from_millis(150)));
+            let first_id = take_request();
+            assert!(original.join().unwrap().is_err());
+            let retry = scope.spawn(|| control.capture_state(Duration::from_secs(2)));
+            let second_id = take_request();
+            assert_ne!(first_id, second_id);
+            control.deliver_state(first_id, Ok(b"stale".to_vec()));
+            assert!(control.state_slot.0.lock().unwrap().answer.is_none());
+            control.deliver_state(second_id, Ok(b"current".to_vec()));
+            control.deliver_state(second_id, Err("duplicate".into()));
+            assert_eq!(retry.join().unwrap().unwrap(), b"current");
+        });
     }
 
     #[test]

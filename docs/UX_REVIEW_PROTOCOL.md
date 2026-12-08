@@ -10,7 +10,7 @@ Open **Rustie UX Review** from the GNOME application launcher, or run:
 ~/Projects/rust-daw/scripts/start-ux-review.sh
 ```
 
-The launcher generates a new, synthetic test song only on first run at `~/Music/Rustie UX Review/Rustie UX Review.slate.json`. Every subsequent launch opens the same editable review song. It **does not overwrite** prior project edits or WAVs. The two WAV loops are original synthetic test audio, not music samples from user projects. Use `Ctrl+S` to save, and `File > Save as…` to create snapshots. Rename or back up the review JSON before regenerating a clean test. Do not delete real music folders. The normal Slate Studio launcher remains unchanged and still opens its three-track starter demo.
+The launcher generates a new, synthetic test song only on first run at `~/Music/Rustie UX Review/Rustie UX Review.rusty`. Every subsequent launch opens the same editable review song. It **does not overwrite** prior project edits or WAVs. The two WAV loops are original synthetic test audio, not music samples from user projects. Use `Ctrl+S` to save, and `File > Save as…` to create snapshots. Rename or back up the review JSON before regenerating a clean test. Do not delete real music folders. The normal Slate Studio launcher remains unchanged and still opens its three-track starter demo.
 
 **Startup prerequisites:** GUI must open with title *Slate Studio*, project *Rustie UX Review | Safe Test Song*, four tracks, two distinct clips per track, and the left browser. For missing sound note selected audio backend/output path. Do not change system-wide audio profiles or disturb active calls to perform this test.
 

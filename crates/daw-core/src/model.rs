@@ -32,6 +32,10 @@ pub struct Project {
     /// Missing values in older projects default to the original full level.
     #[serde(default = "default_metronome_volume")]
     pub metronome_volume: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub count_in_bars: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub punch_range: Option<ArrangementLoop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<crate::session::Session>,
     /// Arrangement loop bracket. Older projects have none.
@@ -48,6 +52,10 @@ pub struct Project {
     #[serde(default)]
     pub master: MasterChannel,
     pub tracks: Vec<Track>,
+}
+
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
 }
 
 fn deserialize_meter_changes<'de, D: serde::Deserializer<'de>>(
@@ -131,6 +139,8 @@ impl Project {
             global_scale: None,
             metronome_enabled: false,
             metronome_volume: default_metronome_volume(),
+            count_in_bars: 0,
+            punch_range: None,
             session: Some(crate::session::Session::default()),
             arrangement_loop: None,
             groove: crate::groove::GrooveSettings::default(),
@@ -662,6 +672,23 @@ pub struct Track {
     /// `pre_fader` is persisted for the dedicated tap slice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sends: Vec<TrackSend>,
+    /// Frozen device-chain render, played instead of this track's devices.
+    /// `None` is a normal live track; old projects load as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<FrozenRender>,
+}
+
+/// A frozen track's rendered device chain. The file holds the track's
+/// pre-fader signal (instrument, effects and plug-ins, unity gain, centre
+/// pan, no sends); playback runs it through the track's mixer as usual and
+/// the devices stay unloaded. Old projects have none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrozenRender {
+    /// Hidden media file, relative to the project file when possible.
+    pub path: PathBuf,
+    /// Rendered stereo frames; the clip's length when the track was frozen.
+    #[serde(default)]
+    pub frames: u64,
 }
 
 /// The position of a track's recording source in its signal chain.
@@ -1001,6 +1028,7 @@ impl Track {
             armed: false,
             pitch_bend_range: default_bend_range(),
             sends: Vec::new(),
+            frozen: None,
         }
     }
 }

@@ -10,11 +10,15 @@ use vst3_host::{
     midi::{MidiChannel, MidiEvent},
 };
 
+mod clap_host;
 mod clap_render;
 mod clap_stream;
+mod editor_window;
 mod stream_params;
 mod vst2;
+mod vst3_editor;
 mod vst3_stream;
+mod worker_link;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 512;
@@ -268,6 +272,17 @@ fn main() -> ExitCode {
             clap_render::inspect(Path::new(&args[2])),
         Some("inspect-vst3") if args.len() == 3 =>
             vst3_stream::inspect(Path::new(&args[2])),
+        Some(mode @ ("stream-clap-shm-effect" | "stream-clap-shm-instrument"))
+            if args.len() == 5 || args.len() == 6 =>
+            args[4].to_str().and_then(|raw| raw.parse::<u32>().ok())
+                .ok_or_else(|| "Invalid shared live CLAP sample rate".to_string())
+                .and_then(|rate| clap_stream::run_shared(
+                    Path::new(&args[2]),
+                    args[3].to_str().unwrap_or(""),
+                    rate,
+                    mode == "stream-clap-shm-instrument",
+                    clap_stream::parse_state_path(args.get(5).map(|path| path.as_os_str())).as_deref(),
+                )),
         Some("stream-clap-effect") if args.len() == 5 || args.len() == 6 =>
             args[4].to_str().and_then(|raw| raw.parse::<u32>().ok())
                 .ok_or_else(|| "Invalid live CLAP sample rate".to_string())
@@ -320,13 +335,14 @@ fn main() -> ExitCode {
         Some("render-vst2-midi") if args.len() == 5 => vst2::render_midi(
             Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
         _ => Err(
-            "Usage: daw-plugin-host stream-clap-effect BUNDLE CLASS RATE | stream-clap-instrument BUNDLE CLASS RATE | stream-vst3-effect BUNDLE RATE | stream-vst3-instrument BUNDLE RATE | save-state-clap BUNDLE CLASS RATE STATE | save-state-clap-instrument BUNDLE CLASS RATE STATE-IN STATE-OUT | save-state-vst3 BUNDLE RATE STATE | save-state-vst3-instrument BUNDLE RATE STATE-IN STATE-OUT | render-midi PLUGIN.vst3 EVENTS.json OUT.wav | render-effect PLUGIN.vst3 AUDIO.wav OUT.wav"
+            "Usage: daw-plugin-host stream-clap-effect BUNDLE CLASS RATE | stream-clap-instrument BUNDLE CLASS RATE | stream-clap-shm-effect BUNDLE CLASS RATE | stream-clap-shm-instrument BUNDLE CLASS RATE | stream-vst3-effect BUNDLE RATE | stream-vst3-instrument BUNDLE RATE | save-state-clap BUNDLE CLASS RATE STATE | save-state-clap-instrument BUNDLE CLASS RATE STATE-IN STATE-OUT | save-state-vst3 BUNDLE RATE STATE | save-state-vst3-instrument BUNDLE RATE STATE-IN STATE-OUT | render-midi PLUGIN.vst3 EVENTS.json OUT.wav | render-effect PLUGIN.vst3 AUDIO.wav OUT.wav"
                 .into(),
         ),
     };
     match status {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            // Errors can contain plug-in paths; keep them out of the log.
             // Errors can contain plug-in paths; keep them out of the log.
             let _ = err;
             eprintln!("Plugin worker error: the plug-in could not be processed (details withheld)");

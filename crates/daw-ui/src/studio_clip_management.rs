@@ -418,36 +418,64 @@ fn split_clip_in_project(
     true
 }
 
-impl Studio {
-    fn tick_at_frame(&self, frame: u64) -> i64 {
-        let frame_at = |tick| {
-            self.project.tempo_map.sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
-                .unwrap_or(u64::MAX)
-        };
-        // Find the first tick at or after the requested frame, then compare
-        // its adjacent tick. Use the full tempo map for a shared split point.
-        let mut low = 0;
-        let mut high = i64::MAX;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if frame_at(mid) < frame {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        let previous = low.saturating_sub(1).max(0);
-        if frame.abs_diff(frame_at(previous)) < frame.abs_diff(frame_at(low)) {
-            previous
+fn tick_at_project_frame(tempo_map: &daw_core::TempoMap, sample_rate: u32, frame: u64) -> i64 {
+    let frame_at = |tick| {
+        tempo_map.sample_frame_at(MusicalTime::from_ticks(tick), sample_rate)
+            .unwrap_or(u64::MAX)
+    };
+    // Find the first tick at or after the requested frame, then compare
+    // its adjacent tick. Use the full tempo map for a shared split point.
+    let mut low = 0;
+    let mut high = i64::MAX;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if frame_at(mid) < frame {
+            low = mid + 1;
         } else {
-            low
+            high = mid;
         }
+    }
+    let previous = low.saturating_sub(1).max(0);
+    if frame.abs_diff(frame_at(previous)) < frame.abs_diff(frame_at(low)) {
+        previous
+    } else {
+        low
+    }
+}
+
+impl Studio {
+    fn arrangement_tracks_editable(&mut self, ids: impl IntoIterator<Item = u64>) -> bool {
+        if self.view == View::Session {
+            return true;
+        }
+        let frozen = ids.into_iter().find_map(|id| self.project.tracks.iter()
+            .find(|track| track.id == id && track.frozen.is_some()));
+        if let Some(track) = frozen {
+            self.error = Some(format!("Unfreeze '{}' before editing its Arrangement clips", track.name));
+            return false;
+        }
+        true
+    }
+
+    fn selected_arrangement_editable(&mut self) -> bool {
+        let ids: Vec<_> = self.selected_arrangement_clips().map(|(track, _)| track.id).collect();
+        self.arrangement_tracks_editable(ids)
+    }
+
+    fn tick_at_frame(&self, frame: u64) -> i64 {
+        tick_at_project_frame(&self.project.tempo_map, self.sample_rate, frame)
     }
 
     /// Apply a right-edge trim or left-edge trim to one clip. The caller has
     /// already converted pixels into a tick delta and applied snap.
     fn apply_clip_trim(&mut self, clip_id: u64, edge: ClipTrimEdge, tick_delta: i64) {
         if tick_delta == 0 { return; }
+        let track = self.project.tracks.iter()
+            .find(|track| track.clips.iter().any(|clip| clip.id == clip_id))
+            .map(|track| track.id);
+        if !self.arrangement_tracks_editable(track) {
+            return;
+        }
         let sample_rate = self.sample_rate;
         let tempo_map = &self.project.tempo_map;
         // All audio offsets are in decoded PCM frames; use the real tempo map
@@ -466,7 +494,7 @@ impl Studio {
                         && !audio.is_plain_playback()
                     {
                         let len = self.media.get(&audio.source)
-                            .map_or(i64::MAX as u64, |cache| cache.samples.len() as u64);
+                            .map_or(i64::MAX as u64, |cache| cache.frames());
                         let requested = duration.saturating_add(tick_delta).max(1) - duration;
                         let Some(plan) = plan_audio_trim(audio, len, edge, requested,
                             start, duration, &frame_at_tick) else { return };
@@ -475,7 +503,7 @@ impl Studio {
                     } else {
                     let max_ticks = match &clip.kind {
                         ClipKind::Audio(a) => self.media.get(&a.source).map_or(i64::MAX, |cache| {
-                            let available = (cache.samples.len() as u64)
+                            let available = (cache.frames())
                                 .saturating_sub(a.source_offset_frames);
                             let old_frame = frame_at_tick(start);
                             let desired = duration.saturating_add(tick_delta).max(1);
@@ -509,7 +537,7 @@ impl Studio {
                     match &mut clip.kind {
                         ClipKind::Audio(audio) if !audio.is_plain_playback() => {
                             let len = self.media.get(&audio.source)
-                                .map_or(i64::MAX as u64, |cache| cache.samples.len() as u64);
+                                .map_or(i64::MAX as u64, |cache| cache.frames());
                             let Some(plan) = plan_audio_trim(audio, len, edge, applied,
                                 start, duration, &frame_at_tick) else { return };
                             applied = plan.applied;
@@ -519,7 +547,7 @@ impl Studio {
                             let old_frame = frame_at_tick(start);
                             if applied > 0 {
                                 let available = self.media.get(&audio.source).map_or(
-                                    u64::MAX, |cache| (cache.samples.len() as u64)
+                                    u64::MAX, |cache| (cache.frames())
                                         .saturating_sub(audio.source_offset_frames)
                                         .saturating_sub(1),
                                 );
@@ -688,7 +716,9 @@ impl Studio {
     }
 
     fn insert_clip_copies(&mut self, mut clips: Vec<(u64, Clip)>, delta: i64, duplicate: bool) {
-        if !self.can_add_arrangement_clips(clips.len()) {
+        if !self.arrangement_tracks_editable(clips.iter().map(|(track, _)| *track))
+            || !self.can_add_arrangement_clips(clips.len())
+        {
             return;
         }
         // Check every destination before touching project data.
@@ -750,6 +780,9 @@ impl Studio {
     }
 
     fn delete_arrangement_clips(&mut self, targets: &[(u64, u64)]) {
+        if !self.arrangement_tracks_editable(targets.iter().map(|(track, _)| *track)) {
+            return;
+        }
         if self.arrangement_selection.last().copied() != self.selected_clip {
             self.arrangement_selection.clear();
         }
@@ -822,7 +855,9 @@ impl Studio {
             self.error = Some("Place the playhead inside a selected clip to split it".into());
             return;
         }
-        if !self.can_add_arrangement_clips(splits.len()) {
+        if !self.arrangement_tracks_editable(splits.iter().map(|split| split.track))
+            || !self.can_add_arrangement_clips(splits.len())
+        {
             return;
         }
         self.clear_arrangement_selection();
@@ -841,7 +876,7 @@ impl Studio {
     }
 
     fn move_arrangement_selection(&mut self, delta: i64) {
-        if delta == 0 {
+        if delta == 0 || !self.selected_arrangement_editable() {
             return;
         }
         let ids: Vec<_> = self.selected_arrangement_clips().map(|(_, clip)| clip.id).collect();
@@ -900,7 +935,11 @@ impl Studio {
                     self.status = "Clip copied. Ctrl+V pastes at the playhead.".into();
                 }
             }
-            ClipAction::Delete { track, clip } => self.clip_delete = Some((track, clip)),
+            ClipAction::Delete { track, clip } => {
+                if self.arrangement_tracks_editable([track]) {
+                    self.clip_delete = Some((track, clip));
+                }
+            }
             ClipAction::ToggleReverse { track, clip } => {
                 // Right-clicking a clip inside a multi-selection reverses them all.
                 let mut targets = self.selected_audio_clips();
@@ -924,6 +963,9 @@ impl Studio {
                 }
             }
             ClipAction::Stretch { track, clip, factor_num, factor_den } => {
+                if !self.arrangement_tracks_editable([track]) {
+                    return;
+                }
                 let Some(target) = self.project.track_mut(track)
                     .and_then(|track| track.all_clips_mut().find(|item| item.id == clip))
                 else { return };
@@ -993,6 +1035,43 @@ mod clip_edit_tests {
     }
 
     #[test]
+    fn frozen_arrangement_selection_rejects_delete_cut_and_paste_atomically() {
+        let mut studio = midi_trim_studio(0);
+        studio.project.tracks.truncate(1);
+        let mut other = studio.project.tracks[0].clone();
+        other.id = 3;
+        other.clips[0].id = 4;
+        studio.project.tracks.push(other);
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: "unused.wav".into(),
+            frames: 1,
+        });
+        studio.selected_track = Some(3);
+        studio.selected_clip = Some(4);
+        studio.arrangement_selection = vec![2, 4];
+        studio.clip_clipboard = vec![(3, studio.project.tracks[1].clips[0].clone())];
+        let before = studio.project.clone();
+        let clipboard = studio.clip_clipboard.clone();
+        let undo = studio.history.undo_len();
+
+        studio.delete_selected_clip();
+        studio.edit_shortcut(false, false, true, false);
+        studio.move_arrangement_selection(PPQ);
+        studio.selected_track = Some(1);
+        studio.selected_clip = Some(2);
+        studio.paste_clip();
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.clip_clipboard, clipboard);
+        assert_eq!(studio.history.undo_len(), undo);
+        assert!(studio.error.as_deref().unwrap().starts_with("Unfreeze"));
+
+        studio.change_frozen_track(1, false).unwrap();
+        studio.arrangement_selection = vec![4, 2];
+        studio.delete_selected_clip();
+        assert!(studio.project.tracks.iter().all(|track| track.clips.is_empty()));
+    }
+
+    #[test]
     fn batch_edits_preserve_mixed_tracks_offsets_and_survive_save_reopen() {
         let temp = std::env::temp_dir().join(format!(
             "rustie-batch-{}-{}", std::process::id(),
@@ -1012,7 +1091,7 @@ mod clip_edit_tests {
         }
         writer.finalize().unwrap();
         let source_bytes = fs::read(&wav).unwrap();
-        let path = temp.join("editing.slate.json");
+        let path = temp.join("editing.rusty");
         let mut studio = Studio::with_sample_rate(48_000);
         assert_eq!(studio.bar_ticks(), 4 * PPQ);
         studio.project.time_signature = TimeSignature::new(6, 8).unwrap();
@@ -1234,6 +1313,7 @@ mod clip_edit_tests {
             let mut history = ProjectHistory::new(&before);
             let selection = EditorSelection {
                 track: Some(1), clip: Some(2), piano_note: None, clips: vec![2],
+                piano_notes: BTreeSet::new(),
             };
             history.observe(&mut before.clone(), selection.clone(), false);
             history.observe(&mut project, selection.clone(), false);

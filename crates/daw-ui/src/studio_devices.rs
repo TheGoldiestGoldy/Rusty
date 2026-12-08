@@ -22,6 +22,8 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
 ];
 
 const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
+const EQ3_BANDS: [&str; 3] = ["LOW", "MID", "HIGH"];
+const EQ3_BAND_HELP: &str = "0 dB is flat. Double-click resets.";
 
 fn effect_description(kind: BuiltinEffectKind) -> &'static str {
     match kind {
@@ -275,7 +277,7 @@ impl Studio {
                 (
                     track.record_input_id.clone(),
                     track.record_input.clone(),
-                    track.record_input_channels,
+                    self.live_input_channels(track),
                 )
             })
             .unwrap_or_default();
@@ -292,6 +294,7 @@ impl Studio {
                 .unwrap_or_else(|| "Selected input unavailable".into())
         };
         let mut changed = false;
+        let mut route_changed = false;
         let input = ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("INPUT").size(10.0).color(STUDIO_DIM));
             ui.add_enabled_ui(!recording_active && target_track.is_some(), |ui| {
@@ -309,9 +312,10 @@ impl Studio {
                             input_id = None;
                             input_label = None;
                             changed = true;
+                            route_changed = true;
                         }
                         for source in devices {
-                            let is_selected = input_id.as_deref() == Some(source.id.id());
+                            let is_selected = input_id.as_deref() == Some(source.saved_id().as_ref());
                             let label = if devices
                                 .iter()
                                 .filter(|other| other.label == source.label)
@@ -323,9 +327,10 @@ impl Studio {
                                 source.label.clone()
                             };
                             if ui.selectable_label(is_selected, label).clicked() {
-                                input_id = Some(source.id.id().to_owned());
+                                input_id = Some(source.saved_id().into_owned());
                                 input_label = Some(source.label.clone());
                                 changed = true;
+                                route_changed = true;
                             }
                         }
                     })
@@ -336,7 +341,7 @@ impl Studio {
         let selected_source =
             select_track_capture_source(input_id.as_deref(), input_label.as_deref(), devices).ok();
         let physical_channels = selected_source.map_or(0, |source| source.channels);
-        let choices = daw_core::RecordInputChannels::options(physical_channels);
+        let choices = InputChannelMap::options(physical_channels).collect::<Vec<_>>();
         if changed
             && !channels
                 .for_source(physical_channels)
@@ -352,18 +357,19 @@ impl Studio {
                 |ui| {
                     egui::ComboBox::from_id_salt("mic_input_channels")
                         .width(153.0)
-                        .selected_text(channels.for_source(physical_channels).label())
+                        .selected_text(channels.for_source(physical_channels).menu_label())
                         .show_ui(ui, |ui| {
-                            for &choice in choices {
+                            for &choice in &choices {
                                 if ui
                                     .selectable_label(
                                         channels.for_source(physical_channels) == choice,
-                                        choice.label(),
+                                        choice.menu_label(),
                                     )
                                     .clicked()
                                 {
                                     channels = choice;
                                     changed = true;
+                                    route_changed = true;
                                 }
                             }
                         })
@@ -382,24 +388,45 @@ impl Studio {
         if changed && let Some(track) = target_track.and_then(|id| self.project.track_mut(id)) {
             track.record_input_id.clone_from(&input_id);
             track.record_input.clone_from(&input_label);
-            track.record_input_channels = channels;
+            if let Some(legacy) = channels.legacy() {
+                track.record_input_channels = legacy;
+                self.session_input_channels.remove(&track.id);
+            } else {
+                self.session_input_channels.insert(track.id, channels);
+            }
             self.dirty = true;
             self.status = format!(
                 "{} • {}",
                 track.name,
-                channels.for_source(physical_channels).label()
+                channels.for_source(physical_channels).menu_label()
             );
+        }
+        if let Some(track_id) = target_track {
+            let active = self.recorder.as_ref().filter(|take| take.track_id == track_id)
+                .and_then(|take| take.input_stream.as_ref());
+            let meter = self.input_probes.get(&track_id).and_then(|probe| probe.input.as_ref().ok())
+                .filter(|input| input.clock.last_buffer_ns.load(Ordering::Acquire) != u64::MAX)
+                .map(|input| &input.stream);
+            if let Some(stream) = active.or(meter) {
+                let path = stream.jack_route().map(daw_engine::driver::JackRoute::peer_label);
+                let name = match path.as_deref() {
+                    Some("") => Some("Awaiting manual JACK connections"),
+                    Some(ports) => Some(ports),
+                    None => selected_source.map(|selected| selected.id.id()),
+                };
+                if let Some(name) = name { ui.label(format!("Actual input · {name}")); }
+            }
         }
 
         if !recording_active && let Some(error) = discovery_error {
             ui.colored_label(
                 RECORDING_RED,
-                format!("Cannot query PulseAudio recording inputs: {error}"),
+                format!("Cannot query recording inputs: {error}"),
             );
         } else if !recording_active && source_count == 0 {
             ui.colored_label(
                 RECORDING_RED,
-                "No physical PulseAudio recording inputs found. Connect or enable an interface, then return here.",
+                "No recording inputs found. Connect or enable an interface, then return here.",
             );
         } else if !recording_active && missing_selected_input {
             ui.colored_label(
@@ -432,6 +459,9 @@ impl Studio {
                 ACCENT_BRIGHT,
                 format!("Recording MIDI · {} completed notes", take.notes.len()),
             );
+        }
+        if route_changed && let Some(track_id) = target_track {
+            self.clear_track_capture_recovery(track_id);
         }
         if in_settings {
             self.settings_anchor(ui, "Audio input", input.response.rect);
@@ -578,12 +608,12 @@ impl Studio {
                     match effect.kind {
                         BuiltinEffectKind::Eq3 => {
                             ui.horizontal(|ui| {
-                                for (band, label) in ["LOW", "MID", "HIGH"].iter().enumerate() {
+                                for (band, label) in EQ3_BANDS.into_iter().enumerate() {
                                     let gain = &mut effect.gains_db[band];
                                     changed |= eg_device_knob(ui, ("eq3", id, index, band), label,
                                         gain, -24.0..=24.0, 0.0,
                                         |v| format!("{v:+.1} dB"),
-                                        "0 dB is flat. Double-click resets.");
+                                        EQ3_BAND_HELP);
                                 }
                             });
                         }
