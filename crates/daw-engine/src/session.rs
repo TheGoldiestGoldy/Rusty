@@ -3,8 +3,8 @@
 //! The render thread chooses the grid line when it observes that item.
 use crate::graph::{LaneClipPlacement, NodeSpec, Source, StereoFrame, deliver_live_midi};
 use crate::live_plugin::LiveMidiMessage;
-use crate::midi_fx::{MidiFxChain, MidiFxEventBuffer};
 use crate::media::{MediaTransport, StreamedAsset};
+use crate::midi_fx::{MidiFxChain, MidiFxEventBuffer};
 use daw_core::{
     Clip, ClipKind, ControllerTarget, GroovePlan, PPQ, PitchGrooves, TempoMap,
     clip_controller_events, groove_clip_notes,

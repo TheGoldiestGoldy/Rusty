@@ -157,7 +157,7 @@ impl Studio {
                     Some(self.sample_roots.len()),
                     None,
                 ];
-                let sections = [
+                let _sections = [
                     (BrowserSection::Factory, "Factory", "the factory sound library"),
                     (BrowserSection::Instruments, "Instr", "Instruments"),
                     (BrowserSection::Effects, "FX", "Effects"),

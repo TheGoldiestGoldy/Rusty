@@ -2549,7 +2549,7 @@ fn dense_midi_fx_chain_processes_without_audio_thread_allocation() {
         .copied()
         .map(MidiEffect::new)
         .collect::<Vec<_>>();
-    let mut chain = MidiFxChain::from_effects_with_clock(\&effects, 0x15, 48_000, 120.0);
+    let mut chain = MidiFxChain::from_effects_with_clock(&effects, 0x15, 48_000, 120.0);
     let mut output = MidiFxEventBuffer::default();
     assert_no_alloc(|| {
         for frame in 0..10_000_u64 {
@@ -2559,17 +2559,17 @@ fn dense_midi_fx_chain_processes_without_audio_thread_allocation() {
                     frame,
                     0,
                     daw_engine::live_plugin::LiveMidiMessage::NoteOn(60, 100),
-                    \&mut output,
+                    &mut output,
                 );
             } else {
                 chain.input(
                     frame,
                     0,
                     daw_engine::live_plugin::LiveMidiMessage::NoteOff(60),
-                    \&mut output,
+                    &mut output,
                 );
             }
-            chain.process_frame(frame, \&mut output);
+            chain.process_frame(frame, &mut output);
         }
     });
 }
@@ -2593,7 +2593,7 @@ fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
     let mut output = [0.0; 480];
     for block in 0..200 {
         let time_ns = 1_000_000_000 + block * 5_000_000;
-        assert_no_alloc(|| engine.process_interleaved_at(\&mut output, 2, time_ns));
+        assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, time_ns));
         // These are the operations performed on the hardware MIDI thread.
         let time_ns = time_ns + 1_000_000;
         let message = if block % 2 == 0 {
@@ -2620,7 +2620,7 @@ fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
                     clock_origin: 0,
                 },
             },
-            Arc::clone(\&targets),
+            Arc::clone(&targets),
         );
     }
     assert_eq!(history.for_node(2, 2_000_000_000).len(), 200);
@@ -2674,7 +2674,7 @@ fn count_in_transition_and_punch_bounds_do_not_allocate() {
     let mut output = [0.0; 14];
     assert_no_alloc(|| {
         for block in 0..6 {
-            engine.process_interleaved_at(\&mut output, 2, 1_000_000_000 + block * 145_833);
+            engine.process_interleaved_at(&mut output, 2, 1_000_000_000 + block * 145_833);
         }
     });
     assert_eq!(status.first_frame(), Some(8));
@@ -2767,8 +2767,8 @@ fn assert_serial_insert_latency_through_live_swap(swap_frame: usize) {
             while let Some(mut block) = worker_a.recv() {
                 let latency = if position >= 2048 { 256 } else { 0 };
                 block.timing = Some(PluginTiming { latency, tail: 0 });
-                for frame in \&mut block.frames {
-                    let old = std::mem::replace(\&mut history[position % 256], *frame);
+                for frame in &mut block.frames {
+                    let old = std::mem::replace(&mut history[position % 256], *frame);
                     if latency != 0 {
                         *frame = old;
                     }
@@ -2792,6 +2792,4 @@ fn assert_serial_insert_latency_through_live_swap(swap_frame: usize) {
     assert_eq!(worker_a.missed_blocks() + worker_b.missed_blocks(), 0);
     assert_eq!(engine.project_frame(), 4096);
     assert!(engine.playing());
-}
-
 }

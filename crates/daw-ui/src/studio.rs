@@ -19,7 +19,6 @@ use daw_core::{
     QuantizeSettings, RandomizeOptions, SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition,
     ScaleMode, StrumDirection, Tempo, TimeSignature, Track, TrackKind, load_project_bytes,
     resolve_preset,
-    TimeSignature, Track, TrackKind, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,

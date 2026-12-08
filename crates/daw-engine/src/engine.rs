@@ -1365,9 +1365,6 @@ impl RenderEngine {
             let result = self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, true, new.source_frames())
             });
-            if !fading && let Some(capture) = self.capture.as_mut() {
-                capture.frame(&self.graph, frame, result);
-            }
             self.advance_project_frames(1);
             result
         } else if self.monitoring {
