@@ -5,7 +5,7 @@ name: Pages
 on:
   push:
     branches: [main]
-    paths: ["site/**", ".github/workflows/pages.yml"]
+    paths: ["site/**", "docs/explainer/**", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
@@ -25,6 +25,23 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - name: Build current illustrated manual
+        run: |
+          mkdir -p site/manual/img
+          cp docs/explainer/img/*.jpg site/manual/img/
+          browser="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          test -n "$browser"
+          "$browser" --headless --no-sandbox --disable-gpu --no-pdf-header-footer --virtual-time-budget=15000 --print-to-pdf="$PWD/site/manual/rusty-architecture-explainer.pdf" "file://$PWD/docs/explainer/rusty.html"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq poppler-utils
+          test "$(pdfinfo site/manual/rusty-architecture-explainer.pdf | awk '/^Pages:/ {print $2}')" = 51
+          pdftotext site/manual/rusty-architecture-explainer.pdf /tmp/rusty-manual.txt
+          grep -q 'What landed since Edition 02' /tmp/rusty-manual.txt
+          grep -q 'From implementation to acceptance' /tmp/rusty-manual.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rusty-architecture-explainer
+          path: site/manual/rusty-architecture-explainer.pdf
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

@@ -21,6 +21,20 @@
   const root = document.getElementById("pads");
   if (!root) return;
   const seqEl = document.getElementById("seq");
+  const pages = document.getElementById("seqPages");
+  const pageEls = [];
+  if (pages) for (let p = 0; p < 4; p++) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "key";
+    b.textContent = `${p * 4 + 1}–${p * 4 + 4}`;
+    b.setAttribute("aria-label", `Edit steps ${p * 4 + 1} to ${p * 4 + 4}`);
+    b.setAttribute("aria-pressed", String(p === 0));
+    b.addEventListener("click", () => {
+      seqEl.dataset.page = String(p);
+      pageEls.forEach((el, i) => el.setAttribute("aria-pressed", String(i === p)));
+    });
+    pages.appendChild(b); pageEls.push(b);
+  }
   const kitKeys = document.getElementById("kitKeys");
   const playBtn = document.getElementById("playBtn");
   const swing = document.getElementById("swing");
@@ -97,7 +111,7 @@
     b.innerHTML = `<span class="led"></span><span>${VOICES[voice].toUpperCase()}<br><span style="color:var(--smoke)">${KEYS[slot].toUpperCase()} · ${36 + voice}</span></span>`;
     b.setAttribute("aria-label", `${VOICES[voice]} pad`);
     const hit = (e) => { e.preventDefault(); audio(); loadKit(kit).then(() => trigger(voice)); };
-    b.addEventListener("pointerdown", hit);
+    b.addEventListener("click", hit);
     root.appendChild(b);
     padEls[voice] = b;
   });
@@ -130,7 +144,9 @@
   // Sequencer grid
   const stepEls = ROWS.map(() => []);
   ROWS.forEach((voice, r) => {
-    const name = document.createElement("div");
+    const name = document.createElement("button");
+    name.type = "button";
+    name.setAttribute("aria-label", `Audition ${VOICES[voice]}`);
     name.className = "row-name";
     name.textContent = VOICES[voice].toUpperCase();
     name.addEventListener("click", () => { audio(); loadKit(kit).then(() => trigger(voice)); });
@@ -138,10 +154,14 @@
     for (let s = 0; s < 16; s++) {
       const b = document.createElement("button");
       b.className = "step" + (s % 4 === 0 ? " beat" : "");
+      b.type = "button";
+      b.dataset.page = String(Math.floor(s / 4));
+      b.setAttribute("aria-pressed", "false");
       b.setAttribute("aria-label", `${VOICES[voice]} step ${s + 1}`);
       b.addEventListener("click", () => {
         pattern[r][s] = !pattern[r][s];
         b.classList.toggle("on", pattern[r][s]);
+        b.setAttribute("aria-pressed", String(pattern[r][s]));
         if (pattern[r][s] && !playing) { audio(); loadKit(kit).then(() => trigger(voice)); }
       });
       seqEl.appendChild(b);
@@ -155,6 +175,7 @@
       for (let s = 0; s < 16; s++) {
         pattern[r][s] = line[s] === "x";
         stepEls[r][s].classList.toggle("on", pattern[r][s]);
+        stepEls[r][s].setAttribute("aria-pressed", String(pattern[r][s]));
       }
     });
   }
@@ -169,6 +190,7 @@
   bpm.addEventListener("input", () => (bpmOut.textContent = bpm.value));
 
   // Lookahead scheduler
+  let starting = false, startToken = 0;
   let playing = false, step = 0, nextTime = 0, timer = null;
   const visual = [];
   function stepLength() { return 60 / Number(bpm.value) / 4; }
@@ -195,12 +217,19 @@
       if (lastShown >= 0) stepEls.forEach((row) => row[lastShown].classList.remove("play"));
       stepEls.forEach((row) => row[s].classList.add("play"));
       lastShown = s;
+      pageEls.forEach((el, i) => el.classList.toggle("sounding", i === Math.floor(s / 4)));
     }
     requestAnimationFrame(draw);
   }
   function start() {
+    if (playing || starting) return;
+    starting = true;
+    const token = ++startToken;
+    playBtn.textContent = "■ CANCEL";
     audio();
     loadKit(kit).then(() => {
+      if (token !== startToken) return;
+      starting = false;
       playing = true;
       step = 0;
       nextTime = ctx.currentTime + 0.06;
@@ -212,7 +241,10 @@
     });
   }
   function stop() {
+    ++startToken;
+    starting = false;
     playing = false;
+    pageEls.forEach((el) => el.classList.remove("sounding"));
     clearInterval(timer);
     visual.length = 0;
     if (lastShown >= 0) stepEls.forEach((row) => row[lastShown].classList.remove("play"));
@@ -220,6 +252,6 @@
     playBtn.textContent = "▶ PLAY";
     playBtn.classList.remove("down");
   }
-  playBtn.addEventListener("click", () => (playing ? stop() : start()));
-  document.addEventListener("visibilitychange", () => { if (document.hidden && playing) stop(); });
+  playBtn.addEventListener("click", () => (playing || starting ? stop() : start()));
+  document.addEventListener("visibilitychange", () => { if (document.hidden && (playing || starting)) stop(); });
 })();
