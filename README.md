@@ -100,9 +100,9 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 
 <br>
 
-## Development update — 8 December 2026
+## Development update — 9 December 2026
 
-**Development preview; release acceptance remains open.** Evidence baseline: merged main `b5ea582` (7 December). The numbers below are reported by the cited test runs, not a new benchmark on the release build.
+**Development preview; release acceptance remains open.** Evidence baseline: merged main `f4bd3b7` (9 December). The numbers below are reported by the cited test runs, not a new benchmark on the release build.
 
 | Workstream | Merged implementation and evidence | Still open |
 |---|---|---|
@@ -110,9 +110,11 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 | Disk streaming | [#83](https://github.com/TheGoldiestGoldy/Rusty/pull/83)–[#87](https://github.com/TheGoldiestGoldy/Rusty/pull/87): 20-minute PCM parity; 30-minute take; cached peaks; bounded export; 32-track, 60-second run with no steady disk starvation | Sustained hardware stress and listening |
 | Recording calibration and recovery | [#89](https://github.com/TheGoldiestGoldy/Rusty/pull/89), [#90](https://github.com/TheGoldiestGoldy/Rusty/pull/90): measured/manual per-route offset, monitor drift handling, preservation of interrupted takes | Analogue loopback, audible alignment and recovery |
 | Physical routing | [#91](https://github.com/TheGoldiestGoldy/Rusty/pull/91): selectable mono inputs and stereo output pairs; five-channel fixtures | Physical interface routing and listening |
-| Plug-ins | [#55](https://github.com/TheGoldiestGoldy/Rusty/pull/55), [#80](https://github.com/TheGoldiestGoldy/Rusty/pull/80): VST3 editor/processor split, transport block timing, CLAP shared memory; 941 workspace tests and 48 allocation checks at the [reported checkpoint](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-07-vst3-live-host-split.md) | Production VST3 listening, dynamic latency, VST3 shared memory and soak |
+| Plug-ins | [#55](https://github.com/TheGoldiestGoldy/Rusty/pull/55), [#80](https://github.com/TheGoldiestGoldy/Rusty/pull/80): VST3 editor/processor split, transport block timing, CLAP shared memory; 941 workspace tests and 48 allocation checks at the [reported checkpoint](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-07-vst3-live-host-split.md) | Physical listening and low-buffer qualification remain open; [#94](https://github.com/TheGoldiestGoldy/Rusty/pull/94)–[#96](https://github.com/TheGoldiestGoldy/Rusty/pull/96) merge dynamic latency, VST3 shared memory and reduced bridge padding |
 | Export | [#70](https://github.com/TheGoldiestGoldy/Rusty/pull/70): Arrangement bounce/freeze, aligned stems, WAV, FLAC, optional system LAME MP3, MIDI | Listening and documented freeze/sidechain restrictions |
 | Project safety | [#88](https://github.com/TheGoldiestGoldy/Rusty/pull/88): Save As protects a read-only original even through equivalent paths | Desktop acceptance |
+
+9 December checkpoint: separate 16-worker, ten-minute CLAP and VST3 runs at 48 kHz / 256 frames reported zero plug-in misses, with one and two render-period overruns respectively. A 128-frame CLAP run missed after 10.75 seconds. Native parameter automation [#98](https://github.com/TheGoldiestGoldy/Rusty/pull/98) is a draft. Press kit link merged in #97.
 
 Next: close the physical audio and plug-in acceptance gates, then complete plug-in management, native automation, tempo/meter maps, comping and warping. Device racks, sampler/drum rack, instruments and effects, Session workflows, library improvements, accessibility, packaging and release qualification follow. No date or feature-completion percentage is promised. Native PipeWire desktop integration [#81](https://github.com/TheGoldiestGoldy/Rusty/pull/81) remains open.
 
@@ -169,7 +171,7 @@ Development is funded by people who choose to support it. Donations pay for deve
 Rusty is a **development preview**. Here is what it can't do yet, so nobody is surprised:
 
 - **Mid-size sessions.** Up to 128 tracks and 4,096 Arrangement clips; Session has 1,024 scenes and 8,192 slots. The engine renders blocks across real-time workers when scheduling permits, falling back to one core otherwise. Session playback and recording edits can still restart playback.
-- **Plug-in support is partial.** Live CLAP/VST3 instruments and effects, including multiple inserts on audio tracks and groups, are implemented for limited tested combinations. Editor and parameter infrastructure is merged for tested combinations; dynamic latency, production plug-in listening and VST3 shared memory remain unfinished.
+- **Plug-in support is partial.** Live CLAP/VST3 instruments and effects, including multiple inserts on audio tracks and groups, are implemented for limited tested combinations. Editor and parameter infrastructure is merged for tested combinations; dynamic latency and VST3 shared memory are merged; production listening and low-buffer qualification remain open.
 - **Export compatibility is still being qualified.** Arrangement bounce, freeze, flatten and stem export are merged, with WAV, FLAC, optional system LAME MP3 and MIDI. Freeze is Arrangement-only; some external sidechain and post-fader combinations are restricted. Named fixtures do not establish broad compatibility or heard-audio parity.
 - Linux only for now. Beta 1 is waiting on hardware listening tests. ([status](docs/PROJECT_STATUS.md) · [known limitations](docs/KNOWN_LIMITATIONS.md))
 

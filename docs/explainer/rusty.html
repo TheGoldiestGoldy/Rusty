@@ -3,6 +3,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rusty — Architecture Explainer · Edition 02 + December supplement</title>
 <style>
+@font-face{font-family:"Courier Prime";src:url(fonts/CourierPrime-Regular.ttf);font-weight:400}
+@font-face{font-family:"Courier Prime";src:url(fonts/CourierPrime-Bold.ttf);font-weight:700}
+
 @font-face{font-family:"Archivo";src:url(fonts/Archivo-Medium.ttf);font-weight:500}
 @font-face{font-family:"ArchivoX";src:url(fonts/ArchivoExpanded-ExtraBold.ttf);font-weight:800}
 @font-face{font-family:"Plex";src:url(fonts/IBMPlexMono-Regular.ttf);font-weight:400}
@@ -14,7 +17,7 @@
 }
 @page{size:297mm 210mm;margin:0}
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{background:var(--void);color:var(--bone);font-family:Arial,Helvetica,sans-serif;font-weight:400;font-size:10.6pt;line-height:1.45;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+html,body{background:var(--void);color:var(--bone);font-family:"Courier Prime","Courier New",monospace;font-weight:400;font-size:10.6pt;line-height:1.45;-webkit-print-color-adjust:exact;print-color-adjust:exact}
 .page{width:297mm;height:210mm;position:relative;overflow:hidden;padding:14mm 16mm 17mm 16mm;page-break-after:always;background:var(--void)}
 .page:last-child{page-break-after:auto}
 .page::before{content:"";position:absolute;inset:0;background-image:radial-gradient(circle,#1b1b1d 0.55px,transparent 0.7px);background-size:4mm 4mm;opacity:.9;z-index:0}
@@ -149,17 +152,17 @@ a{color:var(--emberhi);text-decoration:none}a:hover{text-decoration:underline}
 .legend span{display:flex;align-items:center}
 .back{padding:0}
 /* Editorial reading style; retain the brand, diagrams and instrument typography. */
-html,body{font-family:Arial,Helvetica,sans-serif;font-weight:400}
+html,body{font-family:"Courier Prime","Courier New",monospace;font-weight:400}
 :root{--bone:#eeebe4;--ash:#aaa6a0;--smoke:#85817b}
 .page::before{display:none}
-h1{font-family:Arial,Helvetica,sans-serif;font-weight:700;letter-spacing:-.025em;text-transform:none;line-height:1.08}
-h2{font-family:Arial,Helvetica,sans-serif;font-weight:700;letter-spacing:0;text-transform:none}
-h3{font-family:Arial,Helvetica,sans-serif;font-weight:600;letter-spacing:0;text-transform:none;font-size:8.5pt}
+h1{font-family:"ArchivoX";font-weight:800;letter-spacing:-.025em;text-transform:none;line-height:1.08}
+h2{font-family:"ArchivoX";font-weight:800;letter-spacing:0;text-transform:none}
+h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-size:8.5pt}
 .kicker,.cap,.folio,.src{letter-spacing:.045em}
 .cap{text-transform:none}
 .panel{border-radius:0;background:#0d0d0e}
 .callout{border-left-width:.5mm}
-.part-title{font-family:Arial,Helvetica,sans-serif;font-weight:700;text-transform:none;letter-spacing:-.025em}
+.part-title{font-family:"ArchivoX";font-weight:800;text-transform:none;letter-spacing:-.025em}
 </style>
 </head><body>
 <section class="page cover" id="cover">
@@ -1483,9 +1486,9 @@ h3{font-family:Arial,Helvetica,sans-serif;font-weight:600;letter-spacing:0;text-
 
 <div class="callout" style="margin-top:4mm">The next edition starts from <code>docs/explainer/rusty.html</code> and its <code>img/</code> and <code>fonts/</code> folders, not from this PDF. Refresh the SHA, counts, screenshots and open-PR list before release.</div>
 <div class="src">All paths verified at 5f67737 · see repository history</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>48</b></div></section><section class="page" id="dec08-progress">
-<div class="kicker">Supplement · 8 December 2026</div>
+<div class="kicker">Supplement · 9 December 2026</div>
 <h1>What landed since Edition 02<span class="dot">.</span></h1>
-<p class="small">Evidence baseline: merged main b5ea582 (7 December). The preceding chapters and screenshots remain a dated 3 December snapshot, not fresh measurements.</p>
+<p class="small">Evidence baseline: merged main f4bd3b7 (9 December). The preceding chapters and screenshots remain a dated 3 December snapshot, not fresh measurements.</p>
 <div class="split" style="margin-top:5mm">
 <div>
 <div class="panel" style="margin-bottom:4mm"><h2>Audio and recording</h2><p>Direct ALSA stereo capture on the AIR 192|6 at 48 kHz / 128 frames (#82), standalone JACK (#86), per-route input calibration (#89), interrupted-take recovery (#90), and physical mono inputs / stereo output pairs (#91). Physical loopback, listening and click-free tracking remain open.</p></div>
@@ -1493,17 +1496,17 @@ h3{font-family:Arial,Helvetica,sans-serif;font-weight:600;letter-spacing:0;text-
 <div class="panel"><h2>Project safety</h2><p>Save As refuses to overwrite a read-only original even through equivalent paths (#88). Desktop acceptance remains separate.</p></div>
 </div>
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>Plug-in hosting</h2><p>CLAP shared memory (#80) and VST3 processing/editor separation (#55) are merged. The 7 December report records 941 passing workspace tests and 48 allocation checks; its independent fixture review observed 770 blocks with zero late or substituted blocks. Production plug-in listening, dynamic latency and VST3 shared memory remain open.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Plug-in hosting</h2><p>CLAP shared memory (#80) and VST3 processing/editor separation (#55) are merged. The 7 December report records 941 passing workspace tests and 48 allocation checks; its independent fixture review observed 770 blocks with zero late or substituted blocks. Dynamic latency (#94), VST3 shared memory (#95) and reduced live bridge padding (#96) are merged. Physical listening and low-buffer qualification remain open.</p></div>
 <div class="panel"><h2>Export</h2><p>Arrangement bounce, freeze, flatten and stems; WAV, FLAC, optional system LAME MP3 and MIDI (#70). Freeze is Arrangement-only; external sidechain and post-fader combinations have restrictions. Listening is still required.</p></div>
 </div></div>
-<div class="callout amber">Merged does not mean release accepted. Rusty remains a Linux development preview. PipeWire desktop integration (#81) is still open.</div>
+<div class="callout amber">Merged does not mean release accepted. Rusty remains a Linux development preview. PipeWire (#81) remains open; native parameter automation (#98) is a draft. Press kit (#97) is merged.</div>
 <div class="folio"><span>RUSTY · EDITION 02 · DEVELOPMENT SUPPLEMENT</span><b>49</b></div></section>
 <section class="page" id="dec08-roadmap">
 <div class="kicker">Supplement · Next steps</div>
 <h1>From implementation to acceptance<span class="dot">.</span></h1>
 <div class="split" style="margin-top:6mm">
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>01 · Audio and recovery</h2><p>Measure analogue loopback and tracking clicks, verify ALSA/JACK routing and recovery, qualify disk streaming and recording under load. Complete dynamic plug-in delay and both-format IPC, then measure bridge delay.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>01 · Audio and recovery</h2><p>Measure analogue loopback and tracking clicks, verify ALSA/JACK routing and recovery, qualify disk streaming and recording under load. Qualify merged dynamic latency and shared-memory bridge changes on physical devices; 128-frame CLAP testing still missed.</p></div>
 <div class="panel"><h2>02 · Core editing</h2><p>Finish plug-in management, native parameter automation, tempo and meter maps, gesture recording, comping, portable media, time stretching, warp markers, mixer routing and LV2 hosting.</p></div>
 </div><div>
 <div class="panel" style="margin-bottom:4mm"><h2>03 · Instruments and workflows</h2><p>Device presets and racks, multi-zone sampler, drum pads, modulation and dynamics effects, spatial devices, flagship synth, controllers, clock sync, Session launching and library search.</p></div>
