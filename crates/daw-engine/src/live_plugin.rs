@@ -421,7 +421,15 @@ impl LiveAudioBlock {
 pub struct LiveParamChange {
     pub id: u32,
     pub value: f64,
-    observed: bool,
+    origin: ParamChangeOrigin,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ParamChangeOrigin {
+    #[default]
+    Host,
+    Editor,
+    UnconfirmedEditorReport,
 }
 
 /// UI → audio thread parameter ring depth per insert.
@@ -464,6 +472,7 @@ struct StateCapture {
 }
 
 type StateExchange = Arc<(Mutex<StateCapture>, Condvar)>;
+type InitialPluginParams = Arc<std::sync::OnceLock<Box<[(u32, f64)]>>>;
 
 #[derive(Clone)]
 pub struct LivePluginControl {
@@ -475,7 +484,7 @@ pub struct LivePluginControl {
     tail_samples: Arc<AtomicU32>,
     /// Parameter list and current values, filled by the worker bridge.
     params: Arc<Mutex<PluginParamTable>>,
-    initial_params: Arc<std::sync::OnceLock<Box<[(u32, f64)]>>>,
+    initial_params: InitialPluginParams,
     /// Producer end of the insert's lock-free UI → audio parameter ring.
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
@@ -580,7 +589,7 @@ impl LivePluginControl {
             ring.push(LiveParamChange {
                 id,
                 value,
-                observed: false,
+                origin: ParamChangeOrigin::Host,
             })
             .is_ok()
         });
@@ -652,14 +661,14 @@ impl LivePluginControl {
 
     /// Forward native-editor changes as observations. The worker already
     /// applied the gesture so observations must not send a new DSP event.
-    fn observe_editor_param(&self, id: u32, value: f64) {
+    fn observe_editor_param(&self, id: u32, value: f64, origin: ParamChangeOrigin) {
         if value.is_finite()
             && let Ok(mut ring) = self.param_sender.lock()
         {
             let _ = ring.push(LiveParamChange {
                 id,
                 value: value.clamp(0.0, 1.0),
-                observed: true,
+                origin,
             });
         }
     }
@@ -677,16 +686,26 @@ impl LivePluginControl {
                 .compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
-            self.observe_editor_param(value.id, value.value);
+            self.observe_editor_param(
+                value.id,
+                value.value,
+                ParamChangeOrigin::UnconfirmedEditorReport,
+            );
         }
     }
 
-    pub fn mark_param_touched(&self, id: u32) {
-        self.editor_baseline_pending
-            .store(u64::from(id) + 1, Ordering::Release);
-        if let Some(Some(value)) = self.with_params(|table| table.get(id).map(|param| param.value))
-        {
-            self.observe_editor_param(id, value);
+    pub fn mark_param_touched(&self, id: u32, report: &[PluginParamValue]) {
+        if let Some(value) = report.iter().find(|value| value.id == id) {
+            self.editor_baseline_pending.store(0, Ordering::Release);
+            self.observe_editor_param(id, value.value, ParamChangeOrigin::Editor);
+        } else {
+            self.editor_baseline_pending
+                .store(u64::from(id) + 1, Ordering::Release);
+            if let Some(Some(value)) =
+                self.with_params(|table| table.get(id).map(|param| param.value))
+            {
+                self.observe_editor_param(id, value, ParamChangeOrigin::UnconfirmedEditorReport);
+            }
         }
         if let Ok(mut notice) = self.touched_notice.lock() {
             *notice = Some((Self::next_touch_sequence(), id));
@@ -1105,22 +1124,28 @@ impl LivePluginEffect {
             let Ok(change) = self.param_input.pop() else {
                 break;
             };
-            if let Some((_, baseline)) = self
+            let baseline = self
                 .automation_baselines
                 .iter_mut()
                 .flatten()
-                .find(|(id, _)| *id == change.id)
-            {
+                .find(|(id, _)| *id == change.id);
+            if let Some((_, baseline)) = baseline {
+                // A report separated from its editor notice may echo a
+                // currently automated value. Only a correlated touch or an
+                // explicit host edit may replace the manual baseline here.
+                if change.origin == ParamChangeOrigin::UnconfirmedEditorReport {
+                    continue;
+                }
                 *baseline = Some(change.value);
             }
-            if change.observed {
-                self.remember(change.id, change.value);
-            } else {
+            if change.origin == ParamChangeOrigin::Host {
                 self.push_param(LiveParamEvent {
                     offset: 0,
                     id: change.id,
                     value: change.value,
                 });
+            } else {
+                self.remember(change.id, change.value);
             }
         }
     }
@@ -1983,12 +2008,13 @@ mod live_param_automation_tests {
                 text: String::new(),
             },
         )]);
-        bridge.control().mark_param_touched(5);
-        bridge.control().report_params(&[PluginParamValue {
+        let editor_report = [PluginParamValue {
             id: 5,
             value: 0.8,
             text: String::new(),
-        }]);
+        }];
+        bridge.control().report_params(&editor_report);
+        bridge.control().mark_param_touched(5, &editor_report);
         for _ in 0..LIVE_BLOCK {
             bridge.process(StereoFrame::ZERO);
         }
@@ -2032,6 +2058,11 @@ mod live_param_automation_tests {
                     && id == 5
                     && value < 0.2)
         );
+        worker.control().report_params(&[PluginParamValue {
+            id: 5,
+            value: 0.4,
+            text: String::new(),
+        }]);
         assert!(
             controller
                 .replace_sequencer(

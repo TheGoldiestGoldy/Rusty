@@ -192,21 +192,25 @@ fn read_reply_trailers(
     } else if status & 0x02 != 0 {
         deliver_state(Err("Plugin worker could not save native state".into()));
     }
-    if status & STATUS_PARAMS != 0 {
+    let report = if status & STATUS_PARAMS != 0 {
         let Some(report) = read_sized_message(output, MAX_PARAM_REPORT_BYTES, timeout)
             .and_then(|bytes| decode_param_report(&bytes).ok())
         else {
             return false;
         };
         control.report_params(&report);
-    }
-    status & STATUS_NOTICES == 0 || read_editor_notices(output, control, timeout)
+        report
+    } else {
+        Vec::new()
+    };
+    status & STATUS_NOTICES == 0 || read_editor_notices(output, control, timeout, &report)
 }
 
 fn read_editor_notices(
     output: &mut std::process::ChildStdout,
     control: &LivePluginControl,
     timeout: Duration,
+    report: &[daw_engine::plugin_params::PluginParamValue],
 ) -> bool {
     let mut count = [0_u8; 1];
     if !read_live_block(output, &mut count, timeout) {
@@ -225,7 +229,7 @@ fn read_editor_notices(
     for news in notices {
         match news.kind {
             notice::STATE_DIRTY => control.mark_state_dirty(),
-            notice::PARAM_TOUCHED => control.mark_param_touched(news.value),
+            notice::PARAM_TOUCHED => control.mark_param_touched(news.value, report),
             notice::EDITOR_OPEN => control.set_editor_state(EditorState::Open),
             notice::EDITOR_CLOSED => control.set_editor_state(EditorState::Closed),
             notice::EDITOR_FAILED => {
@@ -692,18 +696,21 @@ fn prepare_live_plugin_with_transport(
                     {
                         break;
                     }
-                    if output_flags & FLAG_PARAMS_REPORT != 0 {
+                    let report = if output_flags & FLAG_PARAMS_REPORT != 0 {
                         let Some(report) = read_sized_message(&mut output, MAX_PARAM_REPORT_BYTES, timeout)
                             .and_then(|bytes| decode_param_report(&bytes).ok()) else {
                             eprintln!("Live plugin worker sent a broken parameter report");
                             break;
                         };
                         control.report_params(&report);
-                    }
+                        report
+                    } else {
+                        Vec::new()
+                    };
                     if output_flags & FLAG_STATE_REPLY != 0 && !deliver_shm_state(&mut output, &control, &mut pending_state) {
                         break;
                     }
-                    if output_flags & FLAG_EDITOR_NOTICES != 0 && !read_editor_notices(&mut output, &control, timeout) {
+                    if output_flags & FLAG_EDITOR_NOTICES != 0 && !read_editor_notices(&mut output, &control, timeout, &report) {
                         eprintln!("Live CLAP worker sent a broken editor notice");
                         break;
                     }
