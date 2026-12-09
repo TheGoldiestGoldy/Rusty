@@ -2,10 +2,11 @@
 // Original Slate Studio asset browser. No third-party plugin code is loaded here.
 // Search vendor subdirectories but treat a bundle as a single entry. Never descend
 // into symlinked directories. An explicitly linked bundle can still be selected.
-const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 7] = [
+const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 8] = [
     (BrowserSection::Factory, "Factory", "Show the factory sound library in the list below."),
     (BrowserSection::Instruments, "Instr", "Show Instruments in the list below."),
     (BrowserSection::Effects, "FX", "Show Effects in the list below."),
+    (BrowserSection::MidiFx, "MIDI", "Show MIDI effects in the list below."),
     (BrowserSection::Plugins, "Plug", "Show Plugins in the list below."),
     (BrowserSection::Samples, "Samples", "Show Samples in the list below."),
     (BrowserSection::Places, "Places", "Show Places in the list below."),
@@ -156,16 +157,6 @@ impl Studio {
                     Some(self.sample_paths.len()),
                     Some(self.sample_roots.len()),
                     None,
-                ];
-                let _sections = [
-                    (BrowserSection::Factory, "Factory", "the factory sound library"),
-                    (BrowserSection::Instruments, "Instr", "Instruments"),
-                    (BrowserSection::Effects, "FX", "Effects"),
-                    (BrowserSection::MidiFx, "MIDI", "MIDI effects"),
-                    (BrowserSection::Plugins, "Plug", "Plugins"),
-                    (BrowserSection::Samples, "Samples", "Samples"),
-                    (BrowserSection::Places, "Places", "Places"),
-                    (BrowserSection::All, "All", "All content"),
                 ];
                 // Eight category tiles on a 4 x 2 grid.
                 let gap = 4.0;
@@ -575,5 +566,44 @@ mod browser_geometry_tests {
         assert_eq!(studio.library_selected.as_deref(), Some("fx:EQ3"));
         assert_eq!(studio.project, before, "selection never edits the project");
         assert_eq!(studio.history.can_undo(), undo_before, "selection is not an undo step");
+    }
+
+    /// Brief 170: the eighth Library tile and its seven devices must be
+    /// reachable. The merged candidate rendered only seven tiles, so no MIDI
+    /// effect could be dragged onto a track.
+    #[test]
+    fn library_exposes_the_midi_fx_category_and_all_seven_devices() {
+        assert_eq!(BROWSER_SECTIONS.len(), 8, "eight Library category tiles");
+        assert!(
+            matches!(BROWSER_SECTIONS[3].0, BrowserSection::MidiFx),
+            "MIDI effects sit beside the other device categories"
+        );
+        assert_eq!(BROWSER_SECTIONS[3].1, "MIDI");
+        assert_eq!(MIDI_FX_DEVICES.len(), 7);
+
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.browser_ready = true;
+        studio.browser_section = BrowserSection::MidiFx;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| studio.studio_browser(ctx),
+        );
+        let labels: Vec<String> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            // Group headings are letter-spaced with thin spaces.
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().replace('\u{2009}', "")),
+            _ => None,
+        }).collect();
+        assert!(labels.iter().any(|text| text == "MIDI FX"), "{labels:?}");
+        for kind in MIDI_FX_DEVICES {
+            assert!(
+                labels.iter().any(|text| text == kind.label()),
+                "{} missing from the MIDI FX list: {labels:?}",
+                kind.label()
+            );
+        }
     }
 }
