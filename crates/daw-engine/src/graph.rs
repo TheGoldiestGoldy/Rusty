@@ -2595,19 +2595,14 @@ impl AudioGraph {
                         (Some(lender), to) if to != NONE => {
                             lender.get(to).copied().unwrap_or(StereoFrame::ZERO)
                         }
-                        _ => node.source.sample(project_frame, self.sample_rate),
+                        _ => {
+                            node.source.begin_block();
+                            node.source.sample(project_frame, self.sample_rate)
+                        }
                     }
                 } else {
                     StereoFrame::ZERO
                 };
-                    _ => {
-                        node.source.begin_block();
-                        node.source.sample(project_frame, self.sample_rate)
-                    }
-                }
-            } else {
-                StereoFrame::ZERO
-            };
             if lender.is_none() || self.lend_to[index] == NONE {
                 // A lent lane's audio is already in the lender's frame.
                 source.add(lane_audio);
