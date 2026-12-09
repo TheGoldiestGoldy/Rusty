@@ -2620,8 +2620,30 @@ fn arrangement_sequencer_dispatch_chase_wrap_and_replacement_do_not_allocate() {
 #[test]
 fn plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating() {
     use daw_engine::live_plugin::live_plugin_pair;
+    use daw_engine::plugin_params::{PluginParamInfo, PluginParamValue, flags};
     use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
-    let (mut bridge, _worker) = live_plugin_pair();
+    let (mut bridge, worker) = live_plugin_pair();
+    let control = worker.control();
+    let parameter = |value| {
+        vec![(
+            PluginParamInfo {
+                id: 0,
+                name: "Fixture gain".into(),
+                module: String::new(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                flags: flags::AUTOMATABLE,
+                steps: 0,
+            },
+            PluginParamValue {
+                id: 0,
+                value,
+                text: String::new(),
+            },
+        )]
+    };
+    control.load_params(parameter(0.75));
     bridge.set_key(77);
     let mut node = NodeSpec::audio(2, Source::Silence);
     node.effects.add_live(bridge);
@@ -2675,6 +2697,17 @@ fn plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating() 
             engine.process_interleaved(&mut output, 2);
         }
     });
+    control.load_params(parameter(0.3));
+    assert!(
+        controller
+            .replace_sequencer(
+                ArrangementSequencer::new(&ArrangementSchedule::default()).with_revision(3),
+            )
+            .is_ok()
+    );
+    // The audio thread may acquire the newly published snapshot, release the
+    // previous one, and restore the manual value without freeing either list.
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
 }
 
 #[test]
