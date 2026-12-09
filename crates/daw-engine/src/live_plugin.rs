@@ -544,6 +544,7 @@ pub struct LivePluginControl {
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
     editor_baseline_pending: Arc<AtomicU64>,
+    automation_generation: Arc<AtomicU32>,
     refresh_request: Arc<AtomicBool>,
     /// Editor command waiting for the bridge (the latest one wins).
     editor_command: Arc<Mutex<Option<EditorCommand>>>,
@@ -683,7 +684,7 @@ impl LivePluginControl {
         let encoded = u64::from(id) + 1;
         self.automation_ids
             .iter()
-            .any(|slot| slot.load(Ordering::Acquire) == encoded)
+            .any(|slot| slot.load(Ordering::SeqCst) == encoded)
     }
 
     /// A replacement list refreshes known manual values and retires removed
@@ -758,16 +759,21 @@ impl LivePluginControl {
         self.update_params(|table| {
             table.apply_report(report);
         });
+        // The low 33 bits hold param ID + 1, including u32::MAX. The high
+        // 31 bits detect any intervening automation ownership change.
         let pending = self.editor_baseline_pending.load(Ordering::Acquire);
-        if let Some(value) = report
-            .iter()
-            .find(|value| u64::from(value.id) + 1 == pending)
+        let param = pending & ((1_u64 << 33) - 1);
+        let generation = (pending >> 33) as u32;
+        if let Some(value) = report.iter().find(|value| u64::from(value.id) + 1 == param)
             && self
                 .editor_baseline_pending
                 .compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
-            if value.value.is_finite() && !self.is_automated(value.id) {
+            if self.is_automated(value.id) || generation != self.editor_baseline_generation() {
+                return;
+            }
+            if value.value.is_finite() {
                 let manual = value.value.clamp(0.0, 1.0);
                 self.update_manual_params(|values| values.insert(value.id, manual) != Some(manual));
             }
@@ -790,10 +796,11 @@ impl LivePluginControl {
         } else {
             // An unpaired touch during automation cannot establish whether a
             // later report is a manual edit or a delayed automation echo.
+            let generation = self.editor_baseline_generation();
             let pending = if self.is_automated(id) {
                 0
             } else {
-                u64::from(id) + 1
+                (u64::from(generation) << 33) | (u64::from(id) + 1)
             };
             self.editor_baseline_pending
                 .store(pending, Ordering::Release);
@@ -806,6 +813,10 @@ impl LivePluginControl {
         if let Ok(mut notice) = self.touched_notice.lock() {
             *notice = Some((Self::next_touch_sequence(), id));
         }
+    }
+
+    fn editor_baseline_generation(&self) -> u32 {
+        self.automation_generation.load(Ordering::SeqCst) & 0x7fff_ffff
     }
 
     pub fn take_touched_notice(&self) -> Option<(u64, u32)> {
@@ -1119,7 +1130,11 @@ impl LivePluginEffect {
                 .iter()
                 .find(|slot| slot.load(Ordering::Relaxed) == 0)
         {
-            slot.store(u64::from(id) + 1, Ordering::Release);
+            slot.store(u64::from(id) + 1, Ordering::SeqCst);
+            // A value still awaited from an idle touch can now be an echo.
+            self.control
+                .automation_generation
+                .fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1143,7 +1158,10 @@ impl LivePluginEffect {
                 {
                     self.param(id, value);
                 }
-                self.control.automation_ids[index].store(0, Ordering::Release);
+                self.control
+                    .automation_generation
+                    .fetch_add(1, Ordering::SeqCst);
+                self.control.automation_ids[index].store(0, Ordering::SeqCst);
             }
         }
     }
@@ -1489,6 +1507,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         automation_ids: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
         param_sender: Arc::new(Mutex::new(param_tx)),
         editor_baseline_pending: Arc::new(AtomicU64::new(0)),
+        automation_generation: Arc::new(AtomicU32::new(0)),
         refresh_request: Arc::new(AtomicBool::new(false)),
         editor_command: Arc::new(Mutex::new(None)),
         editor_state: Arc::new(AtomicU8::new(EditorState::Closed as u8)),
@@ -2151,12 +2170,24 @@ mod live_param_automation_tests {
             bridge.process(StereoFrame::ZERO);
         }
         assert_eq!(events_of(&mut worker), vec![(0, 5, 0.4)]);
+        control.mark_param_touched(5, &[]);
         bridge.automate(5, 0.0, 0);
         bridge.retain_automation(|_| false);
+        control.report_params(&[reported_param(5, 0.0).1]);
         for _ in 0..LIVE_BLOCK {
             bridge.process(StereoFrame::ZERO);
         }
         assert_eq!(events_of(&mut worker), vec![(LIVE_BLOCK as u64, 5, 0.4)]);
+
+        bridge.automate(5, 1.0, 0);
+        bridge.retain_automation(|_| false);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(2 * LIVE_BLOCK as u64, 5, 0.4)]
+        );
     }
 
     #[test]
