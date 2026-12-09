@@ -346,6 +346,8 @@ pub enum LiveMidiMessage {
 }
 
 pub const LIVE_DELAY: usize = LIVE_BLOCK * 4;
+/// Measured padding for a live worker using the shared-memory transport.
+pub const SHARED_LIVE_DELAY_BLOCKS: usize = 2;
 const LIVE_QUEUE_BLOCKS: usize = 64;
 /// A non-realtime bounce may wait for its fresh isolated worker instead of
 /// taking the realtime dry fallback. The deadline is deliberately finite: a
@@ -1027,8 +1029,6 @@ impl LivePluginEffect {
         }
     }
 
-    /// Snapshot startup latency for a graph. The matching change for a
-    /// later block comes only from the selected audio reply.
     /// Select bridge padding before the effect enters a graph.
     pub fn set_bridge_delay_blocks(&mut self, blocks: usize) {
         assert_eq!(self.position, 0);
@@ -1036,6 +1036,7 @@ impl LivePluginEffect {
         self.bridge_delay = blocks * LIVE_BLOCK;
     }
 
+    /// Combine the worker padding with the intrinsic latency of its selected reply.
     pub fn declared_latency_samples(&mut self) -> usize {
         self.bridge_delay + self.audible_latency() as usize
     }
@@ -1057,7 +1058,7 @@ impl LivePluginEffect {
     }
 
     /// One sample, strictly constant-time apart from bounded ring reads.
-    /// The unprocessed dry fallback is delayed by the same fixed 512 frames,
+    /// The unprocessed dry fallback uses the same negotiated bridge delay,
     /// never an unaligned immediate bypass. Late plugin blocks are discarded.
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
         let input_index = self.position as usize % LIVE_BLOCK;

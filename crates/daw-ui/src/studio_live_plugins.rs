@@ -281,6 +281,7 @@ struct LivePluginRuntime {
     /// whose insert keeps this key adopts the running worker and bridge
     /// instead of respawning them.
     adoption_key: u64,
+    bridge_delay_blocks: usize,
     /// Child process id, for diagnostics, the soak harness and crash tests.
     pid: Arc<std::sync::atomic::AtomicU32>,
     /// Track (or group) the insert lives on, for offline failure reports
@@ -319,8 +320,9 @@ pub(crate) fn live_adoption_key(
 /// graph's live effect (same key) moves in and this pair dies with the old
 /// graph. Before adoption it renders the same silence-then-dry fallback as
 /// any workerless bridge, so a swap that never happens cannot crash.
-pub(crate) fn live_adoption_placeholder(key: u64, latency: u32) -> LivePluginEffect {
+pub(crate) fn live_adoption_placeholder(key: u64, latency: u32, bridge_delay_blocks: usize) -> LivePluginEffect {
     let (mut effect, worker) = live_plugin_pair();
+    effect.set_bridge_delay_blocks(bridge_delay_blocks);
     worker.control().set_reported_latency(latency, 0);
     drop(worker);
     effect.set_runtime_key(key);
@@ -480,7 +482,7 @@ fn prepare_live_plugin_with_transport(
         None
     };
     let control = worker.control();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<(String, bool)>(1);
     let path = insert.bundle.clone();
     let class_id = insert.class_id.clone();
     let child_state_path = state_path.clone();
@@ -600,7 +602,7 @@ fn prepare_live_plugin_with_transport(
                 return;
             };
             worker.control().update_params(|table| table.load(list));
-            let _ = ready_tx.send(resolved_class);
+            let _ = ready_tx.send((resolved_class, shm.is_some()));
             let control = worker.control();
             let mut first_block = true;
             let mut last_child_check = std::time::Instant::now();
@@ -892,8 +894,16 @@ fn prepare_live_plugin_with_transport(
     if let Some(path) = state_path.as_ref() {
         let _ = fs::remove_file(path);
     }
+    let (class_id, shared) = ready?;
+    let bridge_delay_blocks = if shared {
+        daw_engine::live_plugin::SHARED_LIVE_DELAY_BLOCKS
+    } else {
+        daw_engine::live_plugin::LIVE_DELAY / LIVE_BLOCK
+    };
+    effect.set_bridge_delay_blocks(bridge_delay_blocks);
     let runtime = LivePluginRuntime {
-        class_id: ready?,
+        class_id,
+        bridge_delay_blocks,
         bridge,
         missed_blocks: effect.missed_counter(),
         control: control.clone(),
@@ -1186,7 +1196,7 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         state: None,
         last_touched: None,
     };
-    let (effect, control, _runtime) = prepare_live_clap(&binding, rate)?;
+    let (effect, control, runtime) = prepare_live_clap(&binding, rate)?;
     let missed = effect.missed_counter();
     let reported_latency = control.latency_samples() as usize;
     let mut builder = GraphBuilder::new(rate);
@@ -1195,7 +1205,8 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         Source::Tone { frequency_hz: 440.0, phase: 0.0 }
     );
     generator.effects.add_live(effect);
-    generator.latency_samples = daw_engine::live_plugin::LIVE_DELAY + reported_latency;
+    let bridge_delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
+    generator.latency_samples = bridge_delay + reported_latency;
     builder.add_node(generator).add_node(NodeSpec::master(MASTER_ID));
     builder.route(9, MASTER_ID, 1.0);
     let mut graph = builder.build().map_err(|e| format!("Live CLAP graph: {e:?}"))?;
@@ -1214,7 +1225,7 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         }
     }
     let deadline_misses = missed.load(Ordering::Relaxed);
-    println!("Live plugin graph probe: {blocks} blocks, {rate} Hz, peak {peak:.5}, dry fallback blocks {deadline_misses}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", daw_engine::live_plugin::LIVE_DELAY);
+    println!("Live plugin graph probe: {blocks} blocks, {rate} Hz, peak {peak:.5}, dry fallback blocks {deadline_misses}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", bridge_delay);
     if peak < 0.001 {
         return Err("Live plugin graph generated no nonzero samples".into());
     }
@@ -1236,14 +1247,15 @@ pub(crate) fn probe_live_clap_instrument(path: &Path, class_id: &str, rate: u32)
         state: None,
         last_touched: None,
     };
-    let (instrument, control, _runtime) = prepare_live_instrument(&binding, rate)?;
+    let (instrument, control, runtime) = prepare_live_instrument(&binding, rate)?;
     let misses = instrument.missed_counter();
     let reported_latency = control.latency_samples() as usize;
     let mut builder = GraphBuilder::new(rate);
     let mut spec = NodeSpec::midi(9);
     spec.source = Source::Silence;
     spec.effects.add_live(instrument);
-    spec.latency_samples = daw_engine::live_plugin::LIVE_DELAY + reported_latency;
+    let bridge_delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
+    spec.latency_samples = bridge_delay + reported_latency;
     builder.add_node(spec).add_node(NodeSpec::master(MASTER_ID));
     builder.route(9, MASTER_ID, 1.0);
     let mut graph = builder.build().map_err(|e| format!("CLAP instrument graph: {e:?}"))?;
@@ -1273,7 +1285,7 @@ pub(crate) fn probe_live_clap_instrument(path: &Path, class_id: &str, rate: u32)
         }
     }
     let missed = misses.load(Ordering::Relaxed);
-    println!("Live MIDI instrument graph: {blocks} blocks, {rate} Hz, peak {peak:.5}, missed blocks {missed}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", daw_engine::live_plugin::LIVE_DELAY);
+    println!("Live MIDI instrument graph: {blocks} blocks, {rate} Hz, peak {peak:.5}, missed blocks {missed}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", bridge_delay);
     if peak < 0.002 { return Err("Realtime CLAP MIDI instrument produced no sound".into()); }
     if missed > blocks / 2 {
         return Err(format!("Realtime CLAP instrument missed {missed}/{blocks} blocks"));
