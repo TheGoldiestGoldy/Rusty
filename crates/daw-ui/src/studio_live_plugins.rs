@@ -198,9 +198,7 @@ fn read_reply_trailers(
         else {
             return false;
         };
-        control.update_params(|table| {
-            table.apply_report(&report);
-        });
+        control.report_params(&report);
     }
     status & STATUS_NOTICES == 0 || read_editor_notices(output, control, timeout)
 }
@@ -700,7 +698,7 @@ fn prepare_live_plugin_with_transport(
                             eprintln!("Live plugin worker sent a broken parameter report");
                             break;
                         };
-                        worker.control().update_params(|table| { table.apply_report(&report); });
+                        control.report_params(&report);
                     }
                     if output_flags & FLAG_STATE_REPLY != 0 && !deliver_shm_state(&mut output, &control, &mut pending_state) {
                         break;

@@ -421,6 +421,7 @@ impl LiveAudioBlock {
 pub struct LiveParamChange {
     pub id: u32,
     pub value: f64,
+    observed: bool,
 }
 
 /// UI → audio thread parameter ring depth per insert.
@@ -478,6 +479,7 @@ pub struct LivePluginControl {
     /// Producer end of the insert's lock-free UI → audio parameter ring.
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
+    editor_baseline_pending: Arc<AtomicU64>,
     refresh_request: Arc<AtomicBool>,
     /// Editor command waiting for the bridge (the latest one wins).
     editor_command: Arc<Mutex<Option<EditorCommand>>>,
@@ -574,10 +576,14 @@ impl LivePluginControl {
         } else {
             return false;
         };
-        let sent = self
-            .param_sender
-            .lock()
-            .is_ok_and(|mut ring| ring.push(LiveParamChange { id, value }).is_ok());
+        let sent = self.param_sender.lock().is_ok_and(|mut ring| {
+            ring.push(LiveParamChange {
+                id,
+                value,
+                observed: false,
+            })
+            .is_ok()
+        });
         if sent && let Ok(mut table) = self.params.lock() {
             table.set_local(id, value);
         }
@@ -644,7 +650,44 @@ impl LivePluginControl {
         TOUCH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Forward native-editor changes as observations. The worker already
+    /// applied the gesture so observations must not send a new DSP event.
+    fn observe_editor_param(&self, id: u32, value: f64) {
+        if value.is_finite()
+            && let Ok(mut ring) = self.param_sender.lock()
+        {
+            let _ = ring.push(LiveParamChange {
+                id,
+                value: value.clamp(0.0, 1.0),
+                observed: true,
+            });
+        }
+    }
+
+    pub fn report_params(&self, report: &[PluginParamValue]) {
+        self.update_params(|table| {
+            table.apply_report(report);
+        });
+        let pending = self.editor_baseline_pending.load(Ordering::Acquire);
+        if let Some(value) = report
+            .iter()
+            .find(|value| u64::from(value.id) + 1 == pending)
+            && self
+                .editor_baseline_pending
+                .compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.observe_editor_param(value.id, value.value);
+        }
+    }
+
     pub fn mark_param_touched(&self, id: u32) {
+        self.editor_baseline_pending
+            .store(u64::from(id) + 1, Ordering::Release);
+        if let Some(Some(value)) = self.with_params(|table| table.get(id).map(|param| param.value))
+        {
+            self.observe_editor_param(id, value);
+        }
         if let Ok(mut notice) = self.touched_notice.lock() {
             *notice = Some((Self::next_touch_sequence(), id));
         }
@@ -1070,11 +1113,15 @@ impl LivePluginEffect {
             {
                 *baseline = Some(change.value);
             }
-            self.push_param(LiveParamEvent {
-                offset: 0,
-                id: change.id,
-                value: change.value,
-            });
+            if change.observed {
+                self.remember(change.id, change.value);
+            } else {
+                self.push_param(LiveParamEvent {
+                    offset: 0,
+                    id: change.id,
+                    value: change.value,
+                });
+            }
         }
     }
 
@@ -1328,6 +1375,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         params: Arc::new(Mutex::new(PluginParamTable::default())),
         initial_params: Arc::new(std::sync::OnceLock::new()),
         param_sender: Arc::new(Mutex::new(param_tx)),
+        editor_baseline_pending: Arc::new(AtomicU64::new(0)),
         refresh_request: Arc::new(AtomicBool::new(false)),
         editor_command: Arc::new(Mutex::new(None)),
         editor_state: Arc::new(AtomicU8::new(EditorState::Closed as u8)),
@@ -1935,6 +1983,19 @@ mod live_param_automation_tests {
                 text: String::new(),
             },
         )]);
+        bridge.control().mark_param_touched(5);
+        bridge.control().report_params(&[PluginParamValue {
+            id: 5,
+            value: 0.8,
+            text: String::new(),
+        }]);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert!(
+            events_of(&mut worker).is_empty(),
+            "native-editor observations are never echoed to the DSP"
+        );
         let mut node = NodeSpec::audio(1, Source::Silence);
         node.effects.add_live(bridge);
         let mut builder = GraphBuilder::new(48_000);
@@ -1967,7 +2028,9 @@ mod live_param_automation_tests {
         assert!(
             events_of(&mut worker)
                 .iter()
-                .any(|&(frame, id, value)| frame == 32 && id == 5 && value < 0.2)
+                .any(|&(frame, id, value)| frame == LIVE_BLOCK as u64 + 32
+                    && id == 5
+                    && value < 0.2)
         );
         assert!(
             controller
@@ -1977,7 +2040,10 @@ mod live_param_automation_tests {
                 .is_ok()
         );
         engine.process_interleaved(&mut buffer, 2);
-        assert_eq!(events_of(&mut worker), vec![(LIVE_BLOCK as u64, 5, 0.75)]);
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(2 * LIVE_BLOCK as u64, 5, 0.8)]
+        );
         engine.process_interleaved(&mut buffer, 2);
         assert!(events_of(&mut worker).is_empty());
     }
