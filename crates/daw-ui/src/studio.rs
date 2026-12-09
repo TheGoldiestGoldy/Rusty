@@ -1845,8 +1845,16 @@ impl Studio {
                             )
                         {
                             spec.source = match source {
-                                Source::SoundFont { instrument: voice } if instrument.native_device().is_some() =>
-                                    Source::SoundFont { instrument: daw_engine::instruments::AutomatedInstrument::wrap(instrument, voice) },
+                                Source::SoundFont { instrument: voice }
+                                    if instrument.native_device().is_some() =>
+                                {
+                                    Source::SoundFont {
+                                        instrument:
+                                            daw_engine::instruments::AutomatedInstrument::wrap(
+                                                instrument, voice,
+                                            ),
+                                    }
+                                }
                                 source => source,
                             };
                         }

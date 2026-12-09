@@ -771,7 +771,7 @@ mod export_tests {
         let (mut studio, _) = automated_studio();
         let instrument = daw_core::BuiltinInstrument::new(daw_core::LNF1_BANK, "default");
         let uid = instrument.uid;
-        let param = daw_core::Lnf1ParamId::OutputLevel as u16;
+        let param = daw_engine::Lnf1ParamId::OutputLevel as u16;
         let track = studio.project.track_mut(91).unwrap();
         track.automation.clear();
         track.instrument = Some(instrument);
