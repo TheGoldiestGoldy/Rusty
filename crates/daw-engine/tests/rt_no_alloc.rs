@@ -291,6 +291,7 @@ fn sixty_four_send_lanes_chase_and_ramp_alongside_mixer_automation_without_alloc
         .add_node(NodeSpec::returns(99));
     builder.route(99, 100, 1.0);
     let mut curves = vec![AutomationCurve {
+        segments: Vec::new(),
         node: 100,
         param: AutomationParam::Gain,
         points: vec![(0, 0.6), (512, 0.3)],
@@ -305,6 +306,7 @@ fn sixty_four_send_lanes_chase_and_ramp_alongside_mixer_automation_without_alloc
         ));
         builder.route(node, 99, 0.0);
         curves.push(AutomationCurve {
+            segments: Vec::new(),
             node,
             param: AutomationParam::Send { to: 99 },
             points: vec![(0, 0.0), (512, 0.01)],
@@ -352,6 +354,7 @@ fn native_effect_lanes_without_allocations(mixed: bool) {
     let mut builder = GraphBuilder::new(48_000);
     builder.add_node(NodeSpec::master(100));
     let mut curves = vec![AutomationCurve {
+        segments: Vec::new(),
         node: 100,
         param: AutomationParam::Gain,
         points: vec![(0, 0.6), (512, 0.3)],
@@ -374,6 +377,7 @@ fn native_effect_lanes_without_allocations(mixed: bool) {
         source.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
         builder.add_node(source).route(node, 100, 1.0);
         curves.push(AutomationCurve {
+            segments: Vec::new(),
             node,
             param: AutomationParam::NativeEffect {
                 device: effect.uid,
@@ -415,6 +419,7 @@ fn sixty_four_native_reverb_lanes_chase_and_ramp_without_allocations() {
     let mut builder = GraphBuilder::new(48_000);
     builder.add_node(NodeSpec::master(100));
     let mut curves = vec![AutomationCurve {
+        segments: Vec::new(),
         node: 100,
         param: AutomationParam::Gain,
         points: vec![(0, 0.6), (512, 0.3)],
@@ -432,6 +437,7 @@ fn sixty_four_native_reverb_lanes_chase_and_ramp_without_allocations() {
         source.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
         builder.add_node(source).route(node, 100, 1.0);
         curves.push(AutomationCurve {
+            segments: Vec::new(),
             node,
             param: AutomationParam::NativeEffect {
                 device: effect.uid,
@@ -470,9 +476,17 @@ fn sixty_four_mixed_native_effect_lanes_chase_and_ramp_without_allocations() {
     use daw_engine::effects::EffectRack;
     use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
 
+    let shapes = [
+        daw_core::AutomationSegment::Curve {
+            bend: 0.75.try_into().unwrap(),
+        },
+        daw_core::AutomationSegment::Hold,
+        daw_core::AutomationSegment::Linear,
+    ];
     let mut builder = GraphBuilder::new(48_000);
     builder.add_node(NodeSpec::master(100));
     let mut curves = vec![AutomationCurve {
+        segments: shapes.to_vec(),
         node: 100,
         param: AutomationParam::Gain,
         points: vec![(0, 0.6), (512, 0.3)],
@@ -504,6 +518,7 @@ fn sixty_four_mixed_native_effect_lanes_chase_and_ramp_without_allocations() {
         source.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
         builder.add_node(source).route(node, 100, 1.0);
         curves.push(AutomationCurve {
+            segments: shapes.to_vec(),
             node,
             param: AutomationParam::NativeEffect {
                 device: effect.uid,
@@ -584,14 +599,37 @@ fn sixty_four_native_instrument_lanes_chase_and_ramp_without_allocations() {
             DrumRackShared::new(DrumRackParams::default()),
         )),
     ));
+    let parsed =
+        daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=0 hikey=127", &mut |_| None).unwrap();
+    let sample = daw_engine::multisample::ZoneSample {
+        path: "a.wav".into(),
+        data: vec![1000_i16; 48_000].into(),
+        channels: 1,
+        rate: 48_000,
+        frames: 48_000,
+        file_loop: None,
+    };
+    let regions = parsed
+        .regions
+        .into_iter()
+        .map(|region| (region, 0))
+        .collect();
+    let multi = MultiSampleSet::from_parts("curve fixture", regions, vec![sample]);
     devices.push((
         BuiltinInstrument::new(daw_core::MULTISAMPLER_BANK, "default"),
         Box::new(MultiSamplerInstrument::new(
             48_000,
-            Arc::new(MultiSampleSet::default()),
+            Arc::new(multi),
             MultiSamplerShared::new(&daw_core::MultiSamplerState::default()),
         )),
     ));
+    let shapes = [
+        daw_core::AutomationSegment::Curve {
+            bend: 0.75.try_into().unwrap(),
+        },
+        daw_core::AutomationSegment::Hold,
+        daw_core::AutomationSegment::Linear,
+    ];
     let mut builder = GraphBuilder::new(48_000);
     builder.add_node(NodeSpec::master(100));
     let mut curves = Vec::new();
@@ -614,6 +652,7 @@ fn sixty_four_native_instrument_lanes_chase_and_ramp_without_allocations() {
         for param in 0..count {
             assert!(daw_core::params::instrument_param_info(&spec, param).is_some());
             curves.push(AutomationCurve {
+                segments: shapes.to_vec(),
                 node,
                 param: AutomationParam::NativeEffect {
                     device: spec.uid,
@@ -622,19 +661,15 @@ fn sixty_four_native_instrument_lanes_chase_and_ramp_without_allocations() {
                 points: vec![(0, 0.2), (143, 0.8), (167, 0.35), (512, 0.7)],
             });
         }
-        // The multisampler fixture has no zones. Its controls are exercised
-        // without invoking note handling on an empty set.
-        if spec.bank != daw_core::MULTISAMPLER_BANK {
-            events.push((
-                0,
-                EngineCommand::NoteOn {
-                    node,
-                    note: 60,
-                    velocity: 100,
-                },
-            ));
-            events.push((600, EngineCommand::NoteOff { node, note: 60 }));
-        }
+        events.push((
+            0,
+            EngineCommand::NoteOn {
+                node,
+                note: 60,
+                velocity: 100,
+            },
+        ));
+        events.push((600, EngineCommand::NoteOff { node, note: 60 }));
     }
     assert_eq!(curves.len(), 64);
     let mut graph = builder.build().unwrap();
@@ -2534,6 +2569,7 @@ fn arrangement_sequencer_dispatch_chase_wrap_and_replacement_do_not_allocate() {
             ));
         }
         let curve = AutomationCurve {
+            segments: Vec::new(),
             node: 2,
             param: AutomationParam::Gain,
             points: vec![(0, 1.0), (240_000, 0.2), (480_000, 0.8)],
@@ -2596,6 +2632,13 @@ fn plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating() 
     // Several lanes on one insert: steps, long ramps, more than fit at once.
     let curves = (0..12_u32)
         .map(|param| AutomationCurve {
+            segments: vec![
+                daw_core::AutomationSegment::Hold,
+                daw_core::AutomationSegment::Hold,
+                daw_core::AutomationSegment::Curve {
+                    bend: 0.5.try_into().unwrap(),
+                },
+            ],
             node: 2,
             param: AutomationParam::Plugin { insert: 77, param },
             points: vec![

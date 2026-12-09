@@ -13,6 +13,7 @@ use std::sync::Arc;
 use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
 use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 
+use crate::arrangement_schedule::AutomationSpan;
 use crate::beat_effects::{Bitcrusher, Delay, Filter, Limiter, RackTempo, Saturator};
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect, PluginTransport};
@@ -76,6 +77,17 @@ struct RackUnit {
     params: Option<Arc<EffectParams>>,
     seen: u32,
     unit: EffectUnit,
+    curves: Vec<(daw_core::params::DeviceParamInfo, AutomationSpan)>,
+}
+
+impl RackUnit {
+    #[inline]
+    fn advance_curves(&mut self) {
+        for (info, span) in &mut self.curves {
+            let normalized = span.next();
+            self.unit.automate_native_parameter(*info, normalized, 0);
+        }
+    }
 }
 
 impl EffectRack {
@@ -153,6 +165,7 @@ impl EffectRack {
                     params: Some(params),
                     seen,
                     unit,
+                    curves: Vec::with_capacity(daw_core::params::effect_params(spec.kind).len()),
                 }
             })
             .collect();
@@ -177,6 +190,7 @@ impl EffectRack {
             params: None,
             seen: 0,
             unit: EffectUnit::Live(Box::new(effect)),
+            curves: Vec::new(),
         });
     }
 
@@ -269,16 +283,18 @@ impl EffectRack {
             (input, self.units.as_mut_slice())
         };
         let output = if keys.connected == 0 {
-            inserts
-                .iter_mut()
-                .fold(pre_fx, |frame, unit| unit.unit.process(frame, position))
+            inserts.iter_mut().fold(pre_fx, |frame, unit| {
+                unit.advance_curves();
+                unit.unit.process(frame, position)
+            })
         } else {
-            inserts
-                .iter_mut()
-                .fold(pre_fx, |frame, unit| match &mut unit.unit {
+            inserts.iter_mut().fold(pre_fx, |frame, unit| {
+                unit.advance_curves();
+                match &mut unit.unit {
                     EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
                     other => other.process(frame, position),
-                })
+                }
+            })
         };
         (pre_fx, output)
     }
@@ -377,43 +393,54 @@ impl EffectRack {
             && value.is_finite()
             && let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == device)
         {
-            let normalized = value.clamp(0.0, 1.0);
             let Some(kind) = unit.unit.kind() else { return };
             let Some(info) = daw_core::params::effect_param_info(kind, param) else {
                 return;
             };
-            let value = info.denormalize(normalized);
-            match &mut unit.unit {
-                EffectUnit::Eq3(eq) => {
-                    eq.gains[usize::from(param)].automate(db_to_amp(value), frames)
-                }
-                EffectUnit::Eq8(eq) => {
-                    eq.db[usize::from(param)].automate(value, frames);
-                    eq.moving = true;
-                    eq.countdown = 0;
-                }
-                EffectUnit::Filter(filter) => filter.automate(param, normalized, value, frames),
-                EffectUnit::Bitcrusher(crusher) => crusher.automate(param, value, frames),
-                EffectUnit::Reverb(reverb) if param == P::Wet as u16 => {
-                    reverb.automate_wet(value, frames)
-                }
-                EffectUnit::Reverb(reverb) if param == P::Decay as u16 => {
-                    reverb.automate_decay(value, frames)
-                }
-                EffectUnit::Reverb(reverb) if param == P::Tone as u16 => {
-                    reverb.automate_tone(value, frames)
-                }
-                EffectUnit::Compressor(comp) => comp.automate(param, value, frames),
-                EffectUnit::Delay(delay) => delay.automate(param, value, frames),
-                EffectUnit::Saturator(sat) => sat.automate(param, value, frames),
-                EffectUnit::Limiter(lim) => lim.automate(param, value, frames),
-                _ => {}
+            if let Some(index) = unit
+                .curves
+                .iter()
+                .position(|(active, _)| active.index == param)
+            {
+                unit.curves.swap_remove(index);
+            }
+            unit.unit
+                .automate_native_parameter(info, value.clamp(0.0, 1.0), frames);
+        }
+    }
+
+    pub(crate) fn curve_native_parameter(&mut self, device: u64, param: u16, span: AutomationSpan) {
+        let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == device) else {
+            return;
+        };
+        let Some(kind) = unit.unit.kind() else { return };
+        let Some(info) = daw_core::params::effect_param_info(kind, param) else {
+            return;
+        };
+        if let Some((_, active)) = unit
+            .curves
+            .iter_mut()
+            .find(|(active, _)| active.index == param)
+        {
+            *active = span;
+        } else if unit.curves.len() < unit.curves.capacity() {
+            unit.curves.push((info, span));
+        }
+    }
+
+    pub(crate) fn curve_plugin_parameter(&mut self, insert: u64, param: u32, span: AutomationSpan) {
+        for unit in &mut self.units {
+            if let EffectUnit::Live(plugin) = &mut unit.unit
+                && plugin.key() == insert
+            {
+                plugin.automate_curve(param, span);
             }
         }
     }
 
     pub(crate) fn clear_native_effect_automation(&mut self) {
         for unit in &mut self.units {
+            unit.curves.clear();
             match &mut unit.unit {
                 EffectUnit::Eq3(eq) => {
                     for gain in &mut eq.gains {
@@ -579,6 +606,36 @@ enum EffectUnit {
 }
 
 impl EffectUnit {
+    fn automate_native_parameter(
+        &mut self,
+        info: daw_core::params::DeviceParamInfo,
+        normalized: f32,
+        frames: u32,
+    ) {
+        let param = info.index;
+        let value = info.denormalize(normalized);
+        match self {
+            Self::Eq3(eq) => eq.gains[usize::from(param)].automate(db_to_amp(value), frames),
+            Self::Eq8(eq) => {
+                eq.db[usize::from(param)].automate(value, frames);
+                eq.moving = true;
+                eq.countdown = 0;
+            }
+            Self::Filter(filter) => filter.automate(param, normalized, value, frames),
+            Self::Bitcrusher(crusher) => crusher.automate(param, value, frames),
+            Self::Reverb(reverb) if param == P::Wet as u16 => reverb.automate_wet(value, frames),
+            Self::Reverb(reverb) if param == P::Decay as u16 => {
+                reverb.automate_decay(value, frames)
+            }
+            Self::Reverb(reverb) if param == P::Tone as u16 => reverb.automate_tone(value, frames),
+            Self::Compressor(comp) => comp.automate(param, value, frames),
+            Self::Delay(delay) => delay.automate(param, value, frames),
+            Self::Saturator(sat) => sat.automate(param, value, frames),
+            Self::Limiter(lim) => lim.automate(param, value, frames),
+            _ => {}
+        }
+    }
+
     /// `position`: song frame of this frame (synced FILTER LFO).
     fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
         match self {

@@ -10,6 +10,7 @@
 
 use std::{fmt, path::Path, sync::Arc};
 
+use crate::arrangement_schedule::AutomationSpan;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 /// A parsed SoundFont bank. Shared by reference across every track instrument
@@ -44,6 +45,7 @@ pub trait Instrument: Send + fmt::Debug {
     /// Non-native sources deliberately have no matching automation target.
     fn automate_native_parameter(&mut self, _device: u64, _param: u16, _value: f32, _frames: u32) {}
     fn clear_native_automation(&mut self) {}
+    fn curve_native_parameter(&mut self, _device: u64, _param: u16, _span: AutomationSpan) {}
     #[cfg(test)]
     fn effective_native_parameter(&self, _param: usize) -> Option<f32> {
         None
@@ -83,6 +85,7 @@ pub struct AutomatedInstrument {
     infos: Vec<daw_core::params::DeviceParamInfo>,
     ramps: Vec<Option<crate::params::Linear>>,
     overrides: Vec<Option<f32>>,
+    curves: Vec<Option<AutomationSpan>>,
     moving: usize,
 }
 
@@ -107,6 +110,7 @@ impl AutomatedInstrument {
             infos,
             ramps: vec![None; len],
             overrides: vec![None; len],
+            curves: vec![None; len],
             moving: 0,
         })
     }
@@ -114,17 +118,28 @@ impl AutomatedInstrument {
     fn publish(&mut self, advance: bool) {
         let mut changed = false;
         let mut moving = 0;
-        for ((info, ramp), value) in self
+        for (((info, ramp), value), curve) in self
             .infos
             .iter()
             .zip(&mut self.ramps)
             .zip(&mut self.overrides)
+            .zip(&mut self.curves)
         {
-            let next = ramp.as_mut().map(|ramp| {
-                let v = if advance { ramp.next() } else { ramp.value };
-                moving += usize::from(ramp.moving());
-                info.denormalize(v)
-            });
+            let next = if let Some(span) = curve {
+                // The scheduled endpoint clears this span with the exact point.
+                moving += 1;
+                Some(info.denormalize(if advance {
+                    span.next()
+                } else {
+                    span.value_at(0)
+                }))
+            } else {
+                ramp.as_mut().map(|ramp| {
+                    let v = if advance { ramp.next() } else { ramp.value };
+                    moving += usize::from(ramp.moving());
+                    info.denormalize(v)
+                })
+            };
             if *value != next {
                 *value = next;
                 changed = true;
@@ -164,6 +179,7 @@ impl Instrument for AutomatedInstrument {
         let Some(info) = self.infos.get(index).copied() else {
             return;
         };
+        self.curves[index] = None;
         let value = value.clamp(0.0, 1.0);
         if frames == 0 {
             self.ramps[index] = Some(crate::params::Linear::new(value));
@@ -178,8 +194,17 @@ impl Instrument for AutomatedInstrument {
         }
         self.publish(false);
     }
+    fn curve_native_parameter(&mut self, device: u64, param: u16, span: AutomationSpan) {
+        if device == self.uid
+            && let Some(curve) = self.curves.get_mut(usize::from(param))
+        {
+            *curve = Some(span);
+            self.publish(false);
+        }
+    }
     fn clear_native_automation(&mut self) {
         self.ramps.fill(None);
+        self.curves.fill(None);
         self.publish(false);
     }
     fn note_on(&mut self, note: u8, velocity: u8) {

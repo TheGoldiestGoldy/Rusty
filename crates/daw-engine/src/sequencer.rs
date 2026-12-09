@@ -14,7 +14,9 @@
 //! every [`CHECKPOINT`] events, built on the control thread) and replays at
 //! most that many events into scratch buffers sized at build time.
 
-use crate::arrangement_schedule::{ArrangementSchedule, AutomationCurve, TimedCommand};
+use crate::arrangement_schedule::{
+    ArrangementAction, ArrangementSchedule, AutomationCurve, TimedArrangementAction,
+};
 use crate::engine::EngineCommand;
 use crate::live_plugin::LiveMidiMessage;
 
@@ -26,7 +28,7 @@ const NONE: u32 = u32::MAX;
 /// state, which only the render thread touches.
 #[derive(Debug)]
 pub struct ArrangementSequencer {
-    events: Box<[TimedCommand]>,
+    events: Box<[TimedArrangementAction]>,
     curves: Box<[AutomationCurve]>,
     setup: Box<[EngineCommand]>,
     /// Every moved controller's rest command, sorted by `(node, key)`.
@@ -54,8 +56,8 @@ pub struct ArrangementSequencer {
     next: usize,
 }
 
-fn controller_key(command: &EngineCommand) -> Option<(u32, u16)> {
-    match *command {
+fn controller_key(action: &ArrangementAction) -> Option<(u32, u16)> {
+    match action.engine_command()? {
         EngineCommand::LiveMidi { node, message, .. } => match message {
             LiveMidiMessage::PitchBend(_) => Some((node, 200)),
             LiveMidiMessage::ChannelPressure(_) => Some((node, 201)),
@@ -70,8 +72,8 @@ fn controller_key(command: &EngineCommand) -> Option<(u32, u16)> {
     }
 }
 
-fn note_of(command: &EngineCommand) -> Option<((u32, u8), u8)> {
-    match *command {
+fn note_of(action: &ArrangementAction) -> Option<((u32, u8), u8)> {
+    match action.engine_command()? {
         EngineCommand::NoteOn {
             node,
             note,
@@ -85,7 +87,7 @@ fn note_of(command: &EngineCommand) -> Option<((u32, u8), u8)> {
 impl ArrangementSequencer {
     /// Build on the control thread (allocates).
     pub fn new(schedule: &ArrangementSchedule) -> Self {
-        let events: Box<[TimedCommand]> = schedule.events().into();
+        let events: Box<[TimedArrangementAction]> = schedule.events().into();
         let mut keys: Vec<(u32, u16)> = events
             .iter()
             .filter_map(|(_, command)| controller_key(command))
@@ -199,7 +201,7 @@ impl ArrangementSequencer {
     }
 
     /// Dispatch every event at or before `frame`, in order. Realtime-safe.
-    pub fn dispatch_until(&mut self, frame: u64, mut apply: impl FnMut(EngineCommand)) {
+    pub fn dispatch_until(&mut self, frame: u64, mut apply: impl FnMut(ArrangementAction)) {
         while let Some(&(at, command)) = self.events.get(self.next) {
             if at > frame {
                 break;
@@ -230,17 +232,20 @@ impl ArrangementSequencer {
     /// commands, every moved controller's value, each automation curve's
     /// value plus a ramp to its next point, then notes sounding at `frame`.
     /// Realtime-safe; replays at most [`CHECKPOINT`] events.
-    pub fn chase(&mut self, frame: u64, mut apply: impl FnMut(EngineCommand)) {
+    pub fn chase(&mut self, frame: u64, mut apply: impl FnMut(ArrangementAction)) {
         let end = self.restore_state(frame);
         self.apply_state(frame, &mut apply);
         for (pair, &velocity) in self.sounding.iter().enumerate() {
             if velocity > 0 {
                 let (node, note) = self.pairs[pair];
-                apply(EngineCommand::NoteOn {
-                    node,
-                    note,
-                    velocity,
-                });
+                apply(
+                    EngineCommand::NoteOn {
+                        node,
+                        note,
+                        velocity,
+                    }
+                    .into(),
+                );
             }
         }
         self.next = end;
@@ -254,24 +259,27 @@ impl ArrangementSequencer {
         &mut self,
         frame: u64,
         previous: &mut ArrangementSequencer,
-        mut apply: impl FnMut(EngineCommand),
+        mut apply: impl FnMut(ArrangementAction),
     ) {
         let end = self.restore_state(frame);
         self.apply_state(frame, &mut apply);
         for (pair, &velocity) in self.sounding.iter().enumerate() {
             let (node, note) = self.pairs[pair];
             if velocity > 0 && !previous.is_sounding(node, note) {
-                apply(EngineCommand::NoteOn {
-                    node,
-                    note,
-                    velocity,
-                });
+                apply(
+                    EngineCommand::NoteOn {
+                        node,
+                        note,
+                        velocity,
+                    }
+                    .into(),
+                );
             }
         }
         for (pair, velocity) in previous.sounding.iter_mut().enumerate() {
             let (node, note) = previous.pairs[pair];
             if *velocity > 0 && !self.is_sounding(node, note) {
-                apply(EngineCommand::NoteOff { node, note });
+                apply(EngineCommand::NoteOff { node, note }.into());
             }
             *velocity = 0;
         }
@@ -287,7 +295,7 @@ impl ArrangementSequencer {
         &mut self,
         frame: u64,
         previous: &mut ArrangementSequencer,
-        mut apply: impl FnMut(EngineCommand, bool),
+        mut apply: impl FnMut(ArrangementAction, bool),
     ) {
         let end = self.restore_state(frame);
         self.apply_state(frame, &mut |command| apply(command, false));
@@ -299,7 +307,8 @@ impl ArrangementSequencer {
                         node,
                         note,
                         velocity,
-                    },
+                    }
+                    .into(),
                     previous.is_sounding(node, note),
                 );
             }
@@ -307,7 +316,7 @@ impl ArrangementSequencer {
         for (pair, velocity) in previous.sounding.iter_mut().enumerate() {
             let (node, note) = previous.pairs[pair];
             if *velocity > 0 && !self.is_sounding(node, note) {
-                apply(EngineCommand::NoteOff { node, note }, false);
+                apply(EngineCommand::NoteOff { node, note }.into(), false);
             }
             *velocity = 0;
         }
@@ -350,24 +359,19 @@ impl ArrangementSequencer {
     }
 
     /// Setup commands, controller values and automation at `frame`.
-    fn apply_state(&self, frame: u64, apply: &mut impl FnMut(EngineCommand)) {
+    fn apply_state(&self, frame: u64, apply: &mut impl FnMut(ArrangementAction)) {
         for &command in self.setup.iter() {
-            apply(command);
+            apply(command.into());
         }
         for (controller, &last) in self.controller_state.iter().enumerate() {
             apply(if last == NONE {
-                self.rest[controller]
+                self.rest[controller].into()
             } else {
                 self.events[last as usize].1
             });
         }
         for curve in self.curves.iter() {
-            if let Some(value) = curve.value_at(frame) {
-                apply(curve.set_command(value));
-                if let Some((next, target)) = curve.next_point_after(frame) {
-                    apply(curve.ramp_command(target, next - frame));
-                }
-            }
+            curve.chase(frame, &mut *apply);
         }
     }
 }
@@ -406,6 +410,7 @@ mod tests {
             }
         }
         let curve = AutomationCurve {
+            segments: Vec::new(),
             node: 1,
             param: AutomationParam::Gain,
             points: vec![(0, 0.0), (50_000, 1.0), (90_000, 0.5)],
@@ -426,8 +431,14 @@ mod tests {
         for frame in [
             0, 1, 99, 100, 101, 102_400, 150_013, 299_999, 300_100, 400_000,
         ] {
-            let mut got = collect(|apply| sequencer.chase(frame, apply));
-            let mut expected = schedule.chase_at(frame);
+            let mut got = collect(|apply| {
+                sequencer.chase(frame, |action| apply(action.engine_command().unwrap()))
+            });
+            let mut expected: Vec<_> = schedule
+                .chase_at(frame)
+                .into_iter()
+                .filter_map(ArrangementAction::engine_command)
+                .collect();
             // Same commands; the reference orders controllers by key too.
             let key = |c: &EngineCommand| format!("{c:?}");
             got.sort_by_key(key);
@@ -448,7 +459,8 @@ mod tests {
     fn dispatch_walks_every_event_once_in_order_and_tracks_sounding_notes() {
         let schedule = many_notes(500);
         let mut sequencer = ArrangementSequencer::new(&schedule);
-        let _ = collect(|apply| sequencer.chase(0, apply));
+        let _ =
+            collect(|apply| sequencer.chase(0, |action| apply(action.engine_command().unwrap())));
         let mut seen = Vec::new();
         let mut frame = 0;
         while let Some(next) = sequencer.next_frame() {
@@ -504,7 +516,11 @@ mod tests {
         old.chase(0, |_| {});
         old.dispatch_until(50, |_| {});
         let mut new = ArrangementSequencer::new(&after);
-        let commands = collect(|apply| new.take_over(51, &mut old, apply));
+        let commands = collect(|apply| {
+            new.take_over(51, &mut old, |action| {
+                apply(action.engine_command().unwrap())
+            })
+        });
         assert_eq!(commands, vec![on(1, 64, 70), off(1, 62)]);
         assert!(collect(|apply| old.release_all(apply)).is_empty());
         assert_eq!(new.next_frame(), Some(100));

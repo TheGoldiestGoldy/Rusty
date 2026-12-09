@@ -119,7 +119,7 @@ fn eg_step_gesture(ui: &egui::Ui, response: &egui::Response) -> i32 {
 }
 
 fn arrangement_track_height(track: &Track) -> f32 {
-    if track.kind == TrackKind::Audio { AUDIO_TRACK_ROW_H } else { TRACK_ROW_H }
+    if track.kind == TrackKind::Audio { AUDIO_TRACK_ROW_H + 20.0 } else { TRACK_ROW_H + 20.0 }
 }
 
 struct InputMeterDisplay {
@@ -980,6 +980,10 @@ impl Studio {
         let mut open_channel = None;
         let mut seek_to = None;
         let mut automation_edit = None;
+        let mut automation_target = None;
+        let automation_returns: Vec<_> = self.project.returns().map(|track| (track.id, track.name.clone())).collect();
+        let live_clap_controls = &self.live_clap_controls;
+        let live_plugin_runtimes = &self.live_plugin_runtimes;
         let mut loop_edit = None;
         let mut punch_edit = None;
         let mut loop_finished = false;
@@ -1369,6 +1373,18 @@ impl Studio {
                     eg_segment_meter(&painter, meter_rect,
                         meters.get(&track.id).copied().unwrap_or_default(), 12, true);
                     help_at(ui, meter_rect.expand2(Vec2::new(3.0, 0.0)), "TRACK METER", "Level of this track after its fader.");
+                    let picker = Rect::from_min_size(row_rect.min + Vec2::new(12.0, row_h - 21.0), Vec2::new(145.0, 18.0));
+                    if !recording {
+                        ui.scope_builder(egui::UiBuilder::new().id_salt(("automation-picker", track.id)).max_rect(picker), |ui| {
+                            if let Some(target) = automation_track_picker(ui, track, &automation_returns, |index| {
+                                let key = live_clap_controls.get(&(track.id, index))?;
+                                let runtime = live_plugin_runtimes.get(key)?;
+                                (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
+                            }) {
+                                automation_target = Some((track.id, target));
+                            }
+                        });
+                    }
                     let active_take = take.as_ref().filter(|take| take.track_id == track.id);
                     if track.kind == TrackKind::Audio {
                         let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),
@@ -1725,6 +1741,21 @@ impl Studio {
                     master.min + Vec2::new(14.0, 58.0), Vec2::new(TRACK_HEADER_W - 28.0, 6.0)),
                     master_meter, 24, false);
 
+                if !recording {
+                    let picker = Rect::from_min_size(master.min + Vec2::new(98.0, 8.0), Vec2::new(123.0, 18.0));
+                    ui.scope_builder(egui::UiBuilder::new().id_salt("master-automation-picker").max_rect(picker), |ui| {
+                        ui.menu_button("+ AUTOMATION", |ui| {
+                            if ui.button("Master volume").clicked() {
+                                automation_target = Some((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
+                                ui.close();
+                            }
+                            if let Some(target) = automation_effect_picker(ui, &self.project.master.effects, true) {
+                                automation_target = Some((MASTER_CHANNEL_KEY, target));
+                            }
+                        });
+                    });
+                }
+
                 let play_x = canvas.left() + TRACK_HEADER_W +
                     play_tick as f32 / PPQ as f32 * self.zoom;
                 if play_x >= canvas.left() + TRACK_HEADER_W {
@@ -1810,6 +1841,9 @@ impl Studio {
         }
         if let Some(edit) = automation_edit {
             self.apply_automation_edit(edit);
+        }
+        if let Some((owner, target)) = automation_target {
+            self.show_automation_target(ui.ctx(), owner, target);
         }
 
         if let Some(id) = selected_track {
@@ -2317,6 +2351,31 @@ mod track_lane_context_tests {
             button: egui::PointerButton::Secondary, pressed: false,
             modifiers: egui::Modifiers::NONE }], egui::Modifiers::NONE);
         assert_eq!(studio.project.tracks[0].automation[0].points.len(), 1);
+    }
+
+    #[test]
+    fn alt_drag_bends_the_outgoing_segment_without_moving_points() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.zoom = 40.0;
+        let id = studio.project.tracks[0].id;
+        studio.add_automation_lane(id, AutomationTarget::Volume);
+        studio.project.tracks[0].automation[0].set_point(MusicalTime::from_ticks(8 * PPQ), 0.25);
+        let before = studio.project.tracks[0].automation[0].points.clone();
+        for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE); }
+        let lane = ctx.read_response(egui::Id::new(("automation-lane", id, 0_usize))).unwrap().rect;
+        let start = Pos2::new(lane.left() + 4.0 * studio.zoom, lane.bottom() - 10.0);
+        let end = start - Vec2::new(0.0, 30.0);
+        let alt = egui::Modifiers { alt: true, ..egui::Modifiers::NONE };
+        arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(start), pointer_button(start, true, alt)], alt);
+        arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(end)], alt);
+        arrangement_frame(&ctx, &mut studio, vec![pointer_button(end, false, alt)], alt);
+        let points = &studio.project.tracks[0].automation[0].points;
+        assert!(matches!(points[0].segment, AutomationSegment::Curve { bend } if f32::from(bend) > 0.0));
+        assert_eq!(points[0].time, before[0].time);
+        assert_eq!(points[0].value, before[0].value);
+        assert_eq!(points[1], before[1]);
+        assert!(studio.automation_drag.is_none());
     }
 
     #[test]

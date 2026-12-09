@@ -2,6 +2,7 @@
 //! Precompiled DAG for track/return/master routing. Construct or edit ONLY off the audio thread.
 //! Every buffer, edge delay, and node is allocated before the processor starts.
 
+use crate::arrangement_schedule::AutomationSpan;
 use crate::effects::{EffectRack, KEY_SLOTS, KeyInputs};
 use crate::instruments::Instrument;
 use crate::live_plugin::{LiveMidiMessage, PluginTransportTimeline};
@@ -1171,6 +1172,7 @@ struct Edge {
     target: f32,
     ramp_step: f32,
     ramp_remaining: u32,
+    curve: Option<AutomationSpan>,
     gated: bool,
     tap: RouteTap,
     delay: DelayLine,
@@ -1181,6 +1183,10 @@ impl Edge {
     /// call in the frame and block paths keeps them bit-identical.
     #[inline]
     fn next_gain(&mut self) -> f32 {
+        if let Some(span) = &mut self.curve {
+            self.gain = span.next();
+            return if self.gated { 0.0 } else { self.gain };
+        }
         let gain = self.gain;
         if self.ramp_remaining != 0 {
             self.ramp_remaining -= 1;
@@ -1705,6 +1711,7 @@ impl AudioGraph {
         self.edit_route(from, to, |edge| {
             edge.target = gain.clamp(0.0, 4.0);
             edge.ramp_remaining = 0;
+            edge.curve = None;
             edge.gated = false;
         });
     }
@@ -1716,11 +1723,20 @@ impl AudioGraph {
         self.edit_route(from, to, |edge| {
             edge.target = gain.clamp(0.0, 1.0);
             edge.ramp_remaining = frames;
+            edge.curve = None;
             if frames == 0 {
                 edge.gain = edge.target;
             } else {
                 edge.ramp_step = (edge.target - edge.gain) / frames as f32;
             }
+        });
+    }
+
+    pub(crate) fn curve_route_gain(&mut self, from: u32, to: u32, span: AutomationSpan) {
+        self.edit_route(from, to, |edge| {
+            edge.target = span.target();
+            edge.ramp_remaining = 0;
+            edge.curve = Some(span);
         });
     }
 
@@ -1787,6 +1803,33 @@ impl AudioGraph {
             if let Source::SoundFont { instrument } = &mut node.source {
                 instrument.automate_native_parameter(device, param, value, frames);
             }
+        }
+    }
+
+    pub(crate) fn curve_native_parameter(
+        &mut self,
+        id: u32,
+        device: u64,
+        param: u16,
+        span: AutomationSpan,
+    ) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.effects.curve_native_parameter(device, param, span);
+            if let Source::SoundFont { instrument } = &mut node.source {
+                instrument.curve_native_parameter(device, param, span);
+            }
+        }
+    }
+
+    pub(crate) fn curve_plugin_parameter(
+        &mut self,
+        id: u32,
+        insert: u64,
+        param: u32,
+        span: AutomationSpan,
+    ) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.effects.curve_plugin_parameter(insert, param, span);
         }
     }
 
@@ -2829,6 +2872,7 @@ impl GraphBuilder {
                 target: gain,
                 ramp_step: 0.0,
                 ramp_remaining: 0,
+                curve: None,
                 gated: false,
                 tap,
                 delay: DelayLine::new(compensation),

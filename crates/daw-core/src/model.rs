@@ -799,14 +799,72 @@ impl AutomationTarget {
     }
 }
 
+/// Signed curvature in [-1, 1]. Zero gives a straight line.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f32", into = "f32")]
+pub struct AutomationBend(f32);
+
+impl TryFrom<f32> for AutomationBend {
+    type Error = &'static str;
+
+    fn try_from(bend: f32) -> Result<Self, Self::Error> {
+        if (-1.0..=1.0).contains(&bend) {
+            Ok(Self(bend))
+        } else {
+            Err("automation bend must be finite and between -1 and 1")
+        }
+    }
+}
+
+impl From<AutomationBend> for f32 {
+    fn from(bend: AutomationBend) -> Self {
+        bend.0
+    }
+}
+
+/// Shape from this point to the following point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationSegment {
+    #[default]
+    Linear,
+    Hold,
+    Curve {
+        bend: AutomationBend,
+    },
+}
+
+impl AutomationSegment {
+    fn is_linear(&self) -> bool {
+        *self == Self::Linear
+    }
+
+    /// Interpolate between two points at progress in [0, 1]. Positive bends
+    /// move earlier in the segment and negative bends move later.
+    pub fn interpolate(self, left: f32, right: f32, progress: f32) -> f32 {
+        match self {
+            Self::Linear => left + (right - left) * progress,
+            Self::Curve { bend } if bend.0 == 0.0 => left + (right - left) * progress,
+            Self::Hold if progress < 1.0 => left,
+            Self::Curve { bend } if progress < 1.0 => {
+                let shaped = progress + bend.0 * progress * (1.0 - progress);
+                left + (right - left) * shaped
+            }
+            _ => right,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutomationPoint {
     pub time: MusicalTime,
     pub value: f32,
+    #[serde(default, skip_serializing_if = "AutomationSegment::is_linear")]
+    pub segment: AutomationSegment,
 }
 
-/// Breakpoint envelope with straight segments between points. Before the
-/// first point the first value holds, after the last point the last holds.
+/// Breakpoint envelope. Before the first point the first value holds, and
+/// after the last point the last value holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutomationLane {
     pub target: AutomationTarget,
@@ -838,7 +896,14 @@ impl AutomationLane {
                 index
             }
             Err(index) => {
-                self.points.insert(index, AutomationPoint { time, value });
+                self.points.insert(
+                    index,
+                    AutomationPoint {
+                        time,
+                        value,
+                        segment: AutomationSegment::Linear,
+                    },
+                );
                 index
             }
         }
@@ -861,7 +926,12 @@ impl AutomationLane {
             if t <= b.time.ticks() {
                 let span = (b.time.ticks() - a.time.ticks()).max(1) as f32;
                 let f = (t - a.time.ticks()) as f32 / span;
-                return Some(a.value + (b.value - a.value) * f);
+                // A Hold jumps on the right point, even when f32 rounding
+                // would round an earlier tick's progress up to one.
+                if a.segment == AutomationSegment::Hold && t < b.time.ticks() {
+                    return Some(a.value);
+                }
+                return Some(a.segment.interpolate(a.value, b.value, f));
             }
         }
         self.points.last().map(|p| p.value)

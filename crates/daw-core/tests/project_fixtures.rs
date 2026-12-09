@@ -9,11 +9,11 @@ use daw_core::groove::{ClipGroove, GrooveTemplate};
 use daw_core::plugin_state::PluginStateBlob;
 use daw_core::sampler::SamplerState;
 use daw_core::{
-    ArrangementLoop, AudioClip, AutomationLane, AutomationTarget, BuiltinEffect, BuiltinEffectKind,
-    BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind, ControllerLane,
-    ControllerPoint, ControllerTarget, MidiClip, MidiNote, MusicalTime, PitchClass, Project,
-    ProjectSnapshot, RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo,
-    TimeSignature, Track, TrackKind, TrackSend, load_project_bytes, project_to_json,
+    ArrangementLoop, AudioClip, AutomationLane, AutomationSegment, AutomationTarget, BuiltinEffect,
+    BuiltinEffectKind, BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind,
+    ControllerLane, ControllerPoint, ControllerTarget, MidiClip, MidiNote, MusicalTime, PitchClass,
+    Project, ProjectSnapshot, RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig,
+    Tempo, TimeSignature, Track, TrackKind, TrackSend, load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -201,6 +201,11 @@ fn full_project() -> Project {
     let mut automation = AutomationLane::new(AutomationTarget::Volume);
     automation.set_point(ticks(0), 0.5);
     automation.set_point(ticks(960), 1.0);
+    automation.set_point(ticks(1920), 0.75);
+    automation.points[0].segment = AutomationSegment::Hold;
+    automation.points[1].segment = AutomationSegment::Curve {
+        bend: 0.5.try_into().unwrap(),
+    };
     vocal.automation.push(automation);
     vocal
         .automation
@@ -563,6 +568,72 @@ fn old_shapes_keep_their_meaning() {
         early.tracks.iter().all(|t| t.record_input.is_none()),
         "blank input means automatic"
     );
+}
+
+#[test]
+fn version_six_automation_keeps_linear_segments_on_migration() {
+    let bytes = std::fs::read(fixtures().join("v6-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap();
+    assert_eq!(loaded.file_version, 6);
+    assert!(loaded.read_only.is_none());
+    let lane = loaded
+        .project
+        .tracks
+        .iter()
+        .flat_map(|track| &track.automation)
+        .find(|lane| lane.target == AutomationTarget::Volume && lane.points.len() > 1)
+        .unwrap();
+    let (left, right) = (lane.points[0], lane.points[1]);
+    assert_eq!(left.segment, AutomationSegment::Linear);
+    let midpoint = ticks((left.time.ticks() + right.time.ticks()) / 2);
+    assert_eq!(
+        lane.value_at(midpoint),
+        Some(left.value + (right.value - left.value) * 0.5)
+    );
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("\"segment\""));
+}
+
+#[test]
+fn version_seven_hold_and_curve_round_trip_and_evaluate() {
+    let path = fixtures().join("v7-current.slate.json");
+    let bytes = std::fs::read(path).unwrap();
+    let project = load_project_bytes(&bytes).unwrap().project;
+    let lane = project
+        .tracks
+        .iter()
+        .flat_map(|track| &track.automation)
+        .find(|lane| lane.target == AutomationTarget::Volume && lane.points.len() == 3)
+        .unwrap();
+    let (first, middle, last) = (lane.points[0], lane.points[1], lane.points[2]);
+    assert_eq!(first.segment, AutomationSegment::Hold);
+    assert_eq!(
+        lane.value_at(ticks(middle.time.ticks() - 1)),
+        Some(first.value)
+    );
+    assert_eq!(lane.value_at(middle.time), Some(middle.value));
+    let midpoint = ticks((middle.time.ticks() + last.time.ticks()) / 2);
+    assert_eq!(
+        lane.value_at(midpoint),
+        Some(middle.value + (last.value - middle.value) * 0.625)
+    );
+    assert_eq!(lane.value_at(last.time), Some(last.value));
+    let zero = AutomationSegment::Curve {
+        bend: 0.0.try_into().unwrap(),
+    };
+    for progress in [0.0, 0.25, 0.75, 1.0] {
+        assert_eq!(
+            zero.interpolate(1.0, 0.1, progress).to_bits(),
+            AutomationSegment::Linear
+                .interpolate(1.0, 0.1, progress)
+                .to_bits()
+        );
+    }
+    assert!(daw_core::AutomationBend::try_from(f32::NAN).is_err());
+    let invalid = String::from_utf8(bytes)
+        .unwrap()
+        .replace("\"bend\": 0.5", "\"bend\": 1.5");
+    assert!(load_project_bytes(invalid.as_bytes()).is_err());
 }
 
 /// Writes the current fixture and key list. Run after an intentional,

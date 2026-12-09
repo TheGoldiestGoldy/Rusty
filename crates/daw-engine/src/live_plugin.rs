@@ -2,6 +2,7 @@
 //! Fixed-latency, bounded lock-free SPSC bridge for isolated CLAP effects.
 //! A worker thread owns child-process stdin/stdout; the callback owns ONLY
 //! the ring endpoints and does not block, allocate, lock, or invoke plugin code.
+use crate::arrangement_schedule::AutomationSpan;
 use crate::graph::StereoFrame;
 use crate::plugin_editor::{EditorCommand, EditorFailure, EditorState};
 use crate::plugin_params::{LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamTable};
@@ -438,6 +439,16 @@ struct ParamRamp {
     to: f64,
     start: u64,
     frames: u64,
+    span: Option<AutomationSpan>,
+}
+
+impl ParamRamp {
+    fn value_at(self, elapsed: u64) -> f64 {
+        if let Some(span) = self.span {
+            return f64::from(span.value_at(elapsed));
+        }
+        self.from + (self.to - self.from) * elapsed as f64 / self.frames as f64
+    }
 }
 
 /// Control side of an isolated worker. It is used only by UI/worker threads —
@@ -882,20 +893,12 @@ impl LivePluginEffect {
                     self.param(id, old.to);
                     old.to
                 } else {
-                    old.from + (old.to - old.from) * elapsed as f64 / old.frames as f64
+                    old.value_at(elapsed)
                 }
             }
             None => self.remembered(id).unwrap_or(target),
         };
-        let slot = existing
-            .or_else(|| self.ramps.iter().position(|ramp| !ramp.active))
-            .unwrap_or_else(|| {
-                // More ramps than slots: the one ending first gives way.
-                self.missed_blocks.fetch_add(1, Ordering::Relaxed);
-                (0..MAX_PARAM_RAMPS)
-                    .min_by_key(|&at| self.ramps[at].start + self.ramps[at].frames)
-                    .unwrap_or(0)
-            });
+        let slot = self.ramp_slot(existing);
         self.ramps[slot] = ParamRamp {
             active: true,
             id,
@@ -903,7 +906,34 @@ impl LivePluginEffect {
             to: target,
             start: self.position,
             frames: u64::from(frames),
+            span: None,
         };
+    }
+
+    pub(crate) fn automate_curve(&mut self, id: u32, span: AutomationSpan) {
+        self.automate(id, f64::from(span.value_at(0)), 0);
+        let slot = self.ramp_slot(None);
+        self.ramps[slot] = ParamRamp {
+            active: true,
+            id,
+            to: f64::from(span.target()),
+            start: self.position,
+            frames: span.remaining(),
+            span: Some(span),
+            ..ParamRamp::default()
+        };
+    }
+
+    fn ramp_slot(&self, existing: Option<usize>) -> usize {
+        existing
+            .or_else(|| self.ramps.iter().position(|ramp| !ramp.active))
+            .unwrap_or_else(|| {
+                // More ramps than slots: the one ending first gives way.
+                self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+                (0..MAX_PARAM_RAMPS)
+                    .min_by_key(|&at| self.ramps[at].start + self.ramps[at].frames)
+                    .unwrap_or(0)
+            })
     }
 
     /// Send the values of running ramps due at this frame.
@@ -922,7 +952,7 @@ impl LivePluginEffect {
                 let value = if done {
                     ramp.to
                 } else {
-                    ramp.from + (ramp.to - ramp.from) * elapsed as f64 / ramp.frames as f64
+                    ramp.value_at(elapsed)
                 };
                 self.param(ramp.id, value);
             }

@@ -303,7 +303,7 @@ fn drive_like_the_engine(sequencer: &mut ArrangementSequencer, end: u64) -> usiz
         }
         sequencer.dispatch_until(frame, |command| {
             dispatched += 1;
-            match command {
+            match command.engine_command().unwrap() {
                 EngineCommand::NoteOn { node, note, .. } => {
                     assert!(held.insert((node, note)), "double NoteOn")
                 }

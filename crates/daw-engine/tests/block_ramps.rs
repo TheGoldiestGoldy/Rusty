@@ -35,6 +35,7 @@ fn graph(automation: bool) -> daw_engine::AudioGraph {
         // Many short segments on gain and pan, crossing block boundaries.
         let curves = vec![
             AutomationCurve {
+                segments: Vec::new(),
                 node: 3,
                 param: AutomationParam::Gain,
                 points: (0..40)
@@ -42,6 +43,7 @@ fn graph(automation: bool) -> daw_engine::AudioGraph {
                     .collect(),
             },
             AutomationCurve {
+                segments: Vec::new(),
                 node: 4,
                 param: AutomationParam::Pan,
                 points: (0..30)
@@ -49,6 +51,7 @@ fn graph(automation: bool) -> daw_engine::AudioGraph {
                     .collect(),
             },
             AutomationCurve {
+                segments: Vec::new(),
                 node: GROUP,
                 param: AutomationParam::Gain,
                 points: vec![(0, 1.0), (2_000, 0.0), (2_001, 3.9), (3_500, 0.5)],
@@ -228,6 +231,182 @@ fn armed_input_is_heard_while_stopped_after_its_arm_ramp_ends() {
                 out.iter().all(|s| (*s - 0.25).abs() < 1e-6),
                 "callback {callback}: input lost after the ramp"
             );
+        }
+    }
+}
+
+#[test]
+fn curved_gain_and_hold_match_exact_frames_in_live_and_offline_render() {
+    use daw_core::AutomationSegment;
+    use daw_engine::StereoFrame;
+    use std::sync::Arc;
+
+    let shape = AutomationSegment::Curve {
+        bend: 1.0.try_into().unwrap(),
+    };
+    let curve = AutomationCurve {
+        node: 1,
+        param: AutomationParam::Gain,
+        points: vec![(3, 0.0), (19, 1.0), (27, 0.25), (49, 0.5)],
+        segments: vec![shape, AutomationSegment::Hold, shape],
+    };
+    let schedule = ArrangementSchedule::new(Vec::new(), vec![curve.clone()]);
+    let graph = || {
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::master(2));
+        builder
+            .add_node(NodeSpec::audio(
+                1,
+                Source::Samples {
+                    frames: Arc::from(vec![
+                        StereoFrame {
+                            left: 0.25,
+                            right: 0.25
+                        };
+                        96
+                    ]),
+                    start_frame: 0,
+                },
+            ))
+            .route(1, 2, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        graph
+    };
+    let expected = |frame| curve.value_at(frame).unwrap() * 0.25;
+    let mut exported = Vec::new();
+    daw_engine::offline::render_offline(graph(), 80, &[], |chunk| {
+        exported.extend_from_slice(chunk);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    for (frame, sample) in exported.chunks_exact(2).enumerate() {
+        assert_eq!(sample, [expected(frame as u64); 2], "export frame {frame}");
+    }
+    assert_eq!(
+        expected(11),
+        0.1875,
+        "the bend is audibly different at the midpoint"
+    );
+    assert_eq!(expected(26), 0.25);
+    assert_eq!(expected(27), 0.0625);
+    for callback in [1, 7, 64] {
+        let (mut controller, mut engine) = create_engine(graph());
+        controller
+            .immediate(EngineCommand::SetArrangementLoop {
+                start: 11,
+                end: 42,
+                enabled: true,
+            })
+            .unwrap();
+        controller.seek_arrangement(14, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut frame = 14;
+        let mut samples = vec![0.0; callback * 2];
+        for _ in 0..96_usize.div_ceil(callback) {
+            engine.process_interleaved(&mut samples, 2);
+            for sample in samples.chunks_exact(2) {
+                assert_eq!(
+                    sample,
+                    [expected(frame); 2],
+                    "live frame {frame}, callback {callback}"
+                );
+                frame = if frame + 1 == 42 { 11 } else { frame + 1 };
+            }
+        }
+    }
+}
+
+#[test]
+fn curved_native_effect_families_match_live_and_export_pcm() {
+    use daw_core::{
+        AutomationSegment, BuiltinEffect, BuiltinEffectKind as Kind, EffectParam as Param,
+    };
+    use daw_engine::{StereoFrame, effects::EffectRack};
+    use std::sync::Arc;
+
+    const FRAMES: usize = 6_000;
+    let input: Arc<[StereoFrame]> = (0..FRAMES + 1024)
+        .map(|frame| {
+            let t = frame as f32 * std::f32::consts::TAU / 48_000.0;
+            let value = 0.33 * (t * 70.0).sin() + 0.27 * (t * 2700.0).sin();
+            StereoFrame {
+                left: value,
+                right: value,
+            }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let shape = AutomationSegment::Curve {
+        bend: (-0.75).try_into().unwrap(),
+    };
+    for (kind, param) in [
+        (Kind::Eq3, 0),
+        (Kind::Eq8, 0),
+        (Kind::VocalReverb, Param::Wet as u16),
+        (Kind::GuitarReverb, Param::Wet as u16),
+        (Kind::Compressor, Param::Threshold as u16),
+        (Kind::Delay, Param::Wet as u16),
+        (Kind::Filter, Param::Cutoff as u16),
+        (Kind::Saturator, Param::SatDrive as u16),
+        (Kind::Limiter, Param::Ceiling as u16),
+        (Kind::Bitcrusher, Param::Downsample as u16),
+    ] {
+        let effect = BuiltinEffect::new(kind);
+        let schedule = ArrangementSchedule::new(
+            Vec::new(),
+            vec![AutomationCurve {
+                node: 1,
+                param: AutomationParam::NativeEffect {
+                    device: effect.uid,
+                    param,
+                },
+                points: vec![(0, 0.0), (700, 0.9), (2001, 0.15), (4404, 0.75)],
+                segments: vec![shape, AutomationSegment::Hold, shape],
+            }],
+        );
+        let graph = |automation| {
+            let mut source = NodeSpec::audio(
+                1,
+                Source::Samples {
+                    frames: input.clone(),
+                    start_frame: 0,
+                },
+            );
+            source.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+            let mut builder = GraphBuilder::new(48_000);
+            builder
+                .add_node(source)
+                .add_node(NodeSpec::master(2))
+                .route(1, 2, 1.0);
+            let mut graph = builder.build().unwrap();
+            if let Some(automation) = automation {
+                graph.set_sequencer(automation);
+            }
+            graph
+        };
+        let export = |graph| {
+            let mut exported = Vec::new();
+            daw_engine::offline::render_offline(graph, FRAMES as u64, &[], |chunk| {
+                exported.extend_from_slice(chunk);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            exported
+        };
+        let exported = export(graph(Some(ArrangementSequencer::new(&schedule))));
+        assert_ne!(
+            exported,
+            export(graph(None)),
+            "{kind:?} must change the PCM"
+        );
+        let (mut controller, mut engine) =
+            create_engine(graph(Some(ArrangementSequencer::new(&schedule))));
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut block = [0.0; 257 * 2];
+        for (index, expected) in exported.chunks(block.len()).enumerate() {
+            engine.process_interleaved(&mut block[..expected.len()], 2);
+            assert_eq!(expected, &block[..expected.len()], "{kind:?} block {index}");
         }
     }
 }
