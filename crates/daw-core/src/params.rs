@@ -326,7 +326,7 @@ pub fn automation_device_param_info(
     effect_param_info(effect.kind, param)
 }
 
-fn instrument_param_info(
+pub fn instrument_param_info(
     instrument: &crate::BuiltinInstrument,
     param: u16,
 ) -> Option<DeviceParamInfo> {
@@ -356,6 +356,85 @@ fn instrument_param_info(
         ),
         bank => crate::native_params::param_info(bank, &instrument.preset, index),
     }
+}
+
+/// Read the model's manual instrument setting in the same units as its
+/// live parameter table. Used by lane authoring, never by the render callback.
+pub fn instrument_param_value(instrument: &crate::BuiltinInstrument, param: u16) -> Option<f32> {
+    let info = instrument_param_info(instrument, param)?;
+    let index = usize::from(param);
+    let value = match instrument.bank.as_str() {
+        crate::LNF1_BANK => instrument
+            .lnf1_params
+            .as_ref()
+            .and_then(|values| values.get(index))
+            .copied(),
+        crate::SAMPLER_BANK => {
+            use crate::sampler_params::SamplerParam as P;
+            instrument
+                .sampler
+                .as_ref()
+                .map(|state| match P::ALL[index] {
+                    P::RootNote => f32::from(state.root_note),
+                    P::Tune => state.tune_st,
+                    P::Fine => state.fine_ct,
+                    P::Start => state.start,
+                    P::End => state.end,
+                    P::LoopOn => f32::from(state.loop_on),
+                    P::LoopStart => state.loop_start,
+                    P::LoopEnd => state.loop_end,
+                    P::Attack => state.attack_s,
+                    P::Decay => state.decay_s,
+                    P::Sustain => state.sustain,
+                    P::Release => state.release_s,
+                    P::Cutoff => state.cutoff_hz,
+                    P::Resonance => state.resonance,
+                    P::Velocity => state.velocity_sens,
+                    P::Mono => f32::from(state.mono),
+                    P::Glide => state.glide_s,
+                    P::Gain => state.gain,
+                })
+        }
+        crate::DRUM_RACK_BANK => {
+            use crate::rack_params::DrumField as P;
+            instrument
+                .drum_rack
+                .as_ref()
+                .and_then(|state| state.pads.get(index / P::COUNT))
+                .map(|pad| match P::ALL[index % P::COUNT] {
+                    P::Note => f32::from(pad.note),
+                    P::Gain => pad.gain,
+                    P::Pan => pad.pan,
+                    P::Tune => pad.tune_st,
+                    P::Decay => pad.decay_s,
+                    P::Choke => f32::from(pad.choke.unwrap_or(0)),
+                    P::Muted => f32::from(pad.muted),
+                })
+        }
+        crate::MULTISAMPLER_BANK => {
+            use crate::rack_params::MultiSamplerParam as P;
+            instrument
+                .multisampler
+                .as_ref()
+                .map(|state| match P::ALL[index] {
+                    P::Gain => state.gain,
+                    P::Tune => state.tune_st,
+                    P::ReleaseScale => state.release_scale,
+                    P::Velocity => state.velocity_sens,
+                })
+        }
+        _ => instrument
+            .native_params
+            .as_ref()
+            .and_then(|values| values.get(index))
+            .copied(),
+    };
+    Some(
+        value
+            .filter(|v| v.is_finite())
+            .unwrap_or(info.default)
+            .clamp(info.min, info.max),
+    )
 }
 
 const fn effect_param_unit(index: u16) -> ParamUnit {

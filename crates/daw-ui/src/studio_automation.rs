@@ -414,25 +414,29 @@ impl Studio {
         }
     }
 
+    #[cfg(test)]
     fn show_native_effect_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: daw_core::EffectParam) {
+        self.show_native_effect_lane_index(ctx, owner, device_uid, param as u16);
+    }
+
+    fn show_native_effect_lane_index(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: u16) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             return;
         }
         let target = if owner == MASTER_CHANNEL_KEY {
-            AutomationTarget::MasterDevice { device_uid, param: param as u16 }
+            AutomationTarget::MasterDevice { device_uid, param }
         } else {
-            AutomationTarget::DeviceParam { device_uid, param: param as u16 }
+            AutomationTarget::DeviceParam { device_uid, param }
         };
         let Some(info) = self.device_automation_info(owner, target) else { return };
         let Some(effect) = self.effect_chain(owner).and_then(|chain| {
-            chain.iter().find(|effect| effect.uid == device_uid && daw_engine::effects::supports_native_effect_automation(effect.kind, param as u16))
+            chain.iter().find(|effect| effect.uid == device_uid && daw_engine::effects::supports_native_effect_automation(effect.kind, param))
         }) else { return };
-        let raw = match param {
-            daw_core::EffectParam::Cutoff => effect.beat.cutoff_hz,
-            daw_core::EffectParam::Resonance => effect.beat.resonance,
-            daw_core::EffectParam::Wet => effect.wet,
-            _ => return,
-        };
+        if (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param)
+            && effect.sidechain.is_none() {
+            return;
+        }
+        let Some(raw) = effect.param_values().get(usize::from(param)).copied() else { return };
         let value = info.normalize(raw);
         let tick = self.tick_at_frame(self.playhead_frame).max(0);
         let Some(lanes) = self.automation_lanes_mut(owner) else { return };
@@ -449,6 +453,64 @@ impl Studio {
         ctx.data_mut(|data| {
             data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target));
         });
+    }
+
+    /// One shared picker for the existing native instrument device panels.
+    /// Pad parameters stay grouped by pad, instead of a 112-item flat menu.
+    fn native_instrument_automation_menu(&mut self, ui: &mut egui::Ui, owner: u64) {
+        let Some(instrument) = self.project.tracks.iter().find(|track| track.id == owner)
+            .and_then(|track| track.instrument.as_ref()).filter(|instrument| instrument.native_device().is_some())
+        else { return };
+        let uid = instrument.uid;
+        let mut selected = None;
+        ui.menu_button("Instrument automation", |ui| {
+            if instrument.bank == daw_core::DRUM_RACK_BANK {
+                use daw_core::rack_params::DrumField;
+                for pad in 0..daw_core::DRUM_PADS {
+                    ui.menu_button(format!("Pad {}", pad + 1), |ui| {
+                        for field in DrumField::ALL {
+                            if let Some(info) = field.info(pad) && ui.button(info.name).clicked() {
+                                selected = Some(info.index);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            } else {
+                for info in (0..=u16::MAX).map_while(|param| daw_core::params::instrument_param_info(instrument, param)) {
+                    if ui.button(info.name).clicked() {
+                        selected = Some(info.index);
+                        ui.close();
+                    }
+                }
+            }
+        }).response.help("INSTRUMENT AUTOMATION", "Show a parameter lane at its current manual value.");
+        if let Some(param) = selected {
+            self.show_native_instrument_lane(ui.ctx(), owner, uid, param);
+        }
+    }
+
+    fn show_native_instrument_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: u16) {
+        if self.recorder.is_some() || self.midi_take.is_some() { return; }
+        let target = AutomationTarget::DeviceParam { device_uid, param };
+        let Some(info) = self.device_automation_info(owner, target) else { return };
+        let Some(raw) = self.project.tracks.iter().find(|track| track.id == owner)
+            .and_then(|track| track.instrument.as_ref()).filter(|instrument| instrument.uid == device_uid)
+            .and_then(|instrument| daw_core::params::instrument_param_value(instrument, param))
+        else { return };
+        let tick = self.tick_at_frame(self.playhead_frame).max(0);
+        let Some(lanes) = self.automation_lanes_mut(owner) else { return };
+        if !lanes.iter().any(|lane| lane.target == target) {
+            let mut lane = AutomationLane::new(target);
+            lane.set_point(MusicalTime::from_ticks(tick), info.normalize(raw));
+            lanes.push(lane);
+            self.dirty = true;
+            self.refresh_arrangement_schedule();
+        }
+        self.change_view(View::Arrangement);
+        self.detail = Detail::Channel;
+        self.status = format!("{} automation", info.name);
+        ctx.data_mut(|data| { data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target)); });
     }
 
     /// Loop bracket in project frames for the running Arrangement playback.
@@ -586,9 +648,22 @@ impl Studio {
                         } else {
                             Self::automation_nodes(track)
                         };
-                        self.compile_native_effect_lane(
-                            lane, Some(track.id), &track.effects, nodes, &mut curves,
-                        );
+                        let AutomationTarget::DeviceParam { device_uid, param } = lane.target else { unreachable!() };
+                        if track.kind == TrackKind::Midi
+                            && track.instrument.as_ref().is_some_and(|instrument| instrument.uid == device_uid && instrument.native_device().is_some())
+                            && self.device_automation_info(track.id, lane.target).is_some()
+                        {
+                            let points: Vec<_> = lane.points.iter().map(|point| {
+                                (self.tick_to_frame(point.time.ticks()), lane.target.clamp(point.value))
+                            }).collect();
+                            for node in nodes {
+                                curves.push(AutomationCurve { node, param: AutomationParam::NativeEffect { device: device_uid, param }, points: points.clone() });
+                            }
+                        } else {
+                            self.compile_native_effect_lane(
+                                lane, Some(track.id), &track.effects, nodes, &mut curves,
+                            );
+                        }
                         continue;
                     }
                     // Send curves use the graph's routed endpoints.
@@ -625,6 +700,7 @@ impl Studio {
             || !effects.iter().any(|effect| {
                 effect.uid == device && effect.enabled
                     && daw_engine::effects::supports_native_effect_automation(effect.kind, param)
+                    && (!(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param) || effect.sidechain.is_some())
             })
             || daw_core::params::automation_device_param_info(&self.project, owner, lane.target)
                 .is_none()

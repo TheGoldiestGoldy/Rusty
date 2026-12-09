@@ -16,7 +16,7 @@ use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 use crate::beat_effects::{Bitcrusher, Delay, Filter, Limiter, RackTempo, Saturator};
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect, PluginTransport};
-use crate::params::{AutomatedLinear, EffectParams, Geometric, Linear};
+use crate::params::{AutomatedGain, AutomatedLinear, EffectParams};
 
 /// Most built-in inserts a rack holds; also the number of key slots.
 pub const KEY_SLOTS: usize = 8;
@@ -24,14 +24,9 @@ pub const KEY_SLOTS: usize = 8;
 /// Parameters with a graph-local automation path. Used by the lane picker
 /// and schedule compiler so unsupported parameters stay inert on load.
 pub fn supports_native_effect_automation(kind: BuiltinEffectKind, param: u16) -> bool {
-    match kind {
-        BuiltinEffectKind::Filter => param == P::Cutoff as u16 || param == P::Resonance as u16,
-        BuiltinEffectKind::Bitcrusher => param == P::Wet as u16,
-        BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
-            param == P::Wet as u16 || param == P::Decay as u16 || param == P::Tone as u16
-        }
-        _ => false,
-    }
+    daw_core::params::effect_params(kind)
+        .iter()
+        .any(|entry| entry.0 == param)
 }
 
 /// Glide time of a knob change (seconds).
@@ -382,26 +377,36 @@ impl EffectRack {
             && value.is_finite()
             && let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == device)
         {
-            let value = value.clamp(0.0, 1.0);
+            let normalized = value.clamp(0.0, 1.0);
+            let Some(kind) = unit.unit.kind() else { return };
+            let Some(info) = daw_core::params::effect_param_info(kind, param) else {
+                return;
+            };
+            let value = info.denormalize(normalized);
             match &mut unit.unit {
-                EffectUnit::Filter(filter) if param == P::Cutoff as u16 => {
-                    filter.automate_cutoff(value, frames);
+                EffectUnit::Eq3(eq) => {
+                    eq.gains[usize::from(param)].automate(db_to_amp(value), frames)
                 }
-                EffectUnit::Filter(filter) if param == P::Resonance as u16 => {
-                    filter.automate_resonance(value, frames);
+                EffectUnit::Eq8(eq) => {
+                    eq.db[usize::from(param)].automate(value, frames);
+                    eq.moving = true;
+                    eq.countdown = 0;
                 }
-                EffectUnit::Bitcrusher(crusher) if param == P::Wet as u16 => {
-                    crusher.automate_wet(value, frames);
-                }
+                EffectUnit::Filter(filter) => filter.automate(param, normalized, value, frames),
+                EffectUnit::Bitcrusher(crusher) => crusher.automate(param, value, frames),
                 EffectUnit::Reverb(reverb) if param == P::Wet as u16 => {
-                    reverb.automate_wet(value, frames);
+                    reverb.automate_wet(value, frames)
                 }
                 EffectUnit::Reverb(reverb) if param == P::Decay as u16 => {
-                    reverb.automate_decay(value, frames);
+                    reverb.automate_decay(value, frames)
                 }
                 EffectUnit::Reverb(reverb) if param == P::Tone as u16 => {
-                    reverb.automate_tone(value, frames);
+                    reverb.automate_tone(value, frames)
                 }
+                EffectUnit::Compressor(comp) => comp.automate(param, value, frames),
+                EffectUnit::Delay(delay) => delay.automate(param, value, frames),
+                EffectUnit::Saturator(sat) => sat.automate(param, value, frames),
+                EffectUnit::Limiter(lim) => lim.automate(param, value, frames),
                 _ => {}
             }
         }
@@ -410,9 +415,25 @@ impl EffectRack {
     pub(crate) fn clear_native_effect_automation(&mut self) {
         for unit in &mut self.units {
             match &mut unit.unit {
+                EffectUnit::Eq3(eq) => {
+                    for gain in &mut eq.gains {
+                        gain.clear(eq.glide);
+                    }
+                }
+                EffectUnit::Eq8(eq) => {
+                    for db in &mut eq.db {
+                        db.clear(eq.glide);
+                    }
+                    eq.moving = true;
+                    eq.countdown = 0;
+                }
                 EffectUnit::Filter(filter) => filter.clear_automation(),
                 EffectUnit::Bitcrusher(crusher) => crusher.clear_automation(),
                 EffectUnit::Reverb(reverb) => reverb.clear_automation(),
+                EffectUnit::Compressor(comp) => comp.clear_automation(),
+                EffectUnit::Delay(delay) => delay.clear_automation(),
+                EffectUnit::Saturator(sat) => sat.clear_automation(),
+                EffectUnit::Limiter(lim) => lim.clear_automation(),
                 _ => {}
             }
         }
@@ -609,6 +630,22 @@ impl EffectUnit {
             _ => 0,
         }
     }
+    fn kind(&self) -> Option<BuiltinEffectKind> {
+        Some(match self {
+            Self::Eq3(_) => BuiltinEffectKind::Eq3,
+            Self::Eq8(_) => BuiltinEffectKind::Eq8,
+            Self::Reverb(reverb) if reverb.guitar => BuiltinEffectKind::GuitarReverb,
+            Self::Reverb(_) => BuiltinEffectKind::VocalReverb,
+            Self::Compressor(_) => BuiltinEffectKind::Compressor,
+            Self::Delay(_) => BuiltinEffectKind::Delay,
+            Self::Filter(_) => BuiltinEffectKind::Filter,
+            Self::Saturator(_) => BuiltinEffectKind::Saturator,
+            Self::Limiter(_) => BuiltinEffectKind::Limiter,
+            Self::Bitcrusher(_) => BuiltinEffectKind::Bitcrusher,
+            Self::Live(_) => return None,
+        })
+    }
+
     fn kind_tag(&self) -> Option<u8> {
         match self {
             Self::Eq3(_) => Some(1),
@@ -668,7 +705,7 @@ struct Eq3 {
     high_lp: [f32; 2],
     a_low: f32,
     a_high: f32,
-    gains: [Geometric; 3],
+    gains: [AutomatedGain; 3],
     glide: u32,
 }
 impl Eq3 {
@@ -682,16 +719,16 @@ impl Eq3 {
             a_low: alpha(230.0),
             a_high: alpha(3200.0),
             gains: [
-                Geometric::new(db_to_amp(spec.gains_db[0])),
-                Geometric::new(db_to_amp(spec.gains_db[1])),
-                Geometric::new(db_to_amp(spec.gains_db[2])),
+                AutomatedGain::new(db_to_amp(spec.gains_db[0])),
+                AutomatedGain::new(db_to_amp(spec.gains_db[1])),
+                AutomatedGain::new(db_to_amp(spec.gains_db[2])),
             ],
             glide: glide_frames(GLIDE_S, rate),
         }
     }
     fn retarget(&mut self, values: &Values) {
         for (band, gain) in self.gains.iter_mut().enumerate() {
-            gain.set_target(db_to_amp(values[P::Gain0.index() + band]), self.glide);
+            gain.set_manual(db_to_amp(values[P::Gain0.index() + band]), self.glide);
         }
     }
     fn process(&mut self, frame: StereoFrame) -> StereoFrame {
@@ -722,7 +759,9 @@ impl Eq3 {
     fn copy_state_from(&mut self, other: &Self) {
         self.low = other.low;
         self.high_lp = other.high_lp;
-        self.gains = other.gains;
+        for (gain, old) in self.gains.iter_mut().zip(&other.gains) {
+            gain.copy_manual_from(old);
+        }
     }
 }
 
@@ -829,7 +868,7 @@ pub fn eq8_response_db(gains: &[f32; 8], frequency: f32, rate: u32) -> f32 {
 #[derive(Debug)]
 struct Eq8 {
     bands: [Biquad; 8],
-    db: [Linear; 8],
+    db: [AutomatedLinear; 8],
     rate: u32,
     glide: u32,
     countdown: u32,
@@ -839,7 +878,7 @@ impl Eq8 {
     fn new(spec: &BuiltinEffect, rate: u32) -> Self {
         Self {
             bands: std::array::from_fn(|i| Biquad::peaking(EQ8_HZ[i], 1.1, spec.gains_db[i], rate)),
-            db: std::array::from_fn(|i| Linear::new(spec.gains_db[i].clamp(-24.0, 24.0))),
+            db: std::array::from_fn(|i| AutomatedLinear::new(spec.gains_db[i].clamp(-24.0, 24.0))),
             rate,
             glide: glide_frames(EQ8_GLIDE_S, rate),
             countdown: 0,
@@ -848,7 +887,7 @@ impl Eq8 {
     }
     fn retarget(&mut self, values: &Values) {
         for (band, db) in self.db.iter_mut().enumerate() {
-            db.set_target(
+            db.set_manual(
                 values[P::Gain0.index() + band].clamp(-24.0, 24.0),
                 self.glide,
             );
@@ -863,7 +902,7 @@ impl Eq8 {
         }
         if self.countdown == 0 || !still {
             for (band, filter) in self.bands.iter_mut().enumerate() {
-                filter.set_peaking(EQ8_HZ[band], 1.1, self.db[band].value, self.rate);
+                filter.set_peaking(EQ8_HZ[band], 1.1, self.db[band].current(), self.rate);
             }
             self.countdown = COEFF_INTERVAL;
         }
@@ -889,9 +928,12 @@ impl Eq8 {
     }
     fn copy_state_from(&mut self, other: &Self) {
         self.bands = other.bands;
-        self.db = other.db;
+        for (db, old) in self.db.iter_mut().zip(&other.db) {
+            db.copy_manual_from(old);
+        }
         self.countdown = other.countdown;
-        self.moving = other.moving;
+        self.moving = true;
+        self.countdown = 0;
     }
 }
 
@@ -1055,11 +1097,12 @@ impl Reverb {
         for (line, source) in self.lines.iter_mut().zip(&other.lines) {
             line.copy_state_from(source);
         }
-        self.wet = other.wet.clone();
-        self.decay = other.decay.clone();
-        self.tone = other.tone.clone();
+        self.wet.copy_manual_from(&other.wet);
+        self.decay.copy_manual_from(&other.decay);
+        self.tone.copy_manual_from(&other.tone);
         self.countdown = other.countdown;
-        self.moving = other.moving;
+        self.moving = true;
+        self.countdown = 0;
         true
     }
 
@@ -1075,6 +1118,7 @@ impl Reverb {
     pub fn automate_decay(&mut self, value: f32, frames: u32) {
         self.decay.automate(value.clamp(0.2, 8.0), frames);
         self.moving = true;
+        self.countdown = 0;
     }
 
     /// Graph-local automation ramp for tone damping (0..=1), layered over the
@@ -1082,6 +1126,7 @@ impl Reverb {
     pub fn automate_tone(&mut self, value: f32, frames: u32) {
         self.tone.automate(value.clamp(0.0, 1.0), frames);
         self.moving = true;
+        self.countdown = 0;
     }
 
     /// Clear any active automation ramp and return to manual glide.
@@ -1089,6 +1134,8 @@ impl Reverb {
         self.wet.clear(self.glide);
         self.decay.clear(self.glide);
         self.tone.clear(self.glide);
+        self.moving = true;
+        self.countdown = 0;
     }
 }
 
@@ -1132,11 +1179,15 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 /// louder channel so the stereo image does not shift under reduction.
 #[derive(Debug)]
 struct Compressor {
-    threshold_db: Linear,
-    ratio: Linear,
+    threshold_db: AutomatedLinear,
+    ratio: AutomatedLinear,
+    attack_ms: AutomatedLinear,
+    release_ms: AutomatedLinear,
+    attack_last: f32,
+    release_last: f32,
     attack: f32,
     release: f32,
-    makeup: Geometric,
+    makeup: AutomatedGain,
     rate: u32,
     glide: u32,
     /// Smoothed gain reduction in positive dB.
@@ -1160,7 +1211,9 @@ const KEY_FALL_MS: f32 = 30.0;
 #[derive(Debug)]
 struct KeyPath {
     slot: usize,
-    gain: Geometric,
+    gain: AutomatedGain,
+    hpf_param: AutomatedLinear,
+    listen_param: AutomatedLinear,
     hpf: Biquad,
     hpf_on: bool,
     hpf_hz: f32,
@@ -1183,7 +1236,9 @@ impl KeyPath {
         let hpf_hz = finite_or(config.hpf_hz, 0.0);
         Self {
             slot,
-            gain: Geometric::new(key_gain(config.key_gain_db)),
+            gain: AutomatedGain::new(key_gain(config.key_gain_db)),
+            hpf_param: AutomatedLinear::new(hpf_hz),
+            listen_param: AutomatedLinear::new(if config.listen { 1.0 } else { 0.0 }),
             hpf: Biquad::highpass(hpf_hz.clamp(30.0, 500.0), rate),
             hpf_on: hpf_hz >= 1.0,
             hpf_hz,
@@ -1198,8 +1253,19 @@ impl KeyPath {
 
     fn retarget(&mut self, values: &Values, rate: u32, glide: u32) {
         self.gain
-            .set_target(key_gain(values[P::KeyGain.index()]), glide);
-        let hpf_hz = finite_or(values[P::KeyHpf.index()], 0.0);
+            .set_manual(key_gain(values[P::KeyGain.index()]), glide);
+        self.hpf_param.set_manual(
+            finite_or(values[P::KeyHpf.index()], 0.0).clamp(0.0, 500.0),
+            0,
+        );
+        self.listen_param
+            .set_manual(values[P::KeyListen.index()].clamp(0.0, 1.0), 0);
+        // Retargeting still updates the unautomated manual HPF immediately.
+        self.update_hpf(self.hpf_param.current(), rate);
+        self.listen = self.listen_param.current() >= 0.5;
+    }
+
+    fn update_hpf(&mut self, hpf_hz: f32, rate: u32) {
         if hpf_hz != self.hpf_hz {
             self.hpf_hz = hpf_hz;
             let on = hpf_hz >= 1.0;
@@ -1209,7 +1275,12 @@ impl KeyPath {
             self.hpf_on = on;
             self.hpf.set_highpass(hpf_hz.clamp(30.0, 500.0), rate);
         }
-        self.listen = values[P::KeyListen.index()] >= 0.5;
+    }
+
+    fn advance_controls(&mut self, rate: u32) {
+        let hz = self.hpf_param.next();
+        self.update_hpf(hz, rate);
+        self.listen = self.listen_param.next() >= 0.5;
     }
 
     /// Condition one key frame; returns it (for LISTEN) and its detector level.
@@ -1248,7 +1319,9 @@ impl KeyPath {
     }
 
     fn copy_state_from(&mut self, other: &Self) {
-        self.gain = other.gain;
+        self.gain.copy_manual_from(&other.gain);
+        self.hpf_param.copy_manual_from(&other.hpf_param);
+        self.listen_param.copy_manual_from(&other.listen_param);
         self.hpf = other.hpf;
         self.hpf_on = other.hpf_on;
         self.hpf_hz = other.hpf_hz;
@@ -1263,11 +1336,15 @@ impl Compressor {
     fn new(spec: &BuiltinEffect, rate: u32) -> Self {
         let (threshold_db, ratio, attack_ms, release_ms, makeup_db) = compressor_settings(spec);
         Self {
-            threshold_db: Linear::new(threshold_db),
-            ratio: Linear::new(ratio),
+            threshold_db: AutomatedLinear::new(threshold_db),
+            ratio: AutomatedLinear::new(ratio),
+            attack_ms: AutomatedLinear::new(attack_ms),
+            release_ms: AutomatedLinear::new(release_ms),
+            attack_last: attack_ms,
+            release_last: release_ms,
             attack: Self::coefficient(attack_ms, rate),
             release: Self::coefficient(release_ms, rate),
-            makeup: Geometric::new(10_f32.powf(makeup_db / 20.0)),
+            makeup: AutomatedGain::new(10_f32.powf(makeup_db / 20.0)),
             rate,
             glide: glide_frames(GLIDE_S, rate),
             reduction_db: 0.0,
@@ -1284,20 +1361,62 @@ impl Compressor {
 
     fn retarget(&mut self, values: &Values) {
         let (threshold_db, ratio, attack_ms, release_ms, makeup_db) = compressor_values(values);
-        self.threshold_db.set_target(threshold_db, self.glide);
-        self.ratio.set_target(ratio, self.glide);
-        // Time constants change no level by themselves: apply at once.
-        self.attack = Self::coefficient(attack_ms, self.rate);
-        self.release = Self::coefficient(release_ms, self.rate);
+        self.threshold_db.set_manual(threshold_db, self.glide);
+        self.ratio.set_manual(ratio, self.glide);
+        self.attack_ms.set_manual(attack_ms, 0);
+        self.release_ms.set_manual(release_ms, 0);
         self.makeup
-            .set_target(10_f32.powf(makeup_db / 20.0), self.glide);
+            .set_manual(10_f32.powf(makeup_db / 20.0), self.glide);
         if let Some(key) = self.key.as_mut() {
             key.retarget(values, self.rate, self.glide);
         }
     }
 
+    fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        match usize::from(param) {
+            i if i == P::Threshold.index() => self.threshold_db.automate(value, frames),
+            i if i == P::Ratio.index() => self.ratio.automate(value, frames),
+            i if i == P::Attack.index() => self.attack_ms.automate(value, frames),
+            i if i == P::Release.index() => self.release_ms.automate(value, frames),
+            i if i == P::Makeup.index() => self.makeup.automate(db_to_amp(value), frames),
+            i if i == P::KeyGain.index() => {
+                if let Some(key) = &mut self.key {
+                    key.gain.automate(key_gain(value), frames);
+                }
+            }
+            i if i == P::KeyHpf.index() => {
+                if let Some(key) = &mut self.key {
+                    key.hpf_param.automate(value, frames);
+                }
+            }
+            i if i == P::KeyListen.index() => {
+                if let Some(key) = &mut self.key {
+                    key.listen_param.automate(value, frames);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_automation(&mut self) {
+        self.threshold_db.clear(self.glide);
+        self.ratio.clear(self.glide);
+        self.attack_ms.clear(self.glide);
+        self.release_ms.clear(self.glide);
+        self.makeup.clear(self.glide);
+        if let Some(key) = &mut self.key {
+            key.gain.clear(self.glide);
+            key.hpf_param.clear(self.glide);
+            key.listen_param.clear(0);
+        }
+    }
+
     #[inline]
     fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        if let Some(key) = &mut self.key {
+            key.advance_controls(self.rate);
+            let _ = key.gain.next();
+        }
         let level = frame.left.abs().max(frame.right.abs());
         self.apply(frame, level)
     }
@@ -1311,6 +1430,7 @@ impl Compressor {
             // Source track missing or not routable: behave as a plain COMP.
             return self.process(frame);
         }
+        key.advance_controls(self.rate);
         let (conditioned, level) = key.condition(keys.frames[key.slot]);
         let listen = key.listen;
         let out = self.apply(frame, level);
@@ -1325,6 +1445,16 @@ impl Compressor {
         } else {
             -120.0
         };
+        let attack_ms = self.attack_ms.next();
+        let release_ms = self.release_ms.next();
+        if attack_ms != self.attack_last {
+            self.attack_last = attack_ms;
+            self.attack = Self::coefficient(attack_ms, self.rate);
+        }
+        if release_ms != self.release_last {
+            self.release_last = release_ms;
+            self.release = Self::coefficient(release_ms, self.rate);
+        }
         let threshold_db = self.threshold_db.next();
         let ratio = self.ratio.next();
         let makeup = self.makeup.next();
@@ -1356,11 +1486,15 @@ impl Compressor {
     }
 
     fn copy_state_from(&mut self, other: &Self) {
-        self.threshold_db = other.threshold_db;
-        self.ratio = other.ratio;
+        self.threshold_db.copy_manual_from(&other.threshold_db);
+        self.ratio.copy_manual_from(&other.ratio);
+        self.attack_ms.copy_manual_from(&other.attack_ms);
+        self.release_ms.copy_manual_from(&other.release_ms);
         self.attack = other.attack;
         self.release = other.release;
-        self.makeup = other.makeup;
+        self.attack_last = other.attack_last;
+        self.release_last = other.release_last;
+        self.makeup.copy_manual_from(&other.makeup);
         self.reduction_db = other.reduction_db;
         self.peak_reduction_db = other.peak_reduction_db;
         if let (Some(key), Some(source)) = (self.key.as_mut(), other.key.as_ref()) {
@@ -2032,5 +2166,131 @@ mod tests {
             (after - before).abs() < 0.05,
             "clear should stop the ramp: {before} -> {after}"
         );
+    }
+
+    fn automation_value(rack: &EffectRack, param: u16) -> f32 {
+        match &rack.units[0].unit {
+            EffectUnit::Eq3(eq) => 20.0 * eq.gains[usize::from(param)].current().log10(),
+            EffectUnit::Eq8(eq) => eq.db[usize::from(param)].current(),
+            EffectUnit::Reverb(reverb) => match usize::from(param) {
+                i if i == P::Wet.index() => reverb.wet.current(),
+                i if i == P::Decay.index() => reverb.decay.current(),
+                i if i == P::Tone.index() => reverb.tone.current(),
+                _ => panic!("unknown reverb parameter"),
+            },
+            EffectUnit::Compressor(comp) => match usize::from(param) {
+                i if i == P::Threshold.index() => comp.threshold_db.current(),
+                i if i == P::Ratio.index() => comp.ratio.current(),
+                i if i == P::Attack.index() => comp.attack_ms.current(),
+                i if i == P::Release.index() => comp.release_ms.current(),
+                i if i == P::Makeup.index() => 20.0 * comp.makeup.current().log10(),
+                i if i == P::KeyGain.index() => {
+                    20.0 * comp.key.as_ref().unwrap().gain.current().log10()
+                }
+                i if i == P::KeyHpf.index() => comp.key.as_ref().unwrap().hpf_param.current(),
+                i if i == P::KeyListen.index() => {
+                    comp.key.as_ref().unwrap().listen_param.current().round()
+                }
+                _ => panic!("unknown compressor parameter"),
+            },
+            EffectUnit::Delay(unit) => unit.automation_value(param),
+            EffectUnit::Filter(unit) => unit.automation_value(param),
+            EffectUnit::Saturator(unit) => unit.automation_value(param),
+            EffectUnit::Limiter(unit) => unit.automation_value(param),
+            EffectUnit::Bitcrusher(unit) => unit.automation_value(param),
+            EffectUnit::Live(_) => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn every_native_effect_slot_reaches_metadata_targets_and_restores_manual_bank() {
+        use BuiltinEffectKind::*;
+        let kinds = [
+            Eq3,
+            Eq8,
+            VocalReverb,
+            GuitarReverb,
+            Compressor,
+            Delay,
+            Filter,
+            Saturator,
+            Limiter,
+            Bitcrusher,
+        ];
+        let mut count = 0;
+        for kind in kinds {
+            let mut effect = BuiltinEffect::new(kind);
+            if kind == Compressor {
+                effect.sidechain = Some(daw_core::SidechainConfig::new(1));
+            }
+            let manual = effect.param_values();
+            let bank = Arc::new(EffectParams::from_effect(&effect));
+            let mut rack =
+                EffectRack::prepare_shared(std::slice::from_ref(&effect), 48_000, |_, _| {
+                    bank.clone()
+                });
+            let keys = KeyInputs {
+                connected: 1,
+                frames: [StereoFrame {
+                    left: 0.1,
+                    right: -0.1,
+                }; KEY_SLOTS],
+            };
+            let assert_close = |actual: f32, expected: f32, param: u16| {
+                assert!(
+                    (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
+                    "{kind:?} param {param}: actual {actual}, expected {expected}"
+                );
+            };
+            for info in daw_core::params::effect_param_infos(kind) {
+                count += 1;
+                let param = info.index;
+                assert!(supports_native_effect_automation(kind, param));
+                rack.automate_native_effect(effect.uid, param, 0.0, 0);
+                assert_close(automation_value(&rack, param), info.denormalize(0.0), param);
+                for (target, frames) in [(0.8, 17), (0.25, 23), (1.0, 29)] {
+                    rack.automate_native_effect(effect.uid, param, target, frames);
+                    for i in 0..frames {
+                        let x = 0.12 * (i as f32 * 0.27).sin();
+                        let y = rack.process_keyed(StereoFrame { left: x, right: -x }, &keys);
+                        assert!(
+                            y.left.is_finite() && y.right.is_finite(),
+                            "{kind:?} {param}"
+                        );
+                    }
+                    assert_close(
+                        automation_value(&rack, param),
+                        info.denormalize(target),
+                        param,
+                    );
+                }
+                assert_eq!(
+                    bank.load(),
+                    manual,
+                    "automation must never overwrite shared manual values"
+                );
+                rack.clear_native_effect_automation();
+                for _ in 0..2_048 {
+                    rack.process_keyed(StereoFrame::default(), &keys);
+                }
+                assert_close(
+                    automation_value(&rack, param),
+                    manual[usize::from(param)],
+                    param,
+                );
+            }
+        }
+        assert_eq!(count, 52);
+    }
+
+    #[test]
+    fn reverb_decay_uses_full_normalized_metadata_range() {
+        let effect = spec(BuiltinEffectKind::VocalReverb);
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+        rack.automate_native_effect(effect.uid, P::Decay as u16, 1.0, 0);
+        let EffectUnit::Reverb(reverb) = &mut rack.units[0].unit else {
+            unreachable!()
+        };
+        assert_eq!(reverb.decay.next(), 8.0);
     }
 }

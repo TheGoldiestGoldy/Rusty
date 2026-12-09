@@ -1844,7 +1844,11 @@ impl Studio {
                                 enable_live,
                             )
                         {
-                            spec.source = source;
+                            spec.source = match source {
+                                Source::SoundFont { instrument: voice } if instrument.native_device().is_some() =>
+                                    Source::SoundFont { instrument: daw_engine::instruments::AutomatedInstrument::wrap(instrument, voice) },
+                                source => source,
+                            };
                         }
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
                             spec.apply_pitch_bend_range(track.pitch_bend_range);

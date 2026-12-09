@@ -1784,12 +1784,18 @@ impl AudioGraph {
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             node.effects
                 .automate_native_effect(device, param, value, frames);
+            if let Source::SoundFont { instrument } = &mut node.source {
+                instrument.automate_native_parameter(device, param, value, frames);
+            }
         }
     }
 
     pub(crate) fn clear_native_effect_automation(&mut self) {
         for node in &mut self.nodes {
             node.effects.clear_native_effect_automation();
+            if let Source::SoundFont { instrument } = &mut node.source {
+                instrument.clear_native_automation();
+            }
         }
     }
 
@@ -2194,6 +2200,9 @@ impl AudioGraph {
                 && old.nodes[from].session.is_some() == self.nodes[index].session.is_some()
             {
                 std::mem::swap(&mut self.nodes[index].source, &mut old.nodes[from].source);
+                if let Source::SoundFont { instrument } = &mut self.nodes[index].source {
+                    instrument.clear_native_automation();
+                }
                 if let (Some(lane), Some(old_lane)) =
                     (&mut self.nodes[index].session, &mut old.nodes[from].session)
                 {
