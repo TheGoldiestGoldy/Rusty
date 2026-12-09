@@ -5,6 +5,7 @@
 //! The audio callback is the sole owner of AudioGraph; no mutex, heap allocation,
 //! filesystem access, or blocking calls are used in process_interleaved.
 
+use crate::arrangement_schedule::{ArrangementAction, AutomationParam, AutomationSpan};
 use crate::live_plugin::LiveMidiMessage;
 use std::sync::{
     Arc,
@@ -109,6 +110,13 @@ pub enum EngineCommand {
         node: u32,
         note: u8,
         velocity: u8,
+    },
+    /// Arrangement clip override travels with its note through schedule/chase.
+    MidiFxNoteOn {
+        node: u32,
+        note: u8,
+        velocity: u8,
+        scale: daw_core::ScaleDefinition,
     },
     NoteOff {
         node: u32,
@@ -608,6 +616,22 @@ struct GainRamp {
     step: f32,
     target: f32,
     remaining: u32,
+    span: Option<AutomationSpan>,
+}
+
+impl GainRamp {
+    fn next(&mut self) -> (f32, bool) {
+        if let Some(span) = self.span.as_mut() {
+            let done = span.remaining() == 0;
+            return (span.next(), done);
+        }
+        if self.remaining <= 1 {
+            return (self.target, true);
+        }
+        self.next_gain += self.step;
+        self.remaining -= 1;
+        (self.next_gain, false)
+    }
 }
 
 /// Mix only complete physical pairs, leaving a dangling odd channel silent.
@@ -800,6 +824,11 @@ impl RenderEngine {
                 let mut old = std::mem::replace(&mut self.graph, next);
                 // Unchanged nodes keep their voices, tails and cursors.
                 self.graph.adopt_state_from(&mut old);
+                let schedule = self.graph.take_sequencer();
+                self.graph.retain_plugin_automation(schedule.as_deref());
+                if let Some(schedule) = schedule {
+                    self.graph.put_sequencer(schedule);
+                }
                 if let Some(count) = &self.count_in {
                     self.graph.set_gain(count.spec.metronome_node, 0.0);
                 }
@@ -868,12 +897,13 @@ impl RenderEngine {
                 let mut incoming = incoming;
                 let mut old = self.graph.take_sequencer();
                 self.graph.clear_native_effect_automation();
+                self.graph.retain_plugin_automation(Some(&incoming));
                 if self.playing {
                     match old.as_mut() {
                         // Same voices still playing: hand over note by note.
                         Some(old) if !self.chase_pending && !self.wrap_pending => {
-                            incoming.take_over(self.project_frame, old, |command| {
-                                self.apply_command(command)
+                            incoming.take_over(self.project_frame, old, |action| {
+                                self.apply_arrangement_action(action)
                             });
                         }
                         Some(old) => {
@@ -1069,10 +1099,29 @@ impl RenderEngine {
         }
     }
 
+    fn start_playing_with_midi_clock(&mut self) {
+        if !self.playing {
+            self.graph
+                .rebase_midi_fx_clock(self.engine_frame, self.project_frame);
+            if let Some(old) = &mut self.fading {
+                old.rebase_midi_fx_clock(self.engine_frame, self.project_frame);
+            }
+        }
+        self.playing = true;
+    }
+
+    fn midi_fx_frame(&self) -> u64 {
+        if self.playing {
+            self.project_frame
+        } else {
+            self.engine_frame
+        }
+    }
+
     /// Apply one engine command now (queued, scheduled or from the sequencer).
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
-            EngineCommand::Play => self.playing = true,
+            EngineCommand::Play => self.start_playing_with_midi_clock(),
             EngineCommand::BeginRecording {
                 start_frame,
                 count_in,
@@ -1095,7 +1144,11 @@ impl RenderEngine {
                         .count_in_remaining
                         .store(count_frames, Ordering::Release);
                 }
-                self.playing = playback_start == self.engine_frame;
+                if playback_start == self.engine_frame {
+                    self.start_playing_with_midi_clock();
+                } else {
+                    self.playing = false;
+                }
                 // The virtual part before frame zero still auditions live inputs.
                 self.monitoring |= !self.playing;
                 self.telemetry
@@ -1108,7 +1161,11 @@ impl RenderEngine {
                 self.telemetry.recording_start.store(0, Ordering::Release);
                 self.playing = false;
                 self.graph.clear_native_effect_automation();
+                self.graph.retain_plugin_automation(None);
                 self.graph.reset();
+                if let Some(old) = &mut self.fading {
+                    old.release_midi_fx_notes();
+                }
             }
             EngineCommand::Seek { project_frame } => {
                 self.project_frame = project_frame;
@@ -1196,20 +1253,42 @@ impl RenderEngine {
                 note,
                 velocity,
             } => {
-                self.graph.note_on(node, note, velocity);
+                let frame = self.midi_fx_frame();
+                self.graph.note_on_at(frame, node, note, velocity);
             }
-            EngineCommand::NoteOff { node, note } => self.graph.note_off(node, note),
+            EngineCommand::MidiFxNoteOn {
+                node,
+                note,
+                velocity,
+                scale,
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph
+                    .note_on_with_scale_at(frame, node, note, velocity, scale);
+            }
+            EngineCommand::NoteOff { node, note } => {
+                let frame = self.midi_fx_frame();
+                self.graph.note_off_at(frame, node, note);
+            }
             EngineCommand::LiveMidi {
                 node,
                 channel,
                 message,
-            } => self.graph.live_midi(node, channel, message),
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph.live_midi_at(frame, node, channel, message);
+            }
             EngineCommand::ControlChange {
                 node,
                 channel,
                 controller,
                 value,
-            } => self.graph.control_change(node, channel, controller, value),
+            } => self.graph.live_midi_at(
+                self.project_frame,
+                node,
+                channel,
+                LiveMidiMessage::ControlChange(controller, value),
+            ),
             EngineCommand::ProgramChange {
                 node,
                 channel,
@@ -1217,13 +1296,48 @@ impl RenderEngine {
             } => {
                 self.graph.program_change(node, channel, program);
             }
-            EngineCommand::AllNotesOff { node } => self.graph.all_notes_off(node),
+            EngineCommand::AllNotesOff { node } => {
+                self.graph
+                    .live_midi_at(self.project_frame, node, 0, LiveMidiMessage::Panic)
+            }
             EngineCommand::SetLoopStart {
                 node,
                 project_frame,
             } => {
                 self.graph.set_loop_start(node, project_frame);
             }
+        }
+    }
+
+    fn apply_arrangement_action(&mut self, action: ArrangementAction) {
+        match action {
+            ArrangementAction::Command(command) => self.apply_command(command),
+            ArrangementAction::Curve { node, param, span } => match param {
+                AutomationParam::Gain | AutomationParam::Pan => {
+                    let param = if param == AutomationParam::Gain {
+                        RampParam::Gain
+                    } else {
+                        RampParam::Pan
+                    };
+                    self.cancel_ramp(node, param);
+                    self.install_ramp(GainRamp {
+                        node,
+                        param,
+                        span: Some(span),
+                        target: span.target(),
+                        next_gain: 0.0,
+                        step: 0.0,
+                        remaining: 0,
+                    });
+                }
+                AutomationParam::Send { to } => self.graph.curve_route_gain(node, to, span),
+                AutomationParam::NativeEffect { device, param } => {
+                    self.graph.curve_native_parameter(node, device, param, span)
+                }
+                AutomationParam::Plugin { insert, param } => {
+                    self.graph.curve_plugin_parameter(node, insert, param, span)
+                }
+            },
         }
     }
 
@@ -1269,14 +1383,19 @@ impl RenderEngine {
             step: (target - current) / duration_frames as f32,
             target,
             remaining: duration_frames,
+            span: None,
         };
+        self.install_ramp(ramp);
+    }
+
+    fn install_ramp(&mut self, ramp: GainRamp) {
         if let Some(slot) = self.gain_ramps.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(ramp);
         } else {
             self.telemetry
                 .gain_ramp_overflows
                 .fetch_add(1, Ordering::Relaxed);
-            self.set_param(node, param, target);
+            self.set_param(ramp.node, ramp.param, ramp.target);
         }
     }
 
@@ -1285,15 +1404,9 @@ impl RenderEngine {
             let Some(mut ramp) = self.gain_ramps[index] else {
                 continue;
             };
-            if ramp.remaining <= 1 {
-                self.set_param(ramp.node, ramp.param, ramp.target);
-                self.gain_ramps[index] = None;
-            } else {
-                ramp.next_gain += ramp.step;
-                self.set_param(ramp.node, ramp.param, ramp.next_gain);
-                ramp.remaining -= 1;
-                self.gain_ramps[index] = Some(ramp);
-            }
+            let (value, done) = ramp.next();
+            self.set_param(ramp.node, ramp.param, value);
+            self.gain_ramps[index] = (!done).then_some(ramp);
         }
     }
 
@@ -1310,14 +1423,9 @@ impl RenderEngine {
             let found =
                 self.graph
                     .fill_ramp_curve(ramp.node, ramp.param == RampParam::Pan, len, || {
-                        if done || ramp.remaining <= 1 {
-                            done = true;
-                            ramp.target
-                        } else {
-                            ramp.next_gain += ramp.step;
-                            ramp.remaining -= 1;
-                            ramp.next_gain
-                        }
+                        let (value, finished) = ramp.next();
+                        done = finished;
+                        value
                     });
             self.gain_ramps[index] = (found && !done).then_some(ramp);
         }
@@ -1350,15 +1458,7 @@ impl RenderEngine {
             let result = self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, true, new.source_frames())
             });
-            self.project_frame = self.project_frame.saturating_add(1);
-            self.timeline_frame = self.timeline_frame.saturating_add(1);
-            if let Some((start, end)) = self.loop_range
-                && self.project_frame == end
-            {
-                self.project_frame = start;
-                self.wrap_pending = true;
-                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
-            }
+            self.advance_project_frames(1);
             result
         } else if self.monitoring {
             let frame = self.project_frame;
@@ -1367,12 +1467,13 @@ impl RenderEngine {
             if let Some(old) = &mut self.fading {
                 old.prepare_plugin_transport(frame, 1, false, false, self.loop_range);
             }
-            let result = self.graph.render_midi_frame(frame);
+            let midi_frame = self.engine_frame;
+            let result = self.graph.render_midi_frame_at(frame, midi_frame);
             let result = self.graph.align_hardware_master(result);
             self.graph
                 .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
             self.crossfade(result, |old, new| {
-                old.render_frame_lent(frame, false, new.source_frames())
+                old.render_frame_lent_at(frame, midi_frame, false, new.source_frames())
             })
         } else {
             // Stopped mid-fade: nothing to blend, finish the fade.
@@ -1384,6 +1485,23 @@ impl RenderEngine {
         };
         self.engine_frame = self.engine_frame.saturating_add(1);
         sample
+    }
+
+    fn advance_project_frames(&mut self, frames: u64) {
+        self.project_frame = self.project_frame.saturating_add(frames);
+        self.timeline_frame = self.timeline_frame.saturating_add(frames);
+        if let Some((start, end)) = self.loop_range
+            && self.project_frame == end
+        {
+            self.project_frame = start;
+            self.wrap_pending = true;
+            // Clear the old lap before any MIDI events at the wrapped frame.
+            self.graph.release_midi_fx_notes();
+            if let Some(old) = &mut self.fading {
+                old.release_midi_fx_notes();
+            }
+            self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Render blocks on `pool`'s workers as well as the audio thread. Call on
@@ -1407,16 +1525,17 @@ impl RenderEngine {
             with_audio && self.recording(),
             self.loop_range,
         );
+        let midi_start = if with_audio { start } else { self.engine_frame };
         let Some(pool) = self.pool.as_mut() else {
             let out = &mut self.block[..len];
             if with_audio {
                 self.graph.render_block(start, out);
             } else {
-                self.graph.render_midi_block(start, out);
+                self.graph.render_midi_block_at(start, midi_start, out);
             }
             return;
         };
-        let job = self.graph.block_job(start, len, with_audio);
+        let job = self.graph.block_job_at(start, midi_start, len, with_audio);
         for level in self.graph.levels() {
             if level.len() >= crate::parallel::MIN_PARALLEL_NODES {
                 // SAFETY: `job` is this graph's; level nodes are distinct and
@@ -1464,7 +1583,7 @@ impl RenderEngine {
         {
             len = len.min(next.saturating_sub(self.project_frame));
         }
-        len.max(1) as usize
+        self.graph.limit_latency_span(len.max(1) as usize)
     }
 
     /// Dispatch the graph's arrangement events due at the current project
@@ -1495,24 +1614,29 @@ impl RenderEngine {
                 // Voices that moved into this graph keep sounding: strike
                 // only what they do not already hold.
                 sequencer.hand_over(self.project_frame, &mut previous, |command, shared| {
-                    let held = match command {
-                        EngineCommand::NoteOn { node, .. } => {
-                            shared && self.graph.source_inherited(node)
-                        }
+                    let held = match command.engine_command() {
+                        Some(
+                            EngineCommand::NoteOn { node, .. }
+                            | EngineCommand::MidiFxNoteOn { node, .. },
+                        ) => shared && self.graph.source_inherited(node),
                         _ => false,
                     };
                     if !held {
-                        self.apply_command(command);
+                        self.apply_arrangement_action(command);
                     }
                 });
                 if let Some(old) = self.fading.as_mut() {
                     old.put_sequencer(previous);
                 }
             } else {
-                sequencer.chase(self.project_frame, |command| self.apply_command(command));
+                sequencer.chase(self.project_frame, |action| {
+                    self.apply_arrangement_action(action)
+                });
             }
         }
-        sequencer.dispatch_until(self.project_frame, |command| self.apply_command(command));
+        sequencer.dispatch_until(self.project_frame, |action| {
+            self.apply_arrangement_action(action)
+        });
         self.graph.put_sequencer(sequencer);
     }
 
@@ -1562,11 +1686,15 @@ impl RenderEngine {
 
     fn next_block(&mut self, limit: usize) -> usize {
         self.dispatch_due();
-        if let Some(count) = &self.count_in {
-            if self.engine_frame >= count.playback_start {
-                self.playing = true;
+        if let Some((playback_start, end)) = self
+            .count_in
+            .as_ref()
+            .map(|count| (count.playback_start, count.end))
+        {
+            if self.engine_frame >= playback_start {
+                self.start_playing_with_midi_clock();
             }
-            if self.engine_frame >= count.end {
+            if self.engine_frame >= end {
                 self.clear_count_in();
             }
         }
@@ -1583,16 +1711,7 @@ impl RenderEngine {
             if let Some(capture) = self.capture.as_mut() {
                 capture.block(&self.graph, self.project_frame, &self.block[..len]);
             }
-            let frames = len as u64;
-            self.project_frame = self.project_frame.saturating_add(frames);
-            self.timeline_frame = self.timeline_frame.saturating_add(frames);
-            if let Some((start, end)) = self.loop_range
-                && self.project_frame == end
-            {
-                self.project_frame = start;
-                self.wrap_pending = true;
-                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
-            }
+            self.advance_project_frames(len as u64);
         } else if self.monitoring {
             self.render_graph_block(len, false);
         } else {
@@ -1630,7 +1749,7 @@ impl RenderEngine {
     /// [`Self::process_interleaved`] for a callback that started at
     /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
     pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
-        self.process_interleaved_impl(data, channels, now_ns, true);
+        self.process_interleaved_impl(data, channels, now_ns, true, None);
     }
 
     /// Offline-only [`Self::process_interleaved`]: the same block path, but
@@ -1640,7 +1759,16 @@ impl RenderEngine {
     /// Playback and mixdown export never use this path; they keep the clamp
     /// so export stays identical to what the listener hears.
     pub fn process_interleaved_unclamped(&mut self, data: &mut [f32], channels: usize) {
-        self.process_interleaved_impl(data, channels, live_clock_ns(), false);
+        self.process_interleaved_impl(data, channels, live_clock_ns(), false, None);
+    }
+
+    pub(crate) fn process_export_interleaved(
+        &mut self,
+        data: &mut [f32],
+        latency: &mut [u64],
+        clamp: bool,
+    ) {
+        self.process_interleaved_impl(data, 2, live_clock_ns(), clamp, Some(latency));
     }
 
     fn process_interleaved_impl(
@@ -1649,6 +1777,7 @@ impl RenderEngine {
         channels: usize,
         now_ns: u64,
         clamp: bool,
+        mut latency: Option<&mut [u64]>,
     ) {
         if channels == 0 {
             data.fill(0.0);
@@ -1688,6 +1817,10 @@ impl RenderEngine {
         let mut done = 0;
         while done < total {
             let len = self.next_block(total - done);
+            if let Some(latency) = &mut latency {
+                self.graph
+                    .copy_master_latency(&mut latency[done..done + len]);
+            }
             done += len;
             let master = self.graph.master_output_pair() * 2;
             let rendering = self.playing || self.monitoring;

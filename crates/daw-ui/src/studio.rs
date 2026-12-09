@@ -14,10 +14,11 @@ use daw_core::{
     ArpeggioPattern, AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument,
     COMMON_CONTROLLERS, Clip, ClipKind, ControllerLane, ControllerPoint, ControllerTarget,
     DEFAULT_PRESET, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, FlamDirection,
-    InstrumentCategory, InstrumentPreset, MidiClip, MidiNote, MusicalTime, PPQ, PRESETS,
-    PitchClass, Project, ProjectSnapshot, QuantizePart, QuantizeSettings, RandomizeOptions,
-    SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition, ScaleMode, StrumDirection, Tempo,
-    TimeSignature, Track, TrackKind, load_project_bytes, resolve_preset,
+    InstrumentCategory, InstrumentPreset, MidiClip, MidiEffect, MidiEffectKind, MidiNote,
+    MusicalTime, PPQ, PRESETS, PitchClass, Project, ProjectSnapshot, QuantizePart,
+    QuantizeSettings, RandomizeOptions, SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition,
+    ScaleMode, StrumDirection, Tempo, TimeSignature, Track, TrackEffectRef, TrackEffectSlot,
+    TrackKind, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,
@@ -51,7 +52,7 @@ const MONITOR_OFFSET: u32 = 870_000;
 /// One Session lane node per MIDI track (beside its monitor node).
 const SESSION_MIDI_OFFSET: u32 = 2_000_000;
 const TRACK_TAP_OFFSET: u32 = 1_000_000;
-type PluginScanResult = Result<Vec<PluginClass>, String>;
+type PluginScanResult = Result<Vec<PluginClass>, PluginScanFailure>;
 
 #[derive(Clone)]
 struct PreparedAudio {
@@ -115,6 +116,7 @@ enum BrowserSection {
     All,
     Instruments,
     Effects,
+    MidiFx,
     Plugins,
     Samples,
     Places,
@@ -223,6 +225,7 @@ pub struct Studio {
     settings: AppSettings,
     show_devices: bool,
     plugin_windows: PluginWindows,
+    plugin_manager: PluginManager,
     device_tab: DeviceTab,
     capture_devices: Option<(Instant, Result<Vec<CaptureSource>, String>)>,
     /// Background PulseAudio input discovery; the UI thread never blocks on it.
@@ -248,7 +251,7 @@ pub struct Studio {
     effect_params: HashMap<(u64, u64), Arc<daw_engine::EffectParams>>,
     /// Audio graphs compiled so far (live-edit tests and measurements).
     graph_compiles: u64,
-    live_plugin_errors: HashMap<u64, String>,
+    live_plugin_errors: HashMap<(u64, usize), String>,
     /// Running live worker registries by adoption key. An edit whose insert
     /// identity is unchanged re-registers the same entry, and the engine
     /// moves the running effect into the new graph at the live swap, so the
@@ -451,6 +454,7 @@ pub struct Studio {
     /// Plug-in editor windows wanted open (studio_plugin_editors.rs); app
     /// session only, never saved.
     plugin_editors: HashMap<(u64, u64), EditorWish>,
+    last_plugin_touch: HashMap<u64, (u64, u64, u32)>,
     /// TAP key burst (studio_tap_tempo.rs).
     tap: TapTempo,
     dirty: bool,
@@ -612,6 +616,7 @@ impl Studio {
     fn with_sample_rate(sample_rate: u32) -> Self {
         let settings = AppSettings::load(default_config_dir());
         let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
+        let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
         let mut project = Project::new("Untitled Session", Tempo::default());
         project.global_scale = Some(ScaleDefinition::new(PitchClass::C, ScaleMode::Major));
         let mut track = Track::new(1, "Demo Sine Synth", TrackKind::Midi);
@@ -736,6 +741,7 @@ impl Studio {
             settings,
             show_devices: false,
             plugin_windows: PluginWindows::default(),
+            plugin_manager,
             device_tab: DeviceTab::Hardware,
             capture_devices: None,
             capture_refresh: None,
@@ -910,6 +916,7 @@ impl Studio {
             plugin_autoload: false,
             plugin_autoload_tried: HashSet::new(),
             plugin_editors: HashMap::new(),
+            last_plugin_touch: HashMap::new(),
             tap: TapTempo::default(),
             dirty: false,
         };
@@ -1279,7 +1286,7 @@ impl Studio {
     }
 
     fn audio_uses_insert_bus(track: &Track) -> bool {
-        track.live_inserts.iter().any(|insert| insert.enabled)
+        track.live_inserts.iter().any(|insert| insert.enabled) || track.has_interleaved_effects()
     }
 
     fn tap_input_node(id: u64) -> Result<u32, String> {
@@ -1449,6 +1456,7 @@ impl Studio {
         // Parameters moved since the last capture live only in the running
         // workers; keep them in the project before those are replaced.
         if enable_plugins {
+            self.report_plugin_worker_failures();
             self.capture_moved_plugin_states();
         }
         // Ownership of the running workers moves into this compile: an
@@ -1511,6 +1519,9 @@ impl Studio {
         let mut routes = vec![(METRONOME_ID, MASTER_ID)];
         // Nodes carrying each track's effect rack: sidechain sources and targets.
         let mut key_nodes = HashMap::<u64, Vec<u32>>::new();
+        // Mixed audio racks run on the shared bus. Keep separate source
+        // nodes for pre-FX input taps, but route sidechain keys via the rack.
+        let mut shared_effect_nodes = HashMap::<u64, Vec<u32>>::new();
         // Post-fader endpoints for each channel. Audio tracks may have two
         // source nodes (clip/session lane and input monitor) or one shared
         // plug-in bus; both cases feed returns without duplicating sound.
@@ -1544,11 +1555,14 @@ impl Studio {
             if enable_plugins {
                 let mut latency = 0;
                 for (index, insert) in group.live_inserts.iter().enumerate() {
-                    if !insert.enabled {
+                    if !insert.enabled
+                        || self.plugin_manager.blocked_reason(&insert.bundle).is_some()
+                    {
                         continue;
                     }
                     let prepared = if plugin_mode == PluginGraphMode::Offline {
                         prepare_offline_plugin(insert, self.sample_rate, false)
+                            .map_err(PluginActivationFailure::from)
                     } else {
                         Self::prepare_live_insert(
                             &mut previous_runtimes,
@@ -1562,9 +1576,8 @@ impl Studio {
                         )
                     };
                     match prepared {
-                        Ok((effect, control, runtime)) => {
-                            latency += daw_engine::live_plugin::LIVE_DELAY
-                                + control.latency_samples() as usize;
+                        Ok((mut effect, _, runtime)) => {
+                            latency += effect.declared_latency_samples();
                             Self::register_live_insert(
                                 &mut self.live_plugin_runtimes,
                                 &mut self.live_clap_controls,
@@ -1583,11 +1596,17 @@ impl Studio {
                                 ));
                             }
                             eprintln!("Rusty skipped unavailable group plug-in: {err}");
-                            self.live_plugin_errors.insert(group.id, err);
+                            self.plugin_manager
+                                .record_activation_failure(&insert.bundle, &err);
+                            self.live_plugin_errors
+                                .insert((group.id, index), err.message);
                         }
                     }
                 }
                 bus.latency_samples = latency;
+            }
+            if let Some(chain) = &group.device_chain {
+                bus.effects.reorder_effects(&chain.effects);
             }
             builder.add_node(bus);
             key_nodes.entry(group.id).or_default().push(node_id);
@@ -1694,6 +1713,18 @@ impl Studio {
                         // instances restore the same saved state independently.
                         let primary = session_lane.is_none();
                         let mut spec = NodeSpec::midi(id);
+                        if !track.midi_effects.is_empty() {
+                            spec.midi_fx = Some(Box::new(
+                                daw_engine::MidiFxChain::from_effects_with_clock_and_scale(
+                                    &track.midi_effects,
+                                    self.project.midi_fx_seed(),
+                                    self.sample_rate,
+                                    rack_tempo.bpm,
+                                    self.project.global_scale,
+                                )
+                                .with_time_signature(self.project.time_signature),
+                            ));
+                        }
                         spec.gain = self.project.source_gain(track);
                         spec.session = session_lane;
                         spec.pan = track.pan;
@@ -1706,18 +1737,22 @@ impl Studio {
                             rack_tempo,
                         );
                         let mut uses_live_instrument = false;
+                        let instrument_index = track.live_instrument_index();
                         if enable_plugins
-                            && let Some(insert) = track.live_clap()
+                            && let Some(index) = instrument_index
+                            && let Some(insert) = track.live_inserts.get(index)
                             && insert.enabled
+                            && self.plugin_manager.blocked_reason(&insert.bundle).is_none()
                         {
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
                                 prepare_offline_plugin(insert, self.sample_rate, true)
+                                    .map_err(PluginActivationFailure::from)
                             } else {
                                 Self::prepare_live_insert(
                                     &mut previous_runtimes,
                                     insert,
                                     track.id,
-                                    0,
+                                    index,
                                     id,
                                     true,
                                     self.sample_rate,
@@ -1725,12 +1760,11 @@ impl Studio {
                                 )
                             };
                             match prepared {
-                                Ok((instrument, control, runtime)) => {
+                                Ok((mut instrument, _, runtime)) => {
                                     // The external plugin is the sound source: no doubled sine.
                                     spec.source = Source::Silence;
                                     uses_live_instrument = true;
-                                    spec.latency_samples = daw_engine::live_plugin::LIVE_DELAY
-                                        + control.latency_samples() as usize;
+                                    spec.latency_samples = instrument.declared_latency_samples();
                                     // State capture addresses the track's monitor
                                     // instance; transient Session voices restore the
                                     // same saved state independently.
@@ -1738,7 +1772,7 @@ impl Studio {
                                         &mut self.live_plugin_runtimes,
                                         &mut self.live_clap_controls,
                                         track.id,
-                                        0,
+                                        index,
                                         runtime,
                                         primary,
                                     );
@@ -1753,18 +1787,25 @@ impl Studio {
                                         ));
                                     }
                                     eprintln!("Rusty skipped unavailable instrument: {err}");
-                                    self.live_plugin_errors.insert(track.id, err);
+                                    self.plugin_manager
+                                        .record_activation_failure(&insert.bundle, &err);
+                                    self.live_plugin_errors
+                                        .insert((track.id, index), err.message);
                                 }
                             }
                         }
                         // Plug-in effects after the instrument, in order.
                         if enable_plugins {
-                            for (index, insert) in track.live_inserts.iter().enumerate().skip(1) {
-                                if !insert.enabled {
+                            for (index, insert) in track.live_inserts.iter().enumerate() {
+                                if Some(index) == instrument_index
+                                    || !insert.enabled
+                                    || self.plugin_manager.blocked_reason(&insert.bundle).is_some()
+                                {
                                     continue;
                                 }
                                 let prepared = if plugin_mode == PluginGraphMode::Offline {
                                     prepare_offline_plugin(insert, self.sample_rate, false)
+                                        .map_err(PluginActivationFailure::from)
                                 } else {
                                     Self::prepare_live_insert(
                                         &mut previous_runtimes,
@@ -1778,9 +1819,8 @@ impl Studio {
                                     )
                                 };
                                 match prepared {
-                                    Ok((effect, control, runtime)) => {
-                                        spec.latency_samples += daw_engine::live_plugin::LIVE_DELAY
-                                            + control.latency_samples() as usize;
+                                    Ok((mut effect, _, runtime)) => {
+                                        spec.latency_samples += effect.declared_latency_samples();
                                         Self::register_live_insert(
                                             &mut self.live_plugin_runtimes,
                                             &mut self.live_clap_controls,
@@ -1801,10 +1841,16 @@ impl Studio {
                                         eprintln!(
                                             "Rusty skipped unavailable plug-in effect: {err}"
                                         );
-                                        self.live_plugin_errors.insert(track.id, err);
+                                        self.plugin_manager
+                                            .record_activation_failure(&insert.bundle, &err);
+                                        self.live_plugin_errors
+                                            .insert((track.id, index), err.message);
                                     }
                                 }
                             }
+                        }
+                        if let Some(chain) = &track.device_chain {
+                            spec.effects.reorder_effects(&chain.effects);
                         }
                         // Native devices and SoundFont presets share one factory
                         // (studio_instrument_sources.rs). Preset changes swap in
@@ -1852,7 +1898,19 @@ impl Studio {
                                 enable_live,
                             )
                         {
-                            spec.source = source;
+                            spec.source = match source {
+                                Source::SoundFont { instrument: voice }
+                                    if instrument.native_device().is_some() =>
+                                {
+                                    Source::SoundFont {
+                                        instrument:
+                                            daw_engine::instruments::AutomatedInstrument::wrap(
+                                                instrument, voice,
+                                            ),
+                                    }
+                                }
+                                source => source,
+                            };
                         }
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
                             spec.apply_pitch_bend_range(track.pitch_bend_range);
@@ -1872,6 +1930,12 @@ impl Studio {
                 TrackKind::Audio => {
                     // The shared audio-insert bus owns the channel fader.
                     // Both clips and input monitoring feed the same inserts.
+                    let mixed_rack = track.has_interleaved_effects();
+                    let source_effects = if mixed_rack {
+                        &[][..]
+                    } else {
+                        track.effects.as_slice()
+                    };
                     let mut audio_destination = destination;
                     let mut post_fader_bus = None;
                     if Self::audio_uses_insert_bus(track) {
@@ -1879,17 +1943,31 @@ impl Studio {
                         let mut bus = NodeSpec::returns(node_id);
                         bus.gain = self.project.source_gain(track);
                         bus.pan = track.pan;
+                        if mixed_rack {
+                            bus.effects = effect_rack(
+                                &mut self.effect_params,
+                                enable_live,
+                                track.id,
+                                &track.effects,
+                                self.sample_rate,
+                                rack_tempo,
+                            );
+                            shared_effect_nodes.insert(track.id, vec![node_id]);
+                        }
                         for (index, insert) in track
                             .live_inserts
                             .iter()
                             .enumerate()
                             .filter(|_| enable_plugins)
                         {
-                            if !insert.enabled {
+                            if !insert.enabled
+                                || self.plugin_manager.blocked_reason(&insert.bundle).is_some()
+                            {
                                 continue;
                             }
                             let prepared = if plugin_mode == PluginGraphMode::Offline {
                                 prepare_offline_plugin(insert, self.sample_rate, false)
+                                    .map_err(PluginActivationFailure::from)
                             } else {
                                 Self::prepare_live_insert(
                                     &mut previous_runtimes,
@@ -1903,9 +1981,8 @@ impl Studio {
                                 )
                             };
                             match prepared {
-                                Ok((effect, control, runtime)) => {
-                                    bus.latency_samples += daw_engine::live_plugin::LIVE_DELAY
-                                        + control.latency_samples() as usize;
+                                Ok((mut effect, _, runtime)) => {
+                                    bus.latency_samples += effect.declared_latency_samples();
                                     Self::register_live_insert(
                                         &mut self.live_plugin_runtimes,
                                         &mut self.live_clap_controls,
@@ -1924,9 +2001,15 @@ impl Studio {
                                         ));
                                     }
                                     eprintln!("Rusty skipped unavailable audio plug-in: {err}");
-                                    self.live_plugin_errors.insert(track.id, err);
+                                    self.plugin_manager
+                                        .record_activation_failure(&insert.bundle, &err);
+                                    self.live_plugin_errors
+                                        .insert((track.id, index), err.message);
                                 }
                             }
+                        }
+                        if let Some(chain) = &track.device_chain {
+                            bus.effects.reorder_effects(&chain.effects);
                         }
                         builder.add_node(bus);
                         routes.push((node_id, destination));
@@ -1980,10 +2063,13 @@ impl Studio {
                         &mut self.effect_params,
                         enable_live,
                         track.id,
-                        &track.effects,
+                        source_effects,
                         self.sample_rate,
                         rack_tempo,
                     );
+                    if let Some(chain) = &track.device_chain {
+                        node.effects.reorder_effects(&chain.effects);
+                    }
                     builder.add_node(node);
                     key_nodes.entry(track.id).or_default().push(monitor_id);
                     if post_fader_bus.is_none() {
@@ -2045,10 +2131,13 @@ impl Studio {
                             &mut self.effect_params,
                             enable_live,
                             track.id,
-                            &track.effects,
+                            source_effects,
                             self.sample_rate,
                             rack_tempo,
                         );
+                        if let Some(chain) = &track.device_chain {
+                            spec.effects.reorder_effects(&chain.effects);
+                        }
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
                         if post_fader_bus.is_none() {
@@ -2120,10 +2209,13 @@ impl Studio {
                         &mut self.effect_params,
                         enable_live,
                         track.id,
-                        &track.effects,
+                        source_effects,
                         self.sample_rate,
                         rack_tempo,
                     );
+                    if let Some(chain) = &track.device_chain {
+                        spec.effects.reorder_effects(&chain.effects);
+                    }
                     builder.add_node(spec);
                     key_nodes.entry(track.id).or_default().push(id);
                     if post_fader_bus.is_none() {
@@ -2279,6 +2371,7 @@ impl Studio {
             }
             builder.route(from, to, gain);
         }
+        key_nodes.extend(shared_effect_nodes);
         add_sidechain_routes(&mut builder, &self.project, &key_nodes);
         let mut graph = builder
             .build()
@@ -2372,10 +2465,21 @@ impl Studio {
                     if let (Some(on), Some(off)) = (frame(note.start), frame(note.end)) {
                         events.push((
                             on,
-                            EngineCommand::NoteOn {
-                                node,
-                                note: note.pitch,
-                                velocity: note.velocity,
+                            match clip
+                                .scale_override
+                                .filter(|_| !track.midi_effects.is_empty())
+                            {
+                                Some(scale) => EngineCommand::MidiFxNoteOn {
+                                    node,
+                                    note: note.pitch,
+                                    velocity: note.velocity,
+                                    scale,
+                                },
+                                None => EngineCommand::NoteOn {
+                                    node,
+                                    note: note.pitch,
+                                    velocity: note.velocity,
+                                },
                             },
                         ));
                         events.push((
@@ -2396,7 +2500,7 @@ impl Studio {
                 *frame,
                 match command {
                     EngineCommand::NoteOff { .. } => 0,
-                    EngineCommand::NoteOn { .. } => 2,
+                    EngineCommand::NoteOn { .. } | EngineCommand::MidiFxNoteOn { .. } => 2,
                     _ => 1,
                 },
             )
@@ -2634,6 +2738,49 @@ impl Studio {
     }
 
     fn volume_changed(&mut self, _track_id: u64) {
+        if self.volume_automation_ownership_changed() {
+            self.refresh_arrangement_schedule();
+        } else {
+            self.update_mixer_faders();
+            self.push_mixer_routes();
+        }
+        self.dirty = true;
+    }
+
+    fn volume_automation_ownership_changed(&self) -> bool {
+        self.playing
+            && self.playback_view == View::Arrangement
+            && self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.project.tracks.iter().any(|track| {
+                if !track.automation.iter().any(|lane| {
+                    lane.enabled
+                        && !lane.points.is_empty()
+                        && lane.target == AutomationTarget::Volume
+                }) {
+                    return false;
+                }
+                let nodes = Self::automation_nodes(track);
+                !nodes.is_empty()
+                    && self.project.track_audible(track)
+                        != self.schedule.curves().iter().any(|curve| {
+                            curve.param == AutomationParam::Gain && nodes.contains(&curve.node)
+                        })
+            })
+    }
+
+    fn update_mixer_faders(&mut self) {
+        if self.driver.is_some() {
+            let commands = self.mixer_fader_commands();
+            if let Some(driver) = self.driver.as_mut() {
+                for command in commands {
+                    let _ = driver.controller().immediate(command);
+                }
+            }
+        }
+    }
+
+    fn mixer_fader_commands(&self) -> Vec<EngineCommand> {
         let automation: HashMap<(u64, AutomationTarget), f32> = self
             .project
             .tracks
@@ -2647,56 +2794,60 @@ impl Studio {
                     })
             })
             .collect();
-        if let Some(driver) = self.driver.as_mut() {
-            for group in self
-                .project
-                .tracks
-                .iter()
-                .filter(|t| matches!(t.kind, TrackKind::Group | TrackKind::Return))
-            {
-                let audible = self.project.track_audible(group);
-                if let Ok(node) = Self::group_node(group.id) {
-                    // A playing automation lane owns the parameter it drives.
-                    let volume = automation
-                        .get(&(group.id, AutomationTarget::Volume))
-                        .copied()
-                        .unwrap_or(group.volume);
-                    let pan = automation
-                        .get(&(group.id, AutomationTarget::Pan))
-                        .copied()
-                        .unwrap_or(group.pan);
-                    let _ = driver.controller().immediate(EngineCommand::RampGain {
+        let preserve_automation = self.recorder.is_none() && self.midi_take.is_none();
+        let mut commands = Vec::new();
+        for group in self
+            .project
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.kind, TrackKind::Group | TrackKind::Return))
+        {
+            let audible = self.project.track_audible(group);
+            if let Ok(node) = Self::group_node(group.id) {
+                // A playing automation lane owns the parameter it drives.
+                let gain = automation
+                    .get(&(group.id, AutomationTarget::Volume))
+                    .copied();
+                let pan = automation.get(&(group.id, AutomationTarget::Pan)).copied();
+                if !audible || !preserve_automation || gain.is_none() {
+                    commands.push(EngineCommand::RampGain {
                         node,
-                        target_gain: if audible { volume } else { 0.0 },
+                        target_gain: if audible {
+                            gain.unwrap_or(group.volume)
+                        } else {
+                            0.0
+                        },
                         duration_frames: 128,
                     });
-                    let _ = driver
-                        .controller()
-                        .immediate(EngineCommand::SetPan { node, pan });
+                }
+                if !preserve_automation || pan.is_none() {
+                    commands.push(EngineCommand::SetPan {
+                        node,
+                        pan: pan.unwrap_or(group.pan),
+                    });
                 }
             }
-            for track in &self.project.tracks {
-                if matches!(track.kind, TrackKind::Group | TrackKind::Return) {
-                    continue;
-                }
-                let gain = if self.project.track_audible(track) {
-                    automation
-                        .get(&(track.id, AutomationTarget::Volume))
-                        .copied()
-                        .unwrap_or(track.volume)
-                } else {
-                    0.0
-                };
-                let pan = automation
-                    .get(&(track.id, AutomationTarget::Pan))
-                    .copied()
-                    .unwrap_or(track.pan);
-                let session = self.playback_view == View::Session;
-                let ids = Self::track_mix_nodes(track, session);
-                // An audio track's input monitor follows the fader while
-                // armed and ramps to silence when disarmed (no rebuild).
-                let monitor = (track.kind == TrackKind::Audio
-                    && (session || track.frozen.is_none()))
+        }
+        for track in &self.project.tracks {
+            if matches!(track.kind, TrackKind::Group | TrackKind::Return) {
+                continue;
+            }
+            let automated_gain = automation
+                .get(&(track.id, AutomationTarget::Volume))
+                .copied();
+            let automated_pan = automation.get(&(track.id, AutomationTarget::Pan)).copied();
+            let audible = self.project.track_audible(track);
+            let gain = if audible {
+                automated_gain.unwrap_or(track.volume)
+            } else {
+                0.0
+            };
+            let pan = automated_pan.unwrap_or(track.pan);
+            let session = self.playback_view == View::Session;
+            let ids = Self::track_mix_nodes(track, session);
+            // An audio track's input monitor follows the fader while
+            // armed and ramps to silence when disarmed (no rebuild).
+            let monitor = (track.kind == TrackKind::Audio && (session || track.frozen.is_none()))
                 .then(|| Self::monitor_node(track.id).ok())
                 .flatten()
                 .map(|node| {
@@ -2715,23 +2866,28 @@ impl Studio {
                     };
                     (node, monitor_gain, monitor_pan)
                 });
-                for (node, target_gain, pan) in
-                    ids.into_iter().map(|node| (node, gain, pan)).chain(monitor)
-                {
-                    let _ = driver.controller().immediate(EngineCommand::RampGain {
+            for node in ids {
+                if !audible || !preserve_automation || automated_gain.is_none() {
+                    commands.push(EngineCommand::RampGain {
                         node,
-                        target_gain,
+                        target_gain: gain,
                         duration_frames: 128,
                     });
-                    let _ = driver
-                        .controller()
-                        .immediate(EngineCommand::SetPan { node, pan });
+                }
+                if !preserve_automation || automated_pan.is_none() {
+                    commands.push(EngineCommand::SetPan { node, pan });
                 }
             }
+            if let Some((node, target_gain, pan)) = monitor {
+                commands.push(EngineCommand::RampGain {
+                    node,
+                    target_gain,
+                    duration_frames: 128,
+                });
+                commands.push(EngineCommand::SetPan { node, pan });
+            }
         }
-        // Master fader, send levels and solo routing follow live too.
-        self.push_mixer_routes();
-        self.dirty = true;
+        commands
     }
 
     /// Ask each running isolated worker for its opaque native state and store
@@ -2743,22 +2899,23 @@ impl Studio {
     /// a failed swap) — schedule one rebuild so the insert respawns instead
     /// of staying dry until the next edit.
     fn verify_live_adoptions(&mut self) {
+        self.report_plugin_worker_failures();
         let pending = std::mem::take(&mut self.pending_live_adoptions);
-        let mut lost: Vec<(u64, u64)> = Vec::new();
+        let mut lost = Vec::new();
         for key in pending {
             match self.live_plugin_runtimes.get(&key) {
                 Some(runtime) if !runtime.bridge.is_finished() => {}
-                Some(runtime) => lost.push((key, runtime.track)),
+                Some(runtime) => lost.push((key, runtime.track, runtime.slot)),
                 None => {}
             }
         }
         if lost.is_empty() {
             return;
         }
-        for (key, track) in &lost {
-            self.live_plugin_runtimes.remove(key);
+        for &(key, track, slot) in &lost {
+            self.live_plugin_runtimes.remove(&key);
             self.live_plugin_errors
-                .entry(*track)
+                .entry((track, slot))
                 .or_insert_with(|| "Lost the running plug-in worker during the edit".into());
         }
         self.fx_rebuild_pending = true;
@@ -2799,20 +2956,27 @@ impl Studio {
         instrument: bool,
         rate: u32,
         adopt: bool,
-    ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
+    ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>
+    {
         let key = live_adoption_key(insert, track, index, node_id, rate);
         if adopt
             && let Some(runtime) = previous.remove(&key)
             && !runtime.bridge.is_finished()
         {
             let control = runtime.control.clone();
-            return Ok((live_adoption_placeholder(key), control, runtime));
+            return Ok((
+                live_adoption_placeholder(
+                    key,
+                    insert.uid,
+                    control.latency_samples(),
+                    runtime.bridge_delay_blocks,
+                ),
+                control,
+                runtime,
+            ));
         }
-        let (mut effect, control, mut runtime) = if instrument {
-            prepare_live_instrument(insert, rate)
-        } else {
-            prepare_live_clap(insert, rate)
-        }?;
+        let (mut effect, control, mut runtime) =
+            prepare_live_plugin_with_transport(insert, rate, instrument, false, false)?;
         effect.set_runtime_key(key);
         runtime.adoption_key = key;
         Ok((effect, control, runtime))
@@ -3031,6 +3195,7 @@ impl Studio {
             }
         }
         self.plugin_editors.clear();
+        self.last_plugin_touch.clear();
         self.stop_playback();
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;
@@ -3045,6 +3210,9 @@ impl Studio {
         self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
+        self.plugin_windows.pending_insert = None;
+        self.plugin_windows.class_choice = None;
+        self.plugin_manager.inspect_only = true;
         self.session_input_channels.clear();
         self.hardware_outputs = HardwareOutputRouting::default();
         self.folded_arrangement_groups.clear();
@@ -3534,6 +3702,7 @@ impl eframe::App for Studio {
         self.factory_credits_window(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
+        self.update_plugin_manager(ctx);
         self.poll_arrangement_export();
         self.arrangement_export_window(ctx);
         self.poll_track_print();
@@ -3689,6 +3858,7 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
 
+        self.poll_native_plugin_edits();
         self.sync_plugin_editors();
         self.begin_hover_help(ctx);
         self.studio_transport(ctx);
@@ -3755,6 +3925,7 @@ impl eframe::App for Studio {
             }
         }
         self.plugin_windows_ui(ctx);
+        self.plugin_manager_window(ctx);
         self.settings_window(ctx);
         if !self.show_devices
             && let Some(note) = self.keyboard_mouse_note.take()
@@ -3886,6 +4057,7 @@ include!("studio_devices.rs");
 include!("studio_beat_fx.rs");
 include!("studio_audio_editor.rs");
 include!("studio_plugin_discovery.rs");
+include!("studio_plugin_manager.rs");
 include!("studio_plugin_render.rs");
 include!("studio_live_plugins.rs");
 include!("studio_export.rs");

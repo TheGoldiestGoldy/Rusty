@@ -32,6 +32,43 @@ impl Studio {
         (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
     }
 
+    /// Poll the mapped worker for each insert. Session lane workers may be
+    /// separate instances and must not overwrite the monitor insert's state.
+    fn poll_native_plugin_edits(&mut self) {
+        let mut touches = Vec::new();
+        for (&(track, index), key) in &self.live_clap_controls {
+            let Some(runtime) = self.live_plugin_runtimes.get(key) else { continue; };
+            self.dirty |= runtime.control.take_dirty_notice();
+            if let Some((sequence, id)) = runtime.control.take_touched_notice() {
+                touches.push((sequence, track, index, id));
+            }
+        }
+        for (sequence, track, index, id) in touches {
+            self.record_plugin_touch(track, index, sequence, id);
+        }
+    }
+
+    fn record_plugin_touch(&mut self, track: u64, index: usize, sequence: u64, id: u32) {
+        self.dirty |= self.project.ensure_insert_uids();
+        if let Some(insert) = self.project.track_mut(track)
+            .and_then(|track| track.live_inserts.get_mut(index))
+        {
+            if let Some(&(previous, uid, _)) = self.last_plugin_touch.get(&track)
+                && sequence <= previous
+            {
+                if uid == insert.uid {
+                    return;
+                }
+            } else {
+                self.last_plugin_touch.insert(track, (sequence, insert.uid, id));
+            }
+            if insert.last_touched != Some(id) {
+                insert.last_touched = Some(id);
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Keep values that moved in running workers before they are replaced.
     fn capture_moved_plugin_states(&mut self) {
         let mut moved: Vec<u64> = self
@@ -185,15 +222,7 @@ impl Studio {
                 return;
             }
         };
-        if let Some(insert) = self
-            .project
-            .track_mut(track_id)
-            .and_then(|track| track.live_inserts.get_mut(index))
-            && insert.last_touched != Some(id)
-        {
-            insert.last_touched = Some(id);
-            self.dirty = true;
-        }
+        self.record_plugin_touch(track_id, index, LivePluginControl::next_touch_sequence(), id);
         if matches!(gesture, ParamGesture::Commit(..) | ParamGesture::End(_)) {
             // One gesture, one undo step: the moved value lands in the state
             // blob once, when the hand lets go.
@@ -320,11 +349,15 @@ impl Studio {
             .iter()
             .find(|track| track.id == track_id)
             .and_then(|track| {
-                track
-                    .live_inserts
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, insert)| insert.last_touched.map(|id| (index, id)))
+                if let Some(&(_, uid, id)) = self.last_plugin_touch.get(&track_id)
+                    && let Some(index) = track.live_inserts.iter().position(|insert| insert.uid == uid)
+                {
+                    return Some((index, id));
+                }
+                let mut saved = track.live_inserts.iter().enumerate()
+                    .filter_map(|(index, insert)| insert.last_touched.map(|id| (index, id)));
+                let first = saved.next()?;
+                saved.next().is_none().then_some(first)
             });
         match touched {
             Some((index, param_id)) => self.show_plugin_automation(track_id, index, param_id),
@@ -545,10 +578,11 @@ mod plugin_param_tests {
                     echoed_at = Some(frame);
                 }
             });
+            let delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
             drop(runtime);
-            // The UI value lands at a block start and is heard 512 frames later.
+            // The UI value lands at a block start plus the selected bridge delay.
             let block_start = set_at.div_ceil(LIVE_BLOCK) * LIVE_BLOCK;
-            let heard = block_start + daw_engine::live_plugin::LIVE_DELAY;
+            let heard = block_start + delay;
             assert_eq!(out[heard - 1], 0.0);
             assert!(out[heard..].iter().all(|s| (*s - 0.5).abs() < 1e-6));
             // The plug-in's own change (Follower) is back in Rusty's table
@@ -568,7 +602,8 @@ mod plugin_param_tests {
             // The live entry already selected the shared worker. Allow bounded
             // waiting during this synthetic render to remove scheduler jitter.
             effect.enable_offline_wait();
-            let delay = daw_engine::live_plugin::LIVE_DELAY;
+            let delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
+            assert_eq!(delay, 256, "normal shared playback selects the measured padding");
             let out = render(effect, delay + 4 * LIVE_BLOCK, |frame, _| {
                 if frame == 0 {
                     assert!(control.set_param(7, 0.75));
@@ -586,9 +621,7 @@ mod plugin_param_tests {
     /// compiled graph into a live engine, so the running effect is adopted
     /// the way playback does it. The child's process id is the proof — a
     /// respawn gets a new one.
-    #[test]
-    fn twenty_structural_edits_keep_the_running_worker_and_its_pid() {
-        with_fixture(|clap| {
+    fn assert_twenty_edits_retain_worker(insert: ClapLiveInsert) {
             let mut studio = Studio::with_sample_rate(48_000);
             studio.view = View::Arrangement;
             studio.project = Project::new("worker adoption", Tempo::default());
@@ -597,7 +630,7 @@ mod plugin_param_tests {
                 .project
                 .tracks
                 .push(Track::new(1, "Limited", TrackKind::Audio));
-            studio.project.tracks[0].live_inserts = vec![fixture_insert(clap)];
+            studio.project.tracks[0].live_inserts = vec![insert];
             let first = studio
                 .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
                 .unwrap();
@@ -617,6 +650,8 @@ mod plugin_param_tests {
             controller.immediate(EngineCommand::Play).unwrap();
             let first_pid = pid(&studio);
             assert_ne!(first_pid, 0, "the worker reported its child process");
+            let maps = fs::read_to_string(format!("/proc/{first_pid}/maps")).unwrap();
+            assert!(maps.contains("memfd:rusty-live-shm"), "normal entry must select shared memory");
             let mut revision = 0_u64;
             for edit in 0..20 {
                 match edit % 3 {
@@ -653,7 +688,24 @@ mod plugin_param_tests {
                     first_pid,
                     "structural edit {edit} respawned the worker"
                 );
+                // SAFETY: signal zero only checks the child created by this test.
+                assert_eq!(unsafe { libc::kill(first_pid as i32, 0) }, 0);
+                eprintln!("edit {edit}: shared worker PID {first_pid} retained");
             }
+    }
+
+    #[test]
+    fn twenty_structural_edits_keep_the_running_worker_and_its_pid() {
+        with_fixture(|clap| assert_twenty_edits_retain_worker(fixture_insert(clap)));
+    }
+
+    #[test]
+    #[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
+    fn vst3_twenty_structural_edits_retain_the_real_pid() {
+        with_fixture(|_| {
+            let mut insert = fixture_insert(PathBuf::from(std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle")));
+            insert.class_id.clear();
+            assert_twenty_edits_retain_worker(insert);
         });
     }
 
@@ -853,6 +905,33 @@ mod plugin_automation_tests {
             studio.add_last_touched_automation(other);
             assert!(studio.status.contains("Move a plug-in parameter"));
         }
+    }
+
+    #[test]
+    fn track_automation_targets_the_latest_touch_after_reordering_inserts() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track_id = studio.project.tracks[0].id;
+        studio.project.track_mut(track_id).unwrap().live_inserts.extend([
+            fixture_insert(PathBuf::from("/nowhere/first.clap")),
+            fixture_insert(PathBuf::from("/nowhere/second.clap")),
+        ]);
+        studio.record_plugin_touch(track_id, 1, 2, 13);
+        studio.record_plugin_touch(track_id, 0, 1, 7);
+        let latest_uid = studio.project.track_mut(track_id).unwrap().live_inserts[1].uid;
+        let target = AutomationTarget::PluginParam { insert_uid: latest_uid, param_id: 13 };
+        studio.add_last_touched_automation(track_id);
+        {
+            let track = studio.project.track_mut(track_id).unwrap();
+            assert_eq!(track.automation.len(), 1);
+            assert_eq!(track.automation[0].target, target);
+            track.automation.clear();
+            track.live_inserts.swap(0, 1);
+        }
+
+        studio.add_last_touched_automation(track_id);
+        let track = studio.project.track_mut(track_id).unwrap();
+        assert_eq!(track.automation.len(), 1);
+        assert_eq!(track.automation[0].target, target);
     }
 
     #[test]

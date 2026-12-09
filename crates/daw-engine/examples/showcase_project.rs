@@ -217,6 +217,7 @@ fn lane(target: AutomationTarget, points: &[(f64, f32)]) -> AutomationLane {
         .map(|&(bar, value)| AutomationPoint {
             time: t(bar * BAR),
             value,
+            segment: Default::default(),
         })
         .collect();
     lane

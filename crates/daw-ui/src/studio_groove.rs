@@ -336,7 +336,7 @@ mod groove_ui_tests {
         studio.project.groove.swing_percent = 62.0;
         let schedule = studio.compiled_arrangement_schedule();
         let ons: Vec<u64> = schedule.events().iter().filter_map(|(frame, command)|
-            matches!(command, EngineCommand::NoteOn { .. }).then_some(*frame)).collect();
+            matches!(command.engine_command(), Some(EngineCommand::NoteOn { .. })).then_some(*frame)).collect();
         assert_eq!(ons, note_on_frames(&studio.compiled_midi_events()));
     }
 
@@ -500,9 +500,9 @@ mod groove_ui_tests {
         };
         for _lap in 0..3 {
             sequencer.release_all(&mut apply);
-            sequencer.chase(0, &mut apply);
+            sequencer.chase(0, |action| apply(action.engine_command().unwrap()));
             for frame in 0..bar {
-                sequencer.dispatch_until(frame, &mut apply);
+                sequencer.dispatch_until(frame, |action| apply(action.engine_command().unwrap()));
             }
         }
         assert_eq!(ons, 48, "16 hats in each of three laps");

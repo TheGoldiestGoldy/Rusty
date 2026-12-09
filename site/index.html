@@ -37,8 +37,8 @@
     <div class="lcd"><span class="lcd-label">LICENCE</span><span class="lcd-value">GPL-3.0+</span></div>
     <div class="lcd"><span class="lcd-label">PRICE</span><span class="lcd-value ember">0.00</span></div>
   </div>
-  <h1>A DAW that feels<br>like an instrument.</h1>
-  <p class="lede">Rusty is a native music workstation for Linux, written in Rust. Black glass, one ember accent, and every control within reach. It is free for life, open source, and built in public.</p>
+  <h1>A music workstation<br>for Linux.</h1>
+  <p class="lede">Record, arrange, sequence and mix on Linux. Rusty is a free, open-source DAW written in Rust. It is still in development.</p>
   <div class="cta">
     <a class="btn ember" href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">BUILD IT</a>
     <a class="btn" href="#play">PLAY THE DRUMS ↓</a>
@@ -51,13 +51,10 @@
   </figure>
 </section>
 
-<!-- STATS -->
-<section class="stats" aria-label="Project numbers">
-  <div><b>14</b><span>DAYS SINCE THE FIRST LINE</span></div>
-  <div><b>47K</b><span>LINES OF RUST</span></div>
-  <div><b>354</b><span>TESTS PASSING</span></div>
-  <div><b>4+5</b><span>BUILT-IN INSTRUMENTS + DRUM KITS</span></div>
-  <div><b>0</b><span>SUBSCRIPTIONS, EVER</span></div>
+<!-- DEVELOPMENT NOTE -->
+<section class="release-note" aria-label="Development status">
+  <p><strong>Development preview</strong> · Linux · Free and open source</p>
+  <a href="#story">Read the latest development notes</a>
 </section>
 
 <!-- TOUR -->
@@ -97,7 +94,17 @@
           <label class="knob-label">SWING <input type="range" id="swing" min="50" max="75" value="54"><output id="swingOut">54%</output></label>
           <label class="knob-label">TEMPO <input type="range" id="bpm" min="70" max="160" value="112"></label>
         </div>
-        <div class="seq" id="seq"></div>
+        <div class="seq-guide">
+          <span>16-step pattern · swipe sideways to see every step</span>
+          <div class="seq-scroll-keys">
+            <button type="button" class="key small" id="seqFollow" aria-pressed="false" aria-label="Follow the playhead">FOLLOW</button>
+            <button type="button" class="key small" id="seqLeft" aria-label="Scroll to earlier steps">←</button>
+            <button type="button" class="key small" id="seqRight" aria-label="Scroll to later steps">→</button>
+          </div>
+        </div>
+        <div class="seq-scroll" id="seqScroll" tabindex="0" role="region" aria-label="Scrollable horizontal drum timeline">
+          <div class="seq" id="seq" aria-label="16-step drum sequencer"></div>
+        </div>
       </div>
     </div>
     <p class="device-foot">Keys <kbd>1</kbd>–<kbd>4</kbd>, <kbd>Q</kbd>–<kbd>R</kbd>, <kbd>A</kbd>–<kbd>F</kbd>, <kbd>Z</kbd>–<kbd>V</kbd> hit the pads. In Rusty the same rack takes your own samples per pad, with tune, decay, pan and choke groups.</p>
@@ -140,11 +147,11 @@
 
 <!-- THINKING -->
 <section class="thinking">
-  <h2><span class="idx">04</span> WHAT WE'RE PROUD OF</h2>
+  <h2><span class="idx">04</span> DESIGN NOTES</h2>
   <div class="ideas">
     <article>
       <span class="code">BLACK GLASS</span>
-      <h3>One colour means "this matters"</h3>
+      <h3>An interface for making music</h3>
       <p>The screen is true OLED black. Ember orange appears only where something is live: the playhead, a selected clip, a lit key. Your eye goes where the music is.</p>
     </article>
     <article>
@@ -154,22 +161,22 @@
     </article>
     <article>
       <span class="code">REAL METERS</span>
-      <h3>Nothing on screen is decoration</h3>
+      <h3>Meters driven by audio</h3>
       <p>Track meters, the output scope and the compressor needle read real peaks from the audio engine. If it moves, sound is moving.</p>
     </article>
     <article>
       <span class="code">SAFE AUDIO</span>
-      <h3>A realtime thread that never waits</h3>
-      <p>The audio callback talks to the app only through bounded lock-free queues, and allocation-guard tests cover 26 render paths. Each plug-in runs in its own process: if one crashes, its insert goes dry and the song keeps playing.</p>
+      <h3>Real-time audio design</h3>
+      <p>The audio callback talks to the app only through bounded lock-free queues, and allocation-guard tests cover 48 cases at the 7 December checkpoint. Each plug-in runs in its own process: if one crashes, its insert goes dry and the song keeps playing.</p>
     </article>
     <article>
       <span class="code">BATTERIES IN</span>
-      <h3>Sound on first launch</h3>
+      <h3>Built-in instruments</h3>
       <p>Pianos, synths and five drum kits are built in. No sample packs to hunt for, no licence keys, no account.</p>
     </article>
     <article>
       <span class="code">IN THE OPEN</span>
-      <h3>We publish the failures too</h3>
+      <h3>Development in public</h3>
       <p>Every feature lands with tests and a dated report, and our release gates are public, including the ones still failing. You can check every claim on this page in the repository.</p>
     </article>
   </div>
@@ -177,7 +184,7 @@
 
 <!-- STORY -->
 <section id="story" class="story">
-  <h2><span class="idx">05</span> TWO WEEKS OF PROGRESS</h2>
+  <h2><span class="idx">05</span> DEVELOPMENT PROGRESS</h2>
   <ol class="timeline">
     <li><time>16 NOV</time><div><h3>First sound</h3><p>Musical time model and a native audio engine with realtime allocation guards.</p></div></li>
     <li><time>17 NOV</time><div><h3>A real interface</h3><p>Arrangement, piano roll, Library, Session grid, group routing and a mixer.</p></div></li>
@@ -185,7 +192,11 @@
     <li><time>20 NOV</time><div><h3>Plug-ins, safely</h3><p>CLAP and VST3 effects and instruments in an isolated worker process.</p></div></li>
     <li><time>21 NOV</time><div><h3>First integrated build</h3><p>Saved Session scenes, batch editing and SoundFonts. 154 tests passed; a ten-minute recording ran with zero dropped input.</p></div></li>
     <li><time>22 NOV</time><div><h3>Listening to the musician</h3><p>A real mic session found takes that were too quiet and feedback that was too weak. Input meters, channel choice and click-to-seek followed.</p></div></li>
-    <li class="now"><time>29 NOV</time><div><h3>Ember/Grid</h3><p>A full redesign: OLED black, segmented readouts, live meters. Then loop and automation, a compressor with sidechain, four built-in instruments, the drum rack and sampler, swing, MIDI controller lanes, a velocity editor and hover help.</p></div></li>
+    <li><time>29 NOV</time><div><h3>Ember/Grid</h3><p>A full redesign: OLED black, segmented readouts, live meters. Then loop and automation, a compressor with sidechain, four built-in instruments, the drum rack and sampler, swing, MIDI controller lanes, a velocity editor and hover help.</p></div></li>
+    <li><time>1 DEC</time><div><h3>Engine 2.0</h3><p>Block-based multi-core rendering, exact-frame Arrangement sequencing, live graph edits and shared offline rendering.</p></div></li>
+    <li><time>5–6 DEC</time><div><h3>Long sessions and direct audio</h3><p>Direct ALSA and standalone JACK recording, disk-backed Arrangement and Session clips, cached waveforms and bounded offline reads.</p></div></li>
+    <li><time>7 DEC</time><div><h3>Recording, routing and plug-ins</h3><p>Input latency calibration, interrupted take recovery, physical channel routing, bounce/freeze/stems and the isolated VST3 editor split merged. Hardware listening and dynamic latency qualification remain.</p></div></li>
+    <li class="now"><time>8–9 DEC</time><div><h3>Plug-in timing and reliability</h3><p>Dynamic latency compensation, VST3 shared-memory audio and reduced live bridge padding merged (#94–96). Separate 16-worker, ten-minute tests at 48 kHz / 256 frames reported zero plug-in misses, with render overruns. Physical listening remains open. Press kit linked (#97).</p></div></li>
   </ol>
 </section>
 
@@ -194,11 +205,14 @@
   <h2><span class="idx">06</span> WHERE IT STANDS</h2>
   <p class="section-lede">Rusty is a development preview. Here is what it can't do yet, so nobody is surprised.</p>
   <ul class="limits" id="limits">
-    <li>Small sessions only: playback handles up to 48 clips and 48 tracks, and the audio graph up to 128 nodes. Engine 2.0 is planned to lift that.</li>
-    <li>Plug-ins process audio and save their state, but editor windows, parameter control and plug-in automation aren't there yet.</li>
-    <li>WAV export ignores automation, and projects with live plug-ins need their tracks printed first.</li>
+    <li>Arrangement supports 128 tracks and 4,096 clips; Session supports 1,024 scenes and 8,192 slots. Long audio now streams from disk; sustained physical-device qualification remains.</li>
+    <li>CLAP/VST3 editor and parameter infrastructure is merged for tested combinations. Dynamic delay compensation and VST3 shared-memory audio are merged; physical listening and low-buffer qualification remain open.</li>
+    <li>Arrangement bounce, freeze, stems, WAV, FLAC and optional system LAME MP3 export are merged; freeze is Arrangement-only and some external sidechain and post-fader combinations are restricted.</li>
     <li>Linux only for now. Beta 1 is still waiting on hardware listening tests.</li>
   </ul>
+  <h3 style="margin-top:24px">Coming next</h3>
+  <p class="section-lede">Physical loopback, click-free tracking, bridge latency and plug-in reliability first. Then complete native automation (draft PR #98), tempo/meter maps, clip warping and comping, device racks, sampler, instruments and effects, Session workflows, accessibility and Linux packaging. No release date is promised.</p>
+  <p><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">Roadmap</a> · <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-07-vst3-live-host-split.md">7 December verification</a> · <a href="manual/">Architecture manual</a></p>
 </section>
 
 <!-- FREE -->
@@ -206,9 +220,9 @@
   <h2><span class="idx">07</span> FREE FOR LIFE</h2>
   <div class="free-grid">
     <div>
-      <h3>No price. No tiers. No subscription.</h3>
+      <h3>Free and open source.</h3>
       <p>Rusty will stay free for everyone, for good. The licence (GPL-3.0-or-later) guarantees the code stays open: anyone can read it, change it and share it, and nobody can lock it away.</p>
-      <p>The plan is simple. Build the DAW we always wanted, in the open, and let the people who use it decide whether to support it. Donations pay for development time, test hardware and, one day, a team. Contributions of code, sounds, testing and feedback matter just as much.</p>
+      <p>Development is open to contributions from musicians and developers. Donations pay for development time, test hardware and, one day, a team. Contributions of code, sounds, testing and feedback matter just as much.</p>
     </div>
     <div class="support">
       <a class="btn ember" href="#" data-donate="primary">SUPPORT RUSTY</a>
@@ -223,8 +237,9 @@
 
 <footer>
   <span class="wordmark small">RUSTY<span>.</span></span>
+  <a href="https://github.com/TheGoldiestGoldy/Rusty#press-kit">Press kit</a>
   <span>GPL-3.0-or-later · Made on Linux, in Rust</span>
-  <span>Fonts: Archivo and IBM Plex Mono (SIL OFL)</span>
+  <span>Display and control fonts: Archivo and IBM Plex Mono (SIL OFL)</span>
 </footer>
 
 <script src="tour.js"></script>

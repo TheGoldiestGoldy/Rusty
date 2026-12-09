@@ -129,9 +129,10 @@ fn default_metronome_volume() -> f32 {
 
 impl Project {
     pub fn new(name: impl Into<String>, initial_tempo: Tempo) -> Self {
+        let name = name.into();
         Self {
             schema_version: crate::migrate::CURRENT_SCHEMA_VERSION,
-            name: name.into(),
+            name,
             tempo_map: TempoMap::new(initial_tempo),
             time_signature: TimeSignature::default(),
             meter_changes: Vec::new(),
@@ -148,6 +149,13 @@ impl Project {
         }
     }
 
+    /// Stable seed shared by MIDI randomizers in playback and export.
+    /// It is derived from the project identity rather than persisted, keeping
+    /// old project JSON byte-compatible when no MIDI FX are present.
+    pub fn midi_fx_seed(&self) -> u64 {
+        midi_fx_seed_for_name(&self.name)
+    }
+
     pub fn track_mut(&mut self, id: u64) -> Option<&mut Track> {
         self.tracks.iter_mut().find(|track| track.id == id)
     }
@@ -158,9 +166,25 @@ impl Project {
         let mut changed = false;
         for track in &mut self.tracks {
             let mut seen = std::collections::HashSet::new();
+            let mut ambiguous = std::collections::HashSet::new();
+            let mut reserved = std::collections::HashSet::new();
+            if let Some(order) = &track.device_chain {
+                for insert in &track.live_inserts {
+                    if !reserved.insert(insert.uid) {
+                        ambiguous.insert(insert.uid);
+                    }
+                }
+                reserved.extend(order.instrument);
+                reserved.extend(order.effects.iter().filter_map(|effect| match effect {
+                    TrackEffectRef::Plugin(uid) => Some(*uid),
+                    TrackEffectRef::Builtin(_) => None,
+                }));
+            }
             for insert in &mut track.live_inserts {
-                while insert.uid == 0 || !seen.insert(insert.uid) {
-                    insert.uid = fresh_effect_uid();
+                if insert.uid == 0 || ambiguous.contains(&insert.uid) || !seen.insert(insert.uid) {
+                    insert.uid = std::iter::repeat_with(fresh_effect_uid)
+                        .find(|uid| !reserved.contains(uid) && seen.insert(*uid))
+                        .unwrap();
                     changed = true;
                 }
             }
@@ -190,6 +214,7 @@ impl Project {
                     .effects
                     .iter_mut()
                     .map(|effect| &mut effect.uid)
+                    .chain(track.midi_effects.iter_mut().map(|effect| &mut effect.uid))
                     .chain(
                         track
                             .instrument
@@ -222,6 +247,16 @@ impl Project {
                     .chain(&self.master.automation)
                     .filter_map(|lane| lane.target.device_uid()),
             )
+            .chain(
+                self.tracks
+                    .iter()
+                    .filter_map(|track| track.device_chain.as_ref())
+                    .flat_map(|chain| &chain.effects)
+                    .filter_map(|entry| match entry {
+                        TrackEffectRef::Builtin(uid) => Some(*uid),
+                        TrackEffectRef::Plugin(_) => None,
+                    }),
+            )
             .collect()
     }
 
@@ -246,12 +281,18 @@ impl Project {
                 .filter_map(|lane| lane.target.device_uid()),
         );
         let mut remap = std::collections::HashMap::new();
-        for uid in copy.effects.iter_mut().map(|effect| &mut effect.uid).chain(
-            copy.instrument
-                .iter_mut()
-                .filter(|instrument| instrument.native_device().is_some())
-                .map(|instrument| &mut instrument.uid),
-        ) {
+        for uid in copy
+            .effects
+            .iter_mut()
+            .map(|effect| &mut effect.uid)
+            .chain(copy.midi_effects.iter_mut().map(|effect| &mut effect.uid))
+            .chain(
+                copy.instrument
+                    .iter_mut()
+                    .filter(|instrument| instrument.native_device().is_some())
+                    .map(|instrument| &mut instrument.uid),
+            )
+        {
             let fresh = std::iter::repeat_with(fresh_effect_uid)
                 .find(|candidate| reserved.insert(*candidate))
                 .unwrap();
@@ -260,6 +301,19 @@ impl Project {
                 .and_modify(|mapped| *mapped = None)
                 .or_insert(Some(fresh));
             *uid = fresh;
+        }
+        if let Some(order) = &mut copy.device_chain {
+            order.effects.retain_mut(|entry| match entry {
+                TrackEffectRef::Builtin(uid) => {
+                    if let Some(Some(fresh)) = remap.get(uid) {
+                        *uid = *fresh;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                TrackEffectRef::Plugin(_) => true,
+            });
         }
         for lane in &mut copy.automation {
             if let AutomationTarget::DeviceParam { device_uid, .. } = &mut lane.target
@@ -605,6 +659,10 @@ pub struct Track {
     /// as a transparent empty rack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<BuiltinEffect>,
+    /// MIDI processors, in signal order before the instrument. Old projects
+    /// deserialize as an empty chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_effects: Vec<MidiEffect>,
     /// Persisted capture source for this Audio track. `None` asks the app to
     /// choose the preferred physical input when a take starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -619,8 +677,9 @@ pub struct Track {
     pub input_tap: Option<AudioInputTap>,
     /// Isolated CLAP/VST3 inserts, in signal order. Bundle/class and optional
     /// opaque native state survive save/reopen, subject to plugin format
-    /// support. On a MIDI track the first insert is the instrument and any
-    /// others are effects after it. Projects written before maturity 3 stored
+    /// support. When `device_chain` is absent, the first insert on a MIDI
+    /// track is its instrument and the remaining inserts are effects.
+    /// Projects written before maturity 3 stored
     /// one optional insert under `live_clap`; it loads as a one-item list.
     #[serde(
         default,
@@ -630,6 +689,10 @@ pub struct Track {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub live_inserts: Vec<ClapLiveInsert>,
+    /// Explicit instrument identity and mixed effect order. Absent for
+    /// pre-v7 chains and for edits that can preserve their implicit order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<TrackDeviceChain>,
     /// Built-in instrument rack assignment for MIDI tracks (SoundFont preset).
     /// `None` keeps the legacy built-in sine synth. Old projects deserialize as
     /// `None`.
@@ -698,12 +761,16 @@ pub struct TrackSend {
 
 impl Track {
     fn native_device_uids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.effects.iter().map(|effect| effect.uid).chain(
-            self.instrument
-                .iter()
-                .filter(|instrument| instrument.native_device().is_some())
-                .map(|instrument| instrument.uid),
-        )
+        self.effects
+            .iter()
+            .map(|effect| effect.uid)
+            .chain(self.midi_effects.iter().map(|effect| effect.uid))
+            .chain(
+                self.instrument
+                    .iter()
+                    .filter(|instrument| instrument.native_device().is_some())
+                    .map(|instrument| instrument.uid),
+            )
     }
 }
 
@@ -799,14 +866,72 @@ impl AutomationTarget {
     }
 }
 
+/// Signed curvature in [-1, 1]. Zero gives a straight line.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f32", into = "f32")]
+pub struct AutomationBend(f32);
+
+impl TryFrom<f32> for AutomationBend {
+    type Error = &'static str;
+
+    fn try_from(bend: f32) -> Result<Self, Self::Error> {
+        if (-1.0..=1.0).contains(&bend) {
+            Ok(Self(bend))
+        } else {
+            Err("automation bend must be finite and between -1 and 1")
+        }
+    }
+}
+
+impl From<AutomationBend> for f32 {
+    fn from(bend: AutomationBend) -> Self {
+        bend.0
+    }
+}
+
+/// Shape from this point to the following point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationSegment {
+    #[default]
+    Linear,
+    Hold,
+    Curve {
+        bend: AutomationBend,
+    },
+}
+
+impl AutomationSegment {
+    fn is_linear(&self) -> bool {
+        *self == Self::Linear
+    }
+
+    /// Interpolate between two points at progress in [0, 1]. Positive bends
+    /// move earlier in the segment and negative bends move later.
+    pub fn interpolate(self, left: f32, right: f32, progress: f32) -> f32 {
+        match self {
+            Self::Linear => left + (right - left) * progress,
+            Self::Curve { bend } if bend.0 == 0.0 => left + (right - left) * progress,
+            Self::Hold if progress < 1.0 => left,
+            Self::Curve { bend } if progress < 1.0 => {
+                let shaped = progress + bend.0 * progress * (1.0 - progress);
+                left + (right - left) * shaped
+            }
+            _ => right,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutomationPoint {
     pub time: MusicalTime,
     pub value: f32,
+    #[serde(default, skip_serializing_if = "AutomationSegment::is_linear")]
+    pub segment: AutomationSegment,
 }
 
-/// Breakpoint envelope with straight segments between points. Before the
-/// first point the first value holds, after the last point the last holds.
+/// Breakpoint envelope. Before the first point the first value holds, and
+/// after the last point the last value holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutomationLane {
     pub target: AutomationTarget,
@@ -838,7 +963,14 @@ impl AutomationLane {
                 index
             }
             Err(index) => {
-                self.points.insert(index, AutomationPoint { time, value });
+                self.points.insert(
+                    index,
+                    AutomationPoint {
+                        time,
+                        value,
+                        segment: AutomationSegment::Linear,
+                    },
+                );
                 index
             }
         }
@@ -861,7 +993,12 @@ impl AutomationLane {
             if t <= b.time.ticks() {
                 let span = (b.time.ticks() - a.time.ticks()).max(1) as f32;
                 let f = (t - a.time.ticks()) as f32 / span;
-                return Some(a.value + (b.value - a.value) * f);
+                // A Hold jumps on the right point, even when f32 rounding
+                // would round an earlier tick's progress up to one.
+                if a.segment == AutomationSegment::Hold && t < b.time.ticks() {
+                    return Some(a.value);
+                }
+                return Some(a.segment.interpolate(a.value, b.value, f));
             }
         }
         self.points.last().map(|p| p.value)
@@ -957,15 +1094,158 @@ where
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackDeviceChain {
+    /// A native or SoundFont instrument lives in `Track::instrument`, not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<TrackEffectRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackEffectRef {
+    Builtin(u64),
+    Plugin(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrackEffectSlot {
+    Builtin(usize),
+    Plugin(usize),
+}
+
+impl TrackDeviceChain {
+    pub fn insert_effect(&mut self, effect: TrackEffectRef, before: Option<TrackEffectRef>) {
+        let at = before
+            .and_then(|before| self.effects.iter().position(|entry| *entry == before))
+            .unwrap_or(self.effects.len());
+        self.effects.insert(at, effect);
+    }
+}
+
 impl Track {
-    /// The first live insert: the instrument of a MIDI track, otherwise the
-    /// first plug-in effect.
+    /// Optional external instrument, selected by explicit identity for v7
+    /// chains and by slot zero only for legacy MIDI chains.
+    pub fn live_instrument_index(&self) -> Option<usize> {
+        if self.kind != TrackKind::Midi {
+            return None;
+        }
+        let Some(chain) = &self.device_chain else {
+            return (!self.live_inserts.is_empty()).then_some(0);
+        };
+        let uid = chain.instrument.filter(|uid| *uid != 0)?;
+        if chain.effects.contains(&TrackEffectRef::Plugin(uid)) {
+            return None;
+        }
+        let mut matches = self
+            .live_inserts
+            .iter()
+            .enumerate()
+            .filter(|(_, insert)| insert.uid == uid);
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+
+    /// Legacy helper: the external instrument on MIDI, first insert otherwise.
     pub fn live_clap(&self) -> Option<&ClapLiveInsert> {
-        self.live_inserts.first()
+        let slot = if self.kind == TrackKind::Midi {
+            self.live_instrument_index()?
+        } else {
+            0
+        };
+        self.live_inserts.get(slot)
     }
 
     pub fn live_clap_mut(&mut self) -> Option<&mut ClapLiveInsert> {
-        self.live_inserts.first_mut()
+        let slot = if self.kind == TrackKind::Midi {
+            self.live_instrument_index()?
+        } else {
+            0
+        };
+        self.live_inserts.get_mut(slot)
+    }
+
+    pub fn effect_ref(&self, slot: TrackEffectSlot) -> TrackEffectRef {
+        match slot {
+            TrackEffectSlot::Builtin(index) => TrackEffectRef::Builtin(self.effects[index].uid),
+            TrackEffectSlot::Plugin(index) => TrackEffectRef::Plugin(self.live_inserts[index].uid),
+        }
+    }
+
+    /// Resolve saved references against current devices. Stale and duplicate
+    /// references are ignored. Unlisted devices append in legacy order, and
+    /// unlisted plug-ins never become instruments on an explicit chain.
+    pub fn effect_slots(&self) -> Vec<TrackEffectSlot> {
+        let instrument = self.live_instrument_index();
+        let existing = (0..self.effects.len()).map(TrackEffectSlot::Builtin).chain(
+            (0..self.live_inserts.len())
+                .filter(|index| Some(*index) != instrument)
+                .map(TrackEffectSlot::Plugin),
+        );
+        let Some(chain) = &self.device_chain else {
+            return existing.collect();
+        };
+        let mut used = std::collections::HashSet::new();
+        let by_ref = existing
+            .clone()
+            .map(|slot| (self.effect_ref(slot), slot))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut slots: Vec<_> = chain
+            .effects
+            .iter()
+            .filter_map(|entry| by_ref.get(entry).copied())
+            .filter(|slot| used.insert(*slot))
+            .collect();
+        slots.extend(existing.filter(|slot| used.insert(*slot)));
+        slots
+    }
+
+    pub fn resolved_device_chain(&self) -> TrackDeviceChain {
+        TrackDeviceChain {
+            instrument: self
+                .live_instrument_index()
+                .map(|index| self.live_inserts[index].uid),
+            effects: self
+                .effect_slots()
+                .into_iter()
+                .map(|slot| self.effect_ref(slot))
+                .collect(),
+        }
+    }
+
+    pub fn has_interleaved_effects(&self) -> bool {
+        if self.device_chain.is_none() {
+            return false;
+        }
+        let mut saw_plugin = false;
+        for slot in self.effect_slots() {
+            match slot {
+                TrackEffectSlot::Plugin(_) => saw_plugin = true,
+                TrackEffectSlot::Builtin(_) if saw_plugin => return true,
+                TrackEffectSlot::Builtin(_) => {}
+            }
+        }
+        false
+    }
+
+    pub fn remove_live_insert(&mut self, index: usize) {
+        if index >= self.live_inserts.len() {
+            return;
+        }
+        if Some(index) == self.live_instrument_index() && self.live_inserts.len() > 1 {
+            self.device_chain = Some(self.resolved_device_chain());
+        }
+        let uid = self.live_inserts.remove(index).uid;
+        if let Some(chain) = &mut self.device_chain {
+            if chain.instrument == Some(uid) {
+                chain.instrument = None;
+            }
+            chain
+                .effects
+                .retain(|entry| *entry != TrackEffectRef::Plugin(uid));
+        }
     }
 
     pub fn all_clips(&self) -> impl Iterator<Item = &Clip> {
@@ -994,11 +1274,13 @@ impl Track {
             muted: false,
             solo: false,
             effects: Vec::new(),
+            midi_effects: Vec::new(),
             record_input: None,
             record_input_id: None,
             record_input_channels: RecordInputChannels::default(),
             input_tap: None,
             live_inserts: Vec::new(),
+            device_chain: None,
             instrument: None,
             automation: Vec::new(),
             armed: false,
@@ -1029,6 +1311,117 @@ pub enum BuiltinEffectKind {
     Limiter,
     /// Bit depth and sample-rate reducer.
     Bitcrusher,
+}
+
+/// MIDI processors that run before a MIDI track's instrument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiEffectKind {
+    Arp,
+    Chord,
+    Scale,
+    NoteLength,
+    Random,
+    Velocity,
+    Pitch,
+}
+
+impl MidiEffectKind {
+    pub const ALL: [Self; 7] = [
+        Self::Arp,
+        Self::Chord,
+        Self::Scale,
+        Self::NoteLength,
+        Self::Random,
+        Self::Velocity,
+        Self::Pitch,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Arp => "ARP",
+            Self::Chord => "CHORD",
+            Self::Scale => "SCALE",
+            Self::NoteLength => "NOTE LEN",
+            Self::Random => "RANDOM",
+            Self::Velocity => "VELOCITY",
+            Self::Pitch => "PITCH",
+        }
+    }
+}
+
+/// A persisted MIDI-FX device. Values are physical values described by
+/// [`crate::params::midi_effect_params`]; the engine copies them to a fixed
+/// real-time representation when the graph is compiled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MidiEffect {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub uid: u64,
+    pub kind: MidiEffectKind,
+    #[serde(default = "default_effect_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<f32>,
+}
+
+impl MidiEffect {
+    pub fn new(kind: MidiEffectKind) -> Self {
+        Self {
+            uid: fresh_effect_uid(),
+            kind,
+            enabled: true,
+            params: Self::default_params(kind).to_vec(),
+        }
+    }
+
+    pub fn param_values(&self) -> Vec<f32> {
+        let defaults = Self::default_params(self.kind);
+        let mut values = defaults.to_vec();
+        for (value, input) in values.iter_mut().zip(&self.params) {
+            if input.is_finite() {
+                *value = *input;
+            }
+        }
+        values
+    }
+
+    pub fn value(&self, index: usize) -> f32 {
+        self.param_values().get(index).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn default_params(kind: MidiEffectKind) -> &'static [f32] {
+        match kind {
+            // rate division index (4 = 1/16), mode, gate, octaves, steps,
+            // transpose, swing, hold, latch, velocity mode
+            MidiEffectKind::Arp => &[
+                4.0, 0.0, 0.8, 1.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 125.0, 0.0, 100.0, 0.2, 0.0,
+            ],
+            // Six semitone intervals followed by in-key and strum ms.
+            MidiEffectKind::Chord => &[
+                4.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+            ],
+            // root, scale index (0 = chromatic), fold nearest, project scale.
+            MidiEffectKind::Scale => &[0.0, 0.0, 1.0, 0.0],
+            // free length ms, sync division index, note-off trigger, gate.
+            MidiEffectKind::NoteLength => &[100.0, 4.0, 0.0, 1.0, 0.0],
+            // chance, choices, interval, random/alternate mode, scale-aware.
+            MidiEffectKind::Random => &[1.0, 1.0, 0.0, 0.0, 0.0],
+            // drive, compand, output low, output high, random, curve.
+            MidiEffectKind::Velocity => &[0.0, 0.0, 1.0, 127.0, 0.0, 0.0],
+            // transpose, range low, range high.
+            MidiEffectKind::Pitch => &[0.0, 0.0, 127.0],
+        }
+    }
+}
+
+const DEFAULT_MIDI_FX_SEED: u64 = 0x5255_5354_594d_4944;
+
+fn midi_fx_seed_for_name(name: &str) -> u64 {
+    let mut seed = DEFAULT_MIDI_FX_SEED;
+    for byte in name.bytes() {
+        seed ^= u64::from(byte);
+        seed = seed.wrapping_mul(0x100_0000_01b3);
+    }
+    seed
 }
 
 impl BuiltinEffectKind {

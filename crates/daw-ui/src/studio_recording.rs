@@ -1944,7 +1944,9 @@ impl Studio {
                             "Recording buffer overran: {dropped} frames were lost. The WAV was preserved, but later audio may be shifted earlier on the timeline; review the take before using it."
                         ));
                     }
-                    if interrupted {
+                    if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
+                        self.error = Some("Track capture stopped because plug-in delay compensation changed. The contiguous portion was saved.".into());
+                    } else if interrupted {
                         self.error = Some("Track capture stopped after a transport discontinuity or busy input queue. The contiguous portion was saved.".into());
                     }
                     let padding = recording.clock.timed_first_offset.load(Ordering::Acquire);
@@ -1973,7 +1975,11 @@ impl Studio {
             }
             Ok(_) => {
                 let _ = fs::remove_file(&partial);
-                self.error = Some("Recording had no input samples; nothing was added".into());
+                self.error = Some(if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
+                    "Track capture stopped because plug-in delay compensation changed before the first sample."
+                } else {
+                    "Recording had no input samples; nothing was added"
+                }.into());
                 self.status = "Empty recording discarded".into();
             }
             Err(e) => {

@@ -431,6 +431,18 @@ impl MdaJx10 {
 }
 
 impl Instrument for MdaJx10 {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.feed.values.get(param).copied()
+    }
+    fn set_native_automation_frame(&mut self, values: &[Option<f32>]) {
+        if self.feed.set_overrides(values) {
+            self.update();
+        }
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        self.feed.manual_parameter(param)
+    }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         if self.feed.tick(left.len()) {
             self.update();

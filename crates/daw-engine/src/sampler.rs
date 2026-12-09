@@ -247,6 +247,8 @@ pub struct SamplerInstrument {
     shared: SamplerHandle,
     seen_generation: u32,
     params: SamplerParams,
+    overrides: [Option<f32>; CELLS],
+    manual_cells: [f32; CELLS],
     derived: Derived,
     voices: [Voice; SLOTS],
     held: [u8; 16],
@@ -294,6 +296,8 @@ impl SamplerInstrument {
             sample,
             seen_generation: shared.params.generation(),
             params: shared.params(),
+            overrides: [None; CELLS],
+            manual_cells: shared.params.load(),
             shared,
             derived: Derived::default(),
             voices: [Voice::default(); SLOTS],
@@ -374,12 +378,27 @@ impl SamplerInstrument {
         }
     }
 
+    fn apply_overrides(&mut self) {
+        let mut cells = self.manual_cells;
+        for (cell, value) in cells.iter_mut().zip(&self.overrides) {
+            if let Some(value) = value {
+                *cell = *value;
+            }
+        }
+        let mut params = SamplerParams::from_cells(&cells);
+        params.end = params.end.max(params.start + 0.001).min(1.0);
+        if params != self.params {
+            self.params = params;
+            self.derive();
+        }
+    }
+
     fn refresh_params(&mut self) {
         let generation = self.shared.params.generation();
         if generation != self.seen_generation {
             self.seen_generation = generation;
-            self.params = SamplerParams::from_cells(&self.shared.params.load());
-            self.derive();
+            self.manual_cells = self.shared.params.load();
+            self.apply_overrides();
         }
     }
 
@@ -501,6 +520,21 @@ impl SamplerInstrument {
 }
 
 impl Instrument for SamplerInstrument {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.params.to_cells().get(param).copied()
+    }
+    fn set_native_automation_frame(&mut self, values: &[Option<f32>]) {
+        self.overrides.fill(None);
+        for (dst, value) in self.overrides.iter_mut().zip(values) {
+            *dst = *value;
+        }
+        self.refresh_params();
+        self.apply_overrides();
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        self.shared.params.load().get(param).copied()
+    }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.refresh_params();
         let smooth = self.smooth;

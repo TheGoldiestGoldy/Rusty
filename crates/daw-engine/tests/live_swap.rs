@@ -115,6 +115,9 @@ fn native_lane_removed_by_live_graph_swap_falls_back_to_manual() {
                 .route(1, 9, 1.0);
             let curves = if lane {
                 vec![AutomationCurve {
+                    segments: vec![daw_core::AutomationSegment::Curve {
+                        bend: 0.5.try_into().unwrap(),
+                    }],
                     node: 1,
                     param: AutomationParam::NativeEffect {
                         device: effect.uid,
@@ -204,6 +207,9 @@ fn native_automation_survives_live_graph_handover() {
             graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
                 vec![],
                 vec![AutomationCurve {
+                    segments: vec![daw_core::AutomationSegment::Curve {
+                        bend: 0.5.try_into().unwrap(),
+                    }],
                     node: 1,
                     param: AutomationParam::NativeEffect {
                         device: effect.uid,

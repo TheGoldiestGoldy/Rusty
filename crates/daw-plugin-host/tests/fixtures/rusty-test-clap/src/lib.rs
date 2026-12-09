@@ -26,6 +26,7 @@ use clap_sys::{
         gui::{
             CLAP_EXT_GUI, CLAP_WINDOW_API_X11, clap_gui_resize_hints, clap_plugin_gui, clap_window,
         },
+        latency::{CLAP_EXT_LATENCY, clap_host_latency, clap_plugin_latency},
         params::{
             CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN,
             CLAP_PARAM_IS_STEPPED, clap_param_info, clap_plugin_params,
@@ -44,6 +45,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null;
 
 pub const PLUGIN_ID: &str = "org.rusty.test.dc-param";
+pub const LATENCY_ID: &str = "org.rusty.test.dynamic-latency";
 pub const LEVEL: u32 = 7;
 pub const FOLLOWER: u32 = 8;
 pub const HIDDEN: u32 = 20;
@@ -70,6 +72,61 @@ static DESCRIPTOR: SyncPtr<clap_plugin_descriptor> = SyncPtr(clap_plugin_descrip
     description: c"Outputs its Level parameter as DC.".as_ptr(),
     features: FEATURES.0.as_ptr(),
 });
+
+static LATENCY_FEATURES: SyncPtr<[*const c_char; 2]> = SyncPtr([c"audio-effect".as_ptr(), null()]);
+
+static LATENCY_DESCRIPTOR: SyncPtr<clap_plugin_descriptor> = SyncPtr(clap_plugin_descriptor {
+    id: c"org.rusty.test.dynamic-latency".as_ptr(),
+    name: c"Rusty Dynamic Latency".as_ptr(),
+    description: c"Changes its input delay from 0 to 256 samples and back.".as_ptr(),
+    features: LATENCY_FEATURES.0.as_ptr(),
+    ..DESCRIPTOR.0
+});
+
+struct DynamicDelay {
+    owner: std::thread::ThreadId,
+    host: *const clap_host,
+    input: [[f32; 2]; 256],
+    cursor: usize,
+    requested: u32,
+    active: u32,
+}
+
+impl DynamicDelay {
+    unsafe fn process(&mut self, process: &clap_process) {
+        let input = unsafe { &*process.audio_inputs };
+        let output = unsafe { &*process.audio_outputs };
+        for frame in 0..process.frames_count as usize {
+            let at = self.cursor % self.input.len();
+            for channel in 0..2 {
+                let sample = unsafe { *(*input.data32.add(channel)).add(frame) };
+                let delayed = std::mem::replace(&mut self.input[at][channel], sample);
+                unsafe {
+                    *(*output.data32.add(channel)).add(frame) =
+                        if self.active == 0 { sample } else { delayed }
+                };
+            }
+            self.cursor += 1;
+        }
+        let latency = match self.cursor {
+            2048 => 256,
+            4096 => 0,
+            _ => return,
+        };
+        self.requested = latency;
+        unsafe { (*self.host).request_restart.unwrap()(self.host) };
+    }
+}
+
+unsafe extern "C" fn get_latency(plugin: *const clap_plugin) -> u32 {
+    let delay = unsafe { this(plugin) }.delay.as_ref().unwrap();
+    assert_eq!(delay.owner, std::thread::current().id());
+    delay.active
+}
+
+static LATENCY_EXT: clap_plugin_latency = clap_plugin_latency {
+    get: Some(get_latency),
+};
 
 #[derive(Default)]
 struct State {
@@ -127,6 +184,11 @@ struct Plugin {
     raw: clap_plugin,
     state: State,
     gui: Gui,
+    delay: Option<DynamicDelay>,
+    transport_and_callbacks: bool,
+    host: *const clap_host,
+    flush_pending: bool,
+    tail: u32,
 }
 
 unsafe fn this<'a>(plugin: *const clap_plugin) -> &'a mut Plugin {
@@ -183,7 +245,24 @@ unsafe fn push_follower(out: *const clap_output_events, time: u32, value: f64) {
     }
 }
 
-unsafe extern "C" fn init(_plugin: *const clap_plugin) -> bool {
+unsafe extern "C" fn init(plugin: *const clap_plugin) -> bool {
+    // SAFETY: this fixture runs only in the worker and receives its live host table.
+    unsafe {
+        let plugin = this(plugin);
+        if plugin.transport_and_callbacks {
+            let host = plugin.host;
+            let ext = (*host).get_extension.unwrap();
+            let state =
+                ext(host, CLAP_EXT_STATE.as_ptr()).cast::<clap_sys::ext::state::clap_host_state>();
+            let params = ext(host, CLAP_EXT_PARAMS.as_ptr())
+                .cast::<clap_sys::ext::params::clap_host_params>();
+            assert!(!state.is_null() && !params.is_null());
+            (*state).mark_dirty.unwrap()(host);
+            (*params).rescan.unwrap()(host, clap_sys::ext::params::CLAP_PARAM_RESCAN_INFO);
+            (*params).request_flush.unwrap()(host);
+            plugin.flush_pending = true;
+        }
+    }
     true
 }
 
@@ -192,12 +271,26 @@ unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
     drop(unsafe { Box::from_raw((*plugin).plugin_data as *mut Plugin) });
 }
 
-unsafe extern "C" fn activate(_: *const clap_plugin, _: f64, _: u32, _: u32) -> bool {
+unsafe extern "C" fn activate(plugin: *const clap_plugin, _: f64, _: u32, _: u32) -> bool {
+    if let Some(delay) = &mut unsafe { this(plugin) }.delay {
+        assert_eq!(delay.owner, std::thread::current().id());
+        if delay.active != delay.requested {
+            delay.active = delay.requested;
+            // CLAP requires this notification from inside activate.
+            unsafe {
+                let ext =
+                    (*delay.host).get_extension.unwrap()(delay.host, CLAP_EXT_LATENCY.as_ptr())
+                        .cast::<clap_host_latency>();
+                assert!(!ext.is_null());
+                (*ext).changed.unwrap()(delay.host);
+            }
+        }
+    }
     true
 }
 unsafe extern "C" fn deactivate(_: *const clap_plugin) {}
 unsafe extern "C" fn start_processing(_: *const clap_plugin) -> bool {
-    true
+    std::env::var_os("RUSTY_TEST_CLAP_REJECT_START").is_none()
 }
 unsafe extern "C" fn stop_processing(_: *const clap_plugin) {}
 unsafe extern "C" fn reset(_: *const clap_plugin) {}
@@ -210,6 +303,51 @@ unsafe extern "C" fn process(
     // SAFETY: valid plugin and process for the call.
     let plugin = unsafe { this(plugin) };
     let process = unsafe { &*process };
+    if let Some(delay) = &mut plugin.delay {
+        unsafe { delay.process(process) };
+        return CLAP_PROCESS_CONTINUE;
+    }
+    if plugin.transport_and_callbacks {
+        use clap_sys::events::*;
+        // SAFETY: the live worker provides the transport and both output buffers.
+        unsafe {
+            let transport = &*process.transport;
+            let beats = |value| value as f64 / clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64;
+            let flag = |bit| f32::from(transport.flags & bit != 0);
+            let values = [
+                transport.tempo as f32 / 100.0,
+                beats(transport.song_pos_beats) as f32 / 16.0,
+                beats(transport.song_pos_seconds) as f32,
+                beats(transport.bar_start) as f32 / 16.0,
+                beats(transport.loop_start_beats) as f32 / 16.0,
+                beats(transport.loop_end_beats) as f32 / 16.0,
+                transport.tsig_num as f32 / 16.0,
+                transport.tsig_denom as f32 / 16.0,
+                flag(CLAP_TRANSPORT_IS_PLAYING),
+                flag(CLAP_TRANSPORT_IS_RECORDING),
+                flag(CLAP_TRANSPORT_IS_LOOP_ACTIVE),
+            ];
+            let buffer = &*process.audio_outputs;
+            for channel in 0..buffer.channel_count as usize {
+                let samples = std::slice::from_raw_parts_mut(
+                    *buffer.data32.add(channel),
+                    process.frames_count as usize,
+                );
+                samples.fill(0.0);
+                samples[..values.len()].copy_from_slice(&values);
+            }
+            if plugin.tail == 0 {
+                use clap_sys::ext::tail::{CLAP_EXT_TAIL, clap_host_tail};
+                plugin.tail = 256;
+                let host = plugin.host;
+                let ext = (*host).get_extension.unwrap()(host, CLAP_EXT_TAIL.as_ptr())
+                    .cast::<clap_host_tail>();
+                assert!(!ext.is_null());
+                (*ext).changed.unwrap()(host);
+            }
+        }
+        return CLAP_PROCESS_CONTINUE;
+    }
     let mut events = Vec::new();
     unsafe { param_events(process.in_events, |event| events.push(*event)) };
     let mut next = 0;
@@ -342,6 +480,25 @@ unsafe extern "C" fn params_flush(
 ) {
     // SAFETY: valid plugin and event lists for the call.
     let plugin = unsafe { this(plugin) };
+    if std::mem::take(&mut plugin.flush_pending) {
+        use clap_sys::events::*;
+        for type_ in [CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END] {
+            let event = clap_event_param_gesture {
+                header: clap_event_header {
+                    size: std::mem::size_of::<clap_event_param_gesture>() as u32,
+                    time: 0,
+                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                    type_,
+                    flags: 0,
+                },
+                param_id: LEVEL,
+            };
+            // SAFETY: the host's output callback consumes the event before returning.
+            unsafe {
+                (*output).try_push.unwrap()(output, &event.header);
+            }
+        }
+    }
     unsafe {
         param_events(input, |event| {
             if let Some(follower) = plugin.state.apply(event) {
@@ -601,7 +758,16 @@ static GUI_EXT: clap_plugin_gui = clap_plugin_gui {
     hide: Some(gui_hide),
 };
 
-unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> *const c_void {
+unsafe extern "C" fn get_tail(plugin: *const clap_plugin) -> u32 {
+    // SAFETY: called for the fixture's live instance.
+    unsafe { this(plugin) }.tail
+}
+
+static TAIL_EXT: clap_sys::ext::tail::clap_plugin_tail = clap_sys::ext::tail::clap_plugin_tail {
+    get: Some(get_tail),
+};
+
+unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char) -> *const c_void {
     // SAFETY: the host passes a NUL-terminated id.
     let id = unsafe { CStr::from_ptr(id) };
     if id == CLAP_EXT_PARAMS {
@@ -610,34 +776,54 @@ unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> 
         &STATE_EXT as *const _ as *const c_void
     } else if id == CLAP_EXT_GUI {
         &GUI_EXT as *const _ as *const c_void
+    } else if id == clap_sys::ext::tail::CLAP_EXT_TAIL {
+        (&TAIL_EXT as *const clap_sys::ext::tail::clap_plugin_tail).cast()
+    } else if id == CLAP_EXT_LATENCY && unsafe { (*plugin).desc } == &LATENCY_DESCRIPTOR.0 {
+        &LATENCY_EXT as *const _ as *const c_void
     } else {
         null()
     }
 }
 
 unsafe extern "C" fn factory_count(_: *const clap_plugin_factory) -> u32 {
-    1
+    2
 }
 
 unsafe extern "C" fn factory_descriptor(
     _: *const clap_plugin_factory,
     index: u32,
 ) -> *const clap_plugin_descriptor {
-    if index == 0 { &DESCRIPTOR.0 } else { null() }
+    match index {
+        0 => &DESCRIPTOR.0,
+        1 => &LATENCY_DESCRIPTOR.0,
+        _ => null(),
+    }
 }
 
 unsafe extern "C" fn factory_create(
     _: *const clap_plugin_factory,
-    _host: *const clap_host,
+    host: *const clap_host,
     id: *const c_char,
 ) -> *const clap_plugin {
     // SAFETY: the host passes a NUL-terminated id.
-    if unsafe { CStr::from_ptr(id) } != ID {
-        return null();
-    }
+    let (descriptor, delay) = match unsafe { CStr::from_ptr(id) } {
+        id if id == ID => (&DESCRIPTOR.0, None),
+        id if id.to_bytes() == LATENCY_ID.as_bytes() => (
+            &LATENCY_DESCRIPTOR.0,
+            Some(DynamicDelay {
+                owner: std::thread::current().id(),
+                host,
+                input: [[0.0; 2]; 256],
+                cursor: 0,
+                requested: 0,
+                active: 0,
+            }),
+        ),
+        _ => return null(),
+    };
     let plugin = Box::into_raw(Box::new(Plugin {
         raw: clap_plugin {
-            desc: &DESCRIPTOR.0,
+            desc: descriptor,
             plugin_data: std::ptr::null_mut(),
             init: Some(init),
             destroy: Some(destroy),
@@ -652,6 +838,11 @@ unsafe extern "C" fn factory_create(
         },
         state: State::default(),
         gui: Gui::default(),
+        delay,
+        transport_and_callbacks: std::env::var_os("RUSTY_TEST_CLAP_TRANSPORT").is_some(),
+        host,
+        flush_pending: false,
+        tail: 0,
     }));
     // SAFETY: `plugin` was just allocated; `raw` is its first field's address.
     unsafe {

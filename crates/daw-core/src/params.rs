@@ -7,7 +7,10 @@
 //! effects use one fixed layout for every kind ([`EffectParam`]), so the
 //! engine's lock-free parameter bank and this list agree on indices.
 
-use crate::model::{AutomationTarget, BuiltinEffect, BuiltinEffectKind, Project, Track, TrackKind};
+use crate::model::{
+    AutomationTarget, BuiltinEffect, BuiltinEffectKind, MidiEffect, MidiEffectKind, Project, Track,
+    TrackKind,
+};
 
 /// Device number of a track's instrument in a [`ParamId`].
 pub const INSTRUMENT_DEVICE: u64 = 0;
@@ -270,6 +273,166 @@ pub fn effect_params(kind: BuiltinEffectKind) -> &'static [(u16, &'static str, f
     }
 }
 
+/// Static metadata for the seven MIDI-FX devices. Values are physical units;
+/// the engine keeps a fixed-capacity copy and never reads the project model on
+/// the audio thread.
+pub const MIDI_FX_DIVISION_NAMES: [&str; 18] = [
+    "1 bar",
+    "1/2",
+    "1/4",
+    "1/8",
+    "1/16",
+    "1/32",
+    "1/8T",
+    "1/16T",
+    "1 bar dotted",
+    "1/2 dotted",
+    "1/4 dotted",
+    "1/8 dotted",
+    "1/16 dotted",
+    "1/32 dotted",
+    "1 bar T",
+    "1/2T",
+    "1/4T",
+    "1/32T",
+];
+
+pub const MIDI_FX_DIVISION_QUARTERS: [f32; 18] = [
+    4.0,
+    2.0,
+    1.0,
+    0.5,
+    0.25,
+    0.125,
+    1.0 / 3.0,
+    1.0 / 6.0,
+    6.0,
+    3.0,
+    1.5,
+    0.75,
+    0.375,
+    0.1875,
+    8.0 / 3.0,
+    4.0 / 3.0,
+    2.0 / 3.0,
+    1.0 / 12.0,
+];
+
+pub fn midi_effect_params(kind: MidiEffectKind) -> &'static [(u16, &'static str, f32, f32)] {
+    match kind {
+        MidiEffectKind::Arp => &[
+            (0, "Rate", 0.0, 17.0),
+            (1, "Mode", 0.0, 8.0),
+            (2, "Gate", 0.01, 2.0),
+            (3, "Octaves", 1.0, 4.0),
+            (4, "Steps", 1.0, 8.0),
+            (5, "Transpose", -24.0, 24.0),
+            (6, "Swing", 0.5, 0.75),
+            (7, "Hold", 0.0, 1.0),
+            (8, "Latch", 0.0, 1.0),
+            (9, "Velocity mode", 0.0, 2.0),
+            (10, "Clock", 0.0, 1.0),
+            (11, "Free rate ms", 1.0, 2000.0),
+            (12, "Retrigger", 0.0, 2.0),
+            (13, "Fixed velocity", 1.0, 127.0),
+            (14, "Velocity decay", 0.0, 1.0),
+            (15, "Octave transpose", -24.0, 24.0),
+        ],
+        MidiEffectKind::Chord => &[
+            (0, "Interval 1", -36.0, 36.0),
+            (1, "Interval 2", -36.0, 36.0),
+            (2, "Interval 3", -36.0, 36.0),
+            (3, "Interval 4", -36.0, 36.0),
+            (4, "Interval 5", -36.0, 36.0),
+            (5, "Interval 6", -36.0, 36.0),
+            (6, "In key", 0.0, 1.0),
+            (7, "Strum ms", 0.0, 200.0),
+            (8, "Velocity 1", 0.0, 2.0),
+            (9, "Velocity 2", 0.0, 2.0),
+            (10, "Velocity 3", 0.0, 2.0),
+            (11, "Velocity 4", 0.0, 2.0),
+            (12, "Velocity 5", 0.0, 2.0),
+            (13, "Velocity 6", 0.0, 2.0),
+        ],
+        MidiEffectKind::Scale => &[
+            (0, "Root", 0.0, 11.0),
+            (1, "Scale", 0.0, 12.0),
+            (2, "Fold", 0.0, 1.0),
+            (3, "Project scale", 0.0, 1.0),
+        ],
+        MidiEffectKind::NoteLength => &[
+            (0, "Length ms", 1.0, 2000.0),
+            (1, "Sync", 0.0, 17.0),
+            (2, "Note-off", 0.0, 1.0),
+            (3, "Gate", 0.01, 1.0),
+            (4, "Clock", 0.0, 1.0),
+        ],
+        MidiEffectKind::Random => &[
+            (0, "Chance", 0.0, 1.0),
+            (1, "Choices", 1.0, 12.0),
+            (2, "Interval", -12.0, 12.0),
+            (3, "Mode", 0.0, 1.0),
+            (4, "Scale aware", 0.0, 1.0),
+        ],
+        MidiEffectKind::Velocity => &[
+            (0, "Drive", -1.0, 1.0),
+            (1, "Compand", -1.0, 1.0),
+            (2, "Out low", 0.0, 127.0),
+            (3, "Out high", 0.0, 127.0),
+            (4, "Random", 0.0, 1.0),
+            (5, "Curve", -1.0, 1.0),
+        ],
+        MidiEffectKind::Pitch => &[
+            (0, "Transpose", -48.0, 48.0),
+            (1, "Range low", 0.0, 127.0),
+            (2, "Range high", 0.0, 127.0),
+        ],
+    }
+}
+
+/// Pure metadata lookup: no temporary device, heap allocation or UID generation.
+pub fn midi_effect_param_info(kind: MidiEffectKind, index: u16) -> Option<DeviceParamInfo> {
+    use MidiEffectKind::*;
+    let &(index, name, min, max) = midi_effect_params(kind)
+        .iter()
+        .find(|&&(candidate, ..)| candidate == index)?;
+    let unit = match (kind, index) {
+        (Arp, 0 | 1 | 3 | 4 | 9 | 10 | 12 | 13)
+        | (Chord, 0..=5)
+        | (Scale, 0 | 1)
+        | (NoteLength, 1 | 4)
+        | (Random, 1..=3)
+        | (Velocity, 2 | 3)
+        | (Pitch, 0..=2) => ParamUnit::Choice,
+        (Arp, 7 | 8) | (Chord, 6) | (Scale, 2 | 3) | (NoteLength, 2) | (Random, 4) => {
+            ParamUnit::Boolean
+        }
+        (Arp, 11) | (Chord, 7) | (NoteLength, 0) => ParamUnit::Milliseconds,
+        (Arp, 2 | 6 | 14) | (Chord, 8..=13) | (NoteLength, 3) | (Random, 0) | (Velocity, 4) => {
+            ParamUnit::Percent
+        }
+        (Arp, 5 | 15) => ParamUnit::Semitones,
+        _ => ParamUnit::Unitless,
+    };
+    let taper = if matches!(
+        unit,
+        ParamUnit::Choice | ParamUnit::Boolean | ParamUnit::Semitones
+    ) {
+        ParamTaper::Stepped
+    } else {
+        ParamTaper::Linear
+    };
+    Some(DeviceParamInfo {
+        index,
+        name,
+        min,
+        max,
+        default: *MidiEffect::default_params(kind).get(usize::from(index))?,
+        unit,
+        taper,
+    })
+}
+
 /// Rich metadata view of [`effect_params`]. Names and ranges come from that
 /// existing table and defaults come from the same constructor used by
 /// [`BuiltinEffect::new`], keeping one
@@ -303,6 +466,23 @@ pub fn automation_device_param_info(
     track_id: Option<u64>,
     target: AutomationTarget,
 ) -> Option<DeviceParamInfo> {
+    if let (Some(id), AutomationTarget::DeviceParam { device_uid, param }) = (track_id, target)
+        && let Some(effect) = project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .and_then(|track| {
+                track
+                    .midi_effects
+                    .iter()
+                    .find(|effect| effect.uid == device_uid)
+            })
+    {
+        if device_uid == 0 || !project.has_unique_native_device_uid(device_uid) {
+            return None;
+        }
+        return midi_effect_param_info(effect.kind, param);
+    }
     let (effects, instrument, uid, param) = match (track_id, target) {
         (Some(id), AutomationTarget::DeviceParam { device_uid, param }) => {
             let track = project.tracks.iter().find(|track| track.id == id)?;
@@ -326,7 +506,7 @@ pub fn automation_device_param_info(
     effect_param_info(effect.kind, param)
 }
 
-fn instrument_param_info(
+pub fn instrument_param_info(
     instrument: &crate::BuiltinInstrument,
     param: u16,
 ) -> Option<DeviceParamInfo> {
@@ -356,6 +536,85 @@ fn instrument_param_info(
         ),
         bank => crate::native_params::param_info(bank, &instrument.preset, index),
     }
+}
+
+/// Read the model's manual instrument setting in the same units as its
+/// live parameter table. Used by lane authoring, never by the render callback.
+pub fn instrument_param_value(instrument: &crate::BuiltinInstrument, param: u16) -> Option<f32> {
+    let info = instrument_param_info(instrument, param)?;
+    let index = usize::from(param);
+    let value = match instrument.bank.as_str() {
+        crate::LNF1_BANK => instrument
+            .lnf1_params
+            .as_ref()
+            .and_then(|values| values.get(index))
+            .copied(),
+        crate::SAMPLER_BANK => {
+            use crate::sampler_params::SamplerParam as P;
+            instrument
+                .sampler
+                .as_ref()
+                .map(|state| match P::ALL[index] {
+                    P::RootNote => f32::from(state.root_note),
+                    P::Tune => state.tune_st,
+                    P::Fine => state.fine_ct,
+                    P::Start => state.start,
+                    P::End => state.end,
+                    P::LoopOn => f32::from(state.loop_on),
+                    P::LoopStart => state.loop_start,
+                    P::LoopEnd => state.loop_end,
+                    P::Attack => state.attack_s,
+                    P::Decay => state.decay_s,
+                    P::Sustain => state.sustain,
+                    P::Release => state.release_s,
+                    P::Cutoff => state.cutoff_hz,
+                    P::Resonance => state.resonance,
+                    P::Velocity => state.velocity_sens,
+                    P::Mono => f32::from(state.mono),
+                    P::Glide => state.glide_s,
+                    P::Gain => state.gain,
+                })
+        }
+        crate::DRUM_RACK_BANK => {
+            use crate::rack_params::DrumField as P;
+            instrument
+                .drum_rack
+                .as_ref()
+                .and_then(|state| state.pads.get(index / P::COUNT))
+                .map(|pad| match P::ALL[index % P::COUNT] {
+                    P::Note => f32::from(pad.note),
+                    P::Gain => pad.gain,
+                    P::Pan => pad.pan,
+                    P::Tune => pad.tune_st,
+                    P::Decay => pad.decay_s,
+                    P::Choke => f32::from(pad.choke.unwrap_or(0)),
+                    P::Muted => f32::from(pad.muted),
+                })
+        }
+        crate::MULTISAMPLER_BANK => {
+            use crate::rack_params::MultiSamplerParam as P;
+            instrument
+                .multisampler
+                .as_ref()
+                .map(|state| match P::ALL[index] {
+                    P::Gain => state.gain,
+                    P::Tune => state.tune_st,
+                    P::ReleaseScale => state.release_scale,
+                    P::Velocity => state.velocity_sens,
+                })
+        }
+        _ => instrument
+            .native_params
+            .as_ref()
+            .and_then(|values| values.get(index))
+            .copied(),
+    };
+    Some(
+        value
+            .filter(|v| v.is_finite())
+            .unwrap_or(info.default)
+            .clamp(info.min, info.max),
+    )
 }
 
 const fn effect_param_unit(index: u16) -> ParamUnit {
@@ -528,6 +787,19 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
                 default: 0.5,
             }));
         }
+    }
+    for effect in &track.midi_effects {
+        params.extend(
+            midi_effect_params(effect.kind)
+                .iter()
+                .map(|&(index, name, min, max)| ParamInfo {
+                    id: id(effect.uid, index),
+                    name: format!("{} {}", effect.kind.label(), name),
+                    min,
+                    max,
+                    default: effect.value(usize::from(index)),
+                }),
+        );
     }
     for effect in &track.effects {
         params.extend(effect_param_infos(effect.kind).map(|info| ParamInfo {
@@ -808,5 +1080,30 @@ mod tests {
             .collect();
         assert!(uids.iter().all(|&uid| uid != 0));
         assert_ne!(uids[0], uids[1]);
+    }
+}
+
+#[cfg(test)]
+mod midi_fx_assembly_contract_tests {
+    use super::*;
+
+    #[test]
+    fn seven_device_tables_match_default_payloads_and_stable_indices() {
+        for kind in MidiEffectKind::ALL {
+            let defaults = MidiEffect::default_params(kind);
+            let table = midi_effect_params(kind);
+            assert_eq!(defaults.len(), table.len(), "{kind:?}");
+            if kind == MidiEffectKind::Random {
+                assert_eq!(table.len(), 5);
+                assert!(midi_effect_param_info(kind, 5).is_none());
+            }
+            for (slot, &(id, _, min, max)) in table.iter().enumerate() {
+                assert_eq!(usize::from(id), slot);
+                let info = midi_effect_param_info(kind, id).unwrap();
+                assert!(info.default.is_finite() && info.default >= min && info.default <= max);
+                let roundtrip = info.denormalize(info.normalize(info.default));
+                assert!((roundtrip - info.default).abs() <= 1e-4 * info.default.abs().max(1.0));
+            }
+        }
     }
 }

@@ -170,8 +170,19 @@ control pipe, which lets the bridge drain a state larger than the pipe buffer.
 The bridge keeps the original playback block sequence through the exchange.
 An unrecoverable deadline or control-frame error ends the child stream and
 uses the existing aligned dry path. VST3 and offline rendering use the existing
-pipe transport. The bridge delay remains 512 frames while the lower delay and
-transport headers await qualification.
+pipe transport. Both live worker formats receive transport at each 128-frame
+worker block start. CLAP gets the transport event and VST3 gets the
+corresponding process context, including bar, loop, and record state.
+
+A worker can report changed latency and tail with its audio reply. The
+engine takes latency from the reply it actually plays and adjusts preallocated
+compensation on parallel audio, sends, sidechains, and hardware outputs.
+The DAW transport keeps running while the worker handles a plug-in lifecycle
+change. The bridge still has a fixed 512-frame delay. Changes beyond the
+graph's reserved history can lose alignment and cause export to fail.
+Compensated export writes project frames in order and preserves dry audio
+where a latency decrease causes the wet path to skip a position. Export
+length still uses the tail measured when its fresh workers start.
 
 
 ## Live parameters and state-preserving swaps (marathon 05)
@@ -187,6 +198,14 @@ Arrangement notes, controller lanes and automation play from inside the engine. 
 Chase (seek, play from stop, loop wrap, graph adoption) restores controller and note state from the nearest checkpoint (one every 1,024 events, built on the control thread) and replays at most 1,024 events, then sends setup commands, each moved controller's value, each automation curve's value plus a ramp to its next point, and NoteOn for held notes. At a loop wrap the sequencer first releases the notes it started. Everything on the audio thread is allocation-free (`rt_no_alloc.rs`).
 
 An edit that changes only the schedule (automation, groove) sends a new sequencer with `Controller::replace_sequencer` instead of a new graph. The callback hands over note by note (`ArrangementSequencer::take_over`): notes held in both keep sounding, others are released or struck. Sequencers carry a revision, and the engine never trades one for an older one, so a live graph swap compiled before an automation edit cannot bring back the old schedule. Old sequencers come back to the control thread through their own retire ring.
+
+## MIDI effects (brief 170)
+
+Every MIDI track node has a fixed-capacity `MidiFxChain` immediately before its instrument. The chain accepts exact-frame MIDI input, drains generated events before the instrument is sampled in both frame and worker-block rendering, and uses the same graph compiler for Arrangement, live input, Session clips and offline export. Its seven bounded devices are ARP, CHORD, SCALE, NOTE LEN, RANDOM, VELOCITY and PITCH; generated/pending events live in stack-owned buffers (`MIDI_FX_MAX_OUTPUT = 64`, `MIDI_FX_MAX_PENDING = 256`, seven devices) and the dense-chain release `rt_no_alloc` guard passes.
+
+MIDI-FX UIDs participate in the existing stable automation identity and channel-copy repair. Device parameters are physical-range metadata in `daw_core::params`, so Arrangement DeviceParam lanes address the same values as the cards, including Hold and Curve segments. A compatible rebuild keeps the voices and pending events, including gates and strums queued directly for the instrument. CHORD keeps the pitches of each held input so an interval edit only affects new strikes. An order/add/remove/bypass change starts a fresh source; an adopted plug-in bridge receives all-notes-off before the sequencer restores held input. Stop also clears MIDI FX in a fading graph. Arrangement loop wrap releases voices on MIDI-FX nodes and clears their held and pending events before chasing the loop start. Session clip events are routed through the chain before instrument/effect delivery, including clip-switch controller resets.
+
+`tests/midi_fx_lifecycle.rs` exercises stop, loop wrap, live edits and device removal through allocation-guarded render callbacks. `studio_export.rs` compares seeded RANDOM and NOTE LEN with authored automation through independent playback and WAV export compiles, sample for sample.
 
 ## Offline export (maturity 2, second stage)
 
@@ -386,3 +405,44 @@ While stopped, disarm audio tracks and select the recording track's hardware inp
 The app stores settings by input, channel selection, output, rate and period. ALSA and JACK expose default route aliases through the current device API. Confirm the same connection to apply a saved offset after restarting or changing drivers. Re-measure after rewiring either default route. Physical input takes use the correction at the punch boundary or at final placement, preserving sub-tick timing on reopen. A take that begins before zero keeps its full WAV and trims only the clip's leading portion. Internal taps and MIDI keep their own timing.
 
 The live monitor targets a small amount of queued input relative to the larger stream buffer. Its fractional reader adjusts gradually to actual ring fill and re-primes after a stall. This clock correction affects the monitored signal. The WAV writer continues to receive the original capture samples.
+
+
+### Both-format shared-memory audio (manual 130)
+
+Normal live CLAP and VST3 effects/instruments select the same version-2 memfd
+exchange: 48/44.1 kHz (or the selected supported rate), stereo f32, 128 frames,
+three fixed slots, and an 80-byte block-start transport header. Two eventfds
+announce ready/done. The region geometry and rate are checked at attachment;
+slot sequences, flags, transport, MIDI and parameter records are checked before
+processing. Invalid payloads publish a skipped result and release the slot.
+The parent translates ring sequences back to engine sequences.
+
+Editor commands, parameter lists/reports, timing changes and state blobs retain
+the existing control-pipe framing, separate from the shared PCM. VST3 publishes
+PCM before variable-length control payloads. Control-pipe backpressure can still
+delay later bridge exchanges; the audio callback always uses its lock-free
+queue and latency-matched fallback. This change does not claim independent
+control-transfer throughput or reduce the fixed 512-frame bridge delay. Offline
+export retains the bounded pipe protocol. Manual 140 owns delay tuning and the
+16-instance ten-minute capacity measurements.
+
+Both component layouts use the scoped VST3 processor/controller split from 110
+and the timing/PDC contract from 120. CI exercises shared and pipe editor/state,
+transport and dynamic-latency fixtures, and production graph worker retention,
+SIGSTOP/SIGCONT/SIGKILL, callback fallback and child reaping. Physical listening
+and release-target plug-in compatibility remain separate acceptance evidence.
+
+
+### Measured shared-memory padding (manual 140)
+
+After the shared-memory child completes startup, the live graph uses two
+128-frame blocks of bridge padding. Pipe fallback and offline export use four
+blocks. The selected padding follows the running worker across graph changes.
+The delay-compensation and fallback calculations use the same per-insert
+padding, plus the plug-in's reported latency.
+
+At 48 kHz, separate 16-instance CLAP and VST3 runs each exchanged audio for ten
+minutes at 256 frames without plug-in block misses. The 128-frame CLAP trial
+missed after 10.75 seconds, ruling out 128 frames as a common default. The
+paced host measured one CLAP and two VST3 render-period overruns even at
+256 frames. Physical callback and hardware listening remain separate checks.
