@@ -2305,7 +2305,7 @@ mod tests {
             let assert_close = |actual: f32, expected: f32, param: u16| {
                 assert!(
                     (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
-                    "{kind:?} param {param}: actual {actual}, expected {expected}"
+                    "{kind:?} param {param} differed from its expected value"
                 );
             };
             for info in daw_core::params::effect_param_infos(kind) {
