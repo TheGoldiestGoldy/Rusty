@@ -5,6 +5,7 @@
 //! The audio callback is the sole owner of AudioGraph; no mutex, heap allocation,
 //! filesystem access, or blocking calls are used in process_interleaved.
 
+use crate::arrangement_schedule::{ArrangementAction, AutomationParam, AutomationSpan};
 use crate::live_plugin::LiveMidiMessage;
 use std::sync::{
     Arc,
@@ -608,6 +609,22 @@ struct GainRamp {
     step: f32,
     target: f32,
     remaining: u32,
+    span: Option<AutomationSpan>,
+}
+
+impl GainRamp {
+    fn next(&mut self) -> (f32, bool) {
+        if let Some(span) = self.span.as_mut() {
+            let done = span.remaining() == 0;
+            return (span.next(), done);
+        }
+        if self.remaining <= 1 {
+            return (self.target, true);
+        }
+        self.next_gain += self.step;
+        self.remaining -= 1;
+        (self.next_gain, false)
+    }
 }
 
 /// Mix only complete physical pairs, leaving a dangling odd channel silent.
@@ -800,6 +817,11 @@ impl RenderEngine {
                 let mut old = std::mem::replace(&mut self.graph, next);
                 // Unchanged nodes keep their voices, tails and cursors.
                 self.graph.adopt_state_from(&mut old);
+                let schedule = self.graph.take_sequencer();
+                self.graph.retain_plugin_automation(schedule.as_deref());
+                if let Some(schedule) = schedule {
+                    self.graph.put_sequencer(schedule);
+                }
                 if let Some(count) = &self.count_in {
                     self.graph.set_gain(count.spec.metronome_node, 0.0);
                 }
@@ -868,12 +890,13 @@ impl RenderEngine {
                 let mut incoming = incoming;
                 let mut old = self.graph.take_sequencer();
                 self.graph.clear_native_effect_automation();
+                self.graph.retain_plugin_automation(Some(&incoming));
                 if self.playing {
                     match old.as_mut() {
                         // Same voices still playing: hand over note by note.
                         Some(old) if !self.chase_pending && !self.wrap_pending => {
-                            incoming.take_over(self.project_frame, old, |command| {
-                                self.apply_command(command)
+                            incoming.take_over(self.project_frame, old, |action| {
+                                self.apply_arrangement_action(action)
                             });
                         }
                         Some(old) => {
@@ -1108,6 +1131,7 @@ impl RenderEngine {
                 self.telemetry.recording_start.store(0, Ordering::Release);
                 self.playing = false;
                 self.graph.clear_native_effect_automation();
+                self.graph.retain_plugin_automation(None);
                 self.graph.reset();
             }
             EngineCommand::Seek { project_frame } => {
@@ -1227,6 +1251,38 @@ impl RenderEngine {
         }
     }
 
+    fn apply_arrangement_action(&mut self, action: ArrangementAction) {
+        match action {
+            ArrangementAction::Command(command) => self.apply_command(command),
+            ArrangementAction::Curve { node, param, span } => match param {
+                AutomationParam::Gain | AutomationParam::Pan => {
+                    let param = if param == AutomationParam::Gain {
+                        RampParam::Gain
+                    } else {
+                        RampParam::Pan
+                    };
+                    self.cancel_ramp(node, param);
+                    self.install_ramp(GainRamp {
+                        node,
+                        param,
+                        span: Some(span),
+                        target: span.target(),
+                        next_gain: 0.0,
+                        step: 0.0,
+                        remaining: 0,
+                    });
+                }
+                AutomationParam::Send { to } => self.graph.curve_route_gain(node, to, span),
+                AutomationParam::NativeEffect { device, param } => {
+                    self.graph.curve_native_parameter(node, device, param, span)
+                }
+                AutomationParam::Plugin { insert, param } => {
+                    self.graph.curve_plugin_parameter(node, insert, param, span)
+                }
+            },
+        }
+    }
+
     fn cancel_ramp(&mut self, node: u32, param: RampParam) {
         for slot in &mut self.gain_ramps {
             if slot.is_some_and(|ramp| ramp.node == node && ramp.param == param) {
@@ -1269,14 +1325,19 @@ impl RenderEngine {
             step: (target - current) / duration_frames as f32,
             target,
             remaining: duration_frames,
+            span: None,
         };
+        self.install_ramp(ramp);
+    }
+
+    fn install_ramp(&mut self, ramp: GainRamp) {
         if let Some(slot) = self.gain_ramps.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(ramp);
         } else {
             self.telemetry
                 .gain_ramp_overflows
                 .fetch_add(1, Ordering::Relaxed);
-            self.set_param(node, param, target);
+            self.set_param(ramp.node, ramp.param, ramp.target);
         }
     }
 
@@ -1285,15 +1346,9 @@ impl RenderEngine {
             let Some(mut ramp) = self.gain_ramps[index] else {
                 continue;
             };
-            if ramp.remaining <= 1 {
-                self.set_param(ramp.node, ramp.param, ramp.target);
-                self.gain_ramps[index] = None;
-            } else {
-                ramp.next_gain += ramp.step;
-                self.set_param(ramp.node, ramp.param, ramp.next_gain);
-                ramp.remaining -= 1;
-                self.gain_ramps[index] = Some(ramp);
-            }
+            let (value, done) = ramp.next();
+            self.set_param(ramp.node, ramp.param, value);
+            self.gain_ramps[index] = (!done).then_some(ramp);
         }
     }
 
@@ -1310,14 +1365,9 @@ impl RenderEngine {
             let found =
                 self.graph
                     .fill_ramp_curve(ramp.node, ramp.param == RampParam::Pan, len, || {
-                        if done || ramp.remaining <= 1 {
-                            done = true;
-                            ramp.target
-                        } else {
-                            ramp.next_gain += ramp.step;
-                            ramp.remaining -= 1;
-                            ramp.next_gain
-                        }
+                        let (value, finished) = ramp.next();
+                        done = finished;
+                        value
                     });
             self.gain_ramps[index] = (found && !done).then_some(ramp);
         }
@@ -1495,24 +1545,28 @@ impl RenderEngine {
                 // Voices that moved into this graph keep sounding: strike
                 // only what they do not already hold.
                 sequencer.hand_over(self.project_frame, &mut previous, |command, shared| {
-                    let held = match command {
-                        EngineCommand::NoteOn { node, .. } => {
+                    let held = match command.engine_command() {
+                        Some(EngineCommand::NoteOn { node, .. }) => {
                             shared && self.graph.source_inherited(node)
                         }
                         _ => false,
                     };
                     if !held {
-                        self.apply_command(command);
+                        self.apply_arrangement_action(command);
                     }
                 });
                 if let Some(old) = self.fading.as_mut() {
                     old.put_sequencer(previous);
                 }
             } else {
-                sequencer.chase(self.project_frame, |command| self.apply_command(command));
+                sequencer.chase(self.project_frame, |action| {
+                    self.apply_arrangement_action(action)
+                });
             }
         }
-        sequencer.dispatch_until(self.project_frame, |command| self.apply_command(command));
+        sequencer.dispatch_until(self.project_frame, |action| {
+            self.apply_arrangement_action(action)
+        });
         self.graph.put_sequencer(sequencer);
     }
 

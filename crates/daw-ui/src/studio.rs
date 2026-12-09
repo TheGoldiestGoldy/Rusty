@@ -1878,7 +1878,19 @@ impl Studio {
                                 enable_live,
                             )
                         {
-                            spec.source = source;
+                            spec.source = match source {
+                                Source::SoundFont { instrument: voice }
+                                    if instrument.native_device().is_some() =>
+                                {
+                                    Source::SoundFont {
+                                        instrument:
+                                            daw_engine::instruments::AutomatedInstrument::wrap(
+                                                instrument, voice,
+                                            ),
+                                    }
+                                }
+                                source => source,
+                            };
                         }
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
                             spec.apply_pitch_bend_range(track.pitch_bend_range);
@@ -2676,6 +2688,49 @@ impl Studio {
     }
 
     fn volume_changed(&mut self, _track_id: u64) {
+        if self.volume_automation_ownership_changed() {
+            self.refresh_arrangement_schedule();
+        } else {
+            self.update_mixer_faders();
+            self.push_mixer_routes();
+        }
+        self.dirty = true;
+    }
+
+    fn volume_automation_ownership_changed(&self) -> bool {
+        self.playing
+            && self.playback_view == View::Arrangement
+            && self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.project.tracks.iter().any(|track| {
+                if !track.automation.iter().any(|lane| {
+                    lane.enabled
+                        && !lane.points.is_empty()
+                        && lane.target == AutomationTarget::Volume
+                }) {
+                    return false;
+                }
+                let nodes = Self::automation_nodes(track);
+                !nodes.is_empty()
+                    && self.project.track_audible(track)
+                        != self.schedule.curves().iter().any(|curve| {
+                            curve.param == AutomationParam::Gain && nodes.contains(&curve.node)
+                        })
+            })
+    }
+
+    fn update_mixer_faders(&mut self) {
+        if self.driver.is_some() {
+            let commands = self.mixer_fader_commands();
+            if let Some(driver) = self.driver.as_mut() {
+                for command in commands {
+                    let _ = driver.controller().immediate(command);
+                }
+            }
+        }
+    }
+
+    fn mixer_fader_commands(&self) -> Vec<EngineCommand> {
         let automation: HashMap<(u64, AutomationTarget), f32> = self
             .project
             .tracks
@@ -2689,56 +2744,60 @@ impl Studio {
                     })
             })
             .collect();
-        if let Some(driver) = self.driver.as_mut() {
-            for group in self
-                .project
-                .tracks
-                .iter()
-                .filter(|t| matches!(t.kind, TrackKind::Group | TrackKind::Return))
-            {
-                let audible = self.project.track_audible(group);
-                if let Ok(node) = Self::group_node(group.id) {
-                    // A playing automation lane owns the parameter it drives.
-                    let volume = automation
-                        .get(&(group.id, AutomationTarget::Volume))
-                        .copied()
-                        .unwrap_or(group.volume);
-                    let pan = automation
-                        .get(&(group.id, AutomationTarget::Pan))
-                        .copied()
-                        .unwrap_or(group.pan);
-                    let _ = driver.controller().immediate(EngineCommand::RampGain {
+        let preserve_automation = self.recorder.is_none() && self.midi_take.is_none();
+        let mut commands = Vec::new();
+        for group in self
+            .project
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.kind, TrackKind::Group | TrackKind::Return))
+        {
+            let audible = self.project.track_audible(group);
+            if let Ok(node) = Self::group_node(group.id) {
+                // A playing automation lane owns the parameter it drives.
+                let gain = automation
+                    .get(&(group.id, AutomationTarget::Volume))
+                    .copied();
+                let pan = automation.get(&(group.id, AutomationTarget::Pan)).copied();
+                if !audible || !preserve_automation || gain.is_none() {
+                    commands.push(EngineCommand::RampGain {
                         node,
-                        target_gain: if audible { volume } else { 0.0 },
+                        target_gain: if audible {
+                            gain.unwrap_or(group.volume)
+                        } else {
+                            0.0
+                        },
                         duration_frames: 128,
                     });
-                    let _ = driver
-                        .controller()
-                        .immediate(EngineCommand::SetPan { node, pan });
+                }
+                if !preserve_automation || pan.is_none() {
+                    commands.push(EngineCommand::SetPan {
+                        node,
+                        pan: pan.unwrap_or(group.pan),
+                    });
                 }
             }
-            for track in &self.project.tracks {
-                if matches!(track.kind, TrackKind::Group | TrackKind::Return) {
-                    continue;
-                }
-                let gain = if self.project.track_audible(track) {
-                    automation
-                        .get(&(track.id, AutomationTarget::Volume))
-                        .copied()
-                        .unwrap_or(track.volume)
-                } else {
-                    0.0
-                };
-                let pan = automation
-                    .get(&(track.id, AutomationTarget::Pan))
-                    .copied()
-                    .unwrap_or(track.pan);
-                let session = self.playback_view == View::Session;
-                let ids = Self::track_mix_nodes(track, session);
-                // An audio track's input monitor follows the fader while
-                // armed and ramps to silence when disarmed (no rebuild).
-                let monitor = (track.kind == TrackKind::Audio
-                    && (session || track.frozen.is_none()))
+        }
+        for track in &self.project.tracks {
+            if matches!(track.kind, TrackKind::Group | TrackKind::Return) {
+                continue;
+            }
+            let automated_gain = automation
+                .get(&(track.id, AutomationTarget::Volume))
+                .copied();
+            let automated_pan = automation.get(&(track.id, AutomationTarget::Pan)).copied();
+            let audible = self.project.track_audible(track);
+            let gain = if audible {
+                automated_gain.unwrap_or(track.volume)
+            } else {
+                0.0
+            };
+            let pan = automated_pan.unwrap_or(track.pan);
+            let session = self.playback_view == View::Session;
+            let ids = Self::track_mix_nodes(track, session);
+            // An audio track's input monitor follows the fader while
+            // armed and ramps to silence when disarmed (no rebuild).
+            let monitor = (track.kind == TrackKind::Audio && (session || track.frozen.is_none()))
                 .then(|| Self::monitor_node(track.id).ok())
                 .flatten()
                 .map(|node| {
@@ -2757,23 +2816,28 @@ impl Studio {
                     };
                     (node, monitor_gain, monitor_pan)
                 });
-                for (node, target_gain, pan) in
-                    ids.into_iter().map(|node| (node, gain, pan)).chain(monitor)
-                {
-                    let _ = driver.controller().immediate(EngineCommand::RampGain {
+            for node in ids {
+                if !audible || !preserve_automation || automated_gain.is_none() {
+                    commands.push(EngineCommand::RampGain {
                         node,
-                        target_gain,
+                        target_gain: gain,
                         duration_frames: 128,
                     });
-                    let _ = driver
-                        .controller()
-                        .immediate(EngineCommand::SetPan { node, pan });
+                }
+                if !preserve_automation || automated_pan.is_none() {
+                    commands.push(EngineCommand::SetPan { node, pan });
                 }
             }
+            if let Some((node, target_gain, pan)) = monitor {
+                commands.push(EngineCommand::RampGain {
+                    node,
+                    target_gain,
+                    duration_frames: 128,
+                });
+                commands.push(EngineCommand::SetPan { node, pan });
+            }
         }
-        // Master fader, send levels and solo routing follow live too.
-        self.push_mixer_routes();
-        self.dirty = true;
+        commands
     }
 
     /// Ask each running isolated worker for its opaque native state and store

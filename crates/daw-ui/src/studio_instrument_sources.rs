@@ -285,6 +285,98 @@ mod instrument_source_isolation_tests {
     }
 
     #[test]
+    fn native_instrument_families_render_automation_identically_live_and_offline() {
+        use daw_core::{AutomationSegment, rack_params::{DrumField, MultiSamplerParam}, sampler_params::SamplerParam};
+        use daw_engine::multisample::ZoneSample;
+        let sample_ref = SampleRef::File { path: "native-automation-fixture.wav".into() };
+        let sfz = SampleRef::File { path: "native-automation-fixture.sfz".into() };
+        let mut drum = daw_core::DrumRackState::default();
+        drum.pads[0].sample = Some(sample_ref.clone());
+        let mut fixtures: Vec<_> = daw_engine::NativeKind::ALL.into_iter().map(|kind| {
+            (BuiltinInstrument::native(kind.bank(), kind.presets()[0].name, kind.default_values()), 0, 60)
+        }).collect();
+        fixtures.extend([
+            (BuiltinInstrument::lnf1(*daw_engine::Lnf1Params::default().values()), daw_engine::Lnf1ParamId::OutputLevel as u16, 60),
+            (BuiltinInstrument::sampler(SamplerState { sample: Some(sample_ref.clone()), ..Default::default() }), SamplerParam::Gain as u16, 60),
+            (BuiltinInstrument::drum_rack(drum), DrumField::Gain.index(0).unwrap(), daw_core::DRUM_FIRST_NOTE),
+            (BuiltinInstrument::multisampler(MultiSamplerState { sfz: Some(sfz.clone()), ..Default::default() }), MultiSamplerParam::Gain as u16, 60),
+        ]);
+        let pcm: Vec<i16> = (0..24_000).map(|i| (8_000.0 * (i as f32 * 0.057).sin()) as i16).collect();
+        let stereo: Arc<[StereoFrame]> = pcm.iter().map(|&sample| {
+            let value = f32::from(sample) / 32_768.0;
+            StereoFrame { left: value, right: value }
+        }).collect::<Vec<_>>().into();
+        let regions = daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=0 hikey=127", &mut |_| None)
+            .unwrap().regions.into_iter().map(|region| (region, 0)).collect();
+        let zone = ZoneSample { path: "a.wav".into(), frames: pcm.len(), data: pcm.into(), channels: 1, rate: 48_000, file_loop: None };
+        let multisample = Arc::new(MultiSampleSet::from_parts("populated", regions, vec![zone]));
+        let shaped = AutomationSegment::Curve { bend: 0.75.try_into().unwrap() };
+        for (instrument, param, pitch) in fixtures {
+            let uid = instrument.uid;
+            let bank = instrument.bank.clone();
+            let mut studio = studio_with(instrument);
+            studio.view = View::Arrangement;
+            studio.project.metronome_enabled = false;
+            studio.project.tracks.truncate(1);
+            studio.native_samples.set_rate(48_000);
+            studio.native_samples.slots.insert(sample_ref.clone(), NativeSampleSlot::Ready(NativeSample {
+                frames: stereo.clone(), peaks: native_sample_peaks(&stereo),
+            }));
+            studio.multi_samples.slots.insert(sfz.clone(), MultiSlot::Ready(multisample.clone()));
+            let track = &mut studio.project.tracks[0];
+            let track_id = track.id;
+            track.muted = false;
+            track.clips = vec![Clip {
+                id: 713, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+                kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                    pitch, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ), velocity: 100, muted: false,
+                }])), scale_override: None, groove: None,
+            }];
+            track.automation.clear();
+            studio.show_native_instrument_lane(&egui::Context::default(), track_id, uid, param);
+            let points = [(0, 0.98, shaped), (17, 0.15, AutomationSegment::Hold),
+                (43, 0.8, shaped), (77, 0.3, AutomationSegment::Linear)];
+            let lane = &mut studio.project.track_mut(track_id).unwrap().automation[0];
+            for (tick, value, segment) in points {
+                let index = lane.set_point(MusicalTime::from_ticks(tick), value);
+                lane.points[index].segment = segment;
+            }
+            let schedule = studio.compiled_arrangement_schedule();
+            assert_eq!(schedule.curves().len(), 1, "{bank}");
+            let frame_count = studio.tick_to_frame(100);
+            let render = |graph, schedule: &ArrangementSchedule| {
+                let mut graph: daw_engine::AudioGraph = graph;
+                graph.set_sequencer(ArrangementSequencer::new(schedule));
+                let mut exported = Vec::new();
+                daw_engine::offline::render_offline(graph, frame_count, &[], |chunk| {
+                    exported.extend_from_slice(chunk);
+                    Ok::<(), ()>(())
+                }).unwrap();
+                exported
+            };
+            let exported = render(studio.compiled_graph_with_live(false).unwrap(), &schedule);
+            assert!(exported.iter().any(|sample| sample.abs() > 0.0001), "{bank} rendered silence");
+            studio.project.track_mut(track_id).unwrap().automation[0].enabled = false;
+            let manual = studio.compiled_arrangement_schedule();
+            assert!(manual.curves().is_empty());
+            assert_ne!(exported, render(studio.compiled_graph_with_live(false).unwrap(), &manual), "{bank} automation produced manual PCM");
+            studio.project.track_mut(track_id).unwrap().automation[0].enabled = true;
+            let mut graph = studio.compiled_graph_with_live(true).unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0; 257 * 2];
+            for (at, expected) in exported.chunks(block.len()).enumerate() {
+                engine.process_interleaved(&mut block[..expected.len()], 2);
+                for (offset, (&expected, &actual)) in expected.iter().zip(&block).enumerate() {
+                    assert_eq!(expected.to_bits(), actual.to_bits(), "{bank} sample {}: {expected} vs {actual}", at * block.len() + offset);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn offline_multisampler_does_not_share_the_live_handle() {
         let sfz = SampleRef::File { path: "isolated-fixture.sfz".into() };
         let state = MultiSamplerState { sfz: Some(sfz.clone()), ..Default::default() };

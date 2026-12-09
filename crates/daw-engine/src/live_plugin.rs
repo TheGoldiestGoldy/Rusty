@@ -2,9 +2,12 @@
 //! Fixed-latency, bounded lock-free SPSC bridge for isolated CLAP effects.
 //! A worker thread owns child-process stdin/stdout; the callback owns ONLY
 //! the ring endpoints and does not block, allocate, lock, or invoke plugin code.
+use crate::arrangement_schedule::AutomationSpan;
 use crate::graph::StereoFrame;
 use crate::plugin_editor::{EditorCommand, EditorFailure, EditorState};
-use crate::plugin_params::{LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamTable};
+use crate::plugin_params::{
+    LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamInfo, PluginParamTable, PluginParamValue,
+};
 use daw_core::{PPQ, TempoMap, TimeSignature};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
@@ -418,6 +421,15 @@ impl LiveAudioBlock {
 pub struct LiveParamChange {
     pub id: u32,
     pub value: f64,
+    origin: ParamChangeOrigin,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ParamChangeOrigin {
+    #[default]
+    Host,
+    Editor,
+    UnconfirmedEditorReport,
 }
 
 /// UI → audio thread parameter ring depth per insert.
@@ -438,6 +450,16 @@ struct ParamRamp {
     to: f64,
     start: u64,
     frames: u64,
+    span: Option<AutomationSpan>,
+}
+
+impl ParamRamp {
+    fn value_at(self, elapsed: u64) -> f64 {
+        if let Some(span) = self.span {
+            return f64::from(span.value_at(elapsed));
+        }
+        self.from + (self.to - self.from) * elapsed as f64 / self.frames as f64
+    }
 }
 
 /// Control side of an isolated worker. It is used only by UI/worker threads —
@@ -450,6 +472,60 @@ struct StateCapture {
 }
 
 type StateExchange = Arc<(Mutex<StateCapture>, Condvar)>;
+type ManualParamSnapshot = Box<[(u32, f64)]>;
+
+/// Three immutable snapshots. A serialized writer owns one slot, the audio
+/// callback owns one, and an atomic exchange transfers the available slot.
+/// Only the writer allocates and frees the lists.
+struct ManualParamSnapshots {
+    values: [std::cell::UnsafeCell<ManualParamSnapshot>; 3],
+    available: AtomicUsize,
+}
+
+// SAFETY: The writer and audio reader each own a different slot. They can
+// access the available slot only after atomically swapping their own slot for
+// it. Release/acquire ordering publishes a finished list and ends the previous
+// owner's access before the next owner can read or mutate the slot.
+unsafe impl Sync for ManualParamSnapshots {}
+
+impl ManualParamSnapshots {
+    const FRESH: usize = 4;
+
+    fn new() -> Self {
+        Self {
+            values: std::array::from_fn(|_| std::cell::UnsafeCell::new(Box::default())),
+            available: AtomicUsize::new(1),
+        }
+    }
+
+    fn publish(&self, writer_slot: &mut usize, values: ManualParamSnapshot) {
+        // SAFETY: writer_slot is exclusively owned by the mutex-guarded writer.
+        unsafe { *self.values[*writer_slot].get() = values };
+        *writer_slot = self
+            .available
+            .swap(*writer_slot | Self::FRESH, Ordering::AcqRel)
+            & !Self::FRESH;
+    }
+
+    fn refresh(&self, reader_slot: &mut usize) {
+        if self.available.load(Ordering::Acquire) & Self::FRESH != 0 {
+            *reader_slot = self.available.swap(*reader_slot, Ordering::AcqRel) & !Self::FRESH;
+        }
+    }
+
+    fn read(&self, reader_slot: usize, id: u32) -> Option<f64> {
+        // SAFETY: the single audio reader retains this slot until its next
+        // refresh. This shared borrow ends before that exclusive handoff.
+        let values = unsafe { &*self.values[reader_slot].get() };
+        let index = values.binary_search_by_key(&id, |(key, _)| *key).ok()?;
+        Some(values[index].1)
+    }
+}
+
+struct ManualParamsWriter {
+    values: std::collections::BTreeMap<u32, f64>,
+    slot: usize,
+}
 
 #[derive(Clone)]
 pub struct LivePluginControl {
@@ -461,9 +537,14 @@ pub struct LivePluginControl {
     tail_samples: Arc<AtomicU32>,
     /// Parameter list and current values, filled by the worker bridge.
     params: Arc<Mutex<PluginParamTable>>,
+    manual_params: Arc<Mutex<ManualParamsWriter>>,
+    manual_params_snapshots: Arc<ManualParamSnapshots>,
+    automation_ids: Arc<[AtomicU64; LIVE_PARAM_CAPACITY]>,
     /// Producer end of the insert's lock-free UI → audio parameter ring.
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
+    editor_baseline_pending: Arc<AtomicU64>,
+    automation_generation: Arc<AtomicU32>,
     refresh_request: Arc<AtomicBool>,
     /// Editor command waiting for the bridge (the latest one wins).
     editor_command: Arc<Mutex<Option<EditorCommand>>>,
@@ -560,12 +641,17 @@ impl LivePluginControl {
         } else {
             return false;
         };
-        let sent = self
-            .param_sender
-            .lock()
-            .is_ok_and(|mut ring| ring.push(LiveParamChange { id, value }).is_ok());
-        if sent && let Ok(mut table) = self.params.lock() {
-            table.set_local(id, value);
+        let sent = self.param_sender.lock().is_ok_and(|mut ring| {
+            ring.push(LiveParamChange {
+                id,
+                value,
+                origin: ParamChangeOrigin::Host,
+            })
+            .is_ok()
+        });
+        if sent {
+            self.update_params(|table| table.set_local(id, value));
+            self.update_manual_params(|values| values.insert(id, value) != Some(value));
         }
         sent
     }
@@ -573,6 +659,55 @@ impl LivePluginControl {
     /// Run `read` on the current parameter table (UI thread).
     pub fn with_params<R>(&self, read: impl FnOnce(&PluginParamTable) -> R) -> Option<R> {
         self.params.lock().ok().map(|table| read(&table))
+    }
+
+    /// Publish the latest authoritative manual values. Ordinary reports can
+    /// echo previously delivered automation and only update the UI table.
+    fn update_manual_params(
+        &self,
+        update: impl FnOnce(&mut std::collections::BTreeMap<u32, f64>) -> bool,
+    ) {
+        if let Ok(mut writer) = self.manual_params.lock()
+            && update(&mut writer.values)
+        {
+            let values = writer
+                .values
+                .iter()
+                .map(|(&id, &value)| (id, value))
+                .collect();
+            self.manual_params_snapshots
+                .publish(&mut writer.slot, values);
+        }
+    }
+
+    fn is_automated(&self, id: u32) -> bool {
+        let encoded = u64::from(id) + 1;
+        self.automation_ids
+            .iter()
+            .any(|slot| slot.load(Ordering::SeqCst) == encoded)
+    }
+
+    /// A replacement list refreshes known manual values and retires removed
+    /// IDs. Keep existing manual values for lanes that own the plug-in value.
+    pub fn load_params(&self, list: Vec<(PluginParamInfo, PluginParamValue)>) {
+        self.update_manual_params(|values| {
+            *values = list
+                .iter()
+                .filter_map(|(info, value)| {
+                    if !info.automatable() || !value.value.is_finite() {
+                        return None;
+                    }
+                    let manual = if self.is_automated(info.id) {
+                        values.get(&info.id).copied()?
+                    } else {
+                        value.value.clamp(0.0, 1.0)
+                    };
+                    Some((info.id, manual))
+                })
+                .collect();
+            true
+        });
+        self.update_params(|table| table.load(list));
     }
 
     /// Bridge side: replace or update the table.
@@ -606,10 +741,82 @@ impl LivePluginControl {
         TOUCH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn mark_param_touched(&self, id: u32) {
+    /// Forward native-editor changes as observations. The worker already
+    /// applied the gesture so observations must not send a new DSP event.
+    fn observe_editor_param(&self, id: u32, value: f64, origin: ParamChangeOrigin) {
+        if value.is_finite()
+            && let Ok(mut ring) = self.param_sender.lock()
+        {
+            let _ = ring.push(LiveParamChange {
+                id,
+                value: value.clamp(0.0, 1.0),
+                origin,
+            });
+        }
+    }
+
+    pub fn report_params(&self, report: &[PluginParamValue]) {
+        self.update_params(|table| {
+            table.apply_report(report);
+        });
+        // The low 33 bits hold param ID + 1, including u32::MAX. The high
+        // 31 bits detect any intervening automation ownership change.
+        let pending = self.editor_baseline_pending.load(Ordering::Acquire);
+        let param = pending & ((1_u64 << 33) - 1);
+        let generation = (pending >> 33) as u32;
+        if let Some(value) = report.iter().find(|value| u64::from(value.id) + 1 == param)
+            && self
+                .editor_baseline_pending
+                .compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            if self.is_automated(value.id) || generation != self.editor_baseline_generation() {
+                return;
+            }
+            if value.value.is_finite() {
+                let manual = value.value.clamp(0.0, 1.0);
+                self.update_manual_params(|values| values.insert(value.id, manual) != Some(manual));
+            }
+            self.observe_editor_param(
+                value.id,
+                value.value,
+                ParamChangeOrigin::UnconfirmedEditorReport,
+            );
+        }
+    }
+
+    pub fn mark_param_touched(&self, id: u32, report: &[PluginParamValue]) {
+        if let Some(value) = report.iter().find(|value| value.id == id) {
+            self.editor_baseline_pending.store(0, Ordering::Release);
+            if value.value.is_finite() {
+                let value = value.value.clamp(0.0, 1.0);
+                self.update_manual_params(|values| values.insert(id, value) != Some(value));
+                self.observe_editor_param(id, value, ParamChangeOrigin::Editor);
+            }
+        } else {
+            // An unpaired touch during automation cannot establish whether a
+            // later report is a manual edit or a delayed automation echo.
+            let generation = self.editor_baseline_generation();
+            let pending = if self.is_automated(id) {
+                0
+            } else {
+                (u64::from(generation) << 33) | (u64::from(id) + 1)
+            };
+            self.editor_baseline_pending
+                .store(pending, Ordering::Release);
+            if let Some(Some(value)) =
+                self.with_params(|table| table.get(id).map(|param| param.value))
+            {
+                self.observe_editor_param(id, value, ParamChangeOrigin::UnconfirmedEditorReport);
+            }
+        }
         if let Ok(mut notice) = self.touched_notice.lock() {
             *notice = Some((Self::next_touch_sequence(), id));
         }
+    }
+
+    fn editor_baseline_generation(&self) -> u32 {
+        self.automation_generation.load(Ordering::SeqCst) & 0x7fff_ffff
     }
 
     pub fn take_touched_notice(&self) -> Option<(u64, u32)> {
@@ -688,6 +895,7 @@ pub struct LivePluginEffect {
     pending_midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
     pending_midi_count: u8,
     param_input: Consumer<LiveParamChange>,
+    manual_params_slot: usize,
     pending_params: [LiveParamEvent; LIVE_PARAM_CAPACITY],
     pending_param_count: u8,
     /// Identity of the insert this bridge runs (`ClapLiveInsert::uid`), so
@@ -862,6 +1070,7 @@ impl LivePluginEffect {
             return;
         }
         let target = target.clamp(0.0, 1.0);
+        self.remember_automation_owner(id);
         let existing = self
             .ramps
             .iter()
@@ -882,20 +1091,12 @@ impl LivePluginEffect {
                     self.param(id, old.to);
                     old.to
                 } else {
-                    old.from + (old.to - old.from) * elapsed as f64 / old.frames as f64
+                    old.value_at(elapsed)
                 }
             }
             None => self.remembered(id).unwrap_or(target),
         };
-        let slot = existing
-            .or_else(|| self.ramps.iter().position(|ramp| !ramp.active))
-            .unwrap_or_else(|| {
-                // More ramps than slots: the one ending first gives way.
-                self.missed_blocks.fetch_add(1, Ordering::Relaxed);
-                (0..MAX_PARAM_RAMPS)
-                    .min_by_key(|&at| self.ramps[at].start + self.ramps[at].frames)
-                    .unwrap_or(0)
-            });
+        let slot = self.ramp_slot(existing);
         self.ramps[slot] = ParamRamp {
             active: true,
             id,
@@ -903,7 +1104,78 @@ impl LivePluginEffect {
             to: target,
             start: self.position,
             frames: u64::from(frames),
+            span: None,
         };
+    }
+
+    pub(crate) fn automate_curve(&mut self, id: u32, span: AutomationSpan) {
+        self.automate(id, f64::from(span.value_at(0)), 0);
+        let slot = self.ramp_slot(None);
+        self.ramps[slot] = ParamRamp {
+            active: true,
+            id,
+            to: f64::from(span.target()),
+            start: self.position,
+            frames: span.remaining(),
+            span: Some(span),
+            ..ParamRamp::default()
+        };
+    }
+
+    fn remember_automation_owner(&self, id: u32) {
+        if !self.control.is_automated(id)
+            && let Some(slot) = self
+                .control
+                .automation_ids
+                .iter()
+                .find(|slot| slot.load(Ordering::Relaxed) == 0)
+        {
+            slot.store(u64::from(id) + 1, Ordering::SeqCst);
+            // A value still awaited from an idle touch can now be an echo.
+            self.control
+                .automation_generation
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn retain_automation(&mut self, mut retained: impl FnMut(u32) -> bool) {
+        for ramp in &mut self.ramps {
+            if ramp.active && !retained(ramp.id) {
+                ramp.active = false;
+            }
+        }
+        self.control
+            .manual_params_snapshots
+            .refresh(&mut self.manual_params_slot);
+        for index in 0..self.control.automation_ids.len() {
+            let owner = self.control.automation_ids[index].load(Ordering::Relaxed);
+            if owner != 0 && !retained((owner - 1) as u32) {
+                let id = (owner - 1) as u32;
+                if let Some(value) = self
+                    .control
+                    .manual_params_snapshots
+                    .read(self.manual_params_slot, id)
+                {
+                    self.param(id, value);
+                }
+                self.control
+                    .automation_generation
+                    .fetch_add(1, Ordering::SeqCst);
+                self.control.automation_ids[index].store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn ramp_slot(&self, existing: Option<usize>) -> usize {
+        existing
+            .or_else(|| self.ramps.iter().position(|ramp| !ramp.active))
+            .unwrap_or_else(|| {
+                // More ramps than slots: the one ending first gives way.
+                self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+                (0..MAX_PARAM_RAMPS)
+                    .min_by_key(|&at| self.ramps[at].start.saturating_add(self.ramps[at].frames))
+                    .unwrap_or(0)
+            })
     }
 
     /// Send the values of running ramps due at this frame.
@@ -918,11 +1190,15 @@ impl LivePluginEffect {
                 continue;
             }
             let done = elapsed >= ramp.frames;
-            if done || elapsed.is_multiple_of(PARAM_RAMP_STEP) {
+            let update = ramp.span.map_or_else(
+                || elapsed.is_multiple_of(PARAM_RAMP_STEP),
+                |span| span.plugin_update_due(elapsed, PARAM_RAMP_STEP),
+            );
+            if done || update {
                 let value = if done {
                     ramp.to
                 } else {
-                    ramp.from + (ramp.to - ramp.from) * elapsed as f64 / ramp.frames as f64
+                    ramp.value_at(elapsed)
                 };
                 self.param(ramp.id, value);
             }
@@ -958,11 +1234,20 @@ impl LivePluginEffect {
             let Ok(change) = self.param_input.pop() else {
                 break;
             };
-            self.push_param(LiveParamEvent {
-                offset: 0,
-                id: change.id,
-                value: change.value,
-            });
+            if change.origin == ParamChangeOrigin::UnconfirmedEditorReport
+                && self.control.is_automated(change.id)
+            {
+                continue;
+            }
+            if change.origin == ParamChangeOrigin::Host {
+                self.push_param(LiveParamEvent {
+                    offset: 0,
+                    id: change.id,
+                    value: change.value,
+                });
+            } else {
+                self.remember(change.id, change.value);
+            }
         }
     }
 
@@ -1214,7 +1499,15 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         latency_samples: Arc::new(AtomicU32::new(0)),
         tail_samples: Arc::new(AtomicU32::new(0)),
         params: Arc::new(Mutex::new(PluginParamTable::default())),
+        manual_params: Arc::new(Mutex::new(ManualParamsWriter {
+            values: std::collections::BTreeMap::new(),
+            slot: 0,
+        })),
+        manual_params_snapshots: Arc::new(ManualParamSnapshots::new()),
+        automation_ids: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
         param_sender: Arc::new(Mutex::new(param_tx)),
+        editor_baseline_pending: Arc::new(AtomicU64::new(0)),
+        automation_generation: Arc::new(AtomicU32::new(0)),
         refresh_request: Arc::new(AtomicBool::new(false)),
         editor_command: Arc::new(Mutex::new(None)),
         editor_state: Arc::new(AtomicU8::new(EditorState::Closed as u8)),
@@ -1228,6 +1521,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         pending_midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
         pending_midi_count: 0,
         param_input: param_rx,
+        manual_params_slot: 2,
         pending_params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
         pending_param_count: 0,
         key: 0,
@@ -1761,6 +2055,236 @@ mod live_param_automation_tests {
         assert_eq!(ramp.first().unwrap().0, 332, "paced every 32 frames");
         assert_eq!(*ramp.last().unwrap(), &(500, 5, 0.5), "exact end value");
         assert!(ramp.windows(2).all(|w| w[1].2 <= w[0].2), "monotonic");
+    }
+
+    #[test]
+    fn short_plugin_curve_delivers_the_midpoint_and_exact_endpoint() {
+        use crate::{ArrangementAction, ArrangementSchedule, AutomationCurve, AutomationParam};
+        use daw_core::AutomationSegment;
+        let schedule = ArrangementSchedule::new(
+            Vec::new(),
+            vec![AutomationCurve {
+                node: 1,
+                param: AutomationParam::Plugin {
+                    insert: 42,
+                    param: 5,
+                },
+                points: vec![(0, 0.0), (16, 1.0)],
+                segments: vec![AutomationSegment::Curve {
+                    bend: 1.0.try_into().unwrap(),
+                }],
+            }],
+        );
+        let ArrangementAction::Curve { span, .. } = schedule.events()[0].1 else {
+            panic!("expected a prepared curve")
+        };
+        let (mut bridge, mut worker) = live_plugin_pair();
+        bridge.automate_curve(5, span);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(0, 5, 0.0), (8, 5, 0.75), (16, 5, 1.0)]
+        );
+    }
+
+    fn reported_param(id: u32, value: f64) -> (PluginParamInfo, PluginParamValue) {
+        (
+            PluginParamInfo {
+                id,
+                name: format!("Parameter {id}"),
+                module: String::new(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                flags: crate::plugin_params::flags::AUTOMATABLE,
+                steps: 0,
+            },
+            PluginParamValue {
+                id,
+                value,
+                text: String::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn replacement_list_refreshes_manual_values_before_the_first_callback() {
+        let (mut bridge, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        control.load_params(vec![reported_param(5, 0.75)]);
+        control.load_params(vec![reported_param(5, 0.25), reported_param(8, 0.5)]);
+        bridge.automate(5, 1.0, 0);
+        bridge.automate(8, 1.0, 0);
+        bridge.retain_automation(|_| false);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(0, 5, 0.25), (0, 8, 0.5)]);
+    }
+
+    #[test]
+    fn active_replacement_and_late_reports_do_not_turn_automation_into_manual_values() {
+        let (mut bridge, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        control.load_params(vec![reported_param(5, 0.25), reported_param(8, 0.5)]);
+        bridge.automate(5, 1.0, 0);
+        bridge.automate(8, 1.0, 0);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(0, 5, 1.0), (0, 8, 1.0)]);
+
+        control.load_params(vec![reported_param(5, 1.0)]);
+        bridge.retain_automation(|_| false);
+        control.report_params(&[reported_param(5, 1.0).1]);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(LIVE_BLOCK as u64, 5, 0.25)]);
+
+        bridge.automate(5, 0.0, 0);
+        bridge.retain_automation(|_| false);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(2 * LIVE_BLOCK as u64, 5, 0.25)]
+        );
+    }
+
+    #[test]
+    fn a_deferred_editor_report_preserves_only_an_idle_touch() {
+        let (mut bridge, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        control.load_params(vec![reported_param(5, 0.75)]);
+        control.mark_param_touched(5, &[]);
+        control.report_params(&[reported_param(5, 0.4).1]);
+        bridge.automate(5, 1.0, 0);
+        control.mark_param_touched(5, &[]);
+        bridge.retain_automation(|_| false);
+        control.report_params(&[reported_param(5, 1.0).1]);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(0, 5, 0.4)]);
+        control.mark_param_touched(5, &[]);
+        bridge.automate(5, 0.0, 0);
+        bridge.retain_automation(|_| false);
+        control.report_params(&[reported_param(5, 0.0).1]);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(LIVE_BLOCK as u64, 5, 0.4)]);
+
+        bridge.automate(5, 1.0, 0);
+        bridge.retain_automation(|_| false);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(2 * LIVE_BLOCK as u64, 5, 0.4)]
+        );
+    }
+
+    #[test]
+    fn sequencer_removal_stops_a_plugin_curve_and_restores_the_known_manual_value() {
+        use crate::{
+            ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam,
+            EngineCommand, GraphBuilder, NodeSpec, Source, create_engine,
+        };
+        use daw_core::AutomationSegment;
+        let (mut bridge, mut worker) = live_plugin_pair();
+        bridge.set_key(42);
+        bridge.control().load_params(vec![(
+            PluginParamInfo {
+                id: 5,
+                name: "Mix".into(),
+                module: String::new(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                flags: crate::plugin_params::flags::AUTOMATABLE,
+                steps: 0,
+            },
+            PluginParamValue {
+                id: 5,
+                value: 0.75,
+                text: String::new(),
+            },
+        )]);
+        let editor_report = [PluginParamValue {
+            id: 5,
+            value: 0.8,
+            text: String::new(),
+        }];
+        bridge.control().report_params(&editor_report);
+        bridge.control().mark_param_touched(5, &editor_report);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert!(
+            events_of(&mut worker).is_empty(),
+            "native-editor observations are never echoed to the DSP"
+        );
+        let mut node = NodeSpec::audio(1, Source::Silence);
+        node.effects.add_live(bridge);
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(node)
+            .add_node(NodeSpec::master(2))
+            .route(1, 2, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.set_sequencer(
+            ArrangementSequencer::new(&ArrangementSchedule::new(
+                Vec::new(),
+                vec![AutomationCurve {
+                    node: 1,
+                    param: AutomationParam::Plugin {
+                        insert: 42,
+                        param: 5,
+                    },
+                    points: vec![(0, 0.0), (1_024, 1.0)],
+                    segments: vec![AutomationSegment::Curve {
+                        bend: 0.5.try_into().unwrap(),
+                    }],
+                }],
+            ))
+            .with_revision(1),
+        );
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut buffer = [0.0; LIVE_BLOCK * 2];
+        engine.process_interleaved(&mut buffer, 2);
+        assert!(
+            events_of(&mut worker)
+                .iter()
+                .any(|&(frame, id, value)| frame == LIVE_BLOCK as u64 + 32
+                    && id == 5
+                    && value < 0.2)
+        );
+        worker.control().report_params(&[PluginParamValue {
+            id: 5,
+            value: 0.4,
+            text: String::new(),
+        }]);
+        assert!(
+            controller
+                .replace_sequencer(
+                    ArrangementSequencer::new(&ArrangementSchedule::default()).with_revision(2)
+                )
+                .is_ok()
+        );
+        engine.process_interleaved(&mut buffer, 2);
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(2 * LIVE_BLOCK as u64, 5, 0.8)]
+        );
+        engine.process_interleaved(&mut buffer, 2);
+        assert!(events_of(&mut worker).is_empty());
     }
 
     #[test]

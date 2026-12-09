@@ -128,6 +128,7 @@ mod studio_stress_tests {
                     .map(|i| daw_core::AutomationPoint {
                         time: MusicalTime::from_ticks(i as i64 * 2 * PPQ),
                         value: if i % 2 == 0 { 0.2 } else { 0.8 },
+                        segment: Default::default(),
                     })
                     .collect();
                 track.automation.push(lane);

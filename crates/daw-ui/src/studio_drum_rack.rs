@@ -633,6 +633,7 @@ impl Studio {
             ui.weak("Native instruments live on MIDI tracks. Select or add a MIDI track.");
             return;
         }
+        self.native_instrument_automation_menu(ui, track_id);
         if self.native_device_of(track_id).is_some() {
             // PNO-1, EPN-1, SYN-1 or FM-1 (studio_native_devices.rs).
             egui::ScrollArea::both()

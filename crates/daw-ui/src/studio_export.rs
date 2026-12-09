@@ -767,6 +767,50 @@ mod export_tests {
     }
 
     #[test]
+    fn native_instrument_lane_matches_export_and_chases() {
+        let (mut studio, _) = automated_studio();
+        let instrument = daw_core::BuiltinInstrument::new(daw_core::LNF1_BANK, "default");
+        let uid = instrument.uid;
+        let param = daw_engine::Lnf1ParamId::OutputLevel as u16;
+        let track = studio.project.track_mut(91).unwrap();
+        track.automation.clear();
+        track.instrument = Some(instrument);
+        studio.show_native_instrument_lane(&egui::Context::default(), 91, uid, param);
+        let lane = &mut studio.project.track_mut(91).unwrap().automation[0];
+        lane.set_point(MusicalTime::ZERO, 1.0);
+        lane.set_point(MusicalTime::from_ticks(PPQ / 4), 0.2);
+        lane.set_point(MusicalTime::from_ticks(PPQ / 2), 0.8);
+        lane.set_point(MusicalTime::from_ticks(PPQ), 0.0);
+        let schedule = studio.compiled_arrangement_schedule();
+        assert_eq!(schedule.curves().len(), 1);
+        let frames = studio.tick_to_frame(2 * PPQ);
+        let file = std::env::temp_dir()
+            .join(format!("rusty-export-native-instrument-{}.wav", std::process::id()));
+        render_mix_to_wav(studio.compiled_graph_with_live(false).unwrap(), &schedule, frames, &file, 48_000).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        fs::remove_file(&file).unwrap();
+        assert!(exported.iter().any(|sample| sample.abs() > 0.001));
+        for block_frames in [1, 64, 128, 512] {
+            let mut graph = studio.compiled_graph_with_live(true).unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = vec![0.0; block_frames * 2];
+            for expected in exported.chunks(block.len()) {
+                engine.process_interleaved(&mut block[..expected.len()], 2);
+                assert_eq!(&block[..expected.len()], expected, "{block_frames}-frame callback");
+            }
+        }
+        // A lane points at the stable instrument instance, not a kind or index.
+        studio.project.track_mut(91).unwrap().instrument =
+            Some(daw_core::BuiltinInstrument::new(daw_core::LNF1_BANK, "default"));
+        assert!(studio.compiled_arrangement_schedule().curves().is_empty());
+    }
+
+    #[test]
     fn filter_cutoff_automation_matches_export_and_chases_at_seek_and_loop() {
         let (mut studio, frames) = automated_studio();
         let track = studio.project.track_mut(91).unwrap();

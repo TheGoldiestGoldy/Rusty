@@ -110,6 +110,10 @@ impl Studio {
         if self.device_tab != DeviceTab::Hardware {
             self.device_track_selector(ui);
         }
+        if matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1)
+            && let Some(track) = self.selected_track {
+            self.native_instrument_automation_menu(ui, track);
+        }
         egui::ScrollArea::vertical()
             .id_salt("slate_device_scroll")
             .auto_shrink([false, false])
@@ -514,9 +518,24 @@ impl Studio {
                             .help("DEVICE AUTOMATION", "Show this parameter's Arrangement lane, starting at its current value.")
                             .clicked()
                         {
-                            native_lane = Some((effect.uid, param));
+                            native_lane = Some((effect.uid, param as u16));
                         }
                     }
+                    ui.menu_button("Automation", |ui| {
+                        for info in daw_core::params::effect_param_infos(effect.kind) {
+                            if lane_actions.iter().any(|(param, _)| *param as u16 == info.index) {
+                                continue;
+                            }
+                            if (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index)
+                                && effect.sidechain.is_none() {
+                                continue;
+                            }
+                            if ui.button(info.name).clicked() {
+                                native_lane = Some((effect.uid, info.index));
+                                ui.close();
+                            }
+                        }
+                    }).response.help("DEVICE AUTOMATION", "Choose another parameter to show its Arrangement lane.");
                     match effect.kind {
                         BuiltinEffectKind::Eq3 => {
                             ui.horizontal(|ui| {
@@ -656,7 +675,7 @@ impl Studio {
             self.effect_chain_edited(id, &structure_before);
         }
         if let Some((uid, param)) = native_lane {
-            self.show_native_effect_lane(ui.ctx(), id, uid, param);
+            self.show_native_effect_lane_index(ui.ctx(), id, uid, param);
         }
         ui.add_space(3.0);
         ui.label(egui::RichText::new(

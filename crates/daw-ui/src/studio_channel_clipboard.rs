@@ -376,11 +376,15 @@ mod channel_clipboard_tests {
         }];
         let mut lane = daw_core::AutomationLane::new(daw_core::AutomationTarget::Volume);
         lane.set_point(MusicalTime::from_ticks(PPQ), 0.5);
+        lane.set_point(MusicalTime::from_ticks(PPQ * 2), 0.75);
+        lane.points[0].segment = daw_core::AutomationSegment::Hold;
         track.automation.push(lane);
         for device_uid in [track.effects[0].uid, track.instrument.as_ref().unwrap().uid, 123] {
-            track.automation.push(daw_core::AutomationLane::new(
-                AutomationTarget::DeviceParam { device_uid, param: 0 },
-            ));
+            let mut lane = daw_core::AutomationLane::new(AutomationTarget::DeviceParam { device_uid, param: 0 });
+            lane.set_point(MusicalTime::ZERO, 0.25);
+            lane.set_point(MusicalTime::from_ticks(PPQ), 0.8);
+            lane.points[0].segment = daw_core::AutomationSegment::Curve { bend: 0.25.try_into().unwrap() };
+            track.automation.push(lane);
         }
         let mut slot = track.clips[0].clone();
         slot.id = slot_id;

@@ -10,6 +10,7 @@
 
 use std::{fmt, path::Path, sync::Arc};
 
+use crate::arrangement_schedule::AutomationSpan;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 /// A parsed SoundFont bank. Shared by reference across every track instrument
@@ -40,6 +41,21 @@ pub trait Instrument: Send + fmt::Debug {
     fn channel_pressure(&mut self, _value: u8) {}
     fn all_notes_off(&mut self);
     fn reset(&mut self);
+    /// Graph-local native automation, addressed by the persisted device UID.
+    /// Non-native sources deliberately have no matching automation target.
+    fn automate_native_parameter(&mut self, _device: u64, _param: u16, _value: f32, _frames: u32) {}
+    fn clear_native_automation(&mut self) {}
+    fn curve_native_parameter(&mut self, _device: u64, _param: u16, _span: AutomationSpan) {}
+    #[cfg(test)]
+    fn effective_native_parameter(&self, _param: usize) -> Option<f32> {
+        None
+    }
+    /// The control bank remains manual. Implementations apply these physical
+    /// overrides only to their own DSP state, including note-on parameters.
+    fn set_native_automation_frame(&mut self, _values: &[Option<f32>]) {}
+    fn manual_native_parameter(&self, _param: usize) -> Option<f32> {
+        None
+    }
 
     /// Deliver a complete channel MIDI message. The default implementation
     /// keeps the original single-part instrument contract: callers that do
@@ -56,6 +72,178 @@ pub trait Instrument: Send + fmt::Debug {
             0xE0 => self.pitch_bend(u16::from(data1) | (u16::from(data2) << 7)),
             _ => {}
         }
+    }
+}
+
+/// Prepared on the control thread, moved with the instrument's voice state.
+/// Ramps remain normalized until observation, so logarithmic/stepped fields
+/// use the same conversion as the UI. Arrays are sized once off the callback.
+#[derive(Debug)]
+pub struct AutomatedInstrument {
+    uid: u64,
+    inner: Box<dyn Instrument>,
+    infos: Vec<daw_core::params::DeviceParamInfo>,
+    ramps: Vec<Option<crate::params::Linear>>,
+    overrides: Vec<Option<f32>>,
+    curves: Vec<Option<AutomationSpan>>,
+    moving: usize,
+}
+
+impl AutomatedInstrument {
+    pub fn wrap(
+        spec: &daw_core::BuiltinInstrument,
+        inner: Box<dyn Instrument>,
+    ) -> Box<dyn Instrument> {
+        if spec.uid == 0 || spec.native_device().is_none() {
+            return inner;
+        }
+        let infos: Vec<_> = (0..=u16::MAX)
+            .map_while(|param| daw_core::params::instrument_param_info(spec, param))
+            .collect();
+        if infos.is_empty() {
+            return inner;
+        }
+        let len = infos.len();
+        Box::new(Self {
+            uid: spec.uid,
+            inner,
+            infos,
+            ramps: vec![None; len],
+            overrides: vec![None; len],
+            curves: vec![None; len],
+            moving: 0,
+        })
+    }
+
+    fn publish(&mut self, advance: bool) {
+        let mut changed = false;
+        let mut moving = 0;
+        for (((info, ramp), value), curve) in self
+            .infos
+            .iter()
+            .zip(&mut self.ramps)
+            .zip(&mut self.overrides)
+            .zip(&mut self.curves)
+        {
+            let next = if let Some(span) = curve {
+                // The scheduled endpoint clears this span with the exact point.
+                moving += 1;
+                Some(info.denormalize(if advance {
+                    span.next()
+                } else {
+                    span.value_at(0)
+                }))
+            } else {
+                ramp.as_mut().map(|ramp| {
+                    let v = if advance { ramp.next() } else { ramp.value };
+                    moving += usize::from(ramp.moving());
+                    info.denormalize(v)
+                })
+            };
+            if *value != next {
+                *value = next;
+                changed = true;
+            }
+        }
+        self.moving = moving;
+        if changed {
+            self.inner.set_native_automation_frame(&self.overrides);
+        }
+    }
+}
+
+impl Instrument for AutomatedInstrument {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.inner.effective_native_parameter(param)
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        self.inner.manual_native_parameter(param)
+    }
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.moving == 0 {
+            self.inner.render(left, right);
+            return;
+        }
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            self.publish(true);
+            self.inner
+                .render(std::slice::from_mut(l), std::slice::from_mut(r));
+        }
+    }
+    fn automate_native_parameter(&mut self, device: u64, param: u16, value: f32, frames: u32) {
+        if device != self.uid || !value.is_finite() {
+            return;
+        }
+        let index = usize::from(param);
+        let Some(info) = self.infos.get(index).copied() else {
+            return;
+        };
+        self.curves[index] = None;
+        let value = value.clamp(0.0, 1.0);
+        if frames == 0 {
+            self.ramps[index] = Some(crate::params::Linear::new(value));
+        } else {
+            let base = self
+                .inner
+                .manual_native_parameter(index)
+                .unwrap_or(info.default);
+            self.ramps[index]
+                .get_or_insert_with(|| crate::params::Linear::new(info.normalize(base)))
+                .set_target(value, frames);
+        }
+        self.publish(false);
+    }
+    fn curve_native_parameter(&mut self, device: u64, param: u16, span: AutomationSpan) {
+        if device == self.uid
+            && let Some(curve) = self.curves.get_mut(usize::from(param))
+        {
+            *curve = Some(span);
+            self.publish(false);
+        }
+    }
+    fn clear_native_automation(&mut self) {
+        self.ramps.fill(None);
+        self.curves.fill(None);
+        self.publish(false);
+    }
+    fn note_on(&mut self, note: u8, velocity: u8) {
+        // MIDI is dispatched before audio for this frame. Some instruments
+        // latch parameters (such as sample start) when a voice starts.
+        if self.curves.iter().any(Option::is_some) {
+            self.publish(false);
+        }
+        self.inner.note_on(note, velocity);
+    }
+    fn note_off(&mut self, note: u8) {
+        if self.curves.iter().any(Option::is_some) {
+            self.publish(false);
+        }
+        self.inner.note_off(note);
+    }
+    fn pitch_bend(&mut self, value: u16) {
+        self.inner.pitch_bend(value);
+    }
+    fn control_change(&mut self, controller: u8, value: u8) {
+        self.inner.control_change(controller, value);
+    }
+    fn program_change(&mut self, program: u8) {
+        self.inner.program_change(program);
+    }
+    fn channel_pressure(&mut self, value: u8) {
+        self.inner.channel_pressure(value);
+    }
+    fn all_notes_off(&mut self) {
+        self.inner.all_notes_off();
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+        if matches!(command & 0xF0, 0x80 | 0x90) && self.curves.iter().any(Option::is_some) {
+            self.publish(false);
+        }
+        self.inner.midi_message(channel, command, data1, data2);
     }
 }
 
@@ -810,5 +998,193 @@ mod tests {
         sf16.process_midi_message(7, 0xB0, 101, 127);
         sf16.process_midi_message(7, 0xB0, 100, 127);
         assert_eq!(sf16.part(7).unwrap().bend_range_st, 12);
+    }
+}
+
+#[cfg(test)]
+mod native_automation_tests {
+    use super::*;
+    use crate::{
+        drum_rack::{DrumRackInstrument, DrumRackParams, DrumRackShared, PADS},
+        graph::StereoFrame,
+        lnf1::{Lnf1Instrument, Lnf1ParamStore, Lnf1Params},
+        multisample::{MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared},
+        native::{NativeKind, NativeParamStore, build_native_instrument},
+        sampler::{SamplerInstrument, SamplerParams, SamplerShared},
+    };
+    use daw_core::BuiltinInstrument;
+
+    #[test]
+    fn sampler_note_on_latches_the_same_curve_value_after_a_seek() {
+        use crate::{ArrangementAction, ArrangementSchedule, AutomationCurve, AutomationParam};
+        use daw_core::{AutomationSegment, sampler_params::SamplerParam};
+        let spec = BuiltinInstrument::sampler(Default::default());
+        let param = SamplerParam::Start as u16;
+        let points = (0..4096)
+            .map(|i| {
+                let value = i as f32 / 4096.0;
+                StereoFrame {
+                    left: value,
+                    right: value,
+                }
+            })
+            .collect::<Vec<_>>();
+        let sample: Arc<[StereoFrame]> = points.into();
+        let make = || {
+            AutomatedInstrument::wrap(
+                &spec,
+                Box::new(SamplerInstrument::new(
+                    48_000,
+                    Some(sample.clone()),
+                    SamplerShared::new(SamplerParams::default()),
+                )),
+            )
+        };
+        let schedule = ArrangementSchedule::new(
+            Vec::new(),
+            vec![AutomationCurve {
+                node: 1,
+                param: AutomationParam::NativeEffect {
+                    device: spec.uid,
+                    param,
+                },
+                points: vec![(0, 0.0), (16, 0.7)],
+                segments: vec![AutomationSegment::Curve {
+                    bend: 0.5.try_into().unwrap(),
+                }],
+            }],
+        );
+        let span_at = |frame| {
+            schedule
+                .chase_at(frame)
+                .into_iter()
+                .find_map(|action| match action {
+                    ArrangementAction::Curve { span, .. } => Some(span),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let mut continuous = make();
+        continuous.curve_native_parameter(spec.uid, param, span_at(0));
+        continuous.render(&mut [0.0; 8], &mut [0.0; 8]);
+        continuous.note_on(60, 127);
+        let mut sought = make();
+        sought.curve_native_parameter(spec.uid, param, span_at(8));
+        sought.midi_message(0, 0x90, 60, 127);
+        let mut live_l = [0.0; 8];
+        let mut live_r = [0.0; 8];
+        let mut seek_l = [0.0; 8];
+        let mut seek_r = [0.0; 8];
+        continuous.render(&mut live_l, &mut live_r);
+        sought.render(&mut seek_l, &mut seek_r);
+        assert!(live_l.iter().any(|sample| *sample > 0.0));
+        assert_eq!((live_l, live_r), (seek_l, seek_r));
+    }
+
+    #[test]
+    fn native_instrument_automation_reaches_each_dsp_bank_and_keeps_manual_state() {
+        let mut devices: Vec<(BuiltinInstrument, Box<dyn Instrument>)> = NativeKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let spec = BuiltinInstrument::new(kind.bank(), kind.presets()[0].name);
+                let store = NativeParamStore::new(&kind.default_values());
+                (spec, build_native_instrument(kind, 48_000, store))
+            })
+            .collect();
+        let lnf = Lnf1ParamStore::new(Lnf1Params::default());
+        devices.push((
+            BuiltinInstrument::new(daw_core::LNF1_BANK, "default"),
+            Box::new(Lnf1Instrument::with_param_store(48_000, lnf)),
+        ));
+        let pcm: Arc<[StereoFrame]> = (0..4096)
+            .map(|i| StereoFrame {
+                left: (i as f32 * 0.1).sin() * 0.1,
+                right: (i as f32 * 0.1).sin() * 0.1,
+            })
+            .collect::<Vec<_>>()
+            .into();
+        devices.push((
+            BuiltinInstrument::new(daw_core::SAMPLER_BANK, "default"),
+            Box::new(SamplerInstrument::new(
+                48_000,
+                Some(pcm.clone()),
+                SamplerShared::new(SamplerParams::default()),
+            )),
+        ));
+        let samples: [Option<Arc<[StereoFrame]>>; PADS] =
+            core::array::from_fn(|_| Some(pcm.clone()));
+        devices.push((
+            BuiltinInstrument::new(daw_core::DRUM_RACK_BANK, "default"),
+            Box::new(DrumRackInstrument::new(
+                48_000,
+                samples,
+                DrumRackShared::new(DrumRackParams::default()),
+            )),
+        ));
+        devices.push((
+            BuiltinInstrument::new(daw_core::MULTISAMPLER_BANK, "default"),
+            Box::new(MultiSamplerInstrument::new(
+                48_000,
+                Arc::new(MultiSampleSet::default()),
+                MultiSamplerShared::new(&daw_core::MultiSamplerState::default()),
+            )),
+        ));
+        assert_eq!(devices.len(), 8);
+        let mut slots = 0;
+        for (spec, inner) in devices {
+            let mut voice = AutomatedInstrument::wrap(&spec, inner);
+            // MultiSamplerSet::default is empty; exercise its controls without
+            // issuing notes into the unindexed synthetic set.
+            if spec.bank != daw_core::MULTISAMPLER_BANK {
+                voice.note_on(60, 100);
+            }
+            for info in (0..=u16::MAX)
+                .map_while(|param| daw_core::params::instrument_param_info(&spec, param))
+            {
+                let param = usize::from(info.index);
+                let before = voice.manual_native_parameter(param).unwrap();
+                // Respect the sampler's paired region constraint while testing
+                // the individual physical controls.
+                let (lo, hi) = if spec.bank == daw_core::SAMPLER_BANK && info.name == "Start" {
+                    (0.0, 0.8)
+                } else if spec.bank == daw_core::SAMPLER_BANK && info.name == "End" {
+                    (0.2, 1.0)
+                } else {
+                    (0.0, 1.0)
+                };
+                voice.automate_native_parameter(spec.uid, info.index, lo, 0);
+                for (target, frames) in [(hi, 11), (lo, 17), (hi, 9)] {
+                    voice.automate_native_parameter(spec.uid, info.index, target, frames);
+                    let mut l = [0.0; 17];
+                    let mut r = [0.0; 17];
+                    voice.render(&mut l[..frames as usize], &mut r[..frames as usize]);
+                    assert!(
+                        l.iter().chain(&r).all(|s| s.is_finite()),
+                        "{} {}",
+                        spec.bank,
+                        info.name
+                    );
+                    let actual = voice.effective_native_parameter(param).unwrap();
+                    let expected = info.denormalize(target);
+                    assert!(
+                        (actual - expected).abs() <= 0.0002 * expected.abs().max(1.0),
+                        "{} {} {actual} != {expected}",
+                        spec.bank,
+                        info.name
+                    );
+                }
+                assert_eq!(voice.manual_native_parameter(param), Some(before));
+                voice.clear_native_automation();
+                assert!(
+                    (voice.effective_native_parameter(param).unwrap() - before).abs()
+                        <= 0.0002 * before.abs().max(1.0),
+                    "{} {} clear",
+                    spec.bank,
+                    info.name
+                );
+                slots += 1;
+            }
+        }
+        assert!(slots >= 200, "{slots} instrument slots");
     }
 }

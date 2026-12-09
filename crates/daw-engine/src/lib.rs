@@ -39,7 +39,8 @@ pub mod slicing;
 pub mod track_capture;
 
 pub use arrangement_schedule::{
-    ArrangementSchedule, AutomationCurve, AutomationParam, ScheduleCursor, TimedCommand,
+    ArrangementAction, ArrangementSchedule, AutomationCurve, AutomationParam, ScheduleCursor,
+    TimedArrangementAction, TimedCommand,
 };
 pub use audio_file::{AudioLoadError, decode_to_source};
 pub use daw_core::time::{MusicalTime, TempoMap};

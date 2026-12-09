@@ -261,6 +261,8 @@ pub(crate) struct ParamFeed {
     generation: u32,
     countdown: u32,
     pub(crate) values: [f32; MAX_NATIVE_PARAMS],
+    manual: [f32; MAX_NATIVE_PARAMS],
+    overrides: [Option<f32>; MAX_NATIVE_PARAMS],
 }
 
 const POLL_INTERVAL: u32 = 64;
@@ -276,6 +278,8 @@ impl ParamFeed {
             generation,
             countdown: POLL_INTERVAL,
             values,
+            manual: values,
+            overrides: [None; MAX_NATIVE_PARAMS],
         }
     }
 
@@ -287,15 +291,41 @@ impl ParamFeed {
             return false;
         }
         self.countdown = POLL_INTERVAL;
-        self.store.poll(&mut self.generation, &mut self.values)
+        let changed = self.store.poll(&mut self.generation, &mut self.manual);
+        if changed {
+            self.merge_overrides();
+        }
+        changed
+    }
+
+    fn merge_overrides(&mut self) {
+        for (i, dst) in self.values.iter_mut().enumerate() {
+            *dst = self.overrides[i].unwrap_or(self.manual[i]);
+        }
+    }
+
+    pub(crate) fn set_overrides(&mut self, values: &[Option<f32>]) -> bool {
+        self.overrides.fill(None);
+        for (dst, value) in self.overrides.iter_mut().zip(values) {
+            *dst = *value;
+        }
+        self.store.poll(&mut self.generation, &mut self.manual);
+        let previous = self.values;
+        self.merge_overrides();
+        previous != self.values
+    }
+
+    pub(crate) fn manual_parameter(&self, param: usize) -> Option<f32> {
+        self.manual.get(param).copied()
     }
 
     /// Load a factory preset locally (MIDI program change). The UI-facing
     /// store is left unchanged; the next UI edit wins again.
     pub(crate) fn load_preset(&mut self, preset: &NativePreset) {
-        for (dst, value) in self.values.iter_mut().zip(preset.values) {
+        for (dst, value) in self.manual.iter_mut().zip(preset.values) {
             *dst = *value;
         }
+        self.merge_overrides();
     }
 }
 
@@ -341,6 +371,16 @@ struct Trimmed {
 }
 
 impl Instrument for Trimmed {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.inner.effective_native_parameter(param)
+    }
+    fn set_native_automation_frame(&mut self, values: &[Option<f32>]) {
+        self.inner.set_native_automation_frame(values);
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        self.inner.manual_native_parameter(param)
+    }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.inner.render(left, right);
         for sample in left.iter_mut().chain(right.iter_mut()) {

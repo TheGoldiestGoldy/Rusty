@@ -841,7 +841,7 @@ mod step_sequencer_tests {
             let frame_at = studio.project.tempo_map
                 .sample_frame_at(MusicalTime::from_ticks(step * PPQ / 4), studio.sample_rate).unwrap();
             studio.compiled_arrangement_schedule().events().iter().any(|(at, command)| *at == frame_at
-                && matches!(command, EngineCommand::NoteOn { node: n, note: 38, .. } if *n == node))
+                && matches!(command.engine_command(), Some(EngineCommand::NoteOn { node: n, note: 38, .. }) if n == node))
         };
         assert!(!has_snare_at(&studio, 4));
         click(&ctx, &mut studio, g.cell_center(2, 4), none);
@@ -858,6 +858,6 @@ mod step_sequencer_tests {
         let frame_at = studio.project.tempo_map
             .sample_frame_at(MusicalTime::from_ticks(12 * PPQ / 4), studio.sample_rate).unwrap();
         assert!(studio.schedule.events().iter().any(|(at, command)| *at == frame_at
-            && matches!(command, EngineCommand::NoteOn { note: 38, .. })));
+            && matches!(command.engine_command(), Some(EngineCommand::NoteOn { note: 38, .. }))));
     }
 }
