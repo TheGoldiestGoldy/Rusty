@@ -175,71 +175,35 @@ fn spawn_wav_writer_until(
     channels: u16,
     preview: Arc<CapturePreview>,
     capture_clock: Option<Arc<CaptureClock>>,
-) -> Result<std::thread::JoinHandle<Result<u64, String>>, String> {
+) -> Result<std::thread::JoinHandle<Result<FinalizedRecording, String>>, String> {
     spawn_wav_writer_from(path, move |_| consumer.pop().ok(), stopped, rate, channels, preview, capture_clock)
 }
 
 fn spawn_wav_writer_from(
     path: PathBuf,
-    mut next_frame: impl FnMut(bool) -> Option<StereoFrame> + Send + 'static,
+    next_frame: impl FnMut(bool) -> Option<StereoFrame> + Send + 'static,
     stopped: impl Fn() -> bool + Send + 'static,
     rate: u32,
     channels: u16,
     preview: Arc<CapturePreview>,
     capture_clock: Option<Arc<CaptureClock>>,
-) -> Result<std::thread::JoinHandle<Result<u64, String>>, String> {
-    std::thread::Builder::new().name("rustie-wav-recorder".into())
-        .spawn(move || -> Result<u64, String> {
-            let spec = hound::WavSpec { channels, sample_rate: rate,
-                bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
-            let mut wav = hound::WavWriter::create(path, spec)
-                .map_err(|e| format!("Create recording: {e}"))?;
-            let mut frames = 0_u64;
-            let mut frames_per_bin = preview.0.lock().unwrap().frames_per_bin;
-            let mut peak = 0.0_f32;
-            loop {
-                // Read the stop flag before checking the ring. Once stop is
-                // visible, all frames published by the retired input stream
-                // must be visible to this pop too.
-                let stopping = stopped();
-                match next_frame(stopping) {
-                    Some(frame) => {
-                        if frames == 0 && let Some(clock) = &capture_clock {
-                            let padding = clock.timed_first_offset.load(Ordering::Acquire);
-                            for _ in 0..padding.saturating_mul(u64::from(channels)) {
-                                wav.write_sample(0.0_f32).map_err(|e| e.to_string())?;
-                            }
-                            frames = padding;
-                            for _ in 0..padding / frames_per_bin {
-                                frames_per_bin = preview.0.lock().unwrap().push(0.0);
-                            }
-                        }
-                        wav.write_sample(frame.left).map_err(|e| e.to_string())?;
-                        if channels == 2 {
-                            wav.write_sample(frame.right).map_err(|e| e.to_string())?;
-                        }
-                        frames += 1;
-                        peak = peak.max(frame.left.abs()).max(frame.right.abs());
-                        if frames.is_multiple_of(frames_per_bin) {
-                            frames_per_bin = preview.0.lock().unwrap().push(peak);
-                            peak = 0.0;
 ) -> Result<std::thread::JoinHandle<Result<FinalizedRecording, String>>, String> {
     // Claim the partial path before starting capture. An existing partial
     // can belong to another writer or a take the owner wants to recover.
     let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)
         .map_err(|error| format!("Create recording {}: {error}", path.display()))?;
+    let index_file = file.try_clone().map_err(|error| error.to_string())?;
     std::thread::Builder::new().name("rustie-wav-recorder".into())
-        .spawn(move || -> Result<FinalizedRecording, String> {
-            write_take(file, consumer, stopped, rate, channels, preview, capture_clock)
-        }).map_err(|e| {
+        .spawn(move || write_take_from(file, index_file, next_frame, stopped, rate, channels, preview, capture_clock))
+        .map_err(|error| {
             let _ = fs::remove_file(path);
-            format!("Start WAV writer: {e}")
+            format!("Start WAV writer: {error}")
         })
 }
 
 fn write_take(
     file: fs::File,
-    mut consumer: rtrb::Consumer<StereoFrame>,
+    consumer: rtrb::Consumer<StereoFrame>,
     stopped: impl Fn() -> bool,
     rate: u32,
     channels: u16,
@@ -247,26 +211,38 @@ fn write_take(
     capture_clock: Option<Arc<CaptureClock>>,
 ) -> Result<FinalizedRecording, String> {
     let index_file = file.try_clone().map_err(|error| error.to_string())?;
+    write_take_from(file, index_file, move |_| consumer.pop().ok(), stopped, rate, channels, preview, capture_clock)
+}
+
+fn write_take_from(
+    file: fs::File,
+    index_file: fs::File,
+    mut next_frame: impl FnMut(bool) -> Option<StereoFrame>,
+    stopped: impl Fn() -> bool,
+    rate: u32,
+    channels: u16,
+    preview: Arc<CapturePreview>,
+    capture_clock: Option<Arc<CaptureClock>>,
+) -> Result<FinalizedRecording, String> {
     let mut index = RecordingIndex::new(rate, channels).map_err(|error| error.to_string())?;
     let spec = hound::WavSpec { channels, sample_rate: rate,
         bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
     let mut wav = hound::WavWriter::new(std::io::BufWriter::new(file), spec)
-        .map_err(|e| format!("Create recording: {e}"))?;
+        .map_err(|error| format!("Create recording: {error}"))?;
     let mut frames = 0_u64;
     let mut frames_per_bin = preview.0.lock().unwrap().frames_per_bin;
     let mut peak = 0.0_f32;
     loop {
-        // Read the stop flag before checking the ring. Once stop is
-        // visible, all frames published by the retired input stream
-        // must be visible to this pop too.
+        // Read the stop flag before checking the ring. Once stop is visible,
+        // all frames published by the retired input stream are visible too.
         let stopping = stopped();
-        match consumer.pop() {
-            Ok(frame) => {
+        match next_frame(stopping) {
+            Some(frame) => {
                 if frames == 0 && let Some(clock) = &capture_clock {
                     let padding = clock.timed_first_offset.load(Ordering::Acquire);
                     for _ in 0..padding {
                         for _ in 0..channels {
-                            wav.write_sample(0.0_f32).map_err(|e| e.to_string())?;
+                            wav.write_sample(0.0_f32).map_err(|error| error.to_string())?;
                         }
                         index.push(StereoFrame::ZERO);
                     }
@@ -274,12 +250,10 @@ fn write_take(
                     for _ in 0..padding / frames_per_bin {
                         frames_per_bin = preview.0.lock().unwrap().push(0.0);
                     }
-                    None if stopping => break,
-                    None => std::thread::sleep(Duration::from_millis(2)),
                 }
-                wav.write_sample(frame.left).map_err(|e| e.to_string())?;
+                wav.write_sample(frame.left).map_err(|error| error.to_string())?;
                 if channels == 2 {
-                    wav.write_sample(frame.right).map_err(|e| e.to_string())?;
+                    wav.write_sample(frame.right).map_err(|error| error.to_string())?;
                 }
                 index.push(frame);
                 frames += 1;
@@ -289,11 +263,11 @@ fn write_take(
                     peak = 0.0;
                 }
             }
-            Err(_) if stopping => break,
-            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+            None if stopping => break,
+            None => std::thread::sleep(Duration::from_millis(2)),
         }
     }
-    wav.finalize().map_err(|e| e.to_string())?;
+    wav.finalize().map_err(|error| error.to_string())?;
     index.finish(index_file).map_err(|error| error.to_string())
 }
 

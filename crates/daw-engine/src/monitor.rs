@@ -128,7 +128,6 @@ impl RecordingMonitor {
             return StereoFrame::ZERO;
         }
         let frame = self.load_frame(*cursor, Ordering::Relaxed);
-        let frame = self.read(*cursor);
         *cursor = cursor.saturating_add(1);
         frame
     }
@@ -150,8 +149,6 @@ impl RecordingMonitor {
 
     fn load_frame(&self, index: u64, order: Ordering) -> StereoFrame {
         let value = self.frames[index as usize % MONITOR_FRAMES].load(order);
-    fn read(&self, index: u64) -> StereoFrame {
-        let value = self.frames[index as usize % MONITOR_FRAMES].load(Ordering::Relaxed);
         StereoFrame {
             left: f32::from_bits((value >> 32) as u32),
             right: f32::from_bits(value as u32),

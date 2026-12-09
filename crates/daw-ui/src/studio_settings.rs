@@ -400,7 +400,6 @@ impl Studio {
         } else {
             buffer_latency_ms(if measured_frames > 0 { measured_frames } else { self.buffer_frames }, info.sample_rate)
         };
-        let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS",
         let xruns = telemetry.health.backend_xruns.load(Ordering::Relaxed);
         let gaps = telemetry.health.timing_gaps.load(Ordering::Relaxed);
         let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS · XRUN {xruns} · GAPS {gaps}",
@@ -649,19 +648,6 @@ impl Studio {
         eg_group_row(ui, "buffer", None);
         ui.add_space(4.0);
         let mut frames = self.buffer_frames;
-        let mut selected = false;
-        let rate = self.sample_rate;
-        let (buffer, restart) = ui.horizontal(|ui| {
-            let buffer = egui::ComboBox::from_id_salt("settings_buffer_frames")
-                .selected_text(format!("{frames} · {:.1} ms", buffer_latency_ms(frames, rate)))
-                .show_ui(ui, |ui| {
-                    for size in AUDIO_BUFFER_SIZES {
-                        selected |= ui.selectable_value(&mut frames, size,
-                            format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate))).clicked();
-                    }
-                })
-                .response
-                .help("BUFFER SIZE", "Smaller buffers lower the delay between playing and hearing, but need more CPU. If the XRUN counter climbs, pick a larger size. JACK and PipeWire-JACK use the server's size.");
         let (buffer, restart) = ui.horizontal(|ui| {
             let buffer = self.audio_buffer_picker(ui, "settings_buffer_frames", &mut frames);
             let restart = eg_key(ui, "settings-restart-audio", Vec2::new(132.0, 28.0), "RESTART AUDIO",
@@ -674,7 +660,7 @@ impl Studio {
         }).inner;
         self.settings_anchor(ui, "Buffer size", buffer);
         self.settings_anchor(ui, "Restart audio", restart);
-        if selected { self.set_buffer_frames(frames); }
+        self.set_buffer_frames(frames);
         ui.add_space(8.0);
         eg_group_row(ui, "status", None);
         ui.add_space(4.0);

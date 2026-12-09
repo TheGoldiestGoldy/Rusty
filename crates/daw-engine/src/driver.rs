@@ -333,18 +333,6 @@ impl AudioDriver {
         stream
             .play()
             .map_err(|error| DriverError::Cpal(failure(format!("play stream: {error}"))))?;
-            .map_err(|error| {
-                DriverError::Cpal(format!(
-                    "Open {} output {} at {} Hz: {error}",
-                    info.backend, info.device_id, info.sample_rate
-                ))
-            })?;
-        stream.play().map_err(|error| {
-            DriverError::Cpal(format!(
-                "Start {} output {}: {error}",
-                info.backend, info.device_id
-            ))
-        })?;
         if let Some(expected) = &desired.device_id
             && !opened_id
                 .as_ref()
@@ -481,12 +469,6 @@ fn select_device(
     minimum_channels: usize,
     jack_ports: Option<&[String]>,
 ) -> Result<(Device, StreamConfig, DriverInfo), DriverError> {
-    let host_id = match backend {
-        Backend::Jack => cpal::HostId::Jack,
-        Backend::Alsa => cpal::HostId::Alsa,
-        Backend::PulseAudio => cpal::HostId::PulseAudio,
-        Backend::PipeWire => unreachable!("native PipeWire does not use CPAL"),
-    };
     let host_id = host_id(backend);
     if !cpal::available_hosts().contains(&host_id) {
         return Err(DriverError::NoDevice(format!(
@@ -640,6 +622,7 @@ fn host_id(backend: Backend) -> cpal::HostId {
         Backend::Jack => cpal::HostId::Jack,
         Backend::Alsa => cpal::HostId::Alsa,
         Backend::PulseAudio => cpal::HostId::PulseAudio,
+        Backend::PipeWire => unreachable!("native PipeWire does not use CPAL"),
     }
 }
 
@@ -656,12 +639,6 @@ pub fn output_devices(backend: Backend) -> Vec<DeviceChoice> {
 pub fn enumerate_device_names() -> Vec<(String, String)> {
     let mut outputs = Vec::new();
     for backend in [Backend::Jack, Backend::PulseAudio, Backend::Alsa] {
-        let host_id = match backend {
-            Backend::Jack => cpal::HostId::Jack,
-            Backend::Alsa => cpal::HostId::Alsa,
-            Backend::PulseAudio => cpal::HostId::PulseAudio,
-            Backend::PipeWire => unreachable!("native PipeWire does not use CPAL"),
-        };
         let host_id = host_id(backend);
         if let Ok(host) = cpal::host_from_id(host_id)
             && let Ok(devices) = host.output_devices()

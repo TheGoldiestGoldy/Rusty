@@ -570,7 +570,7 @@ impl Source {
     pub(crate) fn sample(&mut self, position: u64, sample_rate: u32) -> StereoFrame {
         match self {
             Self::Silence => StereoFrame::ZERO,
-            Self::LiveInput { monitor, cursor } => monitor.take(cursor),
+            Self::LiveInput { monitor, cursor } => monitor.take_clocked(cursor),
             #[cfg(feature = "native-pipewire")]
             Self::PipeWireInput {
                 capture,
@@ -590,7 +590,6 @@ impl Source {
                     fallback.take(fallback_cursor)
                 }
             }
-            Self::LiveInput { monitor, cursor } => monitor.take_clocked(cursor),
             Self::Metronome {
                 bpm,
                 beats_per_bar,

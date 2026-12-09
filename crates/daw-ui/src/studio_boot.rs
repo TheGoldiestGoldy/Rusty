@@ -376,16 +376,13 @@ impl Boot {
             let spawned = std::thread::Builder::new()
                 .name("rusty-boot-audio".into())
                 .spawn(move || {
-                    let rate = if config.backend_preference == Backend::PipeWire {
-                        preferred_rate.unwrap_or(48_000)
-                    } else {
-                        Studio::negotiate_sample_rate()
+                    let rate = match config.backend_preference {
+                        Backend::PipeWire => preferred_rate.unwrap_or(48_000),
+                        Backend::Jack => daw_engine::driver::jack_sample_rate()
+                            .unwrap_or_else(Studio::negotiate_sample_rate),
+                        _ => Studio::negotiate_sample_rate(),
                     };
                     config.sample_rate = rate;
-                    let jack_rate = (backend == Backend::Jack)
-                        .then(daw_engine::driver::jack_sample_rate)
-                        .flatten();
-                    let rate = jack_rate.unwrap_or_else(Studio::negotiate_sample_rate);
                     let _ = sender.send(AudioBootMessage::Rate(rate));
                     let mut builder = GraphBuilder::new(rate);
                     builder.add_node(NodeSpec::master(MASTER_ID));
