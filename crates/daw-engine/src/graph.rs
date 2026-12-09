@@ -6,6 +6,7 @@ use crate::arrangement_schedule::AutomationSpan;
 use crate::effects::{EffectRack, KEY_SLOTS, KeyInputs};
 use crate::instruments::Instrument;
 use crate::live_plugin::{LiveMidiMessage, PluginTransportTimeline};
+use crate::midi_fx::{MidiFxChain, MidiFxEventBuffer};
 use crate::monitor::{MonitorCursor, RecordingMonitor};
 use daw_core::{TempoMap, TimeSignature};
 use std::f32::consts::TAU;
@@ -842,6 +843,9 @@ pub struct NodeSpec {
     pub latency_samples: usize,
     pub source: Source,
     pub effects: EffectRack,
+    /// Fixed-capacity MIDI processors before this node's instrument.
+    /// Prepared by the control thread for tracks with MIDI effects.
+    pub midi_fx: Option<Box<MidiFxChain>>,
     /// Session playback: every slot clip of one track (see `session.rs`).
     pub session: Option<crate::session::SessionLane>,
     /// Structural identity of this node's sound source for state-preserving
@@ -946,19 +950,76 @@ impl NodeSpec {
             latency_samples: 0,
             source,
             effects: EffectRack::default(),
+            midi_fx: None,
             session: None,
             state_key: 0,
         }
     }
     /// Deliver one MIDI message to this node's instrument and live plug-ins.
     pub(crate) fn live_midi(&mut self, channel: u8, message: LiveMidiMessage, sample_rate: u32) {
-        deliver_live_midi(
-            &mut self.source,
-            &mut self.effects,
-            channel,
-            message,
-            sample_rate,
-        );
+        self.live_midi_at(0, channel, message, sample_rate);
+    }
+
+    pub(crate) fn live_midi_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+    ) {
+        self.live_midi_with_scale_at(frame, channel, message, sample_rate, None);
+    }
+
+    pub(crate) fn live_midi_with_scale_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+        scale: Option<daw_core::ScaleDefinition>,
+    ) {
+        let Some(chain) = &mut self.midi_fx else {
+            deliver_live_midi(
+                &mut self.source,
+                &mut self.effects,
+                channel,
+                message,
+                sample_rate,
+            );
+            return;
+        };
+        let mut output = MidiFxEventBuffer::default();
+        chain.input_with_scale(frame, channel, message, scale, &mut output);
+        for event in output.as_slice() {
+            if let Some(message) = event.message {
+                deliver_live_midi(
+                    &mut self.source,
+                    &mut self.effects,
+                    event.channel,
+                    message,
+                    sample_rate,
+                );
+            }
+        }
+    }
+
+    fn process_midi_frame(&mut self, frame: u64, sample_rate: u32) {
+        let Some(chain) = &mut self.midi_fx else {
+            return;
+        };
+        let mut output = MidiFxEventBuffer::default();
+        chain.process_frame(frame, &mut output);
+        for event in output.as_slice() {
+            if let Some(message) = event.message {
+                deliver_live_midi(
+                    &mut self.source,
+                    &mut self.effects,
+                    event.channel,
+                    message,
+                    sample_rate,
+                );
+            }
+        }
     }
 
     /// Send the pitch-bend range as RPN 0 to this node's instrument and live
@@ -981,6 +1042,7 @@ impl NodeSpec {
             latency_samples: 0,
             source: Source::midi_sine(),
             effects: EffectRack::default(),
+            midi_fx: None,
             session: None,
             state_key: 0,
         }
@@ -994,6 +1056,7 @@ impl NodeSpec {
             latency_samples: 0,
             source: Source::Silence,
             effects: EffectRack::default(),
+            midi_fx: None,
             session: None,
             state_key: 0,
         }
@@ -1007,6 +1070,7 @@ impl NodeSpec {
             latency_samples: 0,
             source: Source::Silence,
             effects: EffectRack::default(),
+            midi_fx: None,
             session: None,
             state_key: 0,
         }
@@ -1762,8 +1826,48 @@ impl AudioGraph {
         self.live_midi(id, 0, LiveMidiMessage::NoteOn(note, velocity));
     }
 
+    pub(crate) fn note_on_at(&mut self, frame: u64, id: u32, note: u8, velocity: u8) {
+        self.live_midi_at(frame, id, 0, LiveMidiMessage::NoteOn(note, velocity));
+    }
+
+    pub(crate) fn note_on_with_scale_at(
+        &mut self,
+        frame: u64,
+        id: u32,
+        note: u8,
+        velocity: u8,
+        scale: daw_core::ScaleDefinition,
+    ) {
+        let rate = self.sample_rate;
+        if let Some(node) = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id && node.kind == NodeKind::MidiTrack)
+        {
+            node.live_midi_with_scale_at(
+                frame,
+                0,
+                LiveMidiMessage::NoteOn(note, velocity),
+                rate,
+                Some(scale),
+            );
+        }
+    }
+
+    pub(crate) fn rebase_midi_fx_clock(&mut self, from: u64, to: u64) {
+        for node in &mut self.nodes {
+            if let Some(chain) = &mut node.midi_fx {
+                chain.rebase_clock(from, to);
+            }
+        }
+    }
+
     pub fn note_off(&mut self, id: u32, note: u8) {
         self.live_midi(id, 0, LiveMidiMessage::NoteOff(note));
+    }
+
+    pub(crate) fn note_off_at(&mut self, frame: u64, id: u32, note: u8) {
+        self.live_midi_at(frame, id, 0, LiveMidiMessage::NoteOff(note));
     }
 
     /// Kill only this MIDI clip's voices when a Session slot switches.
@@ -1772,13 +1876,23 @@ impl AudioGraph {
     }
 
     pub fn live_midi(&mut self, id: u32, channel: u8, message: LiveMidiMessage) {
+        self.live_midi_at(0, id, channel, message);
+    }
+
+    pub(crate) fn live_midi_at(
+        &mut self,
+        frame: u64,
+        id: u32,
+        channel: u8,
+        message: LiveMidiMessage,
+    ) {
         let rate = self.sample_rate;
         if let Some(node) = self
             .nodes
             .iter_mut()
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
-            node.live_midi(channel, message, rate);
+            node.live_midi_at(frame, channel, message, rate);
         }
     }
 
@@ -1800,6 +1914,9 @@ impl AudioGraph {
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             node.effects
                 .automate_native_effect(device, param, value, frames);
+            if let Some(chain) = &mut node.midi_fx {
+                chain.automate_param(device, param, value, frames);
+            }
             if let Source::SoundFont { instrument } = &mut node.source {
                 instrument.automate_native_parameter(device, param, value, frames);
             }
@@ -1815,6 +1932,9 @@ impl AudioGraph {
     ) {
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             node.effects.curve_native_parameter(device, param, span);
+            if let Some(chain) = &mut node.midi_fx {
+                chain.curve_param(device, param, span);
+            }
             if let Source::SoundFont { instrument } = &mut node.source {
                 instrument.curve_native_parameter(device, param, span);
             }
@@ -1848,6 +1968,9 @@ impl AudioGraph {
     pub(crate) fn clear_native_effect_automation(&mut self) {
         for node in &mut self.nodes {
             node.effects.clear_native_effect_automation();
+            if let Some(chain) = &mut node.midi_fx {
+                chain.clear_automation();
+            }
             if let Source::SoundFont { instrument } = &mut node.source {
                 instrument.clear_native_automation();
             }
@@ -1902,6 +2025,9 @@ impl AudioGraph {
     pub fn reset(&mut self) {
         for node in &mut self.nodes {
             node.source.all_notes_off();
+            if let Some(chain) = &mut node.midi_fx {
+                chain.reset();
+            }
             node.effects.reset();
         }
         self.reset_controllers();
@@ -1926,26 +2052,60 @@ impl AudioGraph {
         }
     }
 
+    /// Generated notes and queued strums/gates belong to the old loop lap.
+    /// Leave other tracks and audio effect tails alone.
+    pub(crate) fn release_midi_fx_notes(&mut self) {
+        for node in &mut self.nodes {
+            if node
+                .midi_fx
+                .as_deref()
+                .is_some_and(MidiFxChain::has_enabled_devices)
+            {
+                node.live_midi(0, LiveMidiMessage::Panic, self.sample_rate);
+            }
+        }
+    }
+
     /// Render `out.len()` (at most [`MAX_BLOCK`]) consecutive frames starting
     /// at `project_frame`, node by node: each node runs its whole block before
     /// the next, keeping its DSP state hot in cache. Bit-identical to calling
     /// [`Self::render_frame`] once per frame. Realtime graphs use buffers
     /// sized at build time. Offline clip sources can read files here.
     pub fn render_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
-        self.render_block_scoped(project_frame, out, true);
+        self.render_block_scoped(project_frame, project_frame, out, true);
     }
 
     /// Block version of [`Self::render_midi_frame`].
     pub fn render_midi_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
-        self.render_block_scoped(project_frame, out, false);
+        self.render_midi_block_at(project_frame, project_frame, out);
     }
 
-    fn render_block_scoped(&mut self, start: u64, out: &mut [StereoFrame], with_audio: bool) {
+    pub(crate) fn render_midi_block_at(
+        &mut self,
+        project_frame: u64,
+        midi_frame: u64,
+        out: &mut [StereoFrame],
+    ) {
+        self.render_block_scoped(project_frame, midi_frame, out, false);
+    }
+
+    fn render_block_scoped(
+        &mut self,
+        start: u64,
+        midi_start: u64,
+        out: &mut [StereoFrame],
+        with_audio: bool,
+    ) {
         let len = out.len().min(MAX_BLOCK);
         let mut done = 0;
         while done < len {
             let span = self.limit_latency_span(len - done);
-            let job = self.block_job(start + done as u64, span, with_audio);
+            let job = self.block_job_at(
+                start + done as u64,
+                midi_start + done as u64,
+                span,
+                with_audio,
+            );
             for level in &self.levels {
                 for &index in level {
                     // SAFETY: the graph is otherwise untouched, and a node only
@@ -1961,6 +2121,16 @@ impl AudioGraph {
 
     /// Raw view of the per-node state one block touches. See [`BlockJob`].
     pub(crate) fn block_job(&mut self, start: u64, len: usize, with_audio: bool) -> BlockJob {
+        self.block_job_at(start, start, len, with_audio)
+    }
+
+    pub(crate) fn block_job_at(
+        &mut self,
+        start: u64,
+        midi_start: u64,
+        len: usize,
+        with_audio: bool,
+    ) -> BlockJob {
         self.prepare_live_latency(len.min(MAX_BLOCK));
         BlockJob {
             nodes: self.nodes.as_mut_ptr(),
@@ -1981,6 +2151,7 @@ impl AudioGraph {
             curve_flags: self.curve_flags.as_ptr(),
             sample_rate: self.sample_rate,
             start,
+            midi_start,
             len: len.min(MAX_BLOCK),
             with_audio,
         }
@@ -2118,7 +2289,7 @@ impl AudioGraph {
     /// One frame of signal flow, no allocation, file IO, locks, or sleeping.
     /// The graph and all routes must remain structurally unchanged while rendering.
     pub fn render_frame(&mut self, project_frame: u64) -> StereoFrame {
-        self.render_frame_scoped(project_frame, true, None)
+        self.render_frame_scoped(project_frame, project_frame, true, None)
     }
 
     /// [`Self::render_frame`] for the graph fading out after a live swap:
@@ -2130,7 +2301,17 @@ impl AudioGraph {
         with_audio: bool,
         lender: &[StereoFrame],
     ) -> StereoFrame {
-        self.render_frame_scoped(project_frame, with_audio, Some(lender))
+        self.render_frame_lent_at(project_frame, project_frame, with_audio, lender)
+    }
+
+    pub(crate) fn render_frame_lent_at(
+        &mut self,
+        project_frame: u64,
+        midi_frame: u64,
+        with_audio: bool,
+        lender: &[StereoFrame],
+    ) -> StereoFrame {
+        self.render_frame_scoped(project_frame, midi_frame, with_audio, Some(lender))
     }
 
     /// Source frames of the last `render_frame`, by node index.
@@ -2246,15 +2427,31 @@ impl AudioGraph {
             // A live plug-in whose running-worker identity is unchanged keeps
             // its worker process and bridge across the swap, whatever else
             // changed in the node (clips, devices, track name).
-            self.nodes[index]
+            let adopted_live = self.nodes[index]
                 .effects
                 .adopt_live_from(&mut old.nodes[from].effects);
+            let same_midi_fx = match (&self.nodes[index].midi_fx, &old.nodes[from].midi_fx) {
+                (Some(current), Some(previous)) => current.same_layout(previous),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_midi_fx && adopted_live != 0 {
+                // The worker survived the edit, but the new chain cannot
+                // release notes generated by the old one.
+                self.nodes[index].effects.all_notes_off();
+            }
             if self.inherit_source[index]
                 && old.nodes[from].state_key == self.nodes[index].state_key
                 && old.nodes[from].kind == self.nodes[index].kind
                 && old.nodes[from].session.is_some() == self.nodes[index].session.is_some()
+                && same_midi_fx
             {
                 std::mem::swap(&mut self.nodes[index].source, &mut old.nodes[from].source);
+                if let (Some(current), Some(previous)) =
+                    (&mut self.nodes[index].midi_fx, &old.nodes[from].midi_fx)
+                {
+                    current.adopt_state_from(previous);
+                }
                 if let Source::SoundFont { instrument } = &mut self.nodes[index].source {
                     instrument.clear_native_automation();
                 }
@@ -2296,12 +2493,21 @@ impl AudioGraph {
     /// Audition live MIDI when transport is stopped. Route synths through
     /// groups and master, but never play an audio clip or advance its clock.
     pub fn render_midi_frame(&mut self, project_frame: u64) -> StereoFrame {
-        self.render_frame_scoped(project_frame, false, None)
+        self.render_midi_frame_at(project_frame, project_frame)
+    }
+
+    pub(crate) fn render_midi_frame_at(
+        &mut self,
+        project_frame: u64,
+        midi_frame: u64,
+    ) -> StereoFrame {
+        self.render_frame_scoped(project_frame, midi_frame, false, None)
     }
 
     fn render_frame_scoped(
         &mut self,
         project_frame: u64,
+        midi_frame: u64,
         with_audio: bool,
         lender: Option<&[StereoFrame]>,
     ) -> StereoFrame {
@@ -2317,6 +2523,7 @@ impl AudioGraph {
                         self.sample_rate,
                         &mut node.source,
                         &mut node.effects,
+                        &mut node.midi_fx,
                     )
                 } else {
                     (0.0, StereoFrame::ZERO)
@@ -2324,6 +2531,9 @@ impl AudioGraph {
             } else {
                 (1.0, StereoFrame::ZERO)
             };
+            // Session events can enqueue generated MIDI at this frame, so
+            // drain the chain after Session input and before sampling.
+            node.process_midi_frame(midi_frame, self.sample_rate);
             // Live input monitors play while stopped too: an armed track is
             // heard as soon as it is armed, not only once the song runs.
             let mut source = if with_audio
@@ -2424,6 +2634,7 @@ pub(crate) struct BlockJob {
     curve_flags: *const u8,
     sample_rate: u32,
     start: u64,
+    midi_start: u64,
     len: usize,
     with_audio: bool,
 }
@@ -2489,6 +2700,7 @@ impl BlockJob {
                             self.sample_rate,
                             &mut node.source,
                             &mut node.effects,
+                            &mut node.midi_fx,
                         )
                     } else {
                         (0.0, StereoFrame::ZERO)
@@ -2496,6 +2708,7 @@ impl BlockJob {
                 } else {
                     (1.0, StereoFrame::ZERO)
                 };
+                node.process_midi_frame(self.midi_start.saturating_add(i as u64), self.sample_rate);
                 // As in the frame path: armed inputs are heard while stopped.
                 let mut source = if self.with_audio
                     || node.kind == NodeKind::MidiTrack

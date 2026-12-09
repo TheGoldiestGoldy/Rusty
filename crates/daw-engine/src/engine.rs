@@ -111,6 +111,13 @@ pub enum EngineCommand {
         note: u8,
         velocity: u8,
     },
+    /// Arrangement clip override travels with its note through schedule/chase.
+    MidiFxNoteOn {
+        node: u32,
+        note: u8,
+        velocity: u8,
+        scale: daw_core::ScaleDefinition,
+    },
     NoteOff {
         node: u32,
         note: u8,
@@ -1092,10 +1099,29 @@ impl RenderEngine {
         }
     }
 
+    fn start_playing_with_midi_clock(&mut self) {
+        if !self.playing {
+            self.graph
+                .rebase_midi_fx_clock(self.engine_frame, self.project_frame);
+            if let Some(old) = &mut self.fading {
+                old.rebase_midi_fx_clock(self.engine_frame, self.project_frame);
+            }
+        }
+        self.playing = true;
+    }
+
+    fn midi_fx_frame(&self) -> u64 {
+        if self.playing {
+            self.project_frame
+        } else {
+            self.engine_frame
+        }
+    }
+
     /// Apply one engine command now (queued, scheduled or from the sequencer).
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
-            EngineCommand::Play => self.playing = true,
+            EngineCommand::Play => self.start_playing_with_midi_clock(),
             EngineCommand::BeginRecording {
                 start_frame,
                 count_in,
@@ -1118,7 +1144,11 @@ impl RenderEngine {
                         .count_in_remaining
                         .store(count_frames, Ordering::Release);
                 }
-                self.playing = playback_start == self.engine_frame;
+                if playback_start == self.engine_frame {
+                    self.start_playing_with_midi_clock();
+                } else {
+                    self.playing = false;
+                }
                 // The virtual part before frame zero still auditions live inputs.
                 self.monitoring |= !self.playing;
                 self.telemetry
@@ -1133,6 +1163,9 @@ impl RenderEngine {
                 self.graph.clear_native_effect_automation();
                 self.graph.retain_plugin_automation(None);
                 self.graph.reset();
+                if let Some(old) = &mut self.fading {
+                    old.release_midi_fx_notes();
+                }
             }
             EngineCommand::Seek { project_frame } => {
                 self.project_frame = project_frame;
@@ -1220,20 +1253,42 @@ impl RenderEngine {
                 note,
                 velocity,
             } => {
-                self.graph.note_on(node, note, velocity);
+                let frame = self.midi_fx_frame();
+                self.graph.note_on_at(frame, node, note, velocity);
             }
-            EngineCommand::NoteOff { node, note } => self.graph.note_off(node, note),
+            EngineCommand::MidiFxNoteOn {
+                node,
+                note,
+                velocity,
+                scale,
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph
+                    .note_on_with_scale_at(frame, node, note, velocity, scale);
+            }
+            EngineCommand::NoteOff { node, note } => {
+                let frame = self.midi_fx_frame();
+                self.graph.note_off_at(frame, node, note);
+            }
             EngineCommand::LiveMidi {
                 node,
                 channel,
                 message,
-            } => self.graph.live_midi(node, channel, message),
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph.live_midi_at(frame, node, channel, message);
+            }
             EngineCommand::ControlChange {
                 node,
                 channel,
                 controller,
                 value,
-            } => self.graph.control_change(node, channel, controller, value),
+            } => self.graph.live_midi_at(
+                self.project_frame,
+                node,
+                channel,
+                LiveMidiMessage::ControlChange(controller, value),
+            ),
             EngineCommand::ProgramChange {
                 node,
                 channel,
@@ -1241,7 +1296,10 @@ impl RenderEngine {
             } => {
                 self.graph.program_change(node, channel, program);
             }
-            EngineCommand::AllNotesOff { node } => self.graph.all_notes_off(node),
+            EngineCommand::AllNotesOff { node } => {
+                self.graph
+                    .live_midi_at(self.project_frame, node, 0, LiveMidiMessage::Panic)
+            }
             EngineCommand::SetLoopStart {
                 node,
                 project_frame,
@@ -1400,15 +1458,7 @@ impl RenderEngine {
             let result = self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, true, new.source_frames())
             });
-            self.project_frame = self.project_frame.saturating_add(1);
-            self.timeline_frame = self.timeline_frame.saturating_add(1);
-            if let Some((start, end)) = self.loop_range
-                && self.project_frame == end
-            {
-                self.project_frame = start;
-                self.wrap_pending = true;
-                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
-            }
+            self.advance_project_frames(1);
             result
         } else if self.monitoring {
             let frame = self.project_frame;
@@ -1417,12 +1467,13 @@ impl RenderEngine {
             if let Some(old) = &mut self.fading {
                 old.prepare_plugin_transport(frame, 1, false, false, self.loop_range);
             }
-            let result = self.graph.render_midi_frame(frame);
+            let midi_frame = self.engine_frame;
+            let result = self.graph.render_midi_frame_at(frame, midi_frame);
             let result = self.graph.align_hardware_master(result);
             self.graph
                 .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
             self.crossfade(result, |old, new| {
-                old.render_frame_lent(frame, false, new.source_frames())
+                old.render_frame_lent_at(frame, midi_frame, false, new.source_frames())
             })
         } else {
             // Stopped mid-fade: nothing to blend, finish the fade.
@@ -1434,6 +1485,23 @@ impl RenderEngine {
         };
         self.engine_frame = self.engine_frame.saturating_add(1);
         sample
+    }
+
+    fn advance_project_frames(&mut self, frames: u64) {
+        self.project_frame = self.project_frame.saturating_add(frames);
+        self.timeline_frame = self.timeline_frame.saturating_add(frames);
+        if let Some((start, end)) = self.loop_range
+            && self.project_frame == end
+        {
+            self.project_frame = start;
+            self.wrap_pending = true;
+            // Clear the old lap before any MIDI events at the wrapped frame.
+            self.graph.release_midi_fx_notes();
+            if let Some(old) = &mut self.fading {
+                old.release_midi_fx_notes();
+            }
+            self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Render blocks on `pool`'s workers as well as the audio thread. Call on
@@ -1457,16 +1525,17 @@ impl RenderEngine {
             with_audio && self.recording(),
             self.loop_range,
         );
+        let midi_start = if with_audio { start } else { self.engine_frame };
         let Some(pool) = self.pool.as_mut() else {
             let out = &mut self.block[..len];
             if with_audio {
                 self.graph.render_block(start, out);
             } else {
-                self.graph.render_midi_block(start, out);
+                self.graph.render_midi_block_at(start, midi_start, out);
             }
             return;
         };
-        let job = self.graph.block_job(start, len, with_audio);
+        let job = self.graph.block_job_at(start, midi_start, len, with_audio);
         for level in self.graph.levels() {
             if level.len() >= crate::parallel::MIN_PARALLEL_NODES {
                 // SAFETY: `job` is this graph's; level nodes are distinct and
@@ -1546,9 +1615,10 @@ impl RenderEngine {
                 // only what they do not already hold.
                 sequencer.hand_over(self.project_frame, &mut previous, |command, shared| {
                     let held = match command.engine_command() {
-                        Some(EngineCommand::NoteOn { node, .. }) => {
-                            shared && self.graph.source_inherited(node)
-                        }
+                        Some(
+                            EngineCommand::NoteOn { node, .. }
+                            | EngineCommand::MidiFxNoteOn { node, .. },
+                        ) => shared && self.graph.source_inherited(node),
                         _ => false,
                     };
                     if !held {
@@ -1616,11 +1686,15 @@ impl RenderEngine {
 
     fn next_block(&mut self, limit: usize) -> usize {
         self.dispatch_due();
-        if let Some(count) = &self.count_in {
-            if self.engine_frame >= count.playback_start {
-                self.playing = true;
+        if let Some((playback_start, end)) = self
+            .count_in
+            .as_ref()
+            .map(|count| (count.playback_start, count.end))
+        {
+            if self.engine_frame >= playback_start {
+                self.start_playing_with_midi_clock();
             }
-            if self.engine_frame >= count.end {
+            if self.engine_frame >= end {
                 self.clear_count_in();
             }
         }
@@ -1637,16 +1711,7 @@ impl RenderEngine {
             if let Some(capture) = self.capture.as_mut() {
                 capture.block(&self.graph, self.project_frame, &self.block[..len]);
             }
-            let frames = len as u64;
-            self.project_frame = self.project_frame.saturating_add(frames);
-            self.timeline_frame = self.timeline_frame.saturating_add(frames);
-            if let Some((start, end)) = self.loop_range
-                && self.project_frame == end
-            {
-                self.project_frame = start;
-                self.wrap_pending = true;
-                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
-            }
+            self.advance_project_frames(len as u64);
         } else if self.monitoring {
             self.render_graph_block(len, false);
         } else {

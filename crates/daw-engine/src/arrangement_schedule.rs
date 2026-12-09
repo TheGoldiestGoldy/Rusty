@@ -330,7 +330,7 @@ fn rest_command(node: u32, key: u16) -> EngineCommand {
 fn order_key(command: &EngineCommand) -> u8 {
     match command {
         EngineCommand::NoteOff { .. } => 0,
-        EngineCommand::NoteOn { .. } => 2,
+        EngineCommand::NoteOn { .. } | EngineCommand::MidiFxNoteOn { .. } => 2,
         _ => 1,
     }
 }
@@ -444,6 +444,26 @@ impl ArrangementSchedule {
 
     /// Notes sounding at `frame`: started before it and not yet released.
     pub fn active_notes_at(&self, frame: u64) -> Vec<(u32, u8, u8)> {
+        self.active_note_commands_at(frame)
+            .into_iter()
+            .filter_map(|command| match command {
+                EngineCommand::NoteOn {
+                    node,
+                    note,
+                    velocity,
+                }
+                | EngineCommand::MidiFxNoteOn {
+                    node,
+                    note,
+                    velocity,
+                    ..
+                } => Some((node, note, velocity)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn active_note_commands_at(&self, frame: u64) -> Vec<EngineCommand> {
         let mut active = std::collections::BTreeMap::new();
         let end = self.events.partition_point(|(at, _)| *at < frame);
         for &(_, action) in &self.events[..end] {
@@ -451,12 +471,9 @@ impl ArrangementSchedule {
                 continue;
             };
             match command {
-                EngineCommand::NoteOn {
-                    node,
-                    note,
-                    velocity,
-                } => {
-                    active.insert((node, note), velocity);
+                EngineCommand::NoteOn { node, note, .. }
+                | EngineCommand::MidiFxNoteOn { node, note, .. } => {
+                    active.insert((node, note), command);
                 }
                 EngineCommand::NoteOff { node, note } => {
                     active.remove(&(node, note));
@@ -464,10 +481,7 @@ impl ArrangementSchedule {
                 _ => {}
             }
         }
-        active
-            .into_iter()
-            .map(|((node, note), velocity)| (node, note, velocity))
-            .collect()
+        active.into_values().collect()
     }
 
     /// Commands that put the mix into the state it has at `frame`: each
@@ -488,16 +502,11 @@ impl ArrangementSchedule {
         for curve in &self.curves {
             curve.chase(frame, |command| out.push(command));
         }
-        for (node, note, velocity) in self.active_notes_at(frame) {
-            out.push(
-                EngineCommand::NoteOn {
-                    node,
-                    note,
-                    velocity,
-                }
-                .into(),
-            );
-        }
+        out.extend(
+            self.active_note_commands_at(frame)
+                .into_iter()
+                .map(ArrangementAction::from),
+        );
         out
     }
 

@@ -21,6 +21,7 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
     BuiltinEffectKind::Bitcrusher,
 ];
 
+const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
 const EQ3_BANDS: [&str; 3] = ["LOW", "MID", "HIGH"];
 const EQ3_BAND_HELP: &str = "0 dB is flat. Double-click resets.";
 
@@ -42,6 +43,41 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Saturator => "Warmth and grit: soft, hard or tape curve.",
         BuiltinEffectKind::Limiter => "Brickwall limiter for the master: nothing passes the ceiling.",
         BuiltinEffectKind::Bitcrusher => "Lo-fi: fewer bits and a lower sample rate.",
+    }
+}
+
+fn midi_fx_display(kind: MidiEffectKind, param: u16, value: f32) -> String {
+    use MidiEffectKind::*;
+    let index = value.round().max(0.0) as usize;
+    let choice = match (kind, param) {
+        (Arp, 0) | (NoteLength, 1) => daw_core::params::MIDI_FX_DIVISION_NAMES.get(index).copied(),
+        (Arp, 1) => ["Up", "Down", "Up-down", "Down-up", "Converge", "Diverge",
+            "Played", "Random", "Chord"].get(index).copied(),
+        (Arp, 9) => ["Played", "Fixed", "Decay"].get(index).copied(),
+        (Arp, 10) | (NoteLength, 4) => ["Free", "Sync"].get(index).copied(),
+        (Arp, 12) => ["Off", "Note", "Beat"].get(index).copied(),
+        (Scale, 0) => ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"].get(index).copied(),
+        (Scale, 1) => ["Chromatic", "Major", "Natural minor", "Harmonic minor", "Melodic minor",
+            "Dorian", "Phrygian", "Lydian", "Mixolydian", "Locrian", "Major pentatonic",
+            "Minor pentatonic", "Blues"].get(index).copied(),
+        (Scale, 2) => ["Skip", "Fold"].get(index).copied(),
+        (Random, 3) => ["Random", "Alternate"].get(index).copied(),
+        _ => None,
+    };
+    // ARP clock 0 is sync; NOTE LEN clock 0 is free. Preserve both append-only contracts.
+    if kind == Arp && param == 10 {
+        return if index == 0 { "Sync" } else { "Free" }.into();
+    }
+    if let Some(label) = choice {
+        return label.into();
+    }
+    match daw_core::params::midi_effect_param_info(kind, param).map(|p| p.unit) {
+        Some(daw_core::params::ParamUnit::Boolean) => if index == 0 { "Off" } else { "On" }.into(),
+        Some(daw_core::params::ParamUnit::Choice) => format!("{value:.0}"),
+        Some(daw_core::params::ParamUnit::Percent) => format!("{:.0}%", value * 100.0),
+        Some(daw_core::params::ParamUnit::Milliseconds) => format!("{value:.1} ms"),
+        Some(daw_core::params::ParamUnit::Semitones) => format!("{value:+.0} st"),
+        _ => format!("{value:.2}"),
     }
 }
 
@@ -89,6 +125,134 @@ impl Studio {
             self.status = "Select a track first, or drag the effect onto one".into();
         } else if self.recorder.is_none() && self.midi_take.is_none() {
             self.status = "This track already has eight effects".into();
+        }
+    }
+
+    fn can_add_midi_effect(&self) -> bool {
+        self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.selected_track.and_then(|id| {
+                self.project.tracks.iter().find(|track| track.id == id)
+            }).is_some_and(|track| track.kind == TrackKind::Midi && track.midi_effects.len() < 7)
+    }
+
+    fn add_midi_effect(&mut self, kind: MidiEffectKind) {
+        if self.selected_track.is_none() {
+            self.add_midi_track();
+        }
+        if self.can_add_midi_effect()
+            && let Some(id) = self.selected_track
+            && let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id)
+        {
+            track.midi_effects.push(MidiEffect::new(kind));
+            self.dirty = true;
+            self.fx_rebuild_pending = true;
+            self.detail = Detail::Channel;
+        } else if self.selected_track.is_none() {
+            self.status = "Select a MIDI track first, or drag the effect onto one".into();
+        } else if self.recorder.is_none() && self.midi_take.is_none() {
+            self.status = "This MIDI track already has seven MIDI effects".into();
+        }
+    }
+
+    fn draw_midi_fx_chain(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.selected_track else {
+            ui.weak("Select a MIDI track to add MIDI effects.");
+            return;
+        };
+        let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id) else {
+            return;
+        };
+        if track.kind != TrackKind::Midi {
+            return;
+        }
+        let editing = self.recorder.is_none() && self.midi_take.is_none();
+        let mut changed = false;
+        let mut operation: Option<(usize, &'static str)> = None;
+        let mut automation_request: Option<(u64, u16)> = None;
+        let chain_len = track.midi_effects.len();
+        egui::ScrollArea::horizontal()
+            .id_salt(("midi_fx_chain_row", id))
+            .auto_shrink([false, true])
+            .show(ui, |ui| ui.horizontal_top(|ui| {
+                for (index, effect) in track.midi_effects.iter_mut().enumerate() {
+                    if index > 0 {
+                        ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
+                    }
+                    eg_panel_frame().show(ui, |ui| {
+                        ui.set_width(245.0);
+                        if !editing {
+                            ui.disable();
+                        }
+                        ui.horizontal(|ui| {
+                            if eg_key(ui, ("midi-fx-power", id, index), Vec2::new(30.0, 22.0),
+                                "ON", effect.enabled, EgKeyStyle::Toggle)
+                                .help("POWER", "Turn this MIDI effect on, or bypass it.")
+                                .clicked()
+                            {
+                                effect.enabled = !effect.enabled;
+                                changed = true;
+                            }
+                            ui.label(egui::RichText::new(format!("{:02}", index + 1))
+                                .font(eg_mono(10.0)).color(EG_ASH));
+                            ui.label(egui::RichText::new(effect.kind.label())
+                                .font(eg_display(13.0))
+                                .color(if effect.enabled { EG_BONE } else { EG_SMOKE }));
+                            if ui.add_enabled(index > 0, egui::Button::new("←")).help("MOVE LEFT", "Move this MIDI processor earlier in the signal path.").clicked() {
+                                operation = Some((index, "left"));
+                            }
+                            if ui.add_enabled(index + 1 < chain_len, egui::Button::new("→")).help("MOVE RIGHT", "Move this MIDI processor later in the signal path.").clicked() {
+                                operation = Some((index, "right"));
+                            }
+                            if ui.button("Remove").clicked() {
+                                operation = Some((index, "remove"));
+                            }
+                        });
+                        let kind = effect.kind;
+                        let values = effect.param_values();
+                        for &(param, name, min, max) in daw_core::midi_effect_params(kind) {
+                            let Some(info) = daw_core::params::midi_effect_param_info(kind, param) else {
+                                continue;
+                            };
+                            let slot = usize::from(param);
+                            let mut value = values[slot];
+                            ui.horizontal(|ui| {
+                                if eg_device_knob(ui, ("midi-fx-param", id, effect.uid, param), name,
+                                    &mut value, min..=max, info.default,
+                                    |value| midi_fx_display(kind, param, value),
+                                    "MIDI effect parameter. Double-click resets.") {
+                                    // Reading a short legacy payload is not an edit.
+                                    // Expand only when an actual knob operation occurs.
+                                    if effect.params.len() < values.len() {
+                                        effect.params = values.clone();
+                                    }
+                                    effect.params[slot] = info.denormalize(info.normalize(value));
+                                    changed = true;
+                                }
+                                if ui.button("A")
+                                    .help("AUTOMATION", "Show this MIDI-FX parameter in the Arrangement automation lanes.")
+                                    .clicked()
+                                {
+                                    automation_request = Some((effect.uid, param));
+                                }
+                            });
+                        }
+                    });
+                }
+            }));
+        match operation {
+            Some((index, "remove")) => { track.midi_effects.remove(index); changed = true; }
+            Some((index, "left")) if index > 0 => { track.midi_effects.swap(index - 1, index); changed = true; }
+            Some((index, "right")) if index + 1 < chain_len => { track.midi_effects.swap(index, index + 1); changed = true; }
+            _ => {}
+        }
+        if changed {
+            self.dirty = true;
+            self.fx_rebuild_pending = true;
+        }
+        let _ = track;
+        if let Some((uid, param)) = automation_request {
+            self.show_midi_effect_lane(ui.ctx(), id, uid, param);
         }
     }
 
