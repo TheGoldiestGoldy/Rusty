@@ -2,13 +2,13 @@
 
 This directory is the editable source for
 [`docs/rusty-architecture-explainer.pdf`](../rusty-architecture-explainer.pdf),
-the archived 49-page A4 landscape booklet. The canonical HTML now includes a dated two-page December 8 development supplement (51 pages total). The GitHub Pages build renders the updated PDF, checks its page count and text, and uploads it as an artifact.
+the archived 49-page A4 landscape booklet. The canonical HTML now includes a dated two-page December 9 development supplement (51 pages total). The GitHub Pages build renders the updated PDF, checks its page count and text, and uploads it as an artifact.
 
 | Path | What it is |
 |---|---|
 | `rusty.html` | The complete booklet: 51 pages, inline SVG diagrams, internal links, print CSS. |
 | `img/` | Ten screenshots of the compiled app at `main 5f67737`. |
-| `fonts/` | Archivo Medium, Archivo Expanded ExtraBold and IBM Plex Mono Regular/Medium, plus their SIL Open Font License files. |
+| `fonts/` | Courier Prime Regular/Bold, Archivo Medium, Archivo Expanded ExtraBold and IBM Plex Mono Regular/Medium, plus their SIL Open Font License files. |
 | `README.md` | This file. |
 
 ## Baseline
@@ -35,13 +35,13 @@ From this directory:
 
 Chromium or Brave both work; Edition 01 was produced by Chromium/Skia. The
 booklet is fixed at `@page{size:297mm 210mm;margin:0}`. Fonts load from
-`fonts/` with `@font-face`; all four faces are embedded in the PDF.
+`fonts/` with `@font-face`; used faces are embedded in the PDF.
 
 Check the output:
 
 ```bash
 pdfinfo rusty-architecture-explainer.pdf      # 51 pages, A4 landscape
-pdffonts rusty-architecture-explainer.pdf     # four embedded faces
+pdffonts rusty-architecture-explainer.pdf     # verify embedded Courier Prime
 pdftoppm -r 80 -png rusty-architecture-explainer.pdf page
 ```
 
@@ -70,7 +70,7 @@ Files and what they show:
 ## Font licences
 
 Archivo and IBM Plex Mono are licensed under the SIL Open Font License 1.1.
-The licence texts are `fonts/OFL-Archivo.txt` and `fonts/OFL-IBMPlexMono.txt`.
+The licence texts are `fonts/OFL-Archivo.txt` `fonts/OFL-IBMPlexMono.txt` and `fonts/OFL-CourierPrime.txt`.
 They are distributed with the fonts and must stay with any copy of this source.
 
 ## Before the next full edition

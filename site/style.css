@@ -1,3 +1,5 @@
+@font-face{font-family:"Courier Prime";src:url(fonts/CourierPrime-Regular.ttf);font-weight:400}
+@font-face{font-family:"Courier Prime";src:url(fonts/CourierPrime-Bold.ttf);font-weight:700}
 /* Rusty tour site. Ember/Grid tokens, mirrored from crates/daw-ui/src/ember_grid.rs. */
 @font-face { font-family: "Archivo Expanded"; src: url(fonts/ArchivoExpanded-ExtraBold.ttf) format("truetype"); font-weight: 800; font-display: swap; }
 @font-face { font-family: "Archivo"; src: url(fonts/Archivo-Medium.ttf) format("truetype"); font-weight: 500; font-display: swap; }
@@ -21,7 +23,7 @@
   --chassis: #dcdad3;
   --chassis-ink: #151514;
   --display: "Archivo Expanded", "Archivo", system-ui, sans-serif;
-  --body: Arial, Helvetica, sans-serif;
+  --body: "Courier Prime", "Courier New", monospace;
   --mono: "Plex Mono", ui-monospace, monospace;
   --max: 1180px;
   color-scheme: dark;
@@ -257,7 +259,7 @@ footer {
 }
 
 /* Editorial typography: the instrument retains its original control lettering. */
-h1 { font-family: var(--body); font-weight: 700; font-size: clamp(36px,6.6vw,76px); line-height: 1.05; letter-spacing: -.035em; }
+h1 { font-family: var(--display); font-weight: 800; font-size: clamp(36px,6.6vw,76px); line-height: 1.05; letter-spacing: -.035em; }
 h3 { font-family: var(--body); font-weight: 600; letter-spacing: -.015em; }
 .lede { max-width: 52ch; color: var(--bone); }
 .release-note { padding-top: 24px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 24px; font-size: 15px; color: var(--ash); }
