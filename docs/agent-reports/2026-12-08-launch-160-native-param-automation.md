@@ -17,7 +17,7 @@ Expanded `supports_native_effect_automation` and added graph-local automation ra
 
 ## 2. Current state
 
-- Worktree: `/home/johnny/Projects/Rustie-wt/160-native-param-automation`, branch `manual/160-native-param-automation`, HEAD `b71e6fbb` (origin/main, fast-forwarded from `4e2b803`).
+- Isolated worktree on branch `manual/160-native-param-automation`, HEAD `b71e6fbb` (origin/main, fast-forwarded from `4e2b803`).
 - No uncommitted changes. All work is in the working tree, not yet committed.
 - No new untracked files.
 - Build artifacts in `target/` (22 GB) contribute to storage pressure; no cleanup performed per policy.

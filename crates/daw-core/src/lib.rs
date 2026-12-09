@@ -58,7 +58,8 @@ pub use model::{
     ArrangementLoop, AudioClip, AutomationBend, AutomationLane, AutomationPoint, AutomationSegment,
     AutomationTarget, BuiltinEffect, BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind,
     FrozenRender, MAX_RETURNS, MasterChannel, MidiClip, MidiNote, Project, RecordInputChannels,
-    SidechainConfig, Track, TrackKind, TrackSend,
+    SidechainConfig, Track, TrackDeviceChain, TrackEffectRef, TrackEffectSlot, TrackKind,
+    TrackSend,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use note_tools::{

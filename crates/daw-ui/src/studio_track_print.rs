@@ -566,6 +566,7 @@ impl Studio {
             track.instrument = None;
             track.effects.clear();
             track.live_inserts.clear();
+            track.device_chain = None;
             track.automation.retain(|lane| {
                 matches!(
                     lane.target,

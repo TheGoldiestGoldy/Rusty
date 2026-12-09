@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -59,6 +59,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             4 => v4_to_v5(value)?,
             5 => v5_to_v6(value),
             6 => v6_to_v7(value),
+            7 => v7_to_v8(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -68,8 +69,14 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
     Ok(value)
 }
 
-/// Version 7 adds optional outgoing segment data. Version 6 points omit
+/// Version 8 adds optional outgoing segment data. Version 7 points omit
 /// it, so their outgoing segment retains the linear serde default.
+fn v7_to_v8(value: Value) -> Value {
+    value
+}
+
+/// Version 7 adds explicit mixed device chains. Older files keep implicit
+/// native-first effect ordering and the first MIDI plug-in as instrument.
 fn v6_to_v7(value: Value) -> Value {
     value
 }
@@ -215,7 +222,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     if let Ok(mut project) = serde_json::from_slice::<Project>(bytes)
         && project.schema_version == CURRENT_SCHEMA_VERSION
     {
-        project.ensure_effect_uids();
+        repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
             file_version: CURRENT_SCHEMA_VERSION,
@@ -230,7 +237,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         // ignored, and the caller keeps the original file untouched.
         let mut project: Project = serde_json::from_value(value)
             .map_err(|error| format!("Project from a newer Rusty cannot be read: {error}"))?;
-        project.ensure_effect_uids();
+        repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
             file_version,
@@ -242,12 +249,23 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     let value = migrate(value, file_version)?;
     let mut project: Project =
         serde_json::from_value(value).map_err(|error| format!("Invalid project: {error}"))?;
-    project.ensure_effect_uids();
+    repair_project_device_uids(&mut project);
     Ok(LoadedProject {
         project,
         file_version,
         read_only: None,
     })
+}
+
+fn repair_project_device_uids(project: &mut Project) {
+    project.ensure_effect_uids();
+    if project
+        .tracks
+        .iter()
+        .any(|track| track.device_chain.is_some())
+    {
+        project.ensure_insert_uids();
+    }
 }
 
 /// Serialize a project with the current schema version. `pretty` is for

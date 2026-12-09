@@ -62,9 +62,6 @@
 .tracks[].automation
 .tracks[].automation[].enabled
 .tracks[].automation[].points
-.tracks[].automation[].points[].segment
-.tracks[].automation[].points[].segment.curve
-.tracks[].automation[].points[].segment.curve.bend
 .tracks[].automation[].points[].time
 .tracks[].automation[].points[].value
 .tracks[].automation[].target
@@ -109,6 +106,11 @@
 .tracks[].clips[].scale_override.mode
 .tracks[].clips[].scale_override.root
 .tracks[].clips[].start
+.tracks[].device_chain
+.tracks[].device_chain.effects
+.tracks[].device_chain.effects[].builtin
+.tracks[].device_chain.effects[].plugin
+.tracks[].device_chain.instrument
 .tracks[].effects
 .tracks[].effects[].attack_ms
 .tracks[].effects[].decay_s

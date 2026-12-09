@@ -406,6 +406,41 @@
     },
     {
       "clips": [],
+      "device_chain": {
+        "effects": [
+          {
+            "plugin": 7002
+          },
+          {
+            "builtin": 7003
+          }
+        ]
+      },
+      "effects": [
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "Filter",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "threshold_db": -18.0,
+          "tone": 0.5,
+          "uid": 7003,
+          "wet": 0.2199999988079071
+        }
+      ],
       "id": 3,
       "instrument": {
         "bank": "sampler",
@@ -437,6 +472,14 @@
         "uid": 703
       },
       "kind": "Midi",
+      "live_inserts": [
+        {
+          "bundle": "/usr/lib/clap/Example Effect.clap",
+          "class_id": "org.rusty.fixture.effect",
+          "enabled": false,
+          "uid": 7002
+        }
+      ],
       "muted": false,
       "name": "Keys",
       "pan": 0.0,
@@ -532,6 +575,9 @@
         }
       ],
       "clips": [],
+      "device_chain": {
+        "instrument": 7001
+      },
       "id": 5,
       "instrument": {
         "bank": "rusty-syn-1",
@@ -583,22 +629,12 @@
           "enabled": true,
           "points": [
             {
-              "segment": "hold",
               "time": 0,
               "value": 0.5
             },
             {
-              "segment": {
-                "curve": {
-                  "bend": 0.5
-                }
-              },
               "time": 960,
               "value": 1.0
-            },
-            {
-              "time": 1920,
-              "value": 0.75
             }
           ],
           "target": "Volume"

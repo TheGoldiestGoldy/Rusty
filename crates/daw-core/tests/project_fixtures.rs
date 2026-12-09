@@ -157,6 +157,10 @@ fn full_project() -> Project {
         ),
         last_touched: Some(42),
     });
+    synth.device_chain = Some(daw_core::TrackDeviceChain {
+        instrument: Some(7001),
+        effects: Vec::new(),
+    });
     let mut cutoff = AutomationLane::new(AutomationTarget::PluginParam {
         insert_uid: 7001,
         param_id: 42,
@@ -265,6 +269,26 @@ fn full_project() -> Project {
     {
         effect.uid = 101 + n as u64;
     }
+    // Keep legacy fixture effect IDs when adding the mixed-order example.
+    let keys = project.track_mut(3).unwrap();
+    let mut filter = BuiltinEffect::new(BuiltinEffectKind::Filter);
+    filter.uid = 7003;
+    keys.effects.push(filter);
+    keys.live_inserts.push(ClapLiveInsert {
+        uid: 7002,
+        bundle: PathBuf::from("/usr/lib/clap/Example Effect.clap"),
+        class_id: "org.rusty.fixture.effect".into(),
+        enabled: false,
+        state: None,
+        last_touched: None,
+    });
+    keys.device_chain = Some(daw_core::TrackDeviceChain {
+        instrument: None,
+        effects: vec![
+            daw_core::TrackEffectRef::Plugin(7002),
+            daw_core::TrackEffectRef::Builtin(7003),
+        ],
+    });
     for target in [
         AutomationTarget::MasterVolume,
         AutomationTarget::MasterDevice {
@@ -595,8 +619,41 @@ fn version_six_automation_keeps_linear_segments_on_migration() {
 }
 
 #[test]
-fn version_seven_hold_and_curve_round_trip_and_evaluate() {
-    let path = fixtures().join("v7-current.slate.json");
+fn effect_order_survives_v7_migration_and_defaults_to_linear() {
+    use daw_core::TrackEffectSlot;
+    let bytes = std::fs::read(fixtures().join("v7-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap();
+    assert_eq!(loaded.file_version, 7);
+    assert!(loaded.read_only.is_none());
+    let keys = loaded
+        .project
+        .tracks
+        .iter()
+        .find(|track| track.name == "Keys")
+        .unwrap();
+    assert_eq!(
+        keys.effect_slots(),
+        [TrackEffectSlot::Plugin(0), TrackEffectSlot::Builtin(0)]
+    );
+    assert!(
+        loaded
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.automation)
+            .chain(&loaded.project.master.automation)
+            .flat_map(|lane| &lane.points)
+            .all(|point| point.segment == AutomationSegment::Linear)
+    );
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    let reopened = load_project_bytes(&saved).unwrap();
+    assert_eq!(reopened.file_version, 8);
+    assert_eq!(reopened.project, loaded.project);
+}
+
+#[test]
+fn version_eight_hold_and_curve_round_trip_and_evaluate() {
+    let path = fixtures().join("v8-current.slate.json");
     let bytes = std::fs::read(path).unwrap();
     let project = load_project_bytes(&bytes).unwrap().project;
     let lane = project
@@ -764,4 +821,85 @@ fn recording_timing_defaults_off_for_v5_and_round_trips_in_v6() {
     let reopened = load_project_bytes(&snapshot).unwrap();
     assert_eq!(reopened.project.count_in_bars, 4);
     assert_eq!(reopened.project.punch_range, current.punch_range);
+}
+
+#[test]
+fn mixed_device_chain_keeps_legacy_sound_order_and_native_instrument_role() {
+    use daw_core::{TrackEffectRef, TrackEffectSlot};
+    let v6 = std::fs::read(fixtures().join("v6-current.slate.json")).unwrap();
+    let old = load_project_bytes(&v6).unwrap();
+    assert_eq!(old.file_version, 6);
+    assert!(
+        old.project
+            .tracks
+            .iter()
+            .all(|track| track.device_chain.is_none())
+    );
+    let synth = old
+        .project
+        .tracks
+        .iter()
+        .find(|track| track.name == "Synth")
+        .unwrap();
+    assert_eq!(synth.live_instrument_index(), Some(0));
+    let bytes = ProjectSnapshot::new(&full_project())
+        .to_json(false)
+        .unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap();
+    let keys = loaded
+        .project
+        .tracks
+        .iter()
+        .find(|track| track.name == "Keys")
+        .unwrap();
+    assert!(keys.instrument.is_some());
+    assert!(
+        keys.live_clap().is_none(),
+        "a native MIDI track's slot zero effect must never become an instrument"
+    );
+    assert_eq!(
+        keys.effect_slots(),
+        [TrackEffectSlot::Plugin(0), TrackEffectSlot::Builtin(0)]
+    );
+    let mut copy = keys.clone();
+    loaded.project.rekey_copied_devices(&mut copy);
+    assert_ne!(copy.effects[0].uid, keys.effects[0].uid);
+    assert_eq!(
+        copy.device_chain.unwrap().effects,
+        [
+            TrackEffectRef::Plugin(7002),
+            TrackEffectRef::Builtin(copy.effects[0].uid)
+        ]
+    );
+}
+
+#[test]
+fn removing_or_repairing_the_instrument_keeps_effects_out_of_the_instrument_slot() {
+    use daw_core::{TrackEffectRef, TrackEffectSlot};
+    let mut project = full_project();
+    let synth = project.track_mut(5).unwrap();
+    let mut effect = synth.live_inserts[0].clone();
+    effect.uid = 7008;
+    synth.live_inserts.push(effect);
+    synth.device_chain = None;
+    synth.remove_live_insert(0);
+    assert_eq!(synth.live_instrument_index(), None);
+    assert_eq!(synth.effect_slots(), [TrackEffectSlot::Plugin(0)]);
+    let order = synth.device_chain.as_mut().unwrap();
+    order.instrument = Some(9999);
+    order
+        .effects
+        .extend([TrackEffectRef::Plugin(9999), TrackEffectRef::Plugin(7008)]);
+    assert_eq!(synth.live_instrument_index(), None);
+    assert_eq!(synth.effect_slots(), [TrackEffectSlot::Plugin(0)]);
+    synth.device_chain.as_mut().unwrap().instrument = Some(7008);
+    synth.device_chain.as_mut().unwrap().effects.clear();
+    synth.live_inserts.push(synth.live_inserts[0].clone());
+    project.ensure_insert_uids();
+    let synth = project.track_mut(5).unwrap();
+    assert_eq!(synth.live_instrument_index(), None);
+    assert_eq!(
+        synth.effect_slots(),
+        [TrackEffectSlot::Plugin(0), TrackEffectSlot::Plugin(1)]
+    );
 }

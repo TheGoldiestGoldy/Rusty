@@ -194,6 +194,24 @@ impl EffectRack {
         });
     }
 
+    /// Reorder a prepared rack on the control thread. The optional external
+    /// instrument stays at the input and is never part of the effect order.
+    pub fn reorder_effects(&mut self, order: &[daw_core::TrackEffectRef]) {
+        use daw_core::TrackEffectRef;
+        let mut rank = std::collections::HashMap::with_capacity(order.len());
+        for (index, &effect) in order.iter().enumerate() {
+            rank.entry(effect).or_insert(index);
+        }
+        let first = usize::from(self.input_instrument_latency.is_some());
+        self.units[first..].sort_by_key(|unit| {
+            let key = match &unit.unit {
+                EffectUnit::Live(effect) => TrackEffectRef::Plugin(effect.key()),
+                _ => TrackEffectRef::Builtin(unit.uid),
+            };
+            rank.get(&key).copied().unwrap_or(usize::MAX)
+        });
+    }
+
     /// A render span is at most one worker block long. Only update inserts
     /// whose next worker block starts within it. Keep the saved header for
     /// any insert finishing a block it started in a previous span.

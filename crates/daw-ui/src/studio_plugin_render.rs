@@ -58,6 +58,10 @@ impl Studio {
             self.error = Some("Select a native Linux CLAP, VST2 or VST3 plugin first".into());
             return;
         };
+        if let Some(reason) = self.plugin_manager.blocked_reason(&plugin) {
+            self.error = Some(format!("Plug-in unavailable: {reason}"));
+            return;
+        }
         let is_vst3 = plugin.extension().is_some_and(|e| e == "vst3");
         let is_clap = plugin.extension().is_some_and(|e| e == "clap");
         if is_clap && self.selected_class_id.is_none() {
@@ -217,12 +221,14 @@ impl Studio {
 
     /// Worker state of a track's live insert: bypassed, missing, failed,
     /// running (with fallback blocks) or idle.
-    fn live_insert_status(&self, ui: &mut egui::Ui, id: u64, saved: &ClapLiveInsert, midi_track: bool) {
-        if !saved.enabled {
+    fn live_insert_status(&self, ui: &mut egui::Ui, id: u64, slot: usize, saved: &ClapLiveInsert, instrument: bool) {
+        if let Some(reason) = self.plugin_manager.blocked_reason(&saved.bundle) {
+            ui.colored_label(SUNSET, "Unavailable · see Manager").help("PLUG-IN MANAGER", reason);
+        } else if !saved.enabled {
             ui.weak("Bypassed");
         } else if !saved.bundle.exists() {
             ui.colored_label(SUNSET, "Assigned bundle missing");
-        } else if let Some(error) = self.live_plugin_errors.get(&id) {
+        } else if let Some(error) = self.live_plugin_errors.get(&(id, slot)) {
             ui.colored_label(SUNSET, "Plug-in activation failed").help("ERROR", error);
         } else if self.driver.is_none() {
             ui.weak("Assigned · engine idle");
@@ -230,7 +236,7 @@ impl Studio {
             let runtimes: Vec<&LivePluginRuntime> = self
                 .live_plugin_runtimes
                 .values()
-                .filter(|runtime| runtime.track == id)
+                .filter(|runtime| runtime.track == id && runtime.slot == slot)
                 .collect();
             if runtimes.is_empty() {
                 ui.weak("Assigned · worker is idle");
@@ -247,7 +253,7 @@ impl Studio {
                 } else {
                     ui.colored_label(SUNSET, format!("{stopped} plug-in worker(s) stopped · {missed} fallback blocks"));
                 }
-                ui.weak(if midi_track { "Fallback: silence" } else { "Fallback: dry audio" });
+                ui.weak(if instrument { "Fallback: silence" } else { "Fallback: dry audio" });
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
         }
@@ -346,19 +352,24 @@ impl Studio {
         ui.label(egui::RichText::new(
             "MIDI tracks take instruments. Audio tracks and groups take effects. Project Save captures native state from running workers that support it."
         ).color(STUDIO_DIM).size(10.0));
-        let track_id = self.selected_track.filter(|id| self.project.tracks.iter()
-            .any(|track| track.id == *id &&
-                matches!(track.kind, TrackKind::Audio | TrackKind::Group | TrackKind::Midi)));
-        let midi_track = track_id.is_some_and(|id| self.project.tracks.iter()
-            .any(|track| track.id == id && track.kind == TrackKind::Midi));
-        let saved = track_id.and_then(|id| self.project.tracks.iter()
-            .find(|track| track.id == id)).and_then(|track| track.live_clap());
+        let target_track = self.selected_track.and_then(|id| self.project.tracks.iter()
+            .find(|track| track.id == id && matches!(track.kind, TrackKind::Audio | TrackKind::Group | TrackKind::Midi | TrackKind::Return)));
+        let track_id = target_track.map(|track| track.id);
+        let midi_track = target_track.is_some_and(|track| track.kind == TrackKind::Midi);
+        let saved_slot = target_track.and_then(|track| {
+            track.live_instrument_index().or_else(|| track.effect_slots().into_iter().find_map(|slot| match slot {
+                TrackEffectSlot::Plugin(index) => Some(index),
+                TrackEffectSlot::Builtin(_) => None,
+            }))
+        });
+        let saved = target_track.zip(saved_slot).map(|(track, index)| &track.live_inserts[index]);
         let selected_class = self.plugin_classes.iter()
             .find(|class| Some(&class.id) == self.selected_class_id.as_ref());
-        let class_fits = selected_class.is_some_and(|class| class.supports_track(midi_track));
+        let class_fits = target_track.zip(selected_class).is_some_and(|(track, class)| {
+            (PluginInsertTarget { track_id: track.id, before: None }).fits(track, class)
+        });
         if selected_class.is_some() && !class_fits && track_id.is_some() {
-            ui.weak(if midi_track { "Select an Audio or Group track for this effect." }
-                else { "Select a MIDI track for this instrument." });
+            ui.weak("Select a track compatible with this plug-in class.");
         }
         let same_insert = saved.is_some_and(|insert| Some(&insert.bundle) == self.plugin_selected.as_ref()
             && (is_vst3 || Some(&insert.class_id) == self.selected_class_id.as_ref()));
@@ -367,9 +378,10 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(can_change && track_id.is_some() &&
                 bundle_exists && class_fits && !same_insert && (is_vst3 || is_clap),
-                egui::Button::new(if same_insert { "Assigned to track" } else if saved.is_some() {
-                    "Replace track insert"
-                } else if midi_track { "Assign instrument" } else { "Assign audio effect" }))
+                egui::Button::new(if same_insert { "Assigned to track" }
+                    else if midi_track && selected_class.is_some_and(|class| class.supports_track(true)) {
+                        "Assign instrument"
+                    } else { "Add audio effect" }))
                 .help("ASSIGN", "Assign this class to the track. The isolated worker starts with the playback graph.")
                 .on_disabled_hover_text("Inspect the bundle, choose a compatible class and select a track. Finish any active take before changing inserts.")
                 .clicked() {
@@ -393,7 +405,8 @@ impl Studio {
                     .help("POWER", "Bypass or enable the plug-in. Its settings are kept.").clicked() {
                     live_action = Some("toggle");
                 }
-                self.live_insert_status(ui, id, saved, midi_track);
+                let instrument = target_track.and_then(Track::live_instrument_index) == saved_slot;
+                self.live_insert_status(ui, id, saved_slot.unwrap_or(0), saved, instrument);
                 ui.small(if saved.state.is_some() { "Project contains native state" } else { "No native state saved" });
             } else {
                 ui.weak(if midi_track { "No live CLAP/VST3 instrument on selected MIDI track" }
@@ -402,46 +415,27 @@ impl Studio {
         });
         match (live_action, track_id) {
             (Some("attach"), Some(id)) => {
-                let choice = self.plugin_selected.clone().and_then(|bundle| {
-                    let class_id = if bundle.extension().is_some_and(|ext| ext == "vst3") {
-                        Some(String::new())
-                    } else {
-                        self.selected_class_id.clone()
-                    }?;
-                    Some((bundle, class_id))
-                });
-                if let Some((bundle, class_id)) = choice
-                    && let Some(track) = self.project.track_mut(id) {
-                        track.live_inserts.clear();
-                        track.live_inserts.push(ClapLiveInsert {
-                            uid: 0,
-                            bundle, class_id, enabled: true, state: None,
-                            last_touched: None,
-                        });
-                        self.live_plugin_errors.remove(&id);
-                        self.dirty = true;
-                        self.status = if midi_track {
-                            "Experimental live CLAP/VST3 instrument assigned to MIDI track".into()
-                        } else {
-                            "Experimental isolated live audio insert assigned".into()
-                        };
-                        self.restart_for_edit();
-                    }
+                if let (Some(bundle), Some(class)) = (self.plugin_selected.clone(), selected_class.cloned()) {
+                    self.insert_plugin_class(PluginInsertTarget { track_id: id, before: None }, bundle, &class);
+                }
             }
             (Some("toggle"), Some(id)) => {
                 if saved.is_some_and(|insert| insert.enabled) {
                     self.capture_live_plugin_states(Some(id));
                 }
-                if let Some(insert) = self.project.track_mut(id).and_then(|t| t.live_clap_mut()) {
+                if let Some(index) = saved_slot
+                    && let Some(insert) = self.project.track_mut(id).and_then(|track| track.live_inserts.get_mut(index))
+                {
                     insert.enabled = !insert.enabled;
                     self.dirty = true;
                     self.restart_for_edit();
                 }
             }
             (Some("remove"), Some(id)) => {
-                if let Some(track) = self.project.track_mut(id) {
-                    track.live_inserts.clear();
-                    self.live_plugin_errors.remove(&id);
+                self.capture_live_plugin_states(Some(id));
+                if let Some(index) = saved_slot && let Some(track) = self.project.track_mut(id) {
+                    track.remove_live_insert(index);
+                    self.live_plugin_errors.retain(|(track, _), _| *track != id);
                     self.dirty = true;
                     self.status = "Live plugin effect removed".into();
                     self.restart_for_edit();
