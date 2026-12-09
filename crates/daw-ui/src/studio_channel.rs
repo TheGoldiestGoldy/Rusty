@@ -10,6 +10,8 @@ enum ChannelCard {
     Input,
     /// The MIDI track's instrument (native device, SoundFont or the default sine).
     Instrument,
+    /// A MIDI processor, by index in the MIDI-FX chain.
+    MidiEffect(usize),
     /// External instrument, at the input of a MIDI channel.
     PluginInstrument(usize),
     /// A built-in effect, by index in the track's chain.
@@ -24,8 +26,10 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
     let mut cards = Vec::new();
     match track.kind {
         TrackKind::Audio => cards.push(ChannelCard::Input),
-        TrackKind::Midi => cards.push(track.live_instrument_index()
-            .map_or(ChannelCard::Instrument, ChannelCard::PluginInstrument)),
+        TrackKind::Midi => {
+            cards.extend((0..track.midi_effects.len()).map(ChannelCard::MidiEffect));
+            cards.push(track.live_instrument_index().map_or(ChannelCard::Instrument, ChannelCard::PluginInstrument));
+        }
         _ => {}
     }
     cards.extend(track.effect_slots().into_iter().map(|slot| match slot {
@@ -40,7 +44,7 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
 fn channel_device_count(track: &Track) -> usize {
     channel_cards(track)
         .into_iter()
-        .filter(|card| matches!(card, ChannelCard::Effect(_) | ChannelCard::Plugin(_) | ChannelCard::PluginInstrument(_)))
+        .filter(|card| matches!(card, ChannelCard::MidiEffect(_) | ChannelCard::Effect(_) | ChannelCard::Plugin(_) | ChannelCard::PluginInstrument(_)))
         .count()
 }
 
@@ -98,6 +102,12 @@ impl Studio {
                 }
                 match card {
                     ChannelCard::Input => self.channel_input_card(ui, track_id),
+                    ChannelCard::MidiEffect(_) => {
+                        while matches!(cards.peek(), Some((ChannelCard::MidiEffect(_), _))) {
+                            cards.next();
+                        }
+                        self.draw_midi_fx_chain(ui);
+                    }
                     ChannelCard::Instrument => {
                         let height = if devices > 0 { (zone.height() * 0.58).max(120.0) }
                             else { (zone.height() - 22.0).max(60.0) };

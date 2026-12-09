@@ -536,6 +536,20 @@ fn automation_track_picker(
         if let Some(target) = automation_effect_picker(ui, &track.effects, false) {
             selected = Some(target);
         }
+        if track.kind == TrackKind::Midi && track.midi_effects.iter().any(|effect| effect.enabled) {
+            ui.menu_button("MIDI FX", |ui| {
+                for (slot, effect) in track.midi_effects.iter().enumerate().filter(|(_, effect)| effect.enabled) {
+                    ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| {
+                        for &(param, name, _, _) in daw_core::params::midi_effect_params(effect.kind) {
+                            if ui.button(name).clicked() {
+                                selected = Some(AutomationTarget::DeviceParam { device_uid: effect.uid, param });
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+        }
         if let Some(instrument) = track.instrument.as_ref().filter(|instrument| instrument.native_device().is_some()) {
             ui.menu_button("Instrument", |ui| {
                 if let Some(param) = automation_instrument_picker(ui, instrument) {
@@ -583,6 +597,10 @@ fn automation_track_picker(
 impl Studio {
     fn show_automation_target(&mut self, ctx: &egui::Context, owner: u64, target: AutomationTarget) {
         match target {
+            AutomationTarget::DeviceParam { device_uid, param } if self.project.tracks.iter()
+                .find(|track| track.id == owner)
+                .is_some_and(|track| track.midi_effects.iter().any(|effect| effect.uid == device_uid)) =>
+                self.show_midi_effect_lane(ctx, owner, device_uid, param),
             AutomationTarget::DeviceParam { device_uid, param } if self.project.tracks.iter()
                 .find(|track| track.id == owner).and_then(|track| track.instrument.as_ref())
                 .is_some_and(|instrument| instrument.uid == device_uid) =>
@@ -640,6 +658,39 @@ impl Studio {
         }
         let Some(raw) = effect.param_values().get(usize::from(param)).copied() else { return };
         let value = info.normalize(raw);
+        let tick = self.tick_at_frame(self.playhead_frame).max(0);
+        let Some(lanes) = self.automation_lanes_mut(owner) else { return };
+        if !lanes.iter().any(|lane| lane.target == target) {
+            let mut lane = AutomationLane::new(target);
+            lane.set_point(MusicalTime::from_ticks(tick), value);
+            lanes.push(lane);
+            self.dirty = true;
+            self.refresh_arrangement_schedule();
+        }
+        self.change_view(View::Arrangement);
+        self.detail = Detail::Channel;
+        self.status = format!("{} automation · click to add points, drag to move", info.name);
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target));
+        });
+    }
+
+    fn show_midi_effect_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: u16) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            return;
+        }
+        let target = AutomationTarget::DeviceParam { device_uid, param };
+        let Some(info) = self.device_automation_info(owner, target) else { return };
+        let Some(effect) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == owner)
+            .and_then(|track| track.midi_effects.iter().find(|effect| effect.uid == device_uid))
+        else {
+            return;
+        };
+        let value = info.normalize(effect.value(usize::from(param)));
         let tick = self.tick_at_frame(self.playhead_frame).max(0);
         let Some(lanes) = self.automation_lanes_mut(owner) else { return };
         if !lanes.iter().any(|lane| lane.target == target) {
@@ -815,7 +866,9 @@ impl Studio {
                             Self::automation_nodes(track)
                         };
                         let AutomationTarget::DeviceParam { device_uid, param } = lane.target else { unreachable!() };
-                        if track.kind == TrackKind::Midi
+                        if track.midi_effects.iter().any(|effect| effect.uid == device_uid) {
+                            self.compile_midi_effect_lane(lane, track.id, &track.midi_effects, nodes, &mut curves);
+                        } else if track.kind == TrackKind::Midi
                             && track.instrument.as_ref().is_some_and(|instrument| instrument.uid == device_uid && instrument.native_device().is_some())
                             && self.device_automation_info(track.id, lane.target).is_some()
                         {
@@ -880,6 +933,37 @@ impl Studio {
             }).collect(),
             segments: lane.points[..shaped_points].iter().map(|point| point.segment).collect(),
         }
+    }
+
+    fn compile_midi_effect_lane(
+        &self,
+        lane: &AutomationLane,
+        track_id: u64,
+        effects: &[MidiEffect],
+        nodes: impl IntoIterator<Item = u32>,
+        curves: &mut Vec<AutomationCurve>,
+    ) {
+        let AutomationTarget::DeviceParam { device_uid, param } = lane.target else {
+            return;
+        };
+        if !lane.enabled
+            || lane.points.is_empty()
+            || !effects.iter().any(|effect| {
+                effect.uid == device_uid && effect.enabled
+                    && daw_core::params::midi_effect_param_info(effect.kind, param).is_some()
+            })
+            || daw_core::params::automation_device_param_info(
+                &self.project,
+                Some(track_id),
+                lane.target,
+            )
+            .is_none()
+        {
+            return;
+        }
+        curves.extend(nodes.into_iter().map(|node| self.compile_automation_lane(
+            lane, node, AutomationParam::NativeEffect { device: device_uid, param },
+        )));
     }
 
     /// Value an enabled lane gives `target` at the playhead, for fader

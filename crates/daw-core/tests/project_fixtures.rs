@@ -11,9 +11,10 @@ use daw_core::sampler::SamplerState;
 use daw_core::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationSegment, AutomationTarget, BuiltinEffect,
     BuiltinEffectKind, BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind,
-    ControllerLane, ControllerPoint, ControllerTarget, MidiClip, MidiNote, MusicalTime, PitchClass,
-    Project, ProjectSnapshot, RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig,
-    Tempo, TimeSignature, Track, TrackKind, TrackSend, load_project_bytes, project_to_json,
+    ControllerLane, ControllerPoint, ControllerTarget, MidiClip, MidiEffect, MidiEffectKind,
+    MidiNote, MusicalTime, PitchClass, Project, ProjectSnapshot, RecordInputChannels,
+    ScaleDefinition, ScaleMode, SidechainConfig, Tempo, TimeSignature, Track, TrackKind, TrackSend,
+    load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -289,6 +290,23 @@ fn full_project() -> Project {
             daw_core::TrackEffectRef::Builtin(7003),
         ],
     });
+    let mut pitch = MidiEffect::new(MidiEffectKind::Pitch);
+    pitch.uid = 7004;
+    pitch.params[0] = 7.0;
+    let mut random = MidiEffect::new(MidiEffectKind::Random);
+    random.uid = 7005;
+    random.enabled = false;
+    keys.midi_effects.extend([pitch, random]);
+    let mut lane = AutomationLane::new(AutomationTarget::DeviceParam {
+        device_uid: 7004,
+        param: 0,
+    });
+    lane.set_point(ticks(0), 0.5);
+    lane.set_point(ticks(480), 0.75);
+    lane.points[0].segment = AutomationSegment::Curve {
+        bend: 0.5.try_into().unwrap(),
+    };
+    keys.automation.push(lane);
     for target in [
         AutomationTarget::MasterVolume,
         AutomationTarget::MasterDevice {
@@ -647,7 +665,7 @@ fn effect_order_survives_v7_migration_and_defaults_to_linear() {
     );
     let saved = project_to_json(&loaded.project, false).unwrap();
     let reopened = load_project_bytes(&saved).unwrap();
-    assert_eq!(reopened.file_version, 8);
+    assert_eq!(reopened.file_version, CURRENT_SCHEMA_VERSION);
     assert_eq!(reopened.project, loaded.project);
 }
 
@@ -691,6 +709,44 @@ fn version_eight_hold_and_curve_round_trip_and_evaluate() {
         .unwrap()
         .replace("\"bend\": 0.5", "\"bend\": 1.5");
     assert!(load_project_bytes(invalid.as_bytes()).is_err());
+}
+
+#[test]
+fn version_nine_midi_effects_preserve_order_parameters_and_ids() {
+    let v8 = std::fs::read(fixtures().join("v8-current.slate.json")).unwrap();
+    let v8 = load_project_bytes(&v8).unwrap();
+    assert_eq!(v8.file_version, 8);
+    assert!(
+        v8.project
+            .tracks
+            .iter()
+            .all(|track| track.midi_effects.is_empty())
+    );
+    let value = project_to_json(&v8.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&value).contains("midi_effects"));
+
+    let v9 = std::fs::read(fixtures().join("v9-current.slate.json")).unwrap();
+    let v9 = load_project_bytes(&v9).unwrap();
+    assert_eq!(v9.file_version, 9);
+    let keys = v9
+        .project
+        .tracks
+        .iter()
+        .find(|track| track.id == 3)
+        .unwrap();
+    assert_eq!(keys.midi_effects.len(), 2);
+    assert_eq!(
+        (keys.midi_effects[0].uid, keys.midi_effects[0].kind),
+        (7004, MidiEffectKind::Pitch)
+    );
+    assert_eq!(keys.midi_effects[0].param_values()[0], 7.0);
+    assert_eq!(
+        (keys.midi_effects[1].uid, keys.midi_effects[1].kind),
+        (7005, MidiEffectKind::Random)
+    );
+    assert!(!keys.midi_effects[1].enabled);
+    let saved = project_to_json(&v9.project, false).unwrap();
+    assert_eq!(load_project_bytes(&saved).unwrap().project, v9.project);
 }
 
 /// Writes the current fixture and key list. Run after an intentional,

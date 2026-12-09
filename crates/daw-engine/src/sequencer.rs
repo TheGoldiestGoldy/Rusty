@@ -46,11 +46,12 @@ pub struct ArrangementSequencer {
     /// Per checkpoint: range into `checkpoint_notes`.
     checkpoint_note_ranges: Box<[(u32, u32)]>,
     /// `(pair, velocity)` of notes sounding at each checkpoint.
-    checkpoint_notes: Box<[(u32, u8)]>,
+    checkpoint_notes: Box<[(u32, u8, u32)]>,
     // Render-thread state.
     controller_state: Box<[u32]>,
     /// Velocity of each sounding pair, 0 when silent.
     sounding: Box<[u8]>,
+    sounding_event: Box<[u32]>,
     /// Orders replacements: the engine never trades a sequencer for an
     /// older one (see [`crate::Controller::replace_sequencer`]).
     revision: u64,
@@ -79,6 +80,12 @@ fn note_of(action: &ArrangementAction) -> Option<((u32, u8), u8)> {
             node,
             note,
             velocity,
+        }
+        | EngineCommand::MidiFxNoteOn {
+            node,
+            note,
+            velocity,
+            ..
         } => Some(((node, note), velocity.max(1))),
         EngineCommand::NoteOff { node, note } => Some(((node, note), 0)),
         _ => None,
@@ -135,6 +142,7 @@ impl ArrangementSequencer {
         let mut checkpoint_notes = Vec::new();
         let mut controllers = vec![NONE; keys.len()];
         let mut sounding = vec![0_u8; pairs.len()];
+        let mut sounding_event = vec![NONE; pairs.len()];
         for index in 0..=events.len() {
             if index % CHECKPOINT == 0 {
                 checkpoint_controllers.extend_from_slice(&controllers);
@@ -144,7 +152,7 @@ impl ArrangementSequencer {
                         .iter()
                         .enumerate()
                         .filter(|(_, v)| **v > 0)
-                        .map(|(pair, v)| (pair as u32, *v)),
+                        .map(|(pair, v)| (pair as u32, *v, sounding_event[pair])),
                 );
                 checkpoint_note_ranges.push((start, checkpoint_notes.len() as u32));
             }
@@ -157,7 +165,9 @@ impl ArrangementSequencer {
             if event_pair[index] != NONE
                 && let Some((_, velocity)) = note_of(&events[index].1)
             {
-                sounding[event_pair[index] as usize] = velocity;
+                let pair = event_pair[index] as usize;
+                sounding[pair] = velocity;
+                sounding_event[pair] = if velocity > 0 { index as u32 } else { NONE };
             }
         }
         let mut plugin_lanes: Vec<_> = schedule
@@ -180,6 +190,7 @@ impl ArrangementSequencer {
             event_pair,
             controller_state: vec![NONE; keys.len()].into(),
             sounding: vec![0; pairs.len()].into(),
+            sounding_event: vec![NONE; pairs.len()].into(),
             pairs: pairs.into(),
             checkpoint_controllers: checkpoint_controllers.into(),
             checkpoint_note_ranges: checkpoint_note_ranges.into(),
@@ -230,6 +241,8 @@ impl ArrangementSequencer {
                 && let Some((_, velocity)) = note_of(&command)
             {
                 self.sounding[pair as usize] = velocity;
+                self.sounding_event[pair as usize] =
+                    if velocity > 0 { self.next as u32 } else { NONE };
             }
             apply(command);
             self.next += 1;
@@ -257,14 +270,7 @@ impl ArrangementSequencer {
         for (pair, &velocity) in self.sounding.iter().enumerate() {
             if velocity > 0 {
                 let (node, note) = self.pairs[pair];
-                apply(
-                    EngineCommand::NoteOn {
-                        node,
-                        note,
-                        velocity,
-                    }
-                    .into(),
-                );
+                apply(self.held_command(pair, node, note, velocity).into());
             }
         }
         self.next = end;
@@ -285,14 +291,7 @@ impl ArrangementSequencer {
         for (pair, &velocity) in self.sounding.iter().enumerate() {
             let (node, note) = self.pairs[pair];
             if velocity > 0 && !previous.is_sounding(node, note) {
-                apply(
-                    EngineCommand::NoteOn {
-                        node,
-                        note,
-                        velocity,
-                    }
-                    .into(),
-                );
+                apply(self.held_command(pair, node, note, velocity).into());
             }
         }
         for (pair, velocity) in previous.sounding.iter_mut().enumerate() {
@@ -322,12 +321,7 @@ impl ArrangementSequencer {
             if velocity > 0 {
                 let (node, note) = self.pairs[pair];
                 apply(
-                    EngineCommand::NoteOn {
-                        node,
-                        note,
-                        velocity,
-                    }
-                    .into(),
+                    self.held_command(pair, node, note, velocity).into(),
                     previous.is_sounding(node, note),
                 );
             }
@@ -340,6 +334,23 @@ impl ArrangementSequencer {
             *velocity = 0;
         }
         self.next = end;
+    }
+
+    fn held_command(&self, pair: usize, node: u32, note: u8, velocity: u8) -> EngineCommand {
+        self.events.get(self.sounding_event[pair] as usize).map_or(
+            EngineCommand::NoteOn {
+                node,
+                note,
+                velocity,
+            },
+            |event| {
+                event.1.engine_command().unwrap_or(EngineCommand::NoteOn {
+                    node,
+                    note,
+                    velocity,
+                })
+            },
+        )
     }
 
     fn is_sounding(&self, node: u32, note: u8) -> bool {
@@ -358,9 +369,11 @@ impl ArrangementSequencer {
             &self.checkpoint_controllers[checkpoint * width..(checkpoint + 1) * width],
         );
         self.sounding.fill(0);
+        self.sounding_event.fill(NONE);
         let (start, stop) = self.checkpoint_note_ranges[checkpoint];
-        for &(pair, velocity) in &self.checkpoint_notes[start as usize..stop as usize] {
+        for &(pair, velocity, event) in &self.checkpoint_notes[start as usize..stop as usize] {
             self.sounding[pair as usize] = velocity;
+            self.sounding_event[pair as usize] = event;
         }
         for index in checkpoint * CHECKPOINT..end {
             let controller = self.event_controller[index];
@@ -372,6 +385,7 @@ impl ArrangementSequencer {
                 && let Some((_, velocity)) = note_of(&self.events[index].1)
             {
                 self.sounding[pair as usize] = velocity;
+                self.sounding_event[pair as usize] = if velocity > 0 { index as u32 } else { NONE };
             }
         }
         end
@@ -547,5 +561,32 @@ mod tests {
             collect(|apply| new.release_all(apply)),
             vec![off(1, 60), off(1, 64)]
         );
+    }
+}
+
+#[cfg(test)]
+mod midi_fx_scale_chase_tests {
+    use super::*;
+    use daw_core::{PitchClass, ScaleDefinition, ScaleMode};
+
+    #[test]
+    fn chase_preserves_the_original_clip_note_context_after_checkpoint() {
+        let scale = ScaleDefinition::new(PitchClass::C, ScaleMode::NaturalMinor);
+        let on = EngineCommand::MidiFxNoteOn {
+            node: 1,
+            note: 60,
+            velocity: 100,
+            scale,
+        };
+        let mut notes = vec![(1, on)];
+        // Force a checkpoint while the note remains held.
+        for frame in 2..=(CHECKPOINT as u64 + 2) {
+            notes.push((frame, EngineCommand::SetGain { node: 1, gain: 1.0 }));
+        }
+        let schedule = ArrangementSchedule::new(notes, Vec::new());
+        let mut sequencer = ArrangementSequencer::new(&schedule);
+        let mut commands = Vec::new();
+        sequencer.chase(CHECKPOINT as u64 + 3, |cmd| commands.push(cmd));
+        assert!(commands.contains(&on.into()));
     }
 }

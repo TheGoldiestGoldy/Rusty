@@ -4,6 +4,7 @@
 use crate::graph::{LaneClipPlacement, NodeSpec, Source, StereoFrame, deliver_live_midi};
 use crate::live_plugin::LiveMidiMessage;
 use crate::media::{MediaTransport, StreamedAsset};
+use crate::midi_fx::{MidiFxChain, MidiFxEventBuffer};
 use daw_core::{
     Clip, ClipKind, ControllerTarget, GroovePlan, PPQ, PitchGrooves, TempoMap,
     clip_controller_events, groove_clip_notes,
@@ -166,6 +167,7 @@ pub struct SessionVoice {
     clip: u64,
     meter: Arc<SlotMeter>,
     events: Vec<NoteEvent>,
+    scale_override: Option<daw_core::ScaleDefinition>,
     /// Rest values for the controllers this clip moves, sent when it stops.
     resets: Vec<LiveMidiMessage>,
     duration: i64,
@@ -242,6 +244,7 @@ impl SessionVoice {
             clip: clip.id,
             meter: Arc::new(SlotMeter::default()),
             events,
+            scale_override: clip.scale_override,
             resets,
             duration,
             audio: None,
@@ -372,6 +375,10 @@ impl SessionLane {
         for voice in &self.voices {
             voice.clip.hash(&mut h);
             voice.duration.hash(&mut h);
+            voice
+                .scale_override
+                .map(|scale| (scale.root.semitone(), scale.mode as u8))
+                .hash(&mut h);
             for event in &voice.events {
                 event.tick.hash(&mut h);
                 event.message.hash(&mut h);
@@ -573,6 +580,7 @@ impl SessionLane {
         rate: u32,
         source: &mut Source,
         effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut Option<Box<MidiFxChain>>,
     ) {
         while self.next_frame <= frame {
             let Some(event) = self.voices[index].events.get(self.next_event) else {
@@ -580,15 +588,28 @@ impl SessionLane {
             };
             match event.message {
                 VoiceMessage::NoteOn(pitch, velocity) => {
-                    source.note_on(pitch, velocity, rate);
-                    effects.note_on(pitch, velocity);
+                    emit_midi_scaled(
+                        midi_fx,
+                        frame,
+                        LiveMidiMessage::NoteOn(pitch, velocity),
+                        source,
+                        effects,
+                        rate,
+                        self.voices[index].scale_override,
+                    );
                 }
                 VoiceMessage::NoteOff(pitch) => {
-                    source.note_off(pitch);
-                    effects.note_off(pitch);
+                    emit_midi(
+                        midi_fx,
+                        frame,
+                        LiveMidiMessage::NoteOff(pitch),
+                        source,
+                        effects,
+                        rate,
+                    );
                 }
                 VoiceMessage::Midi(message) => {
-                    deliver_live_midi(source, effects, 0, message, rate);
+                    emit_midi(midi_fx, frame, message, source, effects, rate);
                 }
             }
             self.next_event += 1;
@@ -600,14 +621,24 @@ impl SessionLane {
     fn release(
         &self,
         index: usize,
+        frame: u64,
         rate: u32,
         source: &mut Source,
         effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut Option<Box<MidiFxChain>>,
     ) {
         source.all_notes_off();
         effects.all_notes_off();
+        emit_midi(
+            midi_fx,
+            frame,
+            LiveMidiMessage::Panic,
+            source,
+            effects,
+            rate,
+        );
         for &message in &self.voices[index].resets {
-            deliver_live_midi(source, effects, 0, message, rate);
+            emit_midi(midi_fx, frame, message, source, effects, rate);
         }
     }
 
@@ -620,6 +651,7 @@ impl SessionLane {
         rate: u32,
         source: &mut Source,
         effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut Option<Box<MidiFxChain>>,
     ) -> (f32, StereoFrame) {
         if let Some((at, tick, target)) = self.pending
             && frame >= at
@@ -627,7 +659,7 @@ impl SessionLane {
             self.pending = None;
             let previous = self.active;
             if let Some(old) = previous {
-                self.release(old, rate, source, effects);
+                self.release(old, frame, rate, source, effects, midi_fx);
                 if self.voices[old].audio.is_some() {
                     // A switch crossfades; a stop holds the clip while the
                     // track gate closes.
@@ -663,11 +695,11 @@ impl SessionLane {
             if self.cycle_end == 0 {
                 self.begin_cycle(index, frame);
             }
-            self.emit_due(index, frame, rate, source, effects);
+            self.emit_due(index, frame, rate, source, effects, midi_fx);
             if frame >= self.cycle_end {
                 self.cycle_tick = self.cycle_tick.saturating_add(self.voices[index].duration);
                 self.begin_cycle(index, frame);
-                self.emit_due(index, frame, rate, source, effects);
+                self.emit_due(index, frame, rate, source, effects, midi_fx);
             }
             self.envelope = self.envelope.saturating_add(1).min(GATE_FRAMES);
             if let Some(looped) = &mut self.voices[index].audio {
@@ -699,6 +731,42 @@ impl SessionLane {
 
     pub(crate) fn begin_block(&mut self) {
         self.block = self.block.wrapping_add(1);
+    }
+}
+
+/// Route a Session event through the track's MIDI-FX chain before it reaches
+/// the instrument and live plug-ins. The fixed-capacity buffer stays on the
+/// stack, so Session playback remains allocation-free on the render thread.
+fn emit_midi(
+    midi_fx: &mut Option<Box<MidiFxChain>>,
+    frame: u64,
+    message: LiveMidiMessage,
+    source: &mut Source,
+    effects: &mut crate::effects::EffectRack,
+    rate: u32,
+) {
+    emit_midi_scaled(midi_fx, frame, message, source, effects, rate, None);
+}
+
+fn emit_midi_scaled(
+    midi_fx: &mut Option<Box<MidiFxChain>>,
+    frame: u64,
+    message: LiveMidiMessage,
+    source: &mut Source,
+    effects: &mut crate::effects::EffectRack,
+    rate: u32,
+    scale: Option<daw_core::ScaleDefinition>,
+) {
+    let Some(chain) = midi_fx else {
+        deliver_live_midi(source, effects, 0, message, rate);
+        return;
+    };
+    let mut output = MidiFxEventBuffer::default();
+    chain.input_with_scale(frame, 0, message, scale, &mut output);
+    for event in output.as_slice() {
+        if let Some(message) = event.message {
+            deliver_live_midi(source, effects, event.channel, message, rate);
+        }
     }
 }
 

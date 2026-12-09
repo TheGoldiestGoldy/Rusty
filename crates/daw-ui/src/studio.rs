@@ -14,11 +14,11 @@ use daw_core::{
     ArpeggioPattern, AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument,
     COMMON_CONTROLLERS, Clip, ClipKind, ControllerLane, ControllerPoint, ControllerTarget,
     DEFAULT_PRESET, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, FlamDirection,
-    InstrumentCategory, InstrumentPreset, MidiClip, MidiNote, MusicalTime, PPQ, PRESETS,
-    PitchClass, Project, ProjectSnapshot, QuantizePart, QuantizeSettings, RandomizeOptions,
-    SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition, ScaleMode, StrumDirection, Tempo,
-    TimeSignature, Track, TrackEffectRef, TrackEffectSlot, TrackKind, load_project_bytes,
-    resolve_preset,
+    InstrumentCategory, InstrumentPreset, MidiClip, MidiEffect, MidiEffectKind, MidiNote,
+    MusicalTime, PPQ, PRESETS, PitchClass, Project, ProjectSnapshot, QuantizePart,
+    QuantizeSettings, RandomizeOptions, SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition,
+    ScaleMode, StrumDirection, Tempo, TimeSignature, Track, TrackEffectRef, TrackEffectSlot,
+    TrackKind, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,
@@ -116,6 +116,7 @@ enum BrowserSection {
     All,
     Instruments,
     Effects,
+    MidiFx,
     Plugins,
     Samples,
     Places,
@@ -1705,6 +1706,18 @@ impl Studio {
                         // instances restore the same saved state independently.
                         let primary = session_lane.is_none();
                         let mut spec = NodeSpec::midi(id);
+                        if !track.midi_effects.is_empty() {
+                            spec.midi_fx = Some(Box::new(
+                                daw_engine::MidiFxChain::from_effects_with_clock_and_scale(
+                                    &track.midi_effects,
+                                    self.project.midi_fx_seed(),
+                                    self.sample_rate,
+                                    rack_tempo.bpm,
+                                    self.project.global_scale,
+                                )
+                                .with_time_signature(self.project.time_signature),
+                            ));
+                        }
                         spec.gain = self.project.source_gain(track);
                         spec.session = session_lane;
                         spec.pan = track.pan;
@@ -2429,10 +2442,21 @@ impl Studio {
                     if let (Some(on), Some(off)) = (frame(note.start), frame(note.end)) {
                         events.push((
                             on,
-                            EngineCommand::NoteOn {
-                                node,
-                                note: note.pitch,
-                                velocity: note.velocity,
+                            match clip
+                                .scale_override
+                                .filter(|_| !track.midi_effects.is_empty())
+                            {
+                                Some(scale) => EngineCommand::MidiFxNoteOn {
+                                    node,
+                                    note: note.pitch,
+                                    velocity: note.velocity,
+                                    scale,
+                                },
+                                None => EngineCommand::NoteOn {
+                                    node,
+                                    note: note.pitch,
+                                    velocity: note.velocity,
+                                },
                             },
                         ));
                         events.push((
@@ -2453,7 +2477,7 @@ impl Studio {
                 *frame,
                 match command {
                     EngineCommand::NoteOff { .. } => 0,
-                    EngineCommand::NoteOn { .. } => 2,
+                    EngineCommand::NoteOn { .. } | EngineCommand::MidiFxNoteOn { .. } => 2,
                     _ => 1,
                 },
             )

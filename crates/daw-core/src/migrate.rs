@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -60,6 +60,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             5 => v5_to_v6(value),
             6 => v6_to_v7(value),
             7 => v7_to_v8(value),
+            8 => v8_to_v9(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -67,6 +68,12 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
         object.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
     }
     Ok(value)
+}
+
+/// Version 9 adds optional ordered track MIDI effects. The serde default
+/// leaves tracks from older projects with an empty MIDI effect chain.
+fn v8_to_v9(value: Value) -> Value {
+    value
 }
 
 /// Version 8 adds optional outgoing segment data. Version 7 points omit

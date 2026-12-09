@@ -22,6 +22,7 @@ pub mod lnf1;
 pub mod loudness;
 pub mod media;
 pub mod midi_capture;
+pub mod midi_fx;
 pub mod monitor;
 pub mod multisample;
 pub mod native;
@@ -72,6 +73,7 @@ pub use lnf1::{
     Lnf1ParamStore, Lnf1Params, PARAM_SPECS,
 };
 pub use loudness::{LoudnessMeter, TruePeakMeter};
+pub use midi_fx::{MidiFxChain, MidiFxEvent, MidiFxEventBuffer};
 pub use multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
     load_multisample,

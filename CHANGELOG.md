@@ -1,5 +1,11 @@
 # Changelog
 
+## 9 December 2026: MIDI effects (brief 170)
+
+- Add ARP, CHORD, SCALE, NOTE LEN, RANDOM, VELOCITY and PITCH from MIDI FX in the Library. The Channel plays them in order before the instrument for Arrangement, live MIDI, Session and WAV export.
+- Schema 9 preserves MIDI effect order, settings and automation targets. MIDI FX parameters support Arrangement Hold and Curve automation.
+- Compatible live edits preserve held notes and scheduled releases. Device removal, stop and Arrangement loop wrap release generated notes. RANDOM produces identical sequences for playback and export of the same project.
+
 ## 8 December 2026: Plug-in transport and latency (brief 120)
 
 - Live CLAP and VST3 workers receive block-start tempo, meter, playback and recording state, loop bounds, and position. Parameter gestures in native editors feed the last-touched automation action.
