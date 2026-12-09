@@ -420,3 +420,18 @@ and the timing/PDC contract from 120. CI exercises shared and pipe editor/state,
 transport and dynamic-latency fixtures, and production graph worker retention,
 SIGSTOP/SIGCONT/SIGKILL, callback fallback and child reaping. Physical listening
 and release-target plug-in compatibility remain separate acceptance evidence.
+
+
+### Measured shared-memory padding (manual 140)
+
+After the shared-memory child completes startup, the live graph uses two
+128-frame blocks of bridge padding. Pipe fallback and offline export use four
+blocks. The selected padding follows the running worker across graph changes.
+The delay-compensation and fallback calculations use the same per-insert
+padding, plus the plug-in's reported latency.
+
+At 48 kHz, separate 16-instance CLAP and VST3 runs each exchanged audio for ten
+minutes at 256 frames without plug-in block misses. The 128-frame CLAP trial
+missed after 10.75 seconds, ruling out 128 frames as a common default. The
+paced host measured one CLAP and two VST3 render-period overruns even at
+256 frames. Physical callback and hardware listening remain separate checks.

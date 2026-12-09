@@ -2779,7 +2779,11 @@ impl Studio {
         {
             let control = runtime.control.clone();
             return Ok((
-                live_adoption_placeholder(key, control.latency_samples()),
+                live_adoption_placeholder(
+                    key,
+                    control.latency_samples(),
+                    runtime.bridge_delay_blocks,
+                ),
                 control,
                 runtime,
             ));

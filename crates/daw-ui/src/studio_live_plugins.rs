@@ -281,6 +281,7 @@ struct LivePluginRuntime {
     /// whose insert keeps this key adopts the running worker and bridge
     /// instead of respawning them.
     adoption_key: u64,
+    bridge_delay_blocks: usize,
     /// Child process id, for diagnostics, the soak harness and crash tests.
     pid: Arc<std::sync::atomic::AtomicU32>,
     /// Track (or group) the insert lives on, for offline failure reports
@@ -319,8 +320,9 @@ pub(crate) fn live_adoption_key(
 /// graph's live effect (same key) moves in and this pair dies with the old
 /// graph. Before adoption it renders the same silence-then-dry fallback as
 /// any workerless bridge, so a swap that never happens cannot crash.
-pub(crate) fn live_adoption_placeholder(key: u64, latency: u32) -> LivePluginEffect {
+pub(crate) fn live_adoption_placeholder(key: u64, latency: u32, bridge_delay_blocks: usize) -> LivePluginEffect {
     let (mut effect, worker) = live_plugin_pair();
+    effect.set_bridge_delay_blocks(bridge_delay_blocks);
     worker.control().set_reported_latency(latency, 0);
     drop(worker);
     effect.set_runtime_key(key);
@@ -410,6 +412,16 @@ fn prepare_live_plugin(
     instrument: bool,
     offline: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
+    prepare_live_plugin_with_transport(insert, rate, instrument, offline, false)
+}
+
+fn prepare_live_plugin_with_transport(
+    insert: &ClapLiveInsert,
+    rate: u32,
+    instrument: bool,
+    offline: bool,
+    force_pipe: bool,
+) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
     if !insert.enabled {
         return Err("Inactive live CLAP insert".into());
     }
@@ -464,13 +476,13 @@ fn prepare_live_plugin(
     }
     // Live CLAP and VST3 use shared slots when available. Control payloads
     // and offline audio use the paired worker's pipes.
-    let shm_host = if !offline {
+    let shm_host = if !offline && !force_pipe {
         daw_engine::live_shm::HostShm::create(rate).map(|(shm, _)| shm)
     } else {
         None
     };
     let control = worker.control();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<(String, bool)>(1);
     let path = insert.bundle.clone();
     let class_id = insert.class_id.clone();
     let child_state_path = state_path.clone();
@@ -590,7 +602,7 @@ fn prepare_live_plugin(
                 return;
             };
             worker.control().update_params(|table| table.load(list));
-            let _ = ready_tx.send(resolved_class);
+            let _ = ready_tx.send((resolved_class, shm.is_some()));
             let control = worker.control();
             let mut first_block = true;
             let mut last_child_check = std::time::Instant::now();
@@ -882,8 +894,16 @@ fn prepare_live_plugin(
     if let Some(path) = state_path.as_ref() {
         let _ = fs::remove_file(path);
     }
+    let (class_id, shared) = ready?;
+    let bridge_delay_blocks = if shared {
+        daw_engine::live_plugin::SHARED_LIVE_DELAY_BLOCKS
+    } else {
+        daw_engine::live_plugin::LIVE_DELAY / LIVE_BLOCK
+    };
+    effect.set_bridge_delay_blocks(bridge_delay_blocks);
     let runtime = LivePluginRuntime {
-        class_id: ready?,
+        class_id,
+        bridge_delay_blocks,
         bridge,
         missed_blocks: effect.missed_counter(),
         control: control.clone(),
@@ -985,6 +1005,74 @@ mod live_clap_tests {
                 assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
             }
         });
+    }
+
+    #[test]
+    #[ignore = "paced capacity measurement with external fixture"]
+    fn measure_paced_bridge_capacity() {
+        let path = PathBuf::from(std::env::var_os("RUSTY_SOAK_BUNDLE").expect("bundle"));
+        let class = std::env::var("RUSTY_SOAK_CLASS").unwrap_or_default();
+        let instances: u32 = std::env::var("RUSTY_SOAK_INSTANCES").unwrap().parse().unwrap();
+        let seconds: u64 = std::env::var("RUSTY_SOAK_SECONDS").unwrap().parse().unwrap();
+        let delay: usize = std::env::var("RUSTY_SOAK_DELAY").unwrap().parse().unwrap();
+        let force_pipe = std::env::var("RUSTY_SOAK_PIPE").is_ok_and(|value| value == "1");
+        let mut builder = GraphBuilder::new(48000);
+        builder.add_node(NodeSpec::master(MASTER_ID));
+        let mut runtimes = Vec::new();
+        let mut counters = Vec::new();
+        for id in 1..=instances {
+            let config = ClapLiveInsert {
+                uid: u64::from(id), bundle: path.clone(), class_id: class.clone(),
+                enabled: true, state: None, last_touched: None,
+            };
+            let (mut effect, _, runtime) = prepare_live_plugin_with_transport(&config, 48000, false, false, force_pipe).unwrap();
+            effect.set_bridge_delay_blocks(delay);
+            let mut spec = NodeSpec::audio(id, Source::Tone { frequency_hz: 440.0, phase: 0.0 });
+            spec.latency_samples = effect.declared_latency_samples();
+            counters.push(effect.missed_counter());
+            spec.effects.add_live(effect);
+            builder.add_node(spec).route(id, MASTER_ID, 1.0 / instances as f32);
+            runtimes.push(runtime);
+        }
+        let mut graph = builder.build().unwrap();
+        let mut output = [StereoFrame::ZERO; LIVE_BLOCK];
+        let start = std::time::Instant::now();
+        let cpu = || {
+            // SAFETY: zero initializes the output struct passed to getrusage.
+            let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: r points to valid writable storage.
+            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) }, 0);
+            let sec = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+            sec(r.ru_utime) + sec(r.ru_stime)
+        };
+        let cpu_start = cpu();
+        let mut worst = Duration::ZERO;
+        let mut overruns = 0;
+        let mut first_miss = None;
+        let mut peak = 0.0_f32;
+        let mut rendered = 0;
+        let stop_on_miss = std::env::var("RUSTY_SOAK_STOP_ON_MISS").is_ok_and(|value| value == "1");
+        for block in 0..seconds * 375 {
+            rendered = block + 1;
+            let deadline = start + Duration::from_nanos(block * 8_000_000 / 3);
+            if let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let now = std::time::Instant::now();
+            graph.render_block(block * LIVE_BLOCK as u64, &mut output);
+            worst = worst.max(now.elapsed());
+            for frame in &output { peak = peak.max(frame.left.abs()).max(frame.right.abs()); }
+            overruns += u64::from(start.elapsed() > Duration::from_nanos((block + 1) * 8_000_000 / 3));
+            if first_miss.is_none() && counters.iter().any(|c| c.load(Ordering::Relaxed) != 0) {
+                first_miss = Some(block);
+                if stop_on_miss { break; }
+            }
+        }
+        if first_miss.is_none() { assert!(peak > 0.001, "soak produced no audio"); }
+        let misses: Vec<_> = counters.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        eprintln!("soak {path:?} pipe={force_pipe} instances={instances} delay_blocks={delay} wall={:?} first_miss={first_miss:?} misses={misses:?} worst_callback={worst:?} schedule_overruns={overruns} host_cpu_seconds={:.6} rendered_blocks={rendered} peak={peak:.5}",start.elapsed(),cpu()-cpu_start);
+        drop(graph);
+        for runtime in runtimes { runtime.bridge.join().unwrap(); }
     }
 
     #[test]
@@ -1108,7 +1196,7 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         state: None,
         last_touched: None,
     };
-    let (effect, control, _runtime) = prepare_live_clap(&binding, rate)?;
+    let (effect, control, runtime) = prepare_live_clap(&binding, rate)?;
     let missed = effect.missed_counter();
     let reported_latency = control.latency_samples() as usize;
     let mut builder = GraphBuilder::new(rate);
@@ -1117,7 +1205,8 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         Source::Tone { frequency_hz: 440.0, phase: 0.0 }
     );
     generator.effects.add_live(effect);
-    generator.latency_samples = daw_engine::live_plugin::LIVE_DELAY + reported_latency;
+    let bridge_delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
+    generator.latency_samples = bridge_delay + reported_latency;
     builder.add_node(generator).add_node(NodeSpec::master(MASTER_ID));
     builder.route(9, MASTER_ID, 1.0);
     let mut graph = builder.build().map_err(|e| format!("Live CLAP graph: {e:?}"))?;
@@ -1136,7 +1225,7 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         }
     }
     let deadline_misses = missed.load(Ordering::Relaxed);
-    println!("Live plugin graph probe: {blocks} blocks, {rate} Hz, peak {peak:.5}, dry fallback blocks {deadline_misses}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", daw_engine::live_plugin::LIVE_DELAY);
+    println!("Live plugin graph probe: {blocks} blocks, {rate} Hz, peak {peak:.5}, dry fallback blocks {deadline_misses}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", bridge_delay);
     if peak < 0.001 {
         return Err("Live plugin graph generated no nonzero samples".into());
     }
@@ -1158,14 +1247,15 @@ pub(crate) fn probe_live_clap_instrument(path: &Path, class_id: &str, rate: u32)
         state: None,
         last_touched: None,
     };
-    let (instrument, control, _runtime) = prepare_live_instrument(&binding, rate)?;
+    let (instrument, control, runtime) = prepare_live_instrument(&binding, rate)?;
     let misses = instrument.missed_counter();
     let reported_latency = control.latency_samples() as usize;
     let mut builder = GraphBuilder::new(rate);
     let mut spec = NodeSpec::midi(9);
     spec.source = Source::Silence;
     spec.effects.add_live(instrument);
-    spec.latency_samples = daw_engine::live_plugin::LIVE_DELAY + reported_latency;
+    let bridge_delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
+    spec.latency_samples = bridge_delay + reported_latency;
     builder.add_node(spec).add_node(NodeSpec::master(MASTER_ID));
     builder.route(9, MASTER_ID, 1.0);
     let mut graph = builder.build().map_err(|e| format!("CLAP instrument graph: {e:?}"))?;
@@ -1195,7 +1285,7 @@ pub(crate) fn probe_live_clap_instrument(path: &Path, class_id: &str, rate: u32)
         }
     }
     let missed = misses.load(Ordering::Relaxed);
-    println!("Live MIDI instrument graph: {blocks} blocks, {rate} Hz, peak {peak:.5}, missed blocks {missed}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", daw_engine::live_plugin::LIVE_DELAY);
+    println!("Live MIDI instrument graph: {blocks} blocks, {rate} Hz, peak {peak:.5}, missed blocks {missed}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", bridge_delay);
     if peak < 0.002 { return Err("Realtime CLAP MIDI instrument produced no sound".into()); }
     if missed > blocks / 2 {
         return Err(format!("Realtime CLAP instrument missed {missed}/{blocks} blocks"));

@@ -578,10 +578,11 @@ mod plugin_param_tests {
                     echoed_at = Some(frame);
                 }
             });
+            let delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
             drop(runtime);
-            // The UI value lands at a block start and is heard 512 frames later.
+            // The UI value lands at a block start plus the selected bridge delay.
             let block_start = set_at.div_ceil(LIVE_BLOCK) * LIVE_BLOCK;
-            let heard = block_start + daw_engine::live_plugin::LIVE_DELAY;
+            let heard = block_start + delay;
             assert_eq!(out[heard - 1], 0.0);
             assert!(out[heard..].iter().all(|s| (*s - 0.5).abs() < 1e-6));
             // The plug-in's own change (Follower) is back in Rusty's table
@@ -601,7 +602,8 @@ mod plugin_param_tests {
             // The live entry already selected the shared worker. Allow bounded
             // waiting during this synthetic render to remove scheduler jitter.
             effect.enable_offline_wait();
-            let delay = daw_engine::live_plugin::LIVE_DELAY;
+            let delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
+            assert_eq!(delay, 256, "normal shared playback selects the measured padding");
             let out = render(effect, delay + 4 * LIVE_BLOCK, |frame, _| {
                 if frame == 0 {
                     assert!(control.set_param(7, 0.75));
