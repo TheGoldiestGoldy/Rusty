@@ -237,7 +237,7 @@ impl EffectRack {
             unreachable!("only live units have dynamic delay")
         };
         effect.prepare_output();
-        crate::live_plugin::LIVE_DELAY + effect.audible_latency() as usize
+        effect.declared_latency_samples()
     }
 
     /// Put the instrument before all its channel effects, where Pre FX can

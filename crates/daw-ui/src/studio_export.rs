@@ -1232,8 +1232,11 @@ mod export_tests {
             assert_eq!(runtime.pid.load(Ordering::Relaxed), pid);
             assert_eq!(runtime.missed_blocks.load(Ordering::Relaxed), 0);
             let playback = impulses(&played);
+            // Normal shared playback adds 256 frames, while the fixture adds
+            // another 256 only during its latency-change interval.
+            assert_eq!(runtime.bridge_delay_blocks * 128, 256);
             assert_eq!(playback.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(),
-                [PULSES[0] + 512, PULSES[1] + 768, PULSES[2] + 768, PULSES[3] + 512]);
+                [PULSES[0] + 256, PULSES[1] + 512, PULSES[2] + 512, PULSES[3] + 256]);
             for (frame, left, right) in playback {
                 assert_eq!(left.to_bits(), right.to_bits(), "playback at {frame}");
             }
