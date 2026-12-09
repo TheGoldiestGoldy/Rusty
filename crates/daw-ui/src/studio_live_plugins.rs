@@ -284,6 +284,9 @@ struct LivePluginRuntime {
     bridge_delay_blocks: usize,
     /// Child process id, for diagnostics, the soak harness and crash tests.
     pid: Arc<std::sync::atomic::AtomicU32>,
+    bundle: PathBuf,
+    failure: Arc<std::sync::OnceLock<String>>,
+    failure_reported: bool,
     /// Track (or group) the insert lives on, for offline failure reports
     /// and span lookups, plus its chain slot.
     track: u64,
@@ -320,12 +323,13 @@ pub(crate) fn live_adoption_key(
 /// graph's live effect (same key) moves in and this pair dies with the old
 /// graph. Before adoption it renders the same silence-then-dry fallback as
 /// any workerless bridge, so a swap that never happens cannot crash.
-pub(crate) fn live_adoption_placeholder(key: u64, latency: u32, bridge_delay_blocks: usize) -> LivePluginEffect {
+pub(crate) fn live_adoption_placeholder(key: u64, insert_uid: u64, latency: u32, bridge_delay_blocks: usize) -> LivePluginEffect {
     let (mut effect, worker) = live_plugin_pair();
     effect.set_bridge_delay_blocks(bridge_delay_blocks);
     worker.control().set_reported_latency(latency, 0);
     drop(worker);
     effect.set_runtime_key(key);
+    effect.set_key(insert_uid);
     effect
 }
 
@@ -413,6 +417,38 @@ fn prepare_live_plugin(
     offline: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
     prepare_live_plugin_with_transport(insert, rate, instrument, offline, false)
+        .map_err(|error| error.message)
+}
+
+#[derive(Debug)]
+struct PluginActivationFailure {
+    message: String,
+    worker_crash: Option<String>,
+}
+
+impl std::fmt::Display for PluginActivationFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<String> for PluginActivationFailure {
+    fn from(message: String) -> Self {
+        Self { message, worker_crash: None }
+    }
+}
+
+fn signal_exit_during_activation(child: &mut std::process::Child) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    // An EOF can arrive a moment before the exit is observable by waitpid.
+    let deadline = Instant::now() + Duration::from_millis(10);
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => return status.signal().map(|_| format!("Worker exited during activation ({status})")),
+            None if Instant::now() >= deadline => return None,
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
 }
 
 fn prepare_live_plugin_with_transport(
@@ -421,9 +457,9 @@ fn prepare_live_plugin_with_transport(
     instrument: bool,
     offline: bool,
     force_pipe: bool,
-) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
+) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure> {
     if !insert.enabled {
-        return Err("Inactive live CLAP insert".into());
+        return Err(String::from("Inactive live CLAP insert").into());
     }
     let is_clap = insert.bundle.extension().is_some_and(|ext| ext == "clap");
     let is_vst3 = insert.bundle.extension().is_some_and(|ext| ext == "vst3");
@@ -431,14 +467,14 @@ fn prepare_live_plugin_with_transport(
         return Err(format!(
             "Live CLAP/VST3 bundle unavailable: {}",
             insert.bundle.display()
-        ));
+        ).into());
     }
     if is_clap && insert.class_id.trim().is_empty() {
-        return Err("Select a CLAP effect class before enabling live processing".into());
+        return Err(String::from("Select a CLAP effect class before enabling live processing").into());
     }
     let host = crate::plugin_worker_path()?;
     if !host.is_file() {
-        return Err(format!("Live plug-in helper missing: {}", host.display()));
+        return Err(format!("Live plug-in helper missing: {}", host.display()).into());
     }
 
     // A malformed, oversized, wrong-format or wrong-class native state blob
@@ -448,14 +484,14 @@ fn prepare_live_plugin_with_transport(
     if offline
         && let Err(err) = &decoded_state
     {
-        return Err(format!("Saved plug-in state is invalid: {err}"));
+        return Err(format!("Saved plug-in state is invalid: {err}").into());
     }
     let state_path = match decoded_state {
         Ok(Some(bytes)) => match write_live_state_file(&bytes) {
             Ok(path) => Some(path),
             Err(err) => {
                 if offline {
-                    return Err(err);
+                    return Err(err.into());
                 }
                 eprintln!("Rusty skipped saved plugin state: {err}");
                 None
@@ -488,6 +524,8 @@ fn prepare_live_plugin_with_transport(
     let child_state_path = state_path.clone();
     let child_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let bridge_pid = Arc::clone(&child_pid);
+    let failure = Arc::new(std::sync::OnceLock::new());
+    let bridge_failure = Arc::clone(&failure);
     let bridge = std::thread::Builder::new()
         .name("rustie-live-clap-ipc".into())
         .spawn(move || {
@@ -568,6 +606,9 @@ fn prepare_live_plugin_with_transport(
                 || ready[0] != b'R'
             {
                 eprintln!("Live CLAP/VST3 worker did not report successful activation");
+                if let Some(reason) = signal_exit_during_activation(&mut child) {
+                    let _ = bridge_failure.set(reason);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return;
@@ -580,6 +621,9 @@ fn prepare_live_plugin_with_transport(
                     || !uid.iter().all(u8::is_ascii_hexdigit)
                     || (!class_id.is_empty() && !uid.eq_ignore_ascii_case(class_id.as_bytes()))
                 {
+                    if let Some(reason) = signal_exit_during_activation(&mut child) {
+                        let _ = bridge_failure.set(reason);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return;
@@ -597,6 +641,9 @@ fn prepare_live_plugin_with_transport(
             )
             .and_then(|bytes| decode_param_list(&bytes).ok()) else {
                 eprintln!("Live CLAP/VST3 worker sent no parameter list");
+                if let Some(reason) = signal_exit_during_activation(&mut child) {
+                    let _ = bridge_failure.set(reason);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return;
@@ -874,6 +921,16 @@ fn prepare_live_plugin_with_transport(
             if let Some(id) = pending_state {
                 control.deliver_state(id, Err("Plugin worker stopped before returning state".into()));
             }
+            // A normal graph retirement stops the worker explicitly. Report
+            // unexpected process death or bridge termination to the UI only.
+            if !worker.stopped() {
+                let reason = match child.try_wait() {
+                    Ok(Some(status)) => format!("Worker exited ({status})"),
+                    Ok(None) => "Worker stopped responding to the audio bridge".into(),
+                    Err(error) => format!("Could not read the worker exit status: {error}"),
+                };
+                let _ = bridge_failure.set(reason);
+            }
             // The editor window lived in the worker process.
             if control.editor_state() != EditorState::Failed {
                 control.set_editor_state(EditorState::Closed);
@@ -885,11 +942,13 @@ fn prepare_live_plugin_with_transport(
         })
         .map_err(|e| format!("Start isolated CLAP audio bridge: {e}"))?;
     let ready = ready_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| {
-        format!(
-            "CLAP/VST3 could not be activated: {} ({})",
-            insert.bundle.display(),
-            insert.class_id
-        )
+        PluginActivationFailure {
+            message: format!(
+                "CLAP/VST3 could not be activated: {} ({})",
+                insert.bundle.display(), insert.class_id
+            ),
+            worker_crash: failure.get().cloned(),
+        }
     });
     if let Some(path) = state_path.as_ref() {
         let _ = fs::remove_file(path);
@@ -909,6 +968,9 @@ fn prepare_live_plugin_with_transport(
         control: control.clone(),
         adoption_key: 0,
         pid: child_pid,
+        bundle: insert.bundle.clone(),
+        failure,
+        failure_reported: false,
         track: 0,
         slot: 0,
     };

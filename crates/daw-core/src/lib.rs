@@ -57,7 +57,8 @@ pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, pro
 pub use model::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationPoint, AutomationTarget, BuiltinEffect,
     BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind, FrozenRender, MAX_RETURNS, MasterChannel,
-    MidiClip, MidiNote, Project, RecordInputChannels, SidechainConfig, Track, TrackKind, TrackSend,
+    MidiClip, MidiNote, Project, RecordInputChannels, SidechainConfig, Track, TrackDeviceChain,
+    TrackEffectRef, TrackEffectSlot, TrackKind, TrackSend,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use note_tools::{

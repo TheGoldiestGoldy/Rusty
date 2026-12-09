@@ -58,12 +58,30 @@ impl Studio {
     /// Add a built-in effect to the selected channel: a track, a return, or
     /// the master when the MASTER strip is selected.
     fn add_builtin_effect(&mut self, kind: BuiltinEffectKind) {
-        if self.can_add_effect()
-            && let Some(effects) = self
-                .chain_owner()
-                .and_then(|id| self.effect_chain_mut(id))
-        {
-            effects.push(BuiltinEffect::new(kind));
+        self.add_builtin_effect_before(kind, None);
+    }
+
+    fn add_builtin_effect_before(&mut self, kind: BuiltinEffectKind, before: Option<TrackEffectRef>) {
+        if self.can_add_effect() && let Some(id) = self.chain_owner() {
+            let mut order = self.project.tracks.iter().find(|track| track.id == id)
+                .filter(|track| before.is_some() || track.device_chain.is_some())
+                .map(Track::resolved_device_chain);
+            if let Some(before) = before
+                && !order.as_ref().is_some_and(|order| order.effects.contains(&before))
+            {
+                self.status = "The target card is no longer in this chain".into();
+                return;
+            }
+            let effect = BuiltinEffect::new(kind);
+            if let Some(order) = &mut order {
+                order.insert_effect(TrackEffectRef::Builtin(effect.uid), before);
+            }
+            if let Some(track) = self.project.track_mut(id) {
+                track.device_chain = order;
+                track.effects.push(effect);
+            } else if let Some(effects) = self.effect_chain_mut(id) {
+                effects.push(effect);
+            }
             self.dirty = true;
             self.fx_rebuild_pending = true;
             self.detail = Detail::Channel;
@@ -384,23 +402,20 @@ impl Studio {
             ui.weak("Select a track to add audio effects.");
             return;
         };
-        let Some(effects) = self.effect_chain(id) else {
-            return;
-        };
+        let indices: Vec<_> = (0..self.effect_chain(id).map_or(0, Vec::len)).collect();
+        let _ = self.draw_effect_cards(ui, id, &indices, false);
+    }
+
+    fn draw_effect_cards(
+        &mut self, ui: &mut egui::Ui, id: u64, indices: &[usize], ordered_drop: bool,
+    ) -> Option<(TrackEffectRef, LibraryItem)> {
+        let effects = self.effect_chain(id)?;
         let count = effects.len();
         let structure_before = effect_chain_structure(effects);
         let master = id == MASTER_CHANNEL_KEY;
-        if self.project.tracks.iter().any(|track| {
-            track.id == id
-                && track.kind == TrackKind::Midi
-                && track.live_clap().is_some_and(|insert| insert.enabled)
-        }) {
-            ui.weak(
-                "These effects precede the live instrument. Use a group for effects on its output.",
-            );
-        }
+        let mut drop = None;
         let mut changed = false;
-        let mut operation: Option<(usize, &'static str)> = None;
+        let mut operation: Option<(usize, Option<usize>)> = None;
         let mut native_lane = None;
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
@@ -419,12 +434,21 @@ impl Studio {
             // The chain reads left to right like the signal: one device card
             // per insert, side by side, scrolling sideways when it overflows.
             egui::ScrollArea::horizontal()
-                .id_salt(("fx_chain_row", id))
+                .id_salt(("fx_chain_row", id, indices.first().copied()))
                 .auto_shrink([false, true])
                 .show(ui, |ui| ui.horizontal_top(|ui| {
-            for (index, effect) in chain.iter_mut().enumerate() {
-                if index > 0 {
-                    ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
+            for (column, &index) in indices.iter().enumerate() {
+                let Some(effect) = chain.get_mut(index) else { continue };
+                if column > 0 {
+                    if ordered_drop {
+                        let (gap, _) = ui.allocate_exact_size(Vec2::new(18.0, ui.available_height().max(28.0)), Sense::hover());
+                        ui.painter().text(gap.center_top(), egui::Align2::CENTER_TOP, "→", eg_mono(14.0), EG_ASH);
+                        if let Some(item) = library_effect_drop_on(ui, gap) {
+                            drop = Some((TrackEffectRef::Builtin(effect.uid), item));
+                        }
+                    } else {
+                        ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
+                    }
                 }
                 let card_width = fx_card_width(effect.kind);
                 ui.allocate_ui_with_layout(Vec2::new(card_width, ui.available_height()),
@@ -459,25 +483,25 @@ impl Studio {
                         }
                         ui.add_space(5.0);
                         if ui
-                            .add_enabled(index > 0, egui::Button::new("◀"))
+                            .add_enabled(column > 0, egui::Button::new("◀"))
                             .help("MOVE LEFT", "Move this effect earlier in the chain.")
                             .clicked()
                         {
-                            operation = Some((index, "up"));
+                            operation = Some((index, Some(indices[column - 1])));
                         }
                         if ui
-                            .add_enabled(index + 1 < count, egui::Button::new("▶"))
+                            .add_enabled(column + 1 < indices.len(), egui::Button::new("▶"))
                             .help("MOVE RIGHT", "Move this effect later in the chain.")
                             .clicked()
                         {
-                            operation = Some((index, "down"));
+                            operation = Some((index, Some(indices[column + 1])));
                         }
                         if ui
                             .button("Remove")
                             .help("REMOVE", "Remove this effect from the track.")
                             .clicked()
                         {
-                            operation = Some((index, "remove"));
+                            operation = Some((index, None));
                         }
                     });
                     let lane_actions: &[(daw_core::EffectParam, &str)] = match effect.kind {
@@ -600,17 +624,31 @@ impl Studio {
                 });
             }
                 }));
-            if let Some((index, action)) = operation {
-                match action {
-                    "remove" => {
-                        chain.remove(index);
-                    }
-                    "up" if index > 0 => chain.swap(index, index - 1),
-                    "down" if index + 1 < chain.len() => chain.swap(index, index + 1),
-                    _ => {}
+        }
+        if let Some((index, swap_with)) = operation {
+            let refs = self.effect_chain_mut(id).map(|chain| {
+                let moved = TrackEffectRef::Builtin(chain[index].uid);
+                let other = swap_with.map(|to| TrackEffectRef::Builtin(chain[to].uid));
+                if let Some(to) = swap_with {
+                    chain.swap(index, to);
+                } else {
+                    chain.remove(index);
                 }
-                changed = true;
+                (moved, other)
+            });
+            if let Some((moved, other)) = refs
+                && let Some(order) = self.project.track_mut(id).and_then(|track| track.device_chain.as_mut())
+            {
+                if let Some(other) = other {
+                    for entry in &mut order.effects {
+                        if *entry == moved { *entry = other; }
+                        else if *entry == other { *entry = moved; }
+                    }
+                } else {
+                    order.effects.retain(|entry| *entry != moved);
+                }
             }
+            changed = true;
         }
         if changed {
             // Knobs go to the live parameter banks; only structural edits
@@ -624,6 +662,7 @@ impl Studio {
         ui.label(egui::RichText::new(
             "Device settings are saved with the project. Knobs act at once; adding, moving or bypassing an effect rebuilds after you release.")
             .color(STUDIO_DIM).size(10.0));
+        drop
     }
 }
 
@@ -907,7 +946,7 @@ impl Studio {
         let nodes = if track_id == MASTER_CHANNEL_KEY {
             vec![MASTER_ID]
         } else if let Some(track) = self.project.tracks.iter().find(|t| t.id == track_id) {
-            Self::track_meter_nodes(track)
+            Self::track_meter_nodes(track, self.playback_view)
         } else {
             return 0.0;
         };

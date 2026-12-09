@@ -137,7 +137,7 @@ impl Studio {
             return 0.0;
         };
         let telemetry = driver.telemetry();
-        Self::track_meter_nodes(track)
+        Self::track_meter_nodes(track, self.playback_view)
             .into_iter()
             .filter_map(|node| telemetry.node_key_level.peak_of(node))
             .filter(|level| level.is_finite())

@@ -158,9 +158,25 @@ impl Project {
         let mut changed = false;
         for track in &mut self.tracks {
             let mut seen = std::collections::HashSet::new();
+            let mut ambiguous = std::collections::HashSet::new();
+            let mut reserved = std::collections::HashSet::new();
+            if let Some(order) = &track.device_chain {
+                for insert in &track.live_inserts {
+                    if !reserved.insert(insert.uid) {
+                        ambiguous.insert(insert.uid);
+                    }
+                }
+                reserved.extend(order.instrument);
+                reserved.extend(order.effects.iter().filter_map(|effect| match effect {
+                    TrackEffectRef::Plugin(uid) => Some(*uid),
+                    TrackEffectRef::Builtin(_) => None,
+                }));
+            }
             for insert in &mut track.live_inserts {
-                while insert.uid == 0 || !seen.insert(insert.uid) {
-                    insert.uid = fresh_effect_uid();
+                if insert.uid == 0 || ambiguous.contains(&insert.uid) || !seen.insert(insert.uid) {
+                    insert.uid = std::iter::repeat_with(fresh_effect_uid)
+                        .find(|uid| !reserved.contains(uid) && seen.insert(*uid))
+                        .unwrap();
                     changed = true;
                 }
             }
@@ -222,6 +238,16 @@ impl Project {
                     .chain(&self.master.automation)
                     .filter_map(|lane| lane.target.device_uid()),
             )
+            .chain(
+                self.tracks
+                    .iter()
+                    .filter_map(|track| track.device_chain.as_ref())
+                    .flat_map(|chain| &chain.effects)
+                    .filter_map(|entry| match entry {
+                        TrackEffectRef::Builtin(uid) => Some(*uid),
+                        TrackEffectRef::Plugin(_) => None,
+                    }),
+            )
             .collect()
     }
 
@@ -260,6 +286,19 @@ impl Project {
                 .and_modify(|mapped| *mapped = None)
                 .or_insert(Some(fresh));
             *uid = fresh;
+        }
+        if let Some(order) = &mut copy.device_chain {
+            order.effects.retain_mut(|entry| match entry {
+                TrackEffectRef::Builtin(uid) => {
+                    if let Some(Some(fresh)) = remap.get(uid) {
+                        *uid = *fresh;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                TrackEffectRef::Plugin(_) => true,
+            });
         }
         for lane in &mut copy.automation {
             if let AutomationTarget::DeviceParam { device_uid, .. } = &mut lane.target
@@ -619,8 +658,9 @@ pub struct Track {
     pub input_tap: Option<AudioInputTap>,
     /// Isolated CLAP/VST3 inserts, in signal order. Bundle/class and optional
     /// opaque native state survive save/reopen, subject to plugin format
-    /// support. On a MIDI track the first insert is the instrument and any
-    /// others are effects after it. Projects written before maturity 3 stored
+    /// support. When `device_chain` is absent, the first insert on a MIDI
+    /// track is its instrument and the remaining inserts are effects.
+    /// Projects written before maturity 3 stored
     /// one optional insert under `live_clap`; it loads as a one-item list.
     #[serde(
         default,
@@ -630,6 +670,10 @@ pub struct Track {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub live_inserts: Vec<ClapLiveInsert>,
+    /// Explicit instrument identity and mixed effect order. Absent for
+    /// pre-v7 chains and for edits that can preserve their implicit order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<TrackDeviceChain>,
     /// Built-in instrument rack assignment for MIDI tracks (SoundFont preset).
     /// `None` keeps the legacy built-in sine synth. Old projects deserialize as
     /// `None`.
@@ -957,15 +1001,158 @@ where
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackDeviceChain {
+    /// A native or SoundFont instrument lives in `Track::instrument`, not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<TrackEffectRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackEffectRef {
+    Builtin(u64),
+    Plugin(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrackEffectSlot {
+    Builtin(usize),
+    Plugin(usize),
+}
+
+impl TrackDeviceChain {
+    pub fn insert_effect(&mut self, effect: TrackEffectRef, before: Option<TrackEffectRef>) {
+        let at = before
+            .and_then(|before| self.effects.iter().position(|entry| *entry == before))
+            .unwrap_or(self.effects.len());
+        self.effects.insert(at, effect);
+    }
+}
+
 impl Track {
-    /// The first live insert: the instrument of a MIDI track, otherwise the
-    /// first plug-in effect.
+    /// Optional external instrument, selected by explicit identity for v7
+    /// chains and by slot zero only for legacy MIDI chains.
+    pub fn live_instrument_index(&self) -> Option<usize> {
+        if self.kind != TrackKind::Midi {
+            return None;
+        }
+        let Some(chain) = &self.device_chain else {
+            return (!self.live_inserts.is_empty()).then_some(0);
+        };
+        let uid = chain.instrument.filter(|uid| *uid != 0)?;
+        if chain.effects.contains(&TrackEffectRef::Plugin(uid)) {
+            return None;
+        }
+        let mut matches = self
+            .live_inserts
+            .iter()
+            .enumerate()
+            .filter(|(_, insert)| insert.uid == uid);
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+
+    /// Legacy helper: the external instrument on MIDI, first insert otherwise.
     pub fn live_clap(&self) -> Option<&ClapLiveInsert> {
-        self.live_inserts.first()
+        let slot = if self.kind == TrackKind::Midi {
+            self.live_instrument_index()?
+        } else {
+            0
+        };
+        self.live_inserts.get(slot)
     }
 
     pub fn live_clap_mut(&mut self) -> Option<&mut ClapLiveInsert> {
-        self.live_inserts.first_mut()
+        let slot = if self.kind == TrackKind::Midi {
+            self.live_instrument_index()?
+        } else {
+            0
+        };
+        self.live_inserts.get_mut(slot)
+    }
+
+    pub fn effect_ref(&self, slot: TrackEffectSlot) -> TrackEffectRef {
+        match slot {
+            TrackEffectSlot::Builtin(index) => TrackEffectRef::Builtin(self.effects[index].uid),
+            TrackEffectSlot::Plugin(index) => TrackEffectRef::Plugin(self.live_inserts[index].uid),
+        }
+    }
+
+    /// Resolve saved references against current devices. Stale and duplicate
+    /// references are ignored. Unlisted devices append in legacy order, and
+    /// unlisted plug-ins never become instruments on an explicit chain.
+    pub fn effect_slots(&self) -> Vec<TrackEffectSlot> {
+        let instrument = self.live_instrument_index();
+        let existing = (0..self.effects.len()).map(TrackEffectSlot::Builtin).chain(
+            (0..self.live_inserts.len())
+                .filter(|index| Some(*index) != instrument)
+                .map(TrackEffectSlot::Plugin),
+        );
+        let Some(chain) = &self.device_chain else {
+            return existing.collect();
+        };
+        let mut used = std::collections::HashSet::new();
+        let by_ref = existing
+            .clone()
+            .map(|slot| (self.effect_ref(slot), slot))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut slots: Vec<_> = chain
+            .effects
+            .iter()
+            .filter_map(|entry| by_ref.get(entry).copied())
+            .filter(|slot| used.insert(*slot))
+            .collect();
+        slots.extend(existing.filter(|slot| used.insert(*slot)));
+        slots
+    }
+
+    pub fn resolved_device_chain(&self) -> TrackDeviceChain {
+        TrackDeviceChain {
+            instrument: self
+                .live_instrument_index()
+                .map(|index| self.live_inserts[index].uid),
+            effects: self
+                .effect_slots()
+                .into_iter()
+                .map(|slot| self.effect_ref(slot))
+                .collect(),
+        }
+    }
+
+    pub fn has_interleaved_effects(&self) -> bool {
+        if self.device_chain.is_none() {
+            return false;
+        }
+        let mut saw_plugin = false;
+        for slot in self.effect_slots() {
+            match slot {
+                TrackEffectSlot::Plugin(_) => saw_plugin = true,
+                TrackEffectSlot::Builtin(_) if saw_plugin => return true,
+                TrackEffectSlot::Builtin(_) => {}
+            }
+        }
+        false
+    }
+
+    pub fn remove_live_insert(&mut self, index: usize) {
+        if index >= self.live_inserts.len() {
+            return;
+        }
+        if Some(index) == self.live_instrument_index() && self.live_inserts.len() > 1 {
+            self.device_chain = Some(self.resolved_device_chain());
+        }
+        let uid = self.live_inserts.remove(index).uid;
+        if let Some(chain) = &mut self.device_chain {
+            if chain.instrument == Some(uid) {
+                chain.instrument = None;
+            }
+            chain
+                .effects
+                .retain(|entry| *entry != TrackEffectRef::Plugin(uid));
+        }
     }
 
     pub fn all_clips(&self) -> impl Iterator<Item = &Clip> {
@@ -999,6 +1186,7 @@ impl Track {
             record_input_channels: RecordInputChannels::default(),
             input_tap: None,
             live_inserts: Vec::new(),
+            device_chain: None,
             instrument: None,
             automation: Vec::new(),
             armed: false,

@@ -95,6 +95,17 @@ fn library_drop_on_target(
     None
 }
 
+/// A narrow slot between cards gets the drop before the whole channel does.
+fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<LibraryItem> {
+    let item = egui::DragAndDrop::payload::<LibraryItem>(ui.ctx())?;
+    if !matches!(&*item, LibraryItem::Effect(_))
+        && !matches!(&*item, LibraryItem::Plugin(path) if matches!(plugin_format(path), Some("CLAP" | "VST3")))
+    {
+        return None;
+    }
+    library_drop_on(ui, rect, Some(TrackKind::Audio))
+}
+
 /// Label that follows the pointer while a Library item is dragged.
 fn paint_library_drag_ghost(ctx: &egui::Context) {
     let Some(item) = egui::DragAndDrop::payload::<LibraryItem>(ctx) else { return };
@@ -113,6 +124,10 @@ impl Studio {
     /// Apply a dropped Library item to `target` (a track id), or to a new
     /// track when dropped on empty Arrangement space.
     fn apply_library_drop(&mut self, target: Option<u64>, item: LibraryItem) {
+        self.apply_library_drop_before(target, item, None);
+    }
+
+    fn apply_library_drop_before(&mut self, target: Option<u64>, item: LibraryItem, before: Option<TrackEffectRef>) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "Finish the take before changing devices".into();
             return;
@@ -167,9 +182,9 @@ impl Studio {
                 self.load_native_device(target, bank);
             }
             LibraryItem::Effect(kind) => {
-                self.add_builtin_effect(kind);
+                self.add_builtin_effect_before(kind, before);
             }
-            LibraryItem::Plugin(path) => self.request_plugin_insert(path),
+            LibraryItem::Plugin(path) => self.request_plugin_insert_before(path, before),
             LibraryItem::Sample(path) => {
                 if target.is_none() {
                     self.selected_track = None;

@@ -25,7 +25,7 @@ fn master_peak_help(left: f32, right: f32) -> String {
 
 impl Studio {
     /// Graph nodes whose post-fader output belongs to `track`.
-    fn track_meter_nodes(track: &daw_core::Track) -> Vec<u32> {
+    fn track_meter_nodes(track: &daw_core::Track, view: View) -> Vec<u32> {
         let mut nodes = Vec::new();
         match track.kind {
             TrackKind::Midi => {
@@ -37,6 +37,10 @@ impl Studio {
             }
             TrackKind::Group => nodes.extend(Self::group_node(track.id).ok()),
             TrackKind::Return => nodes.extend(Self::return_node(track.id).ok()),
+            TrackKind::Audio if track.has_interleaved_effects()
+                && (view == View::Session || track.frozen.is_none()) => {
+                nodes.extend(Self::live_audio_bus_node(track.id).ok());
+            }
             _ => {
                 // Arrangement lane and Session lane share this node id.
                 nodes.extend(Self::track_audio_node(track.id).ok());
@@ -56,7 +60,7 @@ impl Studio {
         let mut active = false;
         for track in &self.project.tracks {
             let level = if live {
-                Self::track_meter_nodes(track)
+                Self::track_meter_nodes(track, self.playback_view)
                     .iter()
                     .filter_map(|node| peaks.get(node))
                     .fold(0.0_f32, |loudest, peak| loudest.max(*peak))
@@ -135,13 +139,13 @@ mod track_meter_tests {
             .find(|track| track.kind == TrackKind::Midi)
             .cloned()
             .expect("demo project has a MIDI track");
-        let nodes = Studio::track_meter_nodes(&midi);
+        let nodes = Studio::track_meter_nodes(&midi, View::Arrangement);
         assert!(nodes.contains(&Studio::track_midi_node(midi.id).unwrap()));
 
         studio.add_audio_track();
         let audio = studio.project.tracks.last().unwrap().clone();
         assert_eq!(
-            Studio::track_meter_nodes(&audio),
+            Studio::track_meter_nodes(&audio, View::Arrangement),
             vec![Studio::track_audio_node(audio.id).unwrap()],
             "an audio track meters its one Arrangement node"
         );
