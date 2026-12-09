@@ -767,6 +767,10 @@ impl LivePluginControl {
                 .compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
+            if value.value.is_finite() && !self.is_automated(value.id) {
+                let manual = value.value.clamp(0.0, 1.0);
+                self.update_manual_params(|values| values.insert(value.id, manual) != Some(manual));
+            }
             self.observe_editor_param(
                 value.id,
                 value.value,
@@ -784,8 +788,15 @@ impl LivePluginControl {
                 self.observe_editor_param(id, value, ParamChangeOrigin::Editor);
             }
         } else {
+            // An unpaired touch during automation cannot establish whether a
+            // later report is a manual edit or a delayed automation echo.
+            let pending = if self.is_automated(id) {
+                0
+            } else {
+                u64::from(id) + 1
+            };
             self.editor_baseline_pending
-                .store(u64::from(id) + 1, Ordering::Release);
+                .store(pending, Ordering::Release);
             if let Some(Some(value)) =
                 self.with_params(|table| table.get(id).map(|param| param.value))
             {
@@ -2123,6 +2134,29 @@ mod live_param_automation_tests {
             events_of(&mut worker),
             vec![(2 * LIVE_BLOCK as u64, 5, 0.25)]
         );
+    }
+
+    #[test]
+    fn a_deferred_editor_report_preserves_only_an_idle_touch() {
+        let (mut bridge, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        control.load_params(vec![reported_param(5, 0.75)]);
+        control.mark_param_touched(5, &[]);
+        control.report_params(&[reported_param(5, 0.4).1]);
+        bridge.automate(5, 1.0, 0);
+        control.mark_param_touched(5, &[]);
+        bridge.retain_automation(|_| false);
+        control.report_params(&[reported_param(5, 1.0).1]);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(0, 5, 0.4)]);
+        bridge.automate(5, 0.0, 0);
+        bridge.retain_automation(|_| false);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(LIVE_BLOCK as u64, 5, 0.4)]);
     }
 
     #[test]
