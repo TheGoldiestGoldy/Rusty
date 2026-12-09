@@ -20,12 +20,15 @@ with sync_playwright() as pw:
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), f"page overflow at {width}"
         first = page.get_by_role("button", name="Kick step 1", exact=True)
         last = page.get_by_role("button", name="Kick step 16", exact=True)
-        snare = page.get_by_role("button", name="Snare step 1", exact=True)
-        a, b, d = first.bounding_box(), last.bounding_box(), snare.bounding_box()
-        assert a["width"] >= 43.9 and a["height"] >= 43.9
-        assert abs(a["y"] - b["y"]) < 1 and b["x"] > a["x"]
-        assert abs(a["x"] - d["x"]) < 1 and d["y"] > a["y"]
-        assert page.locator("#pads").bounding_box()["y"] < page.locator("#seq").bounding_box()["y"]
+        # The #play anchor scrolls smoothly. Compare all five rectangles in one frame.
+        kick_start, kick_end, snare_start, pads, seq = page.evaluate("""() => [
+            '[aria-label="Kick step 1"]', '[aria-label="Kick step 16"]',
+            '[aria-label="Snare step 1"]', '#pads', '#seq'
+        ].map(selector => document.querySelector(selector).getBoundingClientRect().toJSON())""")
+        assert kick_start["width"] >= 43.9 and kick_start["height"] >= 43.9
+        assert abs(kick_start["y"] - kick_end["y"]) < 1 and kick_end["x"] > kick_start["x"]
+        assert abs(kick_start["x"] - snare_start["x"]) < 1 and snare_start["y"] > kick_start["y"]
+        assert pads["y"] < seq["y"]
         page.locator("#clearBtn").click()
         first.tap() if mobile else first.click()
         expect(first).to_have_attribute("aria-pressed", "true")
