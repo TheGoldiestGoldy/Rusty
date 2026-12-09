@@ -136,7 +136,7 @@ impl Linear {
 }
 
 /// Graph-local segment ramp layered over a knob's existing manual glide.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct AutomatedLinear {
     manual: Linear,
     automation: Option<Linear>,
@@ -174,6 +174,11 @@ impl AutomatedLinear {
 
     pub fn copy_manual_from(&mut self, other: &Self) {
         self.manual = other.manual;
+    }
+
+    /// True while either the manual glide or an automation ramp is in motion.
+    pub fn moving(&self) -> bool {
+        self.manual.moving() || self.automation.as_ref().is_some_and(|ramp| ramp.moving())
     }
 
     #[inline]

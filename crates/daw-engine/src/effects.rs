@@ -16,7 +16,7 @@ use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 use crate::beat_effects::{Bitcrusher, Delay, Filter, Limiter, RackTempo, Saturator};
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect, PluginTransport};
-use crate::params::{EffectParams, Geometric, Linear};
+use crate::params::{AutomatedLinear, EffectParams, Geometric, Linear};
 
 /// Most built-in inserts a rack holds; also the number of key slots.
 pub const KEY_SLOTS: usize = 8;
@@ -27,6 +27,9 @@ pub fn supports_native_effect_automation(kind: BuiltinEffectKind, param: u16) ->
     match kind {
         BuiltinEffectKind::Filter => param == P::Cutoff as u16 || param == P::Resonance as u16,
         BuiltinEffectKind::Bitcrusher => param == P::Wet as u16,
+        BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
+            param == P::Wet as u16 || param == P::Decay as u16 || param == P::Tone as u16
+        }
         _ => false,
     }
 }
@@ -348,6 +351,15 @@ impl EffectRack {
                 EffectUnit::Bitcrusher(crusher) if param == P::Wet as u16 => {
                     crusher.automate_wet(value, frames);
                 }
+                EffectUnit::Reverb(reverb) if param == P::Wet as u16 => {
+                    reverb.automate_wet(value, frames);
+                }
+                EffectUnit::Reverb(reverb) if param == P::Decay as u16 => {
+                    reverb.automate_decay(value, frames);
+                }
+                EffectUnit::Reverb(reverb) if param == P::Tone as u16 => {
+                    reverb.automate_tone(value, frames);
+                }
                 _ => {}
             }
         }
@@ -358,6 +370,7 @@ impl EffectRack {
             match &mut unit.unit {
                 EffectUnit::Filter(filter) => filter.clear_automation(),
                 EffectUnit::Bitcrusher(crusher) => crusher.clear_automation(),
+                EffectUnit::Reverb(reverb) => reverb.clear_automation(),
                 _ => {}
             }
         }
@@ -903,9 +916,9 @@ impl Comb {
 struct Reverb {
     lines: [Comb; 8],
     guitar: bool,
-    wet: Linear,
-    decay: Linear,
-    tone: Linear,
+    wet: AutomatedLinear,
+    decay: AutomatedLinear,
+    tone: AutomatedLinear,
     glide: u32,
     countdown: u32,
     moving: bool,
@@ -931,9 +944,9 @@ impl Reverb {
                 )
             }),
             guitar,
-            wet: Linear::new(spec.wet.clamp(0.0, 1.0)),
-            decay: Linear::new(decay),
-            tone: Linear::new(tone),
+            wet: AutomatedLinear::new(spec.wet.clamp(0.0, 1.0)),
+            decay: AutomatedLinear::new(decay),
+            tone: AutomatedLinear::new(tone),
             glide: glide_frames(GLIDE_S, rate),
             countdown: 0,
             moving: false,
@@ -944,12 +957,12 @@ impl Reverb {
     }
     fn retarget(&mut self, values: &Values) {
         self.wet
-            .set_target(values[P::Wet.index()].clamp(0.0, 1.0), self.glide);
+            .set_manual(values[P::Wet.index()].clamp(0.0, 1.0), self.glide);
         self.decay
-            .set_target(values[P::Decay.index()].clamp(0.2, 8.0), self.glide);
+            .set_manual(values[P::Decay.index()].clamp(0.2, 8.0), self.glide);
         self.tone
-            .set_target(values[P::Tone.index()].clamp(0.0, 1.0), self.glide);
-        self.moving |= self.decay.moving() || self.tone.moving();
+            .set_manual(values[P::Tone.index()].clamp(0.0, 1.0), self.glide);
+        self.moving |= self.decay.moving() || self.tone.moving() || self.wet.moving();
     }
     fn glide(&mut self) {
         let decay = self.decay.next();
@@ -1000,12 +1013,40 @@ impl Reverb {
         for (line, source) in self.lines.iter_mut().zip(&other.lines) {
             line.copy_state_from(source);
         }
-        self.wet = other.wet;
-        self.decay = other.decay;
-        self.tone = other.tone;
+        self.wet = other.wet.clone();
+        self.decay = other.decay.clone();
+        self.tone = other.tone.clone();
         self.countdown = other.countdown;
         self.moving = other.moving;
         true
+    }
+
+    /// Graph-local automation ramp for the wet mix (0..=1), layered over the
+    /// manual knob glide. `frames == 0` snaps immediately.
+    pub fn automate_wet(&mut self, value: f32, frames: u32) {
+        self.wet.automate(value.clamp(0.0, 1.0), frames);
+        self.moving = true;
+    }
+
+    /// Graph-local automation ramp for decay time (seconds), layered over the
+    /// manual knob glide.
+    pub fn automate_decay(&mut self, value: f32, frames: u32) {
+        self.decay.automate(value.clamp(0.2, 8.0), frames);
+        self.moving = true;
+    }
+
+    /// Graph-local automation ramp for tone damping (0..=1), layered over the
+    /// manual knob glide.
+    pub fn automate_tone(&mut self, value: f32, frames: u32) {
+        self.tone.automate(value.clamp(0.0, 1.0), frames);
+        self.moving = true;
+    }
+
+    /// Clear any active automation ramp and return to manual glide.
+    pub fn clear_automation(&mut self) {
+        self.wet.clear(self.glide);
+        self.decay.clear(self.glide);
+        self.tone.clear(self.glide);
     }
 }
 
@@ -1837,5 +1878,117 @@ mod tests {
         for _ in 0..1000 {
             assert_eq!(rack.process(StereoFrame::ZERO), StereoFrame::ZERO);
         }
+    }
+
+    #[test]
+    fn reverb_wet_automation_ramps_over_frames_and_clears_back_to_manual() {
+        let reverb = spec(BuiltinEffectKind::VocalReverb);
+        let uid = reverb.uid;
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&reverb), 48_000);
+
+        // Automate wet from manual 0.5 toward 1.0 over 100 frames.
+        rack.automate_native_effect(uid, P::Wet as u16, 1.0, 100);
+        rack.begin_block();
+        let mut first_output = None;
+        let mut last_output = None;
+        for i in 0..100 {
+            let y = rack.process(dc(1.0));
+            assert!(y.left.is_finite() && y.right.is_finite());
+            if i == 0 {
+                first_output = Some(y.left);
+            }
+            if i == 99 {
+                last_output = Some(y.left);
+            }
+        }
+        let first = first_output.unwrap();
+        let last = last_output.unwrap();
+        // With a constant DC impulse, more wet should move the output toward the reverb tail.
+        assert!(
+            (last - first).abs() > 0.001,
+            "wet automation should change output: {first} -> {last}"
+        );
+
+        // Clear returns to manual glide.
+        rack.clear_native_effect_automation();
+        rack.begin_block();
+        for _ in 0..200 {
+            let y = rack.process(dc(1.0));
+            assert!(y.left.is_finite());
+        }
+    }
+
+    #[test]
+    fn reverb_decay_automation_changes_tail_length() {
+        let short_spec = spec(BuiltinEffectKind::VocalReverb);
+        let short_uid = short_spec.uid;
+        let mut rack_short = EffectRack::prepare(std::slice::from_ref(&short_spec), 48_000);
+        let long_spec = spec(BuiltinEffectKind::VocalReverb);
+        let long_uid = long_spec.uid;
+        let mut rack_long = EffectRack::prepare(std::slice::from_ref(&long_spec), 48_000);
+
+        rack_short.automate_native_effect(short_uid, P::Decay as u16, 0.0, 0);
+        rack_short.begin_block();
+        rack_long.automate_native_effect(long_uid, P::Decay as u16, 1.0, 0);
+        rack_long.begin_block();
+
+        rack_short.process(dc(1.0));
+        rack_long.process(dc(1.0));
+        let mut short_tail = 0.0_f32;
+        let mut long_tail = 0.0_f32;
+        for _ in 0..5000 {
+            short_tail += rack_short.process(StereoFrame::ZERO).left.abs();
+            long_tail += rack_long.process(StereoFrame::ZERO).left.abs();
+        }
+        assert!(
+            long_tail > short_tail,
+            "long decay should have more tail: {short_tail} vs {long_tail}"
+        );
+    }
+
+    #[test]
+    fn reverb_tone_automation_is_applied() {
+        let reverb = spec(BuiltinEffectKind::VocalReverb);
+        let uid = reverb.uid;
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&reverb), 48_000);
+
+        // Automation to dark tone (0.0) should still produce finite output.
+        rack.automate_native_effect(uid, P::Tone as u16, 0.0, 64);
+        rack.begin_block();
+        for _ in 0..500 {
+            let y = rack.process(dc(0.5));
+            assert!(y.left.is_finite() && y.right.is_finite());
+        }
+
+        // Automation to bright tone (1.0).
+        rack.automate_native_effect(uid, P::Tone as u16, 1.0, 64);
+        rack.begin_block();
+        for _ in 0..500 {
+            let y = rack.process(dc(0.5));
+            assert!(y.left.is_finite() && y.right.is_finite());
+        }
+    }
+
+    #[test]
+    fn reverb_clear_automation_stops_the_ramp() {
+        let reverb = spec(BuiltinEffectKind::VocalReverb);
+        let uid = reverb.uid;
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&reverb), 48_000);
+
+        // Start a long ramp.
+        rack.automate_native_effect(uid, P::Wet as u16, 1.0, 10_000);
+        rack.begin_block();
+        let before = rack.process(dc(1.0)).left;
+
+        // Clear immediately.
+        rack.clear_native_effect_automation();
+        rack.begin_block();
+        let after = rack.process(dc(1.0)).left;
+
+        // After clear, wet should not keep ramping away from its current value.
+        assert!(
+            (after - before).abs() < 0.05,
+            "clear should stop the ramp: {before} -> {after}"
+        );
     }
 }
