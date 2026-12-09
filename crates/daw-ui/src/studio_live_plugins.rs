@@ -146,7 +146,7 @@ fn read_param_replacement(
 ) -> bool {
     let Some(list) = read_sized_message(output, MAX_PARAM_LIST_BYTES, timeout)
         .and_then(|bytes| decode_param_list(&bytes).ok()) else { return false; };
-    control.update_params(|table| table.load(list));
+    control.load_params(list);
     true
 }
 
@@ -601,7 +601,7 @@ fn prepare_live_plugin_with_transport(
                 let _ = child.wait();
                 return;
             };
-            worker.control().update_params(|table| table.load(list));
+            worker.control().load_params(list);
             let _ = ready_tx.send((resolved_class, shm.is_some()));
             let control = worker.control();
             let mut first_block = true;

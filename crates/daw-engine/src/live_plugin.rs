@@ -5,7 +5,9 @@
 use crate::arrangement_schedule::AutomationSpan;
 use crate::graph::StereoFrame;
 use crate::plugin_editor::{EditorCommand, EditorFailure, EditorState};
-use crate::plugin_params::{LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamTable};
+use crate::plugin_params::{
+    LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamInfo, PluginParamTable, PluginParamValue,
+};
 use daw_core::{PPQ, TempoMap, TimeSignature};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
@@ -472,6 +474,7 @@ pub struct LivePluginControl {
     tail_samples: Arc<AtomicU32>,
     /// Parameter list and current values, filled by the worker bridge.
     params: Arc<Mutex<PluginParamTable>>,
+    initial_params: Arc<std::sync::OnceLock<Box<[(u32, f64)]>>>,
     /// Producer end of the insert's lock-free UI → audio parameter ring.
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
@@ -584,6 +587,30 @@ impl LivePluginControl {
     /// Run `read` on the current parameter table (UI thread).
     pub fn with_params<R>(&self, read: impl FnOnce(&PluginParamTable) -> R) -> Option<R> {
         self.params.lock().ok().map(|table| read(&table))
+    }
+
+    /// Bridge side: load worker metadata and publish its initial values once.
+    /// Sorting and allocation stay on the worker side. The RT bridge only
+    /// reads the immutable first snapshot and never waits for it.
+    pub fn load_params(&self, list: Vec<(PluginParamInfo, PluginParamValue)>) {
+        if self.initial_params.get().is_none() {
+            let mut initial: Vec<_> = list
+                .iter()
+                .filter_map(|(info, value)| {
+                    (info.automatable() && value.value.is_finite())
+                        .then_some((info.id, value.value.clamp(0.0, 1.0)))
+                })
+                .collect();
+            initial.sort_unstable_by_key(|(id, _)| *id);
+            let _ = self.initial_params.set(initial.into_boxed_slice());
+        }
+        self.update_params(|table| table.load(list));
+    }
+
+    fn initial_param(&self, id: u32) -> Option<f64> {
+        let initial = self.initial_params.get()?;
+        let index = initial.binary_search_by_key(&id, |(id, _)| *id).ok()?;
+        Some(initial[index].1)
     }
 
     /// Bridge side: replace or update the table.
@@ -937,7 +964,9 @@ impl LivePluginEffect {
         {
             return;
         }
-        let baseline = self.remembered(id);
+        let baseline = self
+            .remembered(id)
+            .or_else(|| self.control.initial_param(id));
         if let Some(slot) = self
             .automation_baselines
             .iter_mut()
@@ -958,7 +987,7 @@ impl LivePluginEffect {
                 && !retained(id)
             {
                 self.automation_baselines[index] = None;
-                if let Some(value) = baseline {
+                if let Some(value) = baseline.or_else(|| self.control.initial_param(id)) {
                     self.param(id, value);
                 }
             }
@@ -1297,6 +1326,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         latency_samples: Arc::new(AtomicU32::new(0)),
         tail_samples: Arc::new(AtomicU32::new(0)),
         params: Arc::new(Mutex::new(PluginParamTable::default())),
+        initial_params: Arc::new(std::sync::OnceLock::new()),
         param_sender: Arc::new(Mutex::new(param_tx)),
         refresh_request: Arc::new(AtomicBool::new(false)),
         editor_command: Arc::new(Mutex::new(None)),
@@ -1888,7 +1918,23 @@ mod live_param_automation_tests {
         use daw_core::AutomationSegment;
         let (mut bridge, mut worker) = live_plugin_pair();
         bridge.set_key(42);
-        bridge.param(5, 0.75);
+        bridge.control().load_params(vec![(
+            PluginParamInfo {
+                id: 5,
+                name: "Mix".into(),
+                module: String::new(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                flags: crate::plugin_params::flags::AUTOMATABLE,
+                steps: 0,
+            },
+            PluginParamValue {
+                id: 5,
+                value: 0.75,
+                text: String::new(),
+            },
+        )]);
         let mut node = NodeSpec::audio(1, Source::Silence);
         node.effects.add_live(bridge);
         let mut builder = GraphBuilder::new(48_000);

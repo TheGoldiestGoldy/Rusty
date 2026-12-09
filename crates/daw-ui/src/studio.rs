@@ -2618,9 +2618,35 @@ impl Studio {
     }
 
     fn volume_changed(&mut self, _track_id: u64) {
-        self.update_mixer_faders();
-        self.push_mixer_routes();
+        if self.volume_automation_ownership_changed() {
+            self.refresh_arrangement_schedule();
+        } else {
+            self.update_mixer_faders();
+            self.push_mixer_routes();
+        }
         self.dirty = true;
+    }
+
+    fn volume_automation_ownership_changed(&self) -> bool {
+        self.playing
+            && self.playback_view == View::Arrangement
+            && self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.project.tracks.iter().any(|track| {
+                if !track.automation.iter().any(|lane| {
+                    lane.enabled
+                        && !lane.points.is_empty()
+                        && lane.target == AutomationTarget::Volume
+                }) {
+                    return false;
+                }
+                let nodes = Self::automation_nodes(track);
+                !nodes.is_empty()
+                    && self.project.track_audible(track)
+                        != self.schedule.curves().iter().any(|curve| {
+                            curve.param == AutomationParam::Gain && nodes.contains(&curve.node)
+                        })
+            })
     }
 
     fn update_mixer_faders(&mut self) {
@@ -2648,6 +2674,7 @@ impl Studio {
                     })
             })
             .collect();
+        let preserve_automation = self.recorder.is_none() && self.midi_take.is_none();
         let mut commands = Vec::new();
         for group in self
             .project
@@ -2658,17 +2685,25 @@ impl Studio {
             let audible = self.project.track_audible(group);
             if let Ok(node) = Self::group_node(group.id) {
                 // A playing automation lane owns the parameter it drives.
-                if !audible || !automation.contains_key(&(group.id, AutomationTarget::Volume)) {
+                let gain = automation
+                    .get(&(group.id, AutomationTarget::Volume))
+                    .copied();
+                let pan = automation.get(&(group.id, AutomationTarget::Pan)).copied();
+                if !audible || !preserve_automation || gain.is_none() {
                     commands.push(EngineCommand::RampGain {
                         node,
-                        target_gain: if audible { group.volume } else { 0.0 },
+                        target_gain: if audible {
+                            gain.unwrap_or(group.volume)
+                        } else {
+                            0.0
+                        },
                         duration_frames: 128,
                     });
                 }
-                if !automation.contains_key(&(group.id, AutomationTarget::Pan)) {
+                if !preserve_automation || pan.is_none() {
                     commands.push(EngineCommand::SetPan {
                         node,
-                        pan: group.pan,
+                        pan: pan.unwrap_or(group.pan),
                     });
                 }
             }
@@ -2682,7 +2717,6 @@ impl Studio {
                 .copied();
             let automated_pan = automation.get(&(track.id, AutomationTarget::Pan)).copied();
             let audible = self.project.track_audible(track);
-            let manual_gain = if audible { track.volume } else { 0.0 };
             let gain = if audible {
                 automated_gain.unwrap_or(track.volume)
             } else {
@@ -2713,18 +2747,15 @@ impl Studio {
                     (node, monitor_gain, monitor_pan)
                 });
             for node in ids {
-                if !audible || automated_gain.is_none() {
+                if !audible || !preserve_automation || automated_gain.is_none() {
                     commands.push(EngineCommand::RampGain {
                         node,
-                        target_gain: manual_gain,
+                        target_gain: gain,
                         duration_frames: 128,
                     });
                 }
-                if automated_pan.is_none() {
-                    commands.push(EngineCommand::SetPan {
-                        node,
-                        pan: track.pan,
-                    });
+                if !preserve_automation || automated_pan.is_none() {
+                    commands.push(EngineCommand::SetPan { node, pan });
                 }
             }
             if let Some((node, target_gain, pan)) = monitor {

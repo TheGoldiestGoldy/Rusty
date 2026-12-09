@@ -208,9 +208,17 @@ impl Instrument for AutomatedInstrument {
         self.publish(false);
     }
     fn note_on(&mut self, note: u8, velocity: u8) {
+        // MIDI is dispatched before audio for this frame. Some instruments
+        // latch parameters (such as sample start) when a voice starts.
+        if self.curves.iter().any(Option::is_some) {
+            self.publish(false);
+        }
         self.inner.note_on(note, velocity);
     }
     fn note_off(&mut self, note: u8) {
+        if self.curves.iter().any(Option::is_some) {
+            self.publish(false);
+        }
         self.inner.note_off(note);
     }
     fn pitch_bend(&mut self, value: u16) {
@@ -232,6 +240,9 @@ impl Instrument for AutomatedInstrument {
         self.inner.reset();
     }
     fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+        if matches!(command & 0xF0, 0x80 | 0x90) && self.curves.iter().any(Option::is_some) {
+            self.publish(false);
+        }
         self.inner.midi_message(channel, command, data1, data2);
     }
 }
@@ -1002,6 +1013,73 @@ mod native_automation_tests {
         sampler::{SamplerInstrument, SamplerParams, SamplerShared},
     };
     use daw_core::BuiltinInstrument;
+
+    #[test]
+    fn sampler_note_on_latches_the_same_curve_value_after_a_seek() {
+        use crate::{ArrangementAction, ArrangementSchedule, AutomationCurve, AutomationParam};
+        use daw_core::{AutomationSegment, sampler_params::SamplerParam};
+        let spec = BuiltinInstrument::sampler(Default::default());
+        let param = SamplerParam::Start as u16;
+        let points = (0..4096)
+            .map(|i| {
+                let value = i as f32 / 4096.0;
+                StereoFrame {
+                    left: value,
+                    right: value,
+                }
+            })
+            .collect::<Vec<_>>();
+        let sample: Arc<[StereoFrame]> = points.into();
+        let make = || {
+            AutomatedInstrument::wrap(
+                &spec,
+                Box::new(SamplerInstrument::new(
+                    48_000,
+                    Some(sample.clone()),
+                    SamplerShared::new(SamplerParams::default()),
+                )),
+            )
+        };
+        let schedule = ArrangementSchedule::new(
+            Vec::new(),
+            vec![AutomationCurve {
+                node: 1,
+                param: AutomationParam::NativeEffect {
+                    device: spec.uid,
+                    param,
+                },
+                points: vec![(0, 0.0), (16, 0.7)],
+                segments: vec![AutomationSegment::Curve {
+                    bend: 0.5.try_into().unwrap(),
+                }],
+            }],
+        );
+        let span_at = |frame| {
+            schedule
+                .chase_at(frame)
+                .into_iter()
+                .find_map(|action| match action {
+                    ArrangementAction::Curve { span, .. } => Some(span),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let mut continuous = make();
+        continuous.curve_native_parameter(spec.uid, param, span_at(0));
+        continuous.render(&mut [0.0; 8], &mut [0.0; 8]);
+        continuous.note_on(60, 127);
+        let mut sought = make();
+        sought.curve_native_parameter(spec.uid, param, span_at(8));
+        sought.midi_message(0, 0x90, 60, 127);
+        let mut live_l = [0.0; 8];
+        let mut live_r = [0.0; 8];
+        let mut seek_l = [0.0; 8];
+        let mut seek_r = [0.0; 8];
+        continuous.render(&mut live_l, &mut live_r);
+        sought.render(&mut seek_l, &mut seek_r);
+        assert!(live_l.iter().any(|sample| *sample > 0.0));
+        assert_eq!((live_l, live_r), (seek_l, seek_r));
+    }
 
     #[test]
     fn native_instrument_automation_reaches_each_dsp_bank_and_keeps_manual_state() {

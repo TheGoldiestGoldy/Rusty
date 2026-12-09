@@ -1133,6 +1133,16 @@ mod automation_and_loop_tests {
             matches!(command, EngineCommand::RampGain { node: target, .. } | EngineCommand::SetPan { node: target, .. } if *target == node)
         }).collect::<Vec<_>>();
         assert!(commands(&studio).is_empty());
+        studio.schedule = studio.compiled_arrangement_schedule();
+        assert!(!studio.volume_automation_ownership_changed());
+        studio.project.track_mut(id).unwrap().muted = true;
+        assert!(studio.volume_automation_ownership_changed());
+        studio.schedule = studio.compiled_arrangement_schedule();
+        assert!(!studio.volume_automation_ownership_changed());
+        studio.project.track_mut(id).unwrap().muted = false;
+        assert!(studio.volume_automation_ownership_changed());
+        studio.schedule = studio.compiled_arrangement_schedule();
+        assert!(!studio.volume_automation_ownership_changed());
         studio.apply_automation_edit(AutomationEdit::ToggleLane { track: id, lane: 0 });
         assert_eq!(commands(&studio), vec![EngineCommand::RampGain { node, target_gain: 0.7, duration_frames: 128 }]);
         studio.apply_automation_edit(AutomationEdit::ToggleLane { track: id, lane: 1 });

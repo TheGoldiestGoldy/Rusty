@@ -93,7 +93,7 @@ impl AutomationSpan {
 
     pub(crate) fn plugin_update_due(self, elapsed: u64, step: u64) -> bool {
         let at = self.offset.saturating_add(elapsed);
-        if self.frames < step {
+        if self.frames <= step {
             at == self.frames / 2
         } else {
             at.is_multiple_of(step)
