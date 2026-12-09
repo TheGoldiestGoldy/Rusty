@@ -410,6 +410,16 @@ fn prepare_live_plugin(
     instrument: bool,
     offline: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
+    prepare_live_plugin_with_transport(insert, rate, instrument, offline, false)
+}
+
+fn prepare_live_plugin_with_transport(
+    insert: &ClapLiveInsert,
+    rate: u32,
+    instrument: bool,
+    offline: bool,
+    force_pipe: bool,
+) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
     if !insert.enabled {
         return Err("Inactive live CLAP insert".into());
     }
@@ -464,7 +474,7 @@ fn prepare_live_plugin(
     }
     // Live CLAP and VST3 use shared slots when available. Control payloads
     // and offline audio use the paired worker's pipes.
-    let shm_host = if !offline {
+    let shm_host = if !offline && !force_pipe {
         daw_engine::live_shm::HostShm::create(rate).map(|(shm, _)| shm)
     } else {
         None
@@ -995,6 +1005,7 @@ mod live_clap_tests {
         let instances: u32 = std::env::var("RUSTY_SOAK_INSTANCES").unwrap().parse().unwrap();
         let seconds: u64 = std::env::var("RUSTY_SOAK_SECONDS").unwrap().parse().unwrap();
         let delay: usize = std::env::var("RUSTY_SOAK_DELAY").unwrap().parse().unwrap();
+        let force_pipe = std::env::var("RUSTY_SOAK_PIPE").is_ok_and(|value| value == "1");
         let mut builder = GraphBuilder::new(48000);
         builder.add_node(NodeSpec::master(MASTER_ID));
         let mut runtimes = Vec::new();
@@ -1004,7 +1015,7 @@ mod live_clap_tests {
                 uid: u64::from(id), bundle: path.clone(), class_id: class.clone(),
                 enabled: true, state: None, last_touched: None,
             };
-            let (mut effect, _, runtime) = prepare_live_clap(&config, 48000).unwrap();
+            let (mut effect, _, runtime) = prepare_live_plugin_with_transport(&config, 48000, false, false, force_pipe).unwrap();
             effect.set_bridge_delay_blocks(delay);
             let mut spec = NodeSpec::audio(id, Source::Tone { frequency_hz: 440.0, phase: 0.0 });
             spec.latency_samples = effect.declared_latency_samples();
@@ -1028,7 +1039,11 @@ mod live_clap_tests {
         let mut worst = Duration::ZERO;
         let mut overruns = 0;
         let mut first_miss = None;
+        let mut peak = 0.0_f32;
+        let mut rendered = 0;
+        let stop_on_miss = std::env::var("RUSTY_SOAK_STOP_ON_MISS").is_ok_and(|value| value == "1");
         for block in 0..seconds * 375 {
+            rendered = block + 1;
             let deadline = start + Duration::from_nanos(block * 8_000_000 / 3);
             if let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
                 std::thread::sleep(wait);
@@ -1036,13 +1051,16 @@ mod live_clap_tests {
             let now = std::time::Instant::now();
             graph.render_block(block * LIVE_BLOCK as u64, &mut output);
             worst = worst.max(now.elapsed());
+            for frame in &output { peak = peak.max(frame.left.abs()).max(frame.right.abs()); }
             overruns += u64::from(start.elapsed() > Duration::from_nanos((block + 1) * 8_000_000 / 3));
             if first_miss.is_none() && counters.iter().any(|c| c.load(Ordering::Relaxed) != 0) {
                 first_miss = Some(block);
+                if stop_on_miss { break; }
             }
         }
+        if first_miss.is_none() { assert!(peak > 0.001, "soak produced no audio"); }
         let misses: Vec<_> = counters.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-        eprintln!("soak {path:?} instances={instances} delay_blocks={delay} wall={:?} first_miss={first_miss:?} misses={misses:?} worst_callback={worst:?} schedule_overruns={overruns} host_cpu_seconds={:.6}",start.elapsed(),cpu()-cpu_start);
+        eprintln!("soak {path:?} pipe={force_pipe} instances={instances} delay_blocks={delay} wall={:?} first_miss={first_miss:?} misses={misses:?} worst_callback={worst:?} schedule_overruns={overruns} host_cpu_seconds={:.6} rendered_blocks={rendered} peak={peak:.5}",start.elapsed(),cpu()-cpu_start);
         drop(graph);
         for runtime in runtimes { runtime.bridge.join().unwrap(); }
     }
