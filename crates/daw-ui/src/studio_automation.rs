@@ -934,6 +934,7 @@ impl Studio {
                 return;
             }
             self.schedule = schedule;
+            self.update_mixer_faders();
             self.push_mixer_routes();
         }
         let command = self.arrangement_loop_command();
@@ -1101,8 +1102,6 @@ impl Studio {
                     lanes.remove(lane);
                 }
                 self.automation_drag = None;
-                // Without the lane the fader owns the gain again.
-                self.volume_changed(track);
                 true
             }
         };
@@ -1116,6 +1115,30 @@ impl Studio {
 #[cfg(test)]
 mod automation_and_loop_tests {
     use super::*;
+
+    #[test]
+    fn mixer_updates_restore_disabled_lanes_and_leave_active_lanes_in_control() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        let track = &mut studio.project.tracks[0];
+        let id = track.id;
+        let node = Studio::track_midi_node(id).unwrap();
+        track.volume = 0.7;
+        track.pan = -0.3;
+        studio.add_automation_lane(id, AutomationTarget::Volume);
+        studio.add_automation_lane(id, AutomationTarget::Pan);
+        studio.playing = true;
+        studio.playback_view = View::Arrangement;
+        let commands = |studio: &Studio| studio.mixer_fader_commands().into_iter().filter(|command| {
+            matches!(command, EngineCommand::RampGain { node: target, .. } | EngineCommand::SetPan { node: target, .. } if *target == node)
+        }).collect::<Vec<_>>();
+        assert!(commands(&studio).is_empty());
+        studio.apply_automation_edit(AutomationEdit::ToggleLane { track: id, lane: 0 });
+        assert_eq!(commands(&studio), vec![EngineCommand::RampGain { node, target_gain: 0.7, duration_frames: 128 }]);
+        studio.apply_automation_edit(AutomationEdit::ToggleLane { track: id, lane: 1 });
+        assert_eq!(commands(&studio), vec![EngineCommand::RampGain { node, target_gain: 0.7, duration_frames: 128 },
+            EngineCommand::SetPan { node, pan: -0.3 }]);
+    }
 
     #[test]
     fn automation_compiles_to_one_curve_per_track_node_and_skips_muted_volume() {

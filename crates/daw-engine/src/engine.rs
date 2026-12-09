@@ -817,6 +817,11 @@ impl RenderEngine {
                 let mut old = std::mem::replace(&mut self.graph, next);
                 // Unchanged nodes keep their voices, tails and cursors.
                 self.graph.adopt_state_from(&mut old);
+                let schedule = self.graph.take_sequencer();
+                self.graph.retain_plugin_automation(schedule.as_deref());
+                if let Some(schedule) = schedule {
+                    self.graph.put_sequencer(schedule);
+                }
                 if let Some(count) = &self.count_in {
                     self.graph.set_gain(count.spec.metronome_node, 0.0);
                 }
@@ -885,6 +890,7 @@ impl RenderEngine {
                 let mut incoming = incoming;
                 let mut old = self.graph.take_sequencer();
                 self.graph.clear_native_effect_automation();
+                self.graph.retain_plugin_automation(Some(&incoming));
                 if self.playing {
                     match old.as_mut() {
                         // Same voices still playing: hand over note by note.
@@ -1125,6 +1131,7 @@ impl RenderEngine {
                 self.telemetry.recording_start.store(0, Ordering::Release);
                 self.playing = false;
                 self.graph.clear_native_effect_automation();
+                self.graph.retain_plugin_automation(None);
                 self.graph.reset();
             }
             EngineCommand::Seek { project_frame } => {

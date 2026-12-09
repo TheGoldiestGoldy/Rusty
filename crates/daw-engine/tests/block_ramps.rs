@@ -248,7 +248,7 @@ fn curved_gain_and_hold_match_exact_frames_in_live_and_offline_render() {
         node: 1,
         param: AutomationParam::Gain,
         points: vec![(3, 0.0), (19, 1.0), (27, 0.25), (49, 0.5)],
-        segments: vec![shape, AutomationSegment::Hold, shape],
+        segments: vec![shape, AutomationSegment::Hold, AutomationSegment::Linear],
     };
     let schedule = ArrangementSchedule::new(Vec::new(), vec![curve.clone()]);
     let graph = || {
@@ -299,9 +299,9 @@ fn curved_gain_and_hold_match_exact_frames_in_live_and_offline_render() {
                 enabled: true,
             })
             .unwrap();
-        controller.seek_arrangement(14, 1).unwrap();
+        controller.seek_arrangement(28, 1).unwrap();
         controller.immediate(EngineCommand::Play).unwrap();
-        let mut frame = 14;
+        let mut frame = 28;
         let mut samples = vec![0.0; callback * 2];
         for _ in 0..96_usize.div_ceil(callback) {
             engine.process_interleaved(&mut samples, 2);

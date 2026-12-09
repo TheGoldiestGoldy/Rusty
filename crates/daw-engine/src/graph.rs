@@ -1833,6 +1833,18 @@ impl AudioGraph {
         }
     }
 
+    pub(crate) fn retain_plugin_automation(
+        &mut self,
+        schedule: Option<&crate::sequencer::ArrangementSequencer>,
+    ) {
+        for node in &mut self.nodes {
+            node.effects.retain_plugin_automation(|insert, param| {
+                schedule
+                    .is_some_and(|schedule| schedule.owns_plugin_parameter(node.id, insert, param))
+            });
+        }
+    }
+
     pub(crate) fn clear_native_effect_automation(&mut self) {
         for node in &mut self.nodes {
             node.effects.clear_native_effect_automation();

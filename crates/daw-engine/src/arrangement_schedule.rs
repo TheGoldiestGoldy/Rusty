@@ -91,6 +91,15 @@ impl AutomationSpan {
         self.right
     }
 
+    pub(crate) fn plugin_update_due(self, elapsed: u64, step: u64) -> bool {
+        let at = self.offset.saturating_add(elapsed);
+        if self.frames < step {
+            at == self.frames / 2
+        } else {
+            at.is_multiple_of(step)
+        }
+    }
+
     pub(crate) fn remaining(self) -> u64 {
         self.frames - self.offset
     }
@@ -119,25 +128,30 @@ impl AutomationCurve {
         self.segments.get(index).copied().unwrap_or_default()
     }
 
-    fn span(&self, index: usize, frame: u64) -> Option<AutomationSpan> {
-        let shape = self.segment(index);
-        let AutomationSegment::Curve { bend } = shape else {
-            return None;
-        };
-        let (start, left) = self.points[index];
-        let &(end, right) = self.points.get(index + 1)?;
-        (f32::from(bend) != 0.0 && (start..end).contains(&frame)).then(|| AutomationSpan {
-            left,
-            right,
-            shape,
-            frames: end - start,
-            offset: frame - start,
-        })
+    fn uses_exact_segments(&self) -> bool {
+        self.segments
+            .iter()
+            .take(self.points.len().saturating_sub(1))
+            .any(|shape| match shape {
+                AutomationSegment::Linear => false,
+                AutomationSegment::Hold => true,
+                AutomationSegment::Curve { bend } => f32::from(*bend) != 0.0,
+            })
     }
 
-    fn protects_endpoint(&self, index: usize) -> bool {
-        self.segment(index) == AutomationSegment::Hold
-            || self.span(index, self.points[index].0).is_some()
+    fn span(&self, index: usize, frame: u64) -> Option<AutomationSpan> {
+        let shape = self.segment(index);
+        let (start, left) = self.points[index];
+        let &(end, right) = self.points.get(index + 1)?;
+        (shape != AutomationSegment::Hold && (start..end).contains(&frame)).then(|| {
+            AutomationSpan {
+                left,
+                right,
+                shape,
+                frames: end - start,
+                offset: frame - start,
+            }
+        })
     }
 
     fn curve_command(&self, span: AutomationSpan) -> ArrangementAction {
@@ -150,6 +164,10 @@ impl AutomationCurve {
 
     /// Value at `frame`, held before the first point and after the last.
     pub fn value_at(&self, frame: u64) -> Option<f32> {
+        self.value_at_with_mode(frame, self.uses_exact_segments())
+    }
+
+    fn value_at_with_mode(&self, frame: u64, exact: bool) -> Option<f32> {
         let first = self.points.first()?;
         if frame <= first.0 {
             return Some(first.1);
@@ -163,7 +181,7 @@ impl AutomationCurve {
                 }
                 let span = (b - a).max(1) as f64;
                 let progress = (frame - a) as f64 / span;
-                if frame == b && self.protects_endpoint(index) {
+                if frame == b && exact {
                     return Some(vb);
                 }
                 return Some(shape.interpolate(va, vb, progress as f32));
@@ -173,23 +191,18 @@ impl AutomationCurve {
     }
 
     pub(crate) fn chase(&self, frame: u64, mut apply: impl FnMut(ArrangementAction)) {
-        let Some(value) = self.value_at(frame) else {
+        let exact = self.uses_exact_segments();
+        let Some(value) = self.value_at_with_mode(frame, exact) else {
             return;
         };
         apply(self.set(value).into());
         let next = self.points.partition_point(|(at, _)| *at <= frame);
         if let Some(&(end, target)) = self.points.get(next) {
-            let index = next.saturating_sub(1);
-            if let Some(span) = self.span(index, frame) {
-                apply(self.curve_command(span));
-                return;
-            }
-            // A seek before a curved or held first segment waits at its first
-            // value. Entirely linear lanes retain their historical chase.
-            let protected_end = next.checked_sub(2).is_some_and(|previous| {
-                self.protects_endpoint(previous) && self.points[previous + 1].0 == frame
-            });
-            if !protected_end && !self.protects_endpoint(index) {
+            if exact {
+                if let Some(span) = self.span(next.saturating_sub(1), frame) {
+                    apply(self.curve_command(span));
+                }
+            } else {
                 apply(self.ramp(target, end - frame).into());
             }
         }
@@ -335,6 +348,7 @@ impl ArrangementSchedule {
             .filter(|curve| !curve.points.is_empty())
             .collect();
         for curve in &curves {
+            let exact = curve.uses_exact_segments();
             for (index, pair) in curve.points.windows(2).enumerate() {
                 let ((a, va), (b, vb)) = (pair[0], pair[1]);
                 if b <= a {
@@ -343,17 +357,17 @@ impl ArrangementSchedule {
                 if curve.segment(index) == AutomationSegment::Hold {
                     events.push((a, curve.set(va).into()));
                     events.push((b, curve.set(vb).into()));
-                } else if let Some(span) = curve.span(index, a) {
+                } else if exact {
+                    // A shaped lane uses the original phase for all its segments,
+                    // including adjacent linear ones. Entirely linear lanes retain
+                    // the original ramp for unchanged PCM on existing projects.
+                    let span = curve
+                        .span(index, a)
+                        .expect("non-hold segment with positive length");
                     events.push((a, curve.curve_command(span)));
                     events.push((b, curve.set(vb).into()));
                 } else {
-                    // Preserve the preceding hold or curve's exact endpoint
-                    // before a legacy ramp takes its first step.
-                    let protected_end = index
-                        .checked_sub(1)
-                        .is_some_and(|previous| curve.protects_endpoint(previous));
-                    let ramp_start = a + u64::from(protected_end);
-                    events.push((ramp_start, curve.ramp(vb, b - a).into()));
+                    events.push((a, curve.ramp(vb, b - a).into()));
                 }
             }
         }
@@ -777,74 +791,35 @@ mod tests {
     }
 
     #[test]
-    fn hold_segments_jump_at_the_right_point_and_chase_without_a_ramp() {
+    fn hold_segments_jump_and_adjacent_linear_chases_keep_their_phase() {
         let curve = AutomationCurve {
             node: 7,
             param: AutomationParam::Gain,
-            points: vec![(100, 0.25), (200, 0.75), (400, 0.5)],
+            points: vec![(0, 0.0), (8, 1.0), (12, 0.0)],
             segments: vec![AutomationSegment::Hold],
         };
-        assert_eq!(curve.value_at(99), Some(0.25));
-        assert_eq!(curve.value_at(199), Some(0.25));
-        assert_eq!(curve.value_at(200), Some(0.75));
+        assert_eq!(curve.value_at(7), Some(0.0));
+        assert_eq!(curve.value_at(8), Some(1.0));
         let schedule = ArrangementSchedule::new(Vec::new(), vec![curve]);
         assert_eq!(
-            schedule
-                .chase_at(175)
-                .into_iter()
-                .filter_map(ArrangementAction::engine_command)
-                .collect::<Vec<_>>(),
-            vec![EngineCommand::SetGain {
-                node: 7,
-                gain: 0.25
-            }]
+            schedule.chase_at(7),
+            vec![EngineCommand::SetGain { node: 7, gain: 0.0 }.into()]
         );
+        let chase = schedule.chase_at(9);
         assert_eq!(
-            schedule
-                .chase_at(200)
-                .into_iter()
-                .filter_map(ArrangementAction::engine_command)
-                .collect::<Vec<_>>(),
-            vec![EngineCommand::SetGain {
+            chase[0],
+            EngineCommand::SetGain {
                 node: 7,
                 gain: 0.75
-            }]
+            }
+            .into()
         );
-        let mut cursor = ScheduleCursor::new(&schedule, 175, Some((175, 250)));
-        assert_eq!(
-            collect(&mut cursor, &schedule, 250),
-            vec![
-                (
-                    175,
-                    EngineCommand::SetGain {
-                        node: 7,
-                        gain: 0.25
-                    }
-                ),
-                (
-                    200,
-                    EngineCommand::SetGain {
-                        node: 7,
-                        gain: 0.75
-                    }
-                ),
-                (
-                    201,
-                    EngineCommand::RampGain {
-                        node: 7,
-                        target_gain: 0.5,
-                        duration_frames: 200
-                    }
-                ),
-                (
-                    250,
-                    EngineCommand::SetGain {
-                        node: 7,
-                        gain: 0.25
-                    }
-                ),
-            ]
-        );
+        let ArrangementAction::Curve { span, .. } = chase[1] else {
+            panic!("expected a phased span")
+        };
+        assert_eq!(span.value_at(0), 0.75);
+        assert_eq!(span.value_at(1), 0.5);
+        assert_eq!(span.value_at(3), 0.0);
     }
 
     #[test]

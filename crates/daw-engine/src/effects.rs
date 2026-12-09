@@ -438,6 +438,15 @@ impl EffectRack {
         }
     }
 
+    pub(crate) fn retain_plugin_automation(&mut self, mut retained: impl FnMut(u64, u32) -> bool) {
+        for unit in &mut self.units {
+            if let EffectUnit::Live(plugin) = &mut unit.unit {
+                let insert = plugin.key();
+                plugin.retain_automation(|param| retained(insert, param));
+            }
+        }
+    }
+
     pub(crate) fn clear_native_effect_automation(&mut self) {
         for unit in &mut self.units {
             unit.curves.clear();

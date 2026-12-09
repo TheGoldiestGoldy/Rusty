@@ -30,6 +30,7 @@ const NONE: u32 = u32::MAX;
 pub struct ArrangementSequencer {
     events: Box<[TimedArrangementAction]>,
     curves: Box<[AutomationCurve]>,
+    plugin_lanes: Box<[(u32, u64, u32)]>,
     setup: Box<[EngineCommand]>,
     /// Every moved controller's rest command, sorted by `(node, key)`.
     rest: Box<[EngineCommand]>,
@@ -159,8 +160,20 @@ impl ArrangementSequencer {
                 sounding[event_pair[index] as usize] = velocity;
             }
         }
+        let mut plugin_lanes: Vec<_> = schedule
+            .curves()
+            .iter()
+            .filter_map(|curve| match curve.param {
+                crate::AutomationParam::Plugin { insert, param } => {
+                    Some((curve.node, insert, param))
+                }
+                _ => None,
+            })
+            .collect();
+        plugin_lanes.sort_unstable();
         Self {
             curves: schedule.curves().into(),
+            plugin_lanes: plugin_lanes.into_boxed_slice(),
             setup: schedule.setup().into(),
             rest,
             event_controller,
@@ -185,6 +198,12 @@ impl ArrangementSequencer {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(crate) fn owns_plugin_parameter(&self, node: u32, insert: u64, param: u32) -> bool {
+        self.plugin_lanes
+            .binary_search(&(node, insert, param))
+            .is_ok()
     }
 
     pub fn len(&self) -> usize {

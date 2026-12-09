@@ -710,6 +710,9 @@ pub struct LivePluginEffect {
     /// so its worker process and bridge survive the edit. 0 never adopts.
     runtime_key: u64,
     ramps: [ParamRamp; MAX_PARAM_RAMPS],
+    /// Manual values observed before or during a lane's ownership. `None`
+    /// within an occupied slot means the worker has not supplied a baseline.
+    automation_baselines: [Option<(u32, Option<f64>)>; LIVE_PARAM_CAPACITY],
     memory: [(u32, f64); PARAM_MEMORY],
     memory_len: usize,
     memory_next: usize,
@@ -873,6 +876,7 @@ impl LivePluginEffect {
             return;
         }
         let target = target.clamp(0.0, 1.0);
+        self.remember_automation_baseline(id);
         let existing = self
             .ramps
             .iter()
@@ -924,6 +928,43 @@ impl LivePluginEffect {
         };
     }
 
+    fn remember_automation_baseline(&mut self, id: u32) {
+        if self
+            .automation_baselines
+            .iter()
+            .flatten()
+            .any(|(known, _)| *known == id)
+        {
+            return;
+        }
+        let baseline = self.remembered(id);
+        if let Some(slot) = self
+            .automation_baselines
+            .iter_mut()
+            .find(|slot| slot.is_none())
+        {
+            *slot = Some((id, baseline));
+        }
+    }
+
+    pub(crate) fn retain_automation(&mut self, mut retained: impl FnMut(u32) -> bool) {
+        for ramp in &mut self.ramps {
+            if ramp.active && !retained(ramp.id) {
+                ramp.active = false;
+            }
+        }
+        for index in 0..self.automation_baselines.len() {
+            if let Some((id, baseline)) = self.automation_baselines[index]
+                && !retained(id)
+            {
+                self.automation_baselines[index] = None;
+                if let Some(value) = baseline {
+                    self.param(id, value);
+                }
+            }
+        }
+    }
+
     fn ramp_slot(&self, existing: Option<usize>) -> usize {
         existing
             .or_else(|| self.ramps.iter().position(|ramp| !ramp.active))
@@ -931,7 +972,7 @@ impl LivePluginEffect {
                 // More ramps than slots: the one ending first gives way.
                 self.missed_blocks.fetch_add(1, Ordering::Relaxed);
                 (0..MAX_PARAM_RAMPS)
-                    .min_by_key(|&at| self.ramps[at].start + self.ramps[at].frames)
+                    .min_by_key(|&at| self.ramps[at].start.saturating_add(self.ramps[at].frames))
                     .unwrap_or(0)
             })
     }
@@ -948,7 +989,11 @@ impl LivePluginEffect {
                 continue;
             }
             let done = elapsed >= ramp.frames;
-            if done || elapsed.is_multiple_of(PARAM_RAMP_STEP) {
+            let update = ramp.span.map_or_else(
+                || elapsed.is_multiple_of(PARAM_RAMP_STEP),
+                |span| span.plugin_update_due(elapsed, PARAM_RAMP_STEP),
+            );
+            if done || update {
                 let value = if done {
                     ramp.to
                 } else {
@@ -988,6 +1033,14 @@ impl LivePluginEffect {
             let Ok(change) = self.param_input.pop() else {
                 break;
             };
+            if let Some((_, baseline)) = self
+                .automation_baselines
+                .iter_mut()
+                .flatten()
+                .find(|(id, _)| *id == change.id)
+            {
+                *baseline = Some(change.value);
+            }
             self.push_param(LiveParamEvent {
                 offset: 0,
                 id: change.id,
@@ -1263,6 +1316,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         key: 0,
         runtime_key: 0,
         ramps: [ParamRamp::default(); MAX_PARAM_RAMPS],
+        automation_baselines: [None; LIVE_PARAM_CAPACITY],
         memory: [(0, 0.0); PARAM_MEMORY],
         memory_len: 0,
         memory_next: 0,
@@ -1791,6 +1845,95 @@ mod live_param_automation_tests {
         assert_eq!(ramp.first().unwrap().0, 332, "paced every 32 frames");
         assert_eq!(*ramp.last().unwrap(), &(500, 5, 0.5), "exact end value");
         assert!(ramp.windows(2).all(|w| w[1].2 <= w[0].2), "monotonic");
+    }
+
+    #[test]
+    fn short_plugin_curve_delivers_the_midpoint_and_exact_endpoint() {
+        use crate::{ArrangementAction, ArrangementSchedule, AutomationCurve, AutomationParam};
+        use daw_core::AutomationSegment;
+        let schedule = ArrangementSchedule::new(
+            Vec::new(),
+            vec![AutomationCurve {
+                node: 1,
+                param: AutomationParam::Plugin {
+                    insert: 42,
+                    param: 5,
+                },
+                points: vec![(0, 0.0), (16, 1.0)],
+                segments: vec![AutomationSegment::Curve {
+                    bend: 1.0.try_into().unwrap(),
+                }],
+            }],
+        );
+        let ArrangementAction::Curve { span, .. } = schedule.events()[0].1 else {
+            panic!("expected a prepared curve")
+        };
+        let (mut bridge, mut worker) = live_plugin_pair();
+        bridge.automate_curve(5, span);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(0, 5, 0.0), (8, 5, 0.75), (16, 5, 1.0)]
+        );
+    }
+
+    #[test]
+    fn sequencer_removal_stops_a_plugin_curve_and_restores_the_known_manual_value() {
+        use crate::{
+            ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam,
+            EngineCommand, GraphBuilder, NodeSpec, Source, create_engine,
+        };
+        use daw_core::AutomationSegment;
+        let (mut bridge, mut worker) = live_plugin_pair();
+        bridge.set_key(42);
+        bridge.param(5, 0.75);
+        let mut node = NodeSpec::audio(1, Source::Silence);
+        node.effects.add_live(bridge);
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(node)
+            .add_node(NodeSpec::master(2))
+            .route(1, 2, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.set_sequencer(
+            ArrangementSequencer::new(&ArrangementSchedule::new(
+                Vec::new(),
+                vec![AutomationCurve {
+                    node: 1,
+                    param: AutomationParam::Plugin {
+                        insert: 42,
+                        param: 5,
+                    },
+                    points: vec![(0, 0.0), (1_024, 1.0)],
+                    segments: vec![AutomationSegment::Curve {
+                        bend: 0.5.try_into().unwrap(),
+                    }],
+                }],
+            ))
+            .with_revision(1),
+        );
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut buffer = [0.0; LIVE_BLOCK * 2];
+        engine.process_interleaved(&mut buffer, 2);
+        assert!(
+            events_of(&mut worker)
+                .iter()
+                .any(|&(frame, id, value)| frame == 32 && id == 5 && value < 0.2)
+        );
+        assert!(
+            controller
+                .replace_sequencer(
+                    ArrangementSequencer::new(&ArrangementSchedule::default()).with_revision(2)
+                )
+                .is_ok()
+        );
+        engine.process_interleaved(&mut buffer, 2);
+        assert_eq!(events_of(&mut worker), vec![(LIVE_BLOCK as u64, 5, 0.75)]);
+        engine.process_interleaved(&mut buffer, 2);
+        assert!(events_of(&mut worker).is_empty());
     }
 
     #[test]
