@@ -13,7 +13,7 @@ hound = "3.5.1"
 daw-engine = { path = "../daw-engine" }
 vst = { version = "0.4.0", features = ["disable_deprecation_warning"] }
 clack-host = "0.2.0"
-clack-extensions = { version = "0.2.0", features = ["clack-host", "gui", "posix-fd", "timer"] }
+clack-extensions = { version = "0.2.0", features = ["clack-host", "gui", "latency", "log", "params", "posix-fd", "state", "tail", "thread-check", "timer"] }
 clap-sys = "0.5.0"
 libc = "0.2"
 x11rb = "0.13"

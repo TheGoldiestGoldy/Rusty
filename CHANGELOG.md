@@ -1,5 +1,10 @@
 # Changelog
 
+## 8 December 2026: Plug-in transport and latency (brief 120)
+
+- Live CLAP and VST3 workers receive block-start tempo, meter, playback and recording state, loop bounds, and position. Parameter gestures in native editors feed the last-touched automation action.
+- When a plug-in changes latency, Rusty adjusts compensation while playback continues. The compensated export keeps impulses at their project frames in the dynamic CLAP fixture.
+
 ## 7 December 2026: Physical channel routing (brief 095)
 
 - ALSA and JACK inputs expose mono channels and complete stereo pairs when the route reports them. The Mixer can route Master, tracks and returns to a verified physical output pair for the current project session.
@@ -327,3 +332,7 @@
 - [21 November integration change log](docs/CHANGELOG_2026-11-21.md)
 - [17 November UI change log](docs/CHANGELOG_2026-11-17.md)
 - [Chronology and report index](docs/DEVELOPMENT_STORY.md)
+
+- Manual 130: extend validated shared-memory live audio to VST3 effects and
+  instruments, reject malformed transport/event slots as misses, and cover
+  both VST3 component layouts plus worker retention and fault handling.

@@ -37,8 +37,27 @@ impl MainLoop {
         }
     }
 
-    pub fn run(&mut self, plugin: &mut LiveControl, mut reports: Vst3Reports) {
+    pub fn run(
+        &mut self,
+        plugin: &mut LiveControl,
+        mut reports: Vst3Reports,
+        mut restart: impl FnMut(),
+    ) {
         loop {
+            restart();
+            let (touched, dirty) = plugin.take_live_edit_feedback();
+            if let Some(id) = touched {
+                self.link.reply(MainReply::Notice(Notice {
+                    kind: notice::PARAM_TOUCHED,
+                    value: id,
+                }));
+            }
+            if dirty {
+                self.link.reply(MainReply::Notice(Notice {
+                    kind: notice::STATE_DIRTY,
+                    value: 0,
+                }));
+            }
             let mut queue_drained = false;
             for _ in 0..JOBS_PER_TICK {
                 let Ok(job) = self.link.jobs.try_recv() else {

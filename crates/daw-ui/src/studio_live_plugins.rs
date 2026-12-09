@@ -82,7 +82,7 @@ fn read_live_block(
 use daw_core::model::ClapLiveInsert;
 use daw_core::plugin_state::{FORMAT_CLAP, FORMAT_VST3};
 use daw_engine::live_plugin::{
-    LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect,
+    LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect, PluginTiming,
     live_plugin_pair,
 };
 use daw_engine::plugin_editor::{
@@ -94,6 +94,22 @@ use daw_engine::plugin_params::{
     LIVE_PARAM_PACKET_BYTES, MAX_PARAM_LIST_BYTES, MAX_PARAM_REPORT_BYTES, OPCODE_PARAMS,
     OPCODE_REFRESH, STATUS_PARAMS, decode_param_list, decode_param_report, encode_param_events,
 };
+
+/// A timing trailer belongs to the audio block immediately before it.
+fn read_plugin_timing(
+    output: &mut std::process::ChildStdout,
+    control: &LivePluginControl,
+    timeout: Duration,
+    timing: &mut PluginTiming,
+) -> bool {
+    let mut bytes = [0; 8];
+    if !read_live_block(output, &mut bytes, timeout) {
+        return false;
+    }
+    *timing = PluginTiming::decode(bytes);
+    control.set_reported_latency(timing.latency, timing.tail);
+    true
+}
 
 /// Read a `len:u32` + payload message from the worker, bounded by `limit`.
 fn read_sized_message(
@@ -123,6 +139,17 @@ fn claim_state_request(control: &LivePluginControl, pending: &mut Option<u64>) -
     pending.is_some()
 }
 
+fn read_param_replacement(
+    output: &mut std::process::ChildStdout,
+    control: &LivePluginControl,
+    timeout: Duration,
+) -> bool {
+    let Some(list) = read_sized_message(output, MAX_PARAM_LIST_BYTES, timeout)
+        .and_then(|bytes| decode_param_list(&bytes).ok()) else { return false; };
+    control.update_params(|table| table.load(list));
+    true
+}
+
 /// Read what follows a reply's status (and audio): a state answer, a value
 /// report and notices, in that order. False when the worker broke framing.
 fn read_reply_trailers(
@@ -132,6 +159,11 @@ fn read_reply_trailers(
     timeout: Duration,
     pending_state: &mut Option<u64>,
 ) -> bool {
+    if status & daw_engine::plugin_params::STATUS_PARAM_LIST != 0
+        && !read_param_replacement(output, control, timeout)
+    {
+        return false;
+    }
     let mut deliver_state = |answer| {
         if let Some(id) = pending_state.take() {
             control.deliver_state(id, answer);
@@ -194,6 +226,8 @@ fn read_editor_notices(
     };
     for news in notices {
         match news.kind {
+            notice::STATE_DIRTY => control.mark_state_dirty(),
+            notice::PARAM_TOUCHED => control.mark_param_touched(news.value),
             notice::EDITOR_OPEN => control.set_editor_state(EditorState::Open),
             notice::EDITOR_CLOSED => control.set_editor_state(EditorState::Closed),
             notice::EDITOR_FAILED => {
@@ -285,8 +319,9 @@ pub(crate) fn live_adoption_key(
 /// graph's live effect (same key) moves in and this pair dies with the old
 /// graph. Before adoption it renders the same silence-then-dry fallback as
 /// any workerless bridge, so a swap that never happens cannot crash.
-pub(crate) fn live_adoption_placeholder(key: u64) -> LivePluginEffect {
+pub(crate) fn live_adoption_placeholder(key: u64, latency: u32) -> LivePluginEffect {
     let (mut effect, worker) = live_plugin_pair();
+    worker.control().set_reported_latency(latency, 0);
     drop(worker);
     effect.set_runtime_key(key);
     effect
@@ -427,9 +462,9 @@ fn prepare_live_plugin(
     if offline {
         effect.enable_offline_wait();
     }
-    // Live CLAP uses shared slots when available. Control payloads, VST3
-    // audio and offline audio use the paired worker's pipes.
-    let shm_host = if is_clap && !offline {
+    // Live CLAP and VST3 use shared slots when available. Control payloads
+    // and offline audio use the paired worker's pipes.
+    let shm_host = if !offline {
         daw_engine::live_shm::HostShm::create(rate).map(|(shm, _)| shm)
     } else {
         None
@@ -448,10 +483,11 @@ fn prepare_live_plugin(
             let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
             if is_vst3 {
                 command
-                    .arg(if instrument {
-                        "stream-vst3-instrument"
-                    } else {
-                        "stream-vst3-effect"
+                    .arg(match (shm.is_some(), instrument) {
+                        (true, true) => "stream-vst3-shm-instrument",
+                        (true, false) => "stream-vst3-shm-effect",
+                        (false, true) => "stream-vst3-instrument",
+                        (false, false) => "stream-vst3-effect",
                     })
                     .arg(&path)
                     .arg(rate.to_string());
@@ -476,7 +512,7 @@ fn prepare_live_plugin(
             let spawn = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::inherit())
                 .spawn();
             drop(command);
             let Ok(mut child) = spawn else { return; };
@@ -524,9 +560,8 @@ fn prepare_live_plugin(
                 let _ = child.wait();
                 return;
             }
-            let latency = u32::from_le_bytes(ready[1..5].try_into().unwrap());
-            let tail = u32::from_le_bytes(ready[5..9].try_into().unwrap());
-            worker.control().set_reported_latency(latency, tail);
+            let mut timing = PluginTiming::decode(ready[1..].try_into().unwrap());
+            worker.control().set_reported_latency(timing.latency, timing.tail);
             let resolved_class = if is_vst3 {
                 let mut uid = [0_u8; 32];
                 if !read_live_block(&mut output, &mut uid, Duration::from_millis(150))
@@ -635,7 +670,18 @@ fn prepare_live_plugin(
                     first_block = false;
                     processed.sequence = block.sequence;
                     processed.transport = block.transport;
+                    if output_flags & PluginTiming::SHM_FLAG != 0
+                        && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
+                    {
+                        break;
+                    }
+                    processed.timing = Some(timing);
                     let _ = worker.send(processed);
+                    if output_flags & daw_engine::plugin_params::SHM_PARAM_LIST != 0
+                        && !read_param_replacement(&mut output, &control, timeout)
+                    {
+                        break;
+                    }
                     if output_flags & FLAG_PARAMS_REPORT != 0 {
                         let Some(report) = read_sized_message(&mut output, MAX_PARAM_REPORT_BYTES, timeout)
                             .and_then(|bytes| decode_param_report(&bytes).ok()) else {
@@ -796,6 +842,12 @@ fn prepare_live_plugin(
                         frame.right = 0.0;
                     }
                 }
+                if status[0] & PluginTiming::STATUS != 0
+                    && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
+                {
+                    break;
+                }
+                processed.timing = Some(timing);
                 if status[0] & STATUS_AUDIO_SUBSTITUTED != 0 {
                     let _ = worker.send_substituted(processed);
                 } else {
@@ -888,6 +940,51 @@ mod live_clap_tests {
         runtime.bridge.join().unwrap();
         assert_eq!(missed.load(Ordering::Relaxed), 0);
         assert!(peak > 0.001, "real offline plug-in returned peak {peak}");
+    }
+
+    #[test]
+    #[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
+    fn shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback() {
+        super::plugin_param_tests::with_fixture(|clap| {
+            for bundle in [clap, PathBuf::from(std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle"))] {
+                let mut insert = super::plugin_param_tests::fixture_insert(bundle.clone());
+                if bundle.extension().is_some_and(|s| s == "vst3") { insert.class_id.clear(); }
+                let (mut effect, _, runtime) = prepare_live_plugin(&insert, 48_000, false, false).unwrap();
+                let pid = runtime.pid.load(Ordering::Relaxed);
+                assert_ne!(pid, 0);
+                assert!(fs::read_to_string(format!("/proc/{pid}/maps")).unwrap().contains("memfd:rusty-live-shm"));
+                let mut worst = Duration::ZERO;
+                let render = |effect: &mut LivePluginEffect, worst: &mut Duration| {
+                    let start = std::time::Instant::now();
+                    let mut last = StereoFrame::ZERO;
+                    for _ in 0..128 { last = effect.process(StereoFrame { left: 0.25, right: 0.25 }); }
+                    *worst = (*worst).max(start.elapsed());
+                    last
+                };
+                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                // SAFETY: this test signals only the child PID it just created.
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
+                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                // SAFETY: resume the same owned child before testing process death.
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGCONT) }, 0);
+                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                // SAFETY: terminate only the isolated child of this test.
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+                for block in 0..20 {
+                    let last = render(&mut effect, &mut worst);
+                    if block > 8 { assert_eq!(last.left, 0.25, "dead effect uses latency-matched dry input"); }
+                    std::thread::sleep(Duration::from_micros(2667));
+                }
+                assert!(runtime.missed_blocks.load(Ordering::Relaxed) > 0);
+                assert!(worst < Duration::from_millis(10), "callback waited for worker: {worst:?}");
+                drop(effect);
+                let join_start = std::time::Instant::now();
+                runtime.bridge.join().unwrap();
+                assert!(join_start.elapsed() < Duration::from_secs(2));
+                eprintln!("normal shared entry {bundle:?}: PID {pid}, worst 128-frame callback {worst:?}, worker reaped");
+                assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
+            }
+        });
     }
 
     #[test]

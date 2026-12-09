@@ -10,9 +10,18 @@ use crate::worker_link::{MainJob, MainLink, MainReply, WakeReader, Waker, poll_f
 use clack_extensions::gui::{
     GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui, Window as ClapWindow,
 };
+use clack_extensions::latency::{HostLatency, HostLatencyImpl};
+use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
+use clack_extensions::params::{
+    HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamRescanFlags,
+};
 use clack_extensions::posix_fd::{FdFlags, HostPosixFd, HostPosixFdImpl, PluginPosixFd};
+use clack_extensions::state::{HostState as ClapHostState, HostStateImpl};
+use clack_extensions::tail::{HostTail, HostTailImpl};
+use clack_extensions::thread_check::{HostThreadCheck, HostThreadCheckImpl};
 use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
 use clack_host::prelude::*;
+use clack_host::utils::ClapId;
 use daw_engine::plugin_editor::{EditorCommand, EditorFailure, Notice, notice};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -46,6 +55,13 @@ struct GuiRequests {
 pub struct HostState {
     waker: Waker,
     callback_requested: AtomicBool,
+    pub restart_requested: AtomicBool,
+    pub flush_requested: AtomicBool,
+    pub rescan_requested: AtomicBool,
+    pub tail_changed: AtomicBool,
+    dirty: AtomicBool,
+    owner: std::thread::ThreadId,
+    next_log: Mutex<Instant>,
     gui: Mutex<GuiRequests>,
     timers: Mutex<Vec<Timer>>,
     next_timer: AtomicU32,
@@ -57,6 +73,13 @@ impl HostState {
         Arc::new(Self {
             waker,
             callback_requested: AtomicBool::new(false),
+            restart_requested: AtomicBool::new(false),
+            flush_requested: AtomicBool::new(false),
+            rescan_requested: AtomicBool::new(false),
+            tail_changed: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            owner: std::thread::current().id(),
+            next_log: Mutex::new(Instant::now()),
             gui: Mutex::new(GuiRequests::default()),
             timers: Mutex::new(Vec::new()),
             next_timer: AtomicU32::new(1),
@@ -75,7 +98,9 @@ impl HostState {
 pub struct HostShared(pub Arc<HostState>);
 
 impl<'a> SharedHandler<'a> for HostShared {
-    fn request_restart(&self) {}
+    fn request_restart(&self) {
+        self.0.restart_requested.store(true, Ordering::Release);
+    }
     fn request_process(&self) {}
     fn request_callback(&self) {
         self.0.callback_requested.store(true, Ordering::Release);
@@ -112,6 +137,12 @@ impl HostGuiImpl for HostShared {
 pub struct HostMain(pub Arc<HostState>);
 
 impl<'a> MainThreadHandler<'a> for HostMain {}
+
+impl HostLatencyImpl for HostMain {
+    fn changed(&self) {
+        // The stream worker reads latency after every successful activation.
+    }
+}
 
 impl HostTimerImpl for HostMain {
     fn register_timer(&self, period_ms: u32) -> Result<TimerId, HostError> {
@@ -190,16 +221,94 @@ impl HostPosixFdImpl for HostMain {
     }
 }
 
+thread_local! {
+    static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_audio_thread(active: bool) {
+    AUDIO_THREAD.set(active);
+}
+
+impl HostThreadCheckImpl for HostShared {
+    fn is_main_thread(&self) -> bool {
+        std::thread::current().id() == self.0.owner
+    }
+
+    fn is_audio_thread(&self) -> bool {
+        AUDIO_THREAD.get()
+    }
+}
+
+impl HostLogImpl for HostShared {
+    fn log(&self, severity: LogSeverity, message: &str) {
+        if AUDIO_THREAD.get() {
+            return;
+        }
+        let now = Instant::now();
+        if let Ok(mut next) = self.0.next_log.try_lock()
+            && now >= *next
+        {
+            *next = now + Duration::from_secs(1);
+            drop(next);
+            eprintln!(
+                "CLAP {severity:?}: {}",
+                message.chars().take(512).collect::<String>().escape_debug()
+            );
+        }
+    }
+}
+
+impl HostParamsImplShared for HostShared {
+    fn request_flush(&self) {
+        self.0.flush_requested.store(true, Ordering::Release);
+    }
+}
+
+impl HostParamsImplMainThread for HostMain {
+    fn rescan(&self, flags: ParamRescanFlags) {
+        if !flags.is_empty() {
+            self.0.rescan_requested.store(true, Ordering::Release);
+        }
+    }
+
+    fn clear(&self, _: ClapId, _: ParamClearFlags) {
+        // Saved automation lanes belong to the project. A plug-in cannot delete them.
+    }
+}
+
+impl HostStateImpl for HostMain {
+    fn mark_dirty(&self) {
+        self.0.dirty.store(true, Ordering::Release);
+        self.0.waker.wake();
+    }
+}
+
+pub struct HostAudio(pub Arc<HostState>);
+
+impl AudioProcessorHandler<'_> for HostAudio {}
+
+impl HostTailImpl for HostAudio {
+    fn changed(&mut self) {
+        self.0.tail_changed.store(true, Ordering::Release);
+    }
+}
+
 pub struct RustyHost;
 
 impl HostHandlers for RustyHost {
     type Shared<'a> = HostShared;
     type MainThread<'a> = HostMain;
-    type AudioProcessor<'a> = ();
+    type AudioProcessor<'a> = HostAudio;
 
     fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Self::Shared<'_>) {
         builder
             .register::<HostGui>()
+            .register::<HostLatency>()
+            .register::<HostLog>()
+            .register::<HostParams>()
+            .register::<ClapHostState>()
+            .register::<HostTail>()
+            .register::<HostThreadCheck>()
             .register::<HostTimer>()
             .register::<HostPosixFd>();
     }
@@ -230,6 +339,14 @@ enum OpenEditor {
 /// Main-thread jobs that need plug-in calls beyond the editor; supplied by
 /// the stream worker (state save, parameter report).
 pub trait MainJobs {
+    fn service_restart(&mut self, plugin: &mut PluginInstance<RustyHost>);
+    fn param_list(
+        &mut self,
+        plugin: &PluginInstance<RustyHost>,
+    ) -> Vec<(
+        daw_engine::plugin_params::PluginParamInfo,
+        daw_engine::plugin_params::PluginParamValue,
+    )>;
     fn save_state(&mut self, plugin: &mut PluginInstance<RustyHost>) -> Result<Vec<u8>, String>;
     fn param_report(
         &mut self,
@@ -271,7 +388,18 @@ impl MainLoop {
 
     pub fn run(&mut self, plugin: &mut PluginInstance<RustyHost>, jobs: &mut impl MainJobs) {
         loop {
+            jobs.service_restart(plugin);
+            if self.state.rescan_requested.swap(false, Ordering::AcqRel) {
+                self.link
+                    .reply(MainReply::ParamList(jobs.param_list(plugin)));
+            }
             self.handle_jobs(plugin, jobs);
+            if self.state.dirty.swap(false, Ordering::AcqRel) {
+                self.link.reply(MainReply::Notice(Notice {
+                    kind: notice::STATE_DIRTY,
+                    value: 0,
+                }));
+            }
             if self.link.done.load(Ordering::Acquire) {
                 // Anything the audio thread sent before leaving is answered
                 // above; nobody reads further replies.

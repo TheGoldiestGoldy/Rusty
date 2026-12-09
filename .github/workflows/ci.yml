@@ -60,6 +60,16 @@ jobs:
           RUSTY_TEST_CLAP_STATE_GATE="$gate" xvfb-run -a -e /dev/stderr cargo test --locked -p daw-plugin-host --test stream_params active_clap_audio_survives_held_control_work_on_both_transports -- --ignored
       - name: VST3 editor playback and state under Xvfb
         run: xvfb-run -a -e /dev/stderr python3 crates/daw-plugin-host/tests/vst3_editor_playback.py --worker target/debug/daw-plugin-host --target-dir target
+      - name: Shared-memory VST3 editor, timing and state
+        run: xvfb-run -a -e /dev/stderr python3 crates/daw-plugin-host/tests/vst3_editor_playback.py --worker target/debug/daw-plugin-host --target-dir target --shared
+      - name: Production shared bridge retention and worker fault handling
+        run: |
+          fixture=$(mktemp -d --suffix=.vst3)
+          trap 'rm -rf -- "$fixture"' EXIT
+          mkdir -p "$fixture/Contents/x86_64-linux"
+          ln -s "$PWD/target/debug/librusty_slow_view_fixture.so" "$fixture/Contents/x86_64-linux/fixture.so"
+          RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked vst3_twenty_structural_edits_retain_the_real_pid -- --ignored --nocapture
+          RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback -- --ignored --nocapture
       - name: Audio thread allocation guard (release build)
         run: cargo test -p daw-engine --release --locked --test rt_no_alloc
       - name: Third-party licence bundle matches Cargo.lock

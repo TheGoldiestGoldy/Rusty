@@ -203,6 +203,48 @@ impl EffectRack {
         }
     }
 
+    pub(crate) fn limit_latency_span(&self, len: usize) -> usize {
+        self.units.iter().fold(len, |len, unit| match &unit.unit {
+            EffectUnit::Live(effect) => {
+                let offset = effect.frames_until_block_start();
+                len.min(if offset == 0 {
+                    crate::live_plugin::LIVE_BLOCK
+                } else {
+                    offset
+                })
+            }
+            _ => len,
+        })
+    }
+
+    pub(crate) fn timing_stages(
+        &mut self,
+    ) -> impl Iterator<Item = (usize, usize, Option<u64>)> + '_ {
+        self.units
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, unit)| match &mut unit.unit {
+                EffectUnit::Live(effect) => {
+                    effect.prepare_dry_history();
+                    Some((
+                        index,
+                        effect.declared_latency_samples(),
+                        Some(effect.runtime_key()),
+                    ))
+                }
+                unit => (unit.latency() != 0).then(|| (index, unit.latency(), None)),
+            })
+    }
+
+    /// The selected worker reply's intrinsic delay, before the next span.
+    pub(crate) fn prepare_live_latency(&mut self, index: usize) -> usize {
+        let EffectUnit::Live(effect) = &mut self.units[index].unit else {
+            unreachable!("only live units have dynamic delay")
+        };
+        effect.prepare_output();
+        crate::live_plugin::LIVE_DELAY + effect.audible_latency() as usize
+    }
+
     /// Put the instrument before all its channel effects, where Pre FX can
     /// read the sound it produces. The compiler declares its bridge delay.
     pub fn set_input_instrument(&mut self, effect: LivePluginEffect, latency: usize) {
