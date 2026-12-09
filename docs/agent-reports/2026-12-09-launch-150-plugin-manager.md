@@ -16,12 +16,11 @@ The exact local base is `6661149a956c5473092e8125147d853acf8cf315` on `manual/15
 
 ## Handoff
 
-- Worktree `/home/johnny/Documents/ChatGPT/Rustie/brief150-plugin-manager`.
-- Builds use `/home/johnny/.cache/rusty-build/target`, storage accounted by the launch guard. No source or build appears in external archives. Scratch evidence is retained for review.
+- The candidate was prepared in an isolated worktree on `manual/150-plugin-manager`. The storage guard accounted for the shared build target. Local review evidence is retained in the launch handoff.
 - Parent owns independent review, Git/PR, merge, and merged-main install. The retired coordinator stays paused. Hardware and listening remain owner acceptance steps.
 
 ## Integrated candidate checks
 
 - Locked Rust 1.97.0 workspace tests under Xvfb passed 954 tests with 36 ignored and zero failures. The project fixture, inspection selection, and stable device ID checks ran in that suite. Strict all-target workspace Clippy, workspace formatting, source compliance, notice consistency, and diff whitespace passed.
 - The independent release allocation run passed all 49 checks. It used the shared controlled target and left total storage at 30.56 GB. A matched debug app and worker build succeeded and left total storage at 30.94 GB.
-- The independent compiled GUI run opened Plug-ins → Manager, displayed the invalid-bundle scan error and the valid fixture's class, vendor, and version, and exercised Disable and Enable. Library drops opened the class picker, attached an external instrument and a following external effect, and inserted FILTER at the gap between them. The screenshots are under `/tmp/rusty-brief150-independent/` for the local handoff. Save/reopen, Undo, and exact mixed-rack rendering also passed through automated fixtures.
+- The independent compiled GUI run opened Plug-ins → Manager, displayed the invalid-bundle scan error and the valid fixture's class, vendor, and version, and exercised Disable and Enable. Library drops opened the class picker, attached an external instrument and a following external effect, and inserted FILTER at the gap between them. The launch handoff retains the screenshots. Save/reopen, Undo, and exact mixed-rack rendering also passed through automated fixtures.
