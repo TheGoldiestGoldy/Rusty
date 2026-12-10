@@ -932,6 +932,16 @@ impl Studio {
                 }
             }
         }
+        let exists = |id: u64| self.project.tracks.iter()
+            .any(|track| track.all_clips().any(|clip| clip.id == id));
+        self.arrangement_selection.retain(|id| exists(*id));
+        if self.selected_clip.is_some_and(|id| !exists(id)) {
+            self.selected_clip = self.arrangement_selection.last().copied();
+        }
+        if self.piano_selected.is_some_and(|note| !exists(note.clip)) {
+            self.piano_selected = None;
+            self.piano_selection.clear();
+        }
         self.time_selection = None;
         self.dirty = true;
         self.status = "Deleted time; later clips, automation, tempo and markers moved".into();

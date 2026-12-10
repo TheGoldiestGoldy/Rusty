@@ -19,7 +19,7 @@ enum ClipAction {
     /// Gain law of the incoming crossfade against the previous clip.
     SetCrossfadeCurve { track: u64, clip: u64, curve: daw_core::CrossfadeCurve },
     /// Render audio or merge MIDI into one clip over the exact selected range.
-    Consolidate { track: u64 },
+    Consolidate { track: u64, clip: u64 },
 }
 
 /// Which edge of an arrangement clip a pointer drag captured.
@@ -123,7 +123,7 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
     if ui.button("Consolidate selected clips").help("CONSOLIDATE",
         "Render the selected audio clips (lane only) or merge selected MIDI clips into one clip over the exact range.")
         .clicked() {
-        *clip_action = Some(ClipAction::Consolidate { track });
+        *clip_action = Some(ClipAction::Consolidate { track, clip });
         ui.close();
     }
     if ui.add_enabled(can_split, egui::Button::new("Split clip at playhead"))
@@ -1084,7 +1084,10 @@ impl Studio {
                 };
                 self.restart_for_edit();
             }
-            ClipAction::Consolidate { track } => {
+            ClipAction::Consolidate { track, clip } => {
+                if !self.arrangement_clip_selected(clip) {
+                    self.select_arrangement_clip(track, clip, false, false);
+                }
                 let audio = self
                     .selected_arrangement_clips()
                     .filter(|(owner, _)| owner.id == track)
