@@ -1295,6 +1295,7 @@ pub enum BuiltinEffectKind {
     Limiter,
     /// Bit depth and sample-rate reducer.
     Bitcrusher,
+    Chorus,
 }
 
 /// MIDI processors that run before a MIDI track's instrument.
@@ -1421,6 +1422,7 @@ impl BuiltinEffectKind {
             Self::Saturator => "SATURATOR",
             Self::Limiter => "LIMITER",
             Self::Bitcrusher => "BITCRUSH",
+            Self::Chorus => "CHORUS",
         }
     }
 }
@@ -1576,6 +1578,7 @@ impl BuiltinEffect {
             wet: match kind {
                 BuiltinEffectKind::GuitarReverb => 0.30,
                 BuiltinEffectKind::Delay => 0.25,
+                BuiltinEffectKind::Chorus => 0.40,
                 BuiltinEffectKind::Saturator | BuiltinEffectKind::Bitcrusher => 1.0,
                 _ => 0.22,
             },
@@ -2092,6 +2095,28 @@ mod new_effect_persistence_tests {
             RecordInputChannels::Stereo
         );
         assert!(recovered.tracks[0].instrument.is_none());
+    }
+
+    #[test]
+    fn chorus_settings_round_trip_and_old_effects_omit_the_block() {
+        let mut chorus = BuiltinEffect::new(BuiltinEffectKind::Chorus);
+        chorus.beat.chorus.voices = 4;
+        chorus.beat.chorus.ensemble = true;
+        chorus.beat.chorus.feedback = -0.5;
+        let json = serde_json::to_string(&chorus).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BuiltinEffect>(&json).unwrap(),
+            chorus
+        );
+
+        let mut legacy = BuiltinEffect::new(BuiltinEffectKind::Delay);
+        legacy.beat.delay_ms = 120.0;
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert!(!json.contains(r#""chorus""#));
+        assert_eq!(
+            serde_json::from_str::<BuiltinEffect>(&json).unwrap(),
+            legacy
+        );
     }
 
     #[test]

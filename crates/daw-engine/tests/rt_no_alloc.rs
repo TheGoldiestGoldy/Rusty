@@ -1275,6 +1275,7 @@ fn beat_effects_pack_sweeps_render_without_allocations() {
         BuiltinEffectKind::Saturator,
         BuiltinEffectKind::Limiter,
         BuiltinEffectKind::Bitcrusher,
+        BuiltinEffectKind::Chorus,
     ]
     .map(BuiltinEffect::new);
     let params: Vec<Arc<EffectParams>> = chain
@@ -1335,6 +1336,11 @@ fn beat_effects_pack_sweeps_render_without_allocations() {
                 bank.set(P::LimiterGain.index(), 24.0 * t);
                 bank.set(P::Bits.index(), 1.0 + 15.0 * t);
                 bank.set(P::Downsample.index(), 1.0 + 49.0 * t);
+                bank.set(P::ChorusDelay.index(), 2.0 + 28.0 * t);
+                bank.set(P::ChorusSpread.index(), t);
+                bank.set(P::ChorusFeedback.index(), 1.5 * t - 0.75);
+                bank.set(P::ChorusVoices.index(), 2.0 + step(3));
+                bank.set(P::ChorusEnsemble.index(), step(2));
             }
             engine.process_interleaved(&mut output, 2);
             assert!(output.iter().all(|sample| sample.is_finite()));

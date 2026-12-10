@@ -8,7 +8,7 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
+const BUILTIN_EFFECTS: [BuiltinEffectKind; 11] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
     BuiltinEffectKind::Compressor,
@@ -19,6 +19,7 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
     BuiltinEffectKind::Saturator,
     BuiltinEffectKind::Limiter,
     BuiltinEffectKind::Bitcrusher,
+    BuiltinEffectKind::Chorus,
 ];
 
 const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
@@ -43,6 +44,7 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Saturator => "Warmth and grit: soft, hard or tape curve.",
         BuiltinEffectKind::Limiter => "Brickwall limiter for the master: nothing passes the ceiling.",
         BuiltinEffectKind::Bitcrusher => "Lo-fi: fewer bits and a lower sample rate.",
+        BuiltinEffectKind::Chorus => "Stereo chorus with two to four modulated delay voices.",
     }
 }
 
@@ -576,6 +578,10 @@ impl Studio {
                     let lane_actions: &[(daw_core::EffectParam, &str)] = match effect.kind {
                         BuiltinEffectKind::Filter => &[(daw_core::EffectParam::Cutoff, "Show cutoff automation"), (daw_core::EffectParam::Resonance, "Show resonance automation")],
                         BuiltinEffectKind::Bitcrusher => &[(daw_core::EffectParam::Wet, "Show wet automation")],
+                        BuiltinEffectKind::Chorus => &[
+                            (daw_core::EffectParam::Wet, "Show mix automation"),
+                            (daw_core::EffectParam::LfoDepth, "Show depth automation"),
+                        ],
                         _ => &[],
                     };
                     for &(param, label) in lane_actions {
@@ -675,7 +681,8 @@ impl Studio {
                         | BuiltinEffectKind::Filter
                         | BuiltinEffectKind::Saturator
                         | BuiltinEffectKind::Limiter
-                        | BuiltinEffectKind::Bitcrusher => {
+                        | BuiltinEffectKind::Bitcrusher
+                        | BuiltinEffectKind::Chorus => {
                             changed |= draw_beat_fx(ui, effect, id, index, gain_reduction,
                                 sample_rate);
                         }
