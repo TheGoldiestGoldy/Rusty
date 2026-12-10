@@ -106,7 +106,7 @@ impl Studio {
                         while matches!(cards.peek(), Some((ChannelCard::MidiEffect(_), _))) {
                             cards.next();
                         }
-                        self.draw_midi_fx_chain(ui);
+                        self.draw_midi_fx_chain(ui, zone.height());
                     }
                     ChannelCard::Instrument => {
                         let height = if devices > 0 { (zone.height() * 0.58).max(120.0) }

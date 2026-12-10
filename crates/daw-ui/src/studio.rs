@@ -375,6 +375,7 @@ pub struct Studio {
     library_selected: Option<String>,
     /// Bottom editor height chosen by dragging its grip.
     detail_height: f32,
+    midi_fx_editor: MidiFxEditor,
     sample_roots: Vec<PathBuf>,
     sample_paths: Vec<PathBuf>,
     /// .mid / .midi files found in the Library folders.
@@ -852,6 +853,7 @@ impl Studio {
             browser_width: 252.0,
             library_selected: None,
             detail_height: DETAIL_DEFAULT_HEIGHT,
+            midi_fx_editor: MidiFxEditor::default(),
             sample_roots: vec![
                 home.join("Music"),
                 home.join("Samples"),
@@ -3184,6 +3186,7 @@ impl Studio {
         self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
+        self.midi_fx_editor.reset();
         self.plugin_windows.pending_insert = None;
         self.plugin_windows.class_choice = None;
         self.plugin_manager.inspect_only = true;
@@ -3469,6 +3472,7 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.midi_fx_editor.preview_visible = false;
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
             self.warm_output_once();
@@ -3906,6 +3910,9 @@ impl eframe::App for Studio {
         {
             self.stop_audition_note(note);
         }
+        if !self.midi_fx_editor.preview_visible {
+            self.midi_fx_editor.preview_started = None;
+        }
         self.finish_hover_help(ctx);
         if self.view != View::Arrangement
             || self.arrangement_selection.last().copied() != self.selected_clip
@@ -4028,6 +4035,8 @@ include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");
 include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
+include!("studio_midi_fx_editor.rs");
+include!("studio_midi_fx_preview.rs");
 include!("studio_beat_fx.rs");
 include!("studio_audio_editor.rs");
 include!("studio_plugin_discovery.rs");
