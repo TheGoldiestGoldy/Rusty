@@ -48,6 +48,20 @@ fn channel_device_count(track: &Track) -> usize {
         .count()
 }
 
+fn channel_instrument_card_height(
+    zone_height: f32,
+    has_instrument: bool,
+    devices: usize,
+) -> Option<f32> {
+    has_instrument.then(|| {
+        if devices > 0 {
+            (zone_height * 0.58).max(120.0)
+        } else {
+            (zone_height - 22.0).max(60.0)
+        }
+    })
+}
+
 impl Studio {
     fn channel_panel(&mut self, ui: &mut egui::Ui) {
         if self.master_selected() {
@@ -109,11 +123,15 @@ impl Studio {
                         self.draw_midi_fx_chain(ui, zone.height());
                     }
                     ChannelCard::Instrument => {
-                        let height = if devices > 0 { (zone.height() * 0.58).max(120.0) }
-                            else { (zone.height() - 22.0).max(60.0) };
-                        ui.allocate_ui(Vec2::new(ui.available_width(), height), |ui| {
+                        if let Some(height) =
+                            channel_instrument_card_height(zone.height(), has_instrument, devices)
+                        {
+                            ui.allocate_ui(Vec2::new(ui.available_width(), height), |ui| {
+                                self.channel_instrument_card(ui, track_id, has_instrument);
+                            });
+                        } else {
                             self.channel_instrument_card(ui, track_id, has_instrument);
-                        });
+                        }
                     }
                     ChannelCard::Plugin(index) => self.channel_plugin_card(ui, track_id, index),
                     ChannelCard::PluginInstrument(index) => {
@@ -355,6 +373,9 @@ mod channel_tests {
 
     #[test]
     fn channel_shows_only_what_is_on_the_track() {
+        assert_eq!(channel_instrument_card_height(400.0, false, 1), None);
+        assert_eq!(channel_instrument_card_height(400.0, true, 1), Some(232.0));
+        assert_eq!(channel_instrument_card_height(400.0, true, 0), Some(378.0));
         assert_eq!(channel_device_count(&with_effects(TrackKind::Audio, 0, false)), 0);
         assert_eq!(channel_device_count(&with_effects(TrackKind::Audio, 1, false)), 1);
         assert_eq!(channel_device_count(&with_effects(TrackKind::Midi, 3, true)), 4);
