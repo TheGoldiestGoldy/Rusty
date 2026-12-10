@@ -9,21 +9,107 @@
 
 use std::collections::VecDeque;
 
+use daw_core::AutomationSegment;
+
 use crate::engine::EngineCommand;
 use crate::live_plugin::LiveMidiMessage;
 
 pub type TimedCommand = (u64, EngineCommand);
+pub type TimedArrangementAction = (u64, ArrangementAction);
 
-/// Mixer parameter driven by an automation curve.
+/// Curve data travels with the precompiled Arrangement schedule instead of
+/// increasing the fixed command ring used for ordinary controls and MIDI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArrangementAction {
+    Command(EngineCommand),
+    Curve {
+        node: u32,
+        param: AutomationParam,
+        span: AutomationSpan,
+    },
+}
+
+impl From<EngineCommand> for ArrangementAction {
+    fn from(command: EngineCommand) -> Self {
+        Self::Command(command)
+    }
+}
+
+impl ArrangementAction {
+    pub fn engine_command(self) -> Option<EngineCommand> {
+        match self {
+            Self::Command(command) => Some(command),
+            Self::Curve { .. } => None,
+        }
+    }
+}
+
+/// Graph parameter driven by an automation curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutomationParam {
     Gain,
     Pan,
+    /// Linear gain of an outgoing send to a return node.
+    Send {
+        to: u32,
+    },
+    /// Normalized parameter of a native insert on this node.
+    NativeEffect {
+        device: u64,
+        param: u16,
+    },
     /// A plug-in parameter (normalized) of the live insert `insert`.
     Plugin {
         insert: u64,
         param: u32,
     },
+}
+
+/// Copyable curve state installed by one command. Its phase remains relative
+/// to the original segment even when playback starts or loops into its middle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutomationSpan {
+    left: f32,
+    right: f32,
+    shape: AutomationSegment,
+    frames: u64,
+    offset: u64,
+}
+
+impl AutomationSpan {
+    pub(crate) fn value_at(self, additional_frames: u64) -> f32 {
+        let at = self.offset.saturating_add(additional_frames);
+        if at >= self.frames {
+            self.right
+        } else {
+            let progress = (at as f64 / self.frames as f64) as f32;
+            self.shape.interpolate(self.left, self.right, progress)
+        }
+    }
+
+    pub(crate) fn target(self) -> f32 {
+        self.right
+    }
+
+    pub(crate) fn plugin_update_due(self, elapsed: u64, step: u64) -> bool {
+        let at = self.offset.saturating_add(elapsed);
+        if self.frames <= step {
+            at == self.frames / 2
+        } else {
+            at.is_multiple_of(step)
+        }
+    }
+
+    pub(crate) fn remaining(self) -> u64 {
+        self.frames - self.offset
+    }
+
+    /// Value for this frame followed by a one-frame advance toward the end.
+    pub(crate) fn next(&mut self) -> f32 {
+        let value = self.value_at(0);
+        self.offset = self.offset.saturating_add(1).min(self.frames);
+        value
+    }
 }
 
 /// One automation lane compiled to sample frames for one graph node.
@@ -33,39 +119,93 @@ pub struct AutomationCurve {
     pub param: AutomationParam,
     /// `(frame, value)`, sorted by frame. Empty curves are ignored.
     pub points: Vec<(u64, f32)>,
+    /// Outgoing segment shape by point index. Missing entries mean linear.
+    pub segments: Vec<AutomationSegment>,
 }
 
 impl AutomationCurve {
-    /// Value at `frame`: linear between points, held before the first and after the last.
+    fn segment(&self, index: usize) -> AutomationSegment {
+        self.segments.get(index).copied().unwrap_or_default()
+    }
+
+    fn uses_exact_segments(&self) -> bool {
+        self.segments
+            .iter()
+            .take(self.points.len().saturating_sub(1))
+            .any(|shape| match shape {
+                AutomationSegment::Linear => false,
+                AutomationSegment::Hold => true,
+                AutomationSegment::Curve { bend } => f32::from(*bend) != 0.0,
+            })
+    }
+
+    fn span(&self, index: usize, frame: u64) -> Option<AutomationSpan> {
+        let shape = self.segment(index);
+        let (start, left) = self.points[index];
+        let &(end, right) = self.points.get(index + 1)?;
+        (shape != AutomationSegment::Hold && (start..end).contains(&frame)).then(|| {
+            AutomationSpan {
+                left,
+                right,
+                shape,
+                frames: end - start,
+                offset: frame - start,
+            }
+        })
+    }
+
+    fn curve_command(&self, span: AutomationSpan) -> ArrangementAction {
+        ArrangementAction::Curve {
+            node: self.node,
+            param: self.param,
+            span,
+        }
+    }
+
+    /// Value at `frame`, held before the first point and after the last.
     pub fn value_at(&self, frame: u64) -> Option<f32> {
+        self.value_at_with_mode(frame, self.uses_exact_segments())
+    }
+
+    fn value_at_with_mode(&self, frame: u64, exact: bool) -> Option<f32> {
         let first = self.points.first()?;
         if frame <= first.0 {
             return Some(first.1);
         }
-        for pair in self.points.windows(2) {
+        for (index, pair) in self.points.windows(2).enumerate() {
             let ((a, va), (b, vb)) = (pair[0], pair[1]);
             if frame <= b {
+                let shape = self.segment(index);
+                if shape == AutomationSegment::Hold {
+                    return Some(if frame == b { vb } else { va });
+                }
                 let span = (b - a).max(1) as f64;
-                let f = (frame - a) as f64 / span;
-                return Some(va + (vb - va) * f as f32);
+                let progress = (frame - a) as f64 / span;
+                if frame == b && exact {
+                    return Some(vb);
+                }
+                return Some(shape.interpolate(va, vb, progress as f32));
             }
         }
         self.points.last().map(|p| p.1)
     }
 
-    /// First point strictly after `frame`.
-    pub fn next_point_after(&self, frame: u64) -> Option<(u64, f32)> {
-        self.points.iter().copied().find(|(at, _)| *at > frame)
-    }
-
-    /// Command that sets this curve's parameter to `value` now.
-    pub fn set_command(&self, value: f32) -> EngineCommand {
-        self.set(value)
-    }
-
-    /// Command that ramps this curve's parameter to `value` over `frames`.
-    pub fn ramp_command(&self, value: f32, frames: u64) -> EngineCommand {
-        self.ramp(value, frames)
+    pub(crate) fn chase(&self, frame: u64, mut apply: impl FnMut(ArrangementAction)) {
+        let exact = self.uses_exact_segments();
+        let Some(value) = self.value_at_with_mode(frame, exact) else {
+            return;
+        };
+        apply(self.set(value).into());
+        let next = self.points.partition_point(|(at, _)| *at <= frame);
+        if let Some(&(end, target)) = self.points.get(next) {
+            if exact {
+                if let Some(span) = self.span(next.saturating_sub(1), frame) {
+                    apply(self.curve_command(span));
+                }
+            } else {
+                apply(self.ramp(target, end - frame).into());
+            }
+        }
     }
 
     fn set(&self, value: f32) -> EngineCommand {
@@ -78,6 +218,21 @@ impl AutomationCurve {
                 node: self.node,
                 pan: value,
             },
+            AutomationParam::Send { to } => EngineCommand::AutomateRouteGain {
+                from: self.node,
+                to,
+                gain: value,
+                frames: 0,
+            },
+            AutomationParam::NativeEffect { device, param } => {
+                EngineCommand::AutomateNativeEffect {
+                    node: self.node,
+                    device,
+                    param,
+                    value,
+                    frames: 0,
+                }
+            }
             AutomationParam::Plugin { insert, param } => EngineCommand::SetPluginParam {
                 node: self.node,
                 insert,
@@ -100,6 +255,21 @@ impl AutomationCurve {
                 target_pan: value,
                 duration_frames,
             },
+            AutomationParam::Send { to } => EngineCommand::AutomateRouteGain {
+                from: self.node,
+                to,
+                gain: value,
+                frames: duration_frames,
+            },
+            AutomationParam::NativeEffect { device, param } => {
+                EngineCommand::AutomateNativeEffect {
+                    node: self.node,
+                    device,
+                    param,
+                    value,
+                    frames: duration_frames,
+                }
+            }
             AutomationParam::Plugin { insert, param } => EngineCommand::RampPluginParam {
                 node: self.node,
                 insert,
@@ -115,7 +285,7 @@ impl AutomationCurve {
 /// ramp events among them, so playback can start or wrap anywhere.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArrangementSchedule {
-    events: Vec<TimedCommand>,
+    events: Vec<TimedArrangementAction>,
     curves: Vec<AutomationCurve>,
     /// Sent at every chase before anything else (e.g. pitch-bend range RPN).
     setup: Vec<EngineCommand>,
@@ -160,7 +330,7 @@ fn rest_command(node: u32, key: u16) -> EngineCommand {
 fn order_key(command: &EngineCommand) -> u8 {
     match command {
         EngineCommand::NoteOff { .. } => 0,
-        EngineCommand::NoteOn { .. } => 2,
+        EngineCommand::NoteOn { .. } | EngineCommand::MidiFxNoteOn { .. } => 2,
         _ => 1,
     }
 }
@@ -168,25 +338,50 @@ fn order_key(command: &EngineCommand) -> u8 {
 impl ArrangementSchedule {
     /// `notes` are MIDI NoteOn/NoteOff events at project frames. Each curve
     /// adds one ramp per segment, starting at the segment's first point.
-    pub fn new(mut events: Vec<TimedCommand>, curves: Vec<AutomationCurve>) -> Self {
+    pub fn new(commands: Vec<TimedCommand>, curves: Vec<AutomationCurve>) -> Self {
+        let mut events: Vec<_> = commands
+            .into_iter()
+            .map(|(frame, command)| (frame, command.into()))
+            .collect();
         let curves: Vec<_> = curves
             .into_iter()
             .filter(|curve| !curve.points.is_empty())
             .collect();
         for curve in &curves {
-            for pair in curve.points.windows(2) {
-                let ((a, _), (b, vb)) = (pair[0], pair[1]);
-                if b > a {
-                    events.push((a, curve.ramp(vb, b - a)));
+            let exact = curve.uses_exact_segments();
+            for (index, pair) in curve.points.windows(2).enumerate() {
+                let ((a, va), (b, vb)) = (pair[0], pair[1]);
+                if b <= a {
+                    continue;
+                }
+                if curve.segment(index) == AutomationSegment::Hold {
+                    events.push((a, curve.set(va).into()));
+                    events.push((b, curve.set(vb).into()));
+                } else if exact {
+                    // A shaped lane uses the original phase for all its segments,
+                    // including adjacent linear ones. Entirely linear lanes retain
+                    // the original ramp for unchanged PCM on existing projects.
+                    let span = curve
+                        .span(index, a)
+                        .expect("non-hold segment with positive length");
+                    events.push((a, curve.curve_command(span)));
+                    events.push((b, curve.set(vb).into()));
+                } else {
+                    events.push((a, curve.ramp(vb, b - a).into()));
                 }
             }
         }
         // NoteOff before mixer changes before NoteOn on a shared frame avoids
         // stuck or retriggered notes. The sort is stable for everything else.
-        events.sort_by_key(|(frame, command)| (*frame, order_key(command)));
+        events.sort_by_key(|(frame, action)| {
+            (
+                *frame,
+                action.engine_command().as_ref().map_or(1, order_key),
+            )
+        });
         let mut keys: Vec<(u32, u16)> = events
             .iter()
-            .filter_map(|(_, command)| controller_key(command))
+            .filter_map(|(_, action)| controller_key(&action.engine_command()?))
             .collect();
         keys.sort_unstable();
         keys.dedup();
@@ -214,11 +409,12 @@ impl ArrangementSchedule {
     pub fn controllers_at(&self, frame: u64) -> Vec<EngineCommand> {
         let mut state: Vec<((u32, u16), EngineCommand)> = self.controllers.clone();
         let end = self.events.partition_point(|(at, _)| *at < frame);
-        for (_, command) in &self.events[..end] {
-            if let Some(key) = controller_key(command)
+        for (_, action) in &self.events[..end] {
+            if let Some(command) = action.engine_command()
+                && let Some(key) = controller_key(&command)
                 && let Ok(index) = state.binary_search_by_key(&key, |(k, _)| *k)
             {
-                state[index].1 = *command;
+                state[index].1 = command;
             }
         }
         state.into_iter().map(|(_, command)| command).collect()
@@ -238,7 +434,7 @@ impl ArrangementSchedule {
         &self.curves
     }
 
-    pub fn events(&self) -> &[TimedCommand] {
+    pub fn events(&self) -> &[TimedArrangementAction] {
         &self.events
     }
 
@@ -248,16 +444,36 @@ impl ArrangementSchedule {
 
     /// Notes sounding at `frame`: started before it and not yet released.
     pub fn active_notes_at(&self, frame: u64) -> Vec<(u32, u8, u8)> {
-        let mut active = std::collections::BTreeMap::new();
-        let end = self.events.partition_point(|(at, _)| *at < frame);
-        for &(_, command) in &self.events[..end] {
-            match command {
+        self.active_note_commands_at(frame)
+            .into_iter()
+            .filter_map(|command| match command {
                 EngineCommand::NoteOn {
                     node,
                     note,
                     velocity,
-                } => {
-                    active.insert((node, note), velocity);
+                }
+                | EngineCommand::MidiFxNoteOn {
+                    node,
+                    note,
+                    velocity,
+                    ..
+                } => Some((node, note, velocity)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn active_note_commands_at(&self, frame: u64) -> Vec<EngineCommand> {
+        let mut active = std::collections::BTreeMap::new();
+        let end = self.events.partition_point(|(at, _)| *at < frame);
+        for &(_, action) in &self.events[..end] {
+            let Some(command) = action.engine_command() else {
+                continue;
+            };
+            match command {
+                EngineCommand::NoteOn { node, note, .. }
+                | EngineCommand::MidiFxNoteOn { node, note, .. } => {
+                    active.insert((node, note), command);
                 }
                 EngineCommand::NoteOff { node, note } => {
                     active.remove(&(node, note));
@@ -265,34 +481,32 @@ impl ArrangementSchedule {
                 _ => {}
             }
         }
-        active
-            .into_iter()
-            .map(|((node, note), velocity)| (node, note, velocity))
-            .collect()
+        active.into_values().collect()
     }
 
     /// Commands that put the mix into the state it has at `frame`: each
     /// automated parameter jumps to its value there and ramps on to its next
     /// point, then held notes restart.
-    pub fn chase_at(&self, frame: u64) -> Vec<EngineCommand> {
-        let mut out = self.setup.clone();
-        out.extend(self.controllers_at(frame));
+    pub fn chase_at(&self, frame: u64) -> Vec<ArrangementAction> {
+        let mut out: Vec<_> = self
+            .setup
+            .iter()
+            .copied()
+            .map(ArrangementAction::from)
+            .collect();
+        out.extend(
+            self.controllers_at(frame)
+                .into_iter()
+                .map(ArrangementAction::from),
+        );
         for curve in &self.curves {
-            let Some(value) = curve.value_at(frame) else {
-                continue;
-            };
-            out.push(curve.set(value));
-            if let Some((next, target)) = curve.next_point_after(frame) {
-                out.push(curve.ramp(target, next - frame));
-            }
+            curve.chase(frame, |command| out.push(command));
         }
-        for (node, note, velocity) in self.active_notes_at(frame) {
-            out.push(EngineCommand::NoteOn {
-                node,
-                note,
-                velocity,
-            });
-        }
+        out.extend(
+            self.active_note_commands_at(frame)
+                .into_iter()
+                .map(ArrangementAction::from),
+        );
         out
     }
 
@@ -310,7 +524,7 @@ pub struct ScheduleCursor {
     loop_range: Option<(u64, u64)>,
     lap: u64,
     next: usize,
-    staged: VecDeque<TimedCommand>,
+    staged: VecDeque<TimedArrangementAction>,
     exhausted: bool,
 }
 
@@ -356,7 +570,7 @@ impl ScheduleCursor {
     }
 
     /// Next command without consuming it.
-    pub fn peek(&mut self, schedule: &ArrangementSchedule) -> Option<TimedCommand> {
+    pub fn peek(&mut self, schedule: &ArrangementSchedule) -> Option<TimedArrangementAction> {
         if let Some(&item) = self.staged.front() {
             return Some(item);
         }
@@ -377,7 +591,7 @@ impl ScheduleCursor {
         let boundary = self.unwrapped(end);
         for (node, note, _) in schedule.active_notes_at(end) {
             self.staged
-                .push_back((boundary, EngineCommand::NoteOff { node, note }));
+                .push_back((boundary, EngineCommand::NoteOff { node, note }.into()));
         }
         let chase = schedule.chase_at(start);
         let repeats = chase.len() > schedule.setup.len() || schedule.has_events_in(start, end);
@@ -407,7 +621,7 @@ impl ScheduleCursor {
         &mut self,
         schedule: &ArrangementSchedule,
         horizon: u64,
-        mut push: impl FnMut(u64, EngineCommand) -> bool,
+        mut push: impl FnMut(u64, ArrangementAction) -> bool,
     ) -> usize {
         let mut sent = 0;
         while let Some((frame, command)) = self.peek(schedule) {
@@ -455,7 +669,7 @@ mod tests {
     ) -> Vec<TimedCommand> {
         let mut out = Vec::new();
         cursor.drain_until(schedule, horizon, |frame, command| {
-            out.push((frame, command));
+            out.push((frame, command.engine_command().unwrap()));
             true
         });
         out
@@ -550,6 +764,7 @@ mod tests {
     #[test]
     fn automation_ramps_per_segment_and_chases_mid_segment() {
         let curve = AutomationCurve {
+            segments: Vec::new(),
             node: 7,
             param: AutomationParam::Gain,
             points: vec![(1000, 0.0), (2000, 1.0), (3000, 0.5)],
@@ -585,8 +800,41 @@ mod tests {
     }
 
     #[test]
+    fn hold_segments_jump_and_adjacent_linear_chases_keep_their_phase() {
+        let curve = AutomationCurve {
+            node: 7,
+            param: AutomationParam::Gain,
+            points: vec![(0, 0.0), (8, 1.0), (12, 0.0)],
+            segments: vec![AutomationSegment::Hold],
+        };
+        assert_eq!(curve.value_at(7), Some(0.0));
+        assert_eq!(curve.value_at(8), Some(1.0));
+        let schedule = ArrangementSchedule::new(Vec::new(), vec![curve]);
+        assert_eq!(
+            schedule.chase_at(7),
+            vec![EngineCommand::SetGain { node: 7, gain: 0.0 }.into()]
+        );
+        let chase = schedule.chase_at(9);
+        assert_eq!(
+            chase[0],
+            EngineCommand::SetGain {
+                node: 7,
+                gain: 0.75
+            }
+            .into()
+        );
+        let ArrangementAction::Curve { span, .. } = chase[1] else {
+            panic!("expected a phased span")
+        };
+        assert_eq!(span.value_at(0), 0.75);
+        assert_eq!(span.value_at(1), 0.5);
+        assert_eq!(span.value_at(3), 0.0);
+    }
+
+    #[test]
     fn automation_is_restored_at_every_loop_start() {
         let curve = AutomationCurve {
+            segments: Vec::new(),
             node: 3,
             param: AutomationParam::Pan,
             points: vec![(0, -1.0), (1000, 1.0)],
@@ -623,7 +871,11 @@ mod tests {
             vec![(100, on(60)), (100, bend(1, 12_000)), (100, off(59))],
             Vec::new(),
         );
-        let got: Vec<_> = schedule.events().iter().map(|(_, c)| *c).collect();
+        let got: Vec<_> = schedule
+            .events()
+            .iter()
+            .filter_map(|(_, action)| action.engine_command())
+            .collect();
         assert_eq!(got, vec![off(59), bend(1, 12_000), on(60)]);
     }
 
@@ -685,7 +937,7 @@ mod tests {
         };
         let schedule = ArrangementSchedule::new(vec![(10, on(1)), (20, off(1))], Vec::new())
             .with_setup(vec![rpn]);
-        assert_eq!(schedule.chase_at(0)[0], rpn);
+        assert_eq!(schedule.chase_at(0)[0], rpn.into());
         // A loop with no events stops after one lap boundary (setup resent once).
         let mut cursor = ScheduleCursor::new(&schedule, 0, Some((100, 200)));
         assert_eq!(collect(&mut cursor, &schedule, u64::MAX).len(), 4);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! CPAL native Linux audio layer: PulseAudio, JACK via PipeWire, and ALSA.
+//! CPAL native Linux audio layer: PulseAudio, JACK, and ALSA.
 //! Default preference is PulseAudio on hosts where it owns physical playback.
 //!
 //! The render callback does not allocate, lock, log, call D-Bus, or touch files.
@@ -26,6 +26,14 @@ use crate::{
     realtime::{self, PriorityStatus},
 };
 
+#[path = "driver_devices.rs"]
+mod devices;
+pub use devices::{
+    DeviceChoice, JACK_CONTROL_ARG, JackGraph, JackRoute, alsa_input_channels, direct_input_device,
+    direct_input_devices, opened_device_matches, run_jack_control, set_jack_control_executable,
+};
+use devices::{alsa_channel_limit, device_key, devices_for_direction};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Jack,
@@ -37,6 +45,8 @@ pub enum Backend {
 pub struct DriverConfig {
     pub backend_preference: Backend,
     pub device_name_contains: Option<String>,
+    /// An exact output selection disallows backend or device substitution.
+    pub device_id: Option<cpal::DeviceId>,
     pub sample_rate: u32,
     /// JACK's quantum is server-controlled and cannot be overridden by CPAL.
     pub buffer_frames: u32,
@@ -49,6 +59,7 @@ impl Default for DriverConfig {
         Self {
             backend_preference: Backend::Alsa,
             device_name_contains: None,
+            device_id: None,
             sample_rate: 48_000,
             buffer_frames: 128,
             promote_realtime: true,
@@ -60,10 +71,17 @@ impl Default for DriverConfig {
 pub struct DriverInfo {
     pub backend: String,
     pub device: String,
+    /// Identifier reported by the backend, which may represent a default route.
+    pub device_id: String,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Width of the verified physical route, or zero for an ambiguous alias.
+    pub physical_output_channels: u16,
     /// None = server/driver selects quantum.
     pub requested_fixed_buffer_frames: Option<u32>,
+    /// JACK's quantum reported by the selected server before callbacks start.
+    pub jack_buffer_frames_at_open: Option<u32>,
+    pub jack_route: Option<JackRoute>,
     pub rt_scheduling: PriorityStatus,
     /// Real-time worker threads rendering alongside the callback (0 = one core).
     pub render_workers: usize,
@@ -145,6 +163,11 @@ impl StartupTiming {
 
 impl AudioDriver {
     pub fn start(graph: AudioGraph, desired: &DriverConfig) -> Result<Self, DriverError> {
+        if graph.has_blocking_media() {
+            return Err(DriverError::InvalidConfig(
+                "blocking media requires the offline renderer".into(),
+            ));
+        }
         let opened_ns = crate::health::monotonic_ns();
         if ![44_100, 48_000, 88_200, 96_000].contains(&desired.sample_rate) {
             return Err(DriverError::InvalidConfig(
@@ -169,13 +192,23 @@ impl AudioDriver {
             Backend::Alsa => [Backend::Alsa, Backend::PulseAudio, Backend::Jack],
             Backend::PulseAudio => [Backend::PulseAudio, Backend::Alsa, Backend::Jack],
         };
+        let minimum_channels = graph.required_output_channels();
+        let jack_graph = (desired.backend_preference == Backend::Jack)
+            .then(JackGraph::open)
+            .flatten();
+        let jack_ports = jack_graph
+            .as_ref()
+            .and_then(|graph| graph.system_ports(false));
         let mut selected = None;
         let mut last_error = String::new();
         for backend in order {
-            match select_device(backend, desired) {
+            match select_device(backend, desired, minimum_channels, jack_ports.as_deref()) {
                 Ok(value) => {
                     selected = Some(value);
                     break;
+                }
+                Err(error) if desired.device_id.is_some() || minimum_channels > 1 => {
+                    return Err(error);
                 }
                 Err(error) => last_error = error.to_string(),
             }
@@ -183,6 +216,14 @@ impl AudioDriver {
         let (device, stream_config, mut info) = selected.ok_or_else(|| {
             DriverError::NoDevice(format!("no supported audio output: {last_error}"))
         })?;
+        let opened_id = device.id().ok();
+        let jack_before = if info.backend == "Jack" {
+            jack_graph
+                .or_else(JackGraph::open)
+                .map(|graph| graph.stream_clients(false))
+        } else {
+            None
+        };
         let channels = usize::from(info.channels);
         let (controller, mut processor) = create_engine(graph);
         // Multi-core rendering only with real-time workers (see `parallel`).
@@ -238,17 +279,47 @@ impl AudioDriver {
                 // Runs on a backend thread, never the render callback. The
                 // UI reads the counters and shows the message.
                 move |err| {
-                    error_telemetry
-                        .health
-                        .record_stream_error(crate::health::is_device_lost(&err));
+                    error_telemetry.health.record_cpal_error(&err);
                     eprintln!("Audio stream error: {err}");
                 },
                 None,
             )
-            .map_err(|error| DriverError::Cpal(format!("build stream: {error}")))?;
-        stream
-            .play()
-            .map_err(|error| DriverError::Cpal(format!("play stream: {error}")))?;
+            .map_err(|error| {
+                DriverError::Cpal(format!(
+                    "Open {} output {} at {} Hz: {error}",
+                    info.backend, info.device_id, info.sample_rate
+                ))
+            })?;
+        stream.play().map_err(|error| {
+            DriverError::Cpal(format!(
+                "Start {} output {}: {error}",
+                info.backend, info.device_id
+            ))
+        })?;
+        if let Some(expected) = &desired.device_id
+            && !opened_id
+                .as_ref()
+                .is_some_and(|raw| opened_device_matches(raw, expected))
+        {
+            return Err(DriverError::NoDevice(format!(
+                "The selected output changed while opening {expected}"
+            )));
+        }
+        info.jack_route = jack_before
+            .as_ref()
+            .and_then(|before| JackRoute::opened(before, false, channels));
+        if info.backend == "Jack"
+            && let Some(expected) = &jack_ports
+            && !expected.is_empty()
+            && !info
+                .jack_route
+                .as_ref()
+                .is_some_and(|route| route.matches_system_ports(&expected[..channels]))
+        {
+            return Err(DriverError::NoDevice(
+                "The JACK playback ports changed or did not match their channel numbers".into(),
+            ));
+        }
         // Control-thread operation only. Never performs D-Bus or priority syscalls
         // from the real-time audio callback.
         let mut tid = 0;
@@ -303,7 +374,9 @@ impl AudioDriver {
     /// sample rate differs or two swaps are already in flight; the caller should
     /// then open a fresh driver. See `Controller::replace_graph`.
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
-        if graph.sample_rate() != self.info.sample_rate {
+        if graph.sample_rate() != self.info.sample_rate
+            || graph.required_output_channels() > usize::from(self.info.channels)
+        {
             return Err(Box::new(graph));
         }
         self.controller.replace_graph(graph)
@@ -316,7 +389,9 @@ impl AudioDriver {
         graph: AudioGraph,
         revision: u64,
     ) -> Result<(), Box<AudioGraph>> {
-        if graph.sample_rate() != self.info.sample_rate {
+        if graph.sample_rate() != self.info.sample_rate
+            || graph.required_output_channels() > usize::from(self.info.channels)
+        {
             return Err(Box::new(graph));
         }
         self.controller.replace_graph_live(graph, revision)
@@ -325,15 +400,27 @@ impl AudioDriver {
     pub fn stop(self) {}
 }
 
+/// Read the JACK server's rate without starting a server.
+pub fn jack_sample_rate() -> Option<u32> {
+    if devices::has_jack_control() {
+        return Some(JackGraph::open()?.sample_rate);
+    }
+    let host = cpal::host_from_id(cpal::HostId::Jack).ok()?;
+    Some(
+        host.default_output_device()?
+            .default_output_config()
+            .ok()?
+            .sample_rate(),
+    )
+}
+
 fn select_device(
     backend: Backend,
     desired: &DriverConfig,
+    minimum_channels: usize,
+    jack_ports: Option<&[String]>,
 ) -> Result<(Device, StreamConfig, DriverInfo), DriverError> {
-    let host_id = match backend {
-        Backend::Jack => cpal::HostId::Jack,
-        Backend::Alsa => cpal::HostId::Alsa,
-        Backend::PulseAudio => cpal::HostId::PulseAudio,
-    };
+    let host_id = host_id(backend);
     if !cpal::available_hosts().contains(&host_id) {
         return Err(DriverError::NoDevice(format!(
             "{backend:?} backend is not available"
@@ -341,15 +428,33 @@ fn select_device(
     }
     let host = cpal::host_from_id(host_id)
         .map_err(|e| DriverError::NoDevice(format!("{backend:?}: {e}")))?;
-    let mut devices = Vec::new();
-    // Default output first; then any others.
-    if let Some(default) = host.default_output_device() {
-        devices.push(default);
-    }
-    devices.extend(
-        host.output_devices()
-            .map_err(|e| DriverError::Cpal(format!("enumerate devices: {e}")))?,
-    );
+    let devices = if let Some(wanted) = &desired.device_id {
+        if wanted.host() != host_id {
+            return Err(DriverError::NoDevice(format!(
+                "The selected output {wanted} belongs to another driver"
+            )));
+        }
+        let device = match (host_id, wanted.id()) {
+            (cpal::HostId::Alsa, "default") | (cpal::HostId::Jack, "output") => {
+                host.default_output_device()
+            }
+            (cpal::HostId::Jack, _) => None,
+            _ => devices_for_direction(&host, false)
+                .into_iter()
+                .find_map(|(choice, device)| (choice.id == *wanted).then_some(device)),
+        };
+        vec![device.ok_or_else(|| DriverError::NoDevice(format!("The selected audio output {wanted} is unavailable. Reconnect it or choose another output in Settings.")))?]
+    } else {
+        // Default output first; then any others for an unpinned route.
+        let mut devices: Vec<_> = host.default_output_device().into_iter().collect();
+        if backend != Backend::Jack {
+            devices.extend(
+                host.output_devices()
+                    .map_err(|e| DriverError::Cpal(format!("enumerate devices: {e}")))?,
+            );
+        }
+        devices
+    };
 
     let mut last_error = format!(
         "{backend:?}: no matching f32 output at {} Hz",
@@ -376,12 +481,40 @@ fn select_device(
                     && config.max_sample_rate() >= desired.sample_rate
             })
             .collect::<Vec<_>>();
-        // Prefer stereo. Multi-channel works too (channels > 2 are rendered silent).
-        compatible.sort_by_key(|config| {
-            let count = config.channels();
-            if count == 2 { 0 } else { 1 + count.abs_diff(2) }
+        let offered = compatible
+            .iter()
+            .map(|config| usize::from(config.channels()))
+            .max()
+            .unwrap_or(0);
+        let selected_id = device.id().ok().and_then(|id| device_key(&id));
+        let physical_limit = match backend {
+            Backend::Jack => jack_ports
+                .filter(|ports| !ports.is_empty())
+                .map(<[String]>::len),
+            Backend::Alsa => selected_id
+                .as_ref()
+                .filter(|id| id.id() != "default")
+                .and_then(|id| alsa_channel_limit(&host, id, false, desired.sample_rate, offered)),
+            Backend::PulseAudio => None,
+        };
+        let width_limit = physical_limit.unwrap_or(offered);
+
+        compatible.retain(|config| {
+            let count = usize::from(config.channels());
+            count >= minimum_channels
+                && count <= width_limit
+                && (physical_limit.is_some() || minimum_channels == 1)
         });
+        if physical_limit.is_some_and(|width| width > 2) {
+            compatible.sort_by_key(|config| std::cmp::Reverse(config.channels()));
+        } else {
+            compatible.sort_by_key(|config| config.channels().abs_diff(2));
+        }
         let Some(selected) = compatible.into_iter().next() else {
+            last_error = format!(
+                "{backend:?}/{name}: cannot open at least {minimum_channels} output channels at {} Hz",
+                desired.sample_rate
+            );
             continue;
         };
         let fixed = match (backend, selected.buffer_size()) {
@@ -407,12 +540,26 @@ fn select_device(
         if let Some(frames) = fixed {
             config.buffer_size = cpal::BufferSize::Fixed(frames);
         }
+        let jack_buffer_frames_at_open = match (backend, selected.buffer_size()) {
+            (Backend::Jack, SupportedBufferSize::Range { min, max }) if min == max && *min > 0 => {
+                Some(*min)
+            }
+            _ => None,
+        };
         let info = DriverInfo {
             backend: format!("{backend:?}"),
             device: name,
+            device_id: selected_id.map(|id| id.to_string()).unwrap_or_default(),
             sample_rate: config.sample_rate,
             channels: config.channels,
+            physical_output_channels: if physical_limit.is_some() {
+                config.channels
+            } else {
+                0
+            },
             requested_fixed_buffer_frames: fixed,
+            jack_buffer_frames_at_open,
+            jack_route: None,
             rt_scheduling: PriorityStatus::Unavailable,
             render_workers: 0,
         };
@@ -421,14 +568,28 @@ fn select_device(
     Err(DriverError::UnsupportedConfig(last_error))
 }
 
+fn host_id(backend: Backend) -> cpal::HostId {
+    match backend {
+        Backend::Jack => cpal::HostId::Jack,
+        Backend::Alsa => cpal::HostId::Alsa,
+        Backend::PulseAudio => cpal::HostId::PulseAudio,
+    }
+}
+
+pub fn output_devices(backend: Backend) -> Vec<DeviceChoice> {
+    let Ok(host) = cpal::host_from_id(host_id(backend)) else {
+        return Vec::new();
+    };
+    devices_for_direction(&host, false)
+        .into_iter()
+        .map(|(choice, _)| choice)
+        .collect()
+}
+
 pub fn enumerate_device_names() -> Vec<(String, String)> {
     let mut outputs = Vec::new();
     for backend in [Backend::Jack, Backend::PulseAudio, Backend::Alsa] {
-        let host_id = match backend {
-            Backend::Jack => cpal::HostId::Jack,
-            Backend::Alsa => cpal::HostId::Alsa,
-            Backend::PulseAudio => cpal::HostId::PulseAudio,
-        };
+        let host_id = host_id(backend);
         if let Ok(host) = cpal::host_from_id(host_id)
             && let Ok(devices) = host.output_devices()
         {
@@ -446,6 +607,44 @@ mod tests {
 
     #[global_allocator]
     static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+    #[test]
+    #[ignore = "requires an isolated ALSA config with stable_092 and null default PCMs"]
+    fn private_alsa_explicit_output_opens_by_id_and_never_uses_the_default_on_loss() {
+        let config_path = std::env::var("ALSA_CONFIG_PATH").expect("isolated ALSA config required");
+        assert!(config_path.contains("rusty-092-alsa"));
+        let graph = || {
+            let mut builder = crate::graph::GraphBuilder::new(48_000);
+            builder.add_node(crate::graph::NodeSpec::master(1));
+            builder.build().unwrap()
+        };
+        let id = cpal::DeviceId::new(cpal::HostId::Alsa, "stable_092");
+        let config = DriverConfig {
+            device_id: Some(id.clone()),
+            // The null PCM accepts a 1024-frame period for this format.
+            buffer_frames: 1024,
+            promote_realtime: false,
+            ..DriverConfig::default()
+        };
+        let driver = AudioDriver::start(graph(), &config).expect("named virtual PCM must open");
+        assert_eq!(driver.info().device_id, id.to_string());
+        drop(driver);
+        let stale = DriverConfig {
+            device_id: Some(cpal::DeviceId::new(cpal::HostId::Alsa, "removed_092")),
+            ..config
+        };
+        let error = AudioDriver::start(graph(), &stale)
+            .err()
+            .expect("missing explicit output must fail");
+        assert!(error.to_string().contains("removed_092"));
+        let reopened = DriverConfig {
+            device_id: Some(id.clone()),
+            ..stale
+        };
+        let driver =
+            AudioDriver::start(graph(), &reopened).expect("available PCM must still reopen");
+        assert_eq!(driver.info().device_id, id.to_string());
+    }
 
     #[test]
     fn startup_timing_is_pending_then_retains_first_callback() {

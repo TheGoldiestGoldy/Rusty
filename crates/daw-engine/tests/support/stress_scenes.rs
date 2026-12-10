@@ -416,6 +416,7 @@ pub fn beat_schedule(tracks: u32, automation_lanes: u32) -> ArrangementSchedule 
             let track = lane % tracks;
             let pan = lane >= tracks;
             AutomationCurve {
+                segments: Vec::new(),
                 node: node_id(track),
                 param: if pan {
                     AutomationParam::Pan

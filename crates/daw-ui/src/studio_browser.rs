@@ -2,6 +2,17 @@
 // Original Slate Studio asset browser. No third-party plugin code is loaded here.
 // Search vendor subdirectories but treat a bundle as a single entry. Never descend
 // into symlinked directories. An explicitly linked bundle can still be selected.
+const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 8] = [
+    (BrowserSection::Factory, "Factory", "Show the factory sound library in the list below."),
+    (BrowserSection::Instruments, "Instr", "Show Instruments in the list below."),
+    (BrowserSection::Effects, "FX", "Show Effects in the list below."),
+    (BrowserSection::MidiFx, "MIDI", "Show MIDI effects in the list below."),
+    (BrowserSection::Plugins, "Plug", "Show Plugins in the list below."),
+    (BrowserSection::Samples, "Samples", "Show Samples in the list below."),
+    (BrowserSection::Places, "Places", "Show Places in the list below."),
+    (BrowserSection::All, "All", "Show All content in the list below."),
+];
+
 fn discover_plugin_bundles(root: &Path, extension: &str, found: &mut Vec<PathBuf>) {
     let mut pending = vec![(root.to_owned(), 0)];
     let mut directories = 0;
@@ -141,27 +152,19 @@ impl Studio {
                     self.factory.library.as_ref().map(|l| l.asset_count()),
                     None,
                     Some(BUILTIN_EFFECTS.len()),
+                    Some(MIDI_FX_DEVICES.len()),
                     Some(self.plugin_paths.len()),
                     Some(self.sample_paths.len()),
                     Some(self.sample_roots.len()),
                     None,
                 ];
-                let sections = [
-                    (BrowserSection::Factory, "Factory", "the factory sound library"),
-                    (BrowserSection::Instruments, "Instr", "Instruments"),
-                    (BrowserSection::Effects, "FX", "Effects"),
-                    (BrowserSection::Plugins, "Plug", "Plugins"),
-                    (BrowserSection::Samples, "Samples", "Samples"),
-                    (BrowserSection::Places, "Places", "Places"),
-                    (BrowserSection::All, "All", "All content"),
-                ];
-                // Seven category tiles on a 4 x 2 grid.
+                // Eight category tiles on a 4 x 2 grid.
                 let gap = 4.0;
                 let tile_w = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
-                for row in sections.chunks(4).zip(counts.chunks(4)) {
+                for row in BROWSER_SECTIONS.chunks(4).zip(counts.chunks(4)) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        for ((value, short, title), count) in row.0.iter().zip(row.1) {
+                        for ((value, short, help), count) in row.0.iter().zip(row.1) {
                             let selected = self.browser_section == *value;
                             let (rect, response) = ui.allocate_exact_size(Vec2::new(tile_w, 44.0), Sense::click());
                             let painter = ui.painter_at(rect.expand(1.0));
@@ -186,7 +189,7 @@ impl Studio {
                             let count_text = count.map_or_else(|| "··".to_string(), |count| format!("{count:02}"));
                             painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), egui::Align2::LEFT_BOTTOM,
                                 count_text, eg_mono(9.5), if selected { EG_EMBER } else { EG_SMOKE });
-                            if response.help("CATEGORY", format!("Show {title} in the list below.")).clicked() {
+                            if response.help("CATEGORY", *help).clicked() {
                                 self.browser_section = *value;
                             }
                         }
@@ -213,6 +216,7 @@ impl Studio {
                 let show_instruments = matches!(section,
                     BrowserSection::All | BrowserSection::Instruments);
                 let show_fx = matches!(section, BrowserSection::All | BrowserSection::Effects);
+                let show_midi_fx = matches!(section, BrowserSection::All | BrowserSection::MidiFx);
                 let show_plugins = matches!(section, BrowserSection::All | BrowserSection::Plugins);
                 let show_samples = matches!(section, BrowserSection::All | BrowserSection::Samples);
                 let show_places = matches!(section, BrowserSection::All | BrowserSection::Places);
@@ -279,6 +283,24 @@ impl Studio {
                                     .help(kind.label(), format!("{} Select it, then drag it onto a track, the FX chain or a mixer strip.", effect_description(kind)))
                                     .on_disabled_hover_text("Finish the active take to add effects.");
                                 row.dnd_set_drag_payload(LibraryItem::Effect(kind));
+                                if row.clicked() {
+                                    selected_row = Some(id);
+                                }
+                            }
+                            ui.add_space(10.0);
+                        }
+                        if show_midi_fx {
+                            let matching = MIDI_FX_DEVICES.into_iter()
+                                .filter(|kind| kind.label().to_lowercase().contains(&query));
+                            eg_group_row(ui, "MIDI FX", Some(matching.clone().count()));
+                            for kind in matching {
+                                let id = format!("midi-fx:{}", kind.label());
+                                let is_selected = self.library_selected.as_deref() == Some(id.as_str());
+                                let idle = self.recorder.is_none() && self.midi_take.is_none();
+                                let row = eg_list_row(ui, EgGlyph::Circle, kind.label(), "DRAG", is_selected, idle)
+                                    .help(kind.label(), "MIDI processor. Drag it before a MIDI instrument.")
+                                    .on_disabled_hover_text("Finish the active take to add MIDI effects.");
+                                row.dnd_set_drag_payload(LibraryItem::MidiEffect(kind));
                                 if row.clicked() {
                                     selected_row = Some(id);
                                 }
@@ -544,5 +566,44 @@ mod browser_geometry_tests {
         assert_eq!(studio.library_selected.as_deref(), Some("fx:EQ3"));
         assert_eq!(studio.project, before, "selection never edits the project");
         assert_eq!(studio.history.can_undo(), undo_before, "selection is not an undo step");
+    }
+
+    /// Brief 170: the eighth Library tile and its seven devices must be
+    /// reachable. The merged candidate rendered only seven tiles, so no MIDI
+    /// effect could be dragged onto a track.
+    #[test]
+    fn library_exposes_the_midi_fx_category_and_all_seven_devices() {
+        assert_eq!(BROWSER_SECTIONS.len(), 8, "eight Library category tiles");
+        assert!(
+            matches!(BROWSER_SECTIONS[3].0, BrowserSection::MidiFx),
+            "MIDI effects sit beside the other device categories"
+        );
+        assert_eq!(BROWSER_SECTIONS[3].1, "MIDI");
+        assert_eq!(MIDI_FX_DEVICES.len(), 7);
+
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.browser_ready = true;
+        studio.browser_section = BrowserSection::MidiFx;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| studio.studio_browser(ctx),
+        );
+        let labels: Vec<String> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            // Group headings are letter-spaced with thin spaces.
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().replace('\u{2009}', "")),
+            _ => None,
+        }).collect();
+        assert!(labels.iter().any(|text| text == "MIDI FX"), "{labels:?}");
+        for kind in MIDI_FX_DEVICES {
+            assert!(
+                labels.iter().any(|text| text == kind.label()),
+                "{} missing from the MIDI FX list: {labels:?}",
+                kind.label()
+            );
+        }
     }
 }

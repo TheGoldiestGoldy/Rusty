@@ -6,12 +6,222 @@
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
     DrumRackInstrument, DrumRackParams, DrumRackShared, EngineCommand, GraphBuilder, Instrument,
-    LaneClip, Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, NodeSpec, SamplerInstrument,
-    SamplerParams, SamplerShared, ScheduledCommand, Source, StereoFrame, create_engine,
+    LaneClip, Lnf1Instrument, Lnf1ParamId, Lnf1ParamStore, Lnf1Params, MidiFxChain,
+    MidiFxEventBuffer, NodeSpec, SamplerInstrument, SamplerParams, SamplerShared, ScheduledCommand,
+    Source, StereoFrame, create_engine,
 };
 
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
+
+#[test]
+fn a_mapped_click_crosses_a_ramp_and_meter_change_without_allocating() {
+    use daw_core::{MusicalTime, PPQ, Tempo, TempoMap, TimeSignature};
+    let mut map = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+    map.insert(
+        MusicalTime::from_ticks(4 * PPQ),
+        Tempo::from_bpm(140.0).unwrap(),
+    )
+    .unwrap();
+    map.set_ramp(MusicalTime::ZERO, true);
+    let mut builder = GraphBuilder::new(48_000);
+    let click = builder.project_timeline(
+        &map,
+        TimeSignature::default(),
+        &[(1, TimeSignature::new(7, 8).unwrap())],
+    );
+    builder
+        .add_node(NodeSpec::audio(1, click))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    let frame = map
+        .sample_frame_at(MusicalTime::from_ticks(4 * PPQ), 48_000)
+        .unwrap();
+    control.seek_arrangement(frame - 73, 1).unwrap();
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0; 256];
+    let mut peak = 0.0_f32;
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut block, 2);
+            peak = block
+                .iter()
+                .fold(peak, |peak, sample| peak.max(sample.abs()));
+        }
+    });
+    assert!(peak > 0.12);
+}
+
+#[test]
+fn physical_pairs_are_isolated_and_live_edits_allocate_nothing() {
+    let graph = |direct_pair: Option<usize>, master_pair| {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut tone = |id, left, right| {
+            builder.add_node(NodeSpec::audio(
+                id,
+                Source::Samples {
+                    frames: vec![StereoFrame { left, right }; 512].into(),
+                    start_frame: 0,
+                },
+            ));
+        };
+        tone(1, 0.125, -0.25);
+        tone(2, 0.375, -0.5);
+        builder.add_node(NodeSpec::master(3));
+        builder.route(1, 3, 1.0);
+        builder.set_master_output_pair(master_pair);
+        if let Some(pair) = direct_pair {
+            builder.add_node(NodeSpec::returns(4));
+            builder.route(2, 4, 1.0);
+            builder.add_hardware_output(pair, 4);
+        }
+        builder.build().unwrap()
+    };
+    let physical = graph(Some(1), 0);
+    assert_eq!(physical.required_output_channels(), 4);
+    let (mut control, mut render) = create_engine(physical);
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0; 5 * 65];
+    assert_no_alloc(|| render.process_interleaved(&mut block, 5));
+    for frame in block.chunks_exact(5) {
+        assert_eq!(frame, [0.125, -0.25, 0.375, -0.5, 0.0]);
+    }
+    let mut single = [1.0; 5];
+    assert_no_alloc(|| render.process_interleaved(&mut single, 5));
+    assert_eq!(single, [0.125, -0.25, 0.375, -0.5, 0.0]);
+
+    assert!(control.replace_graph_live(graph(Some(1), 1), 1).is_err());
+    assert!(control.replace_graph_live(graph(None, 0), 2).is_ok());
+    let mut fade = [0.0; 5 * 257];
+    assert_no_alloc(|| render.process_interleaved(&mut fade, 5));
+    assert_eq!(fade[..5], [0.125, -0.25, 0.375, -0.5, 0.0]);
+    assert_eq!(fade[fade.len() - 5..], [0.125, -0.25, 0.0, 0.0, 0.0]);
+    assert!(fade.chunks_exact(5).all(|frame| frame[4] == 0.0));
+}
+
+#[cfg(feature = "native-pipewire")]
+#[test]
+fn provisional_pipewire_duplex_adapter_is_allocation_free() {
+    use daw_engine::driver_pipewire::{DuplexProcessor, MAX_DUPLEX_FRAMES};
+
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut processor, mut controller, capture, timing) =
+        DuplexProcessor::new(builder.build().unwrap(), 1_000);
+    controller.immediate(EngineCommand::Play).unwrap();
+    let input_left = [0.125; 128];
+    let input_right = [-0.375; 128];
+    let mut output_left = [0.0; 128];
+    let mut output_right = [0.0; 128];
+    let mut oversized_left = [1.0; MAX_DUPLEX_FRAMES + 1];
+    let mut oversized_right = [1.0; MAX_DUPLEX_FRAMES + 1];
+    let mut rendered_nonzero = false;
+    assert_no_alloc(|| {
+        for now in [1_010, 1_020] {
+            assert!(processor.process(
+                128,
+                [Some(&input_left), Some(&input_right)],
+                [Some(&mut output_left), Some(&mut output_right)],
+                now
+            ));
+            rendered_nonzero |= output_left.iter().any(|&sample| sample != 0.0);
+        }
+        assert!(!processor.process(
+            128,
+            [None, Some(&input_right)],
+            [Some(&mut output_left), Some(&mut output_right)],
+            1_030
+        ));
+        assert!(!processor.process(
+            MAX_DUPLEX_FRAMES + 1,
+            [Some(&oversized_left), Some(&oversized_right)],
+            [Some(&mut output_left), Some(&mut output_right)],
+            1_040
+        ));
+        assert!(!processor.process(
+            128,
+            [Some(&input_left), Some(&input_right)],
+            [Some(&mut oversized_left), Some(&mut oversized_right)],
+            1_050
+        ));
+        assert!(!processor.process(
+            128,
+            [Some(&input_left), Some(&input_right)],
+            [Some(&mut output_left), None],
+            1_060
+        ));
+    });
+    assert!(rendered_nonzero);
+    assert_eq!(timing.elapsed(), Some(std::time::Duration::from_nanos(10)));
+    assert_eq!(capture.next_index(), 256);
+    let mut cursor = 0;
+    let frame = capture.take(&mut cursor);
+    assert_eq!((frame.left, frame.right), (0.125, -0.375));
+    assert!(
+        oversized_left
+            .iter()
+            .chain(&oversized_right)
+            .all(|&x| x == 0.0)
+    );
+    assert!(output_left.iter().all(|&x| x == 0.0));
+}
+
+#[cfg(feature = "native-pipewire")]
+#[test]
+fn native_pipewire_buffer_path_is_allocation_free_with_aliases_and_invalid_buffers() {
+    use daw_engine::driver_pipewire::{MAX_DUPLEX_FRAMES, NativeBufferProcessor};
+    use std::ptr;
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut processor, mut controller, capture, timing) =
+        NativeBufferProcessor::new(builder.build().unwrap(), 1_000);
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut left = [0.125_f32; MAX_DUPLEX_FRAMES + 1];
+    let mut right = [-0.375_f32; MAX_DUPLEX_FRAMES + 1];
+    let mut output_left = [1.0_f32; MAX_DUPLEX_FRAMES + 1];
+    let mut output_right = [1.0_f32; MAX_DUPLEX_FRAMES + 1];
+    let lp = left.as_mut_ptr();
+    let rp = right.as_mut_ptr();
+    let ol = output_left.as_mut_ptr();
+    let or = output_right.as_mut_ptr();
+    assert_no_alloc(|| {
+        // SAFETY: all non-null pointers address the allocated arrays for the
+        // stated frame count. One case deliberately aliases input and output.
+        unsafe {
+            processor.process_buffers([lp, rp, lp, or], 128, true, 1_010);
+            processor.process_buffers([lp, rp, ol, or], 128, true, 1_020);
+            processor.process_buffers([ptr::null_mut(), rp, ol, or], 128, true, 1_030);
+            processor.process_buffers([lp, rp, ol, or], MAX_DUPLEX_FRAMES + 1, true, 1_040);
+            processor.process_buffers([lp, rp, ol, or], 128, false, 1_050);
+            processor.process_buffers([lp, rp, ol, ol], 128, true, 1_060);
+        }
+    });
+    assert_eq!(timing.elapsed(), Some(std::time::Duration::from_nanos(10)));
+    assert_eq!(capture.next_index(), 256);
+    let mut cursor = 0;
+    let frame = capture.take(&mut cursor);
+    assert_eq!((frame.left, frame.right), (0.125, -0.375));
+    assert!(output_left.iter().chain(&output_right).all(|&x| x == 0.0));
+}
 
 #[test]
 fn all_graph_render_and_automation_operations_are_allocation_free() {
@@ -28,13 +238,15 @@ fn all_graph_render_and_automation_operations_are_allocation_free() {
         .add_node(slow)
         .add_node(NodeSpec::midi(2))
         .add_node(NodeSpec::returns(3))
+        .add_node(NodeSpec::returns(4))
         .add_node(NodeSpec::master(99));
     builder
         .route(1, 3, 0.2)
         .route(1, 99, 0.8)
         .route(2, 3, 0.3)
         .route(2, 99, 0.8)
-        .route(3, 99, 0.5);
+        .route(3, 4, 0.5)
+        .route(4, 99, 1.0);
     let (mut controller, mut engine) = create_engine(builder.build().unwrap());
     controller.immediate(EngineCommand::Play).unwrap();
     controller
@@ -107,6 +319,425 @@ fn send_route_gain_sweeps_are_allocation_free() {
         }
     });
     assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
+fn sixty_four_send_lanes_chase_and_ramp_alongside_mixer_automation_without_allocations() {
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
+
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::master(100))
+        .add_node(NodeSpec::returns(99));
+    builder.route(99, 100, 1.0);
+    let mut curves = vec![AutomationCurve {
+        segments: Vec::new(),
+        node: 100,
+        param: AutomationParam::Gain,
+        points: vec![(0, 0.6), (512, 0.3)],
+    }];
+    for node in 1..=64 {
+        builder.add_node(NodeSpec::audio(
+            node,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        ));
+        builder.route(node, 99, 0.0);
+        curves.push(AutomationCurve {
+            segments: Vec::new(),
+            node,
+            param: AutomationParam::Send { to: 99 },
+            points: vec![(0, 0.0), (512, 0.01)],
+        });
+    }
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+        Vec::new(),
+        curves,
+    )));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 768,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(128, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 256];
+    assert_no_alloc(|| {
+        for _ in 0..15 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
+fn sixty_four_native_filter_lanes_chase_and_ramp_without_allocations() {
+    native_effect_lanes_without_allocations(false);
+}
+
+#[test]
+fn mixed_native_effect_lanes_chase_and_ramp_without_allocations() {
+    native_effect_lanes_without_allocations(true);
+}
+
+fn native_effect_lanes_without_allocations(mixed: bool) {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind, EffectParam};
+    use daw_engine::effects::EffectRack;
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
+
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::master(100));
+    let mut curves = vec![AutomationCurve {
+        segments: Vec::new(),
+        node: 100,
+        param: AutomationParam::Gain,
+        points: vec![(0, 0.6), (512, 0.3)],
+    }];
+    for node in 1..=64 {
+        let (kind, param) = match (mixed, node % 3) {
+            (true, 0) => (BuiltinEffectKind::Filter, EffectParam::Resonance),
+            (true, 1) => (BuiltinEffectKind::Bitcrusher, EffectParam::Wet),
+            _ => (BuiltinEffectKind::Filter, EffectParam::Cutoff),
+        };
+        let effect = BuiltinEffect::new(kind);
+        let mut source = NodeSpec::audio(
+            node,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        );
+        source.gain = 0.01;
+        source.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+        builder.add_node(source).route(node, 100, 1.0);
+        curves.push(AutomationCurve {
+            segments: Vec::new(),
+            node,
+            param: AutomationParam::NativeEffect {
+                device: effect.uid,
+                param: param as u16,
+            },
+            points: vec![(0, 1.0), (512, 0.25)],
+        });
+    }
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+        Vec::new(),
+        curves,
+    )));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 768,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(128, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 256];
+    assert_no_alloc(|| {
+        for _ in 0..15 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
+fn sixty_four_native_reverb_lanes_chase_and_ramp_without_allocations() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind, EffectParam};
+    use daw_engine::effects::EffectRack;
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
+
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::master(100));
+    let mut curves = vec![AutomationCurve {
+        segments: Vec::new(),
+        node: 100,
+        param: AutomationParam::Gain,
+        points: vec![(0, 0.6), (512, 0.3)],
+    }];
+    for node in 1..=64 {
+        let effect = BuiltinEffect::new(BuiltinEffectKind::VocalReverb);
+        let mut source = NodeSpec::audio(
+            node,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        );
+        source.gain = 0.01;
+        source.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+        builder.add_node(source).route(node, 100, 1.0);
+        curves.push(AutomationCurve {
+            segments: Vec::new(),
+            node,
+            param: AutomationParam::NativeEffect {
+                device: effect.uid,
+                param: EffectParam::Wet as u16,
+            },
+            points: vec![(0, 1.0), (512, 0.25)],
+        });
+    }
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+        Vec::new(),
+        curves,
+    )));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 768,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(128, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 256];
+    assert_no_alloc(|| {
+        for _ in 0..15 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
+fn sixty_four_mixed_native_effect_lanes_chase_and_ramp_without_allocations() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
+
+    let shapes = [
+        daw_core::AutomationSegment::Curve {
+            bend: 0.75.try_into().unwrap(),
+        },
+        daw_core::AutomationSegment::Hold,
+        daw_core::AutomationSegment::Linear,
+    ];
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::master(100));
+    let mut curves = vec![AutomationCurve {
+        segments: shapes.to_vec(),
+        node: 100,
+        param: AutomationParam::Gain,
+        points: vec![(0, 0.6), (512, 0.3)],
+    }];
+    for node in 1..=64 {
+        use BuiltinEffectKind::*;
+        let kinds = [
+            Eq3,
+            Eq8,
+            VocalReverb,
+            GuitarReverb,
+            Compressor,
+            Delay,
+            Filter,
+            Saturator,
+            Limiter,
+            Bitcrusher,
+        ];
+        let kind = kinds[((node - 1) as usize) % kinds.len()];
+        let effect = BuiltinEffect::new(kind);
+        let mut source = NodeSpec::audio(
+            node,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        );
+        source.gain = 0.01;
+        source.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+        builder.add_node(source).route(node, 100, 1.0);
+        curves.push(AutomationCurve {
+            segments: shapes.to_vec(),
+            node,
+            param: AutomationParam::NativeEffect {
+                device: effect.uid,
+                param: daw_core::params::effect_params(kind)[0].0,
+            },
+            points: vec![(0, 0.2), (143, 0.8), (167, 0.35), (512, 0.7)],
+        });
+    }
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+        Vec::new(),
+        curves,
+    )));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 768,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(128, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 256];
+    assert_no_alloc(|| {
+        for _ in 0..15 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
+fn sixty_four_native_instrument_lanes_chase_and_ramp_without_allocations() {
+    use daw_core::BuiltinInstrument;
+    use daw_engine::instruments::AutomatedInstrument;
+    use daw_engine::{
+        ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam,
+        MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared, NativeKind, NativeParamStore,
+        build_native_instrument,
+    };
+    use std::sync::Arc;
+    let mut devices: Vec<(BuiltinInstrument, Box<dyn Instrument>)> = NativeKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let spec = BuiltinInstrument::new(kind.bank(), kind.presets()[0].name);
+            let store = NativeParamStore::new(&kind.default_values());
+            (spec, build_native_instrument(kind, 48_000, store))
+        })
+        .collect();
+    devices.push((
+        BuiltinInstrument::new(daw_core::LNF1_BANK, "default"),
+        Box::new(Lnf1Instrument::with_param_store(
+            48_000,
+            Lnf1ParamStore::new(Lnf1Params::default()),
+        )),
+    ));
+    let pcm: Arc<[StereoFrame]> = (0..4096)
+        .map(|i| StereoFrame {
+            left: (i as f32 * 0.1).sin() * 0.1,
+            right: (i as f32 * 0.1).sin() * 0.1,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    devices.push((
+        BuiltinInstrument::new(daw_core::SAMPLER_BANK, "default"),
+        Box::new(SamplerInstrument::new(
+            48_000,
+            Some(pcm.clone()),
+            SamplerShared::new(SamplerParams::default()),
+        )),
+    ));
+    devices.push((
+        BuiltinInstrument::new(daw_core::DRUM_RACK_BANK, "default"),
+        Box::new(DrumRackInstrument::new(
+            48_000,
+            core::array::from_fn(|_| Some(pcm.clone())),
+            DrumRackShared::new(DrumRackParams::default()),
+        )),
+    ));
+    let parsed =
+        daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=0 hikey=127", &mut |_| None).unwrap();
+    let sample = daw_engine::multisample::ZoneSample {
+        path: "a.wav".into(),
+        data: vec![1000_i16; 48_000].into(),
+        channels: 1,
+        rate: 48_000,
+        frames: 48_000,
+        file_loop: None,
+    };
+    let regions = parsed
+        .regions
+        .into_iter()
+        .map(|region| (region, 0))
+        .collect();
+    let multi = MultiSampleSet::from_parts("curve fixture", regions, vec![sample]);
+    devices.push((
+        BuiltinInstrument::new(daw_core::MULTISAMPLER_BANK, "default"),
+        Box::new(MultiSamplerInstrument::new(
+            48_000,
+            Arc::new(multi),
+            MultiSamplerShared::new(&daw_core::MultiSamplerState::default()),
+        )),
+    ));
+    let shapes = [
+        daw_core::AutomationSegment::Curve {
+            bend: 0.75.try_into().unwrap(),
+        },
+        daw_core::AutomationSegment::Hold,
+        daw_core::AutomationSegment::Linear,
+    ];
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::master(100));
+    let mut curves = Vec::new();
+    let mut events = Vec::new();
+    for (i, (spec, inner)) in devices.into_iter().enumerate() {
+        let node = i as u32 + 1;
+        let mut source = NodeSpec::midi(node);
+        source.gain = 0.1;
+        source.source = Source::SoundFont {
+            instrument: AutomatedInstrument::wrap(&spec, inner),
+        };
+        builder.add_node(source).route(node, 100, 1.0);
+        let count = if spec.bank == daw_core::DRUM_RACK_BANK {
+            12
+        } else if spec.bank == daw_core::MULTISAMPLER_BANK {
+            4
+        } else {
+            8
+        };
+        for param in 0..count {
+            assert!(daw_core::params::instrument_param_info(&spec, param).is_some());
+            curves.push(AutomationCurve {
+                segments: shapes.to_vec(),
+                node,
+                param: AutomationParam::NativeEffect {
+                    device: spec.uid,
+                    param,
+                },
+                points: vec![(0, 0.2), (143, 0.8), (167, 0.35), (512, 0.7)],
+            });
+        }
+        events.push((
+            0,
+            EngineCommand::NoteOn {
+                node,
+                note: 60,
+                velocity: 100,
+            },
+        ));
+        events.push((600, EngineCommand::NoteOff { node, note: 60 }));
+    }
+    assert_eq!(curves.len(), 64);
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+        events, curves,
+    )));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 768,
+            enabled: true,
+        })
+        .unwrap();
+    controller.seek_arrangement(128, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 256];
+    let mut peak = 0.0_f32;
+    assert_no_alloc(|| {
+        for _ in 0..15 {
+            engine.process_interleaved(&mut output, 2);
+            for &sample in &output {
+                assert!(sample.is_finite());
+                peak = peak.max(sample.abs());
+            }
+        }
+    });
+    assert!(peak > 0.001);
 }
 
 /// Pre-fader sends read the post-effects tap and ramp like post-fader ones.
@@ -381,6 +1012,7 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
     use std::sync::Arc;
 
     let monitor = Arc::new(RecordingMonitor::new());
+    let cursor = monitor.clocked_cursor(128);
     for _ in 0..1024 {
         monitor.write(StereoFrame {
             left: 0.1,
@@ -393,7 +1025,7 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
             1,
             Source::LiveInput {
                 monitor: Arc::clone(&monitor),
-                cursor: 0,
+                cursor,
             },
         ))
         .add_node(NodeSpec::audio(
@@ -410,15 +1042,18 @@ fn live_input_monitor_and_metronome_render_without_allocations() {
     controller.immediate(EngineCommand::Play).unwrap();
     let mut output = [0.0_f32; 256];
     let mut peak = 0.0_f32;
+    let mut stereo_input = 0.0_f32;
     assert_no_alloc(|| {
         for _ in 0..200 {
             engine.process_interleaved(&mut output, 2);
-            for sample in &output {
-                peak = peak.max(sample.abs());
+            for frame in output.chunks_exact(2) {
+                peak = peak.max(frame[0].abs()).max(frame[1].abs());
+                stereo_input = stereo_input.max((frame[0] - frame[1]).abs());
             }
         }
     });
     assert!(peak > 0.001);
+    assert!(stereo_input > 0.1);
 }
 
 #[test]
@@ -436,7 +1071,7 @@ fn two_armed_monitors_render_while_stopped_and_arm_ramps_without_allocations() {
             id,
             Source::LiveInput {
                 monitor: Arc::clone(monitor),
-                cursor: 0,
+                cursor: Default::default(),
             },
         );
         node.gain = 0.0; // disarmed until the ramp below
@@ -712,7 +1347,9 @@ fn beat_effects_pack_sweeps_render_without_allocations() {
 fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     let handle = Lnf1ParamStore::new(Lnf1Params::default());
     let mut piano = Lnf1Instrument::with_param_store(48_000, handle.clone());
+    let mut second = Lnf1Instrument::with_param_store(48_000, handle.clone());
     piano.note_on(60, 110);
+    second.note_on(64, 110);
     let mut params = Lnf1Params::default();
     params.set(Lnf1ParamId::ReverbMix, 42.0);
     params.set(Lnf1ParamId::OutputLevel, -6.0);
@@ -722,6 +1359,7 @@ fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     assert_no_alloc(|| {
         for _ in 0..100 {
             piano.render(&mut left, &mut right);
+            second.render(&mut left, &mut right);
         }
     });
     assert!(
@@ -970,6 +1608,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             source: "synthetic".into(),
             warped: false,
             source_offset_frames: 1,
+            placement_offset_ns: 0,
             gain: 1.0,
             fade_in_ms: 0,
             fade_out_ms: 0,
@@ -1595,6 +2234,287 @@ fn live_graph_swap_adoption_crossfade_and_retirement_do_not_allocate() {
 }
 
 #[test]
+fn streamed_arrangement_lane_seek_loop_replacement_and_retirement_do_not_allocate() {
+    use daw_engine::media::{AudioAsset, Direction, MediaLoader, MediaTransport};
+    use daw_engine::{ClipPlayback, LaneClipPlacement, LaneClipSource, StreamedLaneClip};
+
+    let dir = std::env::temp_dir().join(format!("rusty-rt-arrangement-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("source.wav");
+    let mut wav = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for _ in 0..8000 {
+        wav.write_sample(8192_i16).unwrap();
+        wav.write_sample(-4096_i16).unwrap();
+    }
+    wav.finalize().unwrap();
+
+    let mut loader = MediaLoader::new(dir.join("cache"), true).with_resident_threshold(0);
+    let asset = loader.load(&path, 48_000).unwrap();
+    let AudioAsset::Streamed(asset) = asset.as_ref() else {
+        panic!("fixture must stream");
+    };
+    let transport = MediaTransport::new(48_000);
+    let graph = |start, end| {
+        let placement = LaneClipPlacement {
+            start_frame: 0,
+            end_frame: 5_000,
+            source_offset_frames: 320,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            play: ClipPlayback::new(true, 1.25),
+        };
+        let voice = StreamedLaneClip::new(placement, asset, &transport, 0, Some(start)).unwrap();
+        let source = Source::prepared_clip_lane(vec![LaneClipSource::Streamed(Box::new(voice))]);
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::audio(1, source))
+            .add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.set_media_underruns(transport.underrun_counter());
+        graph.set_live_arrangement_loop(Some((start, end)));
+        graph
+    };
+    let (mut controller, mut engine) = create_engine(graph(512, 896));
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 512,
+            end: 896,
+            enabled: true,
+        })
+        .unwrap();
+    controller
+        .immediate(EngineCommand::Seek { project_frame: 512 })
+        .unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut pcm = [0.0; 256];
+    assert_no_alloc(|| {
+        for _ in 0..9 {
+            engine.process_interleaved(&mut pcm, 2);
+        }
+    });
+    assert!(pcm.iter().any(|&sample| sample != 0.0));
+    assert!((512..896).contains(&engine.project_frame()));
+
+    // The test producer intentionally withholds all PCM. The same episode
+    // path used by a streamed clip publishes DISK once with no RT allocation.
+    let (_voice_control, mut starved, _producer) =
+        transport.create_idle_voice(asset, 0, Direction::Forward);
+    let mut missing = [daw_engine::StereoFrame::ZERO; 16];
+    assert_no_alloc(|| {
+        assert!(starved.fill(&mut missing).episode);
+        assert!(!starved.fill(&mut missing).episode);
+        engine.process_interleaved(&mut pcm, 2);
+    });
+    assert_eq!(
+        controller
+            .telemetry()
+            .stream_underruns
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    assert!(controller.replace_graph_live(graph(1024, 1408), 1).is_ok());
+    assert_no_alloc(|| {
+        for _ in 0..12 {
+            engine.process_interleaved(&mut pcm, 2);
+        }
+    });
+    assert_eq!(controller.collect_retired(), 1);
+    assert!((1024..1408).contains(&engine.project_frame()));
+    assert!(pcm.iter().any(|&sample| sample != 0.0));
+    assert_eq!(
+        controller
+            .telemetry()
+            .stream_underruns
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    drop((controller, engine, transport));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn streamed_session_launch_switch_stop_relaunch_and_graph_swap_do_not_allocate() {
+    use daw_core::{AudioClip, Clip, ClipKind, MusicalTime, TempoMap};
+    use daw_engine::media::{AudioAsset, MediaLoader, MediaTransport};
+    use daw_engine::session::{
+        SessionClock, SessionLane, SessionLaunch, SessionVoice, TrackLaunch,
+    };
+    use daw_engine::{ClipPlayback, LaneClipPlacement};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("rusty-rt-session-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("source.wav");
+    let mut wav = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for frame in 0..8000 {
+        let value = if frame < 1000 { 8192_i16 } else { -4096_i16 };
+        wav.write_sample(value).unwrap();
+        wav.write_sample(value).unwrap();
+    }
+    wav.finalize().unwrap();
+    let mut loader = MediaLoader::new(dir.join("cache"), true).with_resident_threshold(0);
+    let asset = loader.load(&path, 48_000).unwrap();
+    let AudioAsset::Streamed(asset) = asset.as_ref() else {
+        panic!("fixture must stream")
+    };
+    let transport = MediaTransport::new(48_000);
+    let graph = || {
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices = [(1, 0), (2, 2000)]
+            .into_iter()
+            .map(|(id, offset)| {
+                let clip = Clip {
+                    id,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(24),
+                    kind: ClipKind::Audio(AudioClip::new(path.clone())),
+                    scale_override: None,
+                    groove: None,
+                };
+                SessionVoice::new(&clip)
+                    .with_streamed_audio(
+                        asset,
+                        &transport,
+                        LaneClipPlacement {
+                            start_frame: 0,
+                            end_frame: 600,
+                            source_offset_frames: offset,
+                            gain: 1.0,
+                            fade_in_frames: 32,
+                            fade_out_frames: 32,
+                            play: ClipPlayback::new(id == 2, 1.0),
+                        },
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let mut lane = NodeSpec::audio(1, Source::Silence);
+        lane.session = Some(SessionLane::new(clock, 0, voices, None));
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(lane).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        builder.build().unwrap()
+    };
+    let (mut control, mut engine) = create_engine(graph());
+    control.immediate(EngineCommand::Play).unwrap();
+    let launch = |control: &mut daw_engine::Controller, action| {
+        let mut launch = SessionLaunch::new(1);
+        launch.tracks[0] = action;
+        control.launch_session(launch).unwrap();
+    };
+    let mut output = [0.0_f32; 256];
+    let mut render = || {
+        assert_no_alloc(|| {
+            for _ in 0..8 {
+                engine.process_interleaved(&mut output, 2);
+            }
+        });
+        output
+    };
+    launch(&mut control, TrackLaunch::Clip(1));
+    assert!(render().iter().any(|sample| *sample > 0.1));
+    assert!(control.replace_graph_live(graph(), 1).is_ok());
+    assert!(render().iter().any(|sample| *sample > 0.1));
+    assert_eq!(control.collect_retired(), 1);
+    launch(&mut control, TrackLaunch::Clip(2));
+    assert!(render().iter().any(|sample| *sample < -0.05));
+    launch(&mut control, TrackLaunch::Stop);
+    assert!(render().iter().all(|sample| *sample == 0.0));
+    launch(&mut control, TrackLaunch::Clip(1));
+    assert!(render().iter().any(|sample| *sample > 0.1));
+    drop((control, engine, transport));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn live_plugin_adoption_swap_fade_and_retirement_do_not_allocate() {
+    use daw_engine::AudioGraph;
+    use daw_engine::live_plugin::{LivePluginWorker, live_plugin_pair};
+
+    // The running worker's bridge half stays with the test; the engine only
+    // ever moves the callback half between graphs.
+    let plugin_graph = |key: u64, keep_worker: bool| -> (AudioGraph, Option<LivePluginWorker>) {
+        let (mut effect, worker) = live_plugin_pair();
+        effect.set_runtime_key(key);
+        let keep = keep_worker.then_some(worker);
+        let mut node = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 330.0,
+                phase: 0.0,
+            },
+        );
+        node.effects.add_live(effect);
+        node.latency_samples = daw_engine::live_plugin::LIVE_DELAY;
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        (builder.build().unwrap(), keep)
+    };
+    let (running, worker) = plugin_graph(55, true);
+    let mut worker = worker.unwrap();
+    let (mut controller, mut engine) = create_engine(running);
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    engine.process_interleaved(&mut output, 2);
+    let (replacement, _placeholder_worker) = plugin_graph(55, false);
+    assert!(controller.replace_graph_live(replacement, 1).is_ok());
+    assert_no_alloc(|| {
+        // Adoption swaps the running effect into the new graph, the fade
+        // runs, and the retired box leaves through the ring.
+        for _ in 0..8 {
+            engine.process_interleaved(&mut output, 2);
+        }
+    });
+    assert!(
+        !worker.stopped(),
+        "the adopted worker's bridge survives the swap"
+    );
+    assert_eq!(controller.collect_retired(), 1);
+    engine.process_interleaved(&mut output, 2);
+    assert!(
+        !worker.stopped(),
+        "the worker keeps serving the adopted effect"
+    );
+    // The block queue must still flow through the adopted pair.
+    let mut blocks = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while blocks == 0 && std::time::Instant::now() < deadline {
+        while let Some(mut block) = worker.recv() {
+            for frame in &mut block.frames {
+                frame.left *= 2.0;
+                frame.right *= 2.0;
+            }
+            assert!(worker.send(block));
+            blocks += 1;
+        }
+        std::thread::yield_now();
+    }
+    assert!(blocks > 0, "the adopted worker still receives blocks");
+}
+
+#[test]
 fn startup_timing_first_and_subsequent_callbacks_do_not_allocate() {
     use daw_engine::driver::StartupTiming;
     use std::time::Duration;
@@ -1646,7 +2566,7 @@ fn guarded_callbacks_xrun_accounting_and_the_silent_panic_path_do_not_allocate()
                     .xruns
                     .fetch_add(missed, std::sync::atomic::Ordering::Relaxed);
             }
-            health.record_stream_error(false);
+            health.record_cpal_error(&cpal::ErrorKind::Xrun.into());
             health.guarded_process(&mut engine, &mut output, 2);
         }
         // After a panic the guard only writes silence.
@@ -1689,6 +2609,7 @@ fn arrangement_sequencer_dispatch_chase_wrap_and_replacement_do_not_allocate() {
             ));
         }
         let curve = AutomationCurve {
+            segments: Vec::new(),
             node: 2,
             param: AutomationParam::Gain,
             points: vec![(0, 1.0), (240_000, 0.2), (480_000, 0.8)],
@@ -1739,8 +2660,30 @@ fn arrangement_sequencer_dispatch_chase_wrap_and_replacement_do_not_allocate() {
 #[test]
 fn plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating() {
     use daw_engine::live_plugin::live_plugin_pair;
+    use daw_engine::plugin_params::{PluginParamInfo, PluginParamValue, flags};
     use daw_engine::{ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam};
-    let (mut bridge, _worker) = live_plugin_pair();
+    let (mut bridge, worker) = live_plugin_pair();
+    let control = worker.control();
+    let parameter = |value| {
+        vec![(
+            PluginParamInfo {
+                id: 0,
+                name: "Fixture gain".into(),
+                module: String::new(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                flags: flags::AUTOMATABLE,
+                steps: 0,
+            },
+            PluginParamValue {
+                id: 0,
+                value,
+                text: String::new(),
+            },
+        )]
+    };
+    control.load_params(parameter(0.75));
     bridge.set_key(77);
     let mut node = NodeSpec::audio(2, Source::Silence);
     node.effects.add_live(bridge);
@@ -1751,6 +2694,13 @@ fn plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating() 
     // Several lanes on one insert: steps, long ramps, more than fit at once.
     let curves = (0..12_u32)
         .map(|param| AutomationCurve {
+            segments: vec![
+                daw_core::AutomationSegment::Hold,
+                daw_core::AutomationSegment::Hold,
+                daw_core::AutomationSegment::Curve {
+                    bend: 0.5.try_into().unwrap(),
+                },
+            ],
             node: 2,
             param: AutomationParam::Plugin { insert: 77, param },
             points: vec![
@@ -1787,6 +2737,17 @@ fn plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating() 
             engine.process_interleaved(&mut output, 2);
         }
     });
+    control.load_params(parameter(0.3));
+    assert!(
+        controller
+            .replace_sequencer(
+                ArrangementSequencer::new(&ArrangementSchedule::default()).with_revision(3),
+            )
+            .is_ok()
+    );
+    // The audio thread may acquire the newly published snapshot, release the
+    // previous one, and restore the manual value without freeing either list.
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
 }
 
 #[test]
@@ -1924,4 +2885,285 @@ fn gain_and_pan_ramps_on_64_nodes_render_in_blocks_on_workers_without_allocation
         }
     });
     assert!(output.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
+fn track_input_capture_arm_write_stop_and_retire_are_allocation_free() {
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        ))
+        .add_node(NodeSpec::returns(2))
+        .add_node(NodeSpec::master(3));
+    builder.route_pre_fx(1, 2).route(1, 3, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    let (take, mut captured, status) = daw_engine::track_capture::TrackCapture::new(2, false, 1024);
+    controller.start_track_capture(take).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 514];
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    status.stop();
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    assert!(status.producer_stopped());
+    assert_eq!(status.frames(), 257);
+    assert_eq!(status.first_frame(), Some(0));
+    assert_eq!((0..257).filter(|_| captured.pop().is_ok()).count(), 257);
+}
+
+#[test]
+fn dense_midi_fx_chain_processes_without_audio_thread_allocation() {
+    use daw_core::{MidiEffect, MidiEffectKind};
+    let effects = MidiEffectKind::ALL
+        .iter()
+        .copied()
+        .map(MidiEffect::new)
+        .collect::<Vec<_>>();
+    let mut chain = MidiFxChain::from_effects_with_clock(&effects, 0x15, 48_000, 120.0);
+    let mut output = MidiFxEventBuffer::default();
+    assert_no_alloc(|| {
+        for frame in 0..10_000_u64 {
+            output.clear();
+            if frame % 2 == 0 {
+                chain.input(
+                    frame,
+                    0,
+                    daw_engine::live_plugin::LiveMidiMessage::NoteOn(60, 100),
+                    &mut output,
+                );
+            } else {
+                chain.input(
+                    frame,
+                    0,
+                    daw_engine::live_plugin::LiveMidiMessage::NoteOff(60),
+                    &mut output,
+                );
+            }
+            chain.process_frame(frame, &mut output);
+        }
+    });
+}
+
+#[test]
+fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
+    use daw_engine::midi_capture::{CapturePosition, CapturedMidi, MidiCaptureHistory};
+    use daw_engine::{TimedLiveMidi, live_plugin::LiveMidiMessage};
+    use std::sync::Arc;
+
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::midi(2))
+        .add_node(NodeSpec::master(9))
+        .route(2, 9, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let sender = controller.live_midi_sender();
+    let mut history = MidiCaptureHistory::default();
+    let targets: Arc<[u32]> = Arc::from([2]);
+    let mut output = [0.0; 480];
+    for block in 0..200 {
+        let time_ns = 1_000_000_000 + block * 5_000_000;
+        assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, time_ns));
+        // These are the operations performed on the hardware MIDI thread.
+        let time_ns = time_ns + 1_000_000;
+        let message = if block % 2 == 0 {
+            LiveMidiMessage::NoteOn(60, 98)
+        } else {
+            LiveMidiMessage::NoteOff(60)
+        };
+        assert!(sender.send(TimedLiveMidi {
+            time_ns,
+            node: 2,
+            channel: 0,
+            message
+        }));
+        let clock = sender.clock_snapshot().unwrap();
+        history.push(
+            CapturedMidi {
+                time_ns,
+                channel: 0,
+                message,
+                position: CapturePosition::Playing {
+                    frame: clock.project_frame_at(time_ns),
+                    sample_rate: 48_000,
+                    seek_revision: 0,
+                    clock_origin: 0,
+                },
+            },
+            Arc::clone(&targets),
+        );
+    }
+    assert_eq!(history.for_node(2, 2_000_000_000).len(), 200);
+}
+
+#[test]
+fn count_in_transition_and_punch_bounds_do_not_allocate() {
+    use daw_engine::engine::CountIn;
+    use daw_engine::track_capture::TrackCapture;
+
+    // Pending commands are stored inline on the engine. A larger count-in
+    // payload overflowed the normal UI test thread's stack.
+    assert!(std::mem::size_of::<EngineCommand>() <= 32);
+
+    let mut builder = GraphBuilder::new(48_000);
+    let source = (0..64)
+        .map(|n| StereoFrame {
+            left: n as f32 / 64.0,
+            right: 0.0,
+        })
+        .collect::<Vec<_>>();
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Samples {
+                frames: source.into(),
+                start_frame: 0,
+            },
+        ))
+        .add_node(NodeSpec::master(9))
+        .route(1, 9, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    let (mut capture, mut reader, status) = TrackCapture::new(9, true, 16);
+    capture.set_range(8, Some(13));
+    assert!(control.start_track_capture(capture).is_ok());
+    control
+        .immediate(EngineCommand::BeginRecording {
+            start_frame: 8,
+            count_in: Some(CountIn {
+                frames_per_beat: 5.0,
+                beats_per_bar: 4,
+                bars: 1,
+                metronome_node: 0,
+                gain: 0.5,
+                playback_click: false,
+            }),
+        })
+        .unwrap();
+    // The 12-frame virtual lead-in ends inside the second callback, and the
+    // punch-in and punch-out both end inside later callback blocks.
+    let mut output = [0.0; 14];
+    assert_no_alloc(|| {
+        for block in 0..6 {
+            engine.process_interleaved_at(&mut output, 2, 1_000_000_000 + block * 145_833);
+        }
+    });
+    assert_eq!(status.first_frame(), Some(8));
+    assert!(status.producer_stopped());
+    let selected = std::iter::from_fn(|| reader.pop().ok())
+        .map(|frame| frame.left)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        selected,
+        [
+            8.0 / 64.0,
+            9.0 / 64.0,
+            10.0 / 64.0,
+            11.0 / 64.0,
+            12.0 / 64.0
+        ]
+    );
+    assert_eq!(
+        control
+            .telemetry()
+            .recording_start
+            .load(std::sync::atomic::Ordering::Acquire),
+        21
+    );
+    assert_eq!(engine.project_frame(), 30);
+}
+
+#[test]
+fn dynamic_latency_propagates_through_serial_inserts_without_allocating() {
+    for swap_frame in [2496, 2592] {
+        assert_serial_insert_latency_through_live_swap(swap_frame);
+    }
+}
+
+fn assert_serial_insert_latency_through_live_swap(swap_frame: usize) {
+    use daw_engine::live_plugin::{LIVE_DELAY, PluginTiming, live_plugin_pair};
+
+    let (mut a, mut worker_a) = live_plugin_pair();
+    let (mut b, mut worker_b) = live_plugin_pair();
+    a.set_runtime_key(10);
+    b.set_runtime_key(20);
+    let impulse = |left, right| {
+        let mut frames = vec![StereoFrame::ZERO; 4096];
+        frames[1900] = StereoFrame { left, right };
+        Source::Samples {
+            frames: frames.into(),
+            start_frame: 0,
+        }
+    };
+    let graph = |a, b, delta, add_track| {
+        let mut wet = NodeSpec::audio(1, impulse(0.125, 0.0));
+        wet.latency_samples = 2 * LIVE_DELAY + delta;
+        wet.effects.add_live(a);
+        wet.effects.add_live(b);
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(wet)
+            .add_node(NodeSpec::audio(2, impulse(0.0, 0.125)))
+            .add_node(NodeSpec::master(3))
+            .route(1, 3, 1.0)
+            .route(2, 3, 1.0);
+        if add_track {
+            builder
+                .add_node(NodeSpec::audio(4, Source::Silence))
+                .route(4, 3, 0.0);
+        }
+        builder.build().unwrap()
+    };
+    let (mut controller, mut engine) = create_engine(graph(a, b, 0, false));
+    let (mut a, placeholder_a) = live_plugin_pair();
+    let (mut b, _placeholder_b) = live_plugin_pair();
+    a.set_runtime_key(10);
+    b.set_runtime_key(20);
+    placeholder_a.control().set_reported_latency(256, 0);
+    let mut replacement = Some(graph(a, b, 256, true));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0; 8192];
+    let mut history = [StereoFrame::ZERO; 256];
+    let mut position = 0;
+    {
+        for (i, callback) in output.chunks_mut(192).enumerate() {
+            if i * 96 == swap_frame {
+                assert!(
+                    controller
+                        .replace_graph_live(replacement.take().unwrap(), 1)
+                        .is_ok()
+                );
+            }
+            assert_no_alloc(|| engine.process_interleaved(callback, 2));
+            while let Some(mut block) = worker_a.recv() {
+                let latency = if position >= 2048 { 256 } else { 0 };
+                block.timing = Some(PluginTiming { latency, tail: 0 });
+                for frame in &mut block.frames {
+                    let old = std::mem::replace(&mut history[position % 256], *frame);
+                    if latency != 0 {
+                        *frame = old;
+                    }
+                    position += 1;
+                }
+                assert!(worker_a.send(block));
+            }
+            while let Some(block) = worker_b.recv() {
+                assert!(worker_b.send(block));
+            }
+        }
+    }
+    let nonzero: Vec<_> = output
+        .chunks_exact(2)
+        .enumerate()
+        .filter(|(_, frame)| frame[0] != 0.0 || frame[1] != 0.0)
+        .map(|(index, frame)| (index, frame[0], frame[1]))
+        .collect();
+    // Increasing latency can replay an interval; both paths agree throughout.
+    assert_eq!(nonzero, [(2924, 0.125, 0.125), (3180, 0.125, 0.125)]);
+    assert_eq!(worker_a.missed_blocks() + worker_b.missed_blocks(), 0);
+    assert_eq!(engine.project_frame(), 4096);
+    assert!(engine.playing());
 }

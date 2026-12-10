@@ -99,7 +99,7 @@ impl Studio {
         if paste {
             self.paste_clip();
         }
-        if cut && self.copy_selected_clip() {
+        if cut && self.selected_arrangement_editable() && self.copy_selected_clip() {
             self.delete_selected_clip();
         }
         if duplicate {
@@ -240,6 +240,7 @@ impl Studio {
     /// the source keep pointing at the source.
     fn duplicate_of(&mut self, source: &Track) -> Track {
         let mut copy = source.clone();
+        self.project.rekey_copied_devices(&mut copy);
         copy.id = self.take_next_id();
         for clip in copy.clips.iter_mut().chain(copy.session_slots.values_mut()) {
             clip.id = self.take_next_id();
@@ -375,7 +376,16 @@ mod channel_clipboard_tests {
         }];
         let mut lane = daw_core::AutomationLane::new(daw_core::AutomationTarget::Volume);
         lane.set_point(MusicalTime::from_ticks(PPQ), 0.5);
+        lane.set_point(MusicalTime::from_ticks(PPQ * 2), 0.75);
+        lane.points[0].segment = daw_core::AutomationSegment::Hold;
         track.automation.push(lane);
+        for device_uid in [track.effects[0].uid, track.instrument.as_ref().unwrap().uid, 123] {
+            let mut lane = daw_core::AutomationLane::new(AutomationTarget::DeviceParam { device_uid, param: 0 });
+            lane.set_point(MusicalTime::ZERO, 0.25);
+            lane.set_point(MusicalTime::from_ticks(PPQ), 0.8);
+            lane.points[0].segment = daw_core::AutomationSegment::Curve { bend: 0.25.try_into().unwrap() };
+            track.automation.push(lane);
+        }
         let mut slot = track.clips[0].clone();
         slot.id = slot_id;
         track.session_slots.insert(scene, slot);
@@ -417,10 +427,21 @@ mod channel_clipboard_tests {
         assert_eq!(copy.pan, source.pan);
         assert_eq!(copy.muted, source.muted);
         assert_eq!(copy.solo, source.solo);
-        assert_eq!(copy.effects, source.effects);
-        assert_eq!(copy.instrument, source.instrument);
+        let effect_uid = copy.effects[0].uid;
+        let instrument_uid = copy.instrument.as_ref().unwrap().uid;
+        assert_ne!(effect_uid, source.effects[0].uid);
+        assert_ne!(instrument_uid, source.instrument.as_ref().unwrap().uid);
+        let mut copied_effects = copy.effects.clone();
+        copied_effects[0].uid = source.effects[0].uid;
+        assert_eq!(copied_effects, source.effects);
+        let mut copied_instrument = copy.instrument.clone().unwrap();
+        copied_instrument.uid = source.instrument.as_ref().unwrap().uid;
+        assert_eq!(Some(copied_instrument), source.instrument);
         assert_eq!(copy.live_inserts, source.live_inserts);
-        assert_eq!(copy.automation, source.automation);
+        let mut expected = source.automation.clone();
+        expected[1].target = AutomationTarget::DeviceParam { device_uid: effect_uid, param: 0 };
+        expected[2].target = AutomationTarget::DeviceParam { device_uid: instrument_uid, param: 0 };
+        assert_eq!(copy.automation, expected);
         assert_eq!(copy.clips.len(), source.clips.len());
         assert_eq!(copy.session_slots.len(), source.session_slots.len());
         for (a, b) in copy.all_clips().zip(source.all_clips()) {

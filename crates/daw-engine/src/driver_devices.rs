@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Control-thread device identities and JACK graph observations.
+
+use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::{Device, DeviceId, Host, HostId, SampleFormat};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CStr;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceChoice {
+    pub id: DeviceId,
+    pub label: String,
+}
+
+fn alsa_card_id(index: u32) -> Option<String> {
+    let path = Path::new("/proc/asound").join(format!("card{index}/id"));
+    let value = std::fs::read_to_string(path).ok()?;
+    let id = value.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn stable_alsa_pcm_id(raw: &str, card_id: impl FnOnce(u32) -> Option<String>) -> Option<String> {
+    let Some((kind, address)) = raw.split_once(':') else {
+        return Some(raw.to_owned());
+    };
+    if !matches!(kind, "hw" | "plughw") && !address.starts_with("CARD=") {
+        return Some(raw.to_owned());
+    }
+    let (card, device) = address.split_once(',').unwrap_or((address, "0"));
+    let card = card.strip_prefix("CARD=").unwrap_or(card);
+    let device = device
+        .strip_prefix("DEV=")
+        .unwrap_or(device)
+        .parse::<u32>()
+        .ok()?;
+    let card = match card.parse::<u32>() {
+        Ok(index) => card_id(index)?,
+        Err(_) if !card.is_empty() => card.to_owned(),
+        Err(_) => return None,
+    };
+    Some(format!("{kind}:CARD={card},DEV={device}"))
+}
+
+pub(super) fn device_key(id: &DeviceId) -> Option<DeviceId> {
+    if id.host() == HostId::Alsa {
+        stable_alsa_pcm_id(id.id(), alsa_card_id).map(|key| DeviceId::new(id.host(), key))
+    } else {
+        Some(id.clone())
+    }
+}
+
+pub(super) fn devices_for_direction(host: &Host, input: bool) -> Vec<(DeviceChoice, Device)> {
+    let mut devices = BTreeMap::<String, (bool, DeviceChoice, Device)>::new();
+    for device in host.devices().into_iter().flatten() {
+        if !(if input {
+            device.supports_input()
+        } else {
+            device.supports_output()
+        }) {
+            continue;
+        }
+        let Ok(raw) = device.id() else { continue };
+        let Some(id) = device_key(&raw) else { continue };
+        let named = raw == id;
+        let key = id.to_string();
+        if devices
+            .get(&key)
+            .is_some_and(|(valid, _, _)| *valid || !named)
+        {
+            continue;
+        }
+        let choice = DeviceChoice {
+            id,
+            label: device.to_string(),
+        };
+        devices.insert(key, (named, choice, device));
+    }
+    devices
+        .into_values()
+        .map(|(_, choice, device)| (choice, device))
+        .collect()
+}
+
+/// Direct ALSA and JACK inputs. The ALSA default remains available for
+/// custom configuration, while explicitly selected hardware stays pinned.
+pub fn direct_input_devices(host_id: HostId) -> Vec<DeviceChoice> {
+    let Ok(host) = cpal::host_from_id(host_id) else {
+        return Vec::new();
+    };
+    devices_for_direction(&host, true)
+        .into_iter()
+        .map(|(choice, _)| choice)
+        .collect()
+}
+
+pub fn direct_input_device(id: &DeviceId) -> Option<Device> {
+    let host = cpal::host_from_id(id.host()).ok()?;
+    match (id.host(), id.id()) {
+        (HostId::Alsa, "default") | (HostId::Jack, "input") => {
+            return host.default_input_device();
+        }
+        (HostId::Jack, _) => return None,
+        _ => {}
+    }
+    devices_for_direction(&host, true)
+        .into_iter()
+        .find_map(|(choice, device)| (choice.id == *id).then_some(device))
+}
+
+fn alsa_raw_id(id: &DeviceId) -> Option<DeviceId> {
+    let (kind, address) = id.id().split_once(':')?;
+    if matches!(kind, "hw" | "plughw") && address.starts_with("CARD=") {
+        return Some(DeviceId::new(id.host(), format!("hw:{address}")));
+    }
+    None
+}
+
+/// Restrict convertible profiles to their raw PCM's physical channel count.
+/// A software alias reporting the enumeration maximum is ambiguous, so keep
+/// its stereo default. Explicit fixed-width software PCMs remain testable.
+pub(super) fn alsa_channel_limit(
+    host: &Host,
+    id: &DeviceId,
+    input: bool,
+    rate: u32,
+    offered: usize,
+) -> Option<usize> {
+    let Some(raw) = alsa_raw_id(id) else {
+        return match offered {
+            0 | 64.. => None,
+            3.. if id.id() == "default" => None,
+            _ => Some(offered),
+        };
+    };
+    if raw == *id {
+        return Some(offered);
+    }
+    let raw_width = devices_for_direction(host, input)
+        .into_iter()
+        .find_map(|(choice, device)| (choice.id == raw).then_some(device))
+        .and_then(|device| {
+            let width = |config: cpal::SupportedStreamConfigRange| {
+                (config.min_sample_rate()..=config.max_sample_rate())
+                    .contains(&rate)
+                    .then(|| usize::from(config.channels()))
+            };
+            if input {
+                device
+                    .supported_input_configs()
+                    .ok()?
+                    .filter_map(width)
+                    .max()
+            } else {
+                device
+                    .supported_output_configs()
+                    .ok()?
+                    .filter_map(width)
+                    .max()
+            }
+        });
+    Some(offered.min(raw_width?))
+}
+
+/// Maximum float PCM input width for an ALSA route at the live rate. ALSA's
+/// capability calls can open the PCM and belong on the control thread.
+pub fn alsa_input_channels(id: &DeviceId, rate: u32) -> Option<usize> {
+    let offered = direct_input_device(id)?
+        .supported_input_configs()
+        .ok()?
+        .filter(|config| {
+            config.sample_format() == SampleFormat::F32
+                && (config.min_sample_rate()..=config.max_sample_rate()).contains(&rate)
+        })
+        .map(|config| usize::from(config.channels()))
+        .max()?;
+    let host = cpal::host_from_id(HostId::Alsa).ok()?;
+    alsa_channel_limit(&host, id, true, rate, offered)
+}
+
+/// Recheck numeric ALSA slots after opening a stream. Named devices compare
+/// without translating back to a potentially recycled card index.
+pub fn opened_device_matches(raw: &DeviceId, expected: &DeviceId) -> bool {
+    device_key(raw).as_ref() == Some(expected)
+}
+
+/// A port on the application client and the peers found when it opened.
+type JackPorts = Vec<(String, Vec<String>)>;
+
+#[derive(Clone, Debug)]
+pub struct JackRoute(Arc<Mutex<JackPorts>>);
+
+impl JackRoute {
+    pub fn opened(before: &BTreeSet<String>, capture: bool, channels: usize) -> Option<Self> {
+        let graph = JackGraph::open()?;
+        let current = graph.stream_clients(capture);
+        let mut added = current.difference(before);
+        let client = added.next()?;
+        if added.next().is_some() {
+            return None;
+        }
+        Self::read_with(&graph, client, if capture { "in" } else { "out" }, channels)
+    }
+
+    fn read_with(graph: &JackGraph, client: &str, prefix: &str, channels: usize) -> Option<Self> {
+        let routes: Vec<_> = (0..channels)
+            .filter_map(|index| {
+                let port = format!("{client}:{prefix}_{index}");
+                let peers = graph.connections(&port)?.to_vec();
+                Some((port, peers))
+            })
+            .collect();
+        (routes.len() == channels && channels != 0).then(|| Self(Arc::new(Mutex::new(routes))))
+    }
+
+    /// Confirm CPAL's initial client slots are connected to the expected
+    /// physical names. The driver must refuse ambiguous numbering.
+    pub fn matches_system_ports(&self, expected: &[String]) -> bool {
+        let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        routes.len() == expected.len()
+            && routes
+                .iter()
+                .zip(expected)
+                .all(|((_, peers), port)| peers.as_slice() == std::slice::from_ref(port))
+    }
+
+    pub fn peer_label(&self) -> String {
+        let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        routes
+            .iter()
+            .flat_map(|(_, peers)| peers.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn connected(&self, graph: &JackGraph) -> bool {
+        let mut routes = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let mut learned = false;
+        for (port, peers) in &mut routes {
+            let Some(now) = graph.connections(port) else {
+                return false;
+            };
+            if peers.is_empty() && !now.is_empty() {
+                *peers = now.to_vec();
+                learned = true;
+            } else if peers.iter().any(|peer| !now.contains(peer)) {
+                return false;
+            }
+        }
+        if learned {
+            *self.0.lock().unwrap_or_else(|error| error.into_inner()) = routes;
+        }
+        true
+    }
+
+    pub fn endpoints_present(&self, graph: &JackGraph) -> bool {
+        let routes = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        routes
+            .iter()
+            .flat_map(|(_, peers)| peers)
+            .all(|peer| graph.ports.contains_key(peer))
+    }
+
+    pub fn same_stream(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Restore the previous channel-to-peer relationships onto this fresh
+    /// stream. Only edges of the just-opened application ports are modified.
+    pub fn restore(&self, previous: &Self, capture: bool) -> Result<(), String> {
+        let current = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let expected = previous.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if current.len() != expected.len() {
+            return Err("The JACK stream opened with a different channel count".into());
+        }
+        let graph = JackGraph::open().ok_or("The JACK server is unavailable")?;
+        if !previous.endpoints_present(&graph) {
+            return Err("A previous JACK peer is still missing".into());
+        }
+        let mut restored = Vec::with_capacity(current.len());
+        let mut changes = Vec::new();
+        for ((port, connected), (_, peers)) in current.into_iter().zip(expected) {
+            for peer in connected.iter().filter(|peer| !peers.contains(peer)) {
+                changes.push(JackConnection::new(&port, peer, capture, false));
+            }
+            for peer in peers.iter().filter(|peer| !connected.contains(peer)) {
+                changes.push(JackConnection::new(&port, peer, capture, true));
+            }
+            restored.push((port, peers));
+        }
+        if !changes.is_empty() {
+            jack_control(&JackRequest::Restore(changes))?;
+        }
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = restored;
+        Ok(())
+    }
+}
+
+static JACK_CONTROL_EXE: OnceLock<PathBuf> = OnceLock::new();
+pub const JACK_CONTROL_ARG: &str = "--internal-jack-control";
+
+pub fn set_jack_control_executable(exe: PathBuf) {
+    let _ = JACK_CONTROL_EXE.set(exe);
+}
+
+pub(super) fn has_jack_control() -> bool {
+    JACK_CONTROL_EXE.get().is_some()
+}
+
+/// Snapshot from a separate process. JACK2 can destroy existing clients when
+/// opening a new client after server shutdown, before Rust can drop them.
+/// The control probe must therefore never share libjack globals with CPAL.
+#[derive(Deserialize, Serialize)]
+pub struct JackGraph {
+    pub sample_rate: u32,
+    ports: BTreeMap<String, Vec<String>>,
+}
+
+impl JackGraph {
+    pub fn open() -> Option<Self> {
+        jack_control(&JackRequest::Snapshot(std::process::id())).ok()?
+    }
+
+    /// The exact ordered numeric endpoints behind CPAL's automatic route.
+    /// A sparse or ambiguous list cannot define physical channel numbers.
+    pub fn system_ports(&self, capture: bool) -> Option<Vec<String>> {
+        let prefix = if capture {
+            "system:capture_"
+        } else {
+            "system:playback_"
+        };
+        let mut numbered = self
+            .ports
+            .keys()
+            .filter_map(|name| {
+                name.strip_prefix(prefix).map(|suffix| {
+                    suffix
+                        .parse::<usize>()
+                        .ok()
+                        .map(|number| (number, name.clone()))
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        numbered.sort_by_key(|(number, _)| *number);
+        if numbered.len() > crate::graph::MAX_OUTPUT_PAIRS * 2
+            || numbered
+                .iter()
+                .enumerate()
+                .any(|(index, (number, _))| *number != index + 1)
+        {
+            return None;
+        }
+        Some(numbered.into_iter().map(|(_, name)| name).collect())
+    }
+
+    pub fn stream_clients(&self, capture: bool) -> BTreeSet<String> {
+        // CPAL 0.18 creates one client per stream and JACK disambiguates
+        // another input from this process by adding a suffix.
+        let direction = if capture { "in" } else { "out" };
+        let prefix = format!("cpal_client_{}_{direction}", std::process::id());
+        let first = format!("{direction}_0");
+        self.ports
+            .keys()
+            .filter_map(|path| {
+                let (client, port) = path.split_once(':')?;
+                let suffix = client.strip_prefix(&prefix)?;
+                (port == first && (suffix.is_empty() || suffix.starts_with('-')))
+                    .then(|| client.to_owned())
+            })
+            .collect()
+    }
+
+    fn connections(&self, name: &str) -> Option<&[String]> {
+        self.ports.get(name).map(Vec::as_slice)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+enum JackRequest {
+    Snapshot(u32),
+    Restore(Vec<JackConnection>),
+}
+
+#[derive(Deserialize, Serialize)]
+struct JackConnection {
+    source: String,
+    sink: String,
+    connect: bool,
+}
+
+impl JackConnection {
+    fn new(port: &str, peer: &str, capture: bool, connect: bool) -> Self {
+        let (source, sink) = if capture { (peer, port) } else { (port, peer) };
+        Self {
+            source: source.into(),
+            sink: sink.into(),
+            connect,
+        }
+    }
+}
+
+fn jack_control(request: &JackRequest) -> Result<Option<JackGraph>, String> {
+    let exe = JACK_CONTROL_EXE
+        .get()
+        .ok_or("JACK control is unavailable")?;
+    let request = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    let mut child = Command::new(exe)
+        .args([JACK_CONTROL_ARG, &request])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::Builder::new()
+        .name("rusty-jack-control".into())
+        .spawn(move || {
+            let mut data = Vec::new();
+            stdout.read_to_end(&mut data).map(|_| data)
+        });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let outcome = loop {
+        if reader.is_err() || Instant::now() >= deadline {
+            break Err("JACK control query did not finish".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(_)) => break Err("JACK control query failed".into()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    if outcome.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    outcome?;
+    let data = reader
+        .map_err(|error| error.to_string())?
+        .join()
+        .map_err(|_| "JACK control reader failed")?
+        .map_err(|error| error.to_string())?;
+    serde_json::from_slice::<Result<Option<JackGraph>, String>>(&data)
+        .map_err(|error| error.to_string())?
+}
+
+/// Executes one private control request before the application initializes.
+pub fn run_jack_control(request: &str) -> Result<(), String> {
+    let request = serde_json::from_str(request).map_err(|error| error.to_string())?;
+    let response = query_jack(request);
+    serde_json::to_writer(std::io::stdout().lock(), &response).map_err(|error| error.to_string())
+}
+
+fn query_jack(request: JackRequest) -> Result<Option<JackGraph>, String> {
+    let (client, _) = jack::Client::new("rusty_control", jack::ClientOptions::NO_START_SERVER)
+        .map_err(|error| format!("The JACK server is unavailable: {error}"))?;
+    match request {
+        JackRequest::Snapshot(pid) => {
+            let prefix = format!("cpal_client_{pid}_");
+            let ports = client
+                .ports(None, None, jack::PortFlags::empty())
+                .into_iter()
+                .map(|name| {
+                    let peers = if name.starts_with(&prefix) {
+                        jack_connections(&client, &name)
+                    } else {
+                        Vec::new()
+                    };
+                    (name, peers)
+                })
+                .collect();
+            Ok(Some(JackGraph {
+                sample_rate: client.sample_rate(),
+                ports,
+            }))
+        }
+        JackRequest::Restore(changes) => {
+            for JackConnection {
+                source,
+                sink,
+                connect,
+            } in changes
+            {
+                if source.contains('\0') || sink.contains('\0') {
+                    return Err("Invalid JACK port name".into());
+                }
+                let result = if connect {
+                    client.connect_ports_by_name(&source, &sink)
+                } else {
+                    client.disconnect_ports_by_name(&source, &sink)
+                };
+                result.map_err(|error| format!("Restore JACK route {source} → {sink}: {error}"))?;
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn jack_connections(client: &jack::Client, name: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(port) = client.port_by_name(name) else {
+        return names;
+    };
+    // SAFETY: the client and port belong to the same live server. JACK
+    // returns an owned null-terminated list, freed once with jack_free.
+    // The short-lived control process does not activate this client.
+    unsafe {
+        use jack::jack_sys::{jack_free, jack_port_get_all_connections};
+        let list = jack_port_get_all_connections(client.raw(), port.raw());
+        if !list.is_null() {
+            let mut next = list;
+            while !(*next).is_null() {
+                names.push(CStr::from_ptr(*next).to_string_lossy().into_owned());
+                next = next.add(1);
+            }
+            jack_free(list.cast());
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_alsa_pcm_survives_card_renumbering_without_inheriting_the_old_slot() {
+        let key = stable_alsa_pcm_id("hw:CARD=2,DEV=0", |i| (i == 2).then(|| "A6".into()));
+        assert_eq!(key.as_deref(), Some("hw:CARD=A6,DEV=0"));
+        assert_eq!(
+            stable_alsa_pcm_id("hw:7,0", |i| (i == 7).then(|| "A6".into())),
+            key
+        );
+        assert_ne!(stable_alsa_pcm_id("hw:2,0", |_| Some("Webcam".into())), key);
+        assert_eq!(stable_alsa_pcm_id("hw:2,0", |_| None), None);
+    }
+}

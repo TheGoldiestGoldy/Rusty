@@ -82,12 +82,34 @@ fn read_live_block(
 use daw_core::model::ClapLiveInsert;
 use daw_core::plugin_state::{FORMAT_CLAP, FORMAT_VST3};
 use daw_engine::live_plugin::{
-    LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect, live_plugin_pair,
+    LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect, PluginTiming,
+    live_plugin_pair,
+};
+use daw_engine::plugin_editor::{
+    EditorFailure, EditorState, MAX_TITLE_BYTES, OPCODE_COMMAND, OPCODE_CONTROL,
+    STATUS_AUDIO_SUBSTITUTED, STATUS_CONTROL,
+    STATUS_NOTICES, notice, read_notices,
 };
 use daw_engine::plugin_params::{
     LIVE_PARAM_PACKET_BYTES, MAX_PARAM_LIST_BYTES, MAX_PARAM_REPORT_BYTES, OPCODE_PARAMS,
     OPCODE_REFRESH, STATUS_PARAMS, decode_param_list, decode_param_report, encode_param_events,
 };
+
+/// A timing trailer belongs to the audio block immediately before it.
+fn read_plugin_timing(
+    output: &mut std::process::ChildStdout,
+    control: &LivePluginControl,
+    timeout: Duration,
+    timing: &mut PluginTiming,
+) -> bool {
+    let mut bytes = [0; 8];
+    if !read_live_block(output, &mut bytes, timeout) {
+        return false;
+    }
+    *timing = PluginTiming::decode(bytes);
+    control.set_reported_latency(timing.latency, timing.tail);
+    true
+}
 
 /// Read a `len:u32` + payload message from the worker, bounded by `limit`.
 fn read_sized_message(
@@ -105,6 +127,119 @@ fn read_sized_message(
     }
     let mut payload = vec![0_u8; length];
     read_live_block(output, &mut payload, timeout).then_some(payload)
+}
+
+/// Only one capture can be in flight on a worker. Keep the ID even if the
+/// UI caller times out, so the eventual reply cannot complete a later save.
+fn claim_state_request(control: &LivePluginControl, pending: &mut Option<u64>) -> bool {
+    if pending.is_some() {
+        return false;
+    }
+    *pending = control.take_state_request();
+    pending.is_some()
+}
+
+fn read_param_replacement(
+    output: &mut std::process::ChildStdout,
+    control: &LivePluginControl,
+    timeout: Duration,
+) -> bool {
+    let Some(list) = read_sized_message(output, MAX_PARAM_LIST_BYTES, timeout)
+        .and_then(|bytes| decode_param_list(&bytes).ok()) else { return false; };
+    control.load_params(list);
+    true
+}
+
+/// Read what follows a reply's status (and audio): a state answer, a value
+/// report and notices, in that order. False when the worker broke framing.
+fn read_reply_trailers(
+    output: &mut std::process::ChildStdout,
+    status: u8,
+    control: &LivePluginControl,
+    timeout: Duration,
+    pending_state: &mut Option<u64>,
+) -> bool {
+    if status & daw_engine::plugin_params::STATUS_PARAM_LIST != 0
+        && !read_param_replacement(output, control, timeout)
+    {
+        return false;
+    }
+    let mut deliver_state = |answer| {
+        if let Some(id) = pending_state.take() {
+            control.deliver_state(id, answer);
+        }
+    };
+    if status & 0x01 != 0 {
+        let mut length = [0_u8; 4];
+        if !read_live_block(output, &mut length, Duration::from_millis(1_000)) {
+            deliver_state(Err("Plugin state length was truncated".into()));
+            return false;
+        }
+        let length = u32::from_le_bytes(length) as usize;
+        if length > daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES {
+            deliver_state(Err(format!(
+                "Plugin state is {length} bytes; limit is {}",
+                daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES
+            )));
+            return false;
+        }
+        let mut state = vec![0_u8; length];
+        if !read_live_block(output, &mut state, Duration::from_millis(1_000)) {
+            deliver_state(Err("Plugin state payload was truncated".into()));
+            return false;
+        }
+        deliver_state(Ok(state));
+    } else if status & 0x02 != 0 {
+        deliver_state(Err("Plugin worker could not save native state".into()));
+    }
+    let report = if status & STATUS_PARAMS != 0 {
+        let Some(report) = read_sized_message(output, MAX_PARAM_REPORT_BYTES, timeout)
+            .and_then(|bytes| decode_param_report(&bytes).ok())
+        else {
+            return false;
+        };
+        control.report_params(&report);
+        report
+    } else {
+        Vec::new()
+    };
+    status & STATUS_NOTICES == 0 || read_editor_notices(output, control, timeout, &report)
+}
+
+fn read_editor_notices(
+    output: &mut std::process::ChildStdout,
+    control: &LivePluginControl,
+    timeout: Duration,
+    report: &[daw_engine::plugin_params::PluginParamValue],
+) -> bool {
+    let mut count = [0_u8; 1];
+    if !read_live_block(output, &mut count, timeout) {
+        return false;
+    }
+    let mut bytes = vec![0_u8; usize::from(count[0]) * daw_engine::plugin_editor::NOTICE_BYTES];
+    if !read_live_block(output, &mut bytes, timeout) {
+        return false;
+    }
+    let mut packet = Vec::with_capacity(1 + bytes.len());
+    packet.push(count[0]);
+    packet.extend_from_slice(&bytes);
+    let Ok(notices) = read_notices(&mut packet.as_slice()) else {
+        return false;
+    };
+    for news in notices {
+        match news.kind {
+            notice::STATE_DIRTY => control.mark_state_dirty(),
+            notice::PARAM_TOUCHED => control.mark_param_touched(news.value, report),
+            notice::EDITOR_OPEN => control.set_editor_state(EditorState::Open),
+            notice::EDITOR_CLOSED => control.set_editor_state(EditorState::Closed),
+            notice::EDITOR_FAILED => {
+                control.set_editor_failed(EditorFailure::from_value(news.value));
+            }
+            _ => {}
+        }
+    }
+
+    true
 }
 
 static LIVE_STATE_FILE_COUNTER: std::sync::atomic::AtomicU64 =
@@ -142,6 +277,62 @@ struct LivePluginRuntime {
     bridge: std::thread::JoinHandle<()>,
     missed_blocks: Arc<std::sync::atomic::AtomicU64>,
     class_id: String,
+    /// Control side of this bridge: state capture, parameter table, latency.
+    control: LivePluginControl,
+    /// Stable running-worker identity (`live_adoption_key`). A graph edit
+    /// whose insert keeps this key adopts the running worker and bridge
+    /// instead of respawning them.
+    adoption_key: u64,
+    bridge_delay_blocks: usize,
+    /// Child process id, for diagnostics, the soak harness and crash tests.
+    pid: Arc<std::sync::atomic::AtomicU32>,
+    bundle: PathBuf,
+    failure: Arc<std::sync::OnceLock<String>>,
+    failure_reported: bool,
+    /// Track (or group) the insert lives on, for offline failure reports
+    /// and span lookups, plus its chain slot.
+    track: u64,
+    slot: usize,
+}
+
+/// A stable identity for a running live worker: everything that must stay
+/// the same for an edit to adopt the worker instead of respawning it —
+/// the insert's [`ClapLiveInsert::runtime_key`] (track, chain place, bundle,
+/// class), the node it renders in (a Session track's monitor and lane are
+/// separate instances) and the sample rate the child was opened at.
+pub(crate) fn live_adoption_key(
+    insert: &ClapLiveInsert,
+    track: u64,
+    index: usize,
+    node_id: u32,
+    rate: u32,
+) -> u64 {
+    let base = insert.runtime_key(track, index);
+    // Second FNV-1a round folds the node id and rate in without clashing
+    // with `runtime_key` values themselves.
+    let mut hash = 0x6c69_7665_5f6b_6579_u64; // "live_key"
+    for value in [base, u64::from(node_id), u64::from(rate)] {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// A silent stand-in for an insert whose running worker will be adopted at
+/// the next live swap. Its bridge half is discarded: at adoption the old
+/// graph's live effect (same key) moves in and this pair dies with the old
+/// graph. Before adoption it renders the same silence-then-dry fallback as
+/// any workerless bridge, so a swap that never happens cannot crash.
+pub(crate) fn live_adoption_placeholder(key: u64, insert_uid: u64, latency: u32, bridge_delay_blocks: usize) -> LivePluginEffect {
+    let (mut effect, worker) = live_plugin_pair();
+    effect.set_bridge_delay_blocks(bridge_delay_blocks);
+    worker.control().set_reported_latency(latency, 0);
+    drop(worker);
+    effect.set_runtime_key(key);
+    effect.set_key(insert_uid);
+    effect
 }
 
 fn prepare_live_clap(
@@ -188,14 +379,89 @@ fn decode_state_for_insert(
     Ok((!bytes.is_empty()).then_some(bytes))
 }
 
+/// Deliver a state reply. A broken frame ends the stream, since later
+/// messages cannot be safely distinguished from the rest of that frame.
+fn deliver_shm_state(
+    output: &mut std::process::ChildStdout,
+    control: &LivePluginControl,
+    pending_state: &mut Option<u64>,
+) -> bool {
+    use daw_engine::live_shm::{STATE_FAILED_MARKER, STATE_SAVED_MARKER};
+
+    let timeout = Duration::from_secs(1);
+    let mut marker = [0];
+    let (result, complete) = if !read_live_block(output, &mut marker, timeout) {
+        (Err("Plugin state marker was truncated".into()), false)
+    } else {
+        match marker[0] {
+            STATE_FAILED_MARKER => (Err("Plugin worker could not save native state".into()), true),
+            STATE_SAVED_MARKER => match read_sized_message(
+                output,
+                daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES,
+                timeout,
+            ) {
+                Some(bytes) => (Ok(bytes), true),
+                None => (Err("Plugin state reply was truncated or oversized".into()), false),
+            },
+            _ => (Err("Plugin worker sent an invalid state marker".into()), false),
+        }
+    };
+    if let Some(id) = pending_state.take() {
+        control.deliver_state(id, result);
+    }
+    complete
+}
+
 fn prepare_live_plugin(
     insert: &ClapLiveInsert,
     rate: u32,
     instrument: bool,
     offline: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
+    prepare_live_plugin_with_transport(insert, rate, instrument, offline, false)
+        .map_err(|error| error.message)
+}
+
+#[derive(Debug)]
+struct PluginActivationFailure {
+    message: String,
+    worker_crash: Option<String>,
+}
+
+impl std::fmt::Display for PluginActivationFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<String> for PluginActivationFailure {
+    fn from(message: String) -> Self {
+        Self { message, worker_crash: None }
+    }
+}
+
+fn signal_exit_during_activation(child: &mut std::process::Child) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    // An EOF can arrive a moment before the exit is observable by waitpid.
+    let deadline = Instant::now() + Duration::from_millis(10);
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => return status.signal().map(|_| format!("Worker exited during activation ({status})")),
+            None if Instant::now() >= deadline => return None,
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+fn prepare_live_plugin_with_transport(
+    insert: &ClapLiveInsert,
+    rate: u32,
+    instrument: bool,
+    offline: bool,
+    force_pipe: bool,
+) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure> {
     if !insert.enabled {
-        return Err("Inactive live CLAP insert".into());
+        return Err(String::from("Inactive live CLAP insert").into());
     }
     let is_clap = insert.bundle.extension().is_some_and(|ext| ext == "clap");
     let is_vst3 = insert.bundle.extension().is_some_and(|ext| ext == "vst3");
@@ -203,14 +469,14 @@ fn prepare_live_plugin(
         return Err(format!(
             "Live CLAP/VST3 bundle unavailable: {}",
             insert.bundle.display()
-        ));
+        ).into());
     }
     if is_clap && insert.class_id.trim().is_empty() {
-        return Err("Select a CLAP effect class before enabling live processing".into());
+        return Err(String::from("Select a CLAP effect class before enabling live processing").into());
     }
     let host = crate::plugin_worker_path()?;
     if !host.is_file() {
-        return Err(format!("Live plug-in helper missing: {}", host.display()));
+        return Err(format!("Live plug-in helper missing: {}", host.display()).into());
     }
 
     // A malformed, oversized, wrong-format or wrong-class native state blob
@@ -220,14 +486,14 @@ fn prepare_live_plugin(
     if offline
         && let Err(err) = &decoded_state
     {
-        return Err(format!("Saved plug-in state is invalid: {err}"));
+        return Err(format!("Saved plug-in state is invalid: {err}").into());
     }
     let state_path = match decoded_state {
         Ok(Some(bytes)) => match write_live_state_file(&bytes) {
             Ok(path) => Some(path),
             Err(err) => {
                 if offline {
-                    return Err(err);
+                    return Err(err.into());
                 }
                 eprintln!("Rusty skipped saved plugin state: {err}");
                 None
@@ -246,30 +512,44 @@ fn prepare_live_plugin(
     if offline {
         effect.enable_offline_wait();
     }
+    // Live CLAP and VST3 use shared slots when available. Control payloads
+    // and offline audio use the paired worker's pipes.
+    let shm_host = if !offline && !force_pipe {
+        daw_engine::live_shm::HostShm::create(rate).map(|(shm, _)| shm)
+    } else {
+        None
+    };
     let control = worker.control();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<(String, bool)>(1);
     let path = insert.bundle.clone();
     let class_id = insert.class_id.clone();
     let child_state_path = state_path.clone();
+    let child_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let bridge_pid = Arc::clone(&child_pid);
+    let failure = Arc::new(std::sync::OnceLock::new());
+    let bridge_failure = Arc::clone(&failure);
     let bridge = std::thread::Builder::new()
         .name("rustie-live-clap-ipc".into())
         .spawn(move || {
             let mut command = Command::new(host);
+            let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
             if is_vst3 {
                 command
-                    .arg(if instrument {
-                        "stream-vst3-instrument"
-                    } else {
-                        "stream-vst3-effect"
+                    .arg(match (shm.is_some(), instrument) {
+                        (true, true) => "stream-vst3-shm-instrument",
+                        (true, false) => "stream-vst3-shm-effect",
+                        (false, true) => "stream-vst3-instrument",
+                        (false, false) => "stream-vst3-effect",
                     })
                     .arg(&path)
                     .arg(rate.to_string());
             } else {
                 command
-                    .arg(if instrument {
-                        "stream-clap-instrument"
-                    } else {
-                        "stream-clap-effect"
+                    .arg(match (shm.is_some(), instrument) {
+                        (true, true) => "stream-clap-shm-instrument",
+                        (true, false) => "stream-clap-shm-effect",
+                        (false, true) => "stream-clap-instrument",
+                        (false, false) => "stream-clap-effect",
                     })
                     .arg(&path)
                     .arg(&class_id)
@@ -284,9 +564,11 @@ fn prepare_live_plugin(
             let spawn = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::inherit())
                 .spawn();
+            drop(command);
             let Ok(mut child) = spawn else { return; };
+            bridge_pid.store(child.id(), Ordering::Relaxed);
             let (Some(mut input), Some(mut output)) =
                 (child.stdin.take(), child.stdout.take())
             else {
@@ -313,8 +595,12 @@ fn prepare_live_plugin(
                 return;
             }
             const AUDIO_BYTES: usize = LIVE_BLOCK * 2 * 4;
-            let mut encoded =
-                [0_u8; 1 + AUDIO_BYTES + LIVE_MIDI_PACKET_BYTES + LIVE_PARAM_PACKET_BYTES];
+            let mut encoded = [0_u8; 1
+                + AUDIO_BYTES
+                + LIVE_MIDI_PACKET_BYTES
+                + LIVE_PARAM_PACKET_BYTES
+                + 3
+                + MAX_TITLE_BYTES];
             // Every mode now waits for readiness. It proves the plugin loaded,
             // and carries plugin-reported latency into the parent's PDC sum.
             let mut ready = [0_u8; 9];
@@ -322,19 +608,24 @@ fn prepare_live_plugin(
                 || ready[0] != b'R'
             {
                 eprintln!("Live CLAP/VST3 worker did not report successful activation");
+                if let Some(reason) = signal_exit_during_activation(&mut child) {
+                    let _ = bridge_failure.set(reason);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return;
             }
-            let latency = u32::from_le_bytes(ready[1..5].try_into().unwrap());
-            let tail = u32::from_le_bytes(ready[5..9].try_into().unwrap());
-            worker.control().set_reported_latency(latency, tail);
+            let mut timing = PluginTiming::decode(ready[1..].try_into().unwrap());
+            worker.control().set_reported_latency(timing.latency, timing.tail);
             let resolved_class = if is_vst3 {
                 let mut uid = [0_u8; 32];
                 if !read_live_block(&mut output, &mut uid, Duration::from_millis(150))
                     || !uid.iter().all(u8::is_ascii_hexdigit)
                     || (!class_id.is_empty() && !uid.eq_ignore_ascii_case(class_id.as_bytes()))
                 {
+                    if let Some(reason) = signal_exit_during_activation(&mut child) {
+                        let _ = bridge_failure.set(reason);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return;
@@ -352,15 +643,127 @@ fn prepare_live_plugin(
             )
             .and_then(|bytes| decode_param_list(&bytes).ok()) else {
                 eprintln!("Live CLAP/VST3 worker sent no parameter list");
+                if let Some(reason) = signal_exit_during_activation(&mut child) {
+                    let _ = bridge_failure.set(reason);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return;
             };
-            worker.control().update_params(|table| table.load(list));
-            let _ = ready_tx.send(resolved_class);
+            worker.control().load_params(list);
+            let _ = ready_tx.send((resolved_class, shm.is_some()));
+            let control = worker.control();
             let mut first_block = true;
             let mut last_child_check = std::time::Instant::now();
-            while !worker.stopped() {
+            let mut last_exchange = std::time::Instant::now();
+            let mut command_bytes = Vec::new();
+            let mut pending_state = None;
+            if let Some(mut shm) = shm {
+                let _ = daw_engine::realtime::request_realtime_for_tid(
+                    daw_engine::realtime::current_kernel_tid(),
+                    daw_engine::realtime::DEFAULT_RT_PRIORITY,
+                );
+                while !worker.stopped() {
+                    // Editor commands must reach the worker even with a full audio queue.
+                    let block = if control.editor_command_pending() { None } else { worker.recv() };
+                    let Some(block) = block else {
+                        if last_child_check.elapsed() >= Duration::from_millis(20) {
+                            if !matches!(child.try_wait(), Ok(None)) {
+                                break;
+                            }
+                            last_child_check = std::time::Instant::now();
+                        }
+                        let editor_live = matches!(
+                            control.editor_state(),
+                            EditorState::Open | EditorState::Opening
+                        );
+                        let due = control.editor_command_pending()
+                            || (pending_state.is_none() && control.state_request_pending())
+                            || (pending_state.is_some() && last_exchange.elapsed() >= Duration::from_millis(5))
+                            || (editor_live && last_exchange.elapsed() >= Duration::from_millis(100));
+                        if due {
+                            let want_state = claim_state_request(&control, &mut pending_state);
+                            let refresh = editor_live && control.take_param_refresh();
+                            command_bytes.clear();
+                            let command = control.take_editor_command();
+                            if let Some(command) = &command {
+                                command.encode(&mut command_bytes);
+                            }
+                            encoded[0] = OPCODE_CONTROL
+                                | u8::from(want_state)
+                                | if refresh { OPCODE_REFRESH } else { 0 }
+                                | if command.is_some() { OPCODE_COMMAND } else { 0 };
+                            encoded[1..1 + command_bytes.len()]
+                                .copy_from_slice(&command_bytes);
+                            let timeout = Duration::from_millis(150);
+                            if !write_live_block(
+                                &mut input,
+                                &encoded[..1 + command_bytes.len()],
+                                timeout,
+                            ) {
+                                break;
+                            }
+                            let mut status = [0_u8; 1];
+                            if !read_live_block(&mut output, &mut status, timeout)
+                                || status[0] & STATUS_CONTROL == 0
+                                || !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state)
+                            {
+                                break;
+                            }
+                            last_exchange = std::time::Instant::now();
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_micros(350));
+                        continue;
+                    };
+                    let want_state = claim_state_request(&control, &mut pending_state);
+                    let refresh = worker.control().take_param_refresh();
+                    use daw_engine::live_shm::{FLAG_EDITOR_NOTICES, FLAG_PARAMS_REPORT, FLAG_STATE_REPLY, FLAG_WANT_REFRESH, FLAG_WANT_STATE};
+                    let flags = (if want_state { FLAG_WANT_STATE } else { 0 })
+                        | (if refresh { FLAG_WANT_REFRESH } else { 0 });
+                    let timeout = if first_block { Duration::from_millis(2_500) } else { Duration::from_millis(150) };
+                    let Some((mut processed, output_flags)) = shm.publish(&block, flags).and_then(|sequence| {
+                        shm.wait_done(sequence, std::time::Instant::now() + timeout)
+                            .map(|processed| (processed, shm.output_flags(sequence)))
+                    }) else {
+                        break;
+                    };
+                    first_block = false;
+                    processed.sequence = block.sequence;
+                    processed.transport = block.transport;
+                    if output_flags & PluginTiming::SHM_FLAG != 0
+                        && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
+                    {
+                        break;
+                    }
+                    processed.timing = Some(timing);
+                    let _ = worker.send(processed);
+                    if output_flags & daw_engine::plugin_params::SHM_PARAM_LIST != 0
+                        && !read_param_replacement(&mut output, &control, timeout)
+                    {
+                        break;
+                    }
+                    let report = if output_flags & FLAG_PARAMS_REPORT != 0 {
+                        let Some(report) = read_sized_message(&mut output, MAX_PARAM_REPORT_BYTES, timeout)
+                            .and_then(|bytes| decode_param_report(&bytes).ok()) else {
+                            eprintln!("Live plugin worker sent a broken parameter report");
+                            break;
+                        };
+                        control.report_params(&report);
+                        report
+                    } else {
+                        Vec::new()
+                    };
+                    if output_flags & FLAG_STATE_REPLY != 0 && !deliver_shm_state(&mut output, &control, &mut pending_state) {
+                        break;
+                    }
+                    if output_flags & FLAG_EDITOR_NOTICES != 0 && !read_editor_notices(&mut output, &control, timeout, &report) {
+                        eprintln!("Live CLAP worker sent a broken editor notice");
+                        break;
+                    }
+                }
+            } else {
+                while !worker.stopped() {
                 let Some(block) = worker.recv() else {
                     if last_child_check.elapsed() >= Duration::from_millis(20) {
                         if !matches!(child.try_wait(), Ok(None)) {
@@ -368,14 +771,54 @@ fn prepare_live_plugin(
                         }
                         last_child_check = std::time::Instant::now();
                     }
-                    std::thread::sleep(Duration::from_micros(350));
+                    // No audio is flowing (transport stopped): editor
+                    // commands, state requests and editor news still need
+                    // the worker, so send a control packet.
+                    let editor_live = matches!(
+                        control.editor_state(),
+                        EditorState::Open | EditorState::Opening
+                    );
+                    let due = control.editor_command_pending()
+                        || (pending_state.is_none() && control.state_request_pending())
+                        || (pending_state.is_some() && last_exchange.elapsed() >= Duration::from_millis(5))
+                        || (editor_live && last_exchange.elapsed() >= Duration::from_millis(100));
+                    if !due {
+                        std::thread::sleep(Duration::from_micros(350));
+                        continue;
+                    }
+                    let want_state = claim_state_request(&control, &mut pending_state);
+                    // Values moved in the plug-in's window reach the card.
+                    let refresh = editor_live && control.take_param_refresh();
+                    command_bytes.clear();
+                    let command = control.take_editor_command();
+                    if let Some(command) = &command {
+                        command.encode(&mut command_bytes);
+                    }
+                    encoded[0] = OPCODE_CONTROL
+                        | u8::from(want_state)
+                        | if refresh { OPCODE_REFRESH } else { 0 }
+                        | if command.is_some() { OPCODE_COMMAND } else { 0 };
+                    encoded[1..1 + command_bytes.len()].copy_from_slice(&command_bytes);
+                    let timeout = if offline { Duration::from_secs(5) } else { Duration::from_millis(150) };
+                    let mut status = [0_u8; 1];
+                    if !write_live_block(&mut input, &encoded[..1 + command_bytes.len()], timeout)
+                        || !read_live_block(&mut output, &mut status, timeout)
+                        || status[0] & STATUS_CONTROL == 0
+                        || !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state)
+                    {
+                        eprintln!("Live plugin worker stopped answering control packets");
+                        break;
+                    }
+                    last_exchange = std::time::Instant::now();
                     continue;
                 };
-                let want_state = worker.control().take_state_request();
-                let refresh = worker.control().take_param_refresh();
+                let want_state = claim_state_request(&control, &mut pending_state);
+                let refresh = control.take_param_refresh();
+                let command = control.take_editor_command();
                 encoded[0] = u8::from(want_state)
                     | if block.param_count > 0 { OPCODE_PARAMS } else { 0 }
-                    | if refresh { OPCODE_REFRESH } else { 0 };
+                    | if refresh { OPCODE_REFRESH } else { 0 }
+                    | if command.is_some() { OPCODE_COMMAND } else { 0 };
                 for (i, frame) in block.frames.iter().enumerate() {
                     let at = 1 + i * 8;
                     encoded[at..at + 4].copy_from_slice(&frame.left.to_le_bytes());
@@ -396,11 +839,34 @@ fn prepare_live_plugin(
                     send_size +=
                         encode_param_events(block.param_events(), &mut encoded[send_size..]);
                 }
+                if let Some(command) = &command {
+                    command_bytes.clear();
+                    command.encode(&mut command_bytes);
+                    encoded[send_size..send_size + command_bytes.len()]
+                        .copy_from_slice(&command_bytes);
+                    send_size += command_bytes.len();
+                }
                 // Do not trust a single POLLOUT to cover all 1,282 bytes.
                 // A hung child can leave only a few bytes of pipe capacity.
                 if !write_live_block(
                     &mut input,
-                    &encoded[..send_size],
+                    &encoded[..1],
+                    if offline {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(150)
+                    },
+                ) || !write_live_block(
+                    &mut input,
+                    &block.transport.encode(),
+                    if offline {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(150)
+                    },
+                ) || !write_live_block(
+                    &mut input,
+                    &encoded[1..send_size],
                     if offline {
                         Duration::from_secs(5)
                     } else {
@@ -408,11 +874,6 @@ fn prepare_live_plugin(
                     },
                 ) {
                     eprintln!("Live plugin child stopped consuming audio; using dry fallback");
-                    if want_state {
-                        worker
-                            .control()
-                            .deliver_state(Err("Plugin worker stopped accepting audio".into()));
-                    }
                     break;
                 }
                 let timeout = if offline {
@@ -425,76 +886,14 @@ fn prepare_live_plugin(
                 let mut status = [0_u8; 1];
                 if !read_live_block(&mut output, &mut status, timeout) {
                     eprintln!("Live plugin worker missed IPC deadline or exited; using dry fallback");
-                    if want_state {
-                        worker.control().deliver_state(Err(
-                            "Plugin worker missed the state deadline".into(),
-                        ));
-                    }
                     break;
                 }
                 if !read_live_block(&mut output, &mut encoded[..AUDIO_BYTES], timeout) {
                     eprintln!("Live plugin worker returned a truncated audio block; using dry fallback");
-                    if want_state {
-                        worker
-                            .control()
-                            .deliver_state(Err("Plugin worker returned truncated audio".into()));
-                    }
                     break;
                 }
                 first_block = false;
-                if want_state {
-                    if status[0] & 0x01 != 0 {
-                        let mut length = [0_u8; 4];
-                        if !read_live_block(
-                            &mut output,
-                            &mut length,
-                            Duration::from_millis(1_000),
-                        ) {
-                            worker
-                                .control()
-                                .deliver_state(Err("Plugin state length was truncated".into()));
-                            break;
-                        }
-                        let length = u32::from_le_bytes(length) as usize;
-                        if length > daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES {
-                            worker.control().deliver_state(Err(format!(
-                                "Plugin state is {length} bytes; limit is {}",
-                                daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES
-                            )));
-                            break;
-                        }
-                        let mut state = vec![0_u8; length];
-                        if !read_live_block(
-                            &mut output,
-                            &mut state,
-                            Duration::from_millis(1_000),
-                        ) {
-                            worker
-                                .control()
-                                .deliver_state(Err("Plugin state payload was truncated".into()));
-                            break;
-                        }
-                        worker.control().deliver_state(Ok(state));
-                    } else {
-                        worker
-                            .control()
-                            .deliver_state(Err("Plugin worker could not save native state".into()));
-                    }
-                }
-                if status[0] & STATUS_PARAMS != 0 {
-                    let Some(report) = read_sized_message(
-                        &mut output,
-                        MAX_PARAM_REPORT_BYTES,
-                        timeout,
-                    )
-                    .and_then(|bytes| decode_param_report(&bytes).ok()) else {
-                        eprintln!("Live plugin worker sent a broken parameter report");
-                        break;
-                    };
-                    worker.control().update_params(|table| {
-                        table.apply_report(&report);
-                    });
-                }
+                last_exchange = std::time::Instant::now();
                 let mut processed = block;
                 for (i, frame) in processed.frames.iter_mut().enumerate() {
                     let at = i * 8;
@@ -507,7 +906,39 @@ fn prepare_live_plugin(
                         frame.right = 0.0;
                     }
                 }
-                let _ = worker.send(processed);
+                if status[0] & PluginTiming::STATUS != 0
+                    && !read_plugin_timing(&mut output, &control, timeout, &mut timing)
+                {
+                    break;
+                }
+                processed.timing = Some(timing);
+                if status[0] & STATUS_AUDIO_SUBSTITUTED != 0 {
+                    let _ = worker.send_substituted(processed);
+                } else {
+                    let _ = worker.send(processed);
+                }
+                if !read_reply_trailers(&mut output, status[0], &control, timeout, &mut pending_state) {
+                    eprintln!("Live plugin worker sent a broken reply trailer");
+                    break;
+                }
+            }
+            }
+            if let Some(id) = pending_state {
+                control.deliver_state(id, Err("Plugin worker stopped before returning state".into()));
+            }
+            // A normal graph retirement stops the worker explicitly. Report
+            // unexpected process death or bridge termination to the UI only.
+            if !worker.stopped() {
+                let reason = match child.try_wait() {
+                    Ok(Some(status)) => format!("Worker exited ({status})"),
+                    Ok(None) => "Worker stopped responding to the audio bridge".into(),
+                    Err(error) => format!("Could not read the worker exit status: {error}"),
+                };
+                let _ = bridge_failure.set(reason);
+            }
+            // The editor window lived in the worker process.
+            if control.editor_state() != EditorState::Failed {
+                control.set_editor_state(EditorState::Closed);
             }
             drop(input);
             drop(output);
@@ -516,19 +947,37 @@ fn prepare_live_plugin(
         })
         .map_err(|e| format!("Start isolated CLAP audio bridge: {e}"))?;
     let ready = ready_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| {
-        format!(
-            "CLAP/VST3 could not be activated: {} ({})",
-            insert.bundle.display(),
-            insert.class_id
-        )
+        PluginActivationFailure {
+            message: format!(
+                "CLAP/VST3 could not be activated: {} ({})",
+                insert.bundle.display(), insert.class_id
+            ),
+            worker_crash: failure.get().cloned(),
+        }
     });
     if let Some(path) = state_path.as_ref() {
         let _ = fs::remove_file(path);
     }
+    let (class_id, shared) = ready?;
+    let bridge_delay_blocks = if shared {
+        daw_engine::live_plugin::SHARED_LIVE_DELAY_BLOCKS
+    } else {
+        daw_engine::live_plugin::LIVE_DELAY / LIVE_BLOCK
+    };
+    effect.set_bridge_delay_blocks(bridge_delay_blocks);
     let runtime = LivePluginRuntime {
-        class_id: ready?,
+        class_id,
+        bridge_delay_blocks,
         bridge,
         missed_blocks: effect.missed_counter(),
+        control: control.clone(),
+        adoption_key: 0,
+        pid: child_pid,
+        bundle: insert.bundle.clone(),
+        failure,
+        failure_reported: false,
+        track: 0,
+        slot: 0,
     };
     Ok((effect, control, runtime))
 }
@@ -578,6 +1027,119 @@ mod live_clap_tests {
         runtime.bridge.join().unwrap();
         assert_eq!(missed.load(Ordering::Relaxed), 0);
         assert!(peak > 0.001, "real offline plug-in returned peak {peak}");
+    }
+
+    #[test]
+    #[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
+    fn shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback() {
+        super::plugin_param_tests::with_fixture(|clap| {
+            for bundle in [clap, PathBuf::from(std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle"))] {
+                let mut insert = super::plugin_param_tests::fixture_insert(bundle.clone());
+                if bundle.extension().is_some_and(|s| s == "vst3") { insert.class_id.clear(); }
+                let (mut effect, _, runtime) = prepare_live_plugin(&insert, 48_000, false, false).unwrap();
+                let pid = runtime.pid.load(Ordering::Relaxed);
+                assert_ne!(pid, 0);
+                assert!(fs::read_to_string(format!("/proc/{pid}/maps")).unwrap().contains("memfd:rusty-live-shm"));
+                let mut worst = Duration::ZERO;
+                let render = |effect: &mut LivePluginEffect, worst: &mut Duration| {
+                    let start = std::time::Instant::now();
+                    let mut last = StereoFrame::ZERO;
+                    for _ in 0..128 { last = effect.process(StereoFrame { left: 0.25, right: 0.25 }); }
+                    *worst = (*worst).max(start.elapsed());
+                    last
+                };
+                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                // SAFETY: this test signals only the child PID it just created.
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
+                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                // SAFETY: resume the same owned child before testing process death.
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGCONT) }, 0);
+                for _ in 0..20 { render(&mut effect, &mut worst); std::thread::sleep(Duration::from_micros(2667)); }
+                // SAFETY: terminate only the isolated child of this test.
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+                for block in 0..20 {
+                    let last = render(&mut effect, &mut worst);
+                    if block > 8 { assert_eq!(last.left, 0.25, "dead effect uses latency-matched dry input"); }
+                    std::thread::sleep(Duration::from_micros(2667));
+                }
+                assert!(runtime.missed_blocks.load(Ordering::Relaxed) > 0);
+                assert!(worst < Duration::from_millis(10), "callback waited for worker: {worst:?}");
+                drop(effect);
+                let join_start = std::time::Instant::now();
+                runtime.bridge.join().unwrap();
+                assert!(join_start.elapsed() < Duration::from_secs(2));
+                eprintln!("normal shared entry {bundle:?}: PID {pid}, worst 128-frame callback {worst:?}, worker reaped");
+                assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "paced capacity measurement with external fixture"]
+    fn measure_paced_bridge_capacity() {
+        let path = PathBuf::from(std::env::var_os("RUSTY_SOAK_BUNDLE").expect("bundle"));
+        let class = std::env::var("RUSTY_SOAK_CLASS").unwrap_or_default();
+        let instances: u32 = std::env::var("RUSTY_SOAK_INSTANCES").unwrap().parse().unwrap();
+        let seconds: u64 = std::env::var("RUSTY_SOAK_SECONDS").unwrap().parse().unwrap();
+        let delay: usize = std::env::var("RUSTY_SOAK_DELAY").unwrap().parse().unwrap();
+        let force_pipe = std::env::var("RUSTY_SOAK_PIPE").is_ok_and(|value| value == "1");
+        let mut builder = GraphBuilder::new(48000);
+        builder.add_node(NodeSpec::master(MASTER_ID));
+        let mut runtimes = Vec::new();
+        let mut counters = Vec::new();
+        for id in 1..=instances {
+            let config = ClapLiveInsert {
+                uid: u64::from(id), bundle: path.clone(), class_id: class.clone(),
+                enabled: true, state: None, last_touched: None,
+            };
+            let (mut effect, _, runtime) = prepare_live_plugin_with_transport(&config, 48000, false, false, force_pipe).unwrap();
+            effect.set_bridge_delay_blocks(delay);
+            let mut spec = NodeSpec::audio(id, Source::Tone { frequency_hz: 440.0, phase: 0.0 });
+            spec.latency_samples = effect.declared_latency_samples();
+            counters.push(effect.missed_counter());
+            spec.effects.add_live(effect);
+            builder.add_node(spec).route(id, MASTER_ID, 1.0 / instances as f32);
+            runtimes.push(runtime);
+        }
+        let mut graph = builder.build().unwrap();
+        let mut output = [StereoFrame::ZERO; LIVE_BLOCK];
+        let start = std::time::Instant::now();
+        let cpu = || {
+            // SAFETY: zero initializes the output struct passed to getrusage.
+            let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: r points to valid writable storage.
+            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) }, 0);
+            let sec = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+            sec(r.ru_utime) + sec(r.ru_stime)
+        };
+        let cpu_start = cpu();
+        let mut worst = Duration::ZERO;
+        let mut overruns = 0;
+        let mut first_miss = None;
+        let mut peak = 0.0_f32;
+        let mut rendered = 0;
+        let stop_on_miss = std::env::var("RUSTY_SOAK_STOP_ON_MISS").is_ok_and(|value| value == "1");
+        for block in 0..seconds * 375 {
+            rendered = block + 1;
+            let deadline = start + Duration::from_nanos(block * 8_000_000 / 3);
+            if let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let now = std::time::Instant::now();
+            graph.render_block(block * LIVE_BLOCK as u64, &mut output);
+            worst = worst.max(now.elapsed());
+            for frame in &output { peak = peak.max(frame.left.abs()).max(frame.right.abs()); }
+            overruns += u64::from(start.elapsed() > Duration::from_nanos((block + 1) * 8_000_000 / 3));
+            if first_miss.is_none() && counters.iter().any(|c| c.load(Ordering::Relaxed) != 0) {
+                first_miss = Some(block);
+                if stop_on_miss { break; }
+            }
+        }
+        if first_miss.is_none() { assert!(peak > 0.001, "soak produced no audio"); }
+        let misses: Vec<_> = counters.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        eprintln!("soak {path:?} pipe={force_pipe} instances={instances} delay_blocks={delay} wall={:?} first_miss={first_miss:?} misses={misses:?} worst_callback={worst:?} schedule_overruns={overruns} host_cpu_seconds={:.6} rendered_blocks={rendered} peak={peak:.5}",start.elapsed(),cpu()-cpu_start);
+        drop(graph);
+        for runtime in runtimes { runtime.bridge.join().unwrap(); }
     }
 
     #[test]
@@ -701,7 +1263,7 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         state: None,
         last_touched: None,
     };
-    let (effect, control, _runtime) = prepare_live_clap(&binding, rate)?;
+    let (effect, control, runtime) = prepare_live_clap(&binding, rate)?;
     let missed = effect.missed_counter();
     let reported_latency = control.latency_samples() as usize;
     let mut builder = GraphBuilder::new(rate);
@@ -710,7 +1272,8 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         Source::Tone { frequency_hz: 440.0, phase: 0.0 }
     );
     generator.effects.add_live(effect);
-    generator.latency_samples = daw_engine::live_plugin::LIVE_DELAY + reported_latency;
+    let bridge_delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
+    generator.latency_samples = bridge_delay + reported_latency;
     builder.add_node(generator).add_node(NodeSpec::master(MASTER_ID));
     builder.route(9, MASTER_ID, 1.0);
     let mut graph = builder.build().map_err(|e| format!("Live CLAP graph: {e:?}"))?;
@@ -729,7 +1292,7 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         }
     }
     let deadline_misses = missed.load(Ordering::Relaxed);
-    println!("Live plugin graph probe: {blocks} blocks, {rate} Hz, peak {peak:.5}, dry fallback blocks {deadline_misses}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", daw_engine::live_plugin::LIVE_DELAY);
+    println!("Live plugin graph probe: {blocks} blocks, {rate} Hz, peak {peak:.5}, dry fallback blocks {deadline_misses}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", bridge_delay);
     if peak < 0.001 {
         return Err("Live plugin graph generated no nonzero samples".into());
     }
@@ -751,14 +1314,15 @@ pub(crate) fn probe_live_clap_instrument(path: &Path, class_id: &str, rate: u32)
         state: None,
         last_touched: None,
     };
-    let (instrument, control, _runtime) = prepare_live_instrument(&binding, rate)?;
+    let (instrument, control, runtime) = prepare_live_instrument(&binding, rate)?;
     let misses = instrument.missed_counter();
     let reported_latency = control.latency_samples() as usize;
     let mut builder = GraphBuilder::new(rate);
     let mut spec = NodeSpec::midi(9);
     spec.source = Source::Silence;
     spec.effects.add_live(instrument);
-    spec.latency_samples = daw_engine::live_plugin::LIVE_DELAY + reported_latency;
+    let bridge_delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
+    spec.latency_samples = bridge_delay + reported_latency;
     builder.add_node(spec).add_node(NodeSpec::master(MASTER_ID));
     builder.route(9, MASTER_ID, 1.0);
     let mut graph = builder.build().map_err(|e| format!("CLAP instrument graph: {e:?}"))?;
@@ -788,7 +1352,7 @@ pub(crate) fn probe_live_clap_instrument(path: &Path, class_id: &str, rate: u32)
         }
     }
     let missed = misses.load(Ordering::Relaxed);
-    println!("Live MIDI instrument graph: {blocks} blocks, {rate} Hz, peak {peak:.5}, missed blocks {missed}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", daw_engine::live_plugin::LIVE_DELAY);
+    println!("Live MIDI instrument graph: {blocks} blocks, {rate} Hz, peak {peak:.5}, missed blocks {missed}, bridge latency {} samples, plugin-reported latency {reported_latency} samples", bridge_delay);
     if peak < 0.002 { return Err("Realtime CLAP MIDI instrument produced no sound".into()); }
     if missed > blocks / 2 {
         return Err(format!("Realtime CLAP instrument missed {missed}/{blocks} blocks"));

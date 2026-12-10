@@ -71,27 +71,33 @@ impl Default for SamplerParams {
 
 impl SamplerParams {
     pub fn from_state(state: &daw_core::SamplerState) -> Self {
-        let start = state.start.clamp(0.0, 0.999);
-        let end = state.end.clamp(start + 0.001, 1.0);
+        use daw_core::sampler_params::SamplerParam as P;
+        let clamp = |parameter: P, value: f32| {
+            let (min, max) = parameter.range();
+            value.clamp(min, max)
+        };
+        let start = clamp(P::Start, state.start);
+        let (gap, end_max) = P::End.range();
+        let end = state.end.clamp(start + gap, end_max);
         Self {
             root_note: state.root_note.min(127),
-            tune_st: state.tune_st.clamp(-24.0, 24.0),
-            fine_ct: state.fine_ct.clamp(-100.0, 100.0),
+            tune_st: clamp(P::Tune, state.tune_st),
+            fine_ct: clamp(P::Fine, state.fine_ct),
             start,
             end,
             loop_on: state.loop_on,
-            loop_start: state.loop_start.clamp(0.0, 1.0),
-            loop_end: state.loop_end.clamp(0.0, 1.0),
-            attack_s: state.attack_s.clamp(0.0, 10.0),
-            decay_s: state.decay_s.clamp(0.0, 10.0),
-            sustain: state.sustain.clamp(0.0, 1.0),
-            release_s: state.release_s.clamp(0.0, 10.0),
-            cutoff_hz: state.cutoff_hz.clamp(20.0, 20_000.0),
-            resonance: state.resonance.clamp(0.0, 1.0),
-            velocity_sens: state.velocity_sens.clamp(0.0, 1.0),
+            loop_start: clamp(P::LoopStart, state.loop_start),
+            loop_end: clamp(P::LoopEnd, state.loop_end),
+            attack_s: clamp(P::Attack, state.attack_s),
+            decay_s: clamp(P::Decay, state.decay_s),
+            sustain: clamp(P::Sustain, state.sustain),
+            release_s: clamp(P::Release, state.release_s),
+            cutoff_hz: clamp(P::Cutoff, state.cutoff_hz),
+            resonance: clamp(P::Resonance, state.resonance),
+            velocity_sens: clamp(P::Velocity, state.velocity_sens),
             mono: state.mono,
-            glide_s: state.glide_s.clamp(0.0, 5.0),
-            gain: state.gain.clamp(0.0, 2.0),
+            glide_s: clamp(P::Glide, state.glide_s),
+            gain: clamp(P::Gain, state.gain),
         }
     }
 
@@ -241,6 +247,8 @@ pub struct SamplerInstrument {
     shared: SamplerHandle,
     seen_generation: u32,
     params: SamplerParams,
+    overrides: [Option<f32>; CELLS],
+    manual_cells: [f32; CELLS],
     derived: Derived,
     voices: [Voice; SLOTS],
     held: [u8; 16],
@@ -288,6 +296,8 @@ impl SamplerInstrument {
             sample,
             seen_generation: shared.params.generation(),
             params: shared.params(),
+            overrides: [None; CELLS],
+            manual_cells: shared.params.load(),
             shared,
             derived: Derived::default(),
             voices: [Voice::default(); SLOTS],
@@ -368,12 +378,27 @@ impl SamplerInstrument {
         }
     }
 
+    fn apply_overrides(&mut self) {
+        let mut cells = self.manual_cells;
+        for (cell, value) in cells.iter_mut().zip(&self.overrides) {
+            if let Some(value) = value {
+                *cell = *value;
+            }
+        }
+        let mut params = SamplerParams::from_cells(&cells);
+        params.end = params.end.max(params.start + 0.001).min(1.0);
+        if params != self.params {
+            self.params = params;
+            self.derive();
+        }
+    }
+
     fn refresh_params(&mut self) {
         let generation = self.shared.params.generation();
         if generation != self.seen_generation {
             self.seen_generation = generation;
-            self.params = SamplerParams::from_cells(&self.shared.params.load());
-            self.derive();
+            self.manual_cells = self.shared.params.load();
+            self.apply_overrides();
         }
     }
 
@@ -495,6 +520,21 @@ impl SamplerInstrument {
 }
 
 impl Instrument for SamplerInstrument {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.params.to_cells().get(param).copied()
+    }
+    fn set_native_automation_frame(&mut self, values: &[Option<f32>]) {
+        self.overrides.fill(None);
+        for (dst, value) in self.overrides.iter_mut().zip(values) {
+            *dst = *value;
+        }
+        self.refresh_params();
+        self.apply_overrides();
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        self.shared.params.load().get(param).copied()
+    }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.refresh_params();
         let smooth = self.smooth;
@@ -770,6 +810,55 @@ impl Instrument for SamplerInstrument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampler_contract_indices_address_the_existing_atomic_cells() {
+        use daw_core::sampler_params::SamplerParam as P;
+        let state = daw_core::SamplerState {
+            root_note: 63,
+            tune_st: -4.0,
+            fine_ct: 23.0,
+            start: 0.1,
+            end: 0.9,
+            loop_on: true,
+            loop_start: 0.2,
+            loop_end: 0.8,
+            attack_s: 0.12,
+            decay_s: 0.4,
+            sustain: 0.6,
+            release_s: 0.7,
+            cutoff_hz: 1234.0,
+            resonance: 0.3,
+            velocity_sens: 0.4,
+            mono: true,
+            glide_s: 0.5,
+            gain: 1.2,
+            ..Default::default()
+        };
+        let cells = SamplerParams::from_state(&state).to_cells();
+        for (param, value) in [
+            (P::RootNote, 63.0),
+            (P::Tune, -4.0),
+            (P::Fine, 23.0),
+            (P::Start, 0.1),
+            (P::End, 0.9),
+            (P::LoopOn, 1.0),
+            (P::LoopStart, 0.2),
+            (P::LoopEnd, 0.8),
+            (P::Attack, 0.12),
+            (P::Decay, 0.4),
+            (P::Sustain, 0.6),
+            (P::Release, 0.7),
+            (P::Cutoff, 1234.0),
+            (P::Resonance, 0.3),
+            (P::Velocity, 0.4),
+            (P::Mono, 1.0),
+            (P::Glide, 0.5),
+            (P::Gain, 1.2),
+        ] {
+            assert_eq!(cells[param as usize], value, "{param:?}");
+        }
+    }
 
     const RATE: u32 = 48_000;
 

@@ -1,5 +1,120 @@
 # Changelog
 
+## 9 December 2026: MIDI effects (brief 170)
+
+- Add ARP, CHORD, SCALE, NOTE LEN, RANDOM, VELOCITY and PITCH from the Library's MIDI category tile, and play them in order before the instrument in the Channel for Arrangement, live MIDI, Session and WAV export.
+- Schema 9 preserves MIDI effect order, settings and automation targets. MIDI FX parameters support Arrangement Hold and Curve automation.
+- Compatible live edits preserve held notes and scheduled releases. Device removal, stop and Arrangement loop wrap release generated notes. RANDOM produces identical sequences for playback and export of the same project.
+
+## 8 December 2026: Plug-in transport and latency (brief 120)
+
+- Live CLAP and VST3 workers receive block-start tempo, meter, playback and recording state, loop bounds, and position. Parameter gestures in native editors feed the last-touched automation action.
+- When a plug-in changes latency, Rusty adjusts compensation while playback continues. The compensated export keeps impulses at their project frames in the dynamic CLAP fixture.
+
+## 7 December 2026: Physical channel routing (brief 095)
+
+- ALSA and JACK inputs expose mono channels and complete stereo pairs when the route reports them. The Mixer can route Master, tracks and returns to a verified physical output pair for the current project session.
+- Stereo defaults, legacy input selections and stereo export remain available. Unassigned physical channels are silent.
+
+## 7 December 2026: Direct device recovery (brief 092)
+
+- Audio Settings can pin an ALSA output by PCM identity. Devices resolves saved ALSA inputs across card renumbering and shows the active input.
+- JACK capture and playback detect lost connections independently. An interrupted take is finalized to its WAV and can be reopened in the project.
+- The audio status distinguishes backend XRUN reports from inferred callback gaps.
+
+## 7 December 2026: Recording input calibration (brief 090)
+
+- Audio Settings measures the selected recording route's loopback and saves a per-route offset with a manual override.
+- Hardware takes use that correction on the timeline. Live monitoring follows small input/output clock differences independently of the WAV.
+
+## 6 December 2026: Standalone JACK stereo capture (brief 030)
+
+- JACK playback and recording follow the running server's rate and period. Select JACK in Audio Settings and JACK capture in Devices. Restart playback to pick up a newly available server.
+
+## 6 December 2026: Media budget and cached waveforms (brief 070)
+
+- Settings > Audio stores the disk-streaming switch and the media budget. The live compiler streams the longest resident files when the budget is exceeded. Audio RAM shows shared PCM and prepared windows, and DISK shows read-ahead starvation.
+- Arrangement, Session and the clip editor read zoom-appropriate mip levels from the cached peak pyramid.
+
+## 6 December 2026: Session and recording disk streaming (brief 060)
+
+- Long Session slots launch, loop, switch and stop from the shared disk media cache. The existing quantization and gain ramps apply to resident and streamed slots.
+- Long takes start playback directly from the finalized WAV. The writer prepares hashes and waveform peaks during capture. Reopened projects use the usual media cache. A competing writer cannot overwrite an existing final WAV or claim another take’s partial file.
+
+## 5 December 2026: Arrangement disk streaming (brief 050)
+
+- Long Arrangement imports play from a session-rate disk cache with read-ahead for edited clips and loops. Set `RUSTIE_STREAMING=0` before launch to keep the resident playback path.
+
+## 5 December 2026: Count-in and punch recording (launch 12 PR A)
+
+- CNT cycles through 1, 2 or 4 bars of count-in or off. The transport shows a negative bar count before the take begins.
+- PUNCH enables a second Arrangement ruler bracket for bounded physical input, track-tap and MIDI recording.
+- Project schema 6 saves count-in and punch settings. Projects from schema 5 and earlier load with both modes off.
+
+## 5 December 2026: Retrospective MIDI capture (launch 12)
+
+- Capture recent hardware MIDI with CAPTURE or Ctrl+Shift+R. The result is an editable Arrangement clip with its original playback timing, or it starts at the playhead when the performance was played while stopped.
+- Estimate the tempo of a steady stopped performance in an empty project. One Undo removes the clip and restores the previous tempo.
+- Use OVR during regular MIDI recording to add notes and controllers to the clip at the take start.
+
+## 5 December 2026: Piano Roll and MIDI note tools (launch 14)
+
+- Added a quantize dialog with remembered settings, adjustable note transforms, chord stamping, Euclidean rhythms, and chord detection.
+- Edit several Arrangement MIDI clips on one timeline, display read-only ghosts from other clips, and toggle note names or velocity colors.
+- Added Piano Roll shortcuts for quantize, nudging, octave shifts, duplication, and velocity. Note tools and generators use document undo and redo.
+
+## 4 December 2026: Read-ahead transport (launch 24C)
+
+- Added the per-voice read-ahead transport in `media`: one normal-priority
+  reader thread services lock-free per-voice rings filled two seconds ahead in
+  the playback direction, forward and reverse, through the checksummed cache
+  reader. Seeks publish position, direction and generation together. Voices
+  use shared RAM windows for prepared starts and separate ring cursors.
+  Interpolated reads and loop seams use the same Hermite calculation as clip
+  playback. Starvation counts one episode per gap, and recovery fades carry
+  across render blocks. Arrangement, Session and export wiring follow in
+  later stages.
+
+## 4 December 2026: Track printing and Arrangement export (launch 13)
+
+- Bounce a track, group, or selected time range to a new Arrangement audio track. Freeze replays a hidden render while the original clips and devices remain available to Unfreeze. Flatten replaces the chain with its printed audio.
+- File → Export offers WAV, FLAC, MP3 and MIDI. Audio jobs can print the mix, selected channels or stems at a chosen rate, apply dither or normalization, and report true peak and integrated loudness from the written files.
+- Default stems cover direct tracks, groups and returns. They keep the same frame count, including with the optional shared tail. The export can be cancelled before publication.
+
+## 4 December 2026: Plug-in workers survive edits (launch 04, PR A)
+
+- **Plug-ins keep running through structural edits.** While the Arrangement
+  plays, adding a device, renaming a track or editing clips no longer respawns
+  an unchanged plug-in's isolated worker: the running effect and its bridge
+  move into the new graph at the live swap (`EffectRack::adopt_live_from`,
+  keyed by the insert's stable identity). A held synth note keeps sounding;
+  the child process keeps its PID. Changed bundles, classes or chain places
+  respawn as before.
+- Adoption is planned only for live swaps; stopped edits, Session playback and
+  recording keep the full restart path. If a planned adoption misses, the UI
+  rebuilds once so the insert respawns instead of staying dry.
+- No project-format change; no new dependencies.
+## 4 December 2026: Stereo track-input recording (launch 08A)
+
+- Audio tracks can monitor and record another track at Pre FX, Post FX, or
+  Post Mixer, or capture the master mix. WAV takes use the graph's latency
+  compensation and retain their sample-aligned position when reopened.
+
+## 4 December 2026: Nested mixer groups (launch 08A)
+
+- Group buses can route into other groups. Arrangement fold arrows hide or
+  reveal descendants without changing playback. Group moves reject routing
+  cycles, and solo follows the selected channel through its parent buses.
+
+- Launch 07A: Arrangement lanes for FILTER resonance and BITCRUSHER wet, with graph-local ramps and manual fallback.
+
+## 3 December 2026: Stable native device IDs (launch 07A checkpoint)
+
+- Project format 5 adds persistent native instrument IDs and space for device, send and master automation lanes. Projects from format 4 and earlier retain their existing volume, pan and plug-in lanes.
+- Copying a channel gives its native devices new IDs and moves the copied lane links with them. Replacing a device of the same kind leaves the old lanes attached to their original ID.
+- Master volume, send levels and FILTER cutoff run in Arrangement playback and WAV export. On a track or master FILTER card, **Show cutoff automation** creates or reveals a lane at the current manual cutoff. Right-click a mixer send knob and select **Show send automation** to create a send lane. Other native effect and instrument parameters remain in development.
+- Saving an upgraded project retains tempo ramps and meter changes from brief 11 builds.
+
 ## 4 December 2026: Long-audio cache foundation (launch 24B)
 
 - Added a standalone media loader with bounded decoding, reusable session-rate
@@ -14,6 +129,22 @@
 - Repository content now has its own explicit licence allowlist in `CONTENT_SOURCES.json` (`CC0-1.0`, `GPL-3.0-or-later`, `MIT`). The guard rejects any repository entry outside it, including `Unspecified`, and rejects an allowlist that contains non-commercial, proprietary, SSPL or BUSL terms. Previously only download sources were checked against a list.
 - The content scan now covers every supported audio/content suffix, including FLAC, AIFF, M4A and MIDI, and includes the top-level `assets/` root. An unregistered FLAC can no longer pass.
 - New negative fixture tests reproduce both review findings; the guard suite grows from 18 to 24 tests. This is still an engineering check, not legal advice, and it does not approve the existing Ubuntu Font Licence, advisory or BSD-1-Clause items.
+
+## 2 December 2026: Plug-in windows (launch 03A)
+
+- Every CLAP or VST3 plug-in card has an EDIT key: it opens the plug-in's own window, titled "<track> · <plug-in>", at the size the plug-in asks for (resizable when the plug-in allows it). Double-click the plug-in's name on the card for the same, or use Plug-ins > Show plug-in windows to open every window of the selected track. Instruments on MIDI tracks have the same key.
+- The window runs inside the plug-in's own worker process, on a thread of its own. A test opened and closed a CLAP editor 20 times while audio streamed, with no late block. On a Wayland desktop the window runs through XWayland, as most Linux plug-in windows are X11 only.
+- VST3 editor calls, state capture and parameter text run independently of processing. The Xvfb fixtures exercise dual- and single-component effects and instruments, including native-state restore and reopening an editor after a worker crash.
+- Closing the window from its title bar is remembered; windows also open when the transport is stopped. Which windows are open is not saved in the project: a reopened song starts with them closed. If a plug-in crashes, its window goes with it and the card shows CRASHED with a RELOAD key; the track keeps playing dry (or silent for an instrument) meanwhile.
+- No change to the project file format.
+
+## 2 December 2026: Plug-in parameter automation (launch 02B)
+
+- Any automatable plug-in parameter can now have an automation lane under its track, drawn and edited like volume and pan. Right-click a parameter knob in the plug-in card and choose Show automation, or use the track menu's Automation ▸ Show last-moved plug-in parameter.
+- Automation reaches the plug-in on the exact sample, follows seeks and loops, and is in exported WAV files exactly as you hear it. The knob in the card follows the lane while it plays.
+- The card's AUTOMATED key lists only the parameters that have a lane.
+- Project files are now format version 4 (after launch 06's version 3): each plug-in, including plug-ins on Return and group tracks, gets a fixed id the lanes point at. Projects saved before this, with or without returns and sends, open normally; a version 4 project opens read-only in older Rusty builds.
+
 ## 2 December 2026: Factory sound previews and Library player (launch 22a)
 
 - **Hear a factory sound before loading it.** Every factory instrument, drum kit, one-shot, loop and built-in PNO-1/EPN-1/SYN-1/FM-1 preset can have a short Ogg Vorbis demo. Single-clicking a Factory row starts it immediately; dragging still inserts the sound.
@@ -207,3 +338,7 @@
 - [21 November integration change log](docs/CHANGELOG_2026-11-21.md)
 - [17 November UI change log](docs/CHANGELOG_2026-11-17.md)
 - [Chronology and report index](docs/DEVELOPMENT_STORY.md)
+
+- Manual 130: extend validated shared-memory live audio to VST3 effects and
+  instruments, reject malformed transport/event slots as misses, and cover
+  both VST3 component layouts plus worker retention and fault handling.

@@ -5,7 +5,7 @@
 //! SYN-1, EPN-1, FM-1, PNO-1) and built-in effects, so the project opens on
 //! any machine with no samples, SoundFonts or plug-ins installed.
 //!
-//!     cargo run -p daw-engine --example showcase_project -- showcase.slate.json
+//!     cargo run -p daw-engine --example showcase_project -- showcase.rusty
 
 use daw_core::drum_rack::{DRUM_RACK_BANK, DrumRackState, SampleRef};
 use daw_core::groove::GrooveSettings;
@@ -217,6 +217,7 @@ fn lane(target: AutomationTarget, points: &[(f64, f32)]) -> AutomationLane {
         .map(|&(bar, value)| AutomationPoint {
             time: t(bar * BAR),
             value,
+            segment: Default::default(),
         })
         .collect();
     lane
@@ -225,7 +226,7 @@ fn lane(target: AutomationTarget, points: &[(f64, f32)]) -> AutomationLane {
 fn main() {
     let path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "showcase.slate.json".into());
+        .unwrap_or_else(|| "showcase.rusty".into());
 
     let mut project = Project::new("Ember Night", Tempo::from_bpm(112.0).unwrap());
     project.time_signature = TimeSignature {

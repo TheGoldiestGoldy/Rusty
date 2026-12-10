@@ -12,6 +12,7 @@ enum LibraryItem {
     /// A native device by its `NATIVE_DEVICES` sentinel bank.
     Native(&'static str),
     Effect(BuiltinEffectKind),
+    MidiEffect(MidiEffectKind),
     Plugin(PathBuf),
     Sample(PathBuf),
     /// A Standard MIDI File.
@@ -35,6 +36,7 @@ impl LibraryItem {
             Self::Native(bank) => daw_core::native_device(bank)
                 .map_or_else(|| (*bank).to_string(), |device| device.name.to_string()),
             Self::Effect(kind) => kind.label().to_string(),
+            Self::MidiEffect(kind) => kind.label().to_string(),
             Self::Plugin(path) | Self::Sample(path) | Self::Midi(path) => file(path),
             Self::FactorySample(_, _, path) => file(path),
             Self::FactoryInstrument(_, _, name) => name.clone(),
@@ -57,6 +59,8 @@ fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
         (LibraryItem::Plugin(_), Some(TrackKind::Master)) => false,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), Some(_)) => true,
         (LibraryItem::Effect(_) | LibraryItem::Plugin(_), None) => false,
+        (LibraryItem::MidiEffect(_), Some(TrackKind::Midi) | None) => true,
+        (LibraryItem::MidiEffect(_), _) => false,
         (LibraryItem::Sample(_), Some(TrackKind::Audio) | None) => true,
         (LibraryItem::Sample(_), _) => false,
         (LibraryItem::Midi(_), Some(TrackKind::Midi) | None) => true,
@@ -95,6 +99,17 @@ fn library_drop_on_target(
     None
 }
 
+/// A narrow slot between cards gets the drop before the whole channel does.
+fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<LibraryItem> {
+    let item = egui::DragAndDrop::payload::<LibraryItem>(ui.ctx())?;
+    if !matches!(&*item, LibraryItem::Effect(_))
+        && !matches!(&*item, LibraryItem::Plugin(path) if matches!(plugin_format(path), Some("CLAP" | "VST3")))
+    {
+        return None;
+    }
+    library_drop_on(ui, rect, Some(TrackKind::Audio))
+}
+
 /// Label that follows the pointer while a Library item is dragged.
 fn paint_library_drag_ghost(ctx: &egui::Context) {
     let Some(item) = egui::DragAndDrop::payload::<LibraryItem>(ctx) else { return };
@@ -113,15 +128,23 @@ impl Studio {
     /// Apply a dropped Library item to `target` (a track id), or to a new
     /// track when dropped on empty Arrangement space.
     fn apply_library_drop(&mut self, target: Option<u64>, item: LibraryItem) {
+        self.apply_library_drop_before(target, item, None);
+    }
+
+    fn apply_library_drop_before(&mut self, target: Option<u64>, item: LibraryItem, before: Option<TrackEffectRef>) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "Finish the take before changing devices".into();
             return;
         }
-        let kind = target.and_then(|id| self.project.tracks.iter().find(|t| t.id == id))
-            .map(|track| track.kind);
-        if target.is_some() && kind.is_none() {
+        let track = target.and_then(|id| self.project.tracks.iter().find(|track| track.id == id));
+        if target.is_some() && track.is_none() {
             return;
         }
+        if self.view == View::Arrangement && track.is_some_and(|track| track.frozen.is_some()) {
+            self.error = Some("Unfreeze the track before changing Arrangement media or devices".into());
+            return;
+        }
+        let kind = track.map(|track| track.kind);
         if !library_item_accepts(&item, kind) {
             self.status = match item {
                 LibraryItem::Instrument(_) | LibraryItem::Native(_) | LibraryItem::Device(..)
@@ -130,6 +153,7 @@ impl Studio {
                 }
                 LibraryItem::Sample(_) | LibraryItem::FactorySample(..) => "Audio files go on Audio tracks".into(),
                 LibraryItem::Midi(_) => "MIDI files go on MIDI tracks or empty space".into(),
+                LibraryItem::MidiEffect(_) => "MIDI effects go on MIDI tracks".into(),
                 _ => "Drop effects onto a track, the FX chain or a mixer strip".into(),
             };
             return;
@@ -163,9 +187,12 @@ impl Studio {
                 self.load_native_device(target, bank);
             }
             LibraryItem::Effect(kind) => {
-                self.add_builtin_effect(kind);
+                self.add_builtin_effect_before(kind, before);
             }
-            LibraryItem::Plugin(path) => self.request_plugin_insert(path),
+            LibraryItem::MidiEffect(kind) => {
+                self.add_midi_effect(kind);
+            }
+            LibraryItem::Plugin(path) => self.request_plugin_insert_before(path, before),
             LibraryItem::Sample(path) => {
                 if target.is_none() {
                     self.selected_track = None;

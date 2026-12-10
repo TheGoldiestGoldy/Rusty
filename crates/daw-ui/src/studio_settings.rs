@@ -12,10 +12,12 @@ const SETTINGS_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
 const AUDIO_DRIVER_CHOICES: [(Backend, &str, &str); 3] = [
     (Backend::Alsa, "ALSA", "Talks to the sound card directly. Lowest delay, but the card must be free."),
     (Backend::PulseAudio, "PULSEAUDIO", "Plays through the desktop sound server. Works alongside other apps."),
-    (Backend::Jack, "PIPEWIRE-JACK", "Plays through JACK or PipeWire-JACK. The server sets the rate and buffer."),
+    (Backend::Jack, "JACK", "Plays through standalone JACK or PipeWire-JACK. The server sets the rate and buffer."),
 ];
 /// Autosave counts offered in Settings > GENERAL.
 const AUTOSAVE_KEEP_CHOICES: [usize; 4] = [3, 5, 10, 20];
+const MEDIA_BUDGET_MB: [usize; 5] = [256, 512, 1024, 2048, 4096];
+const DEFAULT_MEDIA_BUDGET_MB: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SettingsSection {
@@ -43,6 +45,16 @@ impl LibrarySide {
         }
     }
 }
+
+const LIBRARY_SIDE_CHOICES: [(LibrarySide, &str, &str); 2] = [
+    (LibrarySide::Left, "LEFT", "Pin the Library to the left edge of the window, beside the track names."),
+    (LibrarySide::Right, "RIGHT", "Pin the Library to the right edge of the window."),
+];
+const HOVER_MODE_CHOICES: [(HoverHelpMode, &str, &str); 3] = [
+    (HoverHelpMode::Readout, "READOUT", "Explain what the pointer is over in the readout at the top."),
+    (HoverHelpMode::Tooltips, "TOOLTIPS", "Classic floating tooltips; the readout is hidden."),
+    (HoverHelpMode::Both, "BOTH", "The readout plus floating tooltips after a short rest."),
+];
 
 /// The saved Library side. A missing, unreadable or unknown file means LEFT.
 fn load_library_side(dir: Option<&Path>) -> LibrarySide {
@@ -84,8 +96,15 @@ struct AppSettings {
     /// never write to the real home folder unless they point it at a
     /// temporary folder.
     config_dir: Option<PathBuf>,
+    input_calibrations: InputCalibrations,
+    confirmed_input_calibrations: BTreeSet<String>,
+    calibration_job: Option<CalibrationJob>,
+    calibration_status: Option<String>,
+    alsa_output: Option<cpal::DeviceId>,
     /// None = AUTO: follow the sound server.
     preferred_sample_rate: Option<u32>,
+    media_streaming: bool,
+    media_budget_mb: usize,
     autosave_keep: usize,
     /// Plug-in folders the user added, scanned after the standard ones.
     plugin_folders: Vec<PathBuf>,
@@ -103,7 +122,14 @@ impl Default for AppSettings {
             open: false,
             section: SettingsSection::default(),
             config_dir: None,
+            input_calibrations: BTreeMap::new(),
+            confirmed_input_calibrations: BTreeSet::new(),
+            calibration_job: None,
+            calibration_status: None,
+            alsa_output: None,
             preferred_sample_rate: None,
+            media_streaming: true,
+            media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
             autosave_keep: AUTOSAVE_KEEP_DEFAULT,
             plugin_folders: Vec::new(),
             library_side: LibrarySide::default(),
@@ -157,6 +183,11 @@ impl AppSettings {
         let preferred_sample_rate = read_pref(dir, "sample-rate")
             .and_then(|text| text.trim().parse().ok())
             .filter(|rate| SETTINGS_SAMPLE_RATES.contains(rate));
+        let media_streaming = read_pref(dir, "media-streaming").as_deref().map(str::trim) != Some("0");
+        let media_budget_mb = read_pref(dir, "media-budget-mb")
+            .and_then(|text| text.trim().parse().ok())
+            .filter(|mb| MEDIA_BUDGET_MB.contains(mb))
+            .unwrap_or(DEFAULT_MEDIA_BUDGET_MB);
         let autosave_keep = read_pref(dir, "autosave-keep")
             .and_then(|text| text.trim().parse().ok())
             .filter(|keep| AUTOSAVE_KEEP_CHOICES.contains(keep))
@@ -171,11 +202,18 @@ impl AppSettings {
             })
             .unwrap_or_default();
         let library_side = load_library_side(dir);
-        Self { config_dir, preferred_sample_rate, autosave_keep, plugin_folders, library_side, ..Self::default() }
+        let input_calibrations = load_input_calibrations(dir);
+        let alsa_output = read_pref(dir, "alsa-output").and_then(|text| text.trim().parse::<cpal::DeviceId>().ok())
+            .filter(|id| id.host() == cpal::HostId::Alsa && !id.id().is_empty());
+        Self { config_dir, input_calibrations, alsa_output, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
         write_pref(self.config_dir.as_deref(), name, contents)
+    }
+
+    fn media_budget_bytes(&self) -> usize {
+        self.media_budget_mb * 1024 * 1024
     }
 }
 
@@ -236,13 +274,20 @@ impl Studio {
 
     /// Change the audio driver, remember it and reopen the stream.
     fn set_backend(&mut self, backend: Backend) {
-        if backend == self.backend {
+        if backend == self.backend || self.settings.calibration_job.is_some() {
             return;
         }
         if self.recorder.is_some() {
             self.error = Some("Finish the take before changing the audio driver".into());
             return;
         }
+        self.capture_devices = None;
+        self.capture_refresh = None;
+        self.input_probes.clear();
+        self.session_input_channels.clear();
+        self.hardware_outputs = HardwareOutputRouting::default();
+        self.settings.confirmed_input_calibrations.clear();
+        self.clear_device_recovery();
         self.backend = backend;
         if let Err(error) = self.settings.save("audio-backend", backend_key(backend)) {
             self.error = Some(format!("Could not save the audio driver: {error}"));
@@ -255,6 +300,7 @@ impl Studio {
     fn set_preferred_sample_rate(&mut self, rate: Option<u32>) {
         if rate == self.settings.preferred_sample_rate
             || rate.is_some_and(|rate| !SETTINGS_SAMPLE_RATES.contains(&rate))
+            || self.settings.calibration_job.is_some()
         {
             return;
         }
@@ -339,8 +385,9 @@ impl Studio {
         } else {
             buffer_latency_ms(info.requested_fixed_buffer_frames.unwrap_or(self.buffer_frames), info.sample_rate)
         };
-        let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
-        let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS · XRUN {xruns}",
+        let xruns = telemetry.health.backend_xruns.load(Ordering::Relaxed);
+        let gaps = telemetry.health.timing_gaps.load(Ordering::Relaxed);
+        let mut line = format!("{} · {} HZ · {buffer} · {latency:.1} MS · XRUN {xruns} · GAPS {gaps}",
             info.backend.to_uppercase(), info.sample_rate);
         // The device may run at another rate than asked: ALSA opens what it
         // can, PulseAudio resamples to the server's rate.
@@ -505,6 +552,10 @@ impl Studio {
     }
 
     fn settings_audio(&mut self, ui: &mut egui::Ui) {
+        if self.settings.calibration_job.is_some() {
+            self.settings_input_calibration(ui);
+            return;
+        }
         let recording = self.recorder.is_some();
         eg_group_row(ui, "driver", None);
         ui.add_space(4.0);
@@ -527,6 +578,7 @@ impl Studio {
         if let Some(backend) = backend {
             self.set_backend(backend);
         }
+        self.audio_route_controls(ui);
         ui.add_space(8.0);
         eg_group_row(ui, "sample rate", None);
         ui.add_space(4.0);
@@ -570,18 +622,8 @@ impl Studio {
         eg_group_row(ui, "buffer", None);
         ui.add_space(4.0);
         let mut frames = self.buffer_frames;
-        let rate = self.sample_rate;
         let (buffer, restart) = ui.horizontal(|ui| {
-            let buffer = egui::ComboBox::from_id_salt("settings_buffer_frames")
-                .selected_text(format!("{frames} · {:.1} ms", buffer_latency_ms(frames, rate)))
-                .show_ui(ui, |ui| {
-                    for size in AUDIO_BUFFER_SIZES {
-                        ui.selectable_value(&mut frames, size,
-                            format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
-                    }
-                })
-                .response
-                .help("BUFFER SIZE", "Smaller buffers lower the delay between playing and hearing, but need more CPU. If the XRUN counter climbs, pick a larger size. JACK and PipeWire-JACK use the server's size.");
+            let buffer = self.audio_buffer_picker(ui, "settings_buffer_frames", &mut frames);
             let restart = eg_key(ui, "settings-restart-audio", Vec2::new(132.0, 28.0), "RESTART AUDIO",
                 self.audio_health.engine_failed, EgKeyStyle::Toggle)
                 .help("RESTART AUDIO", "Close and reopen the audio device. Your project is unchanged.");
@@ -603,8 +645,12 @@ impl Studio {
         painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, line,
             eg_mono(10.0), if warning { EG_AMBER } else { EG_EMBER });
         eg_scanlines(&painter, rect);
-        response.help("STREAM STATUS", "What the audio device runs at now: driver, rate, buffer, output delay and dropouts (XRUN). Amber means the device runs at another rate than you chose.");
+        response.help("STREAM STATUS", "Current playback driver, rate, buffer and delay. XRUN reports come from the backend. GAPS counts inferred missed callback periods.");
         self.settings_anchor(ui, "Stream status", rect);
+        ui.add_space(8.0);
+        self.settings_input_calibration(ui);
+        ui.add_space(8.0);
+        self.settings_media(ui);
     }
 
     fn settings_devices(&mut self, ui: &mut egui::Ui) {
@@ -707,10 +753,7 @@ impl Studio {
         eg_group_row(ui, "library menu location", None);
         ui.add_space(4.0);
         let location = ui.horizontal(|ui| {
-            for (side, label, help) in [
-                (LibrarySide::Left, "LEFT", "Pin the Library to the left edge of the window, beside the track names."),
-                (LibrarySide::Right, "RIGHT", "Pin the Library to the right edge of the window."),
-            ] {
+            for (side, label, help) in LIBRARY_SIDE_CHOICES {
                 if eg_key(ui, ("settings-library-side", label), Vec2::new(96.0, 28.0), label,
                     self.settings.library_side == side, EgKeyStyle::Toggle)
                     .help("LIBRARY MENU LOCATION", help)
@@ -727,11 +770,7 @@ impl Studio {
         eg_group_row(ui, "hover help", None);
         ui.add_space(4.0);
         let hover = ui.horizontal(|ui| {
-            for (mode, label, help) in [
-                (HoverHelpMode::Readout, "READOUT", "Explain what the pointer is over in the readout at the top."),
-                (HoverHelpMode::Tooltips, "TOOLTIPS", "Classic floating tooltips; the readout is hidden."),
-                (HoverHelpMode::Both, "BOTH", "The readout plus floating tooltips after a short rest."),
-            ] {
+            for (mode, label, help) in HOVER_MODE_CHOICES {
                 if eg_key(ui, ("settings-hover", label), Vec2::new(96.0, 28.0), label,
                     self.hover_help.mode == mode, EgKeyStyle::Toggle)
                     .help("HOVER HELP", help)
@@ -930,8 +969,7 @@ mod settings_tests {
         studio.backend = Backend::Alsa;
         assert!(studio.follows_stream_rate());
         studio.backend = Backend::Jack;
-        assert!(!studio.follows_stream_rate());
-        assert_eq!(studio.play_sample_rate(), 44_100, "JACK sets the rate");
+        assert!(studio.follows_stream_rate(), "JACK sets its own rate");
         studio.backend = Backend::PulseAudio;
         studio.set_preferred_sample_rate(None);
         assert_eq!(studio.play_sample_rate(), 44_100, "AUTO falls back to the server rate");
@@ -942,6 +980,21 @@ mod settings_tests {
         let (line, warning) = studio.audio_status_line();
         assert!(line.starts_with("IDLE · 44100 HZ"), "{line}");
         assert!(!warning);
+        fs::remove_dir_all(config).unwrap();
+    }
+
+    #[test]
+    fn pinned_alsa_output_preferences_survive_restart_and_auto_clears_the_pin() {
+        let config = temp_config("alsa-output");
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.backend = Backend::Alsa;
+        studio.settings.config_dir = Some(config.clone());
+        let id = cpal::DeviceId::new(cpal::HostId::Alsa, "plughw:CARD=A6,DEV=0");
+        studio.set_alsa_output(Some(id.clone()));
+        assert_eq!(studio.driver_config().device_id.as_ref(), Some(&id));
+        assert_eq!(AppSettings::load(Some(config.clone())).alsa_output, Some(id));
+        studio.set_alsa_output(None);
+        assert!(AppSettings::load(Some(config.clone())).alsa_output.is_none());
         fs::remove_dir_all(config).unwrap();
     }
 
@@ -992,7 +1045,7 @@ mod settings_tests {
         for second in 0..6u64 {
             write_autosave(&dir, b"{}", 2_000 + second, studio.settings.autosave_keep).unwrap();
         }
-        let written: Vec<u64> = list_autosaves(&dir, Path::new("")).iter().map(|entry| entry.written).collect();
+        let written: Vec<u64> = list_autosaves(&dir).iter().map(|entry| entry.written).collect();
         assert_eq!(written, vec![2_005, 2_004, 2_003]);
         assert_eq!(AppSettings::load(None).autosave_keep, AUTOSAVE_KEEP_DEFAULT);
         fs::remove_dir_all(config).unwrap();

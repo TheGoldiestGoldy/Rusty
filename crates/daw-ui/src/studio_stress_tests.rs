@@ -90,6 +90,7 @@ mod studio_stress_tests {
                         source: wav.to_path_buf(),
                         warped: false,
                         source_offset_frames: 0,
+                        placement_offset_ns: 0,
                         gain: 1.0,
                         fade_in_ms: 2,
                         fade_out_ms: 2, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
@@ -127,6 +128,7 @@ mod studio_stress_tests {
                     .map(|i| daw_core::AutomationPoint {
                         time: MusicalTime::from_ticks(i as i64 * 2 * PPQ),
                         value: if i % 2 == 0 { 0.2 } else { 0.8 },
+                        segment: Default::default(),
                     })
                     .collect();
                 track.automation.push(lane);
@@ -268,7 +270,7 @@ mod studio_stress_tests {
         }
         let (snapshot, snap) = timed(|| studio.history.snapshot(&mut studio.project));
         let (bytes, serialize) = timed(|| snapshot.to_json(true).unwrap());
-        let path = dir.join("stress.rusty.json");
+        let path = dir.join("stress.rusty");
         std::fs::write(&path, &bytes).unwrap();
         let (_, load) = timed(|| studio.load_project_path(path.clone()));
         assert!(studio.error.is_none(), "{:?}", studio.error);

@@ -95,6 +95,9 @@ impl Studio {
     }
 
     fn import_audio_cell(&mut self, track_id: u64, scene: Option<u64>, path: PathBuf) {
+        if scene.is_none() && !self.arrangement_tracks_editable([track_id]) {
+            return;
+        }
         if self.visible_clip_count() >= self.visible_clip_limit() {
             self.error = Some(format!("Clip limit reached ({})", self.visible_clip_limit()));
             return;
@@ -103,7 +106,7 @@ impl Studio {
         if self.apply_error(decoded).is_none() {
             return;
         }
-        let seconds = self.media[&path].samples.len() as f64 / self.sample_rate as f64;
+        let seconds = self.media[&path].frames() as f64 / self.sample_rate as f64;
         let bpm = self
             .project
             .tempo_map
@@ -119,6 +122,7 @@ impl Studio {
                 source: path,
                 warped: false,
                 source_offset_frames: 0,
+                placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
@@ -278,18 +282,18 @@ impl Studio {
         let mut stop_track = None;
         let mut select = None;
         let mut changed_tracks = Vec::new();
+        let mut solo_click = None;
         let mut stop_all = false;
         let mut append_midi = None;
         let mut append_audio = None;
         let mut track_action = None;
         let input_devices = self.input_devices_snapshot();
-        let recording_track = self.recorder.as_ref().map(|take| take.track_id);
+        let tap_sources = input_tap_sources(&self.project);
+        let input_editable = self.recorder.is_none();
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let mut clip_action = None;
         let mut library_drop: Option<(u64, Option<u64>, LibraryItem)> = None;
-        let groups = self.project.tracks.iter()
-            .filter(|t| t.kind == TrackKind::Group)
-            .map(|t| (t.id, t.name.clone())).collect::<Vec<_>>();
+        let groups = group_menu_entries(&self.project);
         let can_paste = self.channel_clipboard.is_some();
         let mut header_click = None;
         let mut open_channel = None;
@@ -332,6 +336,8 @@ impl Studio {
             + if take.is_some() { 22.0 } else { 0.0 };
         let row_h = 65.0;
         let scene_ids = &self.project.session.as_ref().unwrap().scenes;
+        let tempo_map = &self.project.tempo_map;
+        let sample_rate = self.sample_rate;
         let scenes = scene_ids.len();
         let width = (scene_w + self.project.tracks.len() as f32 * track_w).max(420.0);
         let height = header_h + scenes as f32 * row_h + 66.0;
@@ -421,8 +427,8 @@ impl Studio {
                         header.min + Vec2::new(track_w - 42.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-solo", track_id),
                             Vec2::new(24.0, 22.0), "S", track.solo, EgKeyStyle::Toggle))
-                        .help("SOLO", "Hear only soloed tracks.").clicked() {
-                        track.solo = !track.solo;
+                        .help("SOLO", "Solo this channel. Ctrl-click adds or removes it from the solo set.").clicked() {
+                        solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                         changed_tracks.push(track.id);
                     }
                     if ui.put(Rect::from_min_size(
@@ -443,12 +449,15 @@ impl Studio {
                         stop_track = Some(track.id);
                     }
                     if track.kind == TrackKind::Audio {
-                        let view = TrackInputView::of(track);
+                        let mut view = TrackInputView::of(track);
+                        if let Some(&channels) = self.session_input_channels.get(&track.id) {
+                            view.channels = channels;
+                        }
                         ui.put(Rect::from_min_size(
                             header.min + Vec2::new(track_w - 106.0, 25.0), Vec2::new(33.0, 22.0)),
                             |ui: &mut egui::Ui| {
                                 if let Some(choice) = input_dropdown(ui, ("session-input", track_id),
-                                    &view, input_devices.as_ref(), recording_track != Some(track_id)) {
+                                    &view, input_devices.as_ref(), &tap_sources, input_editable) {
                                     input_pick = Some((track_id, choice));
                                 }
                                 ui.allocate_response(Vec2::ZERO, Sense::hover())
@@ -550,6 +559,20 @@ impl Studio {
                                     Pos2::new(slot.left() + 6.0 + (slot.width() - 12.0) * progress, y)],
                                     2.0, EG_EMBER);
                             }
+                            if let ClipKind::Audio(audio) = &clip.kind
+                                && let Some(media) = self.media.get(&audio.source)
+                            {
+                                let left = slot.left() + 6.0;
+                                let right = slot.right() - 47.0;
+                                let frames = tempo_map.sample_frame_at(clip.duration, sample_rate).unwrap_or(1).max(1);
+                                let frames_per_pixel = frames as f64 / f64::from((right - left).max(1.0));
+                                let baseline = slot.top() + 43.0;
+                                for (x, amp) in clip_waveform_columns(media, audio, left..right, left, frames_per_pixel, frames) {
+                                    let height = (amp * audio.gain).min(1.0) * 5.0;
+                                    painter.line_segment([Pos2::new(x, baseline - height), Pos2::new(x, baseline + height)],
+                                        Stroke::new(1.0_f32, tone));
+                                }
+                            }
                             let clip_response = ui.interact(slot,
                                 egui::Id::new(("session_select", clip.id)), Sense::click())
                                 .help("CLIP", format!("{}. Click to edit, right-click for actions.", status));
@@ -627,6 +650,9 @@ impl Studio {
             self.edit_focus = EditFocus::Channel;
         }
         if let Some(id) = open_channel { self.open_channel(id); }
+        if let Some((id, additive)) = solo_click {
+            self.project.toggle_track_solo(id, additive);
+        }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if stop_all {
             if playing {

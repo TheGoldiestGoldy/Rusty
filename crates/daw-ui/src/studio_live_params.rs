@@ -47,9 +47,15 @@ fn midi_source_state_key(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     track.id.hash(&mut hasher);
     track.pitch_bend_range.hash(&mut hasher);
+    for effect in &track.midi_effects {
+        effect.uid.hash(&mut hasher);
+        effect.kind.hash(&mut hasher);
+        effect.enabled.hash(&mut hasher);
+    }
     match &track.instrument {
         None => "sine".hash(&mut hasher),
         Some(instrument) if instrument.native_device().is_some() => {
+            instrument.uid.hash(&mut hasher);
             instrument.bank.hash(&mut hasher);
             let mut sample = |reference: Option<&SampleRef>,
                               region: Option<daw_core::PadRegion>| {

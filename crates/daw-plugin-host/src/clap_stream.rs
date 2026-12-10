@@ -10,12 +10,20 @@
 //!            then the parameter list (see `daw_engine::plugin_params`).
 //!   opcode bit 1: a parameter event packet follows; bit 2: report moved values.
 //!   status bit 2: a parameter value report follows the audio (and state).
+//!   Editor commands, control packets and notices: `daw_engine::plugin_editor`.
 //!
-//! opcode bit 0 asks for a state snapshot on this block. The plugin still runs
-//! only in this supervised child, never in the DAW audio callback. No stdout
-//! logging is allowed: every byte after the readiness prefix is audio/state.
+//! opcode bit 0 asks for a state snapshot; the answer (status bit 0 or 1)
+//! may come on a later reply. The plugin still runs only in this supervised
+//! child, never in the DAW audio callback. Two threads (launch 03): this
+//! module's audio thread owns stdin/stdout and the processor; the main
+//! thread (`clap_host`) owns the instance, its editor window and timers. No
+//! stdout logging is allowed: every byte after the readiness prefix is
+//! audio/state.
+use crate::clap_host::{HostMain, HostShared, HostState, MainJobs, MainLoop, RustyHost, host_info};
+use crate::worker_link::{AudioLink, MainJob};
 use clack_host::events::event_types::{
-    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent,
+    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamGestureBeginEvent,
+    ParamGestureEndEvent, ParamValueEvent, TransportEvent, TransportFlags,
 };
 use clack_host::extensions::prelude::*;
 use clack_host::factory::plugin::PluginFactory;
@@ -34,15 +42,24 @@ use clap_sys::{
     },
     plugin::clap_plugin,
 };
-use daw_engine::live_plugin::{LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage};
+use daw_engine::live_plugin::{
+    LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage, PluginTiming,
+};
+use daw_engine::plugin_editor::{
+    EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, encode_notices,
+};
 use daw_engine::plugin_params::{
     OPCODE_REFRESH, PluginParamInfo, PluginParamValue, flags as param_flags,
 };
+use std::os::fd::AsFd;
 use std::{
+    collections::HashMap,
     ffi::CStr,
     fs,
     io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering, mpsc},
+    time::Duration,
 };
 
 pub const STREAM_BLOCK: usize = 128;
@@ -421,7 +438,7 @@ pub fn run(
     rate: u32,
     state_path: Option<&Path>,
 ) -> Result<(), String> {
-    run_mode(path, class_id, rate, false, state_path)
+    run_mode(path, class_id, rate, false, state_path, None)
 }
 
 /// CLAP instruments use the same isolated child/128-frame audio return, plus a
@@ -432,7 +449,23 @@ pub fn run_instrument(
     rate: u32,
     state_path: Option<&Path>,
 ) -> Result<(), String> {
-    run_mode(path, class_id, rate, true, state_path)
+    run_mode(path, class_id, rate, true, state_path, None)
+}
+
+/// The dedicated shared-memory entry is selected only after the parent
+/// prepares the three inherited descriptors.
+pub fn run_shared(
+    path: &Path,
+    class_id: &str,
+    rate: u32,
+    instrument: bool,
+    state_path: Option<&Path>,
+) -> Result<(), String> {
+    // SAFETY: this entry point is called for the explicit shared stream mode.
+    // The parent duplicates the ring and event descriptors before exec.
+    let shm = unsafe { daw_engine::live_shm::ChildShm::attach(rate) }
+        .ok_or("Could not attach the live CLAP shared-memory exchange")?;
+    run_mode(path, class_id, rate, instrument, state_path, Some(shm))
 }
 
 fn run_mode(
@@ -441,6 +474,7 @@ fn run_mode(
     rate: u32,
     instrument: bool,
     state_path: Option<&Path>,
+    shm: Option<daw_engine::live_shm::ChildShm>,
 ) -> Result<(), String> {
     if !(8_000..=192_000).contains(&rate) {
         return Err(format!("Unsupported live CLAP rate: {rate}"));
@@ -478,15 +512,18 @@ fn run_mode(
         ));
     }
     let id = descriptor.id().ok_or("Missing CLAP class ID")?;
-    let info = HostInfo::new(
-        "Slate Studio",
-        "Rustie",
-        "https://github.com/TheGoldiestGoldy/Rustie",
-        "0.1",
+    let info = host_info()?;
+    let (waker, wake_reader) = crate::worker_link::wake_pipe()?;
+    let host_state = HostState::new(waker.clone());
+    let shared_state = Arc::clone(&host_state);
+    let mut plugin = PluginInstance::<RustyHost>::new(
+        move |_| HostShared(shared_state),
+        |shared| HostMain(Arc::clone(&shared.0)),
+        &entry,
+        id,
+        &info,
     )
-    .map_err(|e| e.to_string())?;
-    let mut plugin = PluginInstance::<()>::new(|_| (), |_| (), &entry, id, &info)
-        .map_err(|e| format!("Create live CLAP: {e}"))?;
+    .map_err(|e| format!("Create live CLAP: {e}"))?;
 
     // Extensions and state load must happen on the main thread before audio
     // activation. Missing extensions only disable that feature; they never
@@ -506,33 +543,358 @@ fn run_mode(
             .load(plugin.plugin_shared_handle().as_raw(), &bytes)
             .map_err(|e| format!("Restore live CLAP state: {e}"))?;
     }
-    let reported_latency = latency_ext
-        .map(|ext| ext.get(plugin.plugin_shared_handle().as_raw()))
-        .unwrap_or(0);
-    let reported_tail = tail_ext
-        .map(|ext| ext.get(plugin.plugin_shared_handle().as_raw()))
-        .unwrap_or(0);
-
     let shared = plugin.plugin_shared_handle();
     let params_ext = shared.get_extension::<PluginParamsExt>();
     let raw_midi = instrument
         && shared
             .get_extension::<PluginNotePorts>()
             .is_some_and(|ports| ports.supports_midi(shared.as_raw()));
+    let config = PluginAudioConfiguration {
+        sample_rate: f64::from(rate),
+        min_frames_count: STREAM_BLOCK as u32,
+        max_frames_count: STREAM_BLOCK as u32,
+    };
+    let (processor, timing) = activate(&mut plugin, config, latency_ext, tail_ext, &host_state)?;
+
+    // Readiness carries the plugin's reported latency/tail so the parent can
+    // count the bridge buffer honestly instead of assuming compensation.
+    let param_list = params_ext
+        .map(|ext| ext.list(plugin.plugin_shared_handle().as_raw()))
+        .unwrap_or_default();
+    let mut reported = crate::stream_params::Reported::default();
+    for (_, value) in &param_list {
+        reported.remember(value.id, value.value);
+    }
+    let infos: HashMap<u32, PluginParamInfo> = param_list
+        .iter()
+        .map(|(info, _)| (info.id, info.clone()))
+        .collect();
+
+    // The audio thread owns stdin/stdout and the processor from here on;
+    // this (main) thread keeps the instance, its editor and timers.
+    let (restart_tx, restart_rx) = mpsc::channel();
+    let (activated_tx, activated_rx) = mpsc::channel();
+    let flush_ext = plugin.plugin_shared_handle().get_extension();
+    let mut restart = RestartAudio {
+        tail_ext,
+        params_ext: flush_ext,
+        state: Arc::clone(&host_state),
+        wake: waker.clone(),
+        requests: restart_tx,
+        answers: activated_rx,
+        processor: None,
+        timing,
+    };
+    let (audio_link, main_link) = crate::worker_link::link(waker);
+    let done = Arc::clone(&main_link.done);
+    let mut audio_infos = infos.clone();
+    let audio = std::thread::Builder::new()
+        .name("rusty-clap-audio".into())
+        .spawn(move || {
+            crate::clap_host::set_audio_thread(true);
+            let mut link = audio_link;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                restart.processor = Some(
+                    processor
+                        .start_processing()
+                        .map_err(|e| format!("Start live CLAP: {e}"))?,
+                );
+                // Publish readiness only after the processor accepted startup.
+                {
+                    let stdout = io::stdout();
+                    let mut output = stdout.lock();
+                    let mut ready = [0_u8; READY_BYTES];
+                    ready[0] = b'R';
+                    ready[1..].copy_from_slice(&timing.encode());
+                    output
+                        .write_all(&ready)
+                        .map_err(|e| format!("CLAP worker readiness: {e}"))?;
+                    output
+                        .flush()
+                        .map_err(|e| format!("Flush CLAP worker readiness: {e}"))?;
+                    crate::stream_params::write_list(&mut output, &param_list)?;
+                }
+                audio_loop(
+                    &mut restart,
+                    &mut link,
+                    &mut audio_infos,
+                    instrument,
+                    raw_midi,
+                    shm,
+                )
+            }))
+            .unwrap_or_else(|_| Err("CLAP audio thread panicked".into()));
+            done.store(true, std::sync::atomic::Ordering::Release);
+            link.finish();
+            (
+                restart
+                    .processor
+                    .map(StartedPluginAudioProcessor::stop_processing),
+                result,
+            )
+        })
+        .map_err(|e| format!("Start CLAP audio thread: {e}"))?;
+    let mut jobs = ClapJobs {
+        state_ext,
+        params_ext,
+        infos,
+        reported,
+        config,
+        latency_ext,
+        tail_ext,
+        state: Arc::clone(&host_state),
+        restart_rx,
+        activated_tx,
+    };
+    MainLoop::new(&plugin, host_state, main_link, wake_reader).run(&mut plugin, &mut jobs);
+    let (processor, result) = audio
+        .join()
+        .map_err(|_| "CLAP audio thread panicked".to_string())?;
+    if let Some(stopped) = processor {
+        plugin.deactivate(stopped);
+    }
+    result
+}
+
+type Activated = Result<(StoppedPluginAudioProcessor<RustyHost>, PluginTiming), String>;
+
+fn activate(
+    plugin: &mut PluginInstance<RustyHost>,
+    config: PluginAudioConfiguration,
+    latency: Option<PluginLatencyExt>,
+    tail: Option<PluginTailExt>,
+    state: &Arc<HostState>,
+) -> Activated {
     let processor = plugin
         .activate(
-            |_, _| (),
-            PluginAudioConfiguration {
-                sample_rate: f64::from(rate),
-                min_frames_count: STREAM_BLOCK as u32,
-                max_frames_count: STREAM_BLOCK as u32,
-            },
+            |_, _| crate::clap_host::HostAudio(Arc::clone(state)),
+            config,
         )
         .map_err(|e| format!("Activate live CLAP: {e}"))?;
-    let mut processor = processor
-        .start_processing()
-        .map_err(|e| format!("Start live CLAP: {e}"))?;
+    let raw = plugin.plugin_shared_handle().as_raw();
+    let timing = PluginTiming {
+        latency: latency.map_or(0, |ext| ext.get(raw)),
+        tail: tail.map_or(0, |ext| ext.get(raw)),
+    };
+    Ok((processor, timing))
+}
 
+/// The worker audio thread suspends only between plug-in blocks. Lifecycle
+/// calls stay on the owner thread, including when a plug-in has an open editor.
+struct RestartAudio {
+    state: Arc<HostState>,
+    wake: crate::worker_link::Waker,
+    requests: mpsc::Sender<StoppedPluginAudioProcessor<RustyHost>>,
+    answers: mpsc::Receiver<Activated>,
+    processor: Option<StartedPluginAudioProcessor<RustyHost>>,
+    timing: PluginTiming,
+    tail_ext: Option<PluginTailExt>,
+    params_ext: Option<clack_extensions::params::PluginParams>,
+}
+
+impl RestartAudio {
+    fn service(&mut self) -> Result<Option<PluginTiming>, String> {
+        if !self.state.restart_requested.swap(false, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        let stopped = self
+            .processor
+            .take()
+            .expect("active processor")
+            .stop_processing();
+        self.requests
+            .send(stopped)
+            .map_err(|_| "CLAP restart main thread exited")?;
+        self.wake.wake();
+        let (stopped, timing) = self
+            .answers
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("CLAP restart did not complete: {e}"))??;
+        self.processor = Some(
+            stopped
+                .start_processing()
+                .map_err(|e| format!("Resume live CLAP: {e}"))?,
+        );
+        Ok((std::mem::replace(&mut self.timing, timing) != timing).then_some(timing))
+    }
+
+    fn flush(&mut self, events: &mut EventBuffer) {
+        if self.state.flush_requested.swap(false, Ordering::AcqRel)
+            && let Some(ext) = self.params_ext
+        {
+            events.clear();
+            ext.flush_active(
+                &mut self.processor().plugin_handle(),
+                &InputEvents::from_buffer(&EventBuffer::new()),
+                &mut OutputEvents::from_buffer(events),
+            );
+        }
+    }
+
+    fn finish_timing(&mut self, timing: Option<PluginTiming>) -> Option<PluginTiming> {
+        if self.state.tail_changed.swap(false, Ordering::AcqRel)
+            && let Some(ext) = self.tail_ext
+        {
+            let tail = ext.get(self.processor().shared_plugin_handle().as_raw());
+            if tail != self.timing.tail {
+                self.timing.tail = tail;
+                return Some(self.timing);
+            }
+        }
+        timing
+    }
+
+    fn processor(&mut self) -> &mut StartedPluginAudioProcessor<RustyHost> {
+        self.processor.as_mut().expect("active processor")
+    }
+}
+
+/// Main-thread plug-in calls the audio thread asks for.
+struct ClapJobs {
+    state_ext: Option<PluginStateExt>,
+    params_ext: Option<PluginParamsExt>,
+    infos: HashMap<u32, PluginParamInfo>,
+    reported: crate::stream_params::Reported,
+    config: PluginAudioConfiguration,
+    latency_ext: Option<PluginLatencyExt>,
+    tail_ext: Option<PluginTailExt>,
+    state: Arc<HostState>,
+    restart_rx: mpsc::Receiver<StoppedPluginAudioProcessor<RustyHost>>,
+    activated_tx: mpsc::Sender<Activated>,
+}
+
+impl MainJobs for ClapJobs {
+    fn service_restart(&mut self, plugin: &mut PluginInstance<RustyHost>) {
+        if let Ok(stopped) = self.restart_rx.try_recv() {
+            plugin.deactivate(stopped);
+            let result = activate(
+                plugin,
+                self.config,
+                self.latency_ext,
+                self.tail_ext,
+                &self.state,
+            );
+            let _ = self.activated_tx.send(result);
+        }
+    }
+
+    fn param_list(
+        &mut self,
+        plugin: &PluginInstance<RustyHost>,
+    ) -> Vec<(PluginParamInfo, PluginParamValue)> {
+        let list = self
+            .params_ext
+            .map(|ext| ext.list(plugin.plugin_shared_handle().as_raw()))
+            .unwrap_or_default();
+        self.infos = list
+            .iter()
+            .map(|(info, _)| (info.id, info.clone()))
+            .collect();
+        self.reported = Default::default();
+        for (_, value) in &list {
+            self.reported.remember(value.id, value.value);
+        }
+        list
+    }
+
+    fn save_state(&mut self, plugin: &mut PluginInstance<RustyHost>) -> Result<Vec<u8>, String> {
+        let ext = self.state_ext.ok_or("CLAP plugin has no state extension")?;
+        let mut state = Vec::new();
+        ext.save(plugin.plugin_shared_handle().as_raw(), &mut state)?;
+        if state.len() > daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES {
+            return Err("CLAP state exceeds the native state limit".into());
+        }
+        Ok(state)
+    }
+
+    fn param_report(
+        &mut self,
+        plugin: &mut PluginInstance<RustyHost>,
+        touched: &[(u32, f64)],
+        refresh: bool,
+    ) -> Vec<PluginParamValue> {
+        clap_param_report(
+            self.params_ext,
+            plugin.plugin_shared_handle().as_raw(),
+            &self.infos,
+            touched,
+            refresh,
+            &mut self.reported,
+        )
+    }
+}
+
+/// Read exactly `bytes.len()` bytes, or `Ok(false)` on a clean end of input
+/// before the first byte.
+fn read_block(input: &mut impl Read, bytes: &mut [u8], what: &str) -> Result<bool, String> {
+    let mut filled = 0_usize;
+    while filled < bytes.len() {
+        match input.read(&mut bytes[filled..]) {
+            Ok(0) if filled == 0 => return Ok(false),
+            Ok(0) => return Err(format!("Truncated live CLAP {what}")),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Read live CLAP {what}: {e}")),
+        }
+    }
+    Ok(true)
+}
+
+fn append_param_list(
+    list: Vec<(PluginParamInfo, PluginParamValue)>,
+    infos: &mut HashMap<u32, PluginParamInfo>,
+    reply: &mut Vec<u8>,
+) -> Result<(), String> {
+    let payload = daw_engine::plugin_params::encode_param_list(&list);
+    if payload.len() > daw_engine::plugin_params::MAX_PARAM_LIST_BYTES {
+        return Err("CLAP parameter rescan exceeds the parameter list limit".into());
+    }
+    *infos = list.into_iter().map(|(info, _)| (info.id, info)).collect();
+    reply.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    reply.extend_from_slice(&payload);
+    Ok(())
+}
+
+fn collect_clap_feedback(
+    events: &EventBuffer,
+    touched: &mut Vec<(u32, f64)>,
+    gestures: &mut Vec<daw_engine::plugin_editor::Notice>,
+) {
+    use daw_engine::plugin_editor::{Notice, notice};
+    for event in events.iter() {
+        if let Some(change) = event.as_event::<ParamValueEvent>()
+            && let Some(id) = change.param_id()
+        {
+            touched.push((id.get(), change.value()));
+        }
+        let gesture = event
+            .as_event::<ParamGestureBeginEvent>()
+            .and_then(|event| event.param_id())
+            .or_else(|| {
+                event
+                    .as_event::<ParamGestureEndEvent>()
+                    .and_then(|event| event.param_id())
+            });
+        if let Some(id) = gesture {
+            // Touch-to-arm only needs the most recent parameter.
+            gestures.clear();
+            gestures.push(Notice {
+                kind: notice::PARAM_TOUCHED,
+                value: id.get(),
+            });
+        }
+    }
+}
+
+/// The worker's audio thread: one reply per packet from Rusty.
+fn audio_loop(
+    restart: &mut RestartAudio,
+    link: &mut AudioLink,
+    infos: &mut HashMap<u32, PluginParamInfo>,
+    instrument: bool,
+    raw_midi: bool,
+    mut shm: Option<daw_engine::live_shm::ChildShm>,
+) -> Result<(), String> {
     let mut in_ports = AudioPorts::with_capacity(2, 1);
     let mut out_ports = AudioPorts::with_capacity(2, 1);
     let mut input_buf = [[0.0_f32; STREAM_BLOCK]; CHANNELS];
@@ -545,220 +907,565 @@ fn run_mode(
     let mut output = stdout.lock();
     let mut encoded = [0_u8; BYTES];
     let mut midi_bytes = [0_u8; LIVE_MIDI_PACKET_BYTES];
-
-    // Readiness carries the plugin's reported latency/tail so the parent can
-    // count the bridge buffer honestly instead of assuming compensation.
-    let mut ready = [0_u8; READY_BYTES];
-    ready[0] = b'R';
-    ready[1..5].copy_from_slice(&reported_latency.to_le_bytes());
-    ready[5..9].copy_from_slice(&reported_tail.to_le_bytes());
-    output
-        .write_all(&ready)
-        .map_err(|e| format!("CLAP worker readiness: {e}"))?;
-    output
-        .flush()
-        .map_err(|e| format!("Flush CLAP worker readiness: {e}"))?;
-    let param_list = params_ext
-        .map(|ext| ext.list(processor.shared_plugin_handle().as_raw()))
-        .unwrap_or_default();
-    crate::stream_params::write_list(&mut output, &param_list)?;
-    let mut reported = crate::stream_params::Reported::default();
-    for (_, value) in &param_list {
-        reported.remember(value.id, value.value);
-    }
-    let infos: std::collections::HashMap<u32, PluginParamInfo> = param_list
-        .into_iter()
-        .map(|(info, _)| (info.id, info))
-        .collect();
     let mut param_events = Vec::with_capacity(daw_engine::plugin_params::LIVE_PARAM_CAPACITY);
     let mut touched = Vec::new();
+    let mut gestures = Vec::new();
+    let mut reply = Vec::with_capacity(BYTES + 64);
+
+    if let Some(mut shm) = shm.take() {
+        let _ = daw_engine::realtime::request_realtime_for_tid(
+            daw_engine::realtime::current_kernel_tid(),
+            daw_engine::realtime::DEFAULT_RT_PRIORITY,
+        );
+        loop {
+            match shm.wait_ready_with_control(input.as_fd()) {
+                daw_engine::live_shm::ChildWake::Closed => break,
+                daw_engine::live_shm::ChildWake::Control => {
+                    let mut opcode = [0_u8; 1];
+                    if !read_block(&mut input, &mut opcode, "shared-memory control opcode")? {
+                        break;
+                    }
+                    let opcode = opcode[0];
+                    let command = if opcode & OPCODE_COMMAND != 0 {
+                        Some(EditorCommand::read(&mut input)?)
+                    } else {
+                        None
+                    };
+                    touched.clear();
+                    out_events.clear();
+                    restart.flush(&mut out_events);
+                    collect_clap_feedback(&out_events, &mut touched, &mut gestures);
+                    let mut jobs = Vec::with_capacity(3);
+                    let want_state = opcode & 1 != 0;
+                    if want_state {
+                        jobs.push(MainJob::SaveState);
+                    }
+                    if opcode & OPCODE_REFRESH != 0 || !touched.is_empty() {
+                        jobs.push(MainJob::ParamReport {
+                            touched: std::mem::take(&mut touched),
+                            refresh: true,
+                        });
+                    }
+                    if let Some(command) = command {
+                        jobs.push(MainJob::Editor(command));
+                    }
+                    link.send(jobs);
+                    let mut collected = link.collect();
+                    collected.notices.append(&mut gestures);
+                    let mut status = daw_engine::plugin_editor::STATUS_CONTROL;
+                    let mut reply = Vec::new();
+                    if let Some(list) = collected.param_list {
+                        status |= daw_engine::plugin_params::STATUS_PARAM_LIST;
+                        append_param_list(list, infos, &mut reply)?;
+                    }
+                    if let Some(state) = collected.state {
+                        match state {
+                            Ok(state) => {
+                                status |= STATE_SAVED;
+                                reply.extend_from_slice(&(state.len() as u32).to_le_bytes());
+                                reply.extend_from_slice(&state);
+                            }
+                            Err(_) => status |= STATE_FAILED,
+                        }
+                    }
+                    if let Some(report) = crate::stream_params::report_bytes(&collected.report) {
+                        status |= crate::stream_params::STATUS;
+                        reply.extend_from_slice(&report);
+                    }
+                    if !collected.notices.is_empty() {
+                        status |= STATUS_NOTICES;
+                        encode_notices(&collected.notices, &mut reply);
+                    }
+                    output
+                        .write_all(&[status])
+                        .map_err(|e| format!("Write shared CLAP control status: {e}"))?;
+                    output
+                        .write_all(&reply)
+                        .map_err(|e| format!("Write shared CLAP control reply: {e}"))?;
+                    output
+                        .flush()
+                        .map_err(|e| format!("Flush shared CLAP control reply: {e}"))?;
+                }
+                daw_engine::live_shm::ChildWake::Audio => {}
+            }
+            let Some(sequence) = shm.newest_ready() else {
+                continue;
+            };
+            shm.resolve_skipped_before(sequence);
+            let Some(mut job) = shm.begin(sequence) else {
+                continue;
+            };
+            let timing = restart.service()?;
+            restart.state.flush_requested.swap(false, Ordering::AcqRel);
+            let processor = restart.processor();
+            let flags = job.input_flags();
+            let want_state = flags & daw_engine::live_shm::FLAG_WANT_STATE != 0;
+            let refresh = flags & daw_engine::live_shm::FLAG_WANT_REFRESH != 0;
+            let transport = job
+                .transport()
+                .ok_or("Invalid shared-memory transport header")?;
+            let mut transport_flags = TransportFlags::HAS_TEMPO
+                | TransportFlags::HAS_BEATS_TIMELINE
+                | TransportFlags::HAS_SECONDS_TIMELINE
+                | TransportFlags::HAS_TIME_SIGNATURE;
+            if transport.playing() {
+                transport_flags |= TransportFlags::IS_PLAYING;
+            }
+            if transport.recording() {
+                transport_flags |= TransportFlags::IS_RECORDING;
+            }
+            if transport.loop_active() {
+                transport_flags |= TransportFlags::IS_LOOP_ACTIVE;
+            }
+            let transport_event = TransportEvent {
+                header: EventHeader::default(),
+                flags: transport_flags,
+                song_pos_beats: transport.song_pos_beats.into(),
+                song_pos_seconds: transport.song_pos_seconds.into(),
+                tempo: transport.tempo,
+                tempo_inc: 0.0,
+                loop_start_beats: transport.loop_start_beats.into(),
+                loop_end_beats: transport.loop_end_beats.into(),
+                loop_start_seconds: transport.loop_start_seconds.into(),
+                loop_end_seconds: transport.loop_end_seconds.into(),
+                bar_start: transport.bar_start_beats.into(),
+                bar_number: transport.bar_number,
+                time_signature_numerator: u16::from(transport.time_signature_numerator),
+                time_signature_denominator: u16::from(transport.time_signature_denominator),
+            };
+            let frames = job.input_frames();
+            for (ch, channel) in input_buf.iter_mut().enumerate() {
+                for (i, sample) in channel.iter_mut().enumerate() {
+                    *sample = if (if ch == 0 {
+                        frames[i].left
+                    } else {
+                        frames[i].right
+                    })
+                    .is_finite()
+                    {
+                        if ch == 0 {
+                            frames[i].left
+                        } else {
+                            frames[i].right
+                        }
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            for channel in &mut output_buf {
+                channel.fill(0.0);
+            }
+            in_events.clear();
+            out_events.clear();
+            touched.clear();
+            if instrument {
+                for event in LiveMidiEvent::decode_packet(&job.midi_packet())? {
+                    deliver_midi(&mut in_events, event?, raw_midi);
+                }
+            }
+            let packet = job.param_packet();
+            let count = usize::from(packet[0]).min(daw_engine::plugin_params::LIVE_PARAM_CAPACITY);
+            param_events.clear();
+            for index in 0..count {
+                let at = 1 + index * daw_engine::plugin_params::LIVE_PARAM_EVENT_BYTES;
+                let end = at + daw_engine::plugin_params::LIVE_PARAM_EVENT_BYTES;
+                let event = daw_engine::plugin_params::LiveParamEvent::from_wire(
+                    packet[at..end]
+                        .try_into()
+                        .map_err(|_| "Truncated shared-memory parameter packet")?,
+                )
+                .map_err(|e| format!("Invalid shared-memory parameter event: {e}"))?;
+                param_events.push(event);
+            }
+            for event in &param_events {
+                let Some(info) = infos.get(&event.id) else {
+                    continue;
+                };
+                let Some(id) = clack_host::utils::ClapId::from_raw(event.id) else {
+                    continue;
+                };
+                in_events.push(&ParamValueEvent::new(
+                    u32::from(event.offset),
+                    id,
+                    Pckn::match_all(),
+                    info.to_plain(event.value),
+                ));
+                touched.push((event.id, info.to_plain(event.value)));
+            }
+            if !param_events.is_empty() {
+                in_events.sort();
+            }
+            if instrument {
+                let ins = in_ports.with_input_buffers(std::iter::empty::<
+                    AudioPortBuffer<
+                        std::iter::Empty<InputChannel<'_, f32>>,
+                        std::iter::Empty<InputChannel<'_, f64>>,
+                    >,
+                >());
+                let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_output_only(
+                        output_buf.iter_mut().map(|samples| samples.as_mut_slice()),
+                    ),
+                }]);
+                processor
+                    .process(
+                        &ins,
+                        &mut outs,
+                        &InputEvents::from_buffer(&in_events),
+                        &mut OutputEvents::from_buffer(&mut out_events),
+                        None,
+                        Some(&transport_event),
+                    )
+                    .map_err(|e| format!("Live CLAP instrument process: {e}"))?;
+            } else {
+                let ins = in_ports.with_input_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_input_only(
+                        input_buf.iter_mut().map(InputChannel::variable),
+                    ),
+                }]);
+                let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_output_only(
+                        output_buf.iter_mut().map(|samples| samples.as_mut_slice()),
+                    ),
+                }]);
+                processor
+                    .process(
+                        &ins,
+                        &mut outs,
+                        &InputEvents::from_buffer(&in_events),
+                        &mut OutputEvents::from_buffer(&mut out_events),
+                        None,
+                        Some(&transport_event),
+                    )
+                    .map_err(|e| format!("Live CLAP process: {e}"))?;
+            }
+            let timing = restart.finish_timing(timing);
+            let mut out_frames = [daw_engine::graph::StereoFrame::ZERO; STREAM_BLOCK];
+            for (i, frame) in out_frames.iter_mut().enumerate() {
+                frame.left = output_buf[0][i];
+                frame.right = output_buf[1][i];
+                if !frame.left.is_finite() {
+                    frame.left = 0.0;
+                }
+                if !frame.right.is_finite() {
+                    frame.right = 0.0;
+                }
+            }
+            collect_clap_feedback(&out_events, &mut touched, &mut gestures);
+            let mut jobs = Vec::with_capacity(2);
+            if want_state {
+                jobs.push(MainJob::SaveState);
+            }
+            if !touched.is_empty() || refresh {
+                jobs.push(MainJob::ParamReport {
+                    touched: std::mem::take(&mut touched),
+                    refresh,
+                });
+            }
+            link.send(jobs);
+            let mut collected = link.collect();
+            collected.notices.append(&mut gestures);
+            let report = crate::stream_params::report_bytes(&collected.report);
+            let mut output_flags = 0;
+            if collected.param_list.is_some() {
+                output_flags |= daw_engine::plugin_params::SHM_PARAM_LIST;
+            }
+            if report.is_some() {
+                output_flags |= daw_engine::live_shm::FLAG_PARAMS_REPORT;
+            }
+            if collected.state.is_some() {
+                output_flags |= daw_engine::live_shm::FLAG_STATE_REPLY;
+            }
+            if !collected.notices.is_empty() {
+                output_flags |= daw_engine::live_shm::FLAG_EDITOR_NOTICES;
+            }
+            if timing.is_some() {
+                output_flags |= PluginTiming::SHM_FLAG;
+            }
+            job.output(&out_frames);
+            if !job.finish(output_flags) {
+                break;
+            }
+            if let Some(timing) = timing {
+                output
+                    .write_all(&timing.encode())
+                    .map_err(|e| format!("Write CLAP timing: {e}"))?;
+            }
+            if let Some(list) = collected.param_list {
+                reply.clear();
+                append_param_list(list, infos, &mut reply)?;
+                output
+                    .write_all(&reply)
+                    .map_err(|e| format!("Write CLAP parameter list: {e}"))?;
+            }
+            if let Some(report) = report {
+                output
+                    .write_all(&report)
+                    .map_err(|e| format!("Write live CLAP parameters: {e}"))?;
+            }
+            if let Some(state) = collected.state {
+                let marker = if state.is_ok() {
+                    daw_engine::live_shm::STATE_SAVED_MARKER
+                } else {
+                    daw_engine::live_shm::STATE_FAILED_MARKER
+                };
+                output
+                    .write_all(&[marker])
+                    .map_err(|e| format!("Write live CLAP state marker: {e}"))?;
+                if let Ok(state) = state {
+                    output
+                        .write_all(&(state.len() as u32).to_le_bytes())
+                        .map_err(|e| format!("Write live CLAP state length: {e}"))?;
+                    output
+                        .write_all(&state)
+                        .map_err(|e| format!("Write live CLAP state: {e}"))?;
+                }
+            }
+            if !collected.notices.is_empty() {
+                reply.clear();
+                encode_notices(&collected.notices, &mut reply);
+                output
+                    .write_all(&reply)
+                    .map_err(|e| format!("Write shared CLAP editor notices: {e}"))?;
+            }
+            output
+                .flush()
+                .map_err(|e| format!("Flush shared live CLAP reply: {e}"))?;
+        }
+        return Ok(());
+    }
 
     loop {
         let mut opcode = [0_u8; 1];
-        match input.read(&mut opcode) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("Read live CLAP opcode: {e}")),
-        }
-        let mut filled = 0_usize;
-        while filled < BYTES {
-            match input.read(&mut encoded[filled..]) {
-                Ok(0) if filled == 0 => break,
-                Ok(0) => return Err("Truncated live CLAP block".into()),
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("Read live CLAP audio: {e}")),
-            }
-        }
-        if filled == 0 {
+        if !read_block(&mut input, &mut opcode, "opcode")? {
             break;
         }
-        for (ch, channel) in input_buf.iter_mut().enumerate() {
-            for (i, sample_out) in channel.iter_mut().enumerate() {
-                let offset = (i * CHANNELS + ch) * 4;
-                let sample = f32::from_le_bytes(
-                    encoded[offset..offset + 4]
-                        .try_into()
-                        .expect("slice has four bytes"),
-                );
-                *sample_out = if sample.is_finite() { sample } else { 0.0 };
-            }
-        }
-        for channel in &mut output_buf {
-            channel.fill(0.0);
-        }
-        out_events.clear();
-        in_events.clear();
-        if instrument {
-            input
-                .read_exact(&mut midi_bytes)
-                .map_err(|e| format!("Read live instrument note packet: {e}"))?;
-            for event in LiveMidiEvent::decode_packet(&midi_bytes)? {
-                deliver_midi(&mut in_events, event?, raw_midi);
-            }
-        }
-        crate::stream_params::read_events(opcode[0], &mut input, &mut param_events)?;
+        let opcode = opcode[0];
+        let control = opcode & OPCODE_CONTROL != 0;
+        let mut timing = None;
         touched.clear();
-        for event in &param_events {
-            let Some(info) = infos.get(&event.id) else {
-                continue;
-            };
-            let Some(id) = clack_host::utils::ClapId::from_raw(event.id) else {
-                continue;
-            };
-            let plain = info.to_plain(event.value);
-            in_events.push(&ParamValueEvent::new(
-                u32::from(event.offset),
-                id,
-                Pckn::match_all(),
-                plain,
-            ));
-            touched.push((event.id, plain));
-        }
-        if !param_events.is_empty() {
-            // CLAP wants one list in time order; MIDI and parameter events
-            // arrive as two sorted runs.
-            in_events.sort();
-        }
-        if instrument {
-            let ins = in_ports.with_input_buffers(std::iter::empty::<
-                AudioPortBuffer<
-                    std::iter::Empty<InputChannel<'_, f32>>,
-                    std::iter::Empty<InputChannel<'_, f64>>,
-                >,
-            >());
-            let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
-                latency: 0,
-                channels: AudioPortBufferType::f32_output_only(
-                    output_buf.iter_mut().map(|samples| samples.as_mut_slice()),
-                ),
-            }]);
-            processor
-                .process(
-                    &ins,
-                    &mut outs,
-                    &InputEvents::from_buffer(&in_events),
-                    &mut OutputEvents::from_buffer(&mut out_events),
-                    None,
-                    None,
-                )
-                .map_err(|e| format!("Live CLAP instrument process: {e}"))?;
-        } else {
-            let ins = in_ports.with_input_buffers([AudioPortBuffer {
-                latency: 0,
-                channels: AudioPortBufferType::f32_input_only(
-                    input_buf.iter_mut().map(InputChannel::variable),
-                ),
-            }]);
-            let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
-                latency: 0,
-                channels: AudioPortBufferType::f32_output_only(
-                    output_buf.iter_mut().map(|samples| samples.as_mut_slice()),
-                ),
-            }]);
-            processor
-                .process(
-                    &ins,
-                    &mut outs,
-                    &InputEvents::from_buffer(&in_events),
-                    &mut OutputEvents::from_buffer(&mut out_events),
-                    None,
-                    None,
-                )
-                .map_err(|e| format!("Live CLAP process: {e}"))?;
-        }
-        for (ch, channel) in output_buf.iter().enumerate() {
-            for (i, sample) in channel.iter().enumerate() {
-                let safe = if sample.is_finite() {
-                    sample.clamp(-4.0, 4.0)
-                } else {
-                    0.0
-                };
-                let offset = (i * CHANNELS + ch) * 4;
-                encoded[offset..offset + 4].copy_from_slice(&safe.to_le_bytes());
+        let mut transport_event = None;
+        if !control {
+            timing = restart.service()?;
+            let transport = daw_engine::live_plugin::PluginTransport::read_from(&mut input)?;
+            let mut flags = TransportFlags::HAS_TEMPO
+                | TransportFlags::HAS_BEATS_TIMELINE
+                | TransportFlags::HAS_SECONDS_TIMELINE
+                | TransportFlags::HAS_TIME_SIGNATURE;
+            if transport.playing() {
+                flags |= TransportFlags::IS_PLAYING;
             }
-        }
-
-        for event in out_events.iter() {
-            if let Some(change) = event.as_event::<ParamValueEvent>()
-                && let Some(id) = change.param_id()
-            {
-                touched.push((id.get(), change.value()));
+            if transport.recording() {
+                flags |= TransportFlags::IS_RECORDING;
             }
-        }
-        let report = clap_param_report(
-            params_ext,
-            processor.shared_plugin_handle().as_raw(),
-            &infos,
-            &touched,
-            opcode[0] & OPCODE_REFRESH != 0,
-            &mut reported,
-        );
-        let report = crate::stream_params::report_bytes(&report);
-
-        let mut status = 0_u8;
-        if report.is_some() {
-            status |= crate::stream_params::STATUS;
-        }
-        let mut saved_state = Vec::new();
-        if opcode[0] & 1 != 0 {
-            match state_ext {
-                Some(ext) => {
-                    match ext.save(processor.shared_plugin_handle().as_raw(), &mut saved_state) {
-                        Ok(())
-                            if saved_state.len()
-                                <= daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES =>
-                        {
-                            status |= STATE_SAVED;
-                        }
-                        Ok(()) => status |= STATE_FAILED,
-                        Err(_) => status |= STATE_FAILED,
-                    }
+            if transport.loop_active() {
+                flags |= TransportFlags::IS_LOOP_ACTIVE;
+            }
+            transport_event = Some(TransportEvent {
+                header: EventHeader::default(),
+                flags,
+                song_pos_beats: transport.song_pos_beats.into(),
+                song_pos_seconds: transport.song_pos_seconds.into(),
+                tempo: transport.tempo,
+                tempo_inc: 0.0,
+                loop_start_beats: transport.loop_start_beats.into(),
+                loop_end_beats: transport.loop_end_beats.into(),
+                loop_start_seconds: transport.loop_start_seconds.into(),
+                loop_end_seconds: transport.loop_end_seconds.into(),
+                bar_start: transport.bar_start_beats.into(),
+                bar_number: transport.bar_number,
+                time_signature_numerator: u16::from(transport.time_signature_numerator),
+                time_signature_denominator: u16::from(transport.time_signature_denominator),
+            });
+            if !read_block(&mut input, &mut encoded, "audio")? {
+                break;
+            }
+            for (ch, channel) in input_buf.iter_mut().enumerate() {
+                for (i, sample_out) in channel.iter_mut().enumerate() {
+                    let offset = (i * CHANNELS + ch) * 4;
+                    let sample = f32::from_le_bytes(
+                        encoded[offset..offset + 4]
+                            .try_into()
+                            .expect("slice has four bytes"),
+                    );
+                    *sample_out = if sample.is_finite() { sample } else { 0.0 };
                 }
-                None => status |= STATE_FAILED,
+            }
+            for channel in &mut output_buf {
+                channel.fill(0.0);
+            }
+            out_events.clear();
+            in_events.clear();
+            if instrument {
+                input
+                    .read_exact(&mut midi_bytes)
+                    .map_err(|e| format!("Read live instrument note packet: {e}"))?;
+                for event in LiveMidiEvent::decode_packet(&midi_bytes)? {
+                    deliver_midi(&mut in_events, event?, raw_midi);
+                }
+            }
+            crate::stream_params::read_events(opcode, &mut input, &mut param_events)?;
+            for event in &param_events {
+                let Some(info) = infos.get(&event.id) else {
+                    continue;
+                };
+                let Some(id) = clack_host::utils::ClapId::from_raw(event.id) else {
+                    continue;
+                };
+                let plain = info.to_plain(event.value);
+                in_events.push(&ParamValueEvent::new(
+                    u32::from(event.offset),
+                    id,
+                    Pckn::match_all(),
+                    plain,
+                ));
+                touched.push((event.id, plain));
+            }
+            if !param_events.is_empty() {
+                // CLAP wants one list in time order; MIDI and parameter events
+                // arrive as two sorted runs.
+                in_events.sort();
             }
         }
+        let command = if opcode & OPCODE_COMMAND != 0 {
+            Some(EditorCommand::read(&mut input)?)
+        } else {
+            None
+        };
 
-        output
-            .write_all(&[status])
-            .map_err(|e| format!("Write live CLAP status: {e}"))?;
-        output
-            .write_all(&encoded)
-            .map_err(|e| format!("Write live CLAP audio: {e}"))?;
-        if status & STATE_SAVED != 0 {
-            output
-                .write_all(&(saved_state.len() as u32).to_le_bytes())
-                .map_err(|e| format!("Write live CLAP state length: {e}"))?;
-            output
-                .write_all(&saved_state)
-                .map_err(|e| format!("Write live CLAP state: {e}"))?;
+        if !control {
+            restart.state.flush_requested.swap(false, Ordering::AcqRel);
+            let processor = restart.processor();
+            if instrument {
+                let ins = in_ports.with_input_buffers(std::iter::empty::<
+                    AudioPortBuffer<
+                        std::iter::Empty<InputChannel<'_, f32>>,
+                        std::iter::Empty<InputChannel<'_, f64>>,
+                    >,
+                >());
+                let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_output_only(
+                        output_buf.iter_mut().map(|samples| samples.as_mut_slice()),
+                    ),
+                }]);
+                processor
+                    .process(
+                        &ins,
+                        &mut outs,
+                        &InputEvents::from_buffer(&in_events),
+                        &mut OutputEvents::from_buffer(&mut out_events),
+                        None,
+                        transport_event.as_ref(),
+                    )
+                    .map_err(|e| format!("Live CLAP instrument process: {e}"))?;
+            } else {
+                let ins = in_ports.with_input_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_input_only(
+                        input_buf.iter_mut().map(InputChannel::variable),
+                    ),
+                }]);
+                let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_output_only(
+                        output_buf.iter_mut().map(|samples| samples.as_mut_slice()),
+                    ),
+                }]);
+                processor
+                    .process(
+                        &ins,
+                        &mut outs,
+                        &InputEvents::from_buffer(&in_events),
+                        &mut OutputEvents::from_buffer(&mut out_events),
+                        None,
+                        transport_event.as_ref(),
+                    )
+                    .map_err(|e| format!("Live CLAP process: {e}"))?;
+            }
+            for (ch, channel) in output_buf.iter().enumerate() {
+                for (i, sample) in channel.iter().enumerate() {
+                    let safe = if sample.is_finite() {
+                        sample.clamp(-4.0, 4.0)
+                    } else {
+                        0.0
+                    };
+                    let offset = (i * CHANNELS + ch) * 4;
+                    encoded[offset..offset + 4].copy_from_slice(&safe.to_le_bytes());
+                }
+            }
+            collect_clap_feedback(&out_events, &mut touched, &mut gestures);
         }
-        if let Some(report) = &report {
-            output
-                .write_all(report)
-                .map_err(|e| format!("Write live CLAP parameters: {e}"))?;
+
+        if control {
+            out_events.clear();
+            restart.flush(&mut out_events);
+            collect_clap_feedback(&out_events, &mut touched, &mut gestures);
+        } else {
+            timing = restart.finish_timing(timing);
         }
+
+        // Main-thread work: answers that the plug-in's own thread rules
+        // keep off this thread. An editor command never makes audio wait.
+        let refresh = opcode & OPCODE_REFRESH != 0;
+        let want_state = opcode & 1 != 0;
+        let mut jobs = Vec::with_capacity(3);
+        if want_state {
+            jobs.push(MainJob::SaveState);
+        }
+        if !touched.is_empty() || refresh {
+            jobs.push(MainJob::ParamReport {
+                touched: touched.clone(),
+                refresh,
+            });
+        }
+
+        if let Some(command) = command {
+            jobs.push(MainJob::Editor(command));
+        }
+        link.send(jobs);
+        let mut collected = link.collect();
+        collected.notices.append(&mut gestures);
+
+        let mut status = if control { STATUS_CONTROL } else { 0 };
+        reply.clear();
+        reply.push(0);
+        if !control {
+            reply.extend_from_slice(&encoded);
+        }
+        if let Some(timing) = timing {
+            status |= PluginTiming::STATUS;
+            reply.extend_from_slice(&timing.encode());
+        }
+        if let Some(list) = collected.param_list {
+            status |= daw_engine::plugin_params::STATUS_PARAM_LIST;
+            append_param_list(list, infos, &mut reply)?;
+        }
+        match collected.state {
+            Some(Ok(state)) => {
+                status |= STATE_SAVED;
+                reply.extend_from_slice(&(state.len() as u32).to_le_bytes());
+                reply.extend_from_slice(&state);
+            }
+            Some(Err(_)) => status |= STATE_FAILED,
+            None => {}
+        }
+        if let Some(report) = crate::stream_params::report_bytes(&collected.report) {
+            status |= crate::stream_params::STATUS;
+            reply.extend_from_slice(&report);
+        }
+        if !collected.notices.is_empty() {
+            status |= STATUS_NOTICES;
+            encode_notices(&collected.notices, &mut reply);
+        }
+        reply[0] = status;
+        output
+            .write_all(&reply)
+            .map_err(|e| format!("Write live CLAP reply: {e}"))?;
         // StdoutLock is buffered when connected to a pipe. Without flushing
         // each fixed block the parent waits for 128 samples while this child
         // waits for more input: an IPC deadlock, not an audio DSP failure.
@@ -766,8 +1473,6 @@ fn run_mode(
             .flush()
             .map_err(|e| format!("Flush live CLAP block: {e}"))?;
     }
-    let stopped = processor.stop_processing();
-    plugin.deactivate(stopped);
     Ok(())
 }
 
@@ -838,17 +1543,14 @@ pub fn save_state(
             },
         )
         .map_err(|e| format!("Activate live CLAP: {e}"))?;
-    let processor = processor
-        .start_processing()
-        .map_err(|e| format!("Start live CLAP: {e}"))?;
+
     let mut state = Vec::new();
     state_ext
         .as_ref()
         .ok_or("CLAP plugin has no state extension to save")?
         .save(processor.shared_plugin_handle().as_raw(), &mut state)
         .map_err(|e| format!("Save live CLAP state: {e}"))?;
-    let stopped = processor.stop_processing();
-    plugin.deactivate(stopped);
+    plugin.deactivate(processor);
     fs::write(state_out, &state).map_err(|e| format!("Write CLAP state file: {e}"))?;
     println!(
         "Saved {} bytes of native CLAP state to {}",
@@ -919,17 +1621,14 @@ pub fn save_state_instrument(
             },
         )
         .map_err(|e| format!("Activate live CLAP: {e}"))?;
-    let processor = processor
-        .start_processing()
-        .map_err(|e| format!("Start live CLAP: {e}"))?;
+
     let mut state = Vec::new();
     state_ext
         .as_ref()
         .ok_or("CLAP plugin has no state extension to save")?
         .save(processor.shared_plugin_handle().as_raw(), &mut state)
         .map_err(|e| format!("Save live CLAP state: {e}"))?;
-    let stopped = processor.stop_processing();
-    plugin.deactivate(stopped);
+    plugin.deactivate(processor);
     fs::write(state_out, &state).map_err(|e| format!("Write CLAP state file: {e}"))?;
     println!(
         "Saved {} bytes of native CLAP instrument state to {}",

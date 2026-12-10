@@ -130,6 +130,46 @@ pub fn bars_in_tick_range(
     })
 }
 
+/// Meter changes with their absolute tick anchors, prepared for realtime lookups.
+#[derive(Clone, Debug)]
+pub struct MeterTimeline(Vec<(u64, i64, TimeSignature)>);
+
+impl MeterTimeline {
+    pub fn new(initial: TimeSignature, changes: &[(u32, TimeSignature)]) -> Self {
+        let validated =
+            |s: TimeSignature| TimeSignature::new(s.numerator, s.denominator).unwrap_or_default();
+        let mut segments = vec![(0, 0, validated(initial))];
+        for &(bar, signature) in changes {
+            let bar = u64::from(bar);
+            let (last_bar, last_tick, meter) = *segments.last().expect("initial meter");
+            if bar == last_bar {
+                *segments.last_mut().expect("initial meter") =
+                    (bar, last_tick, validated(signature));
+            } else if bar > last_bar {
+                let tick = last_tick + (bar - last_bar) as i64 * bar_ticks(meter);
+                segments.push((bar, tick, validated(signature)));
+            }
+        }
+        Self(segments)
+    }
+
+    pub fn bar_at_tick(&self, tick: i64) -> (u64, i64, TimeSignature) {
+        let tick = tick.max(0);
+        let index = self
+            .0
+            .partition_point(|&(_, start, _)| start <= tick)
+            .saturating_sub(1);
+        let (bar, start, meter) = self.0[index];
+        let length = bar_ticks(meter);
+        let elapsed = tick - start;
+        (
+            bar + (elapsed / length) as u64,
+            tick - elapsed % length,
+            meter,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

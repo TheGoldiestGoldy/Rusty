@@ -74,3 +74,172 @@ fn commands_queued_before_a_live_swap_still_apply() {
         "gain command reached the new graph"
     );
 }
+
+#[test]
+fn native_lane_removed_by_live_graph_swap_falls_back_to_manual() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind, EffectParam};
+    use daw_engine::{
+        ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam,
+        effects::EffectRack,
+    };
+
+    for (kind, param) in [
+        (BuiltinEffectKind::Filter, EffectParam::Cutoff),
+        (BuiltinEffectKind::Filter, EffectParam::Resonance),
+        (BuiltinEffectKind::Bitcrusher, EffectParam::Wet),
+    ] {
+        let mut effect = BuiltinEffect::new(kind);
+        // Make each parameter audible on a 220 Hz tone, as the Arrangement
+        // regression does: resonance only shows near the corner, and a
+        // 16-bit crush is close enough to dry to hide the wet mix.
+        if param == EffectParam::Resonance {
+            effect.beat.cutoff_hz = 220.0;
+            effect.beat.slope_24 = false;
+        }
+        if param == EffectParam::Wet {
+            effect.beat.bits = 1.0;
+        }
+        let graph = |lane: bool, revision: u64| {
+            let mut builder = GraphBuilder::new(48_000);
+            let mut node = NodeSpec::audio(
+                1,
+                Source::Tone {
+                    frequency_hz: 220.0,
+                    phase: 0.0,
+                },
+            );
+            node.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+            builder
+                .add_node(node)
+                .add_node(NodeSpec::master(9))
+                .route(1, 9, 1.0);
+            let curves = if lane {
+                vec![AutomationCurve {
+                    segments: vec![daw_core::AutomationSegment::Curve {
+                        bend: 0.5.try_into().unwrap(),
+                    }],
+                    node: 1,
+                    param: AutomationParam::NativeEffect {
+                        device: effect.uid,
+                        param: param as u16,
+                    },
+                    points: vec![(0, 0.2), (4096, 0.9)],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut graph = builder.build().unwrap();
+            graph.set_sequencer(
+                ArrangementSequencer::new(&ArrangementSchedule::new(vec![], curves))
+                    .with_revision(revision),
+            );
+            graph
+        };
+        let (mut control, mut engine) = create_engine(graph(true, 0));
+        let (mut reference_control, mut reference) = create_engine(graph(false, 0));
+        control.immediate(EngineCommand::Play).unwrap();
+        reference_control.immediate(EngineCommand::Play).unwrap();
+        let mut actual = [0.0; 256];
+        let mut expected = [0.0; 256];
+        let mut heard_lane = false;
+        for block in 0..64 {
+            if block == 8 {
+                // A recompile that drops the lane arrives as one live swap:
+                // the new schedule has no curve for this parameter.
+                assert!(control.replace_graph_live(graph(false, 1), 1).is_ok());
+            }
+            engine.process_interleaved(&mut actual, 2);
+            reference.process_interleaved(&mut expected, 2);
+            if block < 8 {
+                heard_lane |= actual
+                    .iter()
+                    .zip(expected)
+                    .any(|(a, b)| (a - b).abs() > 0.01);
+            }
+            if block >= 40 {
+                // The copied filter state and 5 ms cutoff glide settle long
+                // before this: with the lane gone the node runs at its
+                // manual values, matching the never-automated reference.
+                let error = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(error < 0.0001, "{kind:?} {param:?} block {block}: {error}");
+            }
+        }
+        assert!(
+            heard_lane,
+            "{kind:?} {param:?}: the lane never changed the sound"
+        );
+    }
+}
+
+#[test]
+fn native_automation_survives_live_graph_handover() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind, EffectParam};
+    use daw_engine::{
+        ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam,
+        effects::EffectRack,
+    };
+
+    for (kind, param) in [
+        (BuiltinEffectKind::Filter, EffectParam::Cutoff),
+        (BuiltinEffectKind::Filter, EffectParam::Resonance),
+        (BuiltinEffectKind::Bitcrusher, EffectParam::Wet),
+    ] {
+        let effect = BuiltinEffect::new(kind);
+        let graph = || {
+            let mut builder = GraphBuilder::new(48_000);
+            let mut node = NodeSpec::audio(
+                1,
+                Source::Tone {
+                    frequency_hz: 220.0,
+                    phase: 0.0,
+                },
+            );
+            node.effects = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+            builder
+                .add_node(node)
+                .add_node(NodeSpec::master(9))
+                .route(1, 9, 1.0);
+            let mut graph = builder.build().unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+                vec![],
+                vec![AutomationCurve {
+                    segments: vec![daw_core::AutomationSegment::Curve {
+                        bend: 0.5.try_into().unwrap(),
+                    }],
+                    node: 1,
+                    param: AutomationParam::NativeEffect {
+                        device: effect.uid,
+                        param: param as u16,
+                    },
+                    points: vec![(0, 0.2), (4096, 0.9)],
+                }],
+            )));
+            graph
+        };
+        let (mut control, mut engine) = create_engine(graph());
+        let (mut reference_control, mut reference) = create_engine(graph());
+        control.immediate(EngineCommand::Play).unwrap();
+        reference_control.immediate(EngineCommand::Play).unwrap();
+        let mut actual = [0.0; 256];
+        let mut expected = [0.0; 256];
+        for block in 0..32 {
+            if block == 8 {
+                assert!(control.replace_graph_live(graph(), 1).is_ok());
+            }
+            engine.process_interleaved(&mut actual, 2);
+            reference.process_interleaved(&mut expected, 2);
+            if block >= 11 {
+                let error = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(error < 0.0001, "{kind:?} {param:?} block {block}: {error}");
+            }
+        }
+    }
+}

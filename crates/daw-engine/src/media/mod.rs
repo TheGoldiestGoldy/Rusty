@@ -1,16 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Off-audio-thread identity and resident sample accounting foundations.
+//! Off-audio-thread identity, resident sample accounting, decoded cache and
+//! per-voice read-ahead transport.
 //!
 //! The media loader prepares resident or cached assets on the control thread.
-//! Graph integration and release of retired assets belong to the caller.
+//! The transport owns the single reader thread and each voice's lock-free
+//! ring. Graph integration and release of retired assets belong to the caller.
 
 mod cache;
 mod pcm;
 mod peaks;
+mod recording;
+mod transport;
 
 pub use cache::{AudioAsset, MediaLoader, SampleWindow, StreamedAsset};
 pub use pcm::BlockingReader;
 pub use peaks::{Peak, PeakFile};
+pub use recording::{FinalizedRecording, RecordingIndex};
+pub use transport::{
+    Direction, FillReport, FrameStatus, MediaTransport, SeamReader, SeamStatus, VoiceControl,
+    VoiceProducer, VoiceReader,
+};
+
+/// Unique controlled PCM retained by a candidate graph and its media cache.
+/// Only used during preparation. The graph and cache keep the samples alive.
+#[derive(Default)]
+pub struct MediaMemory {
+    buffers: std::collections::HashSet<usize>,
+    bytes: usize,
+}
+
+impl MediaMemory {
+    pub fn include_asset(&mut self, asset: &AudioAsset) {
+        match asset {
+            AudioAsset::Resident(asset) => self.include(&asset.frames),
+            AudioAsset::Streamed(asset) => self.include(asset.head()),
+        }
+    }
+
+    pub(crate) fn include(&mut self, samples: &[crate::graph::StereoFrame]) {
+        if self.buffers.insert(samples.as_ptr() as usize) {
+            self.bytes = self.bytes.saturating_add(size_of_val(samples));
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;

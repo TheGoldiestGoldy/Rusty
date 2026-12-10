@@ -17,7 +17,7 @@ use crate::graph::{Source, StereoFrame};
 
 /// Maximum decoded frames per audio clip (30 minutes at 96 kHz).
 /// Longer material needs a disk-streaming engine, not RAM buffering.
-const MAX_FRAMES: usize = 30 * 60 * 96_000;
+pub(crate) const MAX_FRAMES: usize = 30 * 60 * 96_000;
 
 #[derive(Debug)]
 pub enum AudioLoadError {

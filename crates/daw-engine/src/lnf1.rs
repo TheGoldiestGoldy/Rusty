@@ -14,137 +14,13 @@ use std::sync::{
 
 use crate::instruments::Instrument;
 
-pub const PARAM_COUNT: usize = 20;
 pub const MAX_VOICES: usize = 32;
 /// Persisted `BuiltinInstrument::bank` marker for Rusty's native LNF-1 source.
 /// It is not a file path and never triggers SoundFont discovery.
 pub const LNF1_INSTRUMENT_BANK: &str = daw_core::LNF1_BANK;
 
-/// Stable IDs intentionally match the documented LNF import names.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Lnf1ParamId {
-    Instrument,
-    FineTuning,
-    RandomDetuning,
-    StretchTuning,
-    EnvDecay,
-    EnvRelease,
-    VelocitySensitivity,
-    Hardness,
-    VelocityToHardness,
-    MufflingFilter,
-    VelocityToMuffling,
-    Modulation,
-    LfoRate,
-    TrebleBoost,
-    Overdrive,
-    StereoWidth,
-    ReverbSize,
-    ReverbDamp,
-    ReverbMix,
-    OutputLevel,
-}
-
-impl Lnf1ParamId {
-    pub const ALL: [Self; PARAM_COUNT] = [
-        Self::Instrument,
-        Self::FineTuning,
-        Self::RandomDetuning,
-        Self::StretchTuning,
-        Self::EnvDecay,
-        Self::EnvRelease,
-        Self::VelocitySensitivity,
-        Self::Hardness,
-        Self::VelocityToHardness,
-        Self::MufflingFilter,
-        Self::VelocityToMuffling,
-        Self::Modulation,
-        Self::LfoRate,
-        Self::TrebleBoost,
-        Self::Overdrive,
-        Self::StereoWidth,
-        Self::ReverbSize,
-        Self::ReverbDamp,
-        Self::ReverbMix,
-        Self::OutputLevel,
-    ];
-
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Instrument => "instrument",
-            Self::FineTuning => "fineTuning",
-            Self::RandomDetuning => "randomDetuning",
-            Self::StretchTuning => "stretchTuning",
-            Self::EnvDecay => "envDecay",
-            Self::EnvRelease => "envRelease",
-            Self::VelocitySensitivity => "velocitySensitivity",
-            Self::Hardness => "hardness",
-            Self::VelocityToHardness => "velocityToHardness",
-            Self::MufflingFilter => "mufflingFilter",
-            Self::VelocityToMuffling => "velocityToMuffling",
-            Self::Modulation => "modulation",
-            Self::LfoRate => "lfoRate",
-            Self::TrebleBoost => "trebleBoost",
-            Self::Overdrive => "overdrive",
-            Self::StereoWidth => "stereoWidth",
-            Self::ReverbSize => "reverbSize",
-            Self::ReverbDamp => "reverbDamp",
-            Self::ReverbMix => "reverbMix",
-            Self::OutputLevel => "outputLevel",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Lnf1ParamSpec {
-    pub id: Lnf1ParamId,
-    pub name: &'static str,
-    pub min: f32,
-    pub max: f32,
-    pub step: f32,
-    pub default: f32,
-}
-
-macro_rules! spec {
-    ($id:ident, $name:literal, $min:expr, $max:expr, $step:expr, $default:expr) => {
-        Lnf1ParamSpec {
-            id: Lnf1ParamId::$id,
-            name: $name,
-            min: $min,
-            max: $max,
-            step: $step,
-            default: $default,
-        }
-    };
-}
-
-pub const PARAM_SPECS: [Lnf1ParamSpec; PARAM_COUNT] = [
-    spec!(Instrument, "instrument", 0.0, 1.0, 1.0, 0.0),
-    spec!(FineTuning, "fine", -50.0, 50.0, 0.1, 0.0),
-    spec!(RandomDetuning, "random", 0.0, 1.0, 0.001, 0.0),
-    spec!(StretchTuning, "stretch", -50.0, 50.0, 0.1, 0.0),
-    spec!(EnvDecay, "decay", 0.0, 100.0, 1.0, 50.0),
-    spec!(EnvRelease, "release", 0.0, 100.0, 1.0, 50.0),
-    spec!(VelocitySensitivity, "vel sens", 0.0, 100.0, 1.0, 33.0),
-    spec!(Hardness, "hardness", -50.0, 50.0, 0.1, 0.0),
-    spec!(VelocityToHardness, "vel→hard", 0.0, 100.0, 1.0, 50.0),
-    spec!(MufflingFilter, "muffle", 0.0, 100.0, 1.0, 0.0),
-    spec!(VelocityToMuffling, "vel→muffle", 0.0, 100.0, 1.0, 50.0),
-    spec!(Modulation, "mod", 0.0, 1.0, 0.001, 0.5),
-    spec!(LfoRate, "rate", 0.0, 1.0, 0.001, 0.0),
-    spec!(TrebleBoost, "eq", -50.0, 50.0, 1.0, 0.0),
-    spec!(Overdrive, "drive", 0.0, 100.0, 0.1, 0.0),
-    spec!(StereoWidth, "width", 0.0, 200.0, 1.0, 100.0),
-    spec!(ReverbSize, "size", 0.0, 10.0, 0.01, 7.0),
-    spec!(ReverbDamp, "hf damp", 0.0, 100.0, 0.01, 70.0),
-    spec!(ReverbMix, "mix", 0.0, 100.0, 0.01, 90.0),
-    spec!(OutputLevel, "level", -24.0, 0.0, 0.01, -12.0),
-];
+// Re-export the core-owned contract to preserve existing engine and UI APIs.
+pub use daw_core::lnf1_params::{Lnf1ParamId, Lnf1ParamSpec, PARAM_COUNT, PARAM_SPECS};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Lnf1Page {
@@ -241,12 +117,13 @@ impl Lnf1Params {
     }
 }
 
-/// UI-to-audio parameter bridge. It uses only relaxed atomics; the audio
-/// thread snapshots it at the start of rendering and never waits or allocates.
+/// UI-to-audio parameter bridge. Values use relaxed atomics and a published
+/// generation lets each consumer independently observe updates. The audio
+/// thread snapshots at the start of rendering and never waits or allocates.
 #[derive(Debug)]
 pub struct Lnf1ParamStore {
     values: [AtomicU32; PARAM_COUNT],
-    changed: AtomicU32,
+    generation: AtomicU32,
 }
 
 pub type Lnf1ParamHandle = Arc<Lnf1ParamStore>;
@@ -255,7 +132,7 @@ impl Lnf1ParamStore {
     pub fn new(params: Lnf1Params) -> Lnf1ParamHandle {
         Arc::new(Self {
             values: core::array::from_fn(|index| AtomicU32::new(params.values[index].to_bits())),
-            changed: AtomicU32::new(0),
+            generation: AtomicU32::new(1),
         })
     }
 
@@ -263,14 +140,15 @@ impl Lnf1ParamStore {
         for (index, value) in params.values.into_iter().enumerate() {
             self.values[index].store(value.to_bits(), Ordering::Relaxed);
         }
-        self.changed
-            .store(u32::MAX >> (32 - PARAM_COUNT), Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
-    fn take_snapshot(&self) -> Option<Lnf1Params> {
-        if self.changed.swap(0, Ordering::AcqRel) == 0 {
+    fn snapshot_if_changed(&self, seen: &mut u32) -> Option<Lnf1Params> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation == *seen {
             return None;
         }
+        *seen = generation;
         Some(Lnf1Params::from_values(core::array::from_fn(|index| {
             f32::from_bits(self.values[index].load(Ordering::Relaxed))
         })))
@@ -359,6 +237,8 @@ impl Ambience {
 pub struct Lnf1Instrument {
     sample_rate: f32,
     params: Lnf1Params,
+    manual_params: Lnf1Params,
+    overrides: [Option<f32>; PARAM_COUNT],
     voices: [Voice; MAX_VOICES],
     sustain: bool,
     mod_wheel: f32,
@@ -366,6 +246,7 @@ pub struct Lnf1Instrument {
     ambience: Ambience,
     output_gain: f32,
     param_store: Option<Lnf1ParamHandle>,
+    param_generation: u32,
 }
 
 impl Lnf1Instrument {
@@ -373,6 +254,8 @@ impl Lnf1Instrument {
         let mut instrument = Self {
             sample_rate: sample_rate.max(8_000) as f32,
             params: Lnf1Params::default(),
+            manual_params: Lnf1Params::default(),
+            overrides: [None; PARAM_COUNT],
             voices: [Voice::default(); MAX_VOICES],
             sustain: false,
             mod_wheel: 0.0,
@@ -380,6 +263,7 @@ impl Lnf1Instrument {
             ambience: Ambience::default(),
             output_gain: 0.0,
             param_store: None,
+            param_generation: 0,
         };
         instrument.output_gain = instrument.target_output_gain();
         instrument
@@ -387,12 +271,12 @@ impl Lnf1Instrument {
 
     pub fn with_param_store(sample_rate: u32, store: Lnf1ParamHandle) -> Self {
         let mut instrument = Self::new(sample_rate);
-        instrument.params = store.take_snapshot().unwrap_or_else(|| {
-            Lnf1Params::from_values(core::array::from_fn(|index| {
-                f32::from_bits(store.values[index].load(Ordering::Relaxed))
-            }))
-        });
+        instrument.param_generation = store.generation.load(Ordering::Acquire);
+        instrument.params = Lnf1Params::from_values(core::array::from_fn(|index| {
+            f32::from_bits(store.values[index].load(Ordering::Relaxed))
+        }));
         instrument.output_gain = instrument.target_output_gain();
+        instrument.manual_params = instrument.params;
         instrument.param_store = Some(store);
         instrument
     }
@@ -401,11 +285,31 @@ impl Lnf1Instrument {
         &self.params
     }
     pub fn set_param(&mut self, id: Lnf1ParamId, value: f32) {
-        self.params.set(id, value);
+        self.manual_params.set(id, value);
+        self.merge_overrides();
     }
     pub fn set_params(&mut self, params: Lnf1Params) {
-        self.params = params;
+        self.manual_params = params;
+        self.merge_overrides();
     }
+    fn merge_overrides(&mut self) {
+        self.params = self.manual_params;
+        for (i, value) in self.overrides.iter().enumerate() {
+            if let Some(value) = value {
+                self.params.set(Lnf1ParamId::ALL[i], *value);
+            }
+        }
+    }
+
+    fn refresh_manual(&mut self) {
+        if let Some(store) = &self.param_store
+            && let Some(params) = store.snapshot_if_changed(&mut self.param_generation)
+        {
+            self.manual_params = params;
+            self.merge_overrides();
+        }
+    }
+
     pub fn lfo_phase(&self) -> f32 {
         self.lfo_phase
     }
@@ -526,13 +430,24 @@ impl Lnf1Instrument {
 }
 
 impl Instrument for Lnf1Instrument {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.params.values().get(param).copied()
+    }
+    fn set_native_automation_frame(&mut self, values: &[Option<f32>]) {
+        self.overrides.fill(None);
+        for (dst, value) in self.overrides.iter_mut().zip(values) {
+            *dst = *value;
+        }
+        self.refresh_manual();
+        self.merge_overrides();
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        self.manual_params.values().get(param).copied()
+    }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         debug_assert_eq!(left.len(), right.len());
-        if let Some(store) = &self.param_store
-            && let Some(params) = store.take_snapshot()
-        {
-            self.params = params;
-        }
+        self.refresh_manual();
         let electric = self.electric();
         let drive = self.params.get(Lnf1ParamId::Overdrive) / 100.0;
         let treble = self.params.get(Lnf1ParamId::TrebleBoost) / 50.0;
@@ -583,6 +498,7 @@ impl Instrument for Lnf1Instrument {
     }
 
     fn note_on(&mut self, note: u8, velocity: u8) {
+        self.refresh_manual();
         if velocity == 0 {
             self.release_note(note);
         } else {
@@ -678,5 +594,28 @@ mod tests {
         piano.render(&mut l, &mut r);
         assert_eq!(piano.params().get(Lnf1ParamId::FineTuning), 24.0);
         assert_eq!(piano.params().get(Lnf1ParamId::OutputLevel), -3.0);
+    }
+
+    #[test]
+    fn shared_store_updates_every_instrument_consumer() {
+        let handle = Lnf1ParamStore::new(Lnf1Params::default());
+        let mut monitor = Lnf1Instrument::with_param_store(48_000, handle.clone());
+        let mut session = Lnf1Instrument::with_param_store(48_000, handle.clone());
+        let mut params = Lnf1Params::default();
+        params.set(Lnf1ParamId::FineTuning, 24.0);
+        handle.set_params(params);
+        let mut left = [0.0; 32];
+        let mut right = [0.0; 32];
+        monitor.render(&mut left, &mut right);
+        session.render(&mut left, &mut right);
+        assert_eq!(monitor.params().get(Lnf1ParamId::FineTuning), 24.0);
+        assert_eq!(session.params().get(Lnf1ParamId::FineTuning), 24.0);
+
+        params.set(Lnf1ParamId::FineTuning, -17.0);
+        handle.set_params(params);
+        session.render(&mut left, &mut right);
+        monitor.render(&mut left, &mut right);
+        assert_eq!(monitor.params().get(Lnf1ParamId::FineTuning), -17.0);
+        assert_eq!(session.params().get(Lnf1ParamId::FineTuning), -17.0);
     }
 }

@@ -242,6 +242,9 @@ impl Studio {
     /// Start the audio callback in stopped-transport monitoring mode so the
     /// on-screen/computer keyboard and hardware MIDI can audition instruments.
     fn start_monitor_driver(&mut self) {
+        if self.settings.calibration_job.is_some() {
+            return;
+        }
         if self.playing || self.driver.is_some() {
             return;
         }

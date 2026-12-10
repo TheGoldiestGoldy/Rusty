@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Launch 03A: plug-in editor windows, headless under Xvfb, against the
+//! in-tree test CLAP (its editor is one X11 child window and takes 50 ms to
+//! build). The tests start a private Xvfb unless CI supplies one explicitly
+//! with `RUSTY_EDITOR_TEST_USE_DISPLAY`. `RUSTY_REQUIRE_X11_TEST` fails the
+//! suite if it cannot start or connect to its test display.
+use daw_engine::live_plugin::PluginTransport;
+use daw_engine::plugin_editor::{
+    EditorCommand, Notice, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, notice,
+    read_notices,
+};
+use daw_engine::plugin_params::decode_param_list;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ConnectionExt, MapState};
+
+const BLOCK: usize = 128;
+const AUDIO_BYTES: usize = BLOCK * 2 * 4;
+const RATE: u32 = 48_000;
+/// The live bridge plays a block 512 frames after it sent it: a reply later
+/// than this is a missed block (dry fallback) in Rusty.
+const BLOCK_DEADLINE: Duration = Duration::from_micros(512 * 1_000_000 / RATE as u64);
+const TITLE: &str = "Bass · Rusty DC Param";
+
+fn fixture_clap() -> PathBuf {
+    if let Some(path) = std::env::var_os("RUSTY_TEST_CLAP") {
+        return PathBuf::from(path);
+    }
+    let exe = std::env::current_exe().unwrap();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in exe.ancestors().skip(1).take(6) {
+        for candidate in [dir.to_path_buf(), dir.join("deps")] {
+            if let Ok(entries) = std::fs::read_dir(&candidate) {
+                found.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("librusty_test_clap") && n.ends_with(".so"))
+                }));
+            }
+        }
+    }
+    found
+        .into_iter()
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+        .expect("librusty_test_clap.so is built as a dev-dependency")
+}
+
+/// A private Xvfb server, killed on drop.
+struct Xvfb {
+    child: Option<Child>,
+    display: String,
+    // Keep a client connected while the worker is killed/restarted so the
+    // server does not reset while the test is inspecting its window tree.
+    _connection: Option<x11rb::rust_connection::RustConnection>,
+}
+
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn start_xvfb() -> Option<Xvfb> {
+    // Let Xvfb choose and reserve its own display atomically. Checking the
+    // lock file and spawning separately races parallel test processes.
+    let child = Command::new("Xvfb")
+        .args([
+            "-displayfd",
+            "1",
+            "-screen",
+            "0",
+            "1280x800x24",
+            "-nolisten",
+            "tcp",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .ok()?;
+    let mut server = Xvfb {
+        child: Some(child),
+        display: String::new(),
+        _connection: None,
+    };
+    let mut output = server.child.as_mut()?.stdout.take()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut number = Vec::new();
+    while Instant::now() < deadline {
+        let mut fd = libc::pollfd {
+            fd: output.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd points to one initialized pollfd and remains valid for the call.
+        let ready = unsafe { libc::poll(&mut fd, 1, 100) };
+        if ready > 0 {
+            let mut buf = [0_u8; 16];
+            let count = output.read(&mut buf).ok()?;
+            if count == 0 {
+                return None;
+            }
+            number.extend_from_slice(&buf[..count]);
+            if number.len() > 16 {
+                return None;
+            }
+            if number.contains(&b'\n') {
+                let display = std::str::from_utf8(&number).ok()?.trim();
+                if display.is_empty() || !display.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                server.display = format!(":{display}");
+                let (connection, screen) = x11rb::connect(Some(&server.display)).ok()?;
+                let root = connection.setup().roots[screen].root;
+                connection.query_tree(root).ok()?.reply().ok()?;
+                server._connection = Some(connection);
+                return Some(server);
+            }
+        }
+        if server.child.as_mut()?.try_wait().ok().flatten().is_some() {
+            return None;
+        }
+    }
+    None
+}
+
+struct Worker {
+    child: Child,
+    input: ChildStdin,
+    output: ChildStdout,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn(display: &str) -> Worker {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"))
+        .arg("stream-clap-effect")
+        .arg(fixture_clap())
+        .arg(rusty_test_clap::PLUGIN_ID)
+        .arg(RATE.to_string())
+        .env("DISPLAY", display)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let mut ready = [0_u8; 9];
+    output.read_exact(&mut ready).unwrap();
+    assert_eq!(ready[0], b'R');
+    let mut length = [0_u8; 4];
+    output.read_exact(&mut length).unwrap();
+    let mut list = vec![0_u8; u32::from_le_bytes(length) as usize];
+    output.read_exact(&mut list).unwrap();
+    decode_param_list(&list).unwrap();
+    Worker {
+        child,
+        input,
+        output,
+    }
+}
+
+/// One exchange: an audio block (or a control packet) with an optional
+/// command. Returns the notices and how long the reply took.
+fn exchange(
+    worker: &mut Worker,
+    command: Option<EditorCommand>,
+    control: bool,
+) -> (Vec<Notice>, Duration) {
+    let mut packet = vec![0_u8];
+    if control {
+        packet[0] |= OPCODE_CONTROL;
+    } else {
+        packet.extend_from_slice(&PluginTransport::default().encode());
+        packet.extend_from_slice(&[0_u8; AUDIO_BYTES]);
+    }
+    if let Some(command) = command {
+        packet[0] |= OPCODE_COMMAND;
+        command.encode(&mut packet);
+    }
+    let started = Instant::now();
+    worker.input.write_all(&packet).unwrap();
+    worker.input.flush().unwrap();
+    let mut status = [0_u8; 1];
+    worker.output.read_exact(&mut status).unwrap();
+    assert_eq!(status[0] & STATUS_CONTROL != 0, control);
+    if !control {
+        let mut audio = [0_u8; AUDIO_BYTES];
+        worker.output.read_exact(&mut audio).unwrap();
+    }
+    let took = started.elapsed();
+    assert_eq!(status[0] & !(STATUS_NOTICES | STATUS_CONTROL), 0);
+    let notices = if status[0] & STATUS_NOTICES != 0 {
+        read_notices(&mut worker.output).unwrap()
+    } else {
+        Vec::new()
+    };
+    (notices, took)
+}
+
+/// Is a top-level window titled `title` mapped, with the plug-in's child
+/// window inside it?
+fn editor_window_mapped(display: &str, title: &str) -> bool {
+    let (conn, screen) = x11rb::connect(Some(display)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let tree = conn.query_tree(root).unwrap().reply().unwrap();
+    tree.children.iter().any(|window| {
+        let name = conn
+            .get_property(
+                false,
+                *window,
+                x11rb::protocol::xproto::AtomEnum::WM_NAME,
+                x11rb::protocol::xproto::AtomEnum::STRING,
+                0,
+                256,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.value)
+            .unwrap_or_default();
+        name == title.as_bytes()
+            && conn
+                .get_window_attributes(*window)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE)
+            && conn
+                .query_tree(*window)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|inner| !inner.children.is_empty())
+    })
+}
+
+fn x_server() -> Option<Xvfb> {
+    if std::env::var_os("RUSTY_EDITOR_TEST_USE_DISPLAY").is_some() {
+        let display = std::env::var("DISPLAY").expect("CI must supply a private Xvfb display");
+        let (connection, screen) = x11rb::connect(Some(&display)).expect("connect to CI Xvfb");
+        let root = connection.setup().roots[screen].root;
+        connection.query_tree(root).unwrap().reply().unwrap();
+        return Some(Xvfb {
+            child: None,
+            display,
+            _connection: Some(connection),
+        });
+    }
+    let server = start_xvfb();
+    if server.is_none() {
+        assert!(
+            std::env::var_os("RUSTY_REQUIRE_X11_TEST").is_none(),
+            "could not start the private Xvfb required for the editor test"
+        );
+        eprintln!("skipped: Xvfb is not installed");
+    }
+    server
+}
+
+#[test]
+fn editor_opens_and_closes_twenty_times_without_a_late_audio_block() {
+    let Some(x) = x_server() else { return };
+    let mut worker = spawn(&x.display);
+    let mut slowest = Duration::ZERO;
+    let block_time = Duration::from_micros(BLOCK as u64 * 1_000_000 / u64::from(RATE));
+    let mut play = |worker: &mut Worker, command: Option<EditorCommand>| {
+        let (notices, took) = exchange(worker, command, false);
+        slowest = slowest.max(took);
+        std::thread::sleep(block_time.saturating_sub(took));
+        notices
+    };
+    for _ in 0..10 {
+        play(&mut worker, None);
+    }
+    for cycle in 0..20 {
+        let asked = Instant::now();
+        let mut notices = play(
+            &mut worker,
+            Some(EditorCommand::Open {
+                title: TITLE.into(),
+            }),
+        );
+        while !notices.iter().any(|n| n.kind == notice::EDITOR_OPEN) {
+            assert!(
+                asked.elapsed() < Duration::from_secs(1),
+                "cycle {cycle}: window not mapped within 1 s"
+            );
+            assert!(!notices.iter().any(|n| n.kind == notice::EDITOR_FAILED));
+            notices = play(&mut worker, None);
+        }
+        assert!(editor_window_mapped(&x.display, TITLE), "cycle {cycle}");
+        let mut notices = play(&mut worker, Some(EditorCommand::Close));
+        let asked = Instant::now();
+        while !notices.iter().any(|n| n.kind == notice::EDITOR_CLOSED) {
+            assert!(asked.elapsed() < Duration::from_secs(1), "cycle {cycle}");
+            notices = play(&mut worker, None);
+        }
+        assert!(!editor_window_mapped(&x.display, TITLE), "cycle {cycle}");
+    }
+    assert!(
+        slowest < BLOCK_DEADLINE,
+        "slowest block reply {slowest:?} would have missed the bridge deadline {BLOCK_DEADLINE:?}"
+    );
+}
+
+#[test]
+fn control_packets_reach_the_editor_while_no_audio_flows() {
+    const IDLE_EDITOR_TITLE: &str = "Idle · Rusty DC Param";
+    let Some(x) = x_server() else { return };
+    let mut worker = spawn(&x.display);
+    let (mut notices, _) = exchange(
+        &mut worker,
+        Some(EditorCommand::Open {
+            title: IDLE_EDITOR_TITLE.into(),
+        }),
+        true,
+    );
+    let asked = Instant::now();
+    while !notices.iter().any(|n| n.kind == notice::EDITOR_OPEN) {
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(5));
+        notices = exchange(&mut worker, None, true).0;
+    }
+    assert!(editor_window_mapped(&x.display, IDLE_EDITOR_TITLE));
+    // Audio blocks still work after control packets.
+    exchange(&mut worker, None, false);
+    // The worker exiting takes its window with it.
+    drop(worker);
+    let gone = Instant::now();
+    while editor_window_mapped(&x.display, IDLE_EDITOR_TITLE) {
+        assert!(gone.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_plugin_without_an_editor_says_so_and_audio_continues() {
+    // The worker sees no X display at all: the open fails cleanly.
+    let mut worker = spawn(":rusty-no-such-display");
+    let (mut notices, _) = exchange(
+        &mut worker,
+        Some(EditorCommand::Open {
+            title: TITLE.into(),
+        }),
+        false,
+    );
+    let asked = Instant::now();
+    while notices.is_empty() {
+        assert!(asked.elapsed() < Duration::from_secs(2));
+        notices = exchange(&mut worker, None, false).0;
+    }
+    assert_eq!(notices[0].kind, notice::EDITOR_FAILED);
+    exchange(&mut worker, None, false);
+}

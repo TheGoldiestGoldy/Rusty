@@ -7,7 +7,10 @@
 //! effects use one fixed layout for every kind ([`EffectParam`]), so the
 //! engine's lock-free parameter bank and this list agree on indices.
 
-use crate::model::{BuiltinEffect, BuiltinEffectKind, Track, TrackKind};
+use crate::model::{
+    AutomationTarget, BuiltinEffect, BuiltinEffectKind, MidiEffect, MidiEffectKind, Project, Track,
+    TrackKind,
+};
 
 /// Device number of a track's instrument in a [`ParamId`].
 pub const INSTRUMENT_DEVICE: u64 = 0;
@@ -31,6 +34,103 @@ pub struct ParamInfo {
     pub min: f32,
     pub max: f32,
     pub default: f32,
+}
+
+/// Display unit of a parameter's stored value.
+///
+/// `Percent` parameters are stored as fractions (0.0..=1.0); the unit only
+/// describes presentation and does not change the value used by the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamUnit {
+    Unitless,
+    Percent,
+    /// Percent stored directly as 0..=100 (or another percentage range).
+    PercentPoints,
+    Decibels,
+    Seconds,
+    Milliseconds,
+    Hertz,
+    Ratio,
+    Choice,
+    Boolean,
+    Bits,
+    Multiplier,
+    Cents,
+    Semitones,
+}
+
+/// Mapping between a parameter's stored range and normalized 0.0..=1.0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamTaper {
+    Linear,
+    /// Equal knob travel covers equal ratios. Both range endpoints are
+    /// positive for every parameter using this taper.
+    Logarithmic,
+    /// Whole-number choices or an off/on flag.
+    Stepped,
+}
+
+/// Stable metadata for one parameter exposed by a built-in device kind.
+///
+/// `index` is the durable identity within that device kind; effect indices
+/// match the existing [`EffectParam`] bank. Values and defaults remain in the
+/// engine's native units; normalization is only an interchange/display view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeviceParamInfo {
+    pub index: u16,
+    pub name: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub unit: ParamUnit,
+    pub taper: ParamTaper,
+}
+
+/// Backward-compatible name for built-in effect metadata.
+pub type EffectParamInfo = DeviceParamInfo;
+
+impl DeviceParamInfo {
+    /// Convert a stored value to normalized 0.0..=1.0, clamping values that
+    /// are outside the contract. Non-finite input uses this parameter's
+    /// default so malformed automation cannot propagate NaNs.
+    pub fn normalize(self, value: f32) -> f32 {
+        let value = if value.is_finite() {
+            value.clamp(self.min, self.max)
+        } else {
+            self.default
+        };
+        let value = if self.taper == ParamTaper::Stepped {
+            value.round().clamp(self.min, self.max)
+        } else {
+            value
+        };
+        match self.taper {
+            ParamTaper::Linear | ParamTaper::Stepped => (value - self.min) / (self.max - self.min),
+            ParamTaper::Logarithmic => (value / self.min).ln() / (self.max / self.min).ln(),
+        }
+        .clamp(0.0, 1.0)
+    }
+
+    /// Convert normalized 0.0..=1.0 to the stored value. Choice and boolean
+    /// parameters land on a whole-number bank value.
+    pub fn denormalize(self, normalized: f32) -> f32 {
+        let normalized = if normalized.is_finite() {
+            normalized.clamp(0.0, 1.0)
+        } else {
+            self.normalize(self.default)
+        };
+        let value = match self.taper {
+            ParamTaper::Linear | ParamTaper::Stepped => {
+                self.min + normalized * (self.max - self.min)
+            }
+            ParamTaper::Logarithmic => self.min * (normalized * (self.max / self.min).ln()).exp(),
+        };
+        if self.taper == ParamTaper::Stepped {
+            value.round().clamp(self.min, self.max)
+        } else {
+            value.clamp(self.min, self.max)
+        }
+    }
 }
 
 /// Mixer parameter indices.
@@ -173,6 +273,377 @@ pub fn effect_params(kind: BuiltinEffectKind) -> &'static [(u16, &'static str, f
     }
 }
 
+/// Static metadata for the seven MIDI-FX devices. Values are physical units;
+/// the engine keeps a fixed-capacity copy and never reads the project model on
+/// the audio thread.
+pub const MIDI_FX_DIVISION_NAMES: [&str; 18] = [
+    "1 bar",
+    "1/2",
+    "1/4",
+    "1/8",
+    "1/16",
+    "1/32",
+    "1/8T",
+    "1/16T",
+    "1 bar dotted",
+    "1/2 dotted",
+    "1/4 dotted",
+    "1/8 dotted",
+    "1/16 dotted",
+    "1/32 dotted",
+    "1 bar T",
+    "1/2T",
+    "1/4T",
+    "1/32T",
+];
+
+pub const MIDI_FX_DIVISION_QUARTERS: [f32; 18] = [
+    4.0,
+    2.0,
+    1.0,
+    0.5,
+    0.25,
+    0.125,
+    1.0 / 3.0,
+    1.0 / 6.0,
+    6.0,
+    3.0,
+    1.5,
+    0.75,
+    0.375,
+    0.1875,
+    8.0 / 3.0,
+    4.0 / 3.0,
+    2.0 / 3.0,
+    1.0 / 12.0,
+];
+
+pub fn midi_effect_params(kind: MidiEffectKind) -> &'static [(u16, &'static str, f32, f32)] {
+    match kind {
+        MidiEffectKind::Arp => &[
+            (0, "Rate", 0.0, 17.0),
+            (1, "Mode", 0.0, 8.0),
+            (2, "Gate", 0.01, 2.0),
+            (3, "Octaves", 1.0, 4.0),
+            (4, "Steps", 1.0, 8.0),
+            (5, "Transpose", -24.0, 24.0),
+            (6, "Swing", 0.5, 0.75),
+            (7, "Hold", 0.0, 1.0),
+            (8, "Latch", 0.0, 1.0),
+            (9, "Velocity mode", 0.0, 2.0),
+            (10, "Clock", 0.0, 1.0),
+            (11, "Free rate ms", 1.0, 2000.0),
+            (12, "Retrigger", 0.0, 2.0),
+            (13, "Fixed velocity", 1.0, 127.0),
+            (14, "Velocity decay", 0.0, 1.0),
+            (15, "Octave transpose", -24.0, 24.0),
+        ],
+        MidiEffectKind::Chord => &[
+            (0, "Interval 1", -36.0, 36.0),
+            (1, "Interval 2", -36.0, 36.0),
+            (2, "Interval 3", -36.0, 36.0),
+            (3, "Interval 4", -36.0, 36.0),
+            (4, "Interval 5", -36.0, 36.0),
+            (5, "Interval 6", -36.0, 36.0),
+            (6, "In key", 0.0, 1.0),
+            (7, "Strum ms", 0.0, 200.0),
+            (8, "Velocity 1", 0.0, 2.0),
+            (9, "Velocity 2", 0.0, 2.0),
+            (10, "Velocity 3", 0.0, 2.0),
+            (11, "Velocity 4", 0.0, 2.0),
+            (12, "Velocity 5", 0.0, 2.0),
+            (13, "Velocity 6", 0.0, 2.0),
+        ],
+        MidiEffectKind::Scale => &[
+            (0, "Root", 0.0, 11.0),
+            (1, "Scale", 0.0, 12.0),
+            (2, "Fold", 0.0, 1.0),
+            (3, "Project scale", 0.0, 1.0),
+        ],
+        MidiEffectKind::NoteLength => &[
+            (0, "Length ms", 1.0, 2000.0),
+            (1, "Sync", 0.0, 17.0),
+            (2, "Note-off", 0.0, 1.0),
+            (3, "Gate", 0.01, 1.0),
+            (4, "Clock", 0.0, 1.0),
+        ],
+        MidiEffectKind::Random => &[
+            (0, "Chance", 0.0, 1.0),
+            (1, "Choices", 1.0, 12.0),
+            (2, "Interval", -12.0, 12.0),
+            (3, "Mode", 0.0, 1.0),
+            (4, "Scale aware", 0.0, 1.0),
+        ],
+        MidiEffectKind::Velocity => &[
+            (0, "Drive", -1.0, 1.0),
+            (1, "Compand", -1.0, 1.0),
+            (2, "Out low", 0.0, 127.0),
+            (3, "Out high", 0.0, 127.0),
+            (4, "Random", 0.0, 1.0),
+            (5, "Curve", -1.0, 1.0),
+        ],
+        MidiEffectKind::Pitch => &[
+            (0, "Transpose", -48.0, 48.0),
+            (1, "Range low", 0.0, 127.0),
+            (2, "Range high", 0.0, 127.0),
+        ],
+    }
+}
+
+/// Pure metadata lookup: no temporary device, heap allocation or UID generation.
+pub fn midi_effect_param_info(kind: MidiEffectKind, index: u16) -> Option<DeviceParamInfo> {
+    use MidiEffectKind::*;
+    let &(index, name, min, max) = midi_effect_params(kind)
+        .iter()
+        .find(|&&(candidate, ..)| candidate == index)?;
+    let unit = match (kind, index) {
+        (Arp, 0 | 1 | 3 | 4 | 9 | 10 | 12 | 13)
+        | (Chord, 0..=5)
+        | (Scale, 0 | 1)
+        | (NoteLength, 1 | 4)
+        | (Random, 1..=3)
+        | (Velocity, 2 | 3)
+        | (Pitch, 0..=2) => ParamUnit::Choice,
+        (Arp, 7 | 8) | (Chord, 6) | (Scale, 2 | 3) | (NoteLength, 2) | (Random, 4) => {
+            ParamUnit::Boolean
+        }
+        (Arp, 11) | (Chord, 7) | (NoteLength, 0) => ParamUnit::Milliseconds,
+        (Arp, 2 | 6 | 14) | (Chord, 8..=13) | (NoteLength, 3) | (Random, 0) | (Velocity, 4) => {
+            ParamUnit::Percent
+        }
+        (Arp, 5 | 15) => ParamUnit::Semitones,
+        _ => ParamUnit::Unitless,
+    };
+    let taper = if matches!(
+        unit,
+        ParamUnit::Choice | ParamUnit::Boolean | ParamUnit::Semitones
+    ) {
+        ParamTaper::Stepped
+    } else {
+        ParamTaper::Linear
+    };
+    Some(DeviceParamInfo {
+        index,
+        name,
+        min,
+        max,
+        default: *MidiEffect::default_params(kind).get(usize::from(index))?,
+        unit,
+        taper,
+    })
+}
+
+/// Rich metadata view of [`effect_params`]. Names and ranges come from that
+/// existing table and defaults come from the same constructor used by
+/// [`BuiltinEffect::new`], keeping one
+/// authoritative mapping rather than a second automation-only table.
+pub fn effect_param_infos(
+    kind: BuiltinEffectKind,
+) -> impl ExactSizeIterator<Item = EffectParamInfo> {
+    let defaults = BuiltinEffect::defaults_for_metadata(kind).param_values();
+    effect_params(kind)
+        .iter()
+        .map(move |&(index, name, min, max)| EffectParamInfo {
+            index,
+            name,
+            min,
+            max,
+            default: defaults[index as usize],
+            unit: effect_param_unit(index),
+            taper: effect_param_taper(index),
+        })
+}
+
+/// Look up one stable bank index in a built-in effect kind.
+pub fn effect_param_info(kind: BuiltinEffectKind, index: u16) -> Option<EffectParamInfo> {
+    effect_param_infos(kind).find(|info| info.index == index)
+}
+
+/// Resolve a saved native parameter relative to its lane owner. `None`
+/// denotes the master channel. Orphans remain in the project for undo/save.
+pub fn automation_device_param_info(
+    project: &Project,
+    track_id: Option<u64>,
+    target: AutomationTarget,
+) -> Option<DeviceParamInfo> {
+    if let (Some(id), AutomationTarget::DeviceParam { device_uid, param }) = (track_id, target)
+        && let Some(effect) = project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .and_then(|track| {
+                track
+                    .midi_effects
+                    .iter()
+                    .find(|effect| effect.uid == device_uid)
+            })
+    {
+        if device_uid == 0 || !project.has_unique_native_device_uid(device_uid) {
+            return None;
+        }
+        return midi_effect_param_info(effect.kind, param);
+    }
+    let (effects, instrument, uid, param) = match (track_id, target) {
+        (Some(id), AutomationTarget::DeviceParam { device_uid, param }) => {
+            let track = project.tracks.iter().find(|track| track.id == id)?;
+            let instrument = track.instrument.as_ref().filter(|instrument| {
+                track.kind == TrackKind::Midi && instrument.native_device().is_some()
+            });
+            (&track.effects, instrument, device_uid, param)
+        }
+        (None, AutomationTarget::MasterDevice { device_uid, param }) => {
+            (&project.master.effects, None, device_uid, param)
+        }
+        _ => return None,
+    };
+    if uid == 0 || !project.has_unique_native_device_uid(uid) {
+        return None;
+    }
+    if let Some(instrument) = instrument.filter(|instrument| instrument.uid == uid) {
+        return instrument_param_info(instrument, param);
+    }
+    let effect = effects.iter().find(|effect| effect.uid == uid)?;
+    effect_param_info(effect.kind, param)
+}
+
+pub fn instrument_param_info(
+    instrument: &crate::BuiltinInstrument,
+    param: u16,
+) -> Option<DeviceParamInfo> {
+    let index = usize::from(param);
+    match instrument.bank.as_str() {
+        crate::LNF1_BANK => {
+            let spec = *crate::lnf1_params::PARAM_SPECS.get(index)?;
+            Some(DeviceParamInfo {
+                index: param,
+                name: spec.name,
+                min: spec.min,
+                max: spec.max,
+                default: spec.default,
+                unit: spec.unit(),
+                taper: spec.taper(),
+            })
+        }
+        crate::SAMPLER_BANK => Some(crate::sampler_params::SamplerParam::ALL.get(index)?.info()),
+        crate::DRUM_RACK_BANK => {
+            use crate::rack_params::DrumField;
+            DrumField::ALL[index % DrumField::COUNT].info(index / DrumField::COUNT)
+        }
+        crate::MULTISAMPLER_BANK => Some(
+            crate::rack_params::MultiSamplerParam::ALL
+                .get(index)?
+                .info(),
+        ),
+        bank => crate::native_params::param_info(bank, &instrument.preset, index),
+    }
+}
+
+/// Read the model's manual instrument setting in the same units as its
+/// live parameter table. Used by lane authoring, never by the render callback.
+pub fn instrument_param_value(instrument: &crate::BuiltinInstrument, param: u16) -> Option<f32> {
+    let info = instrument_param_info(instrument, param)?;
+    let index = usize::from(param);
+    let value = match instrument.bank.as_str() {
+        crate::LNF1_BANK => instrument
+            .lnf1_params
+            .as_ref()
+            .and_then(|values| values.get(index))
+            .copied(),
+        crate::SAMPLER_BANK => {
+            use crate::sampler_params::SamplerParam as P;
+            instrument
+                .sampler
+                .as_ref()
+                .map(|state| match P::ALL[index] {
+                    P::RootNote => f32::from(state.root_note),
+                    P::Tune => state.tune_st,
+                    P::Fine => state.fine_ct,
+                    P::Start => state.start,
+                    P::End => state.end,
+                    P::LoopOn => f32::from(state.loop_on),
+                    P::LoopStart => state.loop_start,
+                    P::LoopEnd => state.loop_end,
+                    P::Attack => state.attack_s,
+                    P::Decay => state.decay_s,
+                    P::Sustain => state.sustain,
+                    P::Release => state.release_s,
+                    P::Cutoff => state.cutoff_hz,
+                    P::Resonance => state.resonance,
+                    P::Velocity => state.velocity_sens,
+                    P::Mono => f32::from(state.mono),
+                    P::Glide => state.glide_s,
+                    P::Gain => state.gain,
+                })
+        }
+        crate::DRUM_RACK_BANK => {
+            use crate::rack_params::DrumField as P;
+            instrument
+                .drum_rack
+                .as_ref()
+                .and_then(|state| state.pads.get(index / P::COUNT))
+                .map(|pad| match P::ALL[index % P::COUNT] {
+                    P::Note => f32::from(pad.note),
+                    P::Gain => pad.gain,
+                    P::Pan => pad.pan,
+                    P::Tune => pad.tune_st,
+                    P::Decay => pad.decay_s,
+                    P::Choke => f32::from(pad.choke.unwrap_or(0)),
+                    P::Muted => f32::from(pad.muted),
+                })
+        }
+        crate::MULTISAMPLER_BANK => {
+            use crate::rack_params::MultiSamplerParam as P;
+            instrument
+                .multisampler
+                .as_ref()
+                .map(|state| match P::ALL[index] {
+                    P::Gain => state.gain,
+                    P::Tune => state.tune_st,
+                    P::ReleaseScale => state.release_scale,
+                    P::Velocity => state.velocity_sens,
+                })
+        }
+        _ => instrument
+            .native_params
+            .as_ref()
+            .and_then(|values| values.get(index))
+            .copied(),
+    };
+    Some(
+        value
+            .filter(|v| v.is_finite())
+            .unwrap_or(info.default)
+            .clamp(info.min, info.max),
+    )
+}
+
+const fn effect_param_unit(index: u16) -> ParamUnit {
+    match index {
+        0..=7 | 11 | 15 | 16 | 29 | 34 | 36..=39 => ParamUnit::Decibels,
+        8 | 10 | 21 | 28 | 32 => ParamUnit::Percent,
+        9 => ParamUnit::Seconds,
+        12 => ParamUnit::Ratio,
+        13 | 14 | 20 => ParamUnit::Milliseconds,
+        17 | 23 | 24 | 27 | 31 => ParamUnit::Hertz,
+        18 | 22 | 26 => ParamUnit::Boolean,
+        19 | 25 | 30 | 33 | 35 => ParamUnit::Choice,
+        40 => ParamUnit::Bits,
+        41 => ParamUnit::Multiplier,
+        _ => ParamUnit::Unitless,
+    }
+}
+
+const fn effect_param_taper(index: u16) -> ParamTaper {
+    match index {
+        // These are the parameters currently presented by the source's
+        // logarithmic frequency knob (`eg_hz_knob`). Key HPF deliberately
+        // remains linear because its UI has a special 0 = OFF region.
+        23 | 24 | 27 | 31 => ParamTaper::Logarithmic,
+        18 | 19 | 22 | 25 | 26 | 30 | 33 | 35 => ParamTaper::Stepped,
+        _ => ParamTaper::Linear,
+    }
+}
+
 impl BuiltinEffect {
     /// Every live parameter in the fixed [`EffectParam`] layout.
     pub fn param_values(&self) -> [f32; EFFECT_PARAM_COUNT] {
@@ -279,38 +750,65 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
     if track.kind == TrackKind::Midi
         && let Some(instrument) = &track.instrument
     {
-        // Native devices store normalized 0..=1 values; names live with the
-        // engine's device specs.
-        let count = instrument
-            .native_params
-            .as_ref()
-            .map(Vec::len)
-            .or(instrument.lnf1_params.map(|values| values.len()))
-            .unwrap_or(0);
-        let device = instrument
-            .native_device()
-            .map_or(instrument.bank.as_str(), |info| info.name);
-        params.extend((0..count).map(|index| ParamInfo {
-            id: id(INSTRUMENT_DEVICE, index as u16),
-            name: format!("{device} {}", index + 1),
-            min: 0.0,
-            max: 1.0,
-            default: 0.5,
-        }));
+        if instrument.bank == crate::LNF1_BANK {
+            params.extend(
+                crate::lnf1_params::PARAM_SPECS
+                    .iter()
+                    .map(|spec| ParamInfo {
+                        id: id(INSTRUMENT_DEVICE, spec.id as u16),
+                        name: format!("LNF-1 {}", spec.name),
+                        min: spec.min,
+                        max: spec.max,
+                        default: spec.default,
+                    }),
+            );
+        } else if let Some((specs, _)) = crate::native_params::for_bank(&instrument.bank) {
+            let device = instrument
+                .native_device()
+                .map_or(instrument.bank.as_str(), |info| info.name);
+            params.extend((0..specs.len()).filter_map(|index| {
+                let info =
+                    crate::native_params::param_info(&instrument.bank, &instrument.preset, index)?;
+                Some(ParamInfo {
+                    id: id(INSTRUMENT_DEVICE, info.index),
+                    name: format!("{device} {}", info.name),
+                    min: info.min,
+                    max: info.max,
+                    default: info.default,
+                })
+            }));
+        } else if let Some(values) = &instrument.native_params {
+            // Retain the generic fallback for older or unrecognized banks.
+            params.extend((0..values.len()).map(|index| ParamInfo {
+                id: id(INSTRUMENT_DEVICE, index as u16),
+                name: format!("{} {}", instrument.bank, index + 1),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+            }));
+        }
     }
-    for effect in &track.effects {
-        let defaults = BuiltinEffect::new(effect.kind).param_values();
+    for effect in &track.midi_effects {
         params.extend(
-            effect_params(effect.kind)
+            midi_effect_params(effect.kind)
                 .iter()
                 .map(|&(index, name, min, max)| ParamInfo {
                     id: id(effect.uid, index),
-                    name: format!("{} {name}", effect.kind.label()),
+                    name: format!("{} {}", effect.kind.label(), name),
                     min,
                     max,
-                    default: defaults[index as usize],
+                    default: effect.value(usize::from(index)),
                 }),
         );
+    }
+    for effect in &track.effects {
+        params.extend(effect_param_infos(effect.kind).map(|info| ParamInfo {
+            id: id(effect.uid, info.index),
+            name: format!("{} {}", effect.kind.label(), info.name),
+            min: info.min,
+            max: info.max,
+            default: info.default,
+        }));
     }
     params
 }
@@ -319,25 +817,30 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
 mod tests {
     use super::*;
 
+    const EFFECT_KINDS: [BuiltinEffectKind; 10] = [
+        BuiltinEffectKind::Eq3,
+        BuiltinEffectKind::Eq8,
+        BuiltinEffectKind::VocalReverb,
+        BuiltinEffectKind::GuitarReverb,
+        BuiltinEffectKind::Compressor,
+        BuiltinEffectKind::Delay,
+        BuiltinEffectKind::Filter,
+        BuiltinEffectKind::Saturator,
+        BuiltinEffectKind::Limiter,
+        BuiltinEffectKind::Bitcrusher,
+    ];
+
     #[test]
     fn every_effect_param_reads_its_own_field_and_defaults_are_in_range() {
-        for kind in [
-            BuiltinEffectKind::Eq3,
-            BuiltinEffectKind::Eq8,
-            BuiltinEffectKind::VocalReverb,
-            BuiltinEffectKind::GuitarReverb,
-            BuiltinEffectKind::Compressor,
-            BuiltinEffectKind::Delay,
-            BuiltinEffectKind::Filter,
-            BuiltinEffectKind::Saturator,
-            BuiltinEffectKind::Limiter,
-            BuiltinEffectKind::Bitcrusher,
-        ] {
+        for kind in EFFECT_KINDS {
             let effect = BuiltinEffect::new(kind);
             let values = effect.param_values();
             for &(index, _, min, max) in effect_params(kind) {
                 let value = values[index as usize];
-                assert!((min..=max).contains(&value), "{kind:?} {index} = {value}");
+                assert!(
+                    (min..=max).contains(&value),
+                    "{kind:?} parameter {index} outside [{min}, {max}]"
+                );
             }
         }
         let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
@@ -353,6 +856,86 @@ mod tests {
         assert_eq!(values[EffectParam::KeyHpf.index()], 120.0);
         assert_eq!(values[EffectParam::KeyListen.index()], 1.0);
         assert_eq!(values[EffectParam::KeyGain.index()], -3.0);
+    }
+
+    #[test]
+    fn effect_parameter_ids_keep_the_existing_stable_mapping() {
+        for kind in EFFECT_KINDS {
+            let expected: &[u16] = match kind {
+                BuiltinEffectKind::Eq3 => &[0, 1, 2],
+                BuiltinEffectKind::Eq8 => &[0, 1, 2, 3, 4, 5, 6, 7],
+                BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => &[8, 9, 10],
+                BuiltinEffectKind::Compressor => &[11, 12, 13, 14, 15, 16, 17, 18],
+                BuiltinEffectKind::Delay => &[19, 20, 21, 22, 23, 24, 8],
+                BuiltinEffectKind::Filter => &[25, 26, 27, 28, 29, 30, 31, 32, 33],
+                BuiltinEffectKind::Saturator => &[34, 35, 36, 37, 8],
+                BuiltinEffectKind::Limiter => &[39, 38, 14],
+                BuiltinEffectKind::Bitcrusher => &[40, 41, 8],
+            };
+            let actual: Vec<u16> = effect_param_infos(kind).map(|info| info.index).collect();
+            assert_eq!(actual, expected, "{kind:?}");
+            let mut unique = actual.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                actual.len(),
+                "duplicate {kind:?} parameter id"
+            );
+        }
+    }
+
+    #[test]
+    fn effect_metadata_defaults_ranges_and_normalized_round_trips_are_valid() {
+        for kind in EFFECT_KINDS {
+            for info in effect_param_infos(kind) {
+                assert!(
+                    info.min.is_finite() && info.max.is_finite(),
+                    "{kind:?} {info:?}"
+                );
+                assert!(info.min < info.max, "{kind:?} {info:?}");
+                assert!(
+                    (info.min..=info.max).contains(&info.default),
+                    "{kind:?} {info:?}"
+                );
+                if info.taper == ParamTaper::Logarithmic {
+                    assert!(info.min > 0.0, "{kind:?} {info:?}");
+                }
+                assert_eq!(info.denormalize(0.0), info.min, "{kind:?} {info:?}");
+                assert_eq!(info.denormalize(1.0), info.max, "{kind:?} {info:?}");
+                let restored = info.denormalize(info.normalize(info.default));
+                let tolerance = 1e-4 * info.max.abs().max(1.0);
+                assert!(
+                    (restored - info.default).abs() <= tolerance,
+                    "{kind:?} {info:?}: restored {restored}"
+                );
+                assert_eq!(effect_param_info(kind, info.index), Some(info));
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_conversion_matches_log_and_discrete_source_controls() {
+        let cutoff =
+            effect_param_info(BuiltinEffectKind::Filter, EffectParam::Cutoff as u16).unwrap();
+        assert_eq!(cutoff.unit, ParamUnit::Hertz);
+        assert_eq!(cutoff.taper, ParamTaper::Logarithmic);
+        assert!((cutoff.denormalize(0.5) - 632.4555).abs() < 0.001);
+        assert!((cutoff.normalize(632.4555) - 0.5).abs() < 1e-6);
+
+        let sync =
+            effect_param_info(BuiltinEffectKind::Delay, EffectParam::DelaySync as u16).unwrap();
+        assert_eq!(sync.unit, ParamUnit::Choice);
+        assert_eq!(sync.taper, ParamTaper::Stepped);
+        assert_eq!(sync.denormalize(0.56), 6.0);
+        assert_eq!(sync.normalize(5.6), 0.6);
+
+        let ping_pong =
+            effect_param_info(BuiltinEffectKind::Delay, EffectParam::PingPong as u16).unwrap();
+        assert_eq!(ping_pong.unit, ParamUnit::Boolean);
+        assert_eq!(ping_pong.denormalize(0.49), 0.0);
+        assert_eq!(ping_pong.denormalize(0.51), 1.0);
+        assert_eq!(cutoff.normalize(f32::NAN), cutoff.normalize(cutoff.default));
     }
 
     #[test]
@@ -394,6 +977,75 @@ mod tests {
     }
 
     #[test]
+    fn lnf1_track_params_use_the_same_physical_contract_as_the_engine() {
+        let mut track = Track::new(9, "Piano", TrackKind::Midi);
+        track.instrument = Some(crate::BuiltinInstrument::lnf1(
+            crate::lnf1_params::PARAM_SPECS.map(|spec| spec.default),
+        ));
+        let params = track_params(&track);
+        assert_eq!(params.len(), 2 + crate::lnf1_params::PARAM_COUNT);
+        for (actual, spec) in params[2..].iter().zip(crate::lnf1_params::PARAM_SPECS) {
+            assert_eq!(actual.id.device, INSTRUMENT_DEVICE);
+            assert_eq!(actual.id.index, spec.id as u16);
+            assert_eq!(
+                (actual.min, actual.max, actual.default),
+                (spec.min, spec.max, spec.default)
+            );
+        }
+    }
+
+    #[test]
+    fn native_track_params_use_named_first_preset_contract_even_for_short_values() {
+        for bank in [
+            crate::PNO1_BANK,
+            crate::EPN1_BANK,
+            crate::SYN1_BANK,
+            crate::FM1_BANK,
+        ] {
+            let mut track = Track::new(9, "Native", TrackKind::Midi);
+            track.instrument = Some(crate::BuiltinInstrument::native(bank, "old", vec![0.4]));
+            let (specs, defaults) = crate::native_params::for_bank(bank).unwrap();
+            let params = track_params(&track);
+            assert_eq!(params.len(), 2 + specs.len());
+            for (index, ((actual, spec), default)) in
+                params[2..].iter().zip(specs).zip(defaults).enumerate()
+            {
+                assert_eq!(actual.id.index as usize, index);
+                assert!(actual.name.ends_with(spec.name));
+                assert_eq!(
+                    (actual.min, actual.max, actual.default),
+                    (0.0, 1.0, *default)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_instruments_without_payload_expose_parameters_and_preset_resets() {
+        let mut track = Track::new(9, "Legacy", TrackKind::Midi);
+        track.instrument = Some(crate::BuiltinInstrument::new(crate::LNF1_BANK, "LNF-1"));
+        assert_eq!(
+            track_params(&track).len(),
+            2 + crate::lnf1_params::PARAM_COUNT
+        );
+        for bank in [
+            crate::PNO1_BANK,
+            crate::EPN1_BANK,
+            crate::SYN1_BANK,
+            crate::FM1_BANK,
+        ] {
+            track.instrument = Some(crate::BuiltinInstrument::new(bank, "unknown"));
+            let (specs, defaults) = crate::native_params::for_bank(bank).unwrap();
+            let actual = track_params(&track);
+            assert_eq!(actual.len(), 2 + specs.len());
+            assert_eq!(actual[2].default, defaults[0]);
+        }
+        track.instrument = Some(crate::BuiltinInstrument::new(crate::EPN1_BANK, " bRiGhT "));
+        let actual = track_params(&track);
+        assert_eq!(actual[2 + 2].default, 1.0, "Bright's hardness reset");
+    }
+
+    #[test]
     fn fresh_uids_are_unique_and_load_repairs_missing_and_duplicate_ids() {
         let a = BuiltinEffect::new(BuiltinEffectKind::Eq3);
         let b = BuiltinEffect::new(BuiltinEffectKind::Eq3);
@@ -403,12 +1055,14 @@ mod tests {
         let mut track = Track::new(1, "A", TrackKind::Audio);
         let mut old = BuiltinEffect::new(BuiltinEffectKind::Eq8);
         old.uid = 0;
-        track.effects = vec![old, a.clone(), a.clone()];
+        track.effects = vec![old, a.clone(), a.clone(), b.clone()];
         project.tracks.push(track);
         assert!(project.ensure_effect_uids());
         let uids: Vec<u64> = project.tracks[0].effects.iter().map(|e| e.uid).collect();
         assert!(uids.iter().all(|&uid| uid != 0));
-        assert_eq!(uids[1], a.uid, "a unique id is kept");
+        assert_ne!(uids[1], a.uid, "the ambiguous id is retired");
+        assert_ne!(uids[2], a.uid, "the ambiguous id is retired");
+        assert_eq!(uids[3], b.uid, "a unique id is kept");
         assert_ne!(uids[2], uids[1]);
         assert!(!project.ensure_effect_uids(), "idempotent");
 
@@ -426,5 +1080,30 @@ mod tests {
             .collect();
         assert!(uids.iter().all(|&uid| uid != 0));
         assert_ne!(uids[0], uids[1]);
+    }
+}
+
+#[cfg(test)]
+mod midi_fx_assembly_contract_tests {
+    use super::*;
+
+    #[test]
+    fn seven_device_tables_match_default_payloads_and_stable_indices() {
+        for kind in MidiEffectKind::ALL {
+            let defaults = MidiEffect::default_params(kind);
+            let table = midi_effect_params(kind);
+            assert_eq!(defaults.len(), table.len(), "{kind:?}");
+            if kind == MidiEffectKind::Random {
+                assert_eq!(table.len(), 5);
+                assert!(midi_effect_param_info(kind, 5).is_none());
+            }
+            for (slot, &(id, _, min, max)) in table.iter().enumerate() {
+                assert_eq!(usize::from(id), slot);
+                let info = midi_effect_param_info(kind, id).unwrap();
+                assert!(info.default.is_finite() && info.default >= min && info.default <= max);
+                let roundtrip = info.denormalize(info.normalize(info.default));
+                assert!((roundtrip - info.default).abs() <= 1e-4 * info.default.abs().max(1.0));
+            }
+        }
     }
 }

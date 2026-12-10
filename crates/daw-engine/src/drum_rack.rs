@@ -25,7 +25,7 @@ pub const PADS: usize = daw_core::DRUM_PADS;
 pub const VOICES_PER_PAD: usize = 4;
 /// Slots per pad: the live voices plus one for a fading, stolen voice.
 const SLOTS_PER_PAD: usize = VOICES_PER_PAD + 1;
-const PAD_FIELDS: usize = 7;
+const PAD_FIELDS: usize = daw_core::rack_params::DrumField::COUNT;
 const CELLS: usize = PADS * PAD_FIELDS;
 /// Fade used when a voice is stolen, choked or muted (seconds).
 const STEAL_FADE_S: f32 = 0.003;
@@ -130,13 +130,14 @@ impl DrumRackParams {
         let mut cells = [0.0; CELLS];
         for (index, pad) in self.pads.iter().enumerate() {
             let base = index * PAD_FIELDS;
-            cells[base] = f32::from(pad.note);
-            cells[base + 1] = pad.gain;
-            cells[base + 2] = pad.pan;
-            cells[base + 3] = pad.tune_st;
-            cells[base + 4] = pad.decay_s;
-            cells[base + 5] = f32::from(pad.choke);
-            cells[base + 6] = if pad.muted { 1.0 } else { 0.0 };
+            use daw_core::rack_params::DrumField as F;
+            cells[base + F::Note as usize] = f32::from(pad.note);
+            cells[base + F::Gain as usize] = pad.gain;
+            cells[base + F::Pan as usize] = pad.pan;
+            cells[base + F::Tune as usize] = pad.tune_st;
+            cells[base + F::Decay as usize] = pad.decay_s;
+            cells[base + F::Choke as usize] = f32::from(pad.choke);
+            cells[base + F::Muted as usize] = if pad.muted { 1.0 } else { 0.0 };
         }
         cells
     }
@@ -145,14 +146,15 @@ impl DrumRackParams {
         Self {
             pads: core::array::from_fn(|index| {
                 let base = index * PAD_FIELDS;
+                use daw_core::rack_params::DrumField as F;
                 DrumPadParams {
-                    note: cells[base].clamp(0.0, 127.0) as u8,
-                    gain: cells[base + 1],
-                    pan: cells[base + 2],
-                    tune_st: cells[base + 3],
-                    decay_s: cells[base + 4],
-                    choke: cells[base + 5].clamp(0.0, 8.0) as u8,
-                    muted: cells[base + 6] >= 0.5,
+                    note: cells[base + F::Note as usize].clamp(0.0, 127.0) as u8,
+                    gain: cells[base + F::Gain as usize],
+                    pan: cells[base + F::Pan as usize],
+                    tune_st: cells[base + F::Tune as usize],
+                    decay_s: cells[base + F::Decay as usize],
+                    choke: cells[base + F::Choke as usize].clamp(0.0, 8.0) as u8,
+                    muted: cells[base + F::Muted as usize] >= 0.5,
                 }
             }),
         }
@@ -268,6 +270,8 @@ pub struct DrumRackInstrument {
     shared: DrumRackHandle,
     seen_generation: u32,
     params: DrumRackParams,
+    overrides: [Option<f32>; CELLS],
+    manual_cells: [f32; CELLS],
     note_map: [u8; 128],
     pad_left: [f32; PADS],
     pad_right: [f32; PADS],
@@ -315,6 +319,8 @@ impl DrumRackInstrument {
             samples,
             seen_generation: shared.params.generation(),
             params: shared.params(),
+            overrides: [None; CELLS],
+            manual_cells: shared.params.load(),
             shared,
             note_map: [u8::MAX; 128],
             pad_left: [1.0; PADS],
@@ -370,12 +376,26 @@ impl DrumRackInstrument {
         }
     }
 
+    fn apply_overrides(&mut self) {
+        let mut cells = self.manual_cells;
+        for (cell, value) in cells.iter_mut().zip(&self.overrides) {
+            if let Some(value) = value {
+                *cell = *value;
+            }
+        }
+        let params = DrumRackParams::from_cells(&cells);
+        if params != self.params {
+            self.params = params;
+            self.apply_params();
+        }
+    }
+
     fn refresh_params(&mut self) {
         let generation = self.shared.params.generation();
         if generation != self.seen_generation {
             self.seen_generation = generation;
-            self.params = DrumRackParams::from_cells(&self.shared.params.load());
-            self.apply_params();
+            self.manual_cells = self.shared.params.load();
+            self.apply_overrides();
         }
     }
 
@@ -452,6 +472,21 @@ impl DrumRackInstrument {
 }
 
 impl Instrument for DrumRackInstrument {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.params.to_cells().get(param).copied()
+    }
+    fn set_native_automation_frame(&mut self, values: &[Option<f32>]) {
+        self.overrides.fill(None);
+        for (dst, value) in self.overrides.iter_mut().zip(values) {
+            *dst = *value;
+        }
+        self.refresh_params();
+        self.apply_overrides();
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        self.shared.params.load().get(param).copied()
+    }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.refresh_params();
         let smooth = self.smooth;
@@ -571,6 +606,35 @@ impl Instrument for DrumRackInstrument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drum_contract_indices_address_each_pads_existing_cells() {
+        use daw_core::rack_params::DrumField as F;
+        let mut rack = DrumRackParams::default();
+        let pad = 7;
+        rack.pads[pad] = DrumPadParams {
+            note: 49,
+            gain: 1.2,
+            pan: -0.5,
+            tune_st: 3.0,
+            decay_s: 0.4,
+            choke: 2,
+            muted: true,
+        };
+        let cells = rack.to_cells();
+        for (field, value) in [
+            (F::Note, 49.0),
+            (F::Gain, 1.2),
+            (F::Pan, -0.5),
+            (F::Tune, 3.0),
+            (F::Decay, 0.4),
+            (F::Choke, 2.0),
+            (F::Muted, 1.0),
+        ] {
+            assert_eq!(cells[usize::from(field.index(pad).unwrap())], value);
+        }
+        assert_eq!(DrumRackParams::from_cells(&cells), rack);
+    }
 
     const RATE: u32 = 48_000;
 

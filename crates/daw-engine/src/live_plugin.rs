@@ -2,12 +2,17 @@
 //! Fixed-latency, bounded lock-free SPSC bridge for isolated CLAP effects.
 //! A worker thread owns child-process stdin/stdout; the callback owns ONLY
 //! the ring endpoints and does not block, allocate, lock, or invoke plugin code.
+use crate::arrangement_schedule::AutomationSpan;
 use crate::graph::StereoFrame;
-use crate::plugin_params::{LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamTable};
+use crate::plugin_editor::{EditorCommand, EditorFailure, EditorState};
+use crate::plugin_params::{
+    LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamInfo, PluginParamTable, PluginParamValue,
+};
+use daw_core::{PPQ, TempoMap, TimeSignature, meter::MeterTimeline, time::TempoTimeline};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -16,6 +21,240 @@ pub const LIVE_BLOCK: usize = 128;
 pub const LIVE_MIDI_CAPACITY: usize = 64;
 pub const LIVE_MIDI_EVENT_BYTES: usize = 4;
 pub const LIVE_MIDI_PACKET_BYTES: usize = 1 + LIVE_MIDI_CAPACITY * LIVE_MIDI_EVENT_BYTES;
+/// Fixed per-block transport header sent before audio. Keeping it inside the
+/// existing packet avoids a second syscall and makes the block's first frame
+/// the single source of truth for both CLAP and VST3.
+pub const PLUGIN_TRANSPORT_BYTES: usize = 80;
+
+pub mod transport_flags {
+    pub const PLAYING: u8 = 1;
+    pub const RECORDING: u8 = 2;
+    pub const LOOP_ACTIVE: u8 = 4;
+}
+
+/// Transport state at the first frame of one live plug-in block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PluginTransport {
+    pub flags: u8,
+    pub time_signature_numerator: u8,
+    pub time_signature_denominator: u8,
+    pub tempo: f64,
+    pub song_pos_beats: f64,
+    pub song_pos_seconds: f64,
+    pub bar_start_beats: f64,
+    pub loop_start_beats: f64,
+    pub loop_end_beats: f64,
+    pub loop_start_seconds: f64,
+    pub loop_end_seconds: f64,
+    pub project_frame: u64,
+    pub bar_number: i32,
+}
+
+impl Default for PluginTransport {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            time_signature_numerator: 4,
+            time_signature_denominator: 4,
+            tempo: 120.0,
+            song_pos_beats: 0.0,
+            song_pos_seconds: 0.0,
+            bar_start_beats: 0.0,
+            loop_start_beats: 0.0,
+            loop_end_beats: 0.0,
+            loop_start_seconds: 0.0,
+            loop_end_seconds: 0.0,
+            project_frame: 0,
+            bar_number: 0,
+        }
+    }
+}
+
+impl PluginTransport {
+    /// Read one fixed-size transport header written by [`Self::encode`].
+    ///
+    /// The caller owns the bounded packet read; this helper only accepts the
+    /// exact wire size and turns a truncated or malformed header into an
+    /// error instead of interpreting audio bytes as transport state.
+    pub fn read_from(input: &mut impl std::io::Read) -> Result<Self, String> {
+        let mut bytes = [0_u8; PLUGIN_TRANSPORT_BYTES];
+        input
+            .read_exact(&mut bytes)
+            .map_err(|e| format!("Read live plug-in transport: {e}"))?;
+        Self::decode(&bytes).map_err(str::to_owned)
+    }
+
+    pub fn encode(self) -> [u8; PLUGIN_TRANSPORT_BYTES] {
+        let mut bytes = [0; PLUGIN_TRANSPORT_BYTES];
+        bytes[0] = self.flags;
+        bytes[1] = self.time_signature_numerator;
+        bytes[2] = self.time_signature_denominator;
+        for (index, value) in [
+            self.tempo,
+            self.song_pos_beats,
+            self.song_pos_seconds,
+            self.bar_start_beats,
+            self.loop_start_beats,
+            self.loop_end_beats,
+            self.loop_start_seconds,
+            self.loop_end_seconds,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 4 + index * 8;
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[68..76].copy_from_slice(&self.project_frame.to_le_bytes());
+        bytes[76..80].copy_from_slice(&self.bar_number.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; PLUGIN_TRANSPORT_BYTES]) -> Result<Self, &'static str> {
+        let value = |at: usize| f64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight"));
+        let transport = Self {
+            flags: bytes[0] & 7,
+            time_signature_numerator: bytes[1],
+            time_signature_denominator: bytes[2],
+            tempo: value(4),
+            song_pos_beats: value(12),
+            song_pos_seconds: value(20),
+            bar_start_beats: value(28),
+            loop_start_beats: value(36),
+            loop_end_beats: value(44),
+            loop_start_seconds: value(52),
+            loop_end_seconds: value(60),
+            project_frame: u64::from_le_bytes(bytes[68..76].try_into().expect("eight")),
+            bar_number: i32::from_le_bytes(bytes[76..80].try_into().expect("four")),
+        };
+        if transport.time_signature_numerator == 0
+            || transport.time_signature_denominator == 0
+            || !transport.time_signature_denominator.is_power_of_two()
+            || !(transport.tempo.is_finite() && transport.tempo > 0.0)
+            || ![
+                transport.song_pos_beats,
+                transport.song_pos_seconds,
+                transport.bar_start_beats,
+                transport.loop_start_beats,
+                transport.loop_end_beats,
+                transport.loop_start_seconds,
+                transport.loop_end_seconds,
+            ]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err("Invalid live plug-in transport header");
+        }
+        Ok(transport)
+    }
+
+    pub fn playing(self) -> bool {
+        self.flags & transport_flags::PLAYING != 0
+    }
+
+    pub fn recording(self) -> bool {
+        self.flags & transport_flags::RECORDING != 0
+    }
+
+    pub fn loop_active(self) -> bool {
+        self.flags & transport_flags::LOOP_ACTIVE != 0
+    }
+}
+
+/// Immutable project clock and meter prepared off the audio callback.
+#[derive(Clone, Debug)]
+pub struct PluginTransportTimeline {
+    sample_rate: u32,
+    timing: std::sync::Arc<(TempoTimeline, MeterTimeline)>,
+}
+
+impl PluginTransportTimeline {
+    pub fn new(sample_rate: u32, tempo_map: &TempoMap, time_signature: TimeSignature) -> Self {
+        Self::with_meter_changes(sample_rate, tempo_map, time_signature, &[])
+    }
+
+    pub(crate) fn with_meter_changes(
+        sample_rate: u32,
+        tempo_map: &TempoMap,
+        time_signature: TimeSignature,
+        changes: &[(u32, TimeSignature)],
+    ) -> Self {
+        let sample_rate = sample_rate.max(1);
+        let clock = TempoTimeline::new(tempo_map, sample_rate).unwrap_or_else(|_| {
+            TempoTimeline::new(&TempoMap::default(), sample_rate).expect("valid default tempo")
+        });
+        Self {
+            sample_rate,
+            timing: std::sync::Arc::new((clock, MeterTimeline::new(time_signature, changes))),
+        }
+    }
+
+    pub(crate) fn click_at(&self, frame: u64) -> (u64, u64, bool) {
+        let (clock, meters) = &*self.timing;
+        let (tick, _) = clock.position_at_frame(frame as f64 + 0.5);
+        let tick = tick as i64;
+        let beat_at_tick = |tick| {
+            let (_, bar_start, meter) = meters.bar_at_tick(tick);
+            let length = 4 * PPQ / i64::from(meter.denominator);
+            let start = tick - (tick - bar_start) % length;
+            (start, start.saturating_add(length), start == bar_start)
+        };
+        let (mut beat, mut next, mut accent) = beat_at_tick(tick);
+        if clock.frame_at_tick(beat) > frame {
+            (beat, next, accent) = beat_at_tick(beat.saturating_sub(1).max(0));
+        } else if clock.frame_at_tick(next) <= frame && next > beat {
+            (beat, next, accent) = beat_at_tick(next);
+        }
+        (clock.frame_at_tick(beat), clock.frame_at_tick(next), accent)
+    }
+
+    pub fn at(
+        &self,
+        frame: u64,
+        playing: bool,
+        recording: bool,
+        loop_range: Option<(u64, u64)>,
+    ) -> PluginTransport {
+        let (clock, meters) = &*self.timing;
+        let (tick, tempo) = clock.position_at_frame(frame as f64);
+        let rounded_tick = tick.round() as i64;
+        // A rounded bar-boundary frame belongs to the new bar even when
+        // its continuous position falls fractionally before that boundary.
+        let meter_tick = if clock.frame_at_tick(rounded_tick) == frame {
+            rounded_tick
+        } else {
+            tick as i64
+        };
+        let (bar, bar_start, meter) = meters.bar_at_tick(meter_tick);
+        let (loop_start, loop_end) = loop_range.unwrap_or((0, 0));
+        let beats = |frame| clock.position_at_frame(frame as f64).0 / PPQ as f64;
+        let mut flags = 0;
+        if playing {
+            flags |= transport_flags::PLAYING;
+        }
+        if recording {
+            flags |= transport_flags::RECORDING;
+        }
+        if loop_range.is_some() {
+            flags |= transport_flags::LOOP_ACTIVE;
+        }
+        PluginTransport {
+            flags,
+            time_signature_numerator: meter.numerator,
+            time_signature_denominator: meter.denominator,
+            tempo,
+            song_pos_beats: (tick / PPQ as f64).max(bar_start as f64 / PPQ as f64),
+            song_pos_seconds: frame as f64 / f64::from(self.sample_rate),
+            bar_start_beats: bar_start as f64 / PPQ as f64,
+            loop_start_beats: beats(loop_start),
+            loop_end_beats: beats(loop_end),
+            loop_start_seconds: loop_start as f64 / f64::from(self.sample_rate),
+            loop_end_seconds: loop_end as f64 / f64::from(self.sample_rate),
+            project_frame: frame,
+            bar_number: i32::try_from(bar).unwrap_or(i32::MAX),
+        }
+    }
+}
 /// Upper bound for one opaque native plugin state blob. A worker that reports
 /// more than this is treated as failed; the project is never inflated.
 pub use daw_core::plugin_state::MAX_PLUGIN_STATE_BYTES;
@@ -100,15 +339,45 @@ pub enum LiveMidiMessage {
 }
 
 pub const LIVE_DELAY: usize = LIVE_BLOCK * 4;
+/// Measured padding for a live worker using the shared-memory transport.
+pub const SHARED_LIVE_DELAY_BLOCKS: usize = 2;
 const LIVE_QUEUE_BLOCKS: usize = 64;
 /// A non-realtime bounce may wait for its fresh isolated worker instead of
 /// taking the realtime dry fallback. The deadline is deliberately finite: a
 /// hung third-party process fails the export rather than hanging Rusty.
 const OFFLINE_BLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Timing reported for the plug-in audio in a worker reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PluginTiming {
+    pub latency: u32,
+    pub tail: u32,
+}
+
+impl PluginTiming {
+    pub const STATUS: u8 = 32;
+    pub const SHM_FLAG: u32 = 16;
+
+    pub fn encode(self) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&self.latency.to_le_bytes());
+        bytes[4..].copy_from_slice(&self.tail.to_le_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: [u8; 8]) -> Self {
+        Self {
+            latency: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            tail: u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LiveAudioBlock {
     pub sequence: u64,
+    pub transport: PluginTransport,
+    pub timing: Option<PluginTiming>,
     pub frames: [StereoFrame; LIVE_BLOCK],
     pub midi_count: u8,
     pub midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
@@ -121,6 +390,8 @@ impl LiveAudioBlock {
     pub fn new(sequence: u64) -> Self {
         Self {
             sequence,
+            transport: PluginTransport::default(),
+            timing: None,
             frames: [StereoFrame::ZERO; LIVE_BLOCK],
             midi_count: 0,
             midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
@@ -140,6 +411,15 @@ impl LiveAudioBlock {
 pub struct LiveParamChange {
     pub id: u32,
     pub value: f64,
+    origin: ParamChangeOrigin,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ParamChangeOrigin {
+    #[default]
+    Host,
+    Editor,
+    UnconfirmedEditorReport,
 }
 
 /// UI → audio thread parameter ring depth per insert.
@@ -160,24 +440,109 @@ struct ParamRamp {
     to: f64,
     start: u64,
     frames: u64,
+    span: Option<AutomationSpan>,
+}
+
+impl ParamRamp {
+    fn value_at(self, elapsed: u64) -> f64 {
+        if let Some(span) = self.span {
+            return f64::from(span.value_at(elapsed));
+        }
+        self.from + (self.to - self.from) * elapsed as f64 / self.frames as f64
+    }
 }
 
 /// Control side of an isolated worker. It is used only by UI/worker threads —
 /// never by the audio callback — so a mutex and condition variable are safe.
-type StateExchange = Arc<(Mutex<Option<Result<Vec<u8>, String>>>, Condvar)>;
+#[derive(Default)]
+struct StateCapture {
+    next_id: u64,
+    active: Option<u64>,
+    answer: Option<Result<Vec<u8>, String>>,
+}
+
+type StateExchange = Arc<(Mutex<StateCapture>, Condvar)>;
+type ManualParamSnapshot = Box<[(u32, f64)]>;
+
+/// Three immutable snapshots. A serialized writer owns one slot, the audio
+/// callback owns one, and an atomic exchange transfers the available slot.
+/// Only the writer allocates and frees the lists.
+struct ManualParamSnapshots {
+    values: [std::cell::UnsafeCell<ManualParamSnapshot>; 3],
+    available: AtomicUsize,
+}
+
+// SAFETY: The writer and audio reader each own a different slot. They can
+// access the available slot only after atomically swapping their own slot for
+// it. Release/acquire ordering publishes a finished list and ends the previous
+// owner's access before the next owner can read or mutate the slot.
+unsafe impl Sync for ManualParamSnapshots {}
+
+impl ManualParamSnapshots {
+    const FRESH: usize = 4;
+
+    fn new() -> Self {
+        Self {
+            values: std::array::from_fn(|_| std::cell::UnsafeCell::new(Box::default())),
+            available: AtomicUsize::new(1),
+        }
+    }
+
+    fn publish(&self, writer_slot: &mut usize, values: ManualParamSnapshot) {
+        // SAFETY: writer_slot is exclusively owned by the mutex-guarded writer.
+        unsafe { *self.values[*writer_slot].get() = values };
+        *writer_slot = self
+            .available
+            .swap(*writer_slot | Self::FRESH, Ordering::AcqRel)
+            & !Self::FRESH;
+    }
+
+    fn refresh(&self, reader_slot: &mut usize) {
+        if self.available.load(Ordering::Acquire) & Self::FRESH != 0 {
+            *reader_slot = self.available.swap(*reader_slot, Ordering::AcqRel) & !Self::FRESH;
+        }
+    }
+
+    fn read(&self, reader_slot: usize, id: u32) -> Option<f64> {
+        // SAFETY: the single audio reader retains this slot until its next
+        // refresh. This shared borrow ends before that exclusive handoff.
+        let values = unsafe { &*self.values[reader_slot].get() };
+        let index = values.binary_search_by_key(&id, |(key, _)| *key).ok()?;
+        Some(values[index].1)
+    }
+}
+
+struct ManualParamsWriter {
+    values: std::collections::BTreeMap<u32, f64>,
+    slot: usize,
+}
 
 #[derive(Clone)]
 pub struct LivePluginControl {
     state_request: Arc<AtomicBool>,
+    dirty_notice: Arc<AtomicBool>,
+    touched_notice: Arc<Mutex<Option<(u64, u32)>>>,
     state_slot: StateExchange,
     latency_samples: Arc<AtomicU32>,
     tail_samples: Arc<AtomicU32>,
     /// Parameter list and current values, filled by the worker bridge.
     params: Arc<Mutex<PluginParamTable>>,
+    manual_params: Arc<Mutex<ManualParamsWriter>>,
+    manual_params_snapshots: Arc<ManualParamSnapshots>,
+    automation_ids: Arc<[AtomicU64; LIVE_PARAM_CAPACITY]>,
     /// Producer end of the insert's lock-free UI → audio parameter ring.
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
+    editor_baseline_pending: Arc<AtomicU64>,
+    automation_generation: Arc<AtomicU32>,
     refresh_request: Arc<AtomicBool>,
+    /// Editor command waiting for the bridge (the latest one wins).
+    editor_command: Arc<Mutex<Option<EditorCommand>>>,
+    /// [`EditorState`] as the bridge last heard it.
+    editor_state: Arc<AtomicU8>,
+    worker_id: usize,
+    /// Why the last open failed ([`EditorFailure`] as u32; 0 = none).
+    editor_failure: Arc<AtomicU32>,
 }
 
 impl std::fmt::Debug for LivePluginControl {
@@ -193,28 +558,52 @@ impl LivePluginControl {
     /// Ask the worker for a native state snapshot and wait (bounded) for it.
     /// Intended for project save on the UI thread, never for the audio callback.
     pub fn capture_state(&self, timeout: Duration) -> Result<Vec<u8>, String> {
-        {
-            let (slot, _) = &*self.state_slot;
-            *slot.lock().map_err(|_| "Plugin state channel poisoned")? = None;
-        }
-        self.state_request.store(true, Ordering::Release);
         let (slot, ready) = &*self.state_slot;
-        let guard = slot.lock().map_err(|_| "Plugin state channel poisoned")?;
-        let (guard, _) = ready
-            .wait_timeout_while(guard, timeout, |answer| answer.is_none())
+        let mut capture = slot.lock().map_err(|_| "Plugin state channel poisoned")?;
+        if capture.active.is_some() {
+            return Err("A plug-in state capture is already in progress".into());
+        }
+        capture.next_id = capture.next_id.wrapping_add(1);
+        capture.active = Some(capture.next_id);
+        self.state_request.store(true, Ordering::Release);
+        let (mut capture, _) = ready
+            .wait_timeout_while(capture, timeout, |capture| capture.answer.is_none())
             .map_err(|_| "Plugin state channel poisoned")?;
-        guard
-            .clone()
+        capture.active = None;
+        self.state_request.store(false, Ordering::Release);
+        capture
+            .answer
+            .take()
             .unwrap_or_else(|| Err("Plugin worker did not return state before the deadline".into()))
     }
 
-    pub fn take_state_request(&self) -> bool {
-        self.state_request.swap(false, Ordering::AcqRel)
+    /// Whether a state request waits for the bridge.
+    pub fn state_request_pending(&self) -> bool {
+        self.state_request.load(Ordering::Acquire)
     }
 
-    pub fn deliver_state(&self, answer: Result<Vec<u8>, String>) {
-        if let Ok(mut slot) = self.state_slot.0.lock() {
-            *slot = Some(answer);
+    /// Claim one request to keep pending across replies. The usual audio
+    /// block sees no request and never takes the state mutex.
+    pub fn take_state_request(&self) -> Option<u64> {
+        if !self.state_request_pending() {
+            return None;
+        }
+        let capture = self.state_slot.0.lock().ok()?;
+        if self.state_request.swap(false, Ordering::AcqRel) {
+            capture.active
+        } else {
+            None
+        }
+    }
+
+    /// Resolve only the originating request. A late reply cannot satisfy a
+    /// newer save after the original caller timed out.
+    pub fn deliver_state(&self, id: u64, answer: Result<Vec<u8>, String>) {
+        if let Ok(mut capture) = self.state_slot.0.lock()
+            && capture.active == Some(id)
+            && capture.answer.is_none()
+        {
+            capture.answer = Some(answer);
             self.state_slot.1.notify_all();
         }
     }
@@ -242,12 +631,17 @@ impl LivePluginControl {
         } else {
             return false;
         };
-        let sent = self
-            .param_sender
-            .lock()
-            .is_ok_and(|mut ring| ring.push(LiveParamChange { id, value }).is_ok());
-        if sent && let Ok(mut table) = self.params.lock() {
-            table.set_local(id, value);
+        let sent = self.param_sender.lock().is_ok_and(|mut ring| {
+            ring.push(LiveParamChange {
+                id,
+                value,
+                origin: ParamChangeOrigin::Host,
+            })
+            .is_ok()
+        });
+        if sent {
+            self.update_params(|table| table.set_local(id, value));
+            self.update_manual_params(|values| values.insert(id, value) != Some(value));
         }
         sent
     }
@@ -255,6 +649,55 @@ impl LivePluginControl {
     /// Run `read` on the current parameter table (UI thread).
     pub fn with_params<R>(&self, read: impl FnOnce(&PluginParamTable) -> R) -> Option<R> {
         self.params.lock().ok().map(|table| read(&table))
+    }
+
+    /// Publish the latest authoritative manual values. Ordinary reports can
+    /// echo previously delivered automation and only update the UI table.
+    fn update_manual_params(
+        &self,
+        update: impl FnOnce(&mut std::collections::BTreeMap<u32, f64>) -> bool,
+    ) {
+        if let Ok(mut writer) = self.manual_params.lock()
+            && update(&mut writer.values)
+        {
+            let values = writer
+                .values
+                .iter()
+                .map(|(&id, &value)| (id, value))
+                .collect();
+            self.manual_params_snapshots
+                .publish(&mut writer.slot, values);
+        }
+    }
+
+    fn is_automated(&self, id: u32) -> bool {
+        let encoded = u64::from(id) + 1;
+        self.automation_ids
+            .iter()
+            .any(|slot| slot.load(Ordering::SeqCst) == encoded)
+    }
+
+    /// A replacement list refreshes known manual values and retires removed
+    /// IDs. Keep existing manual values for lanes that own the plug-in value.
+    pub fn load_params(&self, list: Vec<(PluginParamInfo, PluginParamValue)>) {
+        self.update_manual_params(|values| {
+            *values = list
+                .iter()
+                .filter_map(|(info, value)| {
+                    if !info.automatable() || !value.value.is_finite() {
+                        return None;
+                    }
+                    let manual = if self.is_automated(info.id) {
+                        values.get(&info.id).copied()?
+                    } else {
+                        value.value.clamp(0.0, 1.0)
+                    };
+                    Some((info.id, manual))
+                })
+                .collect();
+            true
+        });
+        self.update_params(|table| table.load(list));
     }
 
     /// Bridge side: replace or update the table.
@@ -273,33 +716,195 @@ impl LivePluginControl {
         self.refresh_request.swap(false, Ordering::AcqRel)
     }
 
+    pub fn mark_state_dirty(&self) {
+        self.dirty_notice.store(true, Ordering::Release);
+        self.update_params(|table| table.dirty = true);
+    }
+
+    pub fn take_dirty_notice(&self) -> bool {
+        self.dirty_notice.swap(false, Ordering::AcqRel)
+    }
+
+    /// Sequence shared by worker notices and direct parameter gestures.
+    pub fn next_touch_sequence() -> u64 {
+        static TOUCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        TOUCH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Forward native-editor changes as observations. The worker already
+    /// applied the gesture so observations must not send a new DSP event.
+    fn observe_editor_param(&self, id: u32, value: f64, origin: ParamChangeOrigin) {
+        if value.is_finite()
+            && let Ok(mut ring) = self.param_sender.lock()
+        {
+            let _ = ring.push(LiveParamChange {
+                id,
+                value: value.clamp(0.0, 1.0),
+                origin,
+            });
+        }
+    }
+
+    pub fn report_params(&self, report: &[PluginParamValue]) {
+        self.update_params(|table| {
+            table.apply_report(report);
+        });
+        // The low 33 bits hold param ID + 1, including u32::MAX. The high
+        // 31 bits detect any intervening automation ownership change.
+        let pending = self.editor_baseline_pending.load(Ordering::Acquire);
+        let param = pending & ((1_u64 << 33) - 1);
+        let generation = (pending >> 33) as u32;
+        if let Some(value) = report.iter().find(|value| u64::from(value.id) + 1 == param)
+            && self
+                .editor_baseline_pending
+                .compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            if self.is_automated(value.id) || generation != self.editor_baseline_generation() {
+                return;
+            }
+            if value.value.is_finite() {
+                let manual = value.value.clamp(0.0, 1.0);
+                self.update_manual_params(|values| values.insert(value.id, manual) != Some(manual));
+            }
+            self.observe_editor_param(
+                value.id,
+                value.value,
+                ParamChangeOrigin::UnconfirmedEditorReport,
+            );
+        }
+    }
+
+    pub fn mark_param_touched(&self, id: u32, report: &[PluginParamValue]) {
+        if let Some(value) = report.iter().find(|value| value.id == id) {
+            self.editor_baseline_pending.store(0, Ordering::Release);
+            if value.value.is_finite() {
+                let value = value.value.clamp(0.0, 1.0);
+                self.update_manual_params(|values| values.insert(id, value) != Some(value));
+                self.observe_editor_param(id, value, ParamChangeOrigin::Editor);
+            }
+        } else {
+            // An unpaired touch during automation cannot establish whether a
+            // later report is a manual edit or a delayed automation echo.
+            let generation = self.editor_baseline_generation();
+            let pending = if self.is_automated(id) {
+                0
+            } else {
+                (u64::from(generation) << 33) | (u64::from(id) + 1)
+            };
+            self.editor_baseline_pending
+                .store(pending, Ordering::Release);
+            if let Some(Some(value)) =
+                self.with_params(|table| table.get(id).map(|param| param.value))
+            {
+                self.observe_editor_param(id, value, ParamChangeOrigin::UnconfirmedEditorReport);
+            }
+        }
+        if let Ok(mut notice) = self.touched_notice.lock() {
+            *notice = Some((Self::next_touch_sequence(), id));
+        }
+    }
+
+    fn editor_baseline_generation(&self) -> u32 {
+        self.automation_generation.load(Ordering::SeqCst) & 0x7fff_ffff
+    }
+
+    pub fn take_touched_notice(&self) -> Option<(u64, u32)> {
+        self.touched_notice.lock().ok()?.take()
+    }
+
     /// Whether a value moved since the last call (then clear the mark).
     pub fn take_params_dirty(&self) -> bool {
         self.params
             .lock()
             .is_ok_and(|mut table| std::mem::take(&mut table.dirty))
     }
+
+    /// Ask the worker to show the plug-in's editor in a window titled
+    /// `title` (UI thread). Opening never touches the audio callback.
+    pub fn open_editor(&self, title: impl Into<String>) {
+        if let Ok(mut slot) = self.editor_command.lock() {
+            *slot = Some(EditorCommand::Open {
+                title: title.into(),
+            });
+            self.editor_state
+                .store(EditorState::Opening as u8, Ordering::Release);
+        }
+    }
+
+    /// Ask the worker to close the editor window (UI thread).
+    pub fn close_editor(&self) {
+        if let Ok(mut slot) = self.editor_command.lock() {
+            *slot = Some(EditorCommand::Close);
+        }
+    }
+
+    /// Bridge side: the command to send next, if any.
+    pub fn take_editor_command(&self) -> Option<EditorCommand> {
+        self.editor_command.lock().ok()?.take()
+    }
+
+    /// Whether a command is waiting for the bridge.
+    pub fn editor_command_pending(&self) -> bool {
+        self.editor_command.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    /// Identifies the worker behind this handle: a rebuilt graph starts new
+    /// workers, each with its own id.
+    pub fn worker_id(&self) -> usize {
+        self.worker_id
+    }
+
+    pub fn editor_state(&self) -> EditorState {
+        EditorState::from_u8(self.editor_state.load(Ordering::Acquire))
+    }
+
+    /// Bridge side: record what the worker reported.
+    pub fn set_editor_state(&self, state: EditorState) {
+        self.editor_state.store(state as u8, Ordering::Release);
+    }
+
+    /// Bridge side: the editor could not open.
+    pub fn set_editor_failed(&self, failure: EditorFailure) {
+        self.editor_failure.store(failure as u32, Ordering::Relaxed);
+        self.set_editor_state(EditorState::Failed);
+    }
+
+    /// Why the last open failed, when it did.
+    pub fn editor_failure(&self) -> Option<EditorFailure> {
+        (self.editor_state() == EditorState::Failed)
+            .then(|| EditorFailure::from_value(self.editor_failure.load(Ordering::Relaxed)))
+    }
 }
 
 pub struct LivePluginEffect {
+    bridge_delay: usize,
     to_worker: Producer<LiveAudioBlock>,
     from_worker: Consumer<LiveAudioBlock>,
     pending_input: [StereoFrame; LIVE_BLOCK],
     pending_midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
     pending_midi_count: u8,
     param_input: Consumer<LiveParamChange>,
+    manual_params_slot: usize,
     pending_params: [LiveParamEvent; LIVE_PARAM_CAPACITY],
     pending_param_count: u8,
     /// Identity of the insert this bridge runs (`ClapLiveInsert::uid`), so
     /// automation commands find it in the node's rack. 0 when unset.
     key: u64,
+    /// Stable running-worker identity the UI stamps before the graph is
+    /// built (`live_adoption_key`). A live swap adopts the old graph's
+    /// effect with the same non-zero key (`EffectRack::adopt_live_from`),
+    /// so its worker process and bridge survive the edit. 0 never adopts.
+    runtime_key: u64,
     ramps: [ParamRamp; MAX_PARAM_RAMPS],
     memory: [(u32, f64); PARAM_MEMORY],
     memory_len: usize,
     memory_next: usize,
     selected_output: Option<LiveAudioBlock>,
     next_output: Option<LiveAudioBlock>,
-    dry: [StereoFrame; LIVE_DELAY],
+    prepared_output: bool,
+    audible_latency: Option<u32>,
+    dry: Box<[StereoFrame]>,
     position: u64,
     sequence_base: u64,
     stop: Arc<AtomicBool>,
@@ -309,6 +914,8 @@ pub struct LivePluginEffect {
     /// export thread, where waiting cannot block an audio callback.
     offline_wait: bool,
     offline_failed: bool,
+    transport: PluginTransport,
+    next_transport: PluginTransport,
 }
 impl std::fmt::Debug for LivePluginEffect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -326,6 +933,17 @@ impl Drop for LivePluginEffect {
 }
 
 impl LivePluginEffect {
+    /// Distance to the first frame of the next worker block.
+    pub(crate) fn frames_until_block_start(&self) -> usize {
+        let position_in_block = (self.position % LIVE_BLOCK as u64) as usize;
+        (LIVE_BLOCK - position_in_block) % LIVE_BLOCK
+    }
+
+    /// Set transport metadata for the block starting at the next boundary.
+    pub fn set_transport(&mut self, transport: PluginTransport) {
+        self.next_transport = transport;
+    }
+
     /// Make this bridge wait for each matching worker block. This must only be
     /// used by non-realtime rendering; normal playback remains lock-free and
     /// bounded exactly as before.
@@ -399,6 +1017,16 @@ impl LivePluginEffect {
         self.key
     }
 
+    /// Stamp the stable running-worker identity used for live-swap adoption.
+    /// Control thread, before the effect enters a graph.
+    pub fn set_runtime_key(&mut self, runtime_key: u64) {
+        self.runtime_key = runtime_key;
+    }
+
+    pub fn runtime_key(&self) -> u64 {
+        self.runtime_key
+    }
+
     fn remember(&mut self, id: u32, value: f64) {
         if let Some(slot) = self.memory[..self.memory_len]
             .iter_mut()
@@ -432,6 +1060,7 @@ impl LivePluginEffect {
             return;
         }
         let target = target.clamp(0.0, 1.0);
+        self.remember_automation_owner(id);
         let existing = self
             .ramps
             .iter()
@@ -452,20 +1081,12 @@ impl LivePluginEffect {
                     self.param(id, old.to);
                     old.to
                 } else {
-                    old.from + (old.to - old.from) * elapsed as f64 / old.frames as f64
+                    old.value_at(elapsed)
                 }
             }
             None => self.remembered(id).unwrap_or(target),
         };
-        let slot = existing
-            .or_else(|| self.ramps.iter().position(|ramp| !ramp.active))
-            .unwrap_or_else(|| {
-                // More ramps than slots: the one ending first gives way.
-                self.missed_blocks.fetch_add(1, Ordering::Relaxed);
-                (0..MAX_PARAM_RAMPS)
-                    .min_by_key(|&at| self.ramps[at].start + self.ramps[at].frames)
-                    .unwrap_or(0)
-            });
+        let slot = self.ramp_slot(existing);
         self.ramps[slot] = ParamRamp {
             active: true,
             id,
@@ -473,7 +1094,78 @@ impl LivePluginEffect {
             to: target,
             start: self.position,
             frames: u64::from(frames),
+            span: None,
         };
+    }
+
+    pub(crate) fn automate_curve(&mut self, id: u32, span: AutomationSpan) {
+        self.automate(id, f64::from(span.value_at(0)), 0);
+        let slot = self.ramp_slot(None);
+        self.ramps[slot] = ParamRamp {
+            active: true,
+            id,
+            to: f64::from(span.target()),
+            start: self.position,
+            frames: span.remaining(),
+            span: Some(span),
+            ..ParamRamp::default()
+        };
+    }
+
+    fn remember_automation_owner(&self, id: u32) {
+        if !self.control.is_automated(id)
+            && let Some(slot) = self
+                .control
+                .automation_ids
+                .iter()
+                .find(|slot| slot.load(Ordering::Relaxed) == 0)
+        {
+            slot.store(u64::from(id) + 1, Ordering::SeqCst);
+            // A value still awaited from an idle touch can now be an echo.
+            self.control
+                .automation_generation
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn retain_automation(&mut self, mut retained: impl FnMut(u32) -> bool) {
+        for ramp in &mut self.ramps {
+            if ramp.active && !retained(ramp.id) {
+                ramp.active = false;
+            }
+        }
+        self.control
+            .manual_params_snapshots
+            .refresh(&mut self.manual_params_slot);
+        for index in 0..self.control.automation_ids.len() {
+            let owner = self.control.automation_ids[index].load(Ordering::Relaxed);
+            if owner != 0 && !retained((owner - 1) as u32) {
+                let id = (owner - 1) as u32;
+                if let Some(value) = self
+                    .control
+                    .manual_params_snapshots
+                    .read(self.manual_params_slot, id)
+                {
+                    self.param(id, value);
+                }
+                self.control
+                    .automation_generation
+                    .fetch_add(1, Ordering::SeqCst);
+                self.control.automation_ids[index].store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn ramp_slot(&self, existing: Option<usize>) -> usize {
+        existing
+            .or_else(|| self.ramps.iter().position(|ramp| !ramp.active))
+            .unwrap_or_else(|| {
+                // More ramps than slots: the one ending first gives way.
+                self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+                (0..MAX_PARAM_RAMPS)
+                    .min_by_key(|&at| self.ramps[at].start.saturating_add(self.ramps[at].frames))
+                    .unwrap_or(0)
+            })
     }
 
     /// Send the values of running ramps due at this frame.
@@ -488,11 +1180,15 @@ impl LivePluginEffect {
                 continue;
             }
             let done = elapsed >= ramp.frames;
-            if done || elapsed.is_multiple_of(PARAM_RAMP_STEP) {
+            let update = ramp.span.map_or_else(
+                || elapsed.is_multiple_of(PARAM_RAMP_STEP),
+                |span| span.plugin_update_due(elapsed, PARAM_RAMP_STEP),
+            );
+            if done || update {
                 let value = if done {
                     ramp.to
                 } else {
-                    ramp.from + (ramp.to - ramp.from) * elapsed as f64 / ramp.frames as f64
+                    ramp.value_at(elapsed)
                 };
                 self.param(ramp.id, value);
             }
@@ -528,11 +1224,20 @@ impl LivePluginEffect {
             let Ok(change) = self.param_input.pop() else {
                 break;
             };
-            self.push_param(LiveParamEvent {
-                offset: 0,
-                id: change.id,
-                value: change.value,
-            });
+            if change.origin == ParamChangeOrigin::UnconfirmedEditorReport
+                && self.control.is_automated(change.id)
+            {
+                continue;
+            }
+            if change.origin == ParamChangeOrigin::Host {
+                self.push_param(LiveParamEvent {
+                    offset: 0,
+                    id: change.id,
+                    value: change.value,
+                });
+            } else {
+                self.remember(change.id, change.value);
+            }
         }
     }
 
@@ -548,12 +1253,92 @@ impl LivePluginEffect {
         self.midi(0, LiveMidiMessage::Panic);
     }
 
+    /// Choose the same sequenced reply for PDC and audio, before any node
+    /// in this span runs. Standalone bridge callers also prepare on demand.
+    pub(crate) fn prepare_output(&mut self) {
+        if self.prepared_output
+            || self.position < self.bridge_delay as u64
+            || !self.position.is_multiple_of(LIVE_BLOCK as u64)
+        {
+            return;
+        }
+        self.prepared_output = true;
+        let output_frame = self.position - self.bridge_delay as u64;
+        let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
+        self.selected_output = None;
+        // Playback performs at most 64 lock-free reads. An export may
+        // wait for its fresh worker, but only to a fixed deadline.
+        let deadline = self
+            .offline_wait
+            .then(|| std::time::Instant::now() + OFFLINE_BLOCK_DEADLINE);
+        loop {
+            let next = self
+                .next_output
+                .take()
+                .or_else(|| self.from_worker.pop().ok());
+            if let Some(block) = next {
+                if block.sequence < expected {
+                    continue;
+                }
+                if block.sequence == expected {
+                    if let Some(timing) = block.timing {
+                        self.audible_latency = Some(timing.latency);
+                    }
+                    self.selected_output = Some(block);
+                } else {
+                    self.next_output = Some(block);
+                }
+                break;
+            }
+            if self.offline_failed
+                || deadline.is_none_or(|limit| std::time::Instant::now() >= limit)
+            {
+                break;
+            }
+            // This branch is unreachable in a realtime graph.
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        if self.selected_output.is_none() {
+            self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+            self.offline_failed |= self.offline_wait;
+        }
+    }
+
+    /// Select bridge padding before the effect enters a graph.
+    pub fn set_bridge_delay_blocks(&mut self, blocks: usize) {
+        assert_eq!(self.position, 0);
+        assert!((1..=4).contains(&blocks));
+        self.bridge_delay = blocks * LIVE_BLOCK;
+    }
+
+    /// Combine the worker padding with the intrinsic latency of its selected reply.
+    pub fn declared_latency_samples(&mut self) -> usize {
+        self.bridge_delay + self.audible_latency() as usize
+    }
+
+    /// Build-time reservation for a deadline fallback with the same delay
+    /// as the worker output. Neither reporting latency nor seeking allocates.
+    pub(crate) fn prepare_dry_history(&mut self) {
+        let delay = self.declared_latency_samples();
+        let capacity = crate::graph::pdc::history_capacity(delay);
+        if capacity > self.dry.len() {
+            self.dry = vec![StereoFrame::ZERO; capacity].into();
+        }
+    }
+
+    pub(crate) fn audible_latency(&mut self) -> u32 {
+        *self
+            .audible_latency
+            .get_or_insert_with(|| self.control.latency_samples())
+    }
+
     /// One sample, strictly constant-time apart from bounded ring reads.
-    /// The unprocessed dry fallback is delayed by the same fixed 512 frames,
+    /// The unprocessed dry fallback uses the same negotiated bridge delay,
     /// never an unaligned immediate bypass. Late plugin blocks are discarded.
     pub fn process(&mut self, input: StereoFrame) -> StereoFrame {
         let input_index = self.position as usize % LIVE_BLOCK;
         if input_index == 0 {
+            self.transport = self.next_transport;
             self.drain_ui_params();
         }
         if self.ramps.iter().any(|ramp| ramp.active) {
@@ -563,6 +1348,8 @@ impl LivePluginEffect {
         if input_index + 1 == LIVE_BLOCK {
             let block = LiveAudioBlock {
                 sequence: self.sequence_base + self.position / LIVE_BLOCK as u64,
+                transport: self.transport,
+                timing: None,
                 frames: self.pending_input,
                 midi_count: self.pending_midi_count,
                 midi: self.pending_midi,
@@ -592,56 +1379,28 @@ impl LivePluginEffect {
                 self.missed_blocks.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let dry_index = self.position as usize % LIVE_DELAY;
-        let fallback = self.dry[dry_index];
-        self.dry[dry_index] = input;
-
-        let result = if self.position >= LIVE_DELAY as u64 {
-            let output_frame = self.position - LIVE_DELAY as u64;
+        let dry_index = self.position as usize % self.dry.len();
+        let result = if self.position >= self.bridge_delay as u64 {
+            let output_frame = self.position - self.bridge_delay as u64;
             let index = output_frame as usize % LIVE_BLOCK;
             if index == 0 {
-                let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
-                self.selected_output = None;
-                // Playback performs at most 64 lock-free reads. An export may
-                // wait for its fresh worker, but only to a fixed deadline.
-                let deadline = self
-                    .offline_wait
-                    .then(|| std::time::Instant::now() + OFFLINE_BLOCK_DEADLINE);
-                loop {
-                    let next = self
-                        .next_output
-                        .take()
-                        .or_else(|| self.from_worker.pop().ok());
-                    if let Some(block) = next {
-                        if block.sequence < expected {
-                            continue;
-                        }
-                        if block.sequence == expected {
-                            self.selected_output = Some(block);
-                        } else {
-                            self.next_output = Some(block);
-                        }
-                        break;
-                    }
-                    if self.offline_failed
-                        || deadline.is_none_or(|limit| std::time::Instant::now() >= limit)
-                    {
-                        break;
-                    }
-                    // This branch is unreachable in a realtime graph.
-                    std::thread::sleep(Duration::from_micros(100));
-                }
-                if self.selected_output.is_none() {
-                    self.missed_blocks.fetch_add(1, Ordering::Relaxed);
-                    self.offline_failed |= self.offline_wait;
+                self.prepare_output();
+                self.prepared_output = false;
+            }
+            if let Some(block) = &self.selected_output {
+                block.frames[index]
+            } else {
+                let delay = self.declared_latency_samples();
+                if self.position >= delay as u64 && delay <= self.dry.len() {
+                    self.dry[(self.position as usize - delay) % self.dry.len()]
+                } else {
+                    StereoFrame::ZERO
                 }
             }
-            self.selected_output
-                .as_ref()
-                .map_or(fallback, |block| block.frames[index])
         } else {
             StereoFrame::ZERO
         };
+        self.dry[dry_index] = input;
         self.position = self.position.saturating_add(1);
         result
     }
@@ -674,8 +1433,8 @@ impl LivePluginEffect {
             event.offset = 0;
         }
         self.position = 0;
+        self.prepared_output = false;
         self.all_notes_off();
-        self.dry.fill(StereoFrame::ZERO);
         self.selected_output = None;
         self.next_output = None;
         self.offline_failed = false;
@@ -698,6 +1457,12 @@ impl LivePluginWorker {
     pub fn send(&mut self, block: LiveAudioBlock) -> bool {
         self.output.push(block).is_ok()
     }
+    /// Deliver the worker's time-aligned fallback and count it as a missed
+    /// processing block even when the process replied on time.
+    pub fn send_substituted(&mut self, block: LiveAudioBlock) -> bool {
+        self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+        self.send(block)
+    }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -715,14 +1480,29 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
     let stop = Arc::new(AtomicBool::new(false));
     let missed_blocks = Arc::new(AtomicU64::new(0));
     let (param_tx, param_rx) = RingBuffer::new(PARAM_QUEUE);
+    static NEXT_WORKER_ID: AtomicUsize = AtomicUsize::new(1);
     let control = LivePluginControl {
         state_request: Arc::new(AtomicBool::new(false)),
-        state_slot: Arc::new((Mutex::new(None), Condvar::new())),
+        dirty_notice: Arc::new(AtomicBool::new(false)),
+        touched_notice: Arc::new(Mutex::new(None)),
+        state_slot: Arc::new((Mutex::new(StateCapture::default()), Condvar::new())),
         latency_samples: Arc::new(AtomicU32::new(0)),
         tail_samples: Arc::new(AtomicU32::new(0)),
         params: Arc::new(Mutex::new(PluginParamTable::default())),
+        manual_params: Arc::new(Mutex::new(ManualParamsWriter {
+            values: std::collections::BTreeMap::new(),
+            slot: 0,
+        })),
+        manual_params_snapshots: Arc::new(ManualParamSnapshots::new()),
+        automation_ids: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
         param_sender: Arc::new(Mutex::new(param_tx)),
+        editor_baseline_pending: Arc::new(AtomicU64::new(0)),
+        automation_generation: Arc::new(AtomicU32::new(0)),
         refresh_request: Arc::new(AtomicBool::new(false)),
+        editor_command: Arc::new(Mutex::new(None)),
+        editor_state: Arc::new(AtomicU8::new(EditorState::Closed as u8)),
+        worker_id: NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed),
+        editor_failure: Arc::new(AtomicU32::new(0)),
     };
     let rt = LivePluginEffect {
         to_worker: input_tx,
@@ -731,16 +1511,21 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         pending_midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
         pending_midi_count: 0,
         param_input: param_rx,
+        manual_params_slot: 2,
         pending_params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
         pending_param_count: 0,
         key: 0,
+        runtime_key: 0,
         ramps: [ParamRamp::default(); MAX_PARAM_RAMPS],
         memory: [(0, 0.0); PARAM_MEMORY],
         memory_len: 0,
         memory_next: 0,
         selected_output: None,
         next_output: None,
-        dry: [StereoFrame::ZERO; LIVE_DELAY],
+        prepared_output: false,
+        audible_latency: None,
+        bridge_delay: LIVE_DELAY,
+        dry: vec![StereoFrame::ZERO; LIVE_DELAY].into(),
         position: 0,
         sequence_base: 0,
         stop: Arc::clone(&stop),
@@ -748,6 +1533,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         control: control.clone(),
         offline_wait: false,
         offline_failed: false,
+        transport: PluginTransport::default(),
+        next_transport: PluginTransport::default(),
     };
     let worker = LivePluginWorker {
         input: input_rx,
@@ -816,6 +1603,47 @@ mod tests {
     }
 
     #[test]
+    fn transport_header_round_trips_and_reaches_the_worker_block() {
+        let transport = PluginTransport {
+            flags: transport_flags::PLAYING | transport_flags::RECORDING,
+            time_signature_numerator: 7,
+            time_signature_denominator: 8,
+            tempo: 97.5,
+            song_pos_beats: 12.25,
+            song_pos_seconds: 6.125,
+            bar_start_beats: 10.5,
+            loop_start_beats: 8.0,
+            loop_end_beats: 24.0,
+            loop_start_seconds: 4.0,
+            loop_end_seconds: 12.0,
+            project_frame: 29_400,
+            bar_number: 3,
+        };
+        assert_eq!(PluginTransport::decode(&transport.encode()), Ok(transport));
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.set_transport(transport);
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        assert_eq!(worker.recv().unwrap().transport, transport);
+    }
+
+    #[test]
+    fn transport_timeline_tracks_tempo_and_loop_positions_without_allocating_in_query() {
+        let timeline = PluginTransportTimeline::new(
+            48_000,
+            &TempoMap::default(),
+            TimeSignature::new(4, 4).unwrap(),
+        );
+        let transport = timeline.at(24_000, true, false, Some((0, 96_000)));
+        assert!(transport.playing());
+        assert!(transport.loop_active());
+        assert_eq!(transport.time_signature_denominator, 4);
+        assert!((transport.song_pos_beats - 1.0).abs() < 0.0001);
+        assert_eq!(transport.project_frame, 24_000);
+    }
+
+    #[test]
     fn queue_overflow_carries_panic_until_a_block_is_admitted() {
         let (mut audio, mut worker) = live_plugin_pair();
         for _ in 0..LIVE_QUEUE_BLOCKS * LIVE_BLOCK {
@@ -863,6 +1691,31 @@ mod tests {
         assert!(!worker.stopped());
         drop(callback);
         assert!(worker.stopped());
+    }
+
+    #[test]
+    fn on_time_worker_substitution_is_counted_and_stays_aligned() {
+        let (mut callback, mut worker) = live_plugin_pair();
+        let missed = callback.missed_counter();
+        for n in 0..(LIVE_DELAY + LIVE_BLOCK) {
+            let value = StereoFrame {
+                left: n as f32 + 1.0,
+                right: 0.0,
+            };
+            let output = callback.process(value);
+            if n >= LIVE_DELAY {
+                assert_eq!(output.left, (n - LIVE_DELAY) as f32 + 1.0);
+            }
+            if n % LIVE_BLOCK == LIVE_BLOCK - 1 {
+                let block = worker.recv().unwrap();
+                if n == LIVE_BLOCK - 1 {
+                    assert!(worker.send_substituted(block));
+                } else {
+                    assert!(worker.send(block));
+                }
+            }
+        }
+        assert_eq!(missed.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -928,8 +1781,8 @@ mod live_state_control_tests {
         let thread = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < deadline {
-                if responder.take_state_request() {
-                    responder.deliver_state(Ok(b"preset-bytes".to_vec()));
+                if let Some(id) = responder.take_state_request() {
+                    responder.deliver_state(id, Ok(b"preset-bytes".to_vec()));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -940,6 +1793,35 @@ mod live_state_control_tests {
             b"preset-bytes"
         );
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_late_state_reply_cannot_complete_the_next_capture() {
+        let (_, worker) = live_plugin_pair();
+        let control = worker.control();
+        let take_request = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(id) = control.take_state_request() {
+                    break id;
+                }
+                assert!(std::time::Instant::now() < deadline, "no capture request");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::thread::scope(|scope| {
+            let original = scope.spawn(|| control.capture_state(Duration::from_millis(150)));
+            let first_id = take_request();
+            assert!(original.join().unwrap().is_err());
+            let retry = scope.spawn(|| control.capture_state(Duration::from_secs(2)));
+            let second_id = take_request();
+            assert_ne!(first_id, second_id);
+            control.deliver_state(first_id, Ok(b"stale".to_vec()));
+            assert!(control.state_slot.0.lock().unwrap().answer.is_none());
+            control.deliver_state(second_id, Ok(b"current".to_vec()));
+            control.deliver_state(second_id, Err("duplicate".into()));
+            assert_eq!(retry.join().unwrap().unwrap(), b"current");
+        });
     }
 
     #[test]
@@ -1163,6 +2045,236 @@ mod live_param_automation_tests {
         assert_eq!(ramp.first().unwrap().0, 332, "paced every 32 frames");
         assert_eq!(*ramp.last().unwrap(), &(500, 5, 0.5), "exact end value");
         assert!(ramp.windows(2).all(|w| w[1].2 <= w[0].2), "monotonic");
+    }
+
+    #[test]
+    fn short_plugin_curve_delivers_the_midpoint_and_exact_endpoint() {
+        use crate::{ArrangementAction, ArrangementSchedule, AutomationCurve, AutomationParam};
+        use daw_core::AutomationSegment;
+        let schedule = ArrangementSchedule::new(
+            Vec::new(),
+            vec![AutomationCurve {
+                node: 1,
+                param: AutomationParam::Plugin {
+                    insert: 42,
+                    param: 5,
+                },
+                points: vec![(0, 0.0), (16, 1.0)],
+                segments: vec![AutomationSegment::Curve {
+                    bend: 1.0.try_into().unwrap(),
+                }],
+            }],
+        );
+        let ArrangementAction::Curve { span, .. } = schedule.events()[0].1 else {
+            panic!("expected a prepared curve")
+        };
+        let (mut bridge, mut worker) = live_plugin_pair();
+        bridge.automate_curve(5, span);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(0, 5, 0.0), (8, 5, 0.75), (16, 5, 1.0)]
+        );
+    }
+
+    fn reported_param(id: u32, value: f64) -> (PluginParamInfo, PluginParamValue) {
+        (
+            PluginParamInfo {
+                id,
+                name: format!("Parameter {id}"),
+                module: String::new(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                flags: crate::plugin_params::flags::AUTOMATABLE,
+                steps: 0,
+            },
+            PluginParamValue {
+                id,
+                value,
+                text: String::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn replacement_list_refreshes_manual_values_before_the_first_callback() {
+        let (mut bridge, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        control.load_params(vec![reported_param(5, 0.75)]);
+        control.load_params(vec![reported_param(5, 0.25), reported_param(8, 0.5)]);
+        bridge.automate(5, 1.0, 0);
+        bridge.automate(8, 1.0, 0);
+        bridge.retain_automation(|_| false);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(0, 5, 0.25), (0, 8, 0.5)]);
+    }
+
+    #[test]
+    fn active_replacement_and_late_reports_do_not_turn_automation_into_manual_values() {
+        let (mut bridge, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        control.load_params(vec![reported_param(5, 0.25), reported_param(8, 0.5)]);
+        bridge.automate(5, 1.0, 0);
+        bridge.automate(8, 1.0, 0);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(0, 5, 1.0), (0, 8, 1.0)]);
+
+        control.load_params(vec![reported_param(5, 1.0)]);
+        bridge.retain_automation(|_| false);
+        control.report_params(&[reported_param(5, 1.0).1]);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(LIVE_BLOCK as u64, 5, 0.25)]);
+
+        bridge.automate(5, 0.0, 0);
+        bridge.retain_automation(|_| false);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(2 * LIVE_BLOCK as u64, 5, 0.25)]
+        );
+    }
+
+    #[test]
+    fn a_deferred_editor_report_preserves_only_an_idle_touch() {
+        let (mut bridge, mut worker) = live_plugin_pair();
+        let control = worker.control();
+        control.load_params(vec![reported_param(5, 0.75)]);
+        control.mark_param_touched(5, &[]);
+        control.report_params(&[reported_param(5, 0.4).1]);
+        bridge.automate(5, 1.0, 0);
+        control.mark_param_touched(5, &[]);
+        bridge.retain_automation(|_| false);
+        control.report_params(&[reported_param(5, 1.0).1]);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(0, 5, 0.4)]);
+        control.mark_param_touched(5, &[]);
+        bridge.automate(5, 0.0, 0);
+        bridge.retain_automation(|_| false);
+        control.report_params(&[reported_param(5, 0.0).1]);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(events_of(&mut worker), vec![(LIVE_BLOCK as u64, 5, 0.4)]);
+
+        bridge.automate(5, 1.0, 0);
+        bridge.retain_automation(|_| false);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(2 * LIVE_BLOCK as u64, 5, 0.4)]
+        );
+    }
+
+    #[test]
+    fn sequencer_removal_stops_a_plugin_curve_and_restores_the_known_manual_value() {
+        use crate::{
+            ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam,
+            EngineCommand, GraphBuilder, NodeSpec, Source, create_engine,
+        };
+        use daw_core::AutomationSegment;
+        let (mut bridge, mut worker) = live_plugin_pair();
+        bridge.set_key(42);
+        bridge.control().load_params(vec![(
+            PluginParamInfo {
+                id: 5,
+                name: "Mix".into(),
+                module: String::new(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                flags: crate::plugin_params::flags::AUTOMATABLE,
+                steps: 0,
+            },
+            PluginParamValue {
+                id: 5,
+                value: 0.75,
+                text: String::new(),
+            },
+        )]);
+        let editor_report = [PluginParamValue {
+            id: 5,
+            value: 0.8,
+            text: String::new(),
+        }];
+        bridge.control().report_params(&editor_report);
+        bridge.control().mark_param_touched(5, &editor_report);
+        for _ in 0..LIVE_BLOCK {
+            bridge.process(StereoFrame::ZERO);
+        }
+        assert!(
+            events_of(&mut worker).is_empty(),
+            "native-editor observations are never echoed to the DSP"
+        );
+        let mut node = NodeSpec::audio(1, Source::Silence);
+        node.effects.add_live(bridge);
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(node)
+            .add_node(NodeSpec::master(2))
+            .route(1, 2, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.set_sequencer(
+            ArrangementSequencer::new(&ArrangementSchedule::new(
+                Vec::new(),
+                vec![AutomationCurve {
+                    node: 1,
+                    param: AutomationParam::Plugin {
+                        insert: 42,
+                        param: 5,
+                    },
+                    points: vec![(0, 0.0), (1_024, 1.0)],
+                    segments: vec![AutomationSegment::Curve {
+                        bend: 0.5.try_into().unwrap(),
+                    }],
+                }],
+            ))
+            .with_revision(1),
+        );
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut buffer = [0.0; LIVE_BLOCK * 2];
+        engine.process_interleaved(&mut buffer, 2);
+        assert!(
+            events_of(&mut worker)
+                .iter()
+                .any(|&(frame, id, value)| frame == LIVE_BLOCK as u64 + 32
+                    && id == 5
+                    && value < 0.2)
+        );
+        worker.control().report_params(&[PluginParamValue {
+            id: 5,
+            value: 0.4,
+            text: String::new(),
+        }]);
+        assert!(
+            controller
+                .replace_sequencer(
+                    ArrangementSequencer::new(&ArrangementSchedule::default()).with_revision(2)
+                )
+                .is_ok()
+        );
+        engine.process_interleaved(&mut buffer, 2);
+        assert_eq!(
+            events_of(&mut worker),
+            vec![(2 * LIVE_BLOCK as u64, 5, 0.8)]
+        );
+        engine.process_interleaved(&mut buffer, 2);
+        assert!(events_of(&mut worker).is_empty());
     }
 
     #[test]
