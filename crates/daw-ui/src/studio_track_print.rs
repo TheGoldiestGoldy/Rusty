@@ -263,6 +263,21 @@ impl Studio {
         } else if bounds.is_none() {
             return Err("This track has no Arrangement clips".into());
         }
+        if purpose == TrackPrint::Bounce && first > 0 {
+            let nominal_start = self.tick_to_frame(first);
+            let earliest = render.tracks.iter().flat_map(|track| &track.clips).try_fold(
+                nominal_start,
+                |earliest, clip| match &clip.kind {
+                    ClipKind::Audio(audio) => self.arrangement_audio_placement(clip, audio)
+                        .map(|placement| earliest.min(placement.start_frame)),
+                    ClipKind::Midi(_) => Ok(earliest),
+                },
+            )?;
+            if earliest < nominal_start {
+                let tick = self.tick_at_frame(earliest);
+                first = tick - i64::from(self.tick_to_frame(tick) > earliest);
+            }
+        }
         let (start_tick, end_tick) = match purpose {
             TrackPrint::Freeze => (0, last),
             TrackPrint::Bounce => (first, last),
@@ -755,6 +770,144 @@ mod track_print_tests {
         studio.load_project_path(destination);
         assert!(studio.error.is_none(), "{:?}", studio.error);
         assert_eq!(capture(&mut studio), frozen_pcm);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn brief201_legacy_frozen_path_opens_and_prepares_media_at_open_and_boot() {
+        let directory = PathBuf::from("target").join(format!(
+            "rusty-legacy-freeze-path-{}", std::process::id()
+        ));
+        let media = directory.join("media");
+        fs::create_dir_all(&media).unwrap();
+        let wav = media.join("frozen.wav");
+        write_export_wav(
+            &wav, 48_000, None, DitherMode::Truncation,
+            std::iter::once(Ok(vec![0.25; 4096])),
+        ).unwrap();
+        let wav_absolute = std::path::absolute(&wav).unwrap();
+        let project_path = directory.join("Song.rusty");
+        let mut project = Project::new("Legacy freeze", Tempo::default());
+        let mut frozen_track = Track::new(1, "Frozen", TrackKind::Audio);
+        frozen_track.frozen = Some(daw_core::FrozenRender {
+            path: wav.clone(),
+            frames: 2048,
+        });
+        project.tracks.push(frozen_track);
+        fs::write(&project_path, serde_json::to_vec(&project).unwrap()).unwrap();
+
+        // The early writer saved a path prefixed with the project's relative folder.
+        // Boot receives a relative argument and File Open may receive an absolute one.
+        let boot = load_project_for_boot(project_path.clone(), 48_000, true, &BootCounter::default())
+            .unwrap();
+        assert!(boot.missing.is_empty(), "{:?}", boot.missing);
+        assert!(boot.media.contains_key(&wav_absolute));
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_project_path(std::path::absolute(&project_path).unwrap());
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.media.contains_key(&wav_absolute));
+        assert_eq!(&capture(&mut studio)[..2], &[0.25, 0.25]);
+
+        // Current portable form is preferred and missing frozen media is reported at Open.
+        let frozen = project.tracks[0].frozen.as_mut().unwrap();
+        frozen.path = PathBuf::from("media").join("frozen.wav");
+        fs::write(&project_path, serde_json::to_vec(&project).unwrap()).unwrap();
+        studio.load_project_path(project_path.clone());
+        assert!(studio.media.contains_key(&wav_absolute));
+        fs::remove_file(wav).unwrap();
+        studio.load_project_path(project_path.clone());
+        assert!(studio.error.as_deref().is_some_and(|error| error.contains("frozen.wav")));
+        let boot = load_project_for_boot(project_path, 48_000, true, &BootCounter::default())
+            .unwrap();
+        assert_eq!(boot.missing.len(), 1);
+        assert!(boot.missing[0].contains("frozen.wav"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn brief201_legacy_frozen_fallback_stays_inside_project_and_prefers_portable_path() {
+        let directory = std::env::temp_dir().join(format!(
+            "rusty-freeze-fallback-{}", std::process::id()
+        ));
+        let project = directory.join("project");
+        fs::create_dir_all(project.join("media")).unwrap();
+        let outside = directory.join("outside.wav");
+        fs::write(&outside, []).unwrap();
+        let legacy = project.join("media").join("old.wav");
+        std::os::unix::fs::symlink(&outside, &legacy).unwrap();
+        let saved = Path::new("project/media/old.wav");
+        let primary = project.join(saved);
+
+        assert_eq!(Studio::resolve_relative_frozen_path(&project, saved), primary);
+        fs::remove_file(&legacy).unwrap();
+        fs::write(&legacy, []).unwrap();
+        assert_eq!(Studio::resolve_relative_frozen_path(&project, saved), legacy);
+
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        fs::write(&primary, []).unwrap();
+        assert_eq!(Studio::resolve_relative_frozen_path(&project, saved), primary);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn brief201_whole_track_and_group_bounce_keep_calibrated_leading_frames() {
+        let directory = std::env::temp_dir().join(format!(
+            "rusty-calibrated-bounce-{}", std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let wav = directory.join("source.wav");
+        let mut source = vec![0.0; 4096];
+        source[..32].fill(0.25);
+        write_export_wav(
+            &wav, 48_000, None, DitherMode::Truncation,
+            std::iter::once(Ok(source)),
+        ).unwrap();
+
+        for grouped in [false, true] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.view = View::Arrangement;
+            studio.project = Project::new("Calibrated bounce", Tempo::default());
+            studio.project_path = Some(directory.join("Song.rusty"));
+            studio.next_id = 100;
+            let mut track = Track::new(2, "Source", TrackKind::Audio);
+            let mut clip = printed_clip(3, wav.clone(), PPQ / 4, PPQ / 2);
+            let ClipKind::Audio(audio) = &mut clip.kind else { unreachable!() };
+            audio.placement_offset_ns = -1_000_000;
+            track.clips.push(clip);
+            if grouped {
+                track.group_id = Some(1);
+                studio.project.tracks.push(Track::new(1, "Parent", TrackKind::Group));
+            }
+            studio.project.tracks.push(track);
+
+            let reference = capture(&mut studio);
+            let first = 2 * (6000 - 48);
+            assert_eq!(&reference[first..first + 2], &[0.25, 0.25]);
+            let target = if grouped { 1 } else { 2 };
+            studio.print_track(target, TrackPrint::Bounce).unwrap();
+            wait_for_print(&mut studio);
+            assert!(capture(&mut studio) == reference, "bounce moved or lost audio");
+
+            // Explicit ranges must keep their authored bounds, even if a clip began early.
+            studio.arrangement_selection.clear();
+            studio.selected_clip = Some(3);
+            studio.print_track(target, TrackPrint::BounceSelection).unwrap();
+            let pending = studio.track_print_job.as_ref().unwrap();
+            assert_eq!((pending.start_tick, pending.end_tick), (PPQ / 4, PPQ / 2));
+            wait_for_print(&mut studio);
+
+            studio.arrangement_selection.clear();
+            studio.selected_clip = None;
+            studio.project.arrangement_loop = Some(daw_core::ArrangementLoop {
+                start: MusicalTime::from_ticks(PPQ / 4),
+                end: MusicalTime::from_ticks(PPQ / 2),
+                enabled: true,
+            });
+            studio.print_track(target, TrackPrint::BounceSelection).unwrap();
+            let pending = studio.track_print_job.as_ref().unwrap();
+            assert_eq!((pending.start_tick, pending.end_tick), (PPQ / 4, PPQ / 2));
+            wait_for_print(&mut studio);
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 

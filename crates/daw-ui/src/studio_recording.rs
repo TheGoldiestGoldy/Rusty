@@ -1384,6 +1384,9 @@ impl Studio {
     }
 
     fn start_track_take(&mut self, track_id: u64, tap: AudioInputTap) {
+        if !self.arrangement_tracks_unfrozen([track_id]) {
+            return;
+        }
         let Some(label) = input_tap_label(tap, &input_tap_sources(&self.project)) else {
             self.error = Some("The selected source track is unavailable".into());
             return;
@@ -1439,6 +1442,11 @@ impl Studio {
             self.start_track_take(track.id, tap);
             return;
         }
+        let target = self.selected_track.filter(|&id| self.project.tracks.iter()
+            .any(|track| track.id == id && track.kind == TrackKind::Audio));
+        if !self.arrangement_tracks_unfrozen(target) {
+            return;
+        }
         self.capture_devices_now();
         let (source, channels) = match self.track_capture_settings(self.selected_track) {
             Ok((source, channels)) => (source.clone(), channels),
@@ -1452,8 +1460,6 @@ impl Studio {
             return;
         }
         let input_name = &source.label;
-        let target = self.selected_track.and_then(|id| self.project.tracks.iter()
-            .find(|t| t.id == id && t.kind == TrackKind::Audio).map(|t| t.id));
         let track_id = target.unwrap_or(self.next_id);
         let path = match next_take_path(track_id) {
             Ok(path) => path,
@@ -1669,6 +1675,10 @@ impl Studio {
                     self.status = format!("WAV take saved • {dropped} dropped input frames");
                     return;
                 }
+                if !self.arrangement_tracks_unfrozen([recording.track_id]) {
+                    self.status = format!("WAV take saved at {}", path.display());
+                    return;
+                }
                 if let Err(error) = self.prepare_recorded_take(&path, take) {
                     self.status = format!("WAV take saved at {}", path.display());
                     self.error = Some(format!("Could not prepare the saved take: {error}"));
@@ -1877,10 +1887,7 @@ impl Studio {
             // selected track is armed for the user (or a new Audio track is
             // created and armed by `start_recording`).
             if let Some(target) = record_target_track(&self.project.tracks, self.selected_track) {
-                if self.view == View::Arrangement
-                    && self.project.tracks.iter().any(|track| track.id == target && track.frozen.is_some())
-                {
-                    self.error = Some("Unfreeze the track before recording into it".into());
+                if !self.arrangement_tracks_unfrozen([target]) {
                     return;
                 }
                 if !self.project.track_mut(target).is_some_and(|track| track.armed) {
@@ -2020,6 +2027,32 @@ mod recorder_tests {
         assert_eq!(studio.project, before);
         assert!(studio.recorder.is_none());
         assert!(studio.error.as_deref().unwrap().contains("Free an Arrangement clip slot"));
+    }
+
+    #[test]
+    fn brief201_session_transport_record_rejects_frozen_arrangement_target_before_arming() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Session;
+        let mut track = Track::new(1, "Frozen Audio", TrackKind::Audio);
+        // An unavailable source prevents even the unguarded path from opening a stream.
+        track.input_tap = Some(AudioInputTap::Track {
+            track_id: 99,
+            stage: TrackTapStage::PostMixer,
+        });
+        track.frozen = Some(daw_core::FrozenRender {
+            path: "unused.wav".into(),
+            frames: 1,
+        });
+        studio.project.tracks = vec![track];
+        studio.selected_track = Some(1);
+        let before = studio.project.clone();
+
+        studio.toggle_recording();
+
+        assert_eq!(studio.project, before);
+        assert!(studio.recorder.is_none());
+        assert!(studio.view == View::Session);
+        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
     }
 
     #[test]
