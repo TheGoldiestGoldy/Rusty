@@ -623,6 +623,7 @@ impl Studio {
                 }
             }
             self.selected_clip = Some(clip_id);
+            self.enable_overlap_crossfades(&[clip_id]);
             self.dirty = true;
             self.status = match edge {
                 ClipTrimEdge::Left => "Trimmed clip start without rewriting source audio".into(),
@@ -778,6 +779,8 @@ impl Studio {
                 track.clips.insert(index, clip);
             }
         }
+        let new_ids = self.arrangement_selection.clone();
+        self.enable_overlap_crossfades(&new_ids);
         self.dirty = true;
         let action = if duplicate { "Duplicated" } else { "Pasted" };
         self.status = format!("{action} {count} clip(s)");
@@ -907,6 +910,7 @@ impl Studio {
                 clip.start = MusicalTime::from_ticks(clip.start.ticks().saturating_add(delta));
             }
         }
+        self.enable_overlap_crossfades(&ids);
         self.dirty = true;
         self.restart_for_edit();
     }
@@ -971,33 +975,68 @@ impl Studio {
             return Err("Select only clips of the same kind".into());
         }
         clips.sort_by_key(|clip| clip.start.ticks());
-        let start = clips[0].start.ticks();
+        let first = &clips[0];
+        if clips.iter().any(|clip| {
+            clip.scale_override != first.scale_override || clip.groove != first.groove
+        }) {
+            return Err("Consolidate clips with the same groove and scale".into());
+        }
+        let start = first.start.ticks();
         let end = clips
             .iter()
             .map(|clip| clip.start.ticks() + clip.duration.ticks())
             .max()
             .unwrap_or(start);
+        let step_view = clips.iter()
+            .filter_map(|clip| match &clip.kind {
+                ClipKind::Midi(midi) => Some(midi.step_view),
+                ClipKind::Audio(_) => None,
+            })
+            .reduce(|a, b| if a == b { a } else { None })
+            .flatten();
         let mut merged = MidiClip::default();
         let mut color = None;
         for clip in &clips {
             let ClipKind::Midi(midi) = &clip.kind else { continue };
             let offset = clip.start.ticks() - start;
+            let window = clip.duration.ticks();
             color = color.or(clip.color);
+            // Only the clip's visible window consolidates: notes a trim hid
+            // past the end stay hidden instead of appearing in the new clip.
             for note in &midi.notes {
+                let note_start = note.start.ticks();
+                if !(0..window).contains(&note_start) {
+                    continue;
+                }
                 let mut note = *note;
-                note.start = MusicalTime::from_ticks(note.start.ticks() + offset);
+                note.start = MusicalTime::from_ticks(note_start + offset);
+                note.duration = MusicalTime::from_ticks(
+                    note_start.saturating_add(note.duration.ticks()).min(window)
+                        .saturating_sub(note_start).max(1));
                 merged.notes.push(note);
             }
             for lane in &midi.controllers {
-                let target = lane.target;
-                let destination = merged.controller_mut(target);
-                for point in &lane.points {
+                let destination = merged.controller_mut(lane.target);
+                for point in lane.points.iter()
+                    .filter(|point| (0..=window).contains(&point.time.ticks()))
+                {
                     let mut point = *point;
                     point.time = MusicalTime::from_ticks(point.time.ticks() + offset);
                     destination.points.push(point);
                 }
+                // Keep the curve's value at the window edge when it continued.
+                if lane.points.iter().any(|point| point.time.ticks() > window)
+                    && let Some(value) = lane.value_at(window)
+                {
+                    destination.points.push(ControllerPoint {
+                        time: MusicalTime::from_ticks(window + offset),
+                        value,
+                        step: false,
+                    });
+                }
             }
         }
+        merged.step_view = step_view;
         merged.notes.sort_by_key(|note| note.start.ticks());
         for lane in &mut merged.controllers {
             lane.sort();
@@ -1014,8 +1053,8 @@ impl Studio {
             start: MusicalTime::from_ticks(start),
             duration: MusicalTime::from_ticks(end.saturating_sub(start).max(1)),
             kind: ClipKind::Midi(merged),
-            scale_override: None,
-            groove: None,
+            scale_override: first.scale_override,
+            groove: first.groove,
             color,
         });
         target.clips.sort_by_key(|clip| clip.start.ticks());
@@ -1085,6 +1124,10 @@ impl Studio {
                 self.restart_for_edit();
             }
             ClipAction::Consolidate { track, clip } => {
+                if !self.arrangement_tracks_editable([track]) {
+                    self.error = Some("Unfreeze the track before consolidating".into());
+                    return;
+                }
                 if !self.arrangement_clip_selected(clip) {
                     self.select_arrangement_clip(track, clip, false, false);
                 }
@@ -1114,6 +1157,8 @@ impl Studio {
                 else { return };
                 let ClipKind::Audio(audio) = &mut target.kind else { return };
                 audio.crossfade_curve = curve;
+                // Choosing a curve is an explicit request to use a fade.
+                audio.crossfade_in_ms.get_or_insert(0);
                 self.dirty = true;
                 self.restart_for_edit();
                 self.status = "Crossfade curve updated".into();
@@ -1253,7 +1298,7 @@ mod clip_edit_tests {
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
                 warped: false,
-                crossfade_in_ms: 0,
+                crossfade_in_ms: None,
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
@@ -1415,7 +1460,7 @@ mod clip_edit_tests {
                     source_offset_frames: original_offset,
                     placement_offset_ns: 0,
                     gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
-                    crossfade_in_ms: 0,
+                    crossfade_in_ms: None,
                     crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                 }),
                 scale_override: None,
@@ -1793,7 +1838,7 @@ mod clip_edit_tests {
             source: "a.wav".into(), warped: false, source_offset_frames: 0,
             placement_offset_ns: 0,
             gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
-            crossfade_in_ms: 0,
+            crossfade_in_ms: None,
             crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
         });
         let midi = ClipKind::Midi(MidiClip::default());
@@ -1840,5 +1885,98 @@ mod consolidate_tests {
         assert!(midi.notes.iter().any(|note| note.pitch == 72
             && note.start.ticks() == 8 * PPQ), "the second clip's note is rebased");
         assert_eq!(studio.arrangement_selection, vec![merged.id]);
+    }
+}
+
+#[cfg(test)]
+mod consolidate_window_tests {
+    use super::*;
+
+    fn merge_studio() -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        let source = studio.project.tracks[0].clips[0].clone();
+        let mut second = source.clone();
+        second.id = 8;
+        second.start = MusicalTime::from_ticks(4 * PPQ);
+        second.duration = MusicalTime::from_ticks(2 * PPQ);
+        let ClipKind::Midi(midi) = &mut second.kind else { panic!("demo is MIDI") };
+        midi.notes = vec![
+            MidiNote { pitch: 72, velocity: 90, muted: false,
+                start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
+            // A trim hid this note past the clip's end; it must not reappear.
+            MidiNote { pitch: 74, velocity: 90, muted: false,
+                start: MusicalTime::from_ticks(3 * PPQ),
+                duration: MusicalTime::from_ticks(PPQ) },
+        ];
+        studio.project.tracks[0].clips.push(second);
+        studio.arrangement_selection = vec![2, 8];
+        studio.selected_clip = Some(8);
+        studio
+    }
+
+    #[test]
+    fn midi_consolidate_drops_notes_hidden_past_each_source_end() {
+        let mut studio = merge_studio();
+        studio.consolidate_midi_selection(1).unwrap();
+        let merged = &studio.project.tracks[0].clips[0];
+        let ClipKind::Midi(midi) = &merged.kind else { panic!("merged is MIDI") };
+        assert!(midi.notes.iter().all(|note| note.pitch != 74),
+            "the note after the second clip's window stays hidden");
+        assert!(midi.notes.iter().any(|note| note.pitch == 72
+            && note.start.ticks() == 4 * PPQ));
+    }
+
+    #[test]
+    fn midi_consolidate_refuses_mismatched_groove_or_scale() {
+        let mut studio = merge_studio();
+        studio.project.tracks[0].clips[1].groove = Some(
+            daw_core::groove::ClipGroove::new(daw_core::groove::GrooveTemplate::Swing16, 60.0, 1));
+        let before = studio.project.clone();
+        let error = studio.consolidate_midi_selection(1).unwrap_err();
+        assert!(error.contains("same groove"), "{error}");
+        assert_eq!(studio.project, before, "a rejected merge mutates nothing");
+    }
+
+    #[test]
+    fn moving_a_clip_into_an_overlap_enables_the_default_crossfade() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        let mut first = studio.project.tracks[0].clips[0].clone();
+        first.id = 10;
+        first.kind = ClipKind::Audio(daw_core::AudioClip::new("a.wav".into()));
+        first.start = MusicalTime::ZERO;
+        first.duration = MusicalTime::from_ticks(4 * PPQ);
+        let mut second = first.clone();
+        second.id = 11;
+        second.start = MusicalTime::from_ticks(6 * PPQ);
+        second.duration = MusicalTime::from_ticks(2 * PPQ);
+        studio.project.tracks[0].clips = vec![first, second];
+        // Neither legacy clip starts with a stored fade.
+        assert_eq!(demo_crossfade(&studio, 10), None);
+        assert_eq!(demo_crossfade(&studio, 11), None);
+        studio.arrangement_selection = vec![11];
+        studio.selected_clip = Some(11);
+        studio.move_arrangement_selection(-3 * PPQ);
+        assert_eq!(demo_crossfade(&studio, 10), None);
+        assert_eq!(demo_crossfade(&studio, 11), Some(0),
+            "the clip moved into the overlap gets the default whole-overlap fade");
+
+        // A legacy overlap untouched by the edit must keep the plain sum.
+        studio.project.tracks[0].clips[1].start = MusicalTime::from_ticks(2 * PPQ);
+        if let ClipKind::Audio(audio) = &mut studio.project.tracks[0].clips[1].kind {
+            audio.crossfade_in_ms = None;
+        }
+        studio.enable_overlap_crossfades(&[]);
+        assert_eq!(demo_crossfade(&studio, 11), None);
+    }
+
+    fn demo_crossfade(studio: &Studio, id: u64) -> Option<u32> {
+        studio.project.tracks[0].clips.iter()
+            .find(|clip| clip.id == id)
+            .and_then(|clip| match &clip.kind {
+                ClipKind::Audio(audio) => audio.crossfade_in_ms,
+                ClipKind::Midi(_) => None,
+            })
     }
 }

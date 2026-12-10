@@ -229,6 +229,9 @@ impl Studio {
             return Err("Free an Arrangement track and clip slot before bouncing".into());
         }
         let selection: Vec<u64> = if purpose == TrackPrint::Consolidate {
+            if source.frozen.is_some() {
+                return Err("Unfreeze the track before consolidating".into());
+            }
             if source.kind != TrackKind::Audio {
                 return Err("Consolidate renders audio clips into one audio clip".into());
             }
@@ -779,6 +782,23 @@ mod track_print_tests {
         assert!(studio.project.tracks.iter().find(|track| track.id == 3).unwrap().solo);
         assert_eq!(capture(&mut studio), reference);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn consolidate_rejects_a_frozen_track_before_any_mutation() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project_path = Some(std::env::temp_dir().join("Song.rusty"));
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: "frozen.wav".into(),
+            frames: 1,
+        });
+        studio.arrangement_selection = vec![2];
+        studio.selected_clip = Some(2);
+        let before = studio.project.clone();
+        let error = studio.print_track(1, TrackPrint::Consolidate).unwrap_err();
+        assert!(error.contains("Unfreeze"), "{error}");
+        assert_eq!(studio.project, before);
     }
 
     #[test]

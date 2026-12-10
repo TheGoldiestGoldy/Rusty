@@ -6,7 +6,7 @@ const TRACK_HEADER_W: f32 = 226.0;
 const TIMELINE_TOP: f32 = 38.0;
 const MARKER_STRIP_H: f32 = 15.0;
 /// One drawn overlap fade: (clip id, x0, x1, handle x, top, bottom, ticks, ms).
-type CrossfadeDraw = (u64, f32, f32, f32, f32, f32, i64, u32);
+type CrossfadeDraw = (u64, f32, f32, f32, f32, f32, i64, Option<u32>);
 const TEMPO_LANE_HEIGHT: f32 = 70.0;
 const TRACK_ROW_H: f32 = 78.0;
 const AUDIO_TRACK_ROW_H: f32 = 98.0;
@@ -1997,12 +1997,11 @@ impl Studio {
                         }
                         let ClipKind::Audio(audio) = &second.kind else { continue };
                         let fade_ms = audio.crossfade_in_ms;
-                        let fade_ticks = if fade_ms == 0 {
-                            overlap
-                        } else {
-                            ((f64::from(fade_ms) / 1000.0
+                        let fade_ticks = match fade_ms {
+                            None | Some(0) => overlap,
+                            Some(ms) => ((f64::from(ms) / 1000.0
                                 * f64::from(self.sample_rate) / frames_per_tick).round() as i64)
-                                .clamp(1, overlap)
+                                .clamp(1, overlap),
                         };
                         let lanes_x = canvas.left() + TRACK_HEADER_W;
                         let x0 = lanes_x + second.start.ticks() as f32 / PPQ as f32 * self.zoom;
@@ -2011,20 +2010,22 @@ impl Studio {
                         crossfades.push((second.id, x0, x1, handle, top, bottom, overlap, fade_ms));
                     }
                 }
-                for (clip_id, x0, x1, handle, top, bottom, overlap, _) in &crossfades {
+                for (clip_id, x0, x1, handle, top, bottom, overlap, fade_ms) in &crossfades {
+                    let enabled = fade_ms.is_some();
                     let stroke = Stroke::new(1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 143, 82, 150));
+                        Color32::from_rgba_unmultiplied(255, 143, 82, if enabled { 150 } else { 55 }));
                     painter.line_segment([Pos2::new(*x0, *top), Pos2::new(*x1, *bottom)], stroke);
                     painter.line_segment([Pos2::new(*x0, *bottom), Pos2::new(*x1, *top)], stroke);
                     painter.line_segment([Pos2::new(*handle, *top), Pos2::new(*handle, *bottom)],
-                        Stroke::new(1.5_f32, EG_EMBER));
-                    painter.circle_filled(Pos2::new(*handle, (*top + *bottom) / 2.0), 3.5, EG_EMBER);
+                        Stroke::new(1.5_f32, if enabled { EG_EMBER } else { EG_SMOKE }));
+                    painter.circle_filled(Pos2::new(*handle, (*top + *bottom) / 2.0), 3.5,
+                        if enabled { EG_EMBER } else { EG_SMOKE });
                     let handle_rect = Rect::from_center_size(
                         Pos2::new(*handle, (*top + *bottom) / 2.0), Vec2::new(14.0, 22.0));
                     let response = ui.interact(handle_rect,
                         egui::Id::new(("arrangement_crossfade", *clip_id)), Sense::drag())
                         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-                        .help("CROSSFADE", "Drag to change the crossfade length. It ends at the overlap's end.");
+                        .help("CROSSFADE", "Drag to set or change the crossfade length. It ends at the overlap's end.");
                     if response.drag_started_by(egui::PointerButton::Primary) {
                         self.crossfade_drag = Some(*clip_id);
                     }
@@ -2032,9 +2033,10 @@ impl Studio {
                         && let Some(pos) = response.interact_pointer_pos() {
                         let ticks = ((*x1 - pos.x) / self.zoom * PPQ as f32)
                             .round().clamp(0.0, *overlap as f32) as i64;
-                        let ms = if ticks >= *overlap { 0 } else {
-                            (ticks as f64 * frames_per_tick / f64::from(self.sample_rate) * 1000.0)
-                                .round().max(1.0) as u32
+                        let ms = if ticks >= *overlap { Some(0) } else {
+                            Some((ticks as f64 * frames_per_tick
+                                / f64::from(self.sample_rate) * 1000.0)
+                                .round().max(1.0) as u32)
                         };
                         if let Some(clip) = self.project.tracks.iter_mut()
                             .flat_map(|track| &mut track.clips)

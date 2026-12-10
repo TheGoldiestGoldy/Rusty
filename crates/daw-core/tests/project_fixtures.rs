@@ -233,7 +233,7 @@ fn full_project() -> Project {
             pitch_semitones: 0.0,
             fine_cents: 0.0,
 
-            crossfade_in_ms: 0,
+            crossfade_in_ms: None,
 
             crossfade_curve: CrossfadeCurve::EqualPower,
         }),

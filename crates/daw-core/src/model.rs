@@ -1777,17 +1777,14 @@ pub struct AudioClip {
     /// Varispeed fine tune in cents, -50..=50.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub fine_cents: f32,
-    /// Crossfade length against the previous overlapping clip on the same
-    /// track, in milliseconds. Zero means the whole overlap. The fade ends at
-    /// the overlap's end, so a shorter fade joins the clips later.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub crossfade_in_ms: u32,
+    /// Crossfade against the previous overlapping clip on the same track.
+    /// `None` (old projects) keeps the plain overlap sum, `Some(0)` fades the
+    /// whole overlap and `Some(ms)` uses a shorter fade ending at the
+    /// overlap's end. The editor enables it when a user creates an overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossfade_in_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "is_equal_power")]
     pub crossfade_curve: CrossfadeCurve,
-}
-
-fn is_zero_u32(value: &u32) -> bool {
-    *value == 0
 }
 
 fn is_equal_power(curve: &CrossfadeCurve) -> bool {
@@ -1819,7 +1816,7 @@ impl AudioClip {
             reversed: false,
             pitch_semitones: 0.0,
             fine_cents: 0.0,
-            crossfade_in_ms: 0,
+            crossfade_in_ms: None,
             crossfade_curve: CrossfadeCurve::EqualPower,
         }
     }
@@ -1925,7 +1922,12 @@ mod tests {
         assert_eq!(audio.gain, 1.0);
         assert_eq!(audio.fade_in_ms, 0);
         assert_eq!(audio.fade_out_ms, 0);
+        assert_eq!(
+            audio.crossfade_in_ms, None,
+            "legacy overlaps keep the plain sum"
+        );
         let serialized = serde_json::to_string(&audio).unwrap();
+        assert!(!serialized.contains("crossfade"));
         let restored: AudioClip = serde_json::from_str(&serialized).unwrap();
         assert_eq!(restored, audio);
     }

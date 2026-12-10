@@ -740,6 +740,41 @@ fn shift_automation_for_delete(lanes: &mut Vec<daw_core::AutomationLane>, start:
 }
 
 impl Studio {
+    /// Enable the default whole-overlap fade on overlaps the user just
+    /// created by moving or trimming clips. Untouched legacy overlaps keep
+    /// the plain sum until the user edits one of their clips.
+    fn enable_overlap_crossfades(&mut self, clip_ids: &[u64]) {
+        for track in &mut self.project.tracks {
+            let mut audio: Vec<(u64, i64, i64)> = track
+                .clips
+                .iter()
+                .filter(|clip| matches!(clip.kind, ClipKind::Audio(_)))
+                .map(|clip| {
+                    let start = clip.start.ticks();
+                    (clip.id, start, start + clip.duration.ticks())
+                })
+                .collect();
+            audio.sort_by_key(|(_, start, _)| *start);
+            let mut enable = Vec::new();
+            for pair in audio.windows(2) {
+                let (first_id, _, first_end) = pair[0];
+                let (second_id, second_start, _) = pair[1];
+                if first_end > second_start
+                    && (clip_ids.contains(&first_id) || clip_ids.contains(&second_id))
+                {
+                    enable.push(second_id);
+                }
+            }
+            for clip in &mut track.clips {
+                if enable.contains(&clip.id)
+                    && let ClipKind::Audio(audio) = &mut clip.kind
+                {
+                    audio.crossfade_in_ms.get_or_insert(0);
+                }
+            }
+        }
+    }
+
     /// Insert the selected ruler range as silence: one validated transaction
     /// across clips, automation, tempo, markers and the loop/punch brackets.
     fn insert_time_selection(&mut self) -> bool {
@@ -1058,7 +1093,7 @@ mod editing_tests {
                 source: "missing-take.wav".into(), warped: false, source_offset_frames: 0,
                 placement_offset_ns: 0,
                 gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
-                crossfade_in_ms: 0,
+                crossfade_in_ms: None,
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,

@@ -1668,7 +1668,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             reversed: false,
             pitch_semitones: 0.0,
             fine_cents: 0.0,
-            crossfade_in_ms: 0,
+            crossfade_in_ms: None,
             crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
         }),
         scale_override: None,
