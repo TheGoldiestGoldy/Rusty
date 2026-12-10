@@ -65,7 +65,7 @@ These are device-free graph renders. **No speaker, listening or physical latency
 - Branch: `launch/290-lv2-hosting`, base `fd0a5fce53bd75f78cb8f89a6bd7ee3876a7bda6` (origin/main at pickup).
 - Committed: yes (see the handoff for the exact tested head). Pushed: pending review/authorization.
 - Changed paths: listed in the handoff.
-- Logs: `/home/johnny/.cache/rusty-build/brief290-logs/` (`final-workspace.log`, `final-clippy.log`, `final-rt.log`, `fixture-verify.log`, `probes.log`).
+- Logs: `/home/johnny/.cache/rusty-build/brief290-logs/` (`final4-workspace.log`, `final4-clippy.log`, `final4-rt.log`, `fixture-verify.log`, `probes.log`).
 - No secrets; all fixture sources are original GPL-3.0-or-later test code.
 
 ## 7. Next-agent handoff
