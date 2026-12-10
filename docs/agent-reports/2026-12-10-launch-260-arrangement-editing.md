@@ -1,6 +1,6 @@
 # Launch 260 — Complete Arrangement editing and navigation
 
-**Date:** 10 December 2026 · **Branch:** `launch/260-arrangement-editing` · **Base:** `fd0a5fce53bd` (PR #104/#105/#106 merged and installed) · **PR:** #107
+**Date:** 10 December 2026 · **Branch:** `launch/260-arrangement-editing` · **Base:** `fd0a5fce53bd` (PR #104/#105/#106 merged and installed) · **PR:** #107 · **Candidate:** `7243413`
 
 ## What I implemented
 
@@ -19,10 +19,10 @@ The candidate builds and runs headless tests. No screenshots were captured for t
 ## Verification
 
 - `cargo fmt --all -- --check`, strict Clippy `-D warnings`, `git diff --check`: pass on `3374aad`.
-- Locked workspace under Xvfb: **1,077 passed, 0 failed, 36 ignored**.
+- Locked workspace under Xvfb: **1,082 passed, 0 failed, 36 ignored**.
 - Release `rt_no_alloc`: **55 passed**, including a new overlap-crossfade callback-allocation guard.
 - Python script tests: 25/25. License compliance and third-party notices: pass.
-- New focused tests cover old-project marker round trip, marker navigation/loops, tempo insert/delete, equal-power/linear/shorter crossfades, insert/delete across tracks with one-step undo, frozen rejection, MIDI consolidate exact range, audio consolidate exact length and zoom bounds.
+- New focused tests cover old-project marker round trip, marker navigation/loops, tempo insert/delete, equal-power/linear/shorter crossfades, insert/delete across tracks with one-step undo, frozen rejection, MIDI consolidate exact range, controller edge preservation, audio consolidate exact length and zoom bounds.
 - Owner listening, a saved-project UI pass and physical/hardware behaviour remain unverified.
 
 ## Known issues and limitations
@@ -32,9 +32,9 @@ The candidate builds and runs headless tests. No screenshots were captured for t
 - Consolidate requires a saved project (the existing offline render path writes beside the project).
 - No new schema version: the fields are optional serde defaults, matching the accepted 180 meter/tempo additions. Old projects omit them.
 
-## What remains
+## Review and remaining work
 
-Hosted CI and independent exact-head review, merge, merged-main install with matching worker/checksums, normal-launcher smoke and owner listening. The bounded next milestone after acceptance is 260-2A.
+Gitar reviewed the exact head independently. Its first pass requested three changes: opt-in crossfades for legacy overlaps, a frozen-track guard before audio consolidate, and MIDI consolidate window/groove handling. All three are fixed and covered by new tests; the follow-up review approved and left one controller-edge suggestion, now also fixed. Hosted CI passed on the unchanged prior head after a VST3 editor attach timeout was rerun; the final head is waiting for its CI pass. Merge, merged-main install with matching worker/checksums, normal-launcher smoke and owner listening remain. The bounded next milestone after acceptance is 260-2A.
 
 ## Git and files
 
