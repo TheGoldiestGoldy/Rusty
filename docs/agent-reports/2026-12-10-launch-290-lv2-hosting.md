@@ -39,7 +39,7 @@ No GUI screenshots were taken; the UI paths were compiled and unit-tested, not c
 | Fixture graph probes | `daw-ui --probe-live-lv2` / `--probe-live-lv2-instrument` | 400 blocks mono and stereo, 550 blocks instrument, **0 fallback/missed blocks**, 44.1 kHz, 512-frame pipe bridge |
 | Real plug-ins | LSP Compressor Stereo 1.2.37 (`lsp-plugins-lv2`) and x42-dpl Stereo `x42-plugins-lv2 20260908` | 400 blocks each, **0 fallback blocks** |
 | Timeout path | `daw-ui --probe-live-lv2-timeout` with the hang fixture | 120 blocks in 356 ms, peak 0.15 dry audio, 171 deadline/queue events; no hang, no callback block |
-| Storage | `storage-guard.py --check` before/after | 26.22 GB before, 25.34 GB after (target clean of generated artifacts); under the 60 GB budget |
+| Storage | `storage-guard.py --check` before/after | 26.22 GB before, 26.93 GB at handoff; under the 60 GB budget |
 
 These are device-free graph renders. **No speaker, listening or physical latency verdict was measured.**
 
@@ -63,10 +63,12 @@ These are device-free graph renders. **No speaker, listening or physical latency
 ## 6. Git state and deliverables
 
 - Branch: `launch/290-lv2-hosting`, base `fd0a5fce53bd75f78cb8f89a6bd7ee3876a7bda6` (origin/main at pickup).
-- Committed: yes (see the handoff for the exact tested head). Pushed: pending review/authorization.
+- Committed and pushed: yes, [PR #108](https://github.com/TheGoldiestGoldy/Rusty/pull/108) (see the handoff for the exact tested code head and the report-only head). Independent review, merge and install are pending.
 - Changed paths: listed in the handoff.
 - Logs: `/home/johnny/.cache/rusty-build/brief290-logs/` (`final5-workspace.log`, `final5-clippy.log`, `final5-rt.log`, `fixture-verify.log`, `probes.log`).
 - No secrets; all fixture sources are original GPL-3.0-or-later test code.
+
+**Hosted CI:** the first `check` run failed only on the crash-test stderr assertion: Lilv printed duplicate-plugin warnings before the child aborted. `World::load_bundle` now skips a second load and the test asserts no readiness plus a failed exit. Local final gates are green; the hosted rerun is pending at handoff.
 
 ## 7. Next-agent handoff
 
