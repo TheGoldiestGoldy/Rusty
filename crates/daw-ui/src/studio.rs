@@ -3127,6 +3127,36 @@ impl Studio {
         }
     }
 
+    /// Resolve portable frozen media and the earlier writer's project-prefixed paths.
+    fn resolve_relative_frozen_path(directory: &Path, saved: &Path) -> PathBuf {
+        let current = directory.join(saved);
+        if !matches!(current.try_exists(), Ok(false)) {
+            return current;
+        }
+
+        // The earlier writer stored <project directory>/media/<name>.wav.
+        // Match that directory as a suffix of the project currently being opened.
+        let Some(media) = saved.parent().filter(|path| path.ends_with("media")) else {
+            return current;
+        };
+        let Some(prefix) = media.parent().filter(|path| {
+            path.components().next().is_some()
+                && path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                && directory.ends_with(path)
+        }) else {
+            return current;
+        };
+        let legacy = directory.join(saved.strip_prefix(prefix).expect("known parent prefix"));
+        if let (Ok(root), Ok(resolved)) = (directory.canonicalize(), legacy.canonicalize())
+            && resolved.starts_with(root)
+        {
+            return legacy;
+        }
+        current
+    }
+
     /// Read, parse and validate a project file without touching the Studio.
     fn read_project_file(path: &Path) -> Result<(Project, Option<String>), String> {
         if !crate::is_native_project_path(path) {
@@ -3146,7 +3176,7 @@ impl Studio {
                 .filter_map(|track| track.frozen.as_mut())
             {
                 if frozen.path.is_relative() {
-                    frozen.path = directory.join(&frozen.path);
+                    frozen.path = Self::resolve_relative_frozen_path(directory, &frozen.path);
                 }
             }
         }
@@ -3169,6 +3199,12 @@ impl Studio {
                 ClipKind::Audio(a) => Some(a.source.clone()),
                 _ => None,
             })
+            .chain(
+                project
+                    .tracks
+                    .iter()
+                    .filter_map(|track| track.frozen.as_ref().map(|frozen| frozen.path.clone())),
+            )
             .collect::<Vec<_>>();
         sources.sort();
         sources.dedup();

@@ -419,9 +419,11 @@ fn tick_at_project_frame(tempo_map: &daw_core::TempoMap, sample_rate: u32, frame
 
 impl Studio {
     fn arrangement_tracks_editable(&mut self, ids: impl IntoIterator<Item = u64>) -> bool {
-        if self.view == View::Session {
-            return true;
-        }
+        self.view == View::Session || self.arrangement_tracks_unfrozen(ids)
+    }
+
+    /// Check callers that write Arrangement clips regardless of the visible view.
+    fn arrangement_tracks_unfrozen(&mut self, ids: impl IntoIterator<Item = u64>) -> bool {
         let frozen = ids.into_iter().find_map(|id| self.project.tracks.iter()
             .find(|track| track.id == id && track.frozen.is_some()));
         if let Some(track) = frozen {

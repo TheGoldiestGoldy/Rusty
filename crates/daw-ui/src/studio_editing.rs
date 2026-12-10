@@ -489,6 +489,12 @@ impl Studio {
                 moves.push((clip.id, index, to));
             }
         }
+        let tracks = moves.iter().flat_map(|&(_, from, to)| {
+            [self.project.tracks[from].id, self.project.tracks[to].id]
+        }).collect::<Vec<_>>();
+        if !self.arrangement_tracks_unfrozen(tracks) {
+            return true;
+        }
         for (clip_id, from, to) in moves {
             let tracks = &mut self.project.tracks;
             if let Some(position) = tracks[from].clips.iter().position(|clip| clip.id == clip_id) {
@@ -988,6 +994,36 @@ mod editing_tests {
         studio.move_selected_clips_vertically(1);
         let now = studio.project.tracks.iter().position(|t| t.clips.iter().any(|c| c.id == clip));
         assert_eq!(now, Some(expected.unwrap_or(from)));
+    }
+
+    #[test]
+    fn brief201_vertical_move_rejects_frozen_sources_and_destinations_atomically() {
+        for frozen in [0, 3] {
+            let (mut studio, _) = studio_with_clip();
+            let template = studio.project.tracks[0].clips[0].clone();
+            studio.project.tracks = (0..4)
+                .map(|index| Track::new(index + 1, format!("Track {index}"), TrackKind::Midi))
+                .collect();
+            for index in [0, 2] {
+                studio.project.tracks[index].clips.push(Clip {
+                    id: 20 + index as u64,
+                    ..template.clone()
+                });
+            }
+            studio.project.tracks[frozen].frozen = Some(daw_core::FrozenRender {
+                path: "unused.wav".into(),
+                frames: 1,
+            });
+            studio.select_arrangement_clip(1, 20, false, false);
+            studio.select_arrangement_clip(3, 22, true, false);
+            let before = studio.project.clone();
+            let undo = studio.history.undo_len();
+
+            assert!(studio.move_selected_clips_vertically(1));
+            assert_eq!(studio.project, before);
+            assert_eq!(studio.history.undo_len(), undo);
+            assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
+        }
     }
 
     fn ids(tracks: &[Track]) -> Vec<u64> {
