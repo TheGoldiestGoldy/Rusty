@@ -195,6 +195,57 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if let Some(index) = args.iter().position(|arg| arg == "--probe-live-lv2") {
+        let (Some(bundle), Some(uri)) = (args.get(index + 1), args.get(index + 2)) else {
+            eprintln!("Usage: daw-ui --probe-live-lv2 BUNDLE.lv2 PLUGIN_URI");
+            std::process::exit(2);
+        };
+        if let Err(error) = studio::probe_live_clap(
+            std::path::Path::new(bundle),
+            uri,
+            studio::Studio::negotiate_sample_rate(),
+        ) {
+            eprintln!("Live LV2 graph probe failed: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--probe-live-lv2-instrument")
+    {
+        let (Some(bundle), Some(uri)) = (args.get(index + 1), args.get(index + 2)) else {
+            eprintln!("Usage: daw-ui --probe-live-lv2-instrument BUNDLE.lv2 PLUGIN_URI");
+            std::process::exit(2);
+        };
+        if let Err(error) = studio::probe_live_clap_instrument(
+            std::path::Path::new(bundle),
+            uri,
+            studio::Studio::negotiate_sample_rate(),
+        ) {
+            eprintln!("Live LV2 instrument graph probe failed: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--probe-live-lv2-timeout")
+    {
+        let (Some(bundle), Some(uri)) = (args.get(index + 1), args.get(index + 2)) else {
+            eprintln!("Usage: daw-ui --probe-live-lv2-timeout BUNDLE.lv2 PLUGIN_URI");
+            std::process::exit(2);
+        };
+        if let Err(error) = studio::probe_live_lv2_timeout(
+            std::path::Path::new(bundle),
+            uri,
+            studio::Studio::negotiate_sample_rate(),
+        ) {
+            eprintln!("Live LV2 timeout probe failed: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--probe-ui-rate") {
         println!(
             "Rusty chosen project sample rate: {} Hz",

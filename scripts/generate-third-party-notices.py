@@ -72,6 +72,18 @@ NON_CARGO_COMPONENTS = [
         "source": "https://lame.sourceforge.io/",
     },
     {
+        "component": "Lilv (liblilv-0)",
+        "licence": "ISC (individual Serd/Sord files also BSD-3-Clause)",
+        "linkage": "System dynamic library linked by daw-plugin-host for LV2 discovery and hosting (launch 290)",
+        "source": "https://github.com/lv2/lilv",
+    },
+    {
+        "component": "LV2 headers and specification bundles",
+        "licence": "ISC",
+        "linkage": "Build/runtime data for the LV2 worker and in-tree test plug-ins; not linked into the UI",
+        "source": "https://github.com/lv2/lv2",
+    },
+    {
         "component": "X11 client libraries (Xlib, Xcursor, Xi, Xinerama, Xrandr)",
         "licence": "MIT/X11 family",
         "linkage": "System dynamic libraries reached through eframe/winit/glutin",

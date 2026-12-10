@@ -317,6 +317,7 @@ impl Studio {
                                 let (format, hint, usable) = match path.extension().and_then(|e| e.to_str()) {
                                     Some("clap") => ("CLAP", "Drag onto a track to insert it", true),
                                     Some("vst3") => ("VST3", "Drag onto a track to insert it", true),
+                                    Some("lv2") => ("LV2", "Drag onto a track to insert it", true),
                                     Some("so") => ("VST2", "Drag onto a track to render through it", true),
                                     _ => ("LV2", "Bundle discovered. This format cannot be loaded by this host.", false),
                                 };

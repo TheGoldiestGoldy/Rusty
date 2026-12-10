@@ -23,7 +23,7 @@ jobs:
             pkg-config build-essential libasound2-dev libjack-jackd2-dev \
             libpulse-dev libxkbcommon-dev libwayland-dev libx11-dev \
             libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
-            xvfb xauth xfonts-base libmp3lame-dev
+            xvfb xauth xfonts-base libmp3lame-dev liblilv-dev lv2-dev
       # Pinned so a new stable release cannot turn CI red with new lints.
       # Bump deliberately: update the version, fix any new Clippy lints, commit.
       - name: Install Rust 1.97.0

@@ -34,6 +34,7 @@ impl PluginClass {
         let (id_key, category_key) = match *fields.get("format")? {
             "clap" => ("id", "features"),
             "vst3" => ("uid", "category"),
+            "lv2" => ("id", "class"),
             _ => return None,
         };
         let id = *fields.get(id_key)?;
@@ -110,6 +111,7 @@ impl Studio {
         let command = match path.extension().and_then(|ext| ext.to_str()) {
             Some("clap") => "inspect-clap",
             Some("vst3") => "inspect-vst3",
+            Some("lv2") => "inspect-lv2",
             _ => return,
         };
         let worker = match crate::plugin_worker_path() {
@@ -292,6 +294,13 @@ mod plugin_discovery_tests {
         assert!(!clap.supports_track(false));
         assert!(vst.supports_track(false));
         assert!(!vst.supports_track(true));
+        let lv2 = PluginClass::parse(
+            "format=lv2\tid=urn:test:reverb\tname=Room\tvendor=LV2 Dev\tclass=audio-effect",
+        )
+        .unwrap();
+        assert_eq!((lv2.id.as_str(), lv2.category.as_str()), ("urn:test:reverb", "audio-effect"));
+        assert!(lv2.supports_track(false));
+        assert!(!lv2.supports_track(true));
         assert!(PluginClass::parse("format=clap\tid=\tname=bad").is_none());
     }
 

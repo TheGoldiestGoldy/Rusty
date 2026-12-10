@@ -1,4 +1,10 @@
-# Changelog
+# Rusty changelog
+
+## 2026-12-10 — launch 290: LV2 audio, MIDI and parameters
+
+- The supervised `daw-plugin-host` now discovers LV2 bundles with Lilv and hosts their audio effects and MIDI instruments behind the existing isolated bridge. Atom MIDI, `time:Position` transport, URID/options/worker/log, control-port parameters and POD state are carried over the same block protocol as CLAP/VST3.
+- Mono effects receive the stereo sum and duplicate their output; stereo keeps both channels; extra audio ports are ignored with a warning and unsupported required port classes are rejected explicitly.
+- The Library and plug-in manager inspect `.lv2` bundles, list effect/instrument classes and allow live inserts. LV2 uses the pipe bridge for now; editors, file-backed state and export remain brief 300.
 
 ## 9 December 2026: MIDI effects (brief 170)
 

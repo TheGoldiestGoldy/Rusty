@@ -14,6 +14,9 @@ mod clap_host;
 mod clap_render;
 mod clap_stream;
 mod editor_window;
+mod lv2_host;
+mod lv2_stream;
+mod lv2_sys;
 mod stream_params;
 mod vst2;
 mod vst3_editor;
@@ -210,7 +213,7 @@ fn render_effect(plugin_path: &Path, input: &Path, out: &Path) -> Result<(), Str
     Ok(())
 }
 
-fn read_native_state(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_native_state(path: &Path) -> Result<Vec<u8>, String> {
     use daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES;
     use std::io::Read;
 
@@ -272,6 +275,34 @@ fn main() -> ExitCode {
             clap_render::inspect(Path::new(&args[2])),
         Some("inspect-vst3") if args.len() == 3 =>
             vst3_stream::inspect(Path::new(&args[2])),
+        Some("inspect-lv2") if args.len() == 3 =>
+            lv2_host::inspect_bundle(Path::new(&args[2])),
+        Some("scan-lv2") if args.len() == 3 =>
+            lv2_host::scan_root(Path::new(&args[2])),
+        Some(mode @ ("stream-lv2-effect" | "stream-lv2-instrument"))
+            if args.len() == 5 || args.len() == 6 =>
+            args[4].to_str().and_then(|raw| raw.parse::<u32>().ok())
+                .ok_or_else(|| "Invalid live LV2 sample rate".to_string())
+                .and_then(|rate| {
+                    let state = lv2_stream::parse_state_path(
+                        args.get(5).map(|path| path.as_os_str()),
+                    );
+                    if mode == "stream-lv2-instrument" {
+                        lv2_stream::run_instrument(
+                            Path::new(&args[2]),
+                            args[3].to_str().unwrap_or(""),
+                            rate,
+                            state.as_deref(),
+                        )
+                    } else {
+                        lv2_stream::run_effect(
+                            Path::new(&args[2]),
+                            args[3].to_str().unwrap_or(""),
+                            rate,
+                            state.as_deref(),
+                        )
+                    }
+                }),
         Some(mode @ ("stream-clap-shm-effect" | "stream-clap-shm-instrument"))
             if args.len() == 5 || args.len() == 6 =>
             args[4].to_str().and_then(|raw| raw.parse::<u32>().ok())
@@ -344,10 +375,15 @@ fn main() -> ExitCode {
     match status {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            // Errors can contain plug-in paths; keep them out of the log.
-            // Errors can contain plug-in paths; keep them out of the log.
-            let _ = err;
-            eprintln!("Plugin worker error: the plug-in could not be processed (details withheld)");
+            // Errors can contain plug-in paths; keep them off stderr unless
+            // the developer explicitly asks for diagnosis.
+            if std::env::var_os("RUSTY_DEBUG_WORKER").is_some() {
+                eprintln!("Plugin worker error: {err}");
+            } else {
+                eprintln!(
+                    "Plugin worker error: the plug-in could not be processed (details withheld)"
+                );
+            }
             ExitCode::FAILURE
         }
     }
