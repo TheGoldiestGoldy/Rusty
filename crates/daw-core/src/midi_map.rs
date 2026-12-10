@@ -145,15 +145,16 @@ impl TransportAction {
         }
     }
 
-    /// The transport list used by the templates and the mapping panel. Markers
-    /// join the list when Arrangement markers exist; the app has none today.
-    pub const TRANSPORT: [Self; 6] = [
+    /// The transport list used by the templates and the mapping panel.
+    pub const TRANSPORT: [Self; 8] = [
         Self::Play,
         Self::Stop,
         Self::Record,
         Self::Loop,
         Self::Tap,
         Self::Metronome,
+        Self::NextMarker,
+        Self::PrevMarker,
     ];
 }
 
@@ -626,7 +627,7 @@ mod tests {
                 .iter()
                 .filter(|m| matches!(m.control, MidiControl::Note(_)))
                 .count(),
-            6
+            8
         );
         assert!(mappings.iter().all(|m| m.port == "Controller"));
         assert!(

@@ -150,6 +150,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
         project.tracks.push(Track::new(8, "Bus", TrackKind::Group));

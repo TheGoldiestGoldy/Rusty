@@ -473,9 +473,8 @@ impl Studio {
                     self.selected_track = Some(id);
                 }
             }
-            // Arrangement markers do not exist yet; the actions stay in the
-            // saved schema for the marker slice and are not offered in the UI.
-            TransportAction::NextMarker | TransportAction::PrevMarker => {}
+            TransportAction::NextMarker => self.step_marker(1),
+            TransportAction::PrevMarker => self.step_marker(-1),
         }
     }
 

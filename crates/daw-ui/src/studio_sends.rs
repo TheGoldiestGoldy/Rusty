@@ -598,6 +598,7 @@ mod send_return_tests {
             }])),
             scale_override: None,
             groove: None,
+            color: None,
         });
         let mut reverb = BuiltinEffect::new(BuiltinEffectKind::VocalReverb);
         reverb.wet = 1.0;
@@ -942,6 +943,7 @@ mod send_return_tests {
             }])),
             scale_override: None,
             groove: None,
+            color: None,
         });
         let mut delay = BuiltinEffect::new(BuiltinEffectKind::Delay);
         delay.wet = 0.8;

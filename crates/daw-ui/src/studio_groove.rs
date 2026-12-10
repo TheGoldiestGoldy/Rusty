@@ -251,6 +251,7 @@ mod groove_ui_tests {
             }),
             scale_override: None,
             groove: None,
+            color: None,
         }
     }
 

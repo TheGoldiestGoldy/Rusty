@@ -193,6 +193,70 @@ impl TempoMap {
         self.ramp_starts.contains(&at.ticks())
     }
 
+    /// Insert `length` ticks at `at`, moving later tempo points right so they
+    /// keep their position relative to the music. The initial point at tick 0
+    /// never moves.
+    pub fn shift_for_insert(&mut self, at: i64, length: i64) -> Result<(), TimeError> {
+        if at < 0 || length <= 0 {
+            return Err(TimeError::NegativePosition);
+        }
+        let mut changes = BTreeMap::new();
+        let mut ramps = std::collections::BTreeSet::new();
+        for (&tick, &tempo) in &self.changes {
+            let shifted = if tick > 0 && tick >= at {
+                tick.checked_add(length).ok_or(TimeError::Overflow)?
+            } else {
+                tick
+            };
+            changes.insert(shifted, tempo);
+            if self.ramp_starts.contains(&tick) {
+                ramps.insert(shifted);
+            }
+        }
+        self.changes = changes;
+        self.ramp_starts = ramps;
+        Ok(())
+    }
+
+    /// Delete `[start, end)`, moving later tempo points left by the span. The
+    /// map always keeps an initial point at tick 0: when the span starts at
+    /// zero, the tempo in force after the span becomes the new opening tempo.
+    pub fn shift_for_delete(&mut self, start: i64, end: i64) -> Result<(), TimeError> {
+        let length = end.saturating_sub(start);
+        if start < 0 || length <= 0 {
+            return Err(TimeError::NegativePosition);
+        }
+        let tempo_after = self
+            .tempo_at(MusicalTime::from_ticks(end))
+            .or_else(|_| self.tempo_at(MusicalTime::ZERO))?;
+        let mut changes = BTreeMap::new();
+        let mut ramps = std::collections::BTreeSet::new();
+        for (&tick, &tempo) in &self.changes {
+            if (start..end).contains(&tick) {
+                continue;
+            }
+            let shifted = if tick >= end {
+                tick.checked_sub(length).ok_or(TimeError::Overflow)?
+            } else {
+                tick
+            };
+            let tempo = if shifted == 0 && start == 0 {
+                tempo_after
+            } else {
+                tempo
+            };
+            changes.insert(shifted, tempo);
+            // The new opening point drops a ramp whose target was deleted.
+            if self.ramp_starts.contains(&tick) && !(shifted == 0 && start == 0) {
+                ramps.insert(shifted);
+            }
+        }
+        changes.entry(0).or_insert(tempo_after);
+        self.changes = changes;
+        self.ramp_starts = ramps;
+        Ok(())
+    }
+
     pub fn tempo_at(&self, at: MusicalTime) -> Result<Tempo, TimeError> {
         if at.ticks() < 0 {
             return Err(TimeError::NegativePosition);
@@ -762,5 +826,96 @@ mod tests {
         let json = serde_json::to_string(&ramped).unwrap();
         let reloaded: TempoMap = serde_json::from_str(&json).unwrap();
         assert!(reloaded.is_ramp_start(MusicalTime::from_ticks(960)));
+    }
+
+    #[test]
+    fn insert_time_moves_later_tempo_points_and_keeps_the_opening_point() {
+        let mut map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        map.insert(
+            MusicalTime::from_ticks(4 * PPQ),
+            Tempo::from_bpm(90.0).unwrap(),
+        )
+        .unwrap();
+        map.insert(
+            MusicalTime::from_ticks(8 * PPQ),
+            Tempo::from_bpm(140.0).unwrap(),
+        )
+        .unwrap();
+        map.set_ramp(MusicalTime::from_ticks(4 * PPQ), true);
+        map.shift_for_insert(4 * PPQ, 2 * PPQ).unwrap();
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(3 * PPQ + 1))
+                .unwrap()
+                .bpm(),
+            120.0
+        );
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(4 * PPQ))
+                .unwrap()
+                .bpm(),
+            120.0
+        );
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(6 * PPQ))
+                .unwrap()
+                .bpm(),
+            90.0
+        );
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(10 * PPQ))
+                .unwrap()
+                .bpm(),
+            140.0
+        );
+        assert!(map.is_ramp_start(MusicalTime::from_ticks(6 * PPQ)));
+        assert_eq!(map.changes().next().unwrap().0, MusicalTime::ZERO);
+    }
+
+    #[test]
+    fn delete_time_removes_inner_points_and_shifts_later_ones() {
+        let mut map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        for (bar, bpm) in [(2, 90.0), (4, 140.0), (6, 100.0)] {
+            map.insert(
+                MusicalTime::from_ticks(bar * 4 * PPQ),
+                Tempo::from_bpm(bpm).unwrap(),
+            )
+            .unwrap();
+        }
+        // Delete quarters 8..20: the 90 and 140 points disappear and the
+        // quarter-24 point moves to quarter 12.
+        map.shift_for_delete(8 * PPQ, 20 * PPQ).unwrap();
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(7 * PPQ))
+                .unwrap()
+                .bpm(),
+            120.0
+        );
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(8 * PPQ))
+                .unwrap()
+                .bpm(),
+            120.0
+        );
+        assert_eq!(
+            map.tempo_at(MusicalTime::from_ticks(12 * PPQ))
+                .unwrap()
+                .bpm(),
+            100.0
+        );
+        assert!(map.changes().all(|(at, _)| at.ticks() <= 12 * PPQ));
+    }
+
+    #[test]
+    fn deleting_from_zero_keeps_the_tempo_in_force_at_the_cut() {
+        let mut map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        map.insert(
+            MusicalTime::from_ticks(4 * PPQ),
+            Tempo::from_bpm(90.0).unwrap(),
+        )
+        .unwrap();
+        map.shift_for_delete(0, 4 * PPQ).unwrap();
+        assert_eq!(map.changes().next().unwrap().0, MusicalTime::ZERO);
+        assert_eq!(map.tempo_at(MusicalTime::ZERO).unwrap().bpm(), 90.0);
+        assert_eq!(map.changes().count(), 1);
     }
 }

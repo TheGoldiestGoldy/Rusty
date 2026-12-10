@@ -37,7 +37,7 @@ No running-app screenshot: this session did not open the GUI. Synthetic fixtures
 ## 4. Known issues and limitations
 
 - Mapping values are applied on the UI thread through existing live banks; no audio-callback path was added.
-- Arrangement markers do not exist, so Next/Previous Marker actions are saved but not offered in the UI.
+- Next/Previous Marker mappings use the locators merged in brief 260.
 - MIDI clock in/out, Link and MPE remain brief 420.
 - Hardware MIDI out sends live input and computer-key notes. Sequenced clip notes are not sent to external hardware because the engine has no MIDI-out event path yet; this is the largest remaining software gap for the external-instrument workflow.
 - The external return track is created from the picker and uses the existing manual input calibration; the physical round trip still needs measurement with the owner's synth.
