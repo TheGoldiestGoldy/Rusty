@@ -310,7 +310,9 @@ struct Reply {
     report: Vec<PluginParamValue>,
 }
 
-fn transport(tempo: f64, beats: f64, bar: i32, playing: bool) -> PluginTransport {
+fn transport(tempo: f64, beat_in_bar: f64, bar: i32, playing: bool) -> PluginTransport {
+    let bar_start = 4.0 * f64::from(bar);
+    let beats = bar_start + beat_in_bar;
     PluginTransport {
         flags: u8::from(playing),
         time_signature_numerator: 4,
@@ -318,7 +320,7 @@ fn transport(tempo: f64, beats: f64, bar: i32, playing: bool) -> PluginTransport
         tempo,
         song_pos_beats: beats,
         song_pos_seconds: beats * 60.0 / tempo,
-        bar_start_beats: 4.0,
+        bar_start_beats: bar_start,
         loop_start_beats: 0.0,
         loop_end_beats: 0.0,
         loop_start_seconds: 0.0,

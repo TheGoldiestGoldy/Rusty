@@ -1341,7 +1341,7 @@ impl Lv2Instance {
         property(
             uris.beat,
             uris.float,
-            &((transport.song_pos_beats % 4.0) as f32).to_le_bytes(),
+            &((transport.song_pos_beats - transport.bar_start_beats).max(0.0) as f32).to_le_bytes(),
         );
         property(
             uris.speed,
