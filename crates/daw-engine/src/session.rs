@@ -60,14 +60,31 @@ impl SessionClock {
         self.0.position_at_frame(frame).0
     }
     fn next_grid(&self, frame: u64, step: i64) -> i64 {
-        // Include rounded frame ties even at fractional BPM or sub-frame tick lengths.
-        let index = (self.tick(frame as f64 + 0.5) / step as f64).ceil() as i64;
-        let candidate = index.saturating_mul(step);
-        if self.frame(candidate) <= frame {
-            candidate.saturating_add(step)
+        // A fractional inverse gives a fast estimate, but only the forward
+        // conversion can decide which side of a rounded sample a tick is on.
+        let last = i64::MAX / step;
+        let estimate = ((self.tick(frame as f64 + 0.5) / step as f64).ceil() as i64).clamp(0, last);
+        let is_future = |index| self.frame(index * step) > frame;
+        let (mut low, mut high) = if is_future(estimate) {
+            if estimate == 0 || !is_future(estimate - 1) {
+                return estimate * step;
+            }
+            (0, estimate - 1)
         } else {
-            candidate
+            if estimate < last && is_future(estimate + 1) {
+                return (estimate + 1) * step;
+            }
+            (estimate.saturating_add(1).min(last), last)
+        };
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if is_future(mid) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
         }
+        low * step
     }
 }
 
@@ -749,6 +766,17 @@ mod tests {
     use super::*;
     use daw_core::PPQ;
     use daw_core::{MusicalTime, Tempo};
+
+    #[test]
+    fn session_launch_uses_the_first_grid_line_that_rounds_to_a_future_frame() {
+        for (bpm, step, tick) in [(100.0, 120, 3720), (200.0, 240, 7440)] {
+            let map = TempoMap::new(Tempo::from_bpm(bpm).unwrap());
+            let clock = SessionClock::new(&map, 44_100).unwrap();
+            assert_eq!(clock.frame(tick), 102_533);
+            assert_eq!(clock.next_grid(102_532, step), tick);
+            assert_eq!(clock.next_grid(102_533, step), tick + step);
+        }
+    }
 
     #[test]
     fn session_grid_before_on_and_after_fractional_bpm_meter_and_tempo_boundaries() {

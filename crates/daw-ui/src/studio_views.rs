@@ -87,53 +87,55 @@ fn tempo_lane_ui(
                 data.remove::<TimeSignature>(signature_id);
             });
         }
-        background.context_menu(|ui| {
-            let Some(pos) = ui.ctx().data(|data| data.get_temp::<Pos2>(origin_id)) else {
-                return;
-            };
-            let raw = ((pos.x - left) * PPQ as f32 / zoom).round() as i64;
-            let (bar, _) = daw_core::meter::bar_and_offset_of_tick(meters.1, meters.0, raw);
-            let Ok(bar_index) = u32::try_from(bar) else {
-                return;
-            };
-            let (at, bpm) = point_at(pos);
-            if ui.button("Add tempo point").clicked() {
-                edit = Some(TempoLaneEdit::Point {
-                    original: None,
-                    at,
-                    bpm,
-                });
-                ui.close();
-            }
-            ui.menu_button(format!("Time signature at bar {}", bar + 1), |ui| {
-                let mut signature = ui
-                    .ctx()
-                    .data(|data| data.get_temp::<TimeSignature>(signature_id))
-                    .unwrap_or_else(|| daw_core::meter::meter_at(meters.1, meters.0, bar));
-                ui.add(
-                    egui::DragValue::new(&mut signature.numerator)
-                        .range(1..=32)
-                        .prefix("Beats  "),
-                );
-                egui::ComboBox::from_id_salt("meter_denominator")
-                    .selected_text(format!("1/{}", signature.denominator))
-                    .show_ui(ui, |ui| {
-                        for denominator in [1, 2, 4, 8, 16, 32] {
-                            ui.selectable_value(
-                                &mut signature.denominator,
-                                denominator,
-                                format!("1/{denominator}"),
-                            );
-                        }
+        egui::Popup::context_menu(&background)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let Some(pos) = ui.ctx().data(|data| data.get_temp::<Pos2>(origin_id)) else {
+                    return;
+                };
+                let raw = ((pos.x - left) * PPQ as f32 / zoom).round() as i64;
+                let (bar, _) = daw_core::meter::bar_and_offset_of_tick(meters.1, meters.0, raw);
+                let Ok(bar_index) = u32::try_from(bar) else {
+                    return;
+                };
+                let (at, bpm) = point_at(pos);
+                if ui.button("Add tempo point").clicked() {
+                    edit = Some(TempoLaneEdit::Point {
+                        original: None,
+                        at,
+                        bpm,
                     });
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(signature_id, signature));
-                if ui.button("Apply").clicked() {
-                    edit = Some(TempoLaneEdit::Meter(bar_index, signature));
                     ui.close();
                 }
+                ui.menu_button(format!("Time signature at bar {}", bar + 1), |ui| {
+                    let mut signature = ui
+                        .ctx()
+                        .data(|data| data.get_temp::<TimeSignature>(signature_id))
+                        .unwrap_or_else(|| daw_core::meter::meter_at(meters.1, meters.0, bar));
+                    ui.add(
+                        egui::DragValue::new(&mut signature.numerator)
+                            .range(1..=32)
+                            .prefix("Beats  "),
+                    );
+                    egui::ComboBox::from_id_salt("meter_denominator")
+                        .selected_text(format!("1/{}", signature.denominator))
+                        .show_ui(ui, |ui| {
+                            for denominator in [1, 2, 4, 8, 16, 32] {
+                                ui.selectable_value(
+                                    &mut signature.denominator,
+                                    denominator,
+                                    format!("1/{denominator}"),
+                                );
+                            }
+                        });
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(signature_id, signature));
+                    if ui.button("Apply").clicked() {
+                        edit = Some(TempoLaneEdit::Meter(bar_index, signature));
+                        ui.close();
+                    }
+                });
             });
-        });
     }
 
     let mut points = map.changes().peekable();
@@ -180,7 +182,9 @@ fn tempo_lane_ui(
         if !editable {
             continue;
         }
-        let value_popup = egui::Popup::menu(&response).id(id.with("value"));
+        let value_popup = egui::Popup::menu(&response)
+            .id(id.with("value"))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         if response.double_clicked() {
             egui::Popup::open_id(ui.ctx(), id.with("value"));
         }
@@ -636,11 +640,10 @@ impl Studio {
                         if eg_key(ui, "record_punch", Vec2::new(44.0, 19.0), "PUNCH", punch, EgKeyStyle::Toggle)
                             .help("PUNCH", "Record only between the red ruler handles. Drag the lower edge of the ruler to set the range.").clicked()
                         {
-                            let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(|| {
-                                let bar = self.bar_ticks().max(1);
-                                let start = self.tick_at_frame(self.playhead_frame).div_euclid(bar) * bar;
-                                ArrangementLoop { start: MusicalTime::from_ticks(start), end: MusicalTime::from_ticks(start + bar), enabled: true }
-                            }, |range| ArrangementLoop { enabled: !range.enabled, ..range });
+                            let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
+                                || self.playhead_bar_range(1),
+                                |range| ArrangementLoop { enabled: !range.enabled, ..range },
+                            );
                             self.project.punch_range = Some(range);
                             self.dirty = true;
                         }
@@ -2150,16 +2153,25 @@ impl Studio {
                             as f32 / PPQ as f32
                     }
                 };
-                let min_grid = if meter_changes.is_empty() { beat_grid } else { 0.25 };
+                let adjacent_beat = |beat: f32, direction: i64| {
+                    if meter_changes.is_empty() || !snap_now {
+                        return beat + direction as f32 * beat_grid.max(0.25);
+                    }
+                    let tick = (beat * PPQ as f32).round() as i64;
+                    let query = if direction < 0 { tick.saturating_sub(1).max(0) } else { tick };
+                    let (left, right) = timeline_grid_interval(initial_meter, meter_changes, grid_now, query);
+                    let adjacent = if direction < 0 { left } else { right };
+                    adjacent as f32 / PPQ as f32
+                };
                 let (next_loop, finished) = loop_bracket_ui(ui, &ruler_painter,
                     self.project.arrangement_loop, ruler_rect, lanes_left, self.zoom,
-                    min_grid, snap_beat, &mut self.loop_drag, false, !recording);
+                    snap_beat, adjacent_beat, &mut self.loop_drag, false, !recording);
                 loop_edit = next_loop;
                 loop_finished = finished;
                 let punch_ruler = ruler_rect.translate(Vec2::new(0.0, TIMELINE_TOP - LOOP_ZONE_H));
                 (punch_edit, _) = loop_bracket_ui(ui, &ruler_painter,
                     self.project.punch_range, punch_ruler, lanes_left, self.zoom,
-                    min_grid, snap_beat, &mut self.punch_drag, true, !recording);
+                    snap_beat, adjacent_beat, &mut self.punch_drag, true, !recording);
                 if show_tempo {
                     let lane = Rect::from_min_size(
                         Pos2::new(canvas.left(), ruler_y + TIMELINE_TOP),
@@ -2582,6 +2594,48 @@ mod track_lane_context_tests {
     }
 
     #[test]
+    fn transport_ranges_and_arrow_seeks_follow_the_active_meter() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.meter_changes = vec![(1, TimeSignature::new(7, 8).unwrap())];
+        studio.project.arrangement_loop = None;
+        studio.playhead_frame = studio.tick_to_frame(7200);
+        studio.toggle_arrangement_loop();
+        let range = studio.project.arrangement_loop.unwrap();
+        assert_eq!((range.start.ticks(), range.end.ticks()), (7200, 20640));
+        assert_eq!(studio.loop_label(), "03 → 07");
+        let punch = studio.playhead_bar_range(1);
+        assert_eq!((punch.start.ticks(), punch.end.ticks()), (7200, 10560));
+        assert_eq!(studio.playhead_step_tick(1, false), 10560);
+        assert_eq!(studio.playhead_step_tick(-1, false), 3840);
+        assert_eq!(studio.playhead_step_tick(1, true), 7680);
+    }
+
+    #[test]
+    fn short_loop_and_punch_drags_span_one_actual_bar_with_bar_snap() {
+        let plain = egui::Modifiers::NONE;
+        for (zone, punch) in [("arrangement_loop_zone", false), ("arrangement_punch_zone", true)] {
+            let ctx = eg_test_context();
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.zoom = 80.0;
+            studio.grid = ArrangeGrid::Bar;
+            studio.snap = true;
+            studio.project.meter_changes = vec![(1, TimeSignature::new(7, 8).unwrap())];
+            studio.project.arrangement_loop = None;
+            studio.project.punch_range = None;
+            for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], plain); }
+            let zone = ctx.read_response(egui::Id::new(zone)).unwrap().rect;
+            let start = Pos2::new(zone.left() + 4.0 * studio.zoom, zone.center().y);
+            let end = start + Vec2::new(12.0, 0.0);
+            arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(start), pointer_button(start, true, plain)], plain);
+            arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(end)], plain);
+            arrangement_frame(&ctx, &mut studio, vec![pointer_button(end, false, plain)], plain);
+            let range = if punch { studio.project.punch_range } else { studio.project.arrangement_loop }.unwrap();
+            assert_eq!(range.start.ticks(), 4 * PPQ);
+            assert_eq!(range.end.ticks(), 4 * PPQ + 7 * PPQ / 2);
+        }
+    }
+
+    #[test]
     fn tempo_lane_and_transport_share_the_opening_meter() {
         let mut studio = Studio::with_sample_rate(48_000);
         let seven_eight = TimeSignature::new(7, 8).unwrap();
@@ -2597,6 +2651,34 @@ mod track_lane_context_tests {
         assert!(studio.set_time_signature(7, 8));
         assert_eq!(studio.project.meter_changes, vec![(3, later_meter)]);
         assert_eq!(studio.opening_time_signature(), seven_eight);
+    }
+
+    #[test]
+    fn double_click_tempo_point_accepts_typed_bpm() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.zoom = 80.0;
+        let at = MusicalTime::from_ticks(PPQ);
+        studio.project.tempo_map.insert(at, Tempo::from_bpm(120.0).unwrap()).unwrap();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("show_arrangement_tempo"), true));
+        let plain = egui::Modifiers::NONE;
+        for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], plain); }
+        let point_id = egui::Id::new(("arrangement_tempo_point", at.ticks()));
+        let point = ctx.read_response(point_id).unwrap().rect.center();
+        for pressed in [true, false, true, false] {
+            arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(point), pointer_button(point, pressed, plain)], plain);
+        }
+        for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], plain); }
+        let editor = point_id.with("value");
+        let field = ctx.read_response(editor).unwrap().rect.center();
+        for pressed in [true, false] {
+            arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(field), pointer_button(field, pressed, plain)], plain);
+        }
+        assert!(egui::Popup::is_id_open(&ctx, editor));
+        arrangement_frame(&ctx, &mut studio, vec![egui::Event::Text("137.5".into())], plain);
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: plain };
+        arrangement_frame(&ctx, &mut studio, vec![enter], plain);
+        assert_eq!(studio.project.tempo_map.tempo_at(at).unwrap().bpm(), 137.5);
     }
 
     #[test]

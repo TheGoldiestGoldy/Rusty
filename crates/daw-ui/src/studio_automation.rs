@@ -370,8 +370,8 @@ fn loop_bracket_ui(
     ruler: Rect,
     lane_left: f32,
     zoom: f32,
-    beat_grid: f32,
     snap_beat: impl Fn(f32) -> f32,
+    adjacent_beat: impl Fn(f32, i64) -> f32,
     drag: &mut Option<LoopDrag>,
     punch: bool,
     editable: bool,
@@ -435,14 +435,13 @@ fn loop_bracket_ui(
         && let (Some(active), Some(pos)) = (*drag, pointer)
     {
         let at = snap_beat(to_beat(pos.x));
-        let min_len = beat_grid.max(0.25);
         let enabled = current.is_none_or(|r| r.enabled) || matches!(active.kind, LoopDragKind::Create { .. });
         let (start, end) = match (active.kind, current) {
             (LoopDragKind::Create { anchor }, _) => {
-                if at >= anchor { (anchor, at.max(anchor + min_len)) } else { (at, anchor) }
+                if at >= anchor { (anchor, at.max(adjacent_beat(anchor, 1))) } else { (at, anchor) }
             }
-            (LoopDragKind::Start, Some(r)) => (at.min(beats(r.end) - min_len), beats(r.end)),
-            (LoopDragKind::End, Some(r)) => (beats(r.start), at.max(beats(r.start) + min_len)),
+            (LoopDragKind::Start, Some(r)) => (at.min(adjacent_beat(beats(r.end), -1)), beats(r.end)),
+            (LoopDragKind::End, Some(r)) => (beats(r.start), at.max(adjacent_beat(beats(r.start), 1))),
             (LoopDragKind::Move { grab }, Some(r)) => {
                 let len = beats(r.end) - beats(r.start);
                 let start = snap_beat(to_beat(pos.x) - grab).max(0.0);
@@ -1041,20 +1040,24 @@ impl Studio {
         }
     }
 
+    fn playhead_bar_range(&self, bars: u64) -> ArrangementLoop {
+        let changes = &self.project.meter_changes;
+        let initial_meter = self.project.time_signature;
+        let tick = self.tick_at_frame(self.playhead_frame);
+        let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial_meter, tick);
+        ArrangementLoop {
+            start: MusicalTime::from_ticks(tick - offset),
+            end: MusicalTime::from_ticks(daw_core::meter::bar_start_tick(changes, initial_meter, bar + bars)),
+            enabled: true,
+        }
+    }
+
     /// Transport LOOP key: switch the bracket on or off, creating a
     /// four-bar loop at the playhead's bar when there is none yet.
     fn toggle_arrangement_loop(&mut self) {
         let range = match self.project.arrangement_loop.filter(|r| r.is_valid()) {
             Some(range) => ArrangementLoop { enabled: !range.enabled, ..range },
-            None => {
-                let bar = self.bar_ticks().max(1);
-                let start = self.tick_at_frame(self.playhead_frame).div_euclid(bar) * bar;
-                ArrangementLoop {
-                    start: MusicalTime::from_ticks(start),
-                    end: MusicalTime::from_ticks(start + 4 * bar),
-                    enabled: true,
-                }
-            }
+            None => self.playhead_bar_range(4),
         };
         self.set_arrangement_loop(Some(range), true);
         self.status = if range.enabled {
@@ -1066,15 +1069,18 @@ impl Studio {
 
     /// "02 → 10" style bar label for the loop key and toolbar.
     fn loop_label(&self) -> String {
-        let bar = self.bar_ticks().max(1) as f64;
+        let changes = &self.project.meter_changes;
+        let initial_meter = self.project.time_signature;
         match self.project.arrangement_loop.filter(|r| r.is_valid()) {
             Some(range) => {
                 let fmt = |t: MusicalTime| {
-                    let bars = t.ticks() as f64 / bar;
-                    if (bars - bars.round()).abs() < 1e-6 {
-                        format!("{:02}", bars.round() as i64 + 1)
+                    let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial_meter, t.ticks());
+                    if offset == 0 {
+                        format!("{:02}", bar + 1)
                     } else {
-                        format!("{:.2}", bars + 1.0)
+                        let meter = daw_core::meter::meter_at(changes, initial_meter, bar);
+                        let fraction = offset as f64 / daw_core::meter::bar_ticks(meter) as f64;
+                        format!("{:.2}", bar as f64 + fraction + 1.0)
                     }
                 };
                 format!("{} → {}", fmt(range.start), fmt(range.end))

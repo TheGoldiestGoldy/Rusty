@@ -527,6 +527,33 @@ impl Studio {
         generated.saturating_sub(delay_us.saturating_mul(u64::from(rate)) / 1_000_000)
     }
 
+    fn playhead_step_tick(&self, direction: i64, by_beat: bool) -> i64 {
+        let current = self.tick_at_frame(self.playhead_frame);
+        let changes = &self.project.meter_changes;
+        if changes.is_empty() {
+            let bar = self.bar_ticks();
+            let step = if by_beat { (bar / 4).max(1) } else { bar };
+            return current.saturating_add(direction * step).max(0);
+        }
+        let initial_meter = self.project.time_signature;
+        let query = if direction < 0 {
+            current.saturating_sub(1).max(0)
+        } else {
+            current
+        };
+        let (left, right) = if by_beat {
+            let (bar, offset) =
+                daw_core::meter::bar_and_offset_of_tick(changes, initial_meter, query);
+            let meter = daw_core::meter::meter_at(changes, initial_meter, bar);
+            let step = 4 * PPQ / i64::from(meter.denominator.max(1));
+            let left = query - offset % step;
+            (left, left.saturating_add(step))
+        } else {
+            timeline_grid_interval(initial_meter, changes, ArrangeGrid::Bar, query)
+        };
+        if direction < 0 { left } else { right }
+    }
+
     fn seek_to_frame(&mut self, frame: u64) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.error = Some(
@@ -3609,15 +3636,8 @@ impl eframe::App for Studio {
                     false
                 };
                 if (key_left || key_right) && !moved_clip {
-                    let beat_ticks = (self.bar_ticks() / 4).max(1);
-                    let step = if shift { beat_ticks } else { self.bar_ticks() };
-                    let current = self.tick_at_frame(self.playhead_frame);
-                    let target = if key_left {
-                        current - step
-                    } else {
-                        current + step
-                    };
-                    let frame = self.tick_to_frame(target.max(0));
+                    let target = self.playhead_step_tick(if key_left { -1 } else { 1 }, shift);
+                    let frame = self.tick_to_frame(target);
                     self.seek_to_frame(frame);
                 }
             }
