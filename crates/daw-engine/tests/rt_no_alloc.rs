@@ -856,6 +856,8 @@ fn reversed_and_pitched_clip_lanes_render_without_allocation() {
             fade_in_frames: 16,
             fade_out_frames: 16,
             play: *play,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         })
         .collect();
     let mut builder = GraphBuilder::new(48_000);
@@ -871,6 +873,46 @@ fn reversed_and_pitched_clip_lanes_render_without_allocation() {
             command: EngineCommand::Seek { project_frame: 200 },
         })
         .unwrap();
+    let mut output = [0.0_f32; 1024];
+    let mut heard = false;
+    for _ in 0..16 {
+        assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+        heard |= output.iter().any(|sample| *sample != 0.0);
+    }
+    assert!(heard);
+}
+
+#[test]
+fn overlap_crossfade_lanes_render_without_allocation() {
+    let frames: std::sync::Arc<[StereoFrame]> = (0..4096)
+        .map(|i| StereoFrame {
+            left: (i as f32 * 0.01).sin(),
+            right: (i as f32 * 0.013).cos(),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let clip = |start: u64, crossfade: u64| LaneClip {
+        frames: std::sync::Arc::clone(&frames),
+        start_frame: start,
+        end_frame: start + 3_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        crossfade_frames: crossfade,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+        play: daw_engine::ClipPlayback::NORMAL,
+    };
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::clip_lane(vec![clip(0, 0), clip(1_000, u64::MAX), clip(2_000, 500)]),
+        ))
+        .add_node(NodeSpec::master(2))
+        .route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
     let mut output = [0.0_f32; 1024];
     let mut heard = false;
     for _ in 0..16 {
@@ -899,6 +941,7 @@ fn reversed_session_loop_renders_without_allocation() {
         }),
         scale_override: None,
         groove: None,
+        color: None,
     };
     let looped = Source::LoopedSamples {
         frames: (0..40_000)
@@ -955,6 +998,8 @@ fn clip_lane_renders_seeks_and_loops_without_allocation() {
             fade_in_frames: 8,
             fade_out_frames: 8,
             play: daw_engine::ClipPlayback::NORMAL,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         })
         .collect();
     let mut builder = GraphBuilder::new(48_000);
@@ -1463,6 +1508,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
                 }],
                 ..Default::default()
             }),
+            color: None,
         };
         let voice = SessionVoice::new(&clip);
         meters.push(voice.meter());
@@ -1551,6 +1597,7 @@ fn one_hundred_twenty_eight_session_lanes_launch_every_sixteenth_for_ten_seconds
             velocity: 90,
             muted: false,
         }])),
+        color: None,
     };
     let mut builder = GraphBuilder::new(rate);
     let mut meters = Vec::new();
@@ -1621,9 +1668,12 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             reversed: false,
             pitch_semitones: 0.0,
             fine_cents: 0.0,
+            crossfade_in_ms: None,
+            crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
         }),
         scale_override: None,
         groove: None,
+        color: None,
     };
     let looped = Source::LoopedSamples {
         frames: vec![
@@ -2043,6 +2093,7 @@ fn swung_session_midi_loops_without_allocating() {
         kind: ClipKind::Midi(MidiClip::new(notes)),
         scale_override: None,
         groove: None,
+        color: None,
     };
     // Swung times are computed here, before the render thread runs.
     let plan = GroovePlan::swing(62.0, GrooveGrid::Sixteenth);
@@ -2101,6 +2152,7 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
         kind: ClipKind::Midi(midi),
         scale_override: None,
         groove: None,
+        color: None,
     };
     let tone: Arc<[StereoFrame]> = (0..48_000)
         .map(|i| {
@@ -2278,6 +2330,8 @@ fn streamed_arrangement_lane_seek_loop_replacement_and_retirement_do_not_allocat
             fade_in_frames: 0,
             fade_out_frames: 0,
             play: ClipPlayback::new(true, 1.25),
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         };
         let voice = StreamedLaneClip::new(placement, asset, &transport, 0, Some(start)).unwrap();
         let source = Source::prepared_clip_lane(vec![LaneClipSource::Streamed(Box::new(voice))]);
@@ -2397,6 +2451,7 @@ fn streamed_session_launch_switch_stop_relaunch_and_graph_swap_do_not_allocate()
                     kind: ClipKind::Audio(AudioClip::new(path.clone())),
                     scale_override: None,
                     groove: None,
+                    color: None,
                 };
                 SessionVoice::new(&clip)
                     .with_streamed_audio(
@@ -2410,6 +2465,8 @@ fn streamed_session_launch_switch_stop_relaunch_and_graph_swap_do_not_allocate()
                             fade_in_frames: 32,
                             fade_out_frames: 32,
                             play: ClipPlayback::new(id == 2, 1.0),
+                            crossfade_frames: 0,
+                            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
                         },
                     )
                     .unwrap()
@@ -2774,6 +2831,8 @@ fn loop_wrap_crossfade_on_clip_lanes_does_not_allocate() {
             fade_in_frames: 32,
             fade_out_frames: 32,
             play: daw_engine::ClipPlayback::NORMAL,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         })
         .collect();
     let mut builder = GraphBuilder::new(48_000);
