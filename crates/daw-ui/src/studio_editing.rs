@@ -640,6 +640,306 @@ fn wheel_zoom_request(ui: &egui::Ui, target: ZoomTarget, area: Rect) -> Option<Z
     })
 }
 
+/// Plan a split at `at` using the project tempo map, without borrowing the
+/// map while the project is mutated.
+fn plan_split_at(project: &Project, begin: i64, end: i64, at: i64, rate: u32) -> SplitPlan {
+    let frame = |tick: i64| {
+        project
+            .tempo_map
+            .sample_frame_at(MusicalTime::from_ticks(tick.max(0)), rate)
+            .unwrap_or(0)
+    };
+    let commit = at.clamp(begin, end);
+    SplitPlan {
+        left_ticks: commit - begin,
+        source_advance_frames: frame(commit).saturating_sub(frame(begin)),
+        right_frames: frame(end).saturating_sub(frame(commit)),
+    }
+}
+
+/// Split one arrangement clip at an exact tick. Returns the new right clip id.
+fn split_clip_at(
+    project: &mut Project,
+    track_id: u64,
+    clip_id: u64,
+    at: i64,
+    rate: u32,
+    next_id: &mut u64,
+) -> Option<u64> {
+    let (begin, end) = project
+        .tracks
+        .iter()
+        .find(|track| track.id == track_id)?
+        .clips
+        .iter()
+        .find(|clip| clip.id == clip_id)
+        .map(|clip| {
+            let begin = clip.start.ticks();
+            (begin, begin.saturating_add(clip.duration.ticks()))
+        })?;
+    if at <= begin || at >= end {
+        return None;
+    }
+    let plan = plan_split_at(project, begin, end, at, rate);
+    let new_id = *next_id;
+    *next_id = new_id.checked_add(1)?;
+    split_clip_in_project(project, track_id, clip_id, new_id, begin, end, plan)
+        .then_some(new_id)
+}
+
+/// Move one range of a project forward for Insert silence.
+fn shift_range_for_insert(range: &mut daw_core::ArrangementLoop, at: i64, length: i64) {
+    let start = range.start.ticks();
+    let end = range.end.ticks();
+    if start >= at {
+        range.start = MusicalTime::from_ticks(start.saturating_add(length));
+        range.end = MusicalTime::from_ticks(end.saturating_add(length));
+    } else if end > at {
+        range.end = MusicalTime::from_ticks(end.saturating_add(length));
+    }
+}
+
+fn shift_range_for_delete(range: &mut daw_core::ArrangementLoop, start: i64, end: i64) {
+    let length = end.saturating_sub(start);
+    let (lo, hi) = (range.start.ticks(), range.end.ticks());
+    if hi <= start {
+        return;
+    }
+    if lo >= end {
+        range.start = MusicalTime::from_ticks(lo.saturating_sub(length));
+        range.end = MusicalTime::from_ticks(hi.saturating_sub(length));
+        return;
+    }
+    let new_lo = lo.min(start);
+    let new_hi = if hi >= end { hi - length } else { start };
+    range.start = MusicalTime::from_ticks(new_lo);
+    range.end = MusicalTime::from_ticks(new_hi.max(new_lo));
+}
+
+fn shift_automation_for_insert(lanes: &mut [daw_core::AutomationLane], at: i64, length: i64) {
+    for lane in lanes {
+        for point in &mut lane.points {
+            if point.time.ticks() >= at {
+                point.time = MusicalTime::from_ticks(point.time.ticks().saturating_add(length));
+            }
+        }
+    }
+}
+
+fn shift_automation_for_delete(lanes: &mut Vec<daw_core::AutomationLane>, start: i64, end: i64) {
+    let length = end.saturating_sub(start);
+    for lane in lanes {
+        lane.points
+            .retain(|point| point.time.ticks() < start || point.time.ticks() >= end);
+        for point in &mut lane.points {
+            if point.time.ticks() >= end {
+                point.time = MusicalTime::from_ticks(point.time.ticks().saturating_sub(length));
+            }
+        }
+    }
+}
+
+impl Studio {
+    /// Insert the selected ruler range as silence: one validated transaction
+    /// across clips, automation, tempo, markers and the loop/punch brackets.
+    fn insert_time_selection(&mut self) -> bool {
+        let Some((at, end)) = self.time_selection.filter(|(start, end)| end > start) else {
+            self.error = Some("Shift-drag a range on the ruler to insert silence".into());
+            return false;
+        };
+        let length = end - at;
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.error = Some("Finish recording before editing time".into());
+            return false;
+        }
+        if at < 0 || length <= 0 {
+            self.error = Some("The selected range is invalid".into());
+            return false;
+        }
+        let frozen = self.project.tracks.iter().find(|track| track.frozen.is_some());
+        if let Some(track) = frozen {
+            self.error = Some(format!(
+                "Unfreeze '{}' before inserting time", track.name));
+            return false;
+        }
+        if at.checked_add(length).is_none() {
+            self.error = Some("The selected range is too long".into());
+            return false;
+        }
+        let rate = self.sample_rate;
+        if self.project.tempo_map.shift_for_insert(at, length).is_err() {
+            self.error = Some("The tempo map could not be shifted".into());
+            return false;
+        }
+        self.project.shift_markers_for_insert(at, length);
+        if let Some(range) = self.project.arrangement_loop.as_mut() {
+            shift_range_for_insert(range, at, length);
+        }
+        if let Some(range) = self.project.punch_range.as_mut() {
+            shift_range_for_insert(range, at, length);
+        }
+        shift_automation_for_insert(&mut self.project.master.automation, at, length);
+        for index in 0..self.project.tracks.len() {
+            let track_id = self.project.tracks[index].id;
+            shift_automation_for_insert(&mut self.project.tracks[index].automation, at, length);
+            let shift_ids: Vec<u64> = self.project.tracks[index]
+                .clips
+                .iter()
+                .filter(|clip| clip.start.ticks() >= at)
+                .map(|clip| clip.id)
+                .collect();
+            let crossing: Vec<u64> = self.project.tracks[index]
+                .clips
+                .iter()
+                .filter(|clip| {
+                    let start = clip.start.ticks();
+                    start < at && start.saturating_add(clip.duration.ticks()) > at
+                })
+                .map(|clip| clip.id)
+                .collect();
+            for clip_id in crossing {
+                if let Some(right) = split_clip_at(
+                    &mut self.project, track_id, clip_id, at, rate, &mut self.next_id)
+                    && let Some(clip) = self.project.tracks[index]
+                        .clips
+                        .iter_mut()
+                        .find(|clip| clip.id == right)
+                {
+                    clip.start = MusicalTime::from_ticks(at.saturating_add(length));
+                }
+            }
+            for clip in &mut self.project.tracks[index].clips {
+                if shift_ids.contains(&clip.id) {
+                    clip.start = MusicalTime::from_ticks(
+                        clip.start.ticks().saturating_add(length));
+                }
+            }
+        }
+        self.time_selection = None;
+        self.dirty = true;
+        self.status = "Inserted silence; later clips, automation, tempo and markers moved".into();
+        self.restart_for_edit();
+        true
+    }
+
+    /// Remove the selected ruler range from every timeline object. Clips that
+    /// cross a boundary are split and joined with their source unchanged.
+    fn delete_time_selection(&mut self) -> bool {
+        let Some((start, end)) = self.time_selection.filter(|(start, end)| end > start) else {
+            self.error = Some("Shift-drag a range on the ruler to delete time".into());
+            return false;
+        };
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.error = Some("Finish recording before editing time".into());
+            return false;
+        }
+        if start < 0 || end <= start {
+            self.error = Some("The selected range is invalid".into());
+            return false;
+        }
+        let frozen = self.project.tracks.iter().find(|track| track.frozen.is_some());
+        if let Some(track) = frozen {
+            self.error = Some(format!(
+                "Unfreeze '{}' before deleting time", track.name));
+            return false;
+        }
+        let length = end - start;
+        let rate = self.sample_rate;
+        if self.project.tempo_map.shift_for_delete(start, end).is_err() {
+            self.error = Some("The tempo map could not be shifted".into());
+            return false;
+        }
+        self.project.shift_markers_for_delete(start, end);
+        if let Some(range) = self.project.arrangement_loop.as_mut() {
+            shift_range_for_delete(range, start, end);
+        }
+        if let Some(range) = self.project.punch_range.as_mut() {
+            shift_range_for_delete(range, start, end);
+        }
+        shift_automation_for_delete(&mut self.project.master.automation, start, end);
+        for index in 0..self.project.tracks.len() {
+            let track_id = self.project.tracks[index].id;
+            shift_automation_for_delete(&mut self.project.tracks[index].automation, start, end);
+            let shift_ids: Vec<u64> = self.project.tracks[index]
+                .clips
+                .iter()
+                .filter(|clip| clip.start.ticks() >= end)
+                .map(|clip| clip.id)
+                .collect();
+            let affected: Vec<(u64, i64, i64)> = self.project.tracks[index]
+                .clips
+                .iter()
+                .map(|clip| {
+                    let begin = clip.start.ticks();
+                    (clip.id, begin, begin.saturating_add(clip.duration.ticks()))
+                })
+                .collect();
+            for (clip_id, begin, finish) in affected {
+                if finish <= start || begin >= end {
+                    continue;
+                }
+                if begin >= start && begin < end && finish > end {
+                    // The cut removes the clip's head: keep the tail at `start`.
+                    if let Some(right) = split_clip_at(
+                        &mut self.project, track_id, clip_id, end, rate, &mut self.next_id)
+                    {
+                        self.project.tracks[index].clips.retain(|clip| clip.id != clip_id);
+                        if let Some(clip) = self.project.tracks[index]
+                            .clips
+                            .iter_mut()
+                            .find(|clip| clip.id == right)
+                        {
+                            clip.id = clip_id;
+                            clip.start = MusicalTime::from_ticks(start);
+                        }
+                    }
+                } else if begin < start && finish > end {
+                    // The cut spans the middle: keep [begin,start] and [end,finish].
+                    if let Some(middle) = split_clip_at(
+                        &mut self.project, track_id, clip_id, start, rate, &mut self.next_id)
+                    {
+                        let tail = split_clip_at(
+                            &mut self.project, track_id, middle, end, rate, &mut self.next_id);
+                        if let Some(tail) = tail {
+                            self.project.tracks[index].clips.retain(|clip| clip.id != middle);
+                            if let Some(clip) = self.project.tracks[index]
+                                .clips
+                                .iter_mut()
+                                .find(|clip| clip.id == tail)
+                            {
+                                clip.start = MusicalTime::from_ticks(start);
+                            }
+                        }
+                    }
+                } else if begin < start {
+                    // Only the tail falls in the cut.
+                    if let Some(clip) = self.project.tracks[index]
+                        .clips
+                        .iter_mut()
+                        .find(|clip| clip.id == clip_id)
+                    {
+                        clip.duration = MusicalTime::from_ticks((start - begin).max(1));
+                    }
+                } else {
+                    // The whole clip sits inside the cut.
+                    self.project.tracks[index].clips.retain(|clip| clip.id != clip_id);
+                }
+            }
+            for clip in &mut self.project.tracks[index].clips {
+                if shift_ids.contains(&clip.id) {
+                    clip.start = MusicalTime::from_ticks(
+                        clip.start.ticks().saturating_sub(length));
+                }
+            }
+        }
+        self.time_selection = None;
+        self.dirty = true;
+        self.status = "Deleted time; later clips, automation, tempo and markers moved".into();
+        self.restart_for_edit();
+        true
+    }
+}
+
 #[cfg(test)]
 mod editing_tests {
     use super::*;
@@ -1171,5 +1471,118 @@ mod multi_arm_tests {
         toggle_track_arm(&mut tracks, 4);
         assert!(!tracks[2].armed && tracks[3].armed, "one live MIDI target");
         assert!(tracks[0].armed && tracks[1].armed);
+    }
+}
+
+#[cfg(test)]
+mod time_edit_tests {
+    use super::*;
+
+    fn demo_studio() -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.playhead_frame = 0;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio
+    }
+
+    fn clip_start(studio: &Studio, track: usize, id: u64) -> i64 {
+        studio.project.tracks[track]
+            .clips
+            .iter()
+            .find(|clip| clip.id == id)
+            .map(|clip| clip.start.ticks())
+            .unwrap_or(-1)
+    }
+
+    #[test]
+    fn insert_silence_splits_crossing_clips_and_shifts_later_objects() {
+        let mut studio = demo_studio();
+        let marker = daw_core::Marker {
+            id: 900,
+            at: MusicalTime::from_ticks(3 * PPQ),
+            name: "Verse".into(),
+            color: daw_core::TimelineColor::Ember,
+        };
+        studio.project.markers.push(marker);
+        studio.project.tempo_map
+            .insert(MusicalTime::from_ticks(3 * PPQ), Tempo::from_bpm(90.0).unwrap())
+            .unwrap();
+        studio.project.tracks[0]
+            .automation
+            .push(daw_core::AutomationLane::new(daw_core::AutomationTarget::Volume));
+        studio.project.tracks[0].automation[0].set_point(
+            MusicalTime::from_ticks(5 * PPQ), 0.5);
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let before = studio.project.clone();
+        studio.time_selection = Some((2 * PPQ, 4 * PPQ));
+        assert!(studio.insert_time_selection());
+        // The demo clip 0..8 splits at 2; its right part starts at 4.
+        let clips = &studio.project.tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        let left = clips.iter().find(|clip| clip.id == 2).unwrap();
+        assert_eq!(left.start.ticks(), 0);
+        assert_eq!(left.duration.ticks(), 2 * PPQ);
+        let right = clips.iter().find(|clip| clip.id != 2).unwrap();
+        assert_eq!(right.start.ticks(), 4 * PPQ);
+        assert_eq!(right.duration.ticks(), 6 * PPQ);
+        // Objects after the insertion point moved by the inserted length.
+        assert_eq!(studio.project.markers[0].at.ticks(), 5 * PPQ);
+        assert_eq!(studio.project.tempo_map
+            .changes().find(|(at, _)| at.ticks() == 5 * PPQ).is_some(), true);
+        assert_eq!(studio.project.tracks[0].automation[0].points[0].time.ticks(), 7 * PPQ);
+        // Every track with arrangement clips split at the same transaction.
+        for track in studio.project.tracks.iter().filter(|track| !track.clips.is_empty()) {
+            assert_eq!(track.clips.len(), 2, "{} also split", track.name);
+            assert!(track.clips.iter().all(|clip| clip.start.ticks() == 0
+                || clip.start.ticks() == 4 * PPQ));
+        }
+        // The pre-range clip is untouched.
+        assert_eq!(clip_start(&studio, 0, 2), 0);
+        // One undo restores the whole transaction.
+        let after = studio.editor_selection();
+        studio.history.observe(&mut studio.project, after, false);
+        studio.history_step(false);
+        assert_eq!(studio.project, before);
+    }
+
+    #[test]
+    fn delete_time_splits_clips_and_removes_the_cut_material() {
+        let mut studio = demo_studio();
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let before = studio.project.clone();
+        studio.time_selection = Some((2 * PPQ, 4 * PPQ));
+        assert!(studio.delete_time_selection());
+        let clips = &studio.project.tracks[0].clips;
+        assert_eq!(clips.len(), 2, "cut through one clip leaves two parts: {clips:?}");
+        let left = clips.iter().find(|clip| clip.id == 2).unwrap();
+        assert_eq!((left.start.ticks(), left.duration.ticks()), (0, 2 * PPQ));
+        let tail = clips.iter().find(|clip| clip.id != 2).unwrap();
+        assert_eq!((tail.start.ticks(), tail.duration.ticks()), (2 * PPQ, 4 * PPQ));
+        let ClipKind::Midi(midi) = &tail.kind else { panic!("demo is MIDI") };
+        // Notes from 4..8 quarters were rebased to the tail; 2 and 3 are gone.
+        let starts: Vec<_> = midi.notes.iter().map(|note| note.start.ticks()).collect();
+        assert_eq!(starts, vec![0, PPQ, 2 * PPQ, 3 * PPQ]);
+        let after = studio.editor_selection();
+        studio.history.observe(&mut studio.project, after, false);
+        studio.history_step(false);
+        assert_eq!(studio.project, before);
+    }
+
+    #[test]
+    fn time_edits_reject_a_frozen_track_without_mutating_anything() {
+        let mut studio = demo_studio();
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: "frozen.wav".into(),
+            frames: 1,
+        });
+        let before = studio.project.clone();
+        studio.time_selection = Some((2 * PPQ, 4 * PPQ));
+        assert!(!studio.insert_time_selection());
+        assert!(!studio.delete_time_selection());
+        assert_eq!(studio.project, before);
+        assert!(studio.error.as_deref().unwrap_or("").contains("Unfreeze"));
     }
 }

@@ -883,6 +883,46 @@ fn reversed_and_pitched_clip_lanes_render_without_allocation() {
 }
 
 #[test]
+fn overlap_crossfade_lanes_render_without_allocation() {
+    let frames: std::sync::Arc<[StereoFrame]> = (0..4096)
+        .map(|i| StereoFrame {
+            left: (i as f32 * 0.01).sin(),
+            right: (i as f32 * 0.013).cos(),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let clip = |start: u64, crossfade: u64| LaneClip {
+        frames: std::sync::Arc::clone(&frames),
+        start_frame: start,
+        end_frame: start + 3_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        crossfade_frames: crossfade,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+        play: daw_engine::ClipPlayback::NORMAL,
+    };
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::clip_lane(vec![clip(0, 0), clip(1_000, u64::MAX), clip(2_000, 500)]),
+        ))
+        .add_node(NodeSpec::master(2))
+        .route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 1024];
+    let mut heard = false;
+    for _ in 0..16 {
+        assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+        heard |= output.iter().any(|sample| *sample != 0.0);
+    }
+    assert!(heard);
+}
+
+#[test]
 fn reversed_session_loop_renders_without_allocation() {
     use daw_core::{Clip, ClipKind, MusicalTime, PPQ, Tempo, TempoMap};
     use daw_engine::session::{SessionClock, SessionLane, SessionVoice};

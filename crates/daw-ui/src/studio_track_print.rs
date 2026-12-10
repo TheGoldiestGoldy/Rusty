@@ -7,6 +7,8 @@ enum TrackPrint {
     Bounce,
     BounceSelection,
     Freeze,
+    /// Render the selected clips' lane (no track effects) into one clip.
+    Consolidate,
 }
 
 struct TrackPrintJob {
@@ -16,6 +18,8 @@ struct TrackPrintJob {
     wav: PathBuf,
     track: u64,
     purpose: TrackPrint,
+    /// Source clips replaced when `purpose` is Consolidate.
+    selection: Vec<u64>,
     start_tick: i64,
     end_tick: i64,
     rate: u32,
@@ -132,15 +136,15 @@ fn make_track_print_project(project: &Project, id: u64) -> Result<Project, Strin
 fn open_track_print_wav(
     directory: &Path,
     name: &str,
-    freeze: bool,
+    purpose: TrackPrint,
 ) -> Result<(PathBuf, fs::File), String> {
     let safe_name = export_media_name(name, 224);
     fs::create_dir_all(directory)
         .map_err(|error| format!("Create project media folder: {error}"))?;
-    let stem = if freeze {
-        format!(".{safe_name} freeze")
-    } else {
-        format!("{safe_name} bounce")
+    let stem = match purpose {
+        TrackPrint::Freeze => format!(".{safe_name} freeze"),
+        TrackPrint::Consolidate => format!("{safe_name} consolidated"),
+        TrackPrint::Bounce | TrackPrint::BounceSelection => format!("{safe_name} bounce"),
     };
     for index in 1.. {
         let path = directory.join(format!("{stem} {index}.wav"));
@@ -219,9 +223,27 @@ impl Studio {
             {
                 return Err("Freeze this audio plug-in chain at unity gain and centre pan with fader automation disabled".into());
             }
-        } else if self.project.tracks.len() >= MAX_TRACKS || self.clip_count() >= MAX_CLIPS {
+        } else if purpose != TrackPrint::Consolidate
+            && (self.project.tracks.len() >= MAX_TRACKS || self.clip_count() >= MAX_CLIPS)
+        {
             return Err("Free an Arrangement track and clip slot before bouncing".into());
         }
+        let selection: Vec<u64> = if purpose == TrackPrint::Consolidate {
+            if source.kind != TrackKind::Audio {
+                return Err("Consolidate renders audio clips into one audio clip".into());
+            }
+            let ids: Vec<u64> = self
+                .selected_arrangement_clips()
+                .filter(|(track, _)| track.id == id)
+                .map(|(_, clip)| clip.id)
+                .collect();
+            if ids.is_empty() {
+                return Err("Select the audio clips to consolidate".into());
+            }
+            ids
+        } else {
+            Vec::new()
+        };
         self.error = None;
         self.capture_live_plugin_states(None);
         if let Some(error) = self.error.take() {
@@ -229,6 +251,17 @@ impl Studio {
         }
 
         let mut render = make_track_print_project(&self.project, id)?;
+        if purpose == TrackPrint::Consolidate {
+            let track = render.tracks.iter_mut().find(|track| track.id == id).unwrap();
+            track.clips.retain(|clip| selection.contains(&clip.id));
+            // The lane only: keep clip gain/fades, drop the channel chain.
+            track.effects.clear();
+            track.live_inserts.clear();
+            track.device_chain = None;
+            track.instrument = None;
+            track.automation.clear();
+            track.frozen = None;
+        }
         let name = render
             .tracks
             .iter()
@@ -263,7 +296,7 @@ impl Studio {
         } else if bounds.is_none() {
             return Err("This track has no Arrangement clips".into());
         }
-        if purpose == TrackPrint::Bounce && first > 0 {
+        if (purpose == TrackPrint::Bounce || purpose == TrackPrint::Consolidate) && first > 0 {
             let nominal_start = self.tick_to_frame(first);
             let earliest = render.tracks.iter().flat_map(|track| &track.clips).try_fold(
                 nominal_start,
@@ -280,7 +313,7 @@ impl Studio {
         }
         let (start_tick, end_tick) = match purpose {
             TrackPrint::Freeze => (0, last),
-            TrackPrint::Bounce => (first, last),
+            TrackPrint::Bounce | TrackPrint::Consolidate => (first, last),
             TrackPrint::BounceSelection => self
                 .arrangement_export_selection()
                 .or_else(|| {
@@ -305,7 +338,7 @@ impl Studio {
         let start = self.tick_to_frame(start_tick);
         let content_end = self.tick_to_frame(end_tick);
         let nominal = content_end.saturating_sub(start);
-        let tail = if purpose == TrackPrint::BounceSelection {
+        let tail = if matches!(purpose, TrackPrint::BounceSelection | TrackPrint::Consolidate) {
             0
         } else if render.tracks.iter().any(|track| {
             track.frozen.is_none()
@@ -327,7 +360,7 @@ impl Studio {
             .unwrap_or_else(|| Path::new("."))
             .join("media");
         let (wav, file) =
-            match open_track_print_wav(&directory, &name, purpose == TrackPrint::Freeze) {
+            match open_track_print_wav(&directory, &name, purpose) {
                 Ok(output) => output,
                 Err(error) => {
                     discard_plugin_export(compiled);
@@ -401,6 +434,7 @@ impl Studio {
             wav,
             track: id,
             purpose,
+            selection,
             start_tick,
             end_tick,
             rate,
@@ -493,6 +527,17 @@ impl Studio {
                 frames: span.frames,
             });
             self.status = format!("Frozen {}", source.name);
+        } else if job.purpose == TrackPrint::Consolidate {
+            let clip_id = self.next_id;
+            self.next_id = clip_id.checked_add(1).ok_or("No clip IDs remain")?;
+            source.clips.retain(|clip| !job.selection.contains(&clip.id));
+            let clip = printed_clip(clip_id, job.wav.clone(), start_tick, end_tick);
+            source.clips.push(clip);
+            source.clips.sort_by_key(|clip| clip.start.ticks());
+            self.selected_track = Some(job.track);
+            self.selected_clip = Some(clip_id);
+            self.arrangement_selection = vec![clip_id];
+            self.status = "Consolidated the selected clips into one audio clip".into();
         } else {
             let id = self.next_id;
             let clip_id = id.checked_add(1).ok_or("No track and clip IDs remain")?;
@@ -733,6 +778,49 @@ mod track_print_tests {
         studio.history_step(false);
         assert!(studio.project.tracks.iter().find(|track| track.id == 3).unwrap().solo);
         assert_eq!(capture(&mut studio), reference);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn audio_consolidate_replaces_the_selection_with_one_exact_length_clip() {
+        let directory = std::env::temp_dir().join(format!(
+            "rusty-consolidate-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let wav = directory.join("tone.wav");
+        write_export_wav(
+            &wav, 48_000, None, DitherMode::Truncation,
+            std::iter::once(Ok(vec![0.25; 96_000])),
+        ).unwrap();
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("Consolidate", Tempo::default());
+        studio.project_path = Some(directory.join("Song.rusty"));
+        studio.next_id = 100;
+        studio.decode_cached(&wav).unwrap();
+        let mut track = Track::new(1, "Guitar", TrackKind::Audio);
+        let mut first = printed_clip(4, wav.clone(), 0, PPQ);
+        let mut second = printed_clip(5, wav.clone(), 2 * PPQ, 3 * PPQ);
+        if let (ClipKind::Audio(a), ClipKind::Audio(b)) = (&mut first.kind, &mut second.kind) {
+            a.source_offset_frames = 0;
+            b.source_offset_frames = 0;
+        }
+        track.clips = vec![first, second];
+        track.effects.push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+        studio.project.tracks = vec![track];
+        studio.arrangement_selection = vec![4, 5];
+        studio.selected_clip = Some(5);
+
+        studio.print_track(1, TrackPrint::Consolidate).unwrap();
+        wait_for_print(&mut studio);
+        let track = &studio.project.tracks[0];
+        assert_eq!(track.clips.len(), 1);
+        assert_eq!(track.clips[0].start.ticks(), 0);
+        assert_eq!(track.clips[0].duration.ticks(), 3 * PPQ,
+            "the consolidated clip spans the exact selected range");
+        assert_eq!(track.effects.len(), 1, "the original channel chain stays editable");
+        assert_eq!(studio.arrangement_selection, vec![track.clips[0].id]);
+        assert!(wav.exists(), "the source media is unchanged");
         fs::remove_dir_all(directory).unwrap();
     }
 
