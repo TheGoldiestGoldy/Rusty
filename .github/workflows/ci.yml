@@ -23,6 +23,8 @@ jobs:
             pkg-config build-essential libasound2-dev libjack-jackd2-dev \
             libpulse-dev libxkbcommon-dev libwayland-dev libx11-dev \
             libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
+            libpipewire-0.3-dev libpipewire-0.3-modules libclang-dev pipewire-bin \
+            pulseaudio pulseaudio-utils \
             xvfb xauth xfonts-base libmp3lame-dev
       # Pinned so a new stable release cannot turn CI red with new lints.
       # Bump deliberately: update the version, fix any new Clippy lints, commit.
@@ -72,5 +74,11 @@ jobs:
           RUSTY_TEST_VST3_BUNDLE="$fixture" cargo test -p daw-ui --locked shared_normal_entry_survives_stopped_and_killed_worker_without_waiting_in_callback -- --ignored --nocapture
       - name: Audio thread allocation guard (release build)
         run: cargo test -p daw-engine --release --locked --test rt_no_alloc
+      - name: Opt-in PipeWire app and private audio graph
+        run: |
+          cargo clippy --workspace --all-targets --locked --features daw-ui/native-pipewire -- -D warnings
+          cargo test -p daw-engine --lib --locked --features native-pipewire
+          cargo test -p daw-engine --release --locked --features native-pipewire,rt-guard --test rt_no_alloc
+          cargo test -p daw-engine --release --locked --features native-pipewire,rt-guard --test pipewire_duplex -- --ignored --test-threads=1
       - name: Third-party licence bundle matches Cargo.lock
         run: python3 scripts/generate-third-party-notices.py --check

@@ -120,6 +120,14 @@ pub enum Source {
         monitor: std::sync::Arc<RecordingMonitor>,
         cursor: MonitorCursor,
     },
+    #[cfg(feature = "native-pipewire")]
+    PipeWireInput {
+        capture: std::sync::Arc<crate::driver_pipewire::PipeWireCapture>,
+        channels: Option<daw_core::RecordInputChannels>,
+        cursor: u64,
+        fallback: std::sync::Arc<RecordingMonitor>,
+        fallback_cursor: u64,
+    },
     /// Sample-aligned synthesized metronome; first beat of the bar is accented.
     /// No samples, timers or allocations are required in the audio callback.
     Metronome {
@@ -573,6 +581,25 @@ impl Source {
         match self {
             Self::Silence => StereoFrame::ZERO,
             Self::LiveInput { monitor, cursor } => monitor.take_clocked(cursor),
+            #[cfg(feature = "native-pipewire")]
+            Self::PipeWireInput {
+                capture,
+                channels,
+                cursor,
+                fallback,
+                fallback_cursor,
+            } => {
+                if capture.active() {
+                    channels.map_or(StereoFrame::ZERO, |channels| {
+                        crate::driver_pipewire::PipeWireCapture::select_channels(
+                            capture.monitor().take(cursor),
+                            channels,
+                        )
+                    })
+                } else {
+                    fallback.take(fallback_cursor)
+                }
+            }
             Self::Metronome {
                 bpm,
                 beats_per_bar,
@@ -890,6 +917,15 @@ fn hash_key(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u
 }
 
 impl Source {
+    fn is_live_input(&self) -> bool {
+        match self {
+            Self::LiveInput { .. } => true,
+            #[cfg(feature = "native-pipewire")]
+            Self::PipeWireInput { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Engine-derived structural key, or [`STATE_KEY_NEVER`] for sources
     /// only the compiler can identify (instruments).
     fn derived_state_key(&self) -> u64 {
@@ -899,6 +935,21 @@ impl Source {
             Self::LiveInput { monitor, .. } => hash_key(|h| {
                 1_u8.hash(h);
                 (std::sync::Arc::as_ptr(monitor) as usize).hash(h);
+            }),
+            #[cfg(feature = "native-pipewire")]
+            Self::PipeWireInput {
+                capture,
+                channels,
+                fallback,
+                ..
+            } => hash_key(|h| {
+                (
+                    "pipewire-input",
+                    std::sync::Arc::as_ptr(capture) as usize,
+                    channels.map(|choice| choice as u8),
+                    std::sync::Arc::as_ptr(fallback) as usize,
+                )
+                    .hash(h);
             }),
             Self::Metronome {
                 bpm,
@@ -2553,24 +2604,22 @@ impl AudioGraph {
             node.process_midi_frame(midi_frame, self.sample_rate);
             // Live input monitors play while stopped too: an armed track is
             // heard as soon as it is armed, not only once the song runs.
-            let mut source = if with_audio
-                || node.kind == NodeKind::MidiTrack
-                || matches!(node.source, Source::LiveInput { .. })
-            {
-                // A source handed to the next graph plays there; its frames
-                // come back from that graph during the swap's fade.
-                match (lender, self.lend_to[index]) {
-                    (Some(lender), to) if to != NONE => {
-                        lender.get(to).copied().unwrap_or(StereoFrame::ZERO)
+            let mut source =
+                if with_audio || node.kind == NodeKind::MidiTrack || node.source.is_live_input() {
+                    // A source handed to the next graph plays there; its frames
+                    // come back from that graph during the swap's fade.
+                    match (lender, self.lend_to[index]) {
+                        (Some(lender), to) if to != NONE => {
+                            lender.get(to).copied().unwrap_or(StereoFrame::ZERO)
+                        }
+                        _ => {
+                            node.source.begin_block();
+                            node.source.sample(project_frame, self.sample_rate)
+                        }
                     }
-                    _ => {
-                        node.source.begin_block();
-                        node.source.sample(project_frame, self.sample_rate)
-                    }
-                }
-            } else {
-                StereoFrame::ZERO
-            };
+                } else {
+                    StereoFrame::ZERO
+                };
             if lender.is_none() || self.lend_to[index] == NONE {
                 // A lent lane's audio is already in the lender's frame.
                 source.add(lane_audio);
@@ -2729,7 +2778,7 @@ impl BlockJob {
                 // As in the frame path: armed inputs are heard while stopped.
                 let mut source = if self.with_audio
                     || node.kind == NodeKind::MidiTrack
-                    || matches!(node.source, Source::LiveInput { .. })
+                    || node.source.is_live_input()
                 {
                     node.source.sample(project_frame, self.sample_rate)
                 } else {

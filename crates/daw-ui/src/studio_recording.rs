@@ -13,6 +13,8 @@ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream};
 
 struct ActiveRecording {
     input_stream: Option<PinnedCaptureStream>,
+    #[cfg(feature = "native-pipewire")]
+    native: Option<Arc<NativeTakeStatus>>,
     tap: Option<Arc<TrackCaptureStatus>>,
     timing: Option<RecordingPlan>,
     stop: Arc<AtomicBool>,
@@ -30,6 +32,20 @@ struct ActiveRecording {
     alignment: RecordingAlignment,
     progress_frames: u64,
     progress_at: std::time::Instant,
+}
+
+#[cfg(feature = "native-pipewire")]
+struct NativeTakeStatus {
+    first_project_frame: AtomicU64,
+    interrupted: AtomicBool,
+}
+
+#[cfg(feature = "native-pipewire")]
+impl NativeTakeStatus {
+    fn first_frame(&self) -> Option<u64> {
+        let frame = self.first_project_frame.load(Ordering::Acquire);
+        (frame != u64::MAX).then_some(frame)
+    }
 }
 
 /// Predicted capture/playback geometry for one take. All values are estimates
@@ -160,22 +176,34 @@ fn spawn_wav_writer_until(
     preview: Arc<CapturePreview>,
     capture_clock: Option<Arc<CaptureClock>>,
 ) -> Result<std::thread::JoinHandle<Result<FinalizedRecording, String>>, String> {
+    spawn_wav_writer_from(path, move |_| consumer.pop().ok(), stopped, rate, channels, preview, capture_clock)
+}
+
+fn spawn_wav_writer_from(
+    path: PathBuf,
+    next_frame: impl FnMut(bool) -> Option<StereoFrame> + Send + 'static,
+    stopped: impl Fn() -> bool + Send + 'static,
+    rate: u32,
+    channels: u16,
+    preview: Arc<CapturePreview>,
+    capture_clock: Option<Arc<CaptureClock>>,
+) -> Result<std::thread::JoinHandle<Result<FinalizedRecording, String>>, String> {
     // Claim the partial path before starting capture. An existing partial
     // can belong to another writer or a take the owner wants to recover.
     let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)
         .map_err(|error| format!("Create recording {}: {error}", path.display()))?;
+    let index_file = file.try_clone().map_err(|error| error.to_string())?;
     std::thread::Builder::new().name("rustie-wav-recorder".into())
-        .spawn(move || -> Result<FinalizedRecording, String> {
-            write_take(file, consumer, stopped, rate, channels, preview, capture_clock)
-        }).map_err(|e| {
+        .spawn(move || write_take_from(file, index_file, next_frame, stopped, rate, channels, preview, capture_clock))
+        .map_err(|error| {
             let _ = fs::remove_file(path);
-            format!("Start WAV writer: {e}")
+            format!("Start WAV writer: {error}")
         })
 }
 
 fn write_take(
     file: fs::File,
-    mut consumer: rtrb::Consumer<StereoFrame>,
+    consumer: rtrb::Consumer<StereoFrame>,
     stopped: impl Fn() -> bool,
     rate: u32,
     channels: u16,
@@ -183,26 +211,38 @@ fn write_take(
     capture_clock: Option<Arc<CaptureClock>>,
 ) -> Result<FinalizedRecording, String> {
     let index_file = file.try_clone().map_err(|error| error.to_string())?;
+    write_take_from(file, index_file, move |_| consumer.pop().ok(), stopped, rate, channels, preview, capture_clock)
+}
+
+fn write_take_from(
+    file: fs::File,
+    index_file: fs::File,
+    mut next_frame: impl FnMut(bool) -> Option<StereoFrame>,
+    stopped: impl Fn() -> bool,
+    rate: u32,
+    channels: u16,
+    preview: Arc<CapturePreview>,
+    capture_clock: Option<Arc<CaptureClock>>,
+) -> Result<FinalizedRecording, String> {
     let mut index = RecordingIndex::new(rate, channels).map_err(|error| error.to_string())?;
     let spec = hound::WavSpec { channels, sample_rate: rate,
         bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
     let mut wav = hound::WavWriter::new(std::io::BufWriter::new(file), spec)
-        .map_err(|e| format!("Create recording: {e}"))?;
+        .map_err(|error| format!("Create recording: {error}"))?;
     let mut frames = 0_u64;
     let mut frames_per_bin = preview.0.lock().unwrap().frames_per_bin;
     let mut peak = 0.0_f32;
     loop {
-        // Read the stop flag before checking the ring. Once stop is
-        // visible, all frames published by the retired input stream
-        // must be visible to this pop too.
+        // Read the stop flag before checking the ring. Once stop is visible,
+        // all frames published by the retired input stream are visible too.
         let stopping = stopped();
-        match consumer.pop() {
-            Ok(frame) => {
+        match next_frame(stopping) {
+            Some(frame) => {
                 if frames == 0 && let Some(clock) = &capture_clock {
                     let padding = clock.timed_first_offset.load(Ordering::Acquire);
                     for _ in 0..padding {
                         for _ in 0..channels {
-                            wav.write_sample(0.0_f32).map_err(|e| e.to_string())?;
+                            wav.write_sample(0.0_f32).map_err(|error| error.to_string())?;
                         }
                         index.push(StereoFrame::ZERO);
                     }
@@ -211,9 +251,9 @@ fn write_take(
                         frames_per_bin = preview.0.lock().unwrap().push(0.0);
                     }
                 }
-                wav.write_sample(frame.left).map_err(|e| e.to_string())?;
+                wav.write_sample(frame.left).map_err(|error| error.to_string())?;
                 if channels == 2 {
-                    wav.write_sample(frame.right).map_err(|e| e.to_string())?;
+                    wav.write_sample(frame.right).map_err(|error| error.to_string())?;
                 }
                 index.push(frame);
                 frames += 1;
@@ -223,12 +263,23 @@ fn write_take(
                     peak = 0.0;
                 }
             }
-            Err(_) if stopping => break,
-            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+            None if stopping => break,
+            None => std::thread::sleep(Duration::from_millis(2)),
         }
     }
-    wav.finalize().map_err(|e| e.to_string())?;
+    wav.finalize().map_err(|error| error.to_string())?;
     index.finish(index_file).map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "native-pipewire")]
+fn pipewire_track_channels(
+    config: &daw_engine::driver_pipewire::PipeWireConfig,
+    track: &Track,
+) -> Option<RecordInputChannels> {
+    match track.record_input_id.as_deref().or(track.record_input.as_deref()) {
+        Some(selected) if config.input.as_deref() != Some(selected) => None,
+        _ => Some(track.record_input_channels),
+    }
 }
 
 const CAPTURE_FRAGMENT_FRAMES: u32 = 512;
@@ -1162,6 +1213,18 @@ impl Studio {
                 peak: f32::from_bits(recording.clock.meter_peak.load(Ordering::Relaxed)),
             };
         }
+        #[cfg(feature = "native-pipewire")]
+        if let Some(capture) = self.current_audio_driver().and_then(AudioDriver::pipewire_capture) {
+            return if self.project.tracks.iter().find(|track| track.id == track_id)
+                .and_then(|track| pipewire_track_channels(&self.pipewire, track)).is_none()
+            {
+                TrackInputStatus::Unavailable("The track selects a different input from the native stereo endpoint")
+            } else if capture.available() {
+                TrackInputStatus::Ready { peak: capture.monitor().last_peak() }
+            } else {
+                TrackInputStatus::Unavailable("The native stereo input has no capture buffers")
+            };
+        }
         if let Some((_, Err(error))) = &self.capture_devices
             && self.input_probes.contains_key(&track_id)
         {
@@ -1238,6 +1301,12 @@ impl Studio {
         }
         let recording_track = self.recorder.as_ref().map(|recording| recording.track_id);
         let wanted = self.wanted_input_tracks();
+        #[cfg(feature = "native-pipewire")]
+        if self.current_audio_driver().and_then(AudioDriver::pipewire_capture).is_some() {
+            self.input_probes.clear();
+            if !wanted.is_empty() { ctx.request_repaint_after(Duration::from_millis(50)); }
+            return;
+        }
         // Close inputs nobody needs any more (disarmed and deselected).
         self.input_probes.retain(|id, _| wanted.contains(id));
         if wanted.is_empty() {
@@ -1374,6 +1443,8 @@ impl Studio {
         )?;
         let recording = ActiveRecording {
             input_stream: None, tap: Some(status), timing, stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "native-pipewire")]
+            native: None,
             worker: Some(worker), dropped: Arc::new(AtomicU64::new(0)),
             path, track_id, start_frame: self.playhead_frame, arm_frame: 0,
             armed_ns: 0, clock: Arc::new(CaptureClock::default()), output_delay_frames: 0, calibration: None,
@@ -1438,6 +1509,16 @@ impl Studio {
         {
             self.start_track_take(track.id, tap);
             return;
+        }
+        #[cfg(feature = "native-pipewire")]
+        if self.backend == Backend::PipeWire {
+            if self.current_audio_driver().is_none() {
+                self.start_monitor_driver();
+            }
+            if self.current_audio_driver().and_then(AudioDriver::pipewire_capture).is_some() {
+                if let Err(error) = self.start_pipewire_take() { self.error = Some(error); }
+                return;
+            }
         }
         self.capture_devices_now();
         let (source, channels) = match self.track_capture_settings(self.selected_track) {
@@ -1555,6 +1636,8 @@ impl Studio {
                 };
                 self.recorder = Some(ActiveRecording {
                     input_stream: Some(parts.stream), tap: None, timing, stop: parts.stopped,
+                    #[cfg(feature = "native-pipewire")]
+                    native: None,
                     worker: Some(parts.writer), dropped: parts.dropped,
                     path: path.clone(), track_id, start_frame, arm_frame,
                     armed_ns,
@@ -1584,6 +1667,123 @@ impl Studio {
                 self.error = Some(error);
             }
         }
+    }
+
+    #[cfg(feature = "native-pipewire")]
+    fn start_pipewire_take(&mut self) -> Result<(), String> {
+        use daw_engine::driver_pipewire::{PipeWireCapture, PipeWireTakeSample};
+        let capture = Arc::clone(&self.pipewire.capture);
+        let Some(mut reader) = capture.arm() else {
+            return Err("The native stereo input has no capture buffers".into());
+        };
+        let prior_clock = self.current_audio_driver().map(|driver| Arc::clone(driver.telemetry()));
+        let target = self.selected_track.and_then(|id| self.project.tracks.iter()
+            .find(|track| track.id == id && track.kind == TrackKind::Audio));
+        let channels = match target {
+            Some(track) => pipewire_track_channels(&self.pipewire, track)
+                .ok_or("The track selects a different input from the native stereo endpoint")?,
+            None => RecordInputChannels::Stereo,
+        };
+        let track_id = target.map_or(self.next_id, |track| track.id);
+        let path = next_take_path(track_id)?;
+        if target.is_none() {
+            self.add_audio_track();
+            if self.selected_track != Some(track_id) { return Err("Cannot add a track for the take".into()); }
+        }
+        self.view = View::Arrangement;
+        let started_transport = !self.playing;
+        self.prepare_recording_rate();
+        let timing = self.recording_plan();
+        if let Some(plan) = timing {
+            let previous = self.playhead_frame;
+            self.playhead_frame = plan.play_from;
+            self.start_playback_with_capture(true, None, Some((plan, None)));
+            if !self.playing {
+                self.playhead_frame = previous;
+                return Err("Cannot start the transport for audio recording".into());
+            }
+        } else if started_transport {
+            self.start_playback();
+            if !self.playing { return Err("Cannot start the transport for audio recording".into()); }
+            self.wait_for_engine_transport();
+        }
+        let telemetry = self.driver.as_ref().map(|driver| Arc::clone(driver.telemetry()))
+            .ok_or("The audio driver stopped")?;
+        if !prior_clock.is_some_and(|prior| Arc::ptr_eq(&prior, &telemetry)) {
+            let Some(reopened) = capture.arm() else {
+                if started_transport { self.pause_playback(); }
+                return Err("The native stereo input stopped delivering buffers".into());
+            };
+            reader = reopened;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let native = Arc::new(NativeTakeStatus {
+            first_project_frame: AtomicU64::new(u64::MAX), interrupted: AtomicBool::new(false),
+        });
+        let writer_status = Arc::clone(&native);
+        let writer_stop = Arc::clone(&native);
+        let clock = Arc::new(CaptureClock::default());
+        let worker_clock = Arc::clone(&clock);
+        let writer_clock = Arc::clone(&clock);
+        let preview = Arc::new(CapturePreview::new());
+        let arm_frame = self.midi_transport_frame();
+        let armed_ns = arm_capture(&clock);
+        let mut range_pending = timing;
+        let worker = spawn_wav_writer_from(
+            partial_path(&path),
+            move |stopping| {
+                if let Some(plan) = range_pending {
+                    let start = telemetry.recording_start.load(Ordering::Acquire).checked_sub(1)?;
+                    reader.set_range(start, plan.start, plan.end);
+                    range_pending = None;
+                }
+                match reader.read(stopping) {
+                PipeWireTakeSample::Interrupted => {
+                    writer_status.interrupted.store(true, Ordering::Release);
+                    None
+                }
+                PipeWireTakeSample::Complete => {
+                    worker_clock.timed_finished.store(true, Ordering::Release);
+                    None
+                }
+                PipeWireTakeSample::Pending => None,
+                PipeWireTakeSample::Frame(frame) => {
+                    if let Some(first) = reader.first_project_frame() {
+                        writer_status.first_project_frame.store(first, Ordering::Release);
+                    }
+                    let frame = PipeWireCapture::select_channels(frame, channels);
+                    worker_clock.accepted_frames.fetch_add(1, Ordering::Release);
+                    worker_clock.meter_peak.store(frame.left.abs().max(frame.right.abs()).to_bits(), Ordering::Relaxed);
+                    Some(frame)
+                }
+                }
+            },
+            move || stopped.load(Ordering::Acquire) || writer_stop.interrupted.load(Ordering::Acquire)
+                || writer_clock.timed_finished.load(Ordering::Acquire),
+            self.sample_rate,
+            if channels == RecordInputChannels::Stereo { 2 } else { 1 },
+            Arc::clone(&preview),
+            None,
+        );
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(error) => {
+                if started_transport { self.pause_playback(); }
+                return Err(error);
+            }
+        };
+        let label = self.pipewire.input.as_deref().unwrap_or("PipeWire stereo input");
+        self.recorder = Some(ActiveRecording {
+            input_stream: None, native: Some(native), tap: None, timing, stop, worker: Some(worker),
+            dropped: Arc::new(AtomicU64::new(0)),
+            path, track_id, start_frame: timing.map_or(arm_frame, |plan| plan.start), arm_frame, armed_ns, clock,
+            output_delay_frames: 0, preview, alignment: RecordingAlignment { arm_frame, ..Default::default() },
+            progress_frames: 0, progress_at: Instant::now(),
+        });
+        self.status = format!("Recording → {label} (click REC or Stop to finish)");
+        self.error = None;
+        Ok(())
     }
 
     /// Block (briefly) until the output callback has run at least once after
@@ -1622,6 +1822,8 @@ impl Studio {
         }
         let tapped = recording.tap.as_deref();
         let interrupted = tapped.is_some_and(TrackCaptureStatus::interrupted);
+        #[cfg(feature = "native-pipewire")]
+        let native_interrupted = recording.native.as_ref().is_some_and(|take| take.interrupted.load(Ordering::Acquire));
         let partial = partial_path(&recording.path);
         match result {
             Ok(take) if take.frames() > 0 => {
@@ -1643,6 +1845,13 @@ impl Studio {
                     recording.timing.map_or_else(|| {
                         aligned_start_frame(recording.arm_frame, first_buffer_frames, recording.output_delay_frames)
                     }, |plan| plan.start)
+                });
+                #[cfg(feature = "native-pipewire")]
+                let native_start = recording.native.as_ref().and_then(|take| take.first_frame());
+                #[cfg(feature = "native-pipewire")]
+                let start_frame = native_start.unwrap_or(start_frame);
+                #[cfg(not(feature = "native-pipewire"))]
+                let native_start: Option<u64> = None;
                 }));
                 let source_trim = calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
                 let first_callback = recording.clock.first_callback.load(Ordering::Relaxed);
@@ -1669,6 +1878,9 @@ impl Studio {
                     self.status = format!("WAV take saved • {dropped} dropped input frames");
                     return;
                 }
+                let decoded = self.decode_cached(&path);
+                if let Err(error) = decoded { self.error = Some(error); return; }
+                let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() || native_start.is_some() {
                 if let Err(error) = self.prepare_recorded_take(&path, take) {
                     self.status = format!("WAV take saved at {}", path.display());
                     self.error = Some(format!("Could not prepare the saved take: {error}"));
@@ -1715,7 +1927,9 @@ impl Studio {
                     if padding > 0 {
                         self.status.push_str(&format!(" • {padding} leading frames filled with silence"));
                     }
-                    if tapped.is_none() {
+                    if let Some(first) = native_start {
+                        eprintln!("Rusty PipeWire take finished: frames={frames}; rate={}Hz; first_project_frame={first}", self.sample_rate);
+                    } else if tapped.is_none() {
                         eprintln!(
                         "Rusty recording finished: frames={frames}; dropped={dropped}; rate={}Hz; start_frame={}; arm_frame={}; first_capture_after_arm_ms={:.2}; first_callback_after_arm_ms={:.2}; predicted_output_delay_ms={:.2}",
                         self.sample_rate,
@@ -1727,6 +1941,10 @@ impl Studio {
                     );
                     }
                     if self.playing { self.restart_for_edit(); }
+                    #[cfg(feature = "native-pipewire")]
+                    if native_interrupted {
+                        self.error = Some("Native capture was interrupted. Rusty saved the contiguous portion of the take.".into());
+                    }
                 }
             }
             Ok(_) => {
@@ -1815,6 +2033,10 @@ impl Studio {
             if waiting || frames != recording.progress_frames {
                 recording.progress_frames = frames;
                 recording.progress_at = std::time::Instant::now();
+                #[cfg(feature = "native-pipewire")]
+                if let Some(first) = recording.native.as_ref().and_then(|take| take.first_frame()) {
+                    recording.start_frame = first;
+                }
                 let first = recording.clock.first_capture.load(Ordering::Acquire);
                 if first != u64::MAX {
                     let offset =
@@ -1836,6 +2058,16 @@ impl Studio {
             frames
         };
         let seconds = stalled_frames as f64 / self.sample_rate as f64;
+        #[cfg(feature = "native-pipewire")]
+        if self.recorder.as_ref().is_some_and(|recording| recording.native.is_some()) {
+            self.finish_recording();
+            let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
+            self.error = Some(format!("Native capture stopped delivering audio. {outcome}"));
+            return;
+        }
+        self.drop_all_drivers();
+        self.playing = false;
+        self.finish_recording();
         self.stop_after_capture_failure(&format!("Recording input stopped delivering frames at {seconds:.2}s"));
     }
 

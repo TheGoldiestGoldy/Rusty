@@ -1,5 +1,8 @@
 # Changelog
 
+## 5 December 2026 — Opt-in stereo PipeWire audio
+
+- The native PipeWire build offers stereo playback, monitoring and recording in Settings → Audio. If the native route fails to start, Rusty shows the active fallback and its reason.
 ## 9 December 2026: MIDI effects (brief 170)
 
 - Add ARP, CHORD, SCALE, NOTE LEN, RANDOM, VELOCITY and PITCH from the Library's MIDI category tile, and play them in order before the instrument in the Channel for Arrangement, live MIDI, Session and WAV export.

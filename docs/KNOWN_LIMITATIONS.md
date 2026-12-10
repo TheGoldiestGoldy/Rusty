@@ -34,6 +34,7 @@
 - Undo and redo use shared track snapshots, not per-edit commands. Each step is exact and cheap and rebuilds the audio graph, which during Arrangement playback is a live swap (no stop).
 - The version 0 fixtures were generated from today's model with fields removed, not saved by old app builds.
 - A project from a newer Rusty opens read-only; Save As keeps only the fields this build understands.
+- Native PipeWire is an experimental stereo opt-in in builds with `daw-ui/native-pipewire`. It uses one stereo sink and one optional stereo source. Device recovery, multichannel routing, native XRUN reporting and physical device acceptance remain open.
 - There is no native PipeWire backend yet; on PipeWire systems Rusty uses PulseAudio or JACK through PipeWire's compatibility layers.
 - A JACK server with sparse or nonstandard system port names keeps its stereo/manual patch path. Higher named choices require verified numbered ports. ALSA plug profiles use the backing hardware width when available, and ambiguous aliases hide extra physical selections. New physical assignments are session-only.
 - JACK remembers live peer names for recovery. A renamed JACK peer needs a new manual patch. The ALSA default is an alias and may need an explicit device selection after loss. Physical device removal and analogue acceptance require a hardware check.

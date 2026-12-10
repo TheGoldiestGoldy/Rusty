@@ -216,6 +216,8 @@ pub struct Studio {
     scope_samples: Vec<f32>,
     output_warm_attempted: bool,
     backend: Backend,
+    #[cfg(feature = "native-pipewire")]
+    pipewire: daw_engine::driver_pipewire::PipeWireConfig,
     /// Output buffer size in frames (Audio / MIDI devices).
     buffer_frames: u32,
     audio_health: AudioHealthState,
@@ -752,6 +754,11 @@ impl Studio {
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
             backend: load_backend(settings.config_dir.as_deref()).unwrap_or(Backend::PulseAudio),
+            #[cfg(feature = "native-pipewire")]
+            pipewire: daw_engine::driver_pipewire::PipeWireConfig {
+                fixed_quantum: saved_buffer_frames(&audio_buffer_path()).is_some() && !cfg!(test),
+                ..daw_engine::driver_pipewire::PipeWireConfig::from_environment()
+            },
             buffer_frames: if cfg!(test) {
                 128
             } else {
@@ -2050,13 +2057,29 @@ impl Studio {
                                 .entry(track.id)
                                 .or_insert_with(|| Arc::new(RecordingMonitor::new())),
                         );
-                        NodeSpec::audio(
-                            monitor_id,
+                        #[cfg(feature = "native-pipewire")]
+                        let source = if plugin_mode != PluginGraphMode::Offline
+                            && self.backend == Backend::PipeWire
+                        {
+                            Source::PipeWireInput {
+                                capture: Arc::clone(&self.pipewire.capture),
+                                channels: pipewire_track_channels(&self.pipewire, track),
+                                cursor: self.pipewire.capture.monitor().next_index(),
+                                fallback_cursor: monitor.next_index(),
+                                fallback: monitor,
+                            }
+                        } else {
                             Source::LiveInput {
                                 cursor: monitor.clocked_cursor(self.buffer_frames),
                                 monitor,
-                            },
-                        )
+                            }
+                        };
+                        #[cfg(not(feature = "native-pipewire"))]
+                        let source = Source::LiveInput {
+                            cursor: monitor.next_index(),
+                            monitor,
+                        };
+                        NodeSpec::audio(monitor_id, source)
                     };
                     node.gain = self.monitor_gain(track);
                     if post_fader_bus.is_none() {
@@ -2642,7 +2665,10 @@ impl Studio {
         self.sync_live_midi();
         self.playing = true;
         self.playback_upkeep();
-        self.status = "Playing through the native audio engine".into();
+        self.status = self.current_audio_driver().map_or_else(
+            || "Playing".into(),
+            |driver| format!("Playing through {}", driver.info().backend),
+        );
     }
 
     fn pause_playback(&mut self) {
