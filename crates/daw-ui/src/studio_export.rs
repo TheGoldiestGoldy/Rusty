@@ -1062,12 +1062,13 @@ mod export_tests {
     }
 
     #[test]
-    fn resonance_and_crusher_mix_match_export_and_restore_manual_values() {
+    fn filter_resonance_and_beat_fx_mix_match_export_and_restore_manual_values() {
         use daw_core::EffectParam;
 
         for (kind, param) in [
             (BuiltinEffectKind::Filter, EffectParam::Resonance),
             (BuiltinEffectKind::Bitcrusher, EffectParam::Wet),
+            (BuiltinEffectKind::Chorus, EffectParam::Wet),
         ] {
             let (mut studio, _) = automated_studio();
             let track = studio.project.track_mut(91).unwrap();
@@ -1076,6 +1077,11 @@ mod export_tests {
             effect.beat.cutoff_hz = 220.0;
             effect.beat.slope_24 = false;
             effect.beat.bits = 1.0;
+            if kind == BuiltinEffectKind::Chorus {
+                effect.beat.chorus.delay_ms = 25.0;
+                effect.beat.chorus.depth = 0.0;
+                effect.beat.chorus.feedback = 0.0;
+            }
             let uid = effect.uid;
             track.effects.push(effect);
             let manual_schedule = studio.compiled_arrangement_schedule();
@@ -1100,7 +1106,13 @@ mod export_tests {
                 .iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
             let first = peak(&exported[..beat * 2]);
             let last = peak(&exported[beat * 4..]);
-            assert!((first - last).abs() > 0.03, "{kind:?}: {first} vs {last}");
+            if kind == BuiltinEffectKind::Chorus {
+                let dry = &exported[..beat * 2];
+                let wet = &exported[beat * 4..beat * 6];
+                assert!(dry.iter().zip(wet).any(|(a, b)| (a - b).abs() > 0.02));
+            } else {
+                assert!((first - last).abs() > 0.03, "{kind:?}: {first} vs {last}");
+            }
 
             for block_frames in [64, 512] {
                 let mut graph = studio.compiled_graph_with_live(true).unwrap();

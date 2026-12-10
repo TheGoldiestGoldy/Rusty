@@ -87,6 +87,195 @@ fn one_pole(hz: f32, rate: f32) -> f32 {
 
 // ---------------------------------------------------------------- DELAY
 
+// A chorus owns one history for all of its continuously modulated read heads.
+#[derive(Debug)]
+pub(crate) struct Chorus {
+    left: Vec<f32>,
+    right: Vec<f32>,
+    write: usize,
+    phase: f32,
+    rate: f32,
+    tempo: RackTempo,
+    knobs: [AutomatedLinear; 9],
+    glide: u32,
+}
+
+impl Chorus {
+    const SLOTS: [P; 9] = [
+        P::LfoHz,
+        P::LfoSync,
+        P::LfoDepth,
+        P::ChorusDelay,
+        P::ChorusSpread,
+        P::ChorusFeedback,
+        P::ChorusVoices,
+        P::ChorusEnsemble,
+        P::Wet,
+    ];
+
+    pub fn new(values: &Values, sample_rate: u32, tempo: RackTempo) -> Self {
+        let rate = sample_rate.max(1) as f32;
+        // The modulation depth is 40% of the center delay at its maximum.
+        let len = ((0.042 * rate).ceil() as usize + 3).next_power_of_two();
+        let knobs = Self::SLOTS.map(|slot| {
+            let info = daw_core::params::effect_param_info(
+                daw_core::BuiltinEffectKind::Chorus,
+                slot as u16,
+            )
+            .expect("every chorus control has effect metadata");
+            AutomatedLinear::new(
+                finite_or(values[slot.index()], info.default).clamp(info.min, info.max),
+            )
+        });
+        Self {
+            left: vec![0.0; len],
+            right: vec![0.0; len],
+            write: 0,
+            phase: 0.0,
+            rate,
+            tempo,
+            knobs,
+            glide: glide_frames(GLIDE_S, rate),
+        }
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        for (knob, slot) in self.knobs.iter_mut().zip(Self::SLOTS) {
+            let info = daw_core::params::effect_param_info(
+                daw_core::BuiltinEffectKind::Chorus,
+                slot as u16,
+            )
+            .expect("every chorus control has effect metadata");
+            let value = finite_or(values[slot.index()], info.default).clamp(info.min, info.max);
+            let frames = if matches!(slot, P::LfoSync) {
+                0
+            } else {
+                self.glide
+            };
+            knob.set_manual(value, frames);
+        }
+    }
+
+    pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        if let Some(index) = Self::SLOTS.iter().position(|slot| *slot as u16 == param) {
+            self.knobs[index].automate(value, frames);
+        }
+    }
+
+    pub fn clear_automation(&mut self) {
+        for (knob, slot) in self.knobs.iter_mut().zip(Self::SLOTS) {
+            knob.clear(if matches!(slot, P::LfoSync) {
+                0
+            } else {
+                self.glide
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        self.knobs[Self::SLOTS
+            .iter()
+            .position(|slot| *slot as u16 == param)
+            .unwrap()]
+        .current()
+    }
+
+    pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        let [
+            hz,
+            sync,
+            depth,
+            delay_ms,
+            spread,
+            feedback,
+            voices,
+            ensemble,
+            mix,
+        ] = self.knobs.each_mut().map(AutomatedLinear::next);
+        let sync = choice_at(&LfoSync::ALL, sync);
+        let phase = if let Some(quarters) = sync.quarters(self.tempo.quarters_per_bar()) {
+            (position as f64 / f64::from(self.tempo.frames(quarters, self.rate))).fract() as f32
+        } else {
+            self.phase
+        };
+        self.phase = (phase + hz / self.rate).fract();
+        let center = delay_ms * (0.001 * self.rate);
+        let span = 0.4 * center * depth;
+        let angle = std::f32::consts::TAU * phase;
+        let mut wet_l = 0.0;
+        let mut wet_r = 0.0;
+        // Fractional voice counts during a glide crossfade the last tap.
+        for voice in 0..4 {
+            let weight = (voices - voice as f32).clamp(0.0, 1.0);
+            if weight == 0.0 {
+                break;
+            }
+            let angle = angle + voice as f32 * std::f32::consts::FRAC_PI_2;
+            let lfo = |angle: f32| {
+                angle.sin() * (1.0 - 0.2 * ensemble)
+                    + (2.0 * angle + voice as f32).sin() * (0.2 * ensemble)
+            };
+            let delay_l = (center + span * lfo(angle)).max(1.0);
+            let delay_r =
+                (center + span * lfo(angle + spread * std::f32::consts::FRAC_PI_2)).max(1.0);
+            let left = self.read(&self.left, delay_l);
+            let right = self.read(&self.right, delay_r);
+            wet_l += left * weight;
+            wet_r += right * weight;
+        }
+        wet_l /= voices;
+        wet_r /= voices;
+        let store = |sample: f32| {
+            if sample.is_finite() && sample.abs() >= 1e-20 {
+                sample
+            } else {
+                0.0
+            }
+        };
+        self.left[self.write] = store(frame.left + wet_l * feedback);
+        self.right[self.write] = store(frame.right + wet_r * feedback);
+        self.write = (self.write + 1) & (self.left.len() - 1);
+        if mix == 0.0 {
+            return frame;
+        }
+        StereoFrame {
+            left: frame.left * (1.0 - mix) + wet_l * mix,
+            right: frame.right * (1.0 - mix) + wet_r * mix,
+        }
+    }
+
+    #[inline]
+    fn read(&self, samples: &[f32], frames: f32) -> f32 {
+        // This is DELAY's linear interpolation, with masking for the
+        // pre-sized power-of-two chorus history.
+        let mask = samples.len() - 1;
+        let whole = frames as usize;
+        let fraction = frames - whole as f32;
+        let a = self.write.wrapping_sub(whole) & mask;
+        let b = a.wrapping_sub(1) & mask;
+        samples[a] + (samples[b] - samples[a]) * fraction
+    }
+
+    pub fn reset(&mut self) {
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.write = 0;
+        self.phase = 0.0;
+    }
+
+    pub fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.left.len() != other.left.len() || self.rate != other.rate {
+            return false;
+        }
+        self.left.copy_from_slice(&other.left);
+        self.right.copy_from_slice(&other.right);
+        self.write = other.write;
+        self.phase = other.phase;
+        true
+    }
+}
+
 /// Stereo delay with tempo-synced or free time, filtered feedback and
 /// ping-pong. Time changes crossfade two read heads over 20 ms.
 #[derive(Debug)]
@@ -1711,5 +1900,83 @@ mod tests {
                 "{kind:?}: {before} -> {after}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod chorus_tests {
+    use super::*;
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+
+    #[test]
+    fn chorus_manual_sync_changes_and_automation_release_switch_directly() {
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Chorus);
+        let mut chorus = Chorus::new(&effect.param_values(), 48_000, RackTempo::default());
+        let sync = P::LfoSync as u16;
+        effect.beat.chorus.sync = LfoSync::Bars4;
+        chorus.retarget(&effect.param_values());
+        assert_eq!(chorus.automation_value(sync), 7.0);
+        chorus.automate(sync, 1.0, 0);
+        assert_eq!(chorus.automation_value(sync), 1.0);
+        chorus.clear_automation();
+        assert_eq!(chorus.automation_value(sync), 7.0);
+    }
+
+    #[test]
+    fn chorus_zero_mix_is_dry_and_wet_impulse_delay_is_effect_time() {
+        for rate in [44_100, 48_000, 96_000] {
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::Chorus);
+            effect.beat.chorus.delay_ms = 10.0;
+            effect.beat.chorus.depth = 0.0;
+            effect.beat.chorus.feedback = 0.0;
+            effect.wet = 0.0;
+            let mut dry = Chorus::new(&effect.param_values(), rate, RackTempo::default());
+            effect.wet = 1.0;
+            let mut wet = Chorus::new(&effect.param_values(), rate, RackTempo::default());
+            for n in 0..u64::from(rate / 50) {
+                let x = if n == 0 { 0.25 } else { 0.0 };
+                let input = StereoFrame { left: x, right: -x };
+                let dry = dry.process(input, n);
+                let wet = wet.process(input, n);
+                assert_eq!([dry.left, dry.right], [x, -x]);
+                let expected = if n == u64::from(rate / 100) {
+                    0.25
+                } else {
+                    0.0
+                };
+                assert!((wet.left - expected).abs() < 0.0001);
+                assert!((wet.right + expected).abs() < 0.0001);
+            }
+            assert_eq!(
+                crate::effects::EffectRack::prepare(&[effect], rate).latency_samples(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn chorus_spread_splits_stereo_and_synced_phase_repeats() {
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Chorus);
+        effect.wet = 1.0;
+        effect.beat.chorus.sync = LfoSync::L4;
+        effect.beat.chorus.spread = 1.0;
+        effect.beat.chorus.feedback = 0.0;
+        effect.beat.chorus.ensemble = true;
+        let mut original = Chorus::new(&effect.param_values(), 48_000, RackTempo::default());
+        let mut later = Chorus::new(&effect.param_values(), 48_000, RackTempo::default());
+        let mut separated = false;
+        for n in 0..96_000 {
+            let tone = (n as f32 * 0.075).sin() * 0.2;
+            let input = StereoFrame {
+                left: tone,
+                right: tone,
+            };
+            let first = original.process(input, n);
+            let second = later.process(input, n + 24_000);
+            assert!((first.left - second.left).abs() < 0.00002);
+            assert!((first.right - second.right).abs() < 0.00002);
+            separated |= (first.left - first.right).abs() > 0.01;
+        }
+        assert!(separated, "chorus spread must separate a mono source");
     }
 }

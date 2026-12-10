@@ -14,7 +14,7 @@ use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
 use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 
 use crate::arrangement_schedule::AutomationSpan;
-use crate::beat_effects::{Bitcrusher, Delay, Filter, Limiter, RackTempo, Saturator};
+use crate::beat_effects::{Bitcrusher, Chorus, Delay, Filter, Limiter, RackTempo, Saturator};
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect, PluginTransport};
 use crate::params::{AutomatedGain, AutomatedLinear, EffectParams};
@@ -156,6 +156,11 @@ impl EffectRack {
                     BuiltinEffectKind::Limiter => {
                         EffectUnit::Limiter(Box::new(Limiter::new(&params.load(), sample_rate)))
                     }
+                    BuiltinEffectKind::Chorus => EffectUnit::Chorus(Box::new(Chorus::new(
+                        &params.load(),
+                        sample_rate,
+                        tempo,
+                    ))),
                     BuiltinEffectKind::Bitcrusher => {
                         EffectUnit::Bitcrusher(Bitcrusher::new(&params.load(), sample_rate))
                     }
@@ -483,6 +488,7 @@ impl EffectRack {
                 }
                 EffectUnit::Filter(filter) => filter.clear_automation(),
                 EffectUnit::Bitcrusher(crusher) => crusher.clear_automation(),
+                EffectUnit::Chorus(chorus) => chorus.clear_automation(),
                 EffectUnit::Reverb(reverb) => reverb.clear_automation(),
                 EffectUnit::Compressor(comp) => comp.clear_automation(),
                 EffectUnit::Delay(delay) => delay.clear_automation(),
@@ -629,6 +635,7 @@ enum EffectUnit {
     Saturator(Box<Saturator>),
     Limiter(Box<Limiter>),
     Bitcrusher(Bitcrusher),
+    Chorus(Box<Chorus>),
     Live(Box<LivePluginEffect>),
 }
 
@@ -650,6 +657,7 @@ impl EffectUnit {
             }
             Self::Filter(filter) => filter.automate(param, normalized, value, frames),
             Self::Bitcrusher(crusher) => crusher.automate(param, value, frames),
+            Self::Chorus(chorus) => chorus.automate(param, value, frames),
             Self::Reverb(reverb) if param == P::Wet as u16 => reverb.automate_wet(value, frames),
             Self::Reverb(reverb) if param == P::Decay as u16 => {
                 reverb.automate_decay(value, frames)
@@ -675,6 +683,7 @@ impl EffectUnit {
             Self::Saturator(saturator) => saturator.process(frame),
             Self::Limiter(limiter) => limiter.process(frame),
             Self::Bitcrusher(crusher) => crusher.process(frame),
+            Self::Chorus(chorus) => chorus.process(frame, position),
             Self::Live(plugin) => plugin.process(frame),
         }
     }
@@ -689,6 +698,7 @@ impl EffectUnit {
             Self::Saturator(saturator) => saturator.reset(),
             Self::Limiter(limiter) => limiter.reset(),
             Self::Bitcrusher(crusher) => crusher.reset(),
+            Self::Chorus(chorus) => chorus.reset(),
             Self::Live(plugin) => plugin.reset(),
         }
     }
@@ -703,6 +713,7 @@ impl EffectUnit {
             Self::Saturator(saturator) => saturator.retarget(values),
             Self::Limiter(limiter) => limiter.retarget(values),
             Self::Bitcrusher(crusher) => crusher.retarget(values),
+            Self::Chorus(chorus) => chorus.retarget(values),
             Self::Live(_) => {}
         }
     }
@@ -726,6 +737,7 @@ impl EffectUnit {
             Self::Saturator(_) => BuiltinEffectKind::Saturator,
             Self::Limiter(_) => BuiltinEffectKind::Limiter,
             Self::Bitcrusher(_) => BuiltinEffectKind::Bitcrusher,
+            Self::Chorus(_) => BuiltinEffectKind::Chorus,
             Self::Live(_) => return None,
         })
     }
@@ -741,6 +753,7 @@ impl EffectUnit {
             Self::Saturator(_) => Some(8),
             Self::Limiter(_) => Some(9),
             Self::Bitcrusher(_) => Some(10),
+            Self::Chorus(_) => Some(11),
             Self::Live(_) => None,
         }
     }
@@ -770,6 +783,7 @@ impl EffectUnit {
                 true
             }
             (Self::Limiter(a), Self::Limiter(b)) => a.copy_state_from(b),
+            (Self::Chorus(a), Self::Chorus(b)) => a.copy_state_from(b),
             (Self::Bitcrusher(a), Self::Bitcrusher(b)) => {
                 a.copy_state_from(b);
                 true
@@ -2282,6 +2296,7 @@ mod tests {
             EffectUnit::Saturator(unit) => unit.automation_value(param),
             EffectUnit::Limiter(unit) => unit.automation_value(param),
             EffectUnit::Bitcrusher(unit) => unit.automation_value(param),
+            EffectUnit::Chorus(unit) => unit.automation_value(param),
             EffectUnit::Live(_) => unreachable!(),
         }
     }
@@ -2300,6 +2315,7 @@ mod tests {
             Saturator,
             Limiter,
             Bitcrusher,
+            Chorus,
         ];
         let mut count = 0;
         for kind in kinds {
@@ -2364,7 +2380,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 52);
+        assert_eq!(count, 61);
     }
 
     #[test]

@@ -138,7 +138,7 @@ pub const MIXER_VOLUME: u16 = 0;
 pub const MIXER_PAN: u16 = 1;
 
 /// Cells in an effect's parameter bank. Indices 0..8 are the EQ band gains.
-pub const EFFECT_PARAM_COUNT: usize = 42;
+pub const EFFECT_PARAM_COUNT: usize = 47;
 
 /// Fixed slots of a built-in effect's parameters (shared by every kind; a
 /// kind uses the slots [`effect_params`] lists for it).
@@ -192,6 +192,11 @@ pub enum EffectParam {
     /// BITCRUSH.
     Bits = 40,
     Downsample = 41,
+    ChorusDelay = 42,
+    ChorusSpread = 43,
+    ChorusFeedback = 44,
+    ChorusVoices = 45,
+    ChorusEnsemble = 46,
 }
 
 impl EffectParam {
@@ -264,6 +269,17 @@ pub fn effect_params(kind: BuiltinEffectKind) -> &'static [(u16, &'static str, f
             (39, "Gain", 0.0, 24.0),
             (38, "Ceiling", -12.0, 0.0),
             (14, "Release", 10.0, 1000.0),
+        ],
+        BuiltinEffectKind::Chorus => &[
+            (31, "Rate", 0.05, 20.0),
+            (30, "Sync", 0.0, 7.0),
+            (32, "Depth", 0.0, 1.0),
+            (42, "Delay", 2.0, 30.0),
+            (43, "Spread", 0.0, 1.0),
+            (44, "Feedback", -0.75, 0.75),
+            (45, "Voices", 2.0, 4.0),
+            (46, "Ensemble", 0.0, 1.0),
+            (8, "Mix", 0.0, 1.0),
         ],
         BuiltinEffectKind::Bitcrusher => &[
             (40, "Bits", 1.0, 16.0),
@@ -620,12 +636,12 @@ pub fn instrument_param_value(instrument: &crate::BuiltinInstrument, param: u16)
 const fn effect_param_unit(index: u16) -> ParamUnit {
     match index {
         0..=7 | 11 | 15 | 16 | 29 | 34 | 36..=39 => ParamUnit::Decibels,
-        8 | 10 | 21 | 28 | 32 => ParamUnit::Percent,
+        8 | 10 | 21 | 28 | 32 | 43 | 44 => ParamUnit::Percent,
         9 => ParamUnit::Seconds,
         12 => ParamUnit::Ratio,
-        13 | 14 | 20 => ParamUnit::Milliseconds,
+        13 | 14 | 20 | 42 => ParamUnit::Milliseconds,
         17 | 23 | 24 | 27 | 31 => ParamUnit::Hertz,
-        18 | 22 | 26 => ParamUnit::Boolean,
+        18 | 22 | 26 | 46 => ParamUnit::Boolean,
         19 | 25 | 30 | 33 | 35 => ParamUnit::Choice,
         40 => ParamUnit::Bits,
         41 => ParamUnit::Multiplier,
@@ -639,7 +655,7 @@ const fn effect_param_taper(index: u16) -> ParamTaper {
         // logarithmic frequency knob (`eg_hz_knob`). Key HPF deliberately
         // remains linear because its UI has a special 0 = OFF region.
         23 | 24 | 27 | 31 => ParamTaper::Logarithmic,
-        18 | 19 | 22 | 25 | 26 | 30 | 33 | 35 => ParamTaper::Stepped,
+        18 | 19 | 22 | 25 | 26 | 30 | 33 | 35 | 45 | 46 => ParamTaper::Stepped,
         _ => ParamTaper::Linear,
     }
 }
@@ -692,6 +708,18 @@ impl BuiltinEffect {
         values[EffectParam::LimiterGain.index()] = beat.limiter_gain_db;
         values[EffectParam::Bits.index()] = beat.bits;
         values[EffectParam::Downsample.index()] = beat.downsample;
+        if self.kind == BuiltinEffectKind::Chorus {
+            let chorus = &beat.chorus;
+            values[EffectParam::LfoSync.index()] =
+                crate::choice_index(&crate::LfoSync::ALL, chorus.sync);
+            values[EffectParam::LfoHz.index()] = chorus.rate_hz;
+            values[EffectParam::LfoDepth.index()] = chorus.depth;
+            values[EffectParam::ChorusDelay.index()] = chorus.delay_ms;
+            values[EffectParam::ChorusSpread.index()] = chorus.spread;
+            values[EffectParam::ChorusFeedback.index()] = chorus.feedback;
+            values[EffectParam::ChorusVoices.index()] = f32::from(chorus.voices);
+            values[EffectParam::ChorusEnsemble.index()] = flag(chorus.ensemble);
+        }
         values
     }
 
@@ -817,7 +845,7 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
 mod tests {
     use super::*;
 
-    const EFFECT_KINDS: [BuiltinEffectKind; 10] = [
+    const EFFECT_KINDS: [BuiltinEffectKind; 11] = [
         BuiltinEffectKind::Eq3,
         BuiltinEffectKind::Eq8,
         BuiltinEffectKind::VocalReverb,
@@ -828,6 +856,7 @@ mod tests {
         BuiltinEffectKind::Saturator,
         BuiltinEffectKind::Limiter,
         BuiltinEffectKind::Bitcrusher,
+        BuiltinEffectKind::Chorus,
     ];
 
     #[test]
@@ -871,6 +900,7 @@ mod tests {
                 BuiltinEffectKind::Saturator => &[34, 35, 36, 37, 8],
                 BuiltinEffectKind::Limiter => &[39, 38, 14],
                 BuiltinEffectKind::Bitcrusher => &[40, 41, 8],
+                BuiltinEffectKind::Chorus => &[31, 30, 32, 42, 43, 44, 45, 46, 8],
             };
             let actual: Vec<u16> = effect_param_infos(kind).map(|info| info.index).collect();
             assert_eq!(actual, expected, "{kind:?}");
