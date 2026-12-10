@@ -1068,9 +1068,8 @@ mod tests {
                 );
                 assert!(
                     (effect.param_values()[info.index as usize] - middle).abs() < 1e-3,
-                    "{kind:?} {} {:?}",
-                    info.name,
-                    effect.param_values()[info.index as usize] - middle
+                    "{kind:?} {}",
+                    info.name
                 );
             }
             // Restoring every original value brings the whole bank back.
