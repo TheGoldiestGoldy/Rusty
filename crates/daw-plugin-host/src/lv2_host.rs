@@ -695,25 +695,29 @@ impl ParamState {
     }
 }
 
+#[repr(align(8))]
+struct AtomStorage([u8; ATOM_BYTES]);
+
 struct AtomPort {
-    storage: Box<[u8; ATOM_BYTES]>,
+    storage: Box<AtomStorage>,
 }
 
 impl AtomPort {
     fn new() -> Self {
         Self {
-            storage: Box::new([0; ATOM_BYTES]),
+            storage: Box::new(AtomStorage([0; ATOM_BYTES])),
         }
     }
 
     fn as_mut(&mut self) -> *mut c_void {
-        self.storage.as_mut_ptr().cast()
+        self.storage.0.as_mut_ptr().cast()
     }
 
     fn clear(&mut self, sequence_type: u32) {
         // SAFETY: storage starts with an LV2_Atom_Sequence header and is
         // large enough for the fixed header.
-        let sequence = unsafe { &mut *self.storage.as_mut_ptr().cast::<sys::LV2_Atom_Sequence>() };
+        let sequence =
+            unsafe { &mut *self.storage.0.as_mut_ptr().cast::<sys::LV2_Atom_Sequence>() };
         sequence.atom.size = std::mem::size_of::<sys::LV2_Atom_Sequence_Body>() as u32;
         sequence.atom.type_ = sequence_type;
         sequence.body.unit = 0;
@@ -722,18 +726,20 @@ impl AtomPort {
 
     fn push_event(&mut self, frames: i64, body_type: u32, body: &[u8]) -> bool {
         // SAFETY: the sequence header is initialised by `clear`.
-        let sequence = unsafe { &mut *self.storage.as_mut_ptr().cast::<sys::LV2_Atom_Sequence>() };
+        let sequence =
+            unsafe { &mut *self.storage.0.as_mut_ptr().cast::<sys::LV2_Atom_Sequence>() };
         let used = sequence.atom.size as usize - std::mem::size_of::<sys::LV2_Atom_Sequence_Body>();
         let offset = std::mem::size_of::<sys::LV2_Atom_Sequence>() + used;
         let padded = (body.len() + 7) & !7;
         let total = std::mem::size_of::<sys::LV2_Atom_Event>() + padded;
-        if offset + total > self.storage.len() {
+        if offset + total > self.storage.0.len() {
             return false;
         }
         // SAFETY: the bounds above keep every write inside the storage.
         unsafe {
             let event = self
                 .storage
+                .0
                 .as_mut_ptr()
                 .add(offset)
                 .cast::<sys::LV2_Atom_Event>();
@@ -749,6 +755,7 @@ impl AtomPort {
             );
             let data = self
                 .storage
+                .0
                 .as_mut_ptr()
                 .add(offset + std::mem::size_of::<sys::LV2_Atom_Event>());
             if !body.is_empty() {
@@ -1419,7 +1426,8 @@ impl Lv2Instance {
             // Read the plug-in's atom output headers so a malformed reply is
             // visible in a diagnostic run rather than silently trusted.
             for port in &self.atom_outputs {
-                let sequence = unsafe { &*port.storage.as_ptr().cast::<sys::LV2_Atom_Sequence>() };
+                let sequence =
+                    unsafe { &*port.storage.0.as_ptr().cast::<sys::LV2_Atom_Sequence>() };
                 eprintln!(
                     "LV2 atom output type={} size={}",
                     sequence.atom.type_, sequence.atom.size
