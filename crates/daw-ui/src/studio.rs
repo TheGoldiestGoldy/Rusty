@@ -9,6 +9,10 @@ use std::{
     time::Duration,
 };
 
+use daw_core::midi_map::{
+    MidiControl, MidiLearnMode, MidiMapping, MidiMappingState, MidiOutRoute, MidiTakeover,
+    MidiTarget, TransportAction,
+};
 use daw_core::model::{AudioInputTap, TrackTapStage};
 use daw_core::{
     ArpeggioPattern, AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument,
@@ -34,6 +38,7 @@ use daw_engine::{
     monitor::RecordingMonitor,
 };
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use midir::{MidiInputConnection, MidiOutputConnection};
 
 const MASTER_ID: u32 = 900_000;
 const METRONOME_ID: u32 = 990_000;
@@ -275,11 +280,33 @@ pub struct Studio {
     /// every audio track reading its ring, so arming is a gain ramp, never a
     /// graph rebuild or a transport restart.
     track_monitors: HashMap<u64, Arc<RecordingMonitor>>,
-    midi_connection: Option<MidiInputConnection<()>>,
-    midi_receiver: Option<Receiver<RoutedMidi>>,
+    midi_connections: BTreeMap<String, MidiInputConnection<()>>,
+    midi_receivers: Vec<(String, Receiver<RoutedMidi>)>,
+    /// Hardware MIDI outputs for external instruments, keyed by port name.
+    midi_outputs: BTreeMap<String, MidiOutputConnection>,
+    /// Per-port Track/Remote/Sync flags from Settings > DEVICES.
+    midi_ports: BTreeMap<String, MidiPortSetting>,
+    /// Per-port per-channel destination table read by the input thread.
+    midi_port_targets: BTreeMap<String, PortTargets>,
+    /// Per-port Track flag shared with its router.
+    midi_port_track_flags: BTreeMap<String, Arc<AtomicBool>>,
+    /// Last hotplug scan; ports are rescanned once a second.
+    midi_last_scan: Option<Instant>,
+    /// The MIDI mappings window (Ctrl+M).
+    midi_mappings_panel: bool,
+    /// A target waiting for the next hardware control.
+    midi_learn: Option<MidiLearnArm>,
+    /// Pickup/button state per mapping ((global, index)).
+    midi_mapping_states: HashMap<(bool, usize), MidiMappingState>,
+    /// App-level transport mappings, shared by every project.
+    midi_global_mappings: Vec<MidiMapping>,
+    /// Computer keyboard as a MIDI port (K): the A-K row plays notes, Z/X
+    /// shifts the octave and C/V sets velocity.
+    computer_keyboard: bool,
+    computer_keyboard_held: HashMap<egui::Key, (u8, u8)>,
+    computer_velocity: u8,
     /// Target node and engine sender shared with the MIDI input thread.
     midi_live: LiveMidiShared,
-    midi_name: Option<String>,
     midi_held: HashMap<(u8, u8), u32>,
     midi_sustain_node: [Option<u32>; 16],
     midi_pending_panics: std::collections::BTreeSet<u32>,
@@ -727,6 +754,8 @@ impl Studio {
         project.session = None;
         project.prepare_session().expect("valid starter Session");
         let next_id = project.next_object_id().unwrap();
+        let midi_ports = load_midi_ports(settings.config_dir.as_deref());
+        let midi_global_mappings = load_global_midi_mappings(settings.config_dir.as_deref());
         let mut studio = Self {
             history: ProjectHistory::new(&project),
             autosaved_revision: 0,
@@ -785,10 +814,21 @@ impl Studio {
             top_bar_meter_rect: Rect::NOTHING,
             recorder: None,
             track_monitors: HashMap::new(),
-            midi_connection: None,
-            midi_receiver: None,
+            midi_connections: BTreeMap::new(),
+            midi_receivers: Vec::new(),
+            midi_outputs: BTreeMap::new(),
+            midi_ports,
+            midi_port_targets: BTreeMap::new(),
+            midi_port_track_flags: BTreeMap::new(),
+            midi_last_scan: None,
+            midi_mappings_panel: false,
+            midi_learn: None,
+            midi_mapping_states: HashMap::new(),
+            midi_global_mappings,
+            computer_keyboard: false,
+            computer_keyboard_held: HashMap::new(),
+            computer_velocity: 100,
             midi_live: LiveMidiShared::default(),
-            midi_name: None,
             midi_held: HashMap::new(),
             midi_sustain_node: [None; 16],
             midi_pending_panics: std::collections::BTreeSet::new(),
@@ -2718,7 +2758,7 @@ impl Studio {
             self.playing = false;
             self.start_playback_with_sources(false);
             self.view = visible;
-        } else if self.midi_connection.is_some()
+        } else if !self.midi_connections.is_empty()
             || self.any_audio_armed()
             || !self.plugin_editors.is_empty()
         {
@@ -3094,6 +3134,7 @@ impl Studio {
     /// Loading through the File menu and through --project shares one path.
     /// Invalid or missing files leave the current project intact.
     fn load_project_path(&mut self, path: PathBuf) {
+        self.midi_close_outputs();
         if self.recorder.is_some() {
             self.error =
                 Some("Finish and save the current WAV take before opening another project.".into());
@@ -3294,7 +3335,7 @@ impl Studio {
             self.status = "Project opened with missing audio".into();
         }
         self.dirty = false;
-        if self.midi_connection.is_some() {
+        if !self.midi_connections.is_empty() {
             self.start_midi_monitor();
         }
         self.sync_live_midi();
@@ -3540,6 +3581,7 @@ impl eframe::App for Studio {
         self.collect_retired_graphs();
         self.poll_audio_health(ctx);
         self.settings_shortcuts(ctx);
+        self.midi_learn_shortcut(ctx);
         self.meters_need_repaint = false;
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
         if self.meters_need_repaint {
@@ -3741,6 +3783,8 @@ impl eframe::App for Studio {
         self.poll_autosave(ctx);
         self.recover_window(ctx);
         self.poll_midi_events();
+        self.computer_keyboard_input(ctx);
+        self.midi_mappings_window(ctx);
         if self
             .midi_take
             .as_ref()
@@ -3781,7 +3825,7 @@ impl eframe::App for Studio {
                 self.restart_for_edit();
             }
         }
-        if self.midi_connection.is_some() {
+        if !self.midi_connections.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         if self.plugin_scan_job.is_some()
@@ -4086,6 +4130,7 @@ include!("studio_input_calibration.rs");
 include!("studio_record_timing.rs");
 include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");
+include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
 include!("studio_midi_fx_editor.rs");

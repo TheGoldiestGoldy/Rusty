@@ -116,8 +116,8 @@ impl Studio {
         if !self.arrangement_tracks_unfrozen([track_id]) {
             return;
         }
-        if self.midi_connection.is_none() {
-            self.error = Some("Connect a hardware MIDI keyboard in Devices before recording MIDI".into());
+        if !self.midi_keyboard_available() {
+            self.error = Some("Enable a MIDI port or the computer keys in Devices before recording MIDI".into());
             return;
         }
         self.prepare_recording_rate();

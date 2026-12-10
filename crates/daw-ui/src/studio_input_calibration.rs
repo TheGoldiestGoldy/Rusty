@@ -464,6 +464,37 @@ impl Studio {
         Ok(())
     }
 
+    /// Store a manual latency offset for the external instrument's return
+    /// input. The regular recording path reads it with the other input
+    /// calibrations, so an external synth's audio lines up with its MIDI.
+    fn apply_manual_input_offset(&mut self, source_id: &str, offset_ms: f32) {
+        let Some(info) = self.driver.as_ref().map(|driver| driver.info().clone()) else {
+            self.error = Some("Start the audio engine before aligning an external return".into());
+            return;
+        };
+        let Some(Ok(sources)) = self.input_devices_snapshot() else {
+            self.error = Some("Input devices are still being discovered".into());
+            return;
+        };
+        let Some(source) = sources.iter().find(|source| source.saved_id() == source_id) else {
+            self.error = Some(format!("External return input not found: {source_id}"));
+            return;
+        };
+        let channels = InputChannelMap::default();
+        let buffer_frames = self.buffer_frames;
+        let Some(key) = calibration_key_for_output(source, channels, &info, 0, buffer_frames) else {
+            self.error = Some("Cannot key this external return route".into());
+            return;
+        };
+        let frames = (f64::from(info.sample_rate) * f64::from(offset_ms) / 1000.0).round() as i64;
+        if let Err(error) = self.write_input_calibration(
+            key,
+            InputCalibration { manual: Some(frames), ..InputCalibration::default() },
+        ) {
+            self.error = Some(format!("Save external return offset: {error}"));
+        }
+    }
+
     fn begin_input_calibration(&mut self, source: CaptureSource, channels: InputChannelMap) {
         if self.playing
             || self.recorder.is_some()

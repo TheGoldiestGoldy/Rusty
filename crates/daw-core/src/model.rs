@@ -51,6 +51,10 @@ pub struct Project {
     /// transparent unity-gain master with no inserts.
     #[serde(default)]
     pub master: MasterChannel,
+    /// MIDI-learn mappings saved with the project (controller to normalized
+    /// parameter or transport action). Older projects have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_mappings: Vec<crate::midi_map::MidiMapping>,
     pub tracks: Vec<Track>,
 }
 
@@ -129,6 +133,7 @@ impl Project {
             arrangement_loop: None,
             groove: crate::groove::GrooveSettings::default(),
             master: MasterChannel::default(),
+            midi_mappings: Vec::new(),
             tracks: Vec::new(),
         }
     }
@@ -685,6 +690,14 @@ pub struct Track {
     /// Arrangement automation lanes. Old projects have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<AutomationLane>,
+    /// Per-track MIDI input filter: a port and/or channel. `None` follows the
+    /// selected port on every channel. Old projects deserialize as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_input: Option<crate::midi_map::TrackMidiInput>,
+    /// Hardware MIDI output for this track, with an optional external
+    /// instrument return and its latency offset. Old projects have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_out: Option<crate::midi_map::MidiOutRoute>,
     /// Record arm. REC captures into the armed Audio or MIDI track. Old
     /// projects have no armed track.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1267,6 +1280,8 @@ impl Track {
             device_chain: None,
             instrument: None,
             automation: Vec::new(),
+            midi_input: None,
+            midi_out: None,
             armed: false,
             pitch_bend_range: default_bend_range(),
             sends: Vec::new(),
