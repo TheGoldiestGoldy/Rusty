@@ -470,6 +470,16 @@ impl World {
     /// bundle's contents.
     pub fn load_bundle(path: &Path) -> Result<Self, String> {
         let world = Self::load_all()?;
+        let target = world.bundle_uri(path)?;
+        let target = target.trim_end_matches('/');
+        let already_loaded = world.plugins().iter().any(|plugin| {
+            // SAFETY: the plugin belongs to the live world.
+            let bundle = node_string(unsafe { sys::lilv_plugin_get_bundle_uri(*plugin) });
+            bundle.trim_end_matches('/') == target
+        });
+        if already_loaded {
+            return Ok(world);
+        }
         let bundle = bundle_file_uri(world.raw, path)?;
         // SAFETY: raw and bundle are live; loading is not real-time.
         unsafe {
