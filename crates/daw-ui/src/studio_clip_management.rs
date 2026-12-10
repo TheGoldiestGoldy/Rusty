@@ -1016,23 +1016,14 @@ impl Studio {
                 merged.notes.push(note);
             }
             for lane in &midi.controllers {
+                // Crop keeps the value at both window edges, including the
+                // hidden points a left trim left before tick 0.
+                let cropped = lane.crop(0, Some(window));
                 let destination = merged.controller_mut(lane.target);
-                for point in lane.points.iter()
-                    .filter(|point| (0..=window).contains(&point.time.ticks()))
-                {
+                for point in &cropped.points {
                     let mut point = *point;
                     point.time = MusicalTime::from_ticks(point.time.ticks() + offset);
                     destination.points.push(point);
-                }
-                // Keep the curve's value at the window edge when it continued.
-                if lane.points.iter().any(|point| point.time.ticks() > window)
-                    && let Some(value) = lane.value_at(window)
-                {
-                    destination.points.push(ControllerPoint {
-                        time: MusicalTime::from_ticks(window + offset),
-                        value,
-                        step: false,
-                    });
                 }
             }
         }
@@ -1925,6 +1916,32 @@ mod consolidate_window_tests {
             "the note after the second clip's window stays hidden");
         assert!(midi.notes.iter().any(|note| note.pitch == 72
             && note.start.ticks() == 4 * PPQ));
+    }
+
+    #[test]
+    fn midi_consolidate_keeps_the_controller_value_at_a_left_trimmed_start() {
+        let mut studio = merge_studio();
+        studio.project.tracks[0].clips.truncate(1);
+        let midi = match &mut studio.project.tracks[0].clips[0].kind {
+            ClipKind::Midi(midi) => midi,
+            ClipKind::Audio(_) => panic!("demo is MIDI"),
+        };
+        let lane = midi.controller_mut(ControllerTarget::Cc(1));
+        // Hidden points before tick 0 still set the value the clip starts at.
+        lane.points.push(ControllerPoint {
+            time: MusicalTime::from_ticks(-100), value: 0.2, step: false });
+        lane.points.push(ControllerPoint {
+            time: MusicalTime::from_ticks(500), value: 0.8, step: false });
+        lane.sort();
+        studio.arrangement_selection = vec![2];
+        studio.selected_clip = Some(2);
+        studio.consolidate_midi_selection(1).unwrap();
+        let merged = &studio.project.tracks[0].clips[0];
+        let ClipKind::Midi(midi) = &merged.kind else { panic!("merged is MIDI") };
+        let lane = midi.controller(ControllerTarget::Cc(1)).unwrap();
+        let start = lane.value_at(0).unwrap();
+        assert!((start - 0.3).abs() < 0.01,
+            "the merged clip keeps the trimmed start value, got {start}");
     }
 
     #[test]
