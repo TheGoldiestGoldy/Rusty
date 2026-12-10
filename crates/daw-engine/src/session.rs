@@ -765,7 +765,7 @@ impl NodeSpec {
 mod tests {
     use super::*;
     use daw_core::PPQ;
-    use daw_core::{MusicalTime, Tempo};
+    use daw_core::{CrossfadeCurve, MusicalTime, Tempo};
 
     #[test]
     fn session_launch_uses_the_first_grid_line_that_rounds_to_a_future_frame() {
@@ -825,6 +825,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             groove: None,
+            color: None,
         };
         let plan = GroovePlan::swing(60.0, GrooveGrid::Sixteenth).unwrap();
         let voice = SessionVoice::new_grooved(&clip, Some(&plan), None, &map);
@@ -877,6 +878,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             groove: None,
+            color: None,
         };
         let mut rack = DrumRackState::default();
         let hat = rack.pad_for_note(42).unwrap();
@@ -926,6 +928,7 @@ mod tests {
             kind: ClipKind::Midi(midi),
             scale_override: None,
             groove: None,
+            color: None,
         };
         let plan = GroovePlan::swing(66.0, GrooveGrid::Sixteenth).unwrap();
         let voice = SessionVoice::new_grooved(&clip, Some(&plan), None, &map);
@@ -966,9 +969,14 @@ mod tests {
                 reversed: false,
                 pitch_semitones: 0.0,
                 fine_cents: 0.0,
+
+                crossfade_in_ms: 0,
+
+                crossfade_curve: CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         };
         SessionVoice::new(&clip).with_audio(Source::LoopedSamples {
             frames: vec![

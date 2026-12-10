@@ -403,6 +403,7 @@ mod midi_capture_tests {
                 kind: ClipKind::Midi(MidiClip::new(Vec::new())),
                 scale_override: None,
                 groove: None,
+                color: None,
             },
         );
         studio.sync_live_midi();

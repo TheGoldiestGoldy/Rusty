@@ -606,6 +606,7 @@ fn printed_clip(id: u64, path: PathBuf, start: i64, end: i64) -> Clip {
         kind: ClipKind::Audio(daw_core::AudioClip::new(path)),
         scale_override: None,
         groove: None,
+        color: None,
     }
 }
 
@@ -991,6 +992,7 @@ mod track_print_tests {
             }])),
             scale_override: None,
             groove: None,
+            color: None,
         });
         studio.project.tracks.push(track);
         studio.project.tracks[0].solo = true;

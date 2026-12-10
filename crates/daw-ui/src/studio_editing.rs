@@ -748,9 +748,12 @@ mod editing_tests {
                 source: "missing-take.wav".into(), warped: false, source_offset_frames: 0,
                 placement_offset_ns: 0,
                 gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                crossfade_in_ms: 0,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         });
         let frame = |studio: &mut Studio, events: Vec<Event>| {
             let mut top = 0.0;

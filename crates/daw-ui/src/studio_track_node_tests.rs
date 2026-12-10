@@ -33,9 +33,12 @@ mod track_node_tests {
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                crossfade_in_ms: 0,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         }
     }
 
@@ -119,6 +122,7 @@ mod session_lane_tests {
             }])),
             scale_override: None,
             groove: None,
+            color: None,
         }
     }
 
@@ -237,9 +241,12 @@ mod session_golden_tests {
                     gain: 0.8,
                     fade_in_ms: 0,
                     fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                    crossfade_in_ms: 0,
+                    crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                 }),
                 scale_override: None,
                 groove: None,
+                color: None,
             },
         );
         let mut studio = Studio::with_sample_rate(48_000);

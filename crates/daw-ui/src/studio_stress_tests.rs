@@ -94,6 +94,8 @@ mod studio_stress_tests {
                         gain: 1.0,
                         fade_in_ms: 2,
                         fade_out_ms: 2, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                        crossfade_in_ms: 0,
+                        crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                     })
                 } else {
                     ClipKind::Midi(MidiClip::new(
@@ -115,6 +117,7 @@ mod studio_stress_tests {
                     kind,
                     scale_override: None,
                     groove: None,
+                    color: None,
                 });
                 next_clip += 1;
             }

@@ -1095,9 +1095,12 @@ mod clip_edit_tests {
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
                 warped: false,
+                crossfade_in_ms: 0,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         });
         studio.project.tracks.push(audio);
         studio.next_id = studio.project.next_object_id().unwrap();
@@ -1254,9 +1257,12 @@ mod clip_edit_tests {
                     source_offset_frames: original_offset,
                     placement_offset_ns: 0,
                     gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                    crossfade_in_ms: 0,
+                    crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                 }),
                 scale_override: None,
                 groove: None,
+                color: None,
             });
             project.tracks.push(track);
             let before = project.clone();
@@ -1467,6 +1473,7 @@ mod clip_edit_tests {
         track.clips.push(Clip {
             id: 2, start: MusicalTime::from_ticks(8 * PPQ), duration: MusicalTime::from_ticks(4 * PPQ),
             kind: ClipKind::Midi(midi), scale_override: None, groove: None,
+            color: None,
         });
         project.tracks.push(track);
         let plan = SplitPlan { left_ticks: 2 * PPQ, source_advance_frames: 0, right_frames: 0 };
@@ -1627,6 +1634,8 @@ mod clip_edit_tests {
             source: "a.wav".into(), warped: false, source_offset_frames: 0,
             placement_offset_ns: 0,
             gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+            crossfade_in_ms: 0,
+            crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
         });
         let midi = ClipKind::Midi(MidiClip::default());
         assert!(track_kind_accepts_clip(TrackKind::Audio, &audio));

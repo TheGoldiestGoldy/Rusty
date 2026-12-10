@@ -198,6 +198,8 @@ pub struct LaneClip {
     pub gain: f32,
     pub fade_in_frames: u64,
     pub fade_out_frames: u64,
+    pub crossfade_frames: u64,
+    pub crossfade_curve: daw_core::CrossfadeCurve,
     pub play: ClipPlayback,
 }
 
@@ -235,6 +237,8 @@ impl LaneClipSource {
                 gain: clip.gain,
                 fade_in_frames: clip.fade_in_frames,
                 fade_out_frames: clip.fade_out_frames,
+                crossfade_frames: clip.crossfade_frames,
+                crossfade_curve: clip.crossfade_curve,
                 play: clip.play,
             },
             Self::Streamed(clip) => clip.placement,
@@ -265,6 +269,8 @@ impl LaneClipSource {
 #[derive(Debug)]
 pub struct ClipLane {
     clips: Box<[LaneClipSource]>,
+    /// Per-clip overlap-fade gains, in the same sorted order as `clips`.
+    gains: Box<[CrossfadeGain]>,
     /// `max_end[i]` = latest end among `clips[..=i]`.
     max_end: Box<[u64]>,
     /// First clip that may still sound at the last rendered position.
@@ -286,9 +292,61 @@ struct LoopSeam {
     frames: u64,
 }
 
+/// The gain shape two overlapping clips share. `in_*` fades the later clip
+/// up; `out_*` fades the earlier clip down. Both run over the same window.
+#[derive(Debug, Clone, Copy)]
+struct CrossfadeGain {
+    in_start: u64,
+    in_len: u64,
+    out_start: u64,
+    out_len: u64,
+    curve: daw_core::CrossfadeCurve,
+}
+
+impl CrossfadeGain {
+    const UNITY: Self = Self {
+        in_start: 0,
+        in_len: 0,
+        out_start: 0,
+        out_len: 0,
+        curve: daw_core::CrossfadeCurve::EqualPower,
+    };
+
+    #[inline]
+    fn gain(&self, position: u64) -> f32 {
+        let incoming = fade_shape(position, self.in_start, self.in_len, self.curve, false);
+        let outgoing = fade_shape(position, self.out_start, self.out_len, self.curve, true);
+        incoming * outgoing
+    }
+}
+
+/// One side of a crossfade. `remaining` selects the outgoing (1 -> 0) shape;
+/// otherwise the incoming clip rises from 0 to 1. An empty window is unity.
+#[inline]
+fn fade_shape(
+    position: u64,
+    start: u64,
+    len: u64,
+    curve: daw_core::CrossfadeCurve,
+    remaining: bool,
+) -> f32 {
+    if len == 0 {
+        return 1.0;
+    }
+    let x = (position.saturating_sub(start) as f32 / len as f32).clamp(0.0, 1.0);
+    let x = if remaining { 1.0 - x } else { x };
+    match curve {
+        // sin/cos pair: equal power for uncorrelated material, +3 dB when the
+        // two clips carry correlated material at the midpoint.
+        daw_core::CrossfadeCurve::EqualPower => (x * std::f32::consts::FRAC_PI_2).sin(),
+        daw_core::CrossfadeCurve::Linear => x,
+    }
+}
+
 impl ClipLane {
     fn new(mut clips: Vec<LaneClipSource>) -> Self {
         clips.sort_by_key(|clip| clip.placement().start_frame);
+        let gains = Self::crossfade_gains(&clips);
         let mut latest = 0;
         let max_end = clips
             .iter()
@@ -299,12 +357,56 @@ impl ClipLane {
             .collect();
         Self {
             clips: clips.into(),
+            gains: gains.into(),
             max_end,
             cursor: 0,
             last_position: 0,
             block: 0,
             seam: None,
         }
+    }
+
+    /// Pair each clip with the latest-starting earlier clip it overlaps. The
+    /// fade window ends at the overlap's end so a shorter fade joins later.
+    fn crossfade_gains(clips: &[LaneClipSource]) -> Vec<CrossfadeGain> {
+        let placements: Vec<_> = clips.iter().map(LaneClipSource::placement).collect();
+        let mut gains = vec![CrossfadeGain::UNITY; placements.len()];
+        for index in 1..placements.len() {
+            let current = placements[index];
+            let mut previous: Option<usize> = None;
+            for earlier in 0..index {
+                let candidate = placements[earlier];
+                if candidate.start_frame < current.start_frame
+                    && candidate.end_frame > current.start_frame
+                    && previous
+                        .is_none_or(|best| candidate.start_frame >= placements[best].start_frame)
+                {
+                    previous = Some(earlier);
+                }
+            }
+            let Some(earlier) = previous else { continue };
+            let overlap_end = placements[earlier].end_frame.min(current.end_frame);
+            let overlap = overlap_end.saturating_sub(current.start_frame);
+            if overlap == 0 {
+                continue;
+            }
+            let len = match current.crossfade_frames {
+                0 => continue,
+                u64::MAX => overlap,
+                frames => frames.min(overlap),
+            };
+            if len == 0 {
+                continue;
+            }
+            let start = overlap_end - len;
+            gains[index].in_start = start;
+            gains[index].in_len = len;
+            gains[index].curve = current.crossfade_curve;
+            gains[earlier].out_start = start;
+            gains[earlier].out_len = len;
+            gains[earlier].curve = current.crossfade_curve;
+        }
+        gains
     }
 
     pub fn len(&self) -> usize {
@@ -350,9 +452,9 @@ impl ClipLane {
             if self.max_end[index] <= position {
                 break;
             }
-            let clip = &mut self.clips[index];
-            if position < clip.placement().end_frame {
-                out.add(clip.seam_sample(position));
+            if position < self.clips[index].placement().end_frame {
+                let sample = self.clips[index].seam_sample(position);
+                out.add(sample.scaled(self.gains[index].gain(position)));
             }
         }
         out
@@ -367,13 +469,14 @@ impl ClipLane {
             self.cursor += 1;
         }
         let mut out = StereoFrame::ZERO;
-        for clip in &mut self.clips[self.cursor..] {
-            let placement = clip.placement();
+        for index in self.cursor..self.clips.len() {
+            let placement = self.clips[index].placement();
             if placement.start_frame > position {
                 break;
             }
             if position < placement.end_frame {
-                out.add(clip.sample(position, self.block, wrapped));
+                let sample = self.clips[index].sample(position, self.block, wrapped);
+                out.add(sample.scaled(self.gains[index].gain(position)));
             }
         }
         out
@@ -3379,6 +3482,8 @@ mod tests {
             fade_in_frames: 0,
             fade_out_frames: 4,
             play: ClipPlayback::NORMAL,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         }
     }
 
@@ -3419,6 +3524,8 @@ mod tests {
             fade_in_frames: 0,
             fade_out_frames: 0,
             play,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         }])
     }
 
@@ -3616,6 +3723,95 @@ mod tests {
             }
             assert_eq!(lane.sample(position, 48_000), expected, "frame {position}");
         }
+    }
+
+    fn constant_clip(
+        start: u64,
+        end: u64,
+        crossfade_frames: u64,
+        curve: daw_core::CrossfadeCurve,
+    ) -> LaneClip {
+        LaneClip {
+            frames: vec![
+                StereoFrame {
+                    left: 1.0,
+                    right: 1.0
+                };
+                256
+            ]
+            .into(),
+            start_frame: start,
+            end_frame: end,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            crossfade_frames,
+            crossfade_curve: curve,
+            play: ClipPlayback::NORMAL,
+        }
+    }
+
+    #[test]
+    fn overlap_crossfade_is_equal_power_and_documents_the_correlated_boost() {
+        let mut lane = Source::clip_lane(vec![
+            constant_clip(0, 100, 0, daw_core::CrossfadeCurve::EqualPower),
+            constant_clip(50, 150, u64::MAX, daw_core::CrossfadeCurve::EqualPower),
+        ]);
+        // Outside the overlap one clip plays alone.
+        assert!((lane.sample(49, 48_000).left - 1.0).abs() < 1e-6);
+        // At the overlap start the outgoing clip is still at unity.
+        assert!((lane.sample(50, 48_000).left - 1.0).abs() < 1e-6);
+        // Correlated material sums to sin + cos: +3.01 dB at the midpoint.
+        let mid = lane.sample(75, 48_000).left;
+        assert!(
+            (mid - std::f32::consts::SQRT_2).abs() < 1e-5,
+            "midpoint {mid}"
+        );
+        // The sine/cosine pair is continuous at the overlap's start. One sample
+        // before the cut the correlated boost is still present; at the cut the
+        // incoming clip is alone and unity.
+        let near_cut = (49.0_f32 / 50.0 * std::f32::consts::FRAC_PI_2).sin()
+            + (1.0_f32 / 50.0 * std::f32::consts::FRAC_PI_2).sin();
+        assert!((lane.sample(99, 48_000).left - near_cut).abs() < 1e-4);
+        assert!((lane.sample(100, 48_000).left - 1.0).abs() < 1e-6);
+        assert!((lane.sample(149, 48_000).left - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn linear_crossfade_sums_correlated_material_to_unity_at_the_midpoint() {
+        let mut lane = Source::clip_lane(vec![
+            constant_clip(0, 100, 0, daw_core::CrossfadeCurve::Linear),
+            constant_clip(50, 150, u64::MAX, daw_core::CrossfadeCurve::Linear),
+        ]);
+        assert!((lane.sample(50, 48_000).left - 1.0).abs() < 1e-6);
+        let at75 = lane.sample(75, 48_000).left;
+        assert!((at75 - 1.0).abs() < 1e-5, "at75 {at75}");
+        assert!((lane.sample(99, 48_000).left - 1.0).abs() < 2e-3);
+    }
+
+    #[test]
+    fn a_shorter_crossfade_joins_later_and_ends_at_the_overlap_end() {
+        let mut lane = Source::clip_lane(vec![
+            constant_clip(0, 100, 0, daw_core::CrossfadeCurve::EqualPower),
+            // Overlap is 50..100; a 20-frame fade runs 80..100.
+            constant_clip(50, 150, 20, daw_core::CrossfadeCurve::EqualPower),
+        ]);
+        assert!(
+            (lane.sample(60, 48_000).left - 1.0).abs() < 1e-6,
+            "incoming clip waits for its fade window"
+        );
+        assert!((lane.sample(90, 48_000).left - std::f32::consts::SQRT_2).abs() < 1e-5);
+        assert!((lane.sample(100, 48_000).left - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zero_crossfade_frames_keep_the_plain_sum_semantics() {
+        let mut lane = Source::clip_lane(vec![
+            constant_clip(0, 100, 0, daw_core::CrossfadeCurve::EqualPower),
+            constant_clip(50, 150, 0, daw_core::CrossfadeCurve::EqualPower),
+        ]);
+        assert!((lane.sample(75, 48_000).left - 2.0).abs() < 1e-6);
     }
 
     /// Tone, MIDI synth and a clip lane into a delayed return and a keyed

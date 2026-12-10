@@ -48,6 +48,14 @@ impl Studio {
             gain: audio.gain,
             fade_in_frames: u64::from(audio.fade_in_ms) * u64::from(self.sample_rate) / 1000,
             fade_out_frames: u64::from(audio.fade_out_ms) * u64::from(self.sample_rate) / 1000,
+            // Millisecond zero asks for the whole overlap; a positive value
+            // picks a shorter fade ending at the overlap's end.
+            crossfade_frames: if audio.crossfade_in_ms == 0 {
+                u64::MAX
+            } else {
+                u64::from(audio.crossfade_in_ms) * u64::from(self.sample_rate) / 1000
+            },
+            crossfade_curve: audio.crossfade_curve,
             play: daw_engine::ClipPlayback::new(audio.reversed, audio.playback_rate()),
         })
     }
@@ -68,6 +76,8 @@ impl Studio {
                 .max(min_fade),
             fade_out_frames: (u64::from(audio.fade_out_ms) * u64::from(self.sample_rate) / 1000)
                 .max(min_fade),
+            crossfade_frames: 0,
+            crossfade_curve: audio.crossfade_curve,
             play: daw_engine::ClipPlayback::new(audio.reversed, audio.playback_rate()),
         }
     }
@@ -80,6 +90,8 @@ impl Studio {
             gain: 1.0,
             fade_in_frames: 0,
             fade_out_frames: 0,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
             play: daw_engine::ClipPlayback::NORMAL,
         }
     }

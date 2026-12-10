@@ -404,9 +404,12 @@ mod export_tests {
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                crossfade_in_ms: 0,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         });
         studio.project.tracks.push(take);
         studio.project.tracks.push(Track::new(group_id, "Vocals bus", TrackKind::Group));
@@ -537,6 +540,7 @@ mod export_tests {
             }),
             scale_override: None,
             groove: None,
+            color: None,
         });
         let mut volume = AutomationLane::new(AutomationTarget::Volume);
         volume.set_point(MusicalTime::ZERO, 1.0);
@@ -1564,6 +1568,7 @@ mod export_tests {
             }),
             scale_override: None,
             groove: None,
+            color: None,
         });
         studio.project.tracks.push(track);
 

@@ -11,10 +11,10 @@ use daw_core::sampler::SamplerState;
 use daw_core::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationSegment, AutomationTarget, BuiltinEffect,
     BuiltinEffectKind, BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind,
-    ControllerLane, ControllerPoint, ControllerTarget, MidiClip, MidiEffect, MidiEffectKind,
-    MidiNote, MusicalTime, PitchClass, Project, ProjectSnapshot, RecordInputChannels,
-    ScaleDefinition, ScaleMode, SidechainConfig, Tempo, TimeSignature, Track, TrackKind, TrackSend,
-    load_project_bytes, project_to_json,
+    ControllerLane, ControllerPoint, ControllerTarget, CrossfadeCurve, MidiClip, MidiEffect,
+    MidiEffectKind, MidiNote, MusicalTime, PitchClass, Project, ProjectSnapshot,
+    RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo, TimeSignature, Track,
+    TrackKind, TrackSend, load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -112,6 +112,7 @@ fn full_project() -> Project {
             ScaleMode::Major,
         )),
         groove: Some(ClipGroove::new(GrooveTemplate::Swing16, 70.0, 7)),
+        color: None,
     });
     drums.session_slots.insert(
         1,
@@ -122,6 +123,7 @@ fn full_project() -> Project {
             kind: ClipKind::Midi(notes),
             scale_override: None,
             groove: None,
+            color: None,
         },
     );
     drums.pitch_bend_range = 12;
@@ -230,9 +232,14 @@ fn full_project() -> Project {
             reversed: false,
             pitch_semitones: 0.0,
             fine_cents: 0.0,
+
+            crossfade_in_ms: 0,
+
+            crossfade_curve: CrossfadeCurve::EqualPower,
         }),
         scale_override: None,
         groove: None,
+        color: None,
     });
     let mut return_track = Track::new(7, "A Return", TrackKind::Return);
     let mut reverb = BuiltinEffect::new(BuiltinEffectKind::VocalReverb);

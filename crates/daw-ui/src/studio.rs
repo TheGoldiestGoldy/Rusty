@@ -664,6 +664,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
 
@@ -689,6 +690,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(bass_notes)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(bass);
 
@@ -718,6 +720,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(chord_notes)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(chords);
 
@@ -1149,9 +1152,12 @@ impl Studio {
                 reversed: false,
                 pitch_semitones: 0.0,
                 fine_cents: 0.0,
+                crossfade_in_ms: 0,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         };
         if self.view == View::Session {
             track
@@ -1236,6 +1242,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
             groove: None,
+            color: None,
         };
         if self.view == View::Session {
             track

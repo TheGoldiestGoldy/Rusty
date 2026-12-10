@@ -1703,6 +1703,7 @@ impl Studio {
                         kind: ClipKind::Audio(audio),
                         scale_override: None,
                         groove: None,
+                        color: None,
                     });
                     self.selected_track = Some(recording.track_id);
                     self.selected_clip = Some(id);
@@ -1948,6 +1949,7 @@ mod recorder_tests {
             id: 20, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Audio(AudioClip::new(source_path)),
             scale_override: None, groove: None,
+            color: None,
         });
         let mut slower = Track::new(3, "Slower silent return", TrackKind::Return);
         slower.effects = vec![BuiltinEffect::new(BuiltinEffectKind::Limiter); 2];
@@ -2689,9 +2691,12 @@ mod recorder_tests {
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                crossfade_in_ms: 0,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
 

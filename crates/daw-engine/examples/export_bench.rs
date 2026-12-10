@@ -61,6 +61,8 @@ fn track_lanes(builder: &mut GraphBuilder, tracks: u32, clips_per_track: u64, ef
                 fade_in_frames: 64,
                 fade_out_frames: 64,
                 play: daw_engine::ClipPlayback::NORMAL,
+                crossfade_frames: 0,
+                crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
             })
             .collect();
         let mut node = NodeSpec::audio(id, Source::clip_lane(clips));
