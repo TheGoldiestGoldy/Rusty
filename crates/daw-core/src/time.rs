@@ -251,9 +251,7 @@ impl TempoMap {
                 ramps.insert(shifted);
             }
         }
-        if !changes.contains_key(&0) {
-            changes.insert(0, tempo_after);
-        }
+        changes.entry(0).or_insert(tempo_after);
         self.changes = changes;
         self.ramp_starts = ramps;
         Ok(())

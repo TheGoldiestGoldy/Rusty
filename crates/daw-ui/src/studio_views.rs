@@ -5,6 +5,8 @@
 const TRACK_HEADER_W: f32 = 226.0;
 const TIMELINE_TOP: f32 = 38.0;
 const MARKER_STRIP_H: f32 = 15.0;
+/// One drawn overlap fade: (clip id, x0, x1, handle x, top, bottom, ticks, ms).
+type CrossfadeDraw = (u64, f32, f32, f32, f32, f32, i64, u32);
 const TEMPO_LANE_HEIGHT: f32 = 70.0;
 const TRACK_ROW_H: f32 = 78.0;
 const AUDIO_TRACK_ROW_H: f32 = 98.0;
@@ -1973,7 +1975,7 @@ impl Studio {
                 }
 
                 // Crossfades between overlapping audio clips on each track.
-                let mut crossfades: Vec<(u64, f32, f32, f32, f32, f32, i64, u32)> = Vec::new();
+                let mut crossfades: Vec<CrossfadeDraw> = Vec::new();
                 for &(track_idx, _) in &visible_tracks {
                     let track = &self.project.tracks[track_idx];
                     let Some((_, row_top, _)) = row_spans.iter()
@@ -2279,23 +2281,22 @@ impl Studio {
                 let marker_response = ui.interact(marker_lane,
                     egui::Id::new("arrangement_markers"), Sense::click_and_drag())
                     .help("MARKERS", "Click a marker to jump. Double-click to rename. Right-click for more.");
-                if marker_response.double_clicked() || marker_response.clicked() {
-                    if let Some(pos) = marker_response.interact_pointer_pos() {
-                        let hit = self.project.markers.iter()
-                            .map(|marker| (marker.id,
-                                lanes_left + marker.at.ticks() as f32 / PPQ as f32 * self.zoom))
-                            .filter(|(_, x)| pos.x >= *x - 4.0 && pos.x <= *x + 10.0)
-                            .min_by(|a, b| (pos.x - a.1).abs().total_cmp(&(pos.x - b.1).abs()));
-                        if let Some((id, _)) = hit {
-                            if marker_response.double_clicked() {
-                                if let Some(marker) = self.project.markers.iter().find(|m| m.id == id) {
-                                    self.marker_rename = Some((id, marker.name.clone()));
-                                }
-                            } else if let Some(tick) = self.project.markers.iter()
-                                .find(|m| m.id == id).map(|m| m.at.ticks()) {
-                                seek_to = Some(tempo_map.sample_frame_at(
-                                    MusicalTime::from_ticks(tick), self.sample_rate).unwrap_or(0));
+                if (marker_response.double_clicked() || marker_response.clicked())
+                    && let Some(pos) = marker_response.interact_pointer_pos() {
+                    let hit = self.project.markers.iter()
+                        .map(|marker| (marker.id,
+                            lanes_left + marker.at.ticks() as f32 / PPQ as f32 * self.zoom))
+                        .filter(|(_, x)| pos.x >= *x - 4.0 && pos.x <= *x + 10.0)
+                        .min_by(|a, b| (pos.x - a.1).abs().total_cmp(&(pos.x - b.1).abs()));
+                    if let Some((id, _)) = hit {
+                        if marker_response.double_clicked() {
+                            if let Some(marker) = self.project.markers.iter().find(|m| m.id == id) {
+                                self.marker_rename = Some((id, marker.name.clone()));
                             }
+                        } else if let Some(tick) = self.project.markers.iter()
+                            .find(|m| m.id == id).map(|m| m.at.ticks()) {
+                            seek_to = Some(tempo_map.sample_frame_at(
+                                MusicalTime::from_ticks(tick), self.sample_rate).unwrap_or(0));
                         }
                     }
                 }

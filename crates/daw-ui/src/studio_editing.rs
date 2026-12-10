@@ -1529,8 +1529,8 @@ mod time_edit_tests {
         assert_eq!(right.duration.ticks(), 6 * PPQ);
         // Objects after the insertion point moved by the inserted length.
         assert_eq!(studio.project.markers[0].at.ticks(), 5 * PPQ);
-        assert_eq!(studio.project.tempo_map
-            .changes().find(|(at, _)| at.ticks() == 5 * PPQ).is_some(), true);
+        assert!(studio.project.tempo_map
+            .changes().any(|(at, _)| at.ticks() == 5 * PPQ));
         assert_eq!(studio.project.tracks[0].automation[0].points[0].time.ticks(), 7 * PPQ);
         // Every track with arrangement clips split at the same transaction.
         for track in studio.project.tracks.iter().filter(|track| !track.clips.is_empty()) {
