@@ -8,7 +8,7 @@ use crate::plugin_editor::{EditorCommand, EditorFailure, EditorState};
 use crate::plugin_params::{
     LIVE_PARAM_CAPACITY, LiveParamEvent, PluginParamInfo, PluginParamTable, PluginParamValue,
 };
-use daw_core::{PPQ, TempoMap, TimeSignature};
+use daw_core::{PPQ, TempoMap, TimeSignature, meter::MeterTimeline, time::TempoTimeline};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc, Condvar, Mutex,
@@ -161,67 +161,51 @@ impl PluginTransport {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct TempoSegment {
-    frame: u64,
-    beats: f64,
-    bpm: f64,
-}
-
-/// Immutable tempo lookup prepared off the audio callback with the graph.
-/// Per-block queries are allocation-free and binary-search a slice.
+/// Immutable project clock and meter prepared off the audio callback.
 #[derive(Clone, Debug)]
 pub struct PluginTransportTimeline {
     sample_rate: u32,
-    time_signature: TimeSignature,
-    segments: Vec<TempoSegment>,
+    timing: std::sync::Arc<(TempoTimeline, MeterTimeline)>,
 }
 
 impl PluginTransportTimeline {
     pub fn new(sample_rate: u32, tempo_map: &TempoMap, time_signature: TimeSignature) -> Self {
-        let mut segments: Vec<TempoSegment> = Vec::new();
-        for (time, tempo) in tempo_map.changes() {
-            let Ok(frame) = tempo_map.sample_frame_at(time, sample_rate) else {
-                continue;
-            };
-            let segment = TempoSegment {
-                frame,
-                beats: time.ticks() as f64 / PPQ as f64,
-                bpm: tempo.bpm(),
-            };
-            if let Some(previous) = segments.last_mut()
-                && previous.frame == frame
-            {
-                *previous = segment;
-            } else {
-                segments.push(segment);
-            }
-        }
-        if segments.is_empty() {
-            segments.push(TempoSegment {
-                frame: 0,
-                beats: 0.0,
-                bpm: 120.0,
-            });
-        }
+        Self::with_meter_changes(sample_rate, tempo_map, time_signature, &[])
+    }
+
+    pub(crate) fn with_meter_changes(
+        sample_rate: u32,
+        tempo_map: &TempoMap,
+        time_signature: TimeSignature,
+        changes: &[(u32, TimeSignature)],
+    ) -> Self {
+        let sample_rate = sample_rate.max(1);
+        let clock = TempoTimeline::new(tempo_map, sample_rate).unwrap_or_else(|_| {
+            TempoTimeline::new(&TempoMap::default(), sample_rate).expect("valid default tempo")
+        });
         Self {
-            sample_rate: sample_rate.max(1),
-            time_signature,
-            segments,
+            sample_rate,
+            timing: std::sync::Arc::new((clock, MeterTimeline::new(time_signature, changes))),
         }
     }
 
-    fn beats_at(&self, frame: u64) -> (f64, f64) {
-        let index = self
-            .segments
-            .partition_point(|segment| segment.frame <= frame)
-            .saturating_sub(1);
-        let segment = self.segments[index];
-        let elapsed = frame.saturating_sub(segment.frame) as f64;
-        (
-            segment.beats + elapsed * segment.bpm / (60.0 * f64::from(self.sample_rate)),
-            segment.bpm,
-        )
+    pub(crate) fn click_at(&self, frame: u64) -> (u64, u64, bool) {
+        let (clock, meters) = &*self.timing;
+        let (tick, _) = clock.position_at_frame(frame as f64 + 0.5);
+        let tick = tick as i64;
+        let beat_at_tick = |tick| {
+            let (_, bar_start, meter) = meters.bar_at_tick(tick);
+            let length = 4 * PPQ / i64::from(meter.denominator);
+            let start = tick - (tick - bar_start) % length;
+            (start, start.saturating_add(length), start == bar_start)
+        };
+        let (mut beat, mut next, mut accent) = beat_at_tick(tick);
+        if clock.frame_at_tick(beat) > frame {
+            (beat, next, accent) = beat_at_tick(beat.saturating_sub(1).max(0));
+        } else if clock.frame_at_tick(next) <= frame && next > beat {
+            (beat, next, accent) = beat_at_tick(next);
+        }
+        (clock.frame_at_tick(beat), clock.frame_at_tick(next), accent)
     }
 
     pub fn at(
@@ -231,13 +215,19 @@ impl PluginTransportTimeline {
         recording: bool,
         loop_range: Option<(u64, u64)>,
     ) -> PluginTransport {
-        let (song_pos_beats, tempo) = self.beats_at(frame);
-        let quarters_per_bar = f64::from(self.time_signature.numerator) * 4.0
-            / f64::from(self.time_signature.denominator.max(1));
-        let bar = (song_pos_beats / quarters_per_bar).floor();
+        let (clock, meters) = &*self.timing;
+        let (tick, tempo) = clock.position_at_frame(frame as f64);
+        let rounded_tick = tick.round() as i64;
+        // A rounded bar-boundary frame belongs to the new bar even when
+        // its continuous position falls fractionally before that boundary.
+        let meter_tick = if clock.frame_at_tick(rounded_tick) == frame {
+            rounded_tick
+        } else {
+            tick as i64
+        };
+        let (bar, bar_start, meter) = meters.bar_at_tick(meter_tick);
         let (loop_start, loop_end) = loop_range.unwrap_or((0, 0));
-        let (loop_start_beats, _) = self.beats_at(loop_start);
-        let (loop_end_beats, _) = self.beats_at(loop_end);
+        let beats = |frame| clock.position_at_frame(frame as f64).0 / PPQ as f64;
         let mut flags = 0;
         if playing {
             flags |= transport_flags::PLAYING;
@@ -250,18 +240,18 @@ impl PluginTransportTimeline {
         }
         PluginTransport {
             flags,
-            time_signature_numerator: self.time_signature.numerator,
-            time_signature_denominator: self.time_signature.denominator,
+            time_signature_numerator: meter.numerator,
+            time_signature_denominator: meter.denominator,
             tempo,
-            song_pos_beats,
+            song_pos_beats: (tick / PPQ as f64).max(bar_start as f64 / PPQ as f64),
             song_pos_seconds: frame as f64 / f64::from(self.sample_rate),
-            bar_start_beats: bar * quarters_per_bar,
-            loop_start_beats,
-            loop_end_beats,
+            bar_start_beats: bar_start as f64 / PPQ as f64,
+            loop_start_beats: beats(loop_start),
+            loop_end_beats: beats(loop_end),
             loop_start_seconds: loop_start as f64 / f64::from(self.sample_rate),
             loop_end_seconds: loop_end as f64 / f64::from(self.sample_rate),
             project_frame: frame,
-            bar_number: bar.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+            bar_number: i32::try_from(bar).unwrap_or(i32::MAX),
         }
     }
 }

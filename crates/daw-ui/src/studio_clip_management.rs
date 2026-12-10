@@ -113,11 +113,6 @@ fn snapped_tick_delta(raw_ticks: i64, snap: bool, quantum: i64) -> i64 {
     }
 }
 
-/// Quantize an absolute musical position (paste, loop points) to the grid.
-fn snapped_absolute_tick(tick: i64, snap: bool, quantum: i64) -> i64 {
-    snapped_tick_delta(tick.max(0), snap, quantum)
-}
-
 #[cfg(test)]
 fn frames_for_ticks(ticks: i64, bpm: f64, sample_rate: u32) -> u64 {
     if ticks <= 0 || sample_rate == 0 || !bpm.is_finite() || bpm <= 0.0 {
@@ -419,28 +414,7 @@ fn split_clip_in_project(
 }
 
 fn tick_at_project_frame(tempo_map: &daw_core::TempoMap, sample_rate: u32, frame: u64) -> i64 {
-    let frame_at = |tick| {
-        tempo_map.sample_frame_at(MusicalTime::from_ticks(tick), sample_rate)
-            .unwrap_or(u64::MAX)
-    };
-    // Find the first tick at or after the requested frame, then compare
-    // its adjacent tick. Use the full tempo map for a shared split point.
-    let mut low = 0;
-    let mut high = i64::MAX;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        if frame_at(mid) < frame {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    let previous = low.saturating_sub(1).max(0);
-    if frame.abs_diff(frame_at(previous)) < frame.abs_diff(frame_at(low)) {
-        previous
-    } else {
-        low
-    }
+    tempo_map.tick_at_frame(frame, sample_rate).unwrap_or(0)
 }
 
 impl Studio {
@@ -698,7 +672,7 @@ impl Studio {
             return;
         }
         let raw_tick = self.tick_at_frame(self.playhead_frame);
-        let paste_tick = snapped_absolute_tick(raw_tick, self.snap, self.arrange_grid_ticks()).max(0);
+        let paste_tick = snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.grid, self.snap, raw_tick);
         let first_tick = clips.iter().map(|(_, clip)| clip.start.ticks()).min().unwrap_or(0);
         self.insert_clip_copies(clips, paste_tick.saturating_sub(first_tick), false);
     }
@@ -898,7 +872,11 @@ impl Studio {
             latest = latest.max(clip.start.ticks().saturating_add(clip.duration.ticks()));
         }
         if earliest == i64::MAX { return 0; }
-        let ticks = grid_move_delta(earliest, raw_ticks, self.snap, self.arrange_grid_ticks());
+        let ticks = if self.project.meter_changes.is_empty() {
+            grid_move_delta(earliest, raw_ticks, self.snap, self.arrange_grid_ticks())
+        } else {
+            snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.grid, self.snap, earliest.saturating_add(raw_ticks)) - earliest
+        };
         ticks.clamp(-earliest, i64::MAX - latest)
     }
 
@@ -1354,7 +1332,7 @@ mod clip_edit_tests {
         assert_eq!(snapped_tick_delta(130, true, PPQ / 4), PPQ / 4);
         assert_eq!(snapped_tick_delta(-130, true, PPQ / 4), -(PPQ / 4));
         assert_eq!(snapped_tick_delta(137, false, PPQ / 4), 137);
-        assert_eq!(snapped_absolute_tick(1800, true, PPQ / 4), PPQ * 2);
+        assert_eq!(snap_timeline_tick(TimeSignature::default(), &[], ArrangeGrid::Sixteenth, true, 1800), PPQ * 2);
     }
 
     /// The demo MIDI clip (track 1, clip 2) placed at `start` with eight

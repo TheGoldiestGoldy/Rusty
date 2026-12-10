@@ -127,6 +127,10 @@ pub enum Source {
         beats_per_bar: u8,
         beat_denominator: u8,
     },
+    TimelineMetronome {
+        timeline: PluginTransportTimeline,
+        click: (u64, u64, bool),
+    },
     /// Lightweight built-in diagnostic generator; no disk or allocations on RT.
     Tone {
         frequency_hz: f32,
@@ -498,12 +502,18 @@ pub(crate) fn metronome_click(
     }
     let beat = (position as f64 / frames_per_beat).floor() as u64;
     let beat_start = (beat as f64 * frames_per_beat).round() as u64;
-    let local = position.saturating_sub(beat_start);
+    metronome_sample(
+        position.saturating_sub(beat_start),
+        sample_rate,
+        beat.is_multiple_of(u64::from(beats_per_bar.max(1))),
+    )
+}
+
+fn metronome_sample(local: u64, sample_rate: u32, accent: bool) -> StereoFrame {
     let duration = (sample_rate as f64 * 0.035) as u64;
     if local >= duration {
         return StereoFrame::ZERO;
     }
-    let accent = beat.is_multiple_of(u64::from(beats_per_bar.max(1)));
     let freq = if accent { 1600.0_f32 } else { 1050.0_f32 };
     let decay = (-8.0 * local as f32 / duration.max(1) as f32).exp();
     let click = (std::f32::consts::TAU * freq * local as f32 / sample_rate as f32).sin()
@@ -575,6 +585,12 @@ impl Source {
                 let frames_per_beat = sample_rate as f64 * 60.0 / *bpm
                     * (4.0 / f64::from((*beat_denominator).max(1)));
                 metronome_click(position, sample_rate, frames_per_beat, *beats_per_bar)
+            }
+            Self::TimelineMetronome { timeline, click } => {
+                if !(click.0..click.1).contains(&position) {
+                    *click = timeline.click_at(position);
+                }
+                metronome_sample(position.saturating_sub(click.0), sample_rate, click.2)
             }
             Self::Tone {
                 frequency_hz,
@@ -894,6 +910,7 @@ impl Source {
                 beats_per_bar.hash(h);
                 beat_denominator.hash(h);
             }),
+            Self::TimelineMetronome { .. } => STATE_KEY_NEVER,
             Self::Tone { frequency_hz, .. } => hash_key(|h| {
                 3_u8.hash(h);
                 frequency_hz.to_bits().hash(h);
@@ -2821,6 +2838,33 @@ impl GraphBuilder {
         self
     }
 
+    pub fn project_timeline(
+        &mut self,
+        tempo_map: &TempoMap,
+        time_signature: TimeSignature,
+        meters: &[(u32, TimeSignature)],
+    ) -> Source {
+        self.plugin_transport = PluginTransportTimeline::with_meter_changes(
+            self.sample_rate,
+            tempo_map,
+            time_signature,
+            meters,
+        );
+        if meters.is_empty() && tempo_map.changes().count() == 1 {
+            return Source::Metronome {
+                bpm: tempo_map
+                    .tempo_at(daw_core::MusicalTime::ZERO)
+                    .map_or(120.0, |tempo| tempo.bpm()),
+                beats_per_bar: time_signature.numerator,
+                beat_denominator: time_signature.denominator,
+            };
+        }
+        Source::TimelineMetronome {
+            timeline: self.plugin_transport.clone(),
+            click: (0, 0, false),
+        }
+    }
+
     pub fn route(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
         self.routes.push((
             Route {
@@ -3376,6 +3420,56 @@ mod tests {
             fade_out_frames: 0,
             play,
         }])
+    }
+
+    #[test]
+    fn timeline_metronome_accents_the_seven_eight_bar_and_uses_ramp_beats_after_seek() {
+        use daw_core::{MusicalTime, PPQ, Tempo};
+        let mut map = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+        map.insert(
+            MusicalTime::from_ticks(8 * PPQ),
+            Tempo::from_bpm(140.0).unwrap(),
+        )
+        .unwrap();
+        map.set_ramp(MusicalTime::ZERO, true);
+        let mut builder = GraphBuilder::new(48_000);
+        let mut click = builder.project_timeline(
+            &map,
+            TimeSignature::default(),
+            &[(1, TimeSignature::new(7, 8).unwrap())],
+        );
+        for (tick, accent) in [
+            (4 * PPQ, true),
+            (4 * PPQ + PPQ / 2, false),
+            (4 * PPQ + 3 * PPQ, false),
+            (4 * PPQ + 7 * PPQ / 2, true),
+        ] {
+            let frame = map
+                .sample_frame_at(MusicalTime::from_ticks(tick), 48_000)
+                .unwrap();
+            assert_eq!(click.sample(frame - 1, 48_000), StereoFrame::ZERO);
+            assert_eq!(
+                click.sample(frame + 4, 48_000),
+                metronome_sample(4, 48_000, accent)
+            );
+        }
+        let frame = map
+            .sample_frame_at(MusicalTime::from_ticks(4 * PPQ), 48_000)
+            .unwrap();
+        assert_eq!(
+            click.sample(frame + 5, 48_000),
+            metronome_sample(5, 48_000, true)
+        );
+        let transport = builder.plugin_transport.at(frame, true, false, None);
+        assert_eq!(
+            (
+                transport.time_signature_numerator,
+                transport.time_signature_denominator
+            ),
+            (7, 8)
+        );
+        assert_eq!(transport.bar_number, 1);
+        assert!((transport.tempo - 120.0).abs() < 0.001);
     }
 
     #[test]

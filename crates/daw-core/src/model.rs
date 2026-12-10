@@ -22,7 +22,7 @@ pub struct Project {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_meter_changes"
+        deserialize_with = "crate::meter::deserialize_changes"
     )]
     pub meter_changes: Vec<(u32, TimeSignature)>,
     pub global_scale: Option<ScaleDefinition>,
@@ -56,22 +56,6 @@ pub struct Project {
 
 fn is_zero_u8(value: &u8) -> bool {
     *value == 0
-}
-
-fn deserialize_meter_changes<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<(u32, TimeSignature)>, D::Error> {
-    use serde::de::Error;
-
-    let mut changes = Vec::<(u32, TimeSignature)>::deserialize(deserializer)?;
-    for (_, signature) in &changes {
-        TimeSignature::new(signature.numerator, signature.denominator).map_err(D::Error::custom)?;
-    }
-    changes.sort_by_key(|entry| entry.0);
-    if changes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(D::Error::custom("two time signatures at the same bar"));
-    }
-    Ok(changes)
 }
 
 /// At most this many return channels ("A Return" … "H Return").

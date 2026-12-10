@@ -11,6 +11,7 @@ pub mod drum_rack;
 pub mod groove;
 pub mod instruments;
 pub mod lnf1_params;
+pub mod meter;
 pub mod midi_file;
 pub mod migrate;
 pub mod model;

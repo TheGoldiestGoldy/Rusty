@@ -15,6 +15,45 @@ use daw_engine::{
 static ALLOCATOR: AllocDisabler = AllocDisabler;
 
 #[test]
+fn a_mapped_click_crosses_a_ramp_and_meter_change_without_allocating() {
+    use daw_core::{MusicalTime, PPQ, Tempo, TempoMap, TimeSignature};
+    let mut map = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+    map.insert(
+        MusicalTime::from_ticks(4 * PPQ),
+        Tempo::from_bpm(140.0).unwrap(),
+    )
+    .unwrap();
+    map.set_ramp(MusicalTime::ZERO, true);
+    let mut builder = GraphBuilder::new(48_000);
+    let click = builder.project_timeline(
+        &map,
+        TimeSignature::default(),
+        &[(1, TimeSignature::new(7, 8).unwrap())],
+    );
+    builder
+        .add_node(NodeSpec::audio(1, click))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    let frame = map
+        .sample_frame_at(MusicalTime::from_ticks(4 * PPQ), 48_000)
+        .unwrap();
+    control.seek_arrangement(frame - 73, 1).unwrap();
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0; 256];
+    let mut peak = 0.0_f32;
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut block, 2);
+            peak = block
+                .iter()
+                .fold(peak, |peak, sample| peak.max(sample.abs()));
+        }
+    });
+    assert!(peak > 0.12);
+}
+
+#[test]
 fn physical_pairs_are_isolated_and_live_edits_allocate_nothing() {
     let graph = |direct_pair: Option<usize>, master_pair| {
         let mut builder = GraphBuilder::new(48_000);

@@ -237,6 +237,54 @@ fn snap_to_grid(tick: i64, snap: bool, grid_ticks: i64) -> i64 {
     (tick.max(0).saturating_add(q / 2) / q).saturating_mul(q)
 }
 
+fn snap_timeline_tick(
+    signature: TimeSignature,
+    changes: &[(u32, TimeSignature)],
+    grid: ArrangeGrid,
+    snap: bool,
+    tick: i64,
+) -> i64 {
+    let tick = tick.max(0);
+    if !snap {
+        return tick;
+    }
+    if changes.is_empty() {
+        return snap_to_grid(
+            tick,
+            true,
+            grid.ticks(daw_core::meter::bar_ticks(signature)),
+        );
+    }
+    let (left, right) = timeline_grid_interval(signature, changes, grid, tick);
+    if tick - left < right - tick { left } else { right }
+}
+
+/// Grid lines bracketing the given tick, including the line at that tick.
+fn timeline_grid_interval(
+    initial: TimeSignature,
+    changes: &[(u32, TimeSignature)],
+    grid: ArrangeGrid,
+    tick: i64,
+) -> (i64, i64) {
+    let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial, tick);
+    let start = tick - offset;
+    let bar_count = match grid {
+        ArrangeGrid::FourBars => 4,
+        ArrangeGrid::TwoBars => 2,
+        ArrangeGrid::Bar => 1,
+        _ => {
+            let meter = daw_core::meter::meter_at(changes, initial, bar);
+            let length = daw_core::meter::bar_ticks(meter);
+            let quantum = grid.ticks(length);
+            let left = offset / quantum * quantum;
+            return (start + left, start.saturating_add((left + quantum).min(length)));
+        }
+    };
+    let first = bar / bar_count * bar_count;
+    let bar_start = |bar| daw_core::meter::bar_start_tick(changes, initial, bar);
+    (bar_start(first), bar_start(first + bar_count))
+}
+
 /// Delta that moves `anchor` (the earliest selected clip) by `raw` ticks and
 /// lands it on the grid, so off-grid clips snap onto it instead of keeping
 /// their offset.
@@ -395,11 +443,19 @@ impl Studio {
         }
         let Some(anchor) = self.selected_arrangement_clips()
             .map(|(_, clip)| clip.start.ticks()).min() else { return false };
-        let step = if by_bar { self.bar_ticks() } else { self.arrange_grid_ticks() };
-        let target = if self.snap {
-            next_grid_tick(anchor, direction, step)
+        let grid = if by_bar { ArrangeGrid::Bar } else { self.grid };
+        let changes = &self.project.meter_changes;
+        let initial = self.project.time_signature;
+        let query = if direction < 0 { anchor.saturating_sub(1).max(0) } else { anchor };
+        let target = if self.snap && !changes.is_empty() {
+            let (left, right) = timeline_grid_interval(initial, changes, grid, query);
+            if direction < 0 { left } else { right }
         } else {
-            anchor.saturating_add(direction.signum() * step).max(0)
+            let (bar, _) = daw_core::meter::bar_and_offset_of_tick(changes, initial, query);
+            let meter = daw_core::meter::meter_at(changes, initial, bar);
+            let step = grid.ticks(daw_core::meter::bar_ticks(meter));
+            if self.snap { next_grid_tick(anchor, direction, step) }
+            else { anchor.saturating_add(direction.signum() * step).max(0) }
         };
         let delta = target - anchor;
         if delta == 0 {
@@ -750,6 +806,22 @@ mod editing_tests {
         assert_eq!(anchor + grid_move_delta(anchor, bar - 30, true, bar), bar);
         assert_eq!(grid_move_delta(anchor, 13, false, bar), 13);
         assert_eq!(anchor + grid_move_delta(anchor, -10 * bar, true, bar), 0, "never before zero");
+    }
+
+    #[test]
+    fn keyboard_bar_nudges_follow_a_seven_eight_change() {
+        let (mut studio, clip) = studio_with_clip();
+        studio.snap = true;
+        studio.project.meter_changes.push((1, TimeSignature::new(7, 8).unwrap()));
+        let initial = clip_start(&studio, clip);
+        studio.move_arrangement_selection(4 * PPQ - initial);
+        assert_eq!(clip_start(&studio, clip), 4 * PPQ);
+        assert!(studio.nudge_selected_clips(1, true));
+        assert_eq!(clip_start(&studio, clip), 4 * PPQ + 7 * PPQ / 2);
+        assert!(studio.nudge_selected_clips(-1, true));
+        assert_eq!(clip_start(&studio, clip), 4 * PPQ);
+        assert!(studio.nudge_selected_clips(-1, true));
+        assert_eq!(clip_start(&studio, clip), 0);
     }
 
     #[test]

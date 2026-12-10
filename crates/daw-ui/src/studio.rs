@@ -513,8 +513,12 @@ impl Studio {
         .unwrap_or(48_000)
     }
 
+    fn opening_time_signature(&self) -> TimeSignature {
+        daw_core::meter::meter_at(&self.project.meter_changes, self.project.time_signature, 0)
+    }
+
     fn bar_ticks(&self) -> i64 {
-        bar_ticks_for(self.project.time_signature)
+        bar_ticks_for(self.opening_time_signature())
     }
 
     /// Playhead shown to the user: the engine's generated frame minus the
@@ -523,9 +527,31 @@ impl Studio {
         generated.saturating_sub(delay_us.saturating_mul(u64::from(rate)) / 1_000_000)
     }
 
-    fn beats_per_bar(&self) -> f64 {
-        self.project.time_signature.numerator as f64 * 4.0
-            / self.project.time_signature.denominator as f64
+    fn playhead_step_tick(&self, direction: i64, by_beat: bool) -> i64 {
+        let current = self.tick_at_frame(self.playhead_frame);
+        let changes = &self.project.meter_changes;
+        if changes.is_empty() {
+            let bar = self.bar_ticks();
+            let step = if by_beat { (bar / 4).max(1) } else { bar };
+            return current.saturating_add(direction * step).max(0);
+        }
+        let initial_meter = self.project.time_signature;
+        let query = if direction < 0 {
+            current.saturating_sub(1).max(0)
+        } else {
+            current
+        };
+        let (left, right) = if by_beat {
+            let (bar, offset) =
+                daw_core::meter::bar_and_offset_of_tick(changes, initial_meter, query);
+            let meter = daw_core::meter::meter_at(changes, initial_meter, bar);
+            let step = 4 * PPQ / i64::from(meter.denominator.max(1));
+            let left = query - offset % step;
+            (left, left.saturating_add(step))
+        } else {
+            timeline_grid_interval(initial_meter, changes, ArrangeGrid::Bar, query)
+        };
+        if direction < 0 { left } else { right }
     }
 
     fn seek_to_frame(&mut self, frame: u64) {
@@ -1484,7 +1510,11 @@ impl Studio {
             self.session_meters.clear();
         }
         let mut builder = GraphBuilder::new(self.sample_rate);
-        builder.plugin_transport(&self.project.tempo_map, self.project.time_signature);
+        let click_source = builder.project_timeline(
+            &self.project.tempo_map,
+            self.project.time_signature,
+            &self.project.meter_changes,
+        );
         let bpm = self
             .project
             .tempo_map
@@ -1492,19 +1522,13 @@ impl Studio {
             .map_or(120.0, |tempo| tempo.bpm());
         // DELAY and FILTER LFO sync to the opening tempo; a tempo change
         // rebuilds the graph.
+        let opening_meter = self.opening_time_signature();
         let rack_tempo = daw_engine::beat_effects::RackTempo {
             bpm: bpm as f32,
-            quarters_per_bar: self.project.time_signature.numerator as f32 * 4.0
-                / self.project.time_signature.denominator.max(1) as f32,
+            quarters_per_bar: opening_meter.numerator as f32 * 4.0
+                / opening_meter.denominator.max(1) as f32,
         };
-        let mut click = NodeSpec::audio(
-            METRONOME_ID,
-            Source::Metronome {
-                bpm,
-                beats_per_bar: self.project.time_signature.numerator,
-                beat_denominator: self.project.time_signature.denominator,
-            },
-        );
+        let mut click = NodeSpec::audio(METRONOME_ID, click_source);
         click.gain = if self.project.metronome_enabled {
             self.project.metronome_volume.clamp(0.0, 1.0)
         } else {
@@ -1717,7 +1741,7 @@ impl Studio {
                                     rack_tempo.bpm,
                                     self.project.global_scale,
                                 )
-                                .with_time_signature(self.project.time_signature),
+                                .with_time_signature(opening_meter),
                             ));
                         }
                         spec.gain = self.project.source_gain(track);
@@ -3612,15 +3636,8 @@ impl eframe::App for Studio {
                     false
                 };
                 if (key_left || key_right) && !moved_clip {
-                    let beat_ticks = (self.bar_ticks() / 4).max(1);
-                    let step = if shift { beat_ticks } else { self.bar_ticks() };
-                    let current = self.tick_at_frame(self.playhead_frame);
-                    let target = if key_left {
-                        current - step
-                    } else {
-                        current + step
-                    };
-                    let frame = self.tick_to_frame(target.max(0));
+                    let target = self.playhead_step_tick(if key_left { -1 } else { 1 }, shift);
+                    let frame = self.tick_to_frame(target);
                     self.seek_to_frame(frame);
                 }
             }

@@ -597,6 +597,65 @@ mod export_tests {
     }
 
     #[test]
+    fn ramp_and_seven_eight_match_analytic_note_frames_in_playback_and_export() {
+        let (mut studio, _) = automated_studio();
+        studio.project.metronome_enabled = false;
+        let seven_eight = TimeSignature::new(7, 8).unwrap();
+        studio.apply_tempo_lane_edit(TempoLaneEdit::Meter(1, seven_eight));
+        let start = 4 * PPQ;
+        let end = start + 7 * PPQ / 2;
+        let at = MusicalTime::from_ticks;
+        for (tick, bpm) in [(0, 100.0), (start, 100.0), (end, 140.0)] {
+            studio.apply_tempo_lane_edit(TempoLaneEdit::Point { original: None, at: at(tick), bpm });
+        }
+        studio.apply_tempo_lane_edit(TempoLaneEdit::Ramp(at(start), true));
+        assert_eq!(snap_timeline_tick(studio.project.time_signature, &studio.project.meter_changes, ArrangeGrid::Bar, true, end + 1), end);
+        assert_eq!(daw_core::meter::bar_start_tick(&studio.project.meter_changes,
+            studio.project.time_signature, 2), end);
+        let track = studio.project.track_mut(91).unwrap();
+        track.automation.clear();
+        let ClipKind::Midi(clip) = &mut track.clips[0].kind else { unreachable!() };
+        let ticks = [start, start + PPQ, end];
+        clip.notes.truncate(ticks.len());
+        for (note, tick) in clip.notes.iter_mut().zip(ticks) {
+            note.start = at(tick);
+            note.duration = at(PPQ / 4);
+        }
+        let expected = ticks.map(|tick| {
+            let ramp_quarters = 3.5_f64;
+            let bpm = 100.0 + 40.0 * (tick - start) as f64 / (end - start) as f64;
+            ((2.4 + 60.0 * ramp_quarters / 40.0 * (bpm / 100.0).ln()) * 48_000.0).round() as u64
+        });
+        let notes: Vec<_> = studio.compiled_midi_events().into_iter().filter_map(|(frame, command)| {
+            matches!(command, EngineCommand::NoteOn { .. }).then_some(frame)
+        }).collect();
+        assert_eq!(notes, expected);
+        let frames = studio.tick_to_frame(8 * PPQ);
+        let schedule = studio.compiled_arrangement_schedule();
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let file = std::env::temp_dir().join(format!("rusty-ramp-meter-{}.wav", std::process::id()));
+        render_mix_to_wav(graph, &schedule, frames, &file, 48_000).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        let _ = fs::remove_file(&file);
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut buffer = [0.0; 442 * 2];
+        for samples in exported.chunks(buffer.len()) {
+            engine.process_interleaved(&mut buffer, 2);
+            assert_eq!(samples, &buffer[..samples.len()]);
+        }
+        for frame in expected {
+            let index = frame as usize * 2;
+            assert!(exported[index - 32..index].iter().all(|&sample| sample == 0.0));
+            assert!(exported[index..index + 512].iter().any(|sample| sample.abs() > 0.001));
+        }
+    }
+
+    #[test]
     fn export_is_sample_identical_to_playback_and_carries_automation() {
         let (mut studio, frames) = automated_studio();
         let file = std::env::temp_dir()
