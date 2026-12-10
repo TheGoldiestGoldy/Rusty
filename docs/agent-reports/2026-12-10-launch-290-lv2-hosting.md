@@ -33,7 +33,7 @@ No GUI screenshots were taken; the UI paths were compiled and unit-tested, not c
 | Format | `cargo +1.97.0 fmt --all -- --check` | Passed |
 | Strict Clippy | `cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Workspace tests | `cargo +1.97.0 test --workspace --locked` | **1068 passed, 0 failed, 36 ignored** |
-| RT allocation guard | `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | **55 passed** |
+| RT allocation guard | `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | **54 passed** |
 | LV2 worker tests | `cargo +1.97.0 test -p daw-plugin-host --test lv2_fixture --locked` | **9 passed** (mono, stereo, MIDI/transport, state, unsupported port, crash, hang fixture build, log, worker response) |
 | Notices | `python3 scripts/generate-third-party-notices.py --check` | Passed |
 | Fixture graph probes | `daw-ui --probe-live-lv2` / `--probe-live-lv2-instrument` | 400 blocks mono and stereo, 550 blocks instrument, **0 fallback/missed blocks**, 44.1 kHz, 512-frame pipe bridge |
@@ -65,7 +65,7 @@ These are device-free graph renders. **No speaker, listening or physical latency
 - Branch: `launch/290-lv2-hosting`, base `fd0a5fce53bd75f78cb8f89a6bd7ee3876a7bda6` (origin/main at pickup).
 - Committed: yes (see the handoff for the exact tested head). Pushed: pending review/authorization.
 - Changed paths: listed in the handoff.
-- Logs: `/home/johnny/.cache/rusty-build/brief290-logs/` (`final4-workspace.log`, `final4-clippy.log`, `final4-rt.log`, `fixture-verify.log`, `probes.log`).
+- Logs: `/home/johnny/.cache/rusty-build/brief290-logs/` (`final5-workspace.log`, `final5-clippy.log`, `final5-rt.log`, `fixture-verify.log`, `probes.log`).
 - No secrets; all fixture sources are original GPL-3.0-or-later test code.
 
 ## 7. Next-agent handoff
