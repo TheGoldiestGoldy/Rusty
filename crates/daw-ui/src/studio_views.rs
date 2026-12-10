@@ -107,34 +107,33 @@ fn tempo_lane_ui(
                     });
                     ui.close();
                 }
-                ui.menu_button(format!("Time signature at bar {}", bar + 1), |ui| {
-                    let mut signature = ui
-                        .ctx()
-                        .data(|data| data.get_temp::<TimeSignature>(signature_id))
-                        .unwrap_or_else(|| daw_core::meter::meter_at(meters.1, meters.0, bar));
-                    ui.add(
-                        egui::DragValue::new(&mut signature.numerator)
-                            .range(1..=32)
-                            .prefix("Beats  "),
-                    );
-                    egui::ComboBox::from_id_salt("meter_denominator")
-                        .selected_text(format!("1/{}", signature.denominator))
-                        .show_ui(ui, |ui| {
-                            for denominator in [1, 2, 4, 8, 16, 32] {
-                                ui.selectable_value(
-                                    &mut signature.denominator,
-                                    denominator,
-                                    format!("1/{denominator}"),
-                                );
-                            }
-                        });
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(signature_id, signature));
-                    if ui.button("Apply").clicked() {
-                        edit = Some(TempoLaneEdit::Meter(bar_index, signature));
-                        ui.close();
+                ui.separator();
+                ui.label(format!("Time signature at bar {}", bar + 1));
+                let mut signature = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<TimeSignature>(signature_id))
+                    .unwrap_or_else(|| daw_core::meter::meter_at(meters.1, meters.0, bar));
+                ui.add(
+                    egui::DragValue::new(&mut signature.numerator)
+                        .range(1..=32)
+                        .prefix("Beats  ")
+                        .update_while_editing(false),
+                );
+                ui.horizontal(|ui| {
+                    for denominator in [1, 2, 4, 8, 16, 32] {
+                        ui.selectable_value(
+                            &mut signature.denominator,
+                            denominator,
+                            format!("1/{denominator}"),
+                        );
                     }
                 });
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(signature_id, signature));
+                if ui.button("Apply").clicked() {
+                    edit = Some(TempoLaneEdit::Meter(bar_index, signature));
+                    ui.close();
+                }
             });
     }
 
@@ -2651,6 +2650,50 @@ mod track_lane_context_tests {
         assert!(studio.set_time_signature(7, 8));
         assert_eq!(studio.project.meter_changes, vec![(3, later_meter)]);
         assert_eq!(studio.opening_time_signature(), seven_eight);
+    }
+
+    #[test]
+    fn tempo_lane_context_menu_can_author_seven_eight_at_bar_two() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.zoom = 80.0;
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("show_arrangement_tempo"), true));
+        let plain = egui::Modifiers::NONE;
+        for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], plain); }
+        let lane = ctx.read_response(egui::Id::new("arrangement_tempo_lane")).unwrap().rect;
+        let point = Pos2::new(lane.left() + 4.5 * studio.zoom, lane.bottom() - 10.0);
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton { pos: point, button: egui::PointerButton::Secondary, pressed, modifiers: plain };
+            arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(point), click], plain);
+        }
+        let label_pos = |studio: &mut Studio, label: &str| {
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 480.0))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
+            });
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text().starts_with(label) => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing menu label {label}"))
+        };
+        let click_label = |studio: &mut Studio, label| {
+            let pos = label_pos(studio, label);
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, studio, vec![egui::Event::PointerMoved(pos), pointer_button(pos, pressed, plain)], plain);
+            }
+        };
+        label_pos(&mut studio, "Time signature at bar 2");
+        click_label(&mut studio, "Beats");
+        arrangement_frame(&ctx, &mut studio, vec![egui::Event::Text("7".into())], plain);
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: plain };
+        arrangement_frame(&ctx, &mut studio, vec![enter], plain);
+        click_label(&mut studio, "1/8");
+        click_label(&mut studio, "Apply");
+        assert_eq!(studio.project.meter_changes, vec![(1, TimeSignature::new(7, 8).unwrap())]);
     }
 
     #[test]
