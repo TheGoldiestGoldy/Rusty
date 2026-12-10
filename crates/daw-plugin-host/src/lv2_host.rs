@@ -1436,12 +1436,10 @@ impl Lv2Instance {
             // Read the plug-in's atom output headers so a malformed reply is
             // visible in a diagnostic run rather than silently trusted.
             for port in &self.atom_outputs {
-                let sequence =
-                    unsafe { &*port.storage.0.as_ptr().cast::<sys::LV2_Atom_Sequence>() };
-                eprintln!(
-                    "LV2 atom output type={} size={}",
-                    sequence.atom.type_, sequence.atom.size
-                );
+                let header = &port.storage.0[..8];
+                let type_ = u32::from_le_bytes(header[0..4].try_into().expect("four"));
+                let size = u32::from_le_bytes(header[4..8].try_into().expect("four"));
+                eprintln!("LV2 atom output type={type_} size={size}");
             }
         }
         let mut out_l = [0.0_f32; LV2_BLOCK];

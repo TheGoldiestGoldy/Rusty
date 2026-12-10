@@ -375,10 +375,19 @@ fn main() -> ExitCode {
     match status {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            // Errors can contain plug-in paths; keep them off stderr unless
-            // the developer explicitly asks for diagnosis.
+            // Errors can contain plug-in paths and URIs. The diagnostic branch
+            // prints only a whitelisted category, never the raw error.
+            let diagnostic = if err.starts_with("Unsupported LV2 port shape") {
+                "Unsupported LV2 port shape"
+            } else if err.starts_with("LV2 instantiate failed") {
+                "LV2 instantiate failed"
+            } else if err.starts_with("Unknown LV2 plug-in") {
+                "Unknown LV2 plug-in"
+            } else {
+                "the plug-in could not be processed (details withheld)"
+            };
             if std::env::var_os("RUSTY_DEBUG_WORKER").is_some() {
-                eprintln!("Plugin worker error: {err}");
+                eprintln!("Plugin worker error: {diagnostic}");
             } else {
                 eprintln!(
                     "Plugin worker error: the plug-in could not be processed (details withheld)"
