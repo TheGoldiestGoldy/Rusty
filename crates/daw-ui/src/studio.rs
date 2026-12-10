@@ -513,8 +513,12 @@ impl Studio {
         .unwrap_or(48_000)
     }
 
+    fn opening_time_signature(&self) -> TimeSignature {
+        daw_core::meter::meter_at(&self.project.meter_changes, self.project.time_signature, 0)
+    }
+
     fn bar_ticks(&self) -> i64 {
-        bar_ticks_for(self.project.time_signature)
+        bar_ticks_for(self.opening_time_signature())
     }
 
     /// Playhead shown to the user: the engine's generated frame minus the
@@ -1491,10 +1495,11 @@ impl Studio {
             .map_or(120.0, |tempo| tempo.bpm());
         // DELAY and FILTER LFO sync to the opening tempo; a tempo change
         // rebuilds the graph.
+        let opening_meter = self.opening_time_signature();
         let rack_tempo = daw_engine::beat_effects::RackTempo {
             bpm: bpm as f32,
-            quarters_per_bar: self.project.time_signature.numerator as f32 * 4.0
-                / self.project.time_signature.denominator.max(1) as f32,
+            quarters_per_bar: opening_meter.numerator as f32 * 4.0
+                / opening_meter.denominator.max(1) as f32,
         };
         let mut click = NodeSpec::audio(METRONOME_ID, click_source);
         click.gain = if self.project.metronome_enabled {
@@ -1709,7 +1714,7 @@ impl Studio {
                                     rack_tempo.bpm,
                                     self.project.global_scale,
                                 )
-                                .with_time_signature(self.project.time_signature),
+                                .with_time_signature(opening_meter),
                             ));
                         }
                         spec.gain = self.project.source_gain(track);

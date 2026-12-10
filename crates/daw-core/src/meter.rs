@@ -67,19 +67,21 @@ pub fn meter_at(
 }
 
 /// Tick where `bar` starts. Requires sorted `changes`.
-pub fn bar_start_tick(changes: &[(u32, TimeSignature)], initial: TimeSignature, bar: u32) -> i64 {
+pub fn bar_start_tick(changes: &[(u32, TimeSignature)], initial: TimeSignature, bar: u64) -> i64 {
     let mut tick = 0_i64;
-    let mut current_bar = 0_u32;
+    let mut current_bar = 0_u64;
     let mut meter = initial;
     for &(change_bar, change_meter) in changes {
+        let change_bar = u64::from(change_bar);
         if change_bar >= bar {
             break;
         }
-        tick += i64::from(change_bar - current_bar) * bar_ticks(meter);
+        tick += (change_bar - current_bar) as i64 * bar_ticks(meter);
         current_bar = change_bar;
         meter = change_meter;
     }
-    tick + i64::from(bar - current_bar) * bar_ticks(meter)
+    let remaining_bars = i64::try_from(bar - current_bar).unwrap_or(i64::MAX);
+    tick.saturating_add(remaining_bars.saturating_mul(bar_ticks(meter)))
 }
 
 /// `(bar, tick inside that bar)` for an absolute tick. Requires sorted

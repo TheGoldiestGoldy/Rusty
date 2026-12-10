@@ -25,48 +25,6 @@ enum TempoLaneEdit {
     Meter(u32, TimeSignature),
 }
 
-fn snap_timeline_tick(
-    signature: TimeSignature,
-    changes: &[(u32, TimeSignature)],
-    grid: ArrangeGrid,
-    snap: bool,
-    tick: i64,
-) -> i64 {
-    let tick = tick.max(0);
-    if !snap {
-        return tick;
-    }
-    if changes.is_empty() {
-        return snap_to_grid(
-            tick,
-            true,
-            grid.ticks(daw_core::meter::bar_ticks(signature)),
-        );
-    }
-    let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, signature, tick);
-    let start = tick - offset;
-    let bar_count = match grid {
-        ArrangeGrid::FourBars => 4,
-        ArrangeGrid::TwoBars => 2,
-        ArrangeGrid::Bar => 1,
-        _ => {
-            let meter = daw_core::meter::meter_at(changes, signature, bar);
-            let length = daw_core::meter::bar_ticks(meter);
-            return start + snap_to_grid(offset, true, grid.ticks(length)).min(length);
-        }
-    };
-    let first = bar / bar_count * bar_count;
-    let bar_start = |bar| {
-        daw_core::meter::bar_start_tick(changes, signature, u32::try_from(bar).unwrap_or(u32::MAX))
-    };
-    let (left, right) = (bar_start(first), bar_start(first + bar_count));
-    if tick - left < right - tick {
-        left
-    } else {
-        right
-    }
-}
-
 fn tempo_lane_ui(
     ui: &mut egui::Ui,
     lane: Rect,
@@ -318,6 +276,7 @@ impl Studio {
             }
             TempoLaneEdit::Remove(at) => map.remove(at),
             TempoLaneEdit::Ramp(at, ramp) => map.set_ramp(at, ramp),
+            TempoLaneEdit::Meter(0, meter) => self.set_time_signature(meter.numerator, meter.denominator),
             TempoLaneEdit::Meter(bar, meter) => {
                 let changes = &mut self.project.meter_changes;
                 let initial = self.project.time_signature;
@@ -1028,14 +987,19 @@ impl Studio {
 impl Studio {
     /// Set the time signature from a top-bar control. True when it changed.
     fn set_time_signature(&mut self, numerator: u8, denominator: u8) -> bool {
-        match TimeSignature::new(numerator, denominator) {
-            Ok(signature) if signature != self.project.time_signature => {
-                self.project.time_signature = signature;
-                self.dirty = true;
-                true
-            }
-            _ => false,
+        let Ok(signature) = TimeSignature::new(numerator, denominator) else { return false };
+        let legacy_override = self.project.meter_changes.first().is_some_and(|&(bar, _)| bar == 0);
+        if signature == self.project.time_signature && !legacy_override {
+            return false;
         }
+        // Older files may store an explicit override at bar zero. Editing the
+        // opening signature folds it into the project's initial meter.
+        if legacy_override {
+            self.project.meter_changes.remove(0);
+        }
+        self.project.time_signature = signature;
+        self.dirty = true;
+        true
     }
 
     /// BEATS/BAR over BEAT VALUE, after the tempo LCD. Drag, scroll or click
@@ -1062,7 +1026,7 @@ impl Studio {
             let painter = ui.painter_at(row_rect);
             painter.text(Pos2::new(row_rect.left(), row_rect.center().y), egui::Align2::LEFT_CENTER,
                 label, eg_mono(8.0), EG_ASH);
-            let signature = self.project.time_signature;
+            let signature = self.opening_time_signature();
             let text = if beats {
                 signature.numerator.to_string()
             } else {
@@ -1129,7 +1093,7 @@ impl Studio {
             if recording {
                 continue;
             }
-            let signature = self.project.time_signature;
+            let signature = self.opening_time_signature();
             let (numerator, denominator) = if beats {
                 (pick.unwrap_or_else(|| step_beats_per_bar(signature.numerator, steps)), signature.denominator)
             } else {
@@ -1238,7 +1202,7 @@ impl Studio {
         let end_tick = self.tick_at_frame((end_seconds * f64::from(self.sample_rate)) as u64);
         let tempo_end = self.project.tempo_map.changes().next_back().map_or(0, |(at, _)| at.ticks());
         let meter_end = self.project.meter_changes.last().map_or(0, |&(bar, _)| {
-            daw_core::meter::bar_start_tick(&self.project.meter_changes, self.project.time_signature, bar)
+            daw_core::meter::bar_start_tick(&self.project.meter_changes, self.project.time_signature, u64::from(bar))
         });
         let beats = (end_tick.max(tempo_end).max(meter_end).div_euclid(PPQ) as usize + 24).clamp(64, 3000);
         let width = TRACK_HEADER_W + beats as f32 * self.zoom + 12.0;
@@ -2615,6 +2579,24 @@ mod track_lane_context_tests {
 
     fn pointer_button(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }
+    }
+
+    #[test]
+    fn tempo_lane_and_transport_share_the_opening_meter() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let seven_eight = TimeSignature::new(7, 8).unwrap();
+        let later_meter = TimeSignature::new(5, 4).unwrap();
+        studio.apply_tempo_lane_edit(TempoLaneEdit::Meter(3, later_meter));
+        studio.apply_tempo_lane_edit(TempoLaneEdit::Meter(0, seven_eight));
+        assert_eq!(studio.project.time_signature, seven_eight);
+        assert_eq!(studio.project.meter_changes, vec![(3, later_meter)]);
+        assert_eq!(studio.bar_ticks(), 7 * PPQ / 2);
+
+        studio.project.meter_changes.insert(0, (0, TimeSignature::default()));
+        assert_eq!(studio.opening_time_signature(), TimeSignature::default());
+        assert!(studio.set_time_signature(7, 8));
+        assert_eq!(studio.project.meter_changes, vec![(3, later_meter)]);
+        assert_eq!(studio.opening_time_signature(), seven_eight);
     }
 
     #[test]
