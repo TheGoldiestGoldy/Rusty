@@ -144,7 +144,9 @@ impl Studio {
             && let Some(id) = self.selected_track
             && let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id)
         {
-            track.midi_effects.push(MidiEffect::new(kind));
+            let effect = MidiEffect::new(kind);
+            self.midi_fx_editor.select((id, effect.uid));
+            track.midi_effects.push(effect);
             self.dirty = true;
             self.fx_rebuild_pending = true;
             self.detail = Detail::Channel;
@@ -152,107 +154,6 @@ impl Studio {
             self.status = "Select a MIDI track first, or drag the effect onto one".into();
         } else if self.recorder.is_none() && self.midi_take.is_none() {
             self.status = "This MIDI track already has seven MIDI effects".into();
-        }
-    }
-
-    fn draw_midi_fx_chain(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.selected_track else {
-            ui.weak("Select a MIDI track to add MIDI effects.");
-            return;
-        };
-        let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id) else {
-            return;
-        };
-        if track.kind != TrackKind::Midi {
-            return;
-        }
-        let editing = self.recorder.is_none() && self.midi_take.is_none();
-        let mut changed = false;
-        let mut operation: Option<(usize, &'static str)> = None;
-        let mut automation_request: Option<(u64, u16)> = None;
-        let chain_len = track.midi_effects.len();
-        egui::ScrollArea::horizontal()
-            .id_salt(("midi_fx_chain_row", id))
-            .auto_shrink([false, true])
-            .show(ui, |ui| ui.horizontal_top(|ui| {
-                for (index, effect) in track.midi_effects.iter_mut().enumerate() {
-                    if index > 0 {
-                        ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
-                    }
-                    eg_panel_frame().show(ui, |ui| {
-                        ui.set_width(245.0);
-                        if !editing {
-                            ui.disable();
-                        }
-                        ui.horizontal(|ui| {
-                            if eg_key(ui, ("midi-fx-power", id, index), Vec2::new(30.0, 22.0),
-                                "ON", effect.enabled, EgKeyStyle::Toggle)
-                                .help("POWER", "Turn this MIDI effect on, or bypass it.")
-                                .clicked()
-                            {
-                                effect.enabled = !effect.enabled;
-                                changed = true;
-                            }
-                            ui.label(egui::RichText::new(format!("{:02}", index + 1))
-                                .font(eg_mono(10.0)).color(EG_ASH));
-                            ui.label(egui::RichText::new(effect.kind.label())
-                                .font(eg_display(13.0))
-                                .color(if effect.enabled { EG_BONE } else { EG_SMOKE }));
-                            if ui.add_enabled(index > 0, egui::Button::new("←")).help("MOVE LEFT", "Move this MIDI processor earlier in the signal path.").clicked() {
-                                operation = Some((index, "left"));
-                            }
-                            if ui.add_enabled(index + 1 < chain_len, egui::Button::new("→")).help("MOVE RIGHT", "Move this MIDI processor later in the signal path.").clicked() {
-                                operation = Some((index, "right"));
-                            }
-                            if ui.button("Remove").clicked() {
-                                operation = Some((index, "remove"));
-                            }
-                        });
-                        let kind = effect.kind;
-                        let values = effect.param_values();
-                        for &(param, name, min, max) in daw_core::midi_effect_params(kind) {
-                            let Some(info) = daw_core::params::midi_effect_param_info(kind, param) else {
-                                continue;
-                            };
-                            let slot = usize::from(param);
-                            let mut value = values[slot];
-                            ui.horizontal(|ui| {
-                                if eg_device_knob(ui, ("midi-fx-param", id, effect.uid, param), name,
-                                    &mut value, min..=max, info.default,
-                                    |value| midi_fx_display(kind, param, value),
-                                    "MIDI effect parameter. Double-click resets.") {
-                                    // Reading a short legacy payload is not an edit.
-                                    // Expand only when an actual knob operation occurs.
-                                    if effect.params.len() < values.len() {
-                                        effect.params = values.clone();
-                                    }
-                                    effect.params[slot] = info.denormalize(info.normalize(value));
-                                    changed = true;
-                                }
-                                if ui.button("A")
-                                    .help("AUTOMATION", "Show this MIDI-FX parameter in the Arrangement automation lanes.")
-                                    .clicked()
-                                {
-                                    automation_request = Some((effect.uid, param));
-                                }
-                            });
-                        }
-                    });
-                }
-            }));
-        match operation {
-            Some((index, "remove")) => { track.midi_effects.remove(index); changed = true; }
-            Some((index, "left")) if index > 0 => { track.midi_effects.swap(index - 1, index); changed = true; }
-            Some((index, "right")) if index + 1 < chain_len => { track.midi_effects.swap(index, index + 1); changed = true; }
-            _ => {}
-        }
-        if changed {
-            self.dirty = true;
-            self.fx_rebuild_pending = true;
-        }
-        let _ = track;
-        if let Some((uid, param)) = automation_request {
-            self.show_midi_effect_lane(ui.ctx(), id, uid, param);
         }
     }
 
