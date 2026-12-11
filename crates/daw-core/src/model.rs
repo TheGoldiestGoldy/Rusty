@@ -286,7 +286,7 @@ impl Project {
     }
 
     /// Drop A/B sides whose track or device no longer exists. Called after a
-    /// load and before a save so deleted devices do not leave stale state.
+    /// load so deleted devices do not leave stale state.
     pub fn prune_ab_sides(&mut self) {
         self.ab_sides.retain(|entry| {
             self.tracks.iter().any(|track| {

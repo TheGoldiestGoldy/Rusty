@@ -34,13 +34,13 @@ No audio was heard; owner listening is pending. The preset strip is chrome over 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `rusty-cargo +1.97.0 fmt --all -- --check` | Passed |
-| Focused core tests | `rusty-cargo +1.97.0 test --locked -p daw-core preset` | 17 passed, 0 failed (plus fixture run 18/18) |
-| Focused UI tests | `xvfb-run … -p daw-ui preset` | 10 passed, 0 failed |
-| Project fixtures | `-p daw-core --test project_fixtures` | 18 passed, 1 ignored |
+| Focused core tests | `rusty-cargo +1.97.0 test --locked -p daw-core preset` | 19 passed, 0 failed (plus fixture run 19/19, 1 ignored) |
+| Focused UI tests | `xvfb-run … -p daw-ui preset` | 11 passed, 0 failed |
+| Project fixtures | `-p daw-core --test project_fixtures` | 19 passed, 1 ignored; v10 (210) kept, v11 generated |
 | Strict Clippy | `clippy -p daw-ui -p daw-core --all-targets --locked -- -D warnings` | Passed |
-| Workspace tests | `xvfb-run … test --workspace --locked` | Pending final clean run |
+| Workspace tests | `xvfb-run … test --workspace --locked` | Pending final clean run (previous merged tree: 1,175 passed, 0 failed, 36 ignored) |
 | Release RT guard | `test -p daw-engine --release --locked --test rt_no_alloc` | Pending (no new engine code) |
-| App launch/UI | compiled app under Xvfb with a schema 11 project | Pending |
+| App launch/UI | compiled app under Xvfb with a schema 11 project; SAVE AS wrote a real preset, browse loaded `Pizzicato`, A/B switched, project saved and reopened on side B | Verified (screenshots above) |
 | Audio output | not tested | Not tested |
 
 ## 4. Known issues and limitations
