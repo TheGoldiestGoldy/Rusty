@@ -16,6 +16,8 @@ enum EditFocus {
     Clips,
     /// A channel header (or its menu) was used last: they edit the channel.
     Channel,
+    /// An automation lane was used last: they edit its selected points.
+    Automation,
 }
 
 /// A copied channel. Group buses copy as an empty bus (no member tracks).
@@ -77,6 +79,20 @@ impl Studio {
     /// Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D. With the channel in focus they act
     /// on the selected channel (Ctrl+X does nothing there); otherwise on clips.
     fn edit_shortcut(&mut self, copy: bool, paste: bool, cut: bool, duplicate: bool) {
+        // A live automation point selection owns Copy/Paste until it is
+        // cleared (the lane menu can still copy/paste per lane).
+        if self.edit_focus == EditFocus::Automation && !self.automation_selected.is_empty() {
+            if copy || cut {
+                self.copy_selected_automation_points();
+            }
+            if cut {
+                self.delete_selected_automation_points();
+            }
+            if paste {
+                self.paste_automation_points();
+            }
+            return;
+        }
         let channel = self
             .selected_track
             .filter(|id| self.project.tracks.iter().any(|track| track.id == *id))

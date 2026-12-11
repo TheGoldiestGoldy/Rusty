@@ -486,6 +486,19 @@ pub struct Studio {
     punch_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
     automation_drag: Option<(u64, usize, usize)>,
+    /// Global automation ARM (190): armed and playing, knob moves write into
+    /// their lanes. Session state; the project schema is untouched.
+    automation_armed: bool,
+    /// TOUCH or LATCH (Settings > Arrangement).
+    automation_record_mode: AutomationRecordMode,
+    /// The open touch/latch write, if any.
+    automation_gesture: Option<AutomationGesture>,
+    /// Lanes bypassed by a manual touch while disarmed, awaiting RE-ENABLE.
+    automation_reenable: BTreeSet<(u64, AutomationTarget)>,
+    /// Selected automation points: (track, lane, point index).
+    automation_selected: Vec<(u64, usize, usize)>,
+    /// Copied automation points, anchored to their earliest tick.
+    automation_clipboard: Option<AutomationClipboard>,
     /// Plug-in parameter cards (studio_plugin_params.rs): the search text,
     /// whether an idle engine may start to load a card's parameters (the app
     /// does; headless tests do not), and the inserts already tried.
@@ -684,6 +697,7 @@ impl Studio {
 
     fn with_sample_rate(sample_rate: u32) -> Self {
         let settings = AppSettings::load(default_config_dir());
+        let automation_record_mode = settings.automation_record_mode;
         let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
         let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
         let mut project = Project::new("Untitled Session", Tempo::default());
@@ -998,6 +1012,12 @@ impl Studio {
             loop_drag: None,
             punch_drag: None,
             automation_drag: None,
+            automation_armed: false,
+            automation_record_mode,
+            automation_gesture: None,
+            automation_reenable: BTreeSet::new(),
+            automation_selected: Vec::new(),
+            automation_clipboard: None,
             param_search: String::new(),
             param_automated_only: false,
             plugin_autoload: false,
@@ -2721,6 +2741,7 @@ impl Studio {
         }
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
+        self.finish_automation_writes();
         self.playing = false;
         if self.recorder.is_some() {
             self.finish_recording();
@@ -2740,6 +2761,7 @@ impl Studio {
     fn stop_playback(&mut self) {
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
+        self.finish_automation_writes();
         self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
@@ -2802,6 +2824,7 @@ impl Studio {
     /// UI-side playback upkeep each frame. Arrangement events play from the
     /// engine's sequencer, so only Session launches need the UI thread.
     fn playback_upkeep(&mut self) {
+        self.automation_write_frame();
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
         }
@@ -3304,6 +3327,13 @@ impl Studio {
         self.plugin_editors.clear();
         self.last_plugin_touch.clear();
         self.stop_playback();
+        // Lane indices and track ids belong to the previous project.
+        self.automation_armed = false;
+        self.automation_gesture = None;
+        self.automation_drag = None;
+        self.automation_reenable.clear();
+        self.automation_selected.clear();
+        self.automation_clipboard = None;
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;
         self.input_probes.clear();
@@ -3715,7 +3745,15 @@ impl eframe::App for Studio {
                 }
             } else {
                 if key_delete {
-                    self.delete_selected_clip();
+                    // An automation lane in focus takes Delete first; a clip
+                    // selection always keeps Delete for its clips.
+                    if self.edit_focus == EditFocus::Automation
+                        && !self.automation_selected.is_empty()
+                    {
+                        self.delete_selected_automation_points();
+                    } else {
+                        self.delete_selected_clip();
+                    }
                 }
                 if key_s && self.view == View::Arrangement {
                     self.split_selected_clip();
@@ -4076,7 +4114,16 @@ impl eframe::App for Studio {
         }
         let gesture_active = ctx.input(|i| i.pointer.any_down())
             || ctx.wants_keyboard_input()
-            || self.tap.burst_active(tap_now);
+            || self.tap.burst_active(tap_now)
+            || self
+                .automation_gesture
+                .as_ref()
+                .is_some_and(|gesture| gesture.latch_holding);
+        // The pointer release ends a TOUCH automation write (LATCH continues
+        // until stop or disarm); the write is one undo step either way.
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.automation_pointer_released();
+        }
         // Returns live below every other track; a track added after a
         // return moves above it in the same undo step.
         self.project.keep_returns_last();
@@ -4208,6 +4255,7 @@ include!("studio_sampler.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
+include!("studio_automation_gestures.rs");
 include!("studio_plugin_params.rs");
 include!("studio_plugin_editors.rs");
 include!("studio_editing.rs");

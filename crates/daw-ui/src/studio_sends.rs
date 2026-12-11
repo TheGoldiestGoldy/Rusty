@@ -194,6 +194,7 @@ impl Studio {
             None if level > 0.0 => track.sends.push(daw_core::TrackSend::post_fader(return_id, level)),
             None => return,
         }
+        self.automation_knob_change(track_id, AutomationTarget::Send { return_id }, level);
         self.dirty = true;
         self.push_mixer_routes();
     }
@@ -258,6 +259,7 @@ impl Studio {
 
     /// The MASTER strip was clicked: its chain shows in the CHANNEL tab.
     fn select_master(&mut self) {
+        self.automation_selected.clear();
         self.master_focus = Some(self.selected_track);
         self.detail = Detail::Channel;
         self.status = "Master: channel".into();
@@ -345,6 +347,11 @@ impl Studio {
                     self.project.master.volume = volume;
                     self.dirty = true;
                     self.push_mixer_routes();
+                    self.automation_knob_change(
+                        MASTER_CHANNEL_KEY,
+                        AutomationTarget::MasterVolume,
+                        volume,
+                    );
                 }
             });
         });

@@ -222,6 +222,7 @@ impl Studio {
         let edited = preset_index
             .is_some_and(|index| kind.presets()[index].values.iter().zip(&values).any(|(a, b)| (a - b).abs() > 1.0e-4));
         let mut changed = false;
+        let values_before = values.clone();
         let mut load_preset = None;
         let credit = kind.credit();
         egui::Frame::new()
@@ -334,6 +335,26 @@ impl Studio {
             self.status = format!("{} preset: {}", kind.code(), preset.name);
         } else if changed {
             self.set_native_values(track_id, &values, None);
+            // A moved device knob is a confirmed gesture: write its lane.
+            let instrument = self.project.tracks.iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.instrument.as_ref())
+                .cloned();
+            if let Some(instrument) = instrument {
+                for (param, (before, after)) in values_before.iter().zip(&values).enumerate() {
+                    if before != after
+                        && let Some(info) = daw_core::params::instrument_param_info(
+                            &instrument, param as u16,
+                        )
+                    {
+                        let target = AutomationTarget::DeviceParam {
+                            device_uid: instrument.uid,
+                            param: info.index,
+                        };
+                        self.automation_knob_change(track_id, target, info.normalize(*after));
+                    }
+                }
+            }
         }
         self.native_panels.insert(track_id, state);
     }

@@ -926,7 +926,7 @@ fn is_default_bend_range(value: &u8) -> bool {
 }
 
 /// Parameters a track automation lane can drive during Arrangement playback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AutomationTarget {
     /// Track fader gain, the same linear scale as `Track::volume` (0..=2).
     Volume,
@@ -1124,6 +1124,152 @@ impl AutomationLane {
         }
         self.points.last().map(|p| p.value)
     }
+
+    /// Replace the recorded region `[start_tick, end_tick]` with `thinned`
+    /// points, leaving every baseline point outside that region untouched
+    /// (a touch write reconnects to the pre-existing curve on release).
+    /// The segment shapes around the join survive: the approach into the
+    /// region keeps the baseline shape, and the last recorded point takes
+    /// the baseline shape of the approach out of it.
+    pub fn merge_recorded_region(
+        &mut self,
+        baseline: &[AutomationPoint],
+        start_tick: i64,
+        end_tick: i64,
+        thinned: &[(i64, f32)],
+    ) {
+        let mut points: Vec<AutomationPoint> = Vec::with_capacity(baseline.len() + thinned.len());
+        let pre = baseline
+            .iter()
+            .filter(|point| point.time.ticks() < start_tick)
+            .cloned()
+            .collect::<Vec<_>>();
+        let post = baseline
+            .iter()
+            .filter(|point| point.time.ticks() > end_tick)
+            .cloned()
+            .collect::<Vec<_>>();
+        points.extend_from_slice(&pre);
+        // The baseline point just before the region defines the shape that
+        // approaches it; keep that shape on the last recorded point so a
+        // Hold plateau reconnects as a hold instead of a surprise ramp.
+        let approach = baseline
+            .iter()
+            .rev()
+            .find(|point| point.time.ticks() <= end_tick)
+            .map_or(AutomationSegment::Linear, |point| point.segment);
+        let mut recorded: Vec<AutomationPoint> = thinned
+            .iter()
+            .map(|&(tick, value)| AutomationPoint {
+                time: MusicalTime::from_ticks(tick.max(0)),
+                value: self.target.clamp(value),
+                segment: AutomationSegment::Linear,
+            })
+            .collect();
+        if let Some(last) = recorded.last_mut() {
+            last.segment = approach;
+        }
+        points.extend(recorded);
+        points.extend_from_slice(&post);
+        self.points = points;
+        self.sort();
+    }
+}
+
+/// Thin a recorded envelope of `(tick, value)` samples into the fewest points
+/// that still stay within `tolerance` (in the value's own units) of every
+/// input sample, at most one point per `min_tick_gap` ticks where the error
+/// bound allows it. The first and last sample are always kept.
+///
+/// When a fast discontinuity cannot satisfy both constraints, the error bound
+/// wins and a kept pair may sit closer than the gap: callers must preserve
+/// that semantics instead of hiding the jump. Samples must be in
+/// non-decreasing tick order.
+///
+/// This is the shared recording/thinning primitive behind Arrangement
+/// automation gestures and the reuse hook for clip-owned envelope capture
+/// (session clip envelopes are owned by a later assignment).
+pub fn thinned_envelope_points(
+    samples: &[(i64, f32)],
+    min_tick_gap: i64,
+    tolerance: f32,
+) -> Vec<(i64, f32)> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    // Collapse repeated ticks, keeping the newest value.
+    let mut points: Vec<(i64, f32)> = Vec::with_capacity(samples.len());
+    for &(tick, value) in samples {
+        match points.last_mut() {
+            Some(last) if last.0 == tick => last.1 = value,
+            Some(last) => {
+                debug_assert!(tick >= last.0, "recorded samples must be time ordered");
+                points.push((tick, value));
+            }
+            None => points.push((tick, value)),
+        }
+    }
+    if points.len() <= 2 {
+        return points;
+    }
+    // Douglas-Peucker: keep the fewest points within `tolerance`.
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut stack = vec![(0_usize, points.len() - 1)];
+    while let Some((lo, hi)) = stack.pop() {
+        if hi - lo < 2 {
+            continue;
+        }
+        let (t0, v0) = points[lo];
+        let (t1, v1) = points[hi];
+        let span = (t1 - t0).max(1) as f32;
+        let mut worst = lo + 1;
+        let mut worst_err = 0.0_f32;
+        for (offset, &(tick, value)) in points.iter().enumerate().take(hi).skip(lo + 1) {
+            let fraction = (tick - t0) as f32 / span;
+            let error = (value - (v0 + (v1 - v0) * fraction)).abs();
+            if error > worst_err {
+                worst_err = error;
+                worst = offset;
+            }
+        }
+        if worst_err > tolerance {
+            keep[worst] = true;
+            stack.push((lo, worst));
+            stack.push((worst, hi));
+        }
+    }
+    let mut kept: Vec<(i64, f32)> = points
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| keep[*index])
+        .map(|(_, point)| *point)
+        .collect();
+    // Minimum spacing pass: drop a kept point only when the tolerance still
+    // covers every input sample it described.
+    let deviation_ok = |from: (i64, f32), to: (i64, f32)| {
+        let span = (to.0 - from.0).max(1) as f32;
+        points.iter().all(|&(tick, value)| {
+            tick < from.0 || tick > to.0 || {
+                let fraction = (tick - from.0) as f32 / span;
+                (value - (from.1 + (to.1 - from.1) * fraction)).abs() <= tolerance
+            }
+        })
+    };
+    let mut index = 1;
+    while index + 1 < kept.len() {
+        if kept[index].0 - kept[index - 1].0 < min_tick_gap
+            && deviation_ok(kept[index - 1], kept[index + 1])
+        {
+            kept.remove(index);
+            // The removal changed the pair on the left: re-check it.
+            index = (index - 1).max(1);
+        } else {
+            index += 1;
+        }
+    }
+    kept
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2199,6 +2345,115 @@ mod tests {
         assert_eq!(p.track_mut(42).unwrap().name, "Piano");
         assert!(p.track_mut(17).is_none());
         assert_eq!(p.time_signature, TimeSignature::default());
+    }
+
+    #[test]
+    fn thinning_keeps_endpoints_and_stays_within_tolerance() {
+        // A smooth ramp collapses to its endpoints; a wobble keeps just
+        // enough points for the tolerance, endpoints survive, and any pair
+        // closer than the gap must be forced by the error bound.
+        let ramp: Vec<(i64, f32)> = (0..=2_000)
+            .step_by(20)
+            .map(|tick| (tick, tick as f32 / 2_000.0))
+            .collect();
+        let thinned = thinned_envelope_points(&ramp, 96, 0.005);
+        assert_eq!(thinned, [(0, 0.0), (2_000, 1.0)]);
+
+        let wobble: Vec<(i64, f32)> = (0..=2_000)
+            .step_by(25)
+            .map(|tick| {
+                let phase = tick as f32 / 2_000.0 * std::f32::consts::TAU;
+                (tick, 0.5 + 0.5 * phase.sin())
+            })
+            .collect();
+        let thinned = thinned_envelope_points(&wobble, 96, 0.005);
+        assert_eq!(thinned.first(), wobble.first());
+        assert_eq!(thinned.last(), wobble.last());
+        assert!(thinned.len() < wobble.len() / 2);
+        let deviation = |from: (i64, f32), to: (i64, f32)| {
+            let span = (to.0 - from.0).max(1) as f32;
+            wobble
+                .iter()
+                .filter(|(tick, _)| *tick >= from.0 && *tick <= to.0)
+                .map(|&(tick, value)| {
+                    let fraction = (tick - from.0) as f32 / span;
+                    (value - (from.1 + (to.1 - from.1) * fraction)).abs()
+                })
+                .fold(0.0, f32::max)
+        };
+        for &(tick, value) in &wobble {
+            let mut worst = f32::INFINITY;
+            for pair in thinned.windows(2) {
+                if tick >= pair[0].0 && tick <= pair[1].0 {
+                    let span = (pair[1].0 - pair[0].0).max(1) as f32;
+                    let fraction = (tick - pair[0].0) as f32 / span;
+                    worst =
+                        worst.min((value - (pair[0].1 + (pair[1].1 - pair[0].1) * fraction)).abs());
+                }
+            }
+            assert!(
+                worst <= 0.005,
+                "sample at {tick} misses the polyline by {worst}"
+            );
+        }
+        for (index, pair) in thinned.windows(2).enumerate() {
+            if pair[1].0 - pair[0].0 < 96 {
+                let is_endpoint = index + 1 == thinned.len() - 1;
+                assert!(
+                    is_endpoint || deviation(pair[0], thinned[index + 2]) > 0.005,
+                    "dense pair {pair:?} is not forced by the error bound"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thinning_preserves_a_discontinuity_over_the_spacing_rule() {
+        // A step from 0 to 1 inside 40 ticks: removing either side breaks
+        // the error bound, so both points stay even below the 96-tick gap.
+        let samples = [(0, 0.0_f32), (40, 1.0_f32), (200, 1.0_f32)];
+        let thinned = thinned_envelope_points(&samples, 96, 0.005);
+        assert_eq!(thinned, samples);
+    }
+
+    #[test]
+    fn merge_recorded_region_keeps_outside_points_and_shapes() {
+        let mut lane = AutomationLane::new(AutomationTarget::Volume);
+        lane.set_point(MusicalTime::from_ticks(0), 1.0);
+        lane.set_point(MusicalTime::from_ticks(1_000), 1.0);
+        lane.points[0].segment = AutomationSegment::Hold;
+        lane.set_point(MusicalTime::from_ticks(9_000), 0.5);
+        lane.points[2].segment = AutomationSegment::Curve {
+            bend: 0.25.try_into().unwrap(),
+        };
+        let baseline = lane.points.clone();
+        let recorded = [(2_000, 0.8_f32), (2_500, 0.2_f32), (3_000, 0.6_f32)];
+        lane.merge_recorded_region(&baseline, 2_000, 3_000, &recorded);
+        assert_eq!(lane.points[0], baseline[0], "outside point untouched");
+        assert_eq!(lane.points[1], baseline[1]);
+        assert_eq!(lane.points[2].time.ticks(), 2_000);
+        assert_eq!(lane.points[2].value, 0.8);
+        assert_eq!(lane.points[3].time.ticks(), 2_500);
+        assert_eq!(lane.points[4].time.ticks(), 3_000);
+        assert_eq!(lane.points[5], baseline[2], "outside point untouched");
+        assert_eq!(lane.value_at(MusicalTime::from_ticks(9_500)), Some(0.5));
+    }
+
+    #[test]
+    fn merge_recorded_region_keeps_a_hold_approach_at_the_release() {
+        let mut lane = AutomationLane::new(AutomationTarget::Volume);
+        lane.set_point(MusicalTime::from_ticks(0), 0.25);
+        lane.set_point(MusicalTime::from_ticks(1_000), 0.25);
+        lane.points[1].segment = AutomationSegment::Hold;
+        lane.set_point(MusicalTime::from_ticks(9_000), 1.0);
+        let baseline = lane.points.clone();
+        lane.merge_recorded_region(&baseline, 2_000, 3_000, &[(2_000, 0.9), (3_000, 0.4)]);
+        // The held plateau before the region reconnects as a hold after the
+        // release, so the value stays put until the next untouched point.
+        assert_eq!(lane.points[3].time.ticks(), 3_000);
+        assert_eq!(lane.points[3].segment, AutomationSegment::Hold);
+        assert_eq!(lane.value_at(MusicalTime::from_ticks(5_000)), Some(0.4));
+        assert_eq!(lane.value_at(MusicalTime::from_ticks(9_000)), Some(1.0));
     }
 }
 

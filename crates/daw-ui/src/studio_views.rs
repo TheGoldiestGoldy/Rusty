@@ -309,6 +309,8 @@ struct TopBarMetrics {
     transport_key: f32,
     play_key: f32,
     click_key: f32,
+    /// Global automation ARM key (190); the RE-ENABLE key appears beside it.
+    automation_key: f32,
     position_lcd: f32,
     position_pitch: f32,
     clock_x: f32,
@@ -335,6 +337,7 @@ impl TopBarMetrics {
         if row_width >= TOP_BAR_COMPACT_BELOW {
             Self {
                 mode_key: 44.0, transport_key: 40.0, play_key: 48.0, click_key: 52.0,
+                automation_key: 44.0,
                 position_lcd: 268.0, position_pitch: 3.2, clock_x: 158.0, clock_pitch: 2.2,
                 tempo_lcd: 108.0, tempo_pitch: 3.0, signature_pitch: 1.8, signature_block: 142.0,
                 scope: 112.0, meter: 112.0, spacing: 5.0, group_gap: EG_GRID,
@@ -342,6 +345,7 @@ impl TopBarMetrics {
         } else if row_width >= TOP_BAR_NARROW_BELOW {
             Self {
                 mode_key: 38.0, transport_key: 34.0, play_key: 42.0, click_key: 46.0,
+                automation_key: 40.0,
                 position_lcd: 216.0, position_pitch: 2.6, clock_x: 127.0, clock_pitch: 1.75,
                 tempo_lcd: 92.0, tempo_pitch: 2.6, signature_pitch: 1.6, signature_block: 130.0,
                 scope: 84.0, meter: 96.0, spacing: 3.0, group_gap: 5.0,
@@ -349,7 +353,8 @@ impl TopBarMetrics {
         } else {
             Self {
                 mode_key: 30.0, transport_key: 28.0, play_key: 38.0, click_key: 42.0,
-                position_lcd: 200.0, position_pitch: 2.4, clock_x: 116.0, clock_pitch: 1.7,
+                automation_key: 30.0,
+                position_lcd: 156.0, position_pitch: 2.2, clock_x: 92.0, clock_pitch: 1.4,
                 tempo_lcd: 84.0, tempo_pitch: 2.4, signature_pitch: 1.4, signature_block: 124.0,
                 scope: 40.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
             }
@@ -673,6 +678,30 @@ impl Studio {
                             self.project.metronome_volume = (self.project.metronome_volume + scroll / 400.0).clamp(0.0, 1.0);
                             self.dirty = true;
                             self.ramp_metronome();
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        // Automation ARM (190): knob moves write into their
+                        // lanes while armed and playing; RE-EN restores lanes
+                        // bypassed by a manual touch while disarmed.
+                        let armed = self.automation_armed;
+                        if eg_key(ui, "automation_arm", Vec2::new(metrics.automation_key, 19.0), "AUTO", armed,
+                            if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle })
+                            .help("AUTOMATION ARM", if armed {
+                                "Armed: while playing, knob moves write into their automation lanes."
+                            } else {
+                                "Arm to record knob moves into automation lanes while playing."
+                            }).clicked() {
+                            self.toggle_automation_arm();
+                        }
+                        if !self.automation_reenable.is_empty()
+                            && eg_key(ui, "automation_reenable", Vec2::new(metrics.automation_key, 19.0),
+                                "RE-EN", false, EgKeyStyle::Record)
+                                .help("RE-ENABLE AUTOMATION", "Restore the automation lane(s) bypassed by a manual touch.")
+                                .clicked()
+                        {
+                            self.reenable_automation();
                         }
                     });
                     ui.add_space(metrics.group_gap);
@@ -1266,6 +1295,7 @@ impl Studio {
         let mut clicked_empty_lane = false;
         let mut selected_track = None;
         let mut changed_tracks = Vec::new();
+        let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
         let mut drop_move = None;
         let move_preview = self.clip_drag_preview.map_or(0.0, |(id, delta)| {
@@ -1335,6 +1365,9 @@ impl Studio {
         let bar_ticks = self.bar_ticks();
         let frames_per_tick = self.sample_rate as f64 * seconds_per_beat / PPQ as f64;
         let play_tick = self.tick_at_frame(self.playhead_frame);
+        // Automation point selection and the paste position, snapshotted for
+        // the lane loop inside the scroll closure.
+        let automation_selected_snapshot = self.automation_selected.clone();
         let tempo_map = &self.project.tempo_map;
         ui.input(|input| {
             if input.pointer.primary_pressed() {
@@ -1706,6 +1739,7 @@ impl Studio {
                         .help("VOLUME", format!("Track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
                         .changed() {
                         changed_tracks.push(track.id);
+                        automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
                     }
                     painter.text(Pos2::new(row_rect.left() + 169.0, row_y + 46.0),
                         egui::Align2::LEFT_CENTER, format!("{:.0}%", track.volume * 100.0),
@@ -1720,6 +1754,7 @@ impl Studio {
                         .help("PAN", "Place the track between the left and right speakers.")
                         .changed() {
                         changed_tracks.push(track.id);
+                        automation_changes.push((track.id, AutomationTarget::Pan, track.pan));
                     }
                     painter.text(Pos2::new(row_rect.left() + 169.0, row_y + 67.0),
                         egui::Align2::LEFT_CENTER,
@@ -2092,10 +2127,15 @@ impl Studio {
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
+                        let selected_points: Vec<usize> = automation_selected_snapshot.iter()
+                            .filter(|(owner_id, lane_id, _)| *owner_id == owner && *lane_id == lane_index)
+                            .map(|(_, _, point)| *point)
+                            .collect();
                         if let Some(edit) = automation_lane_ui(ui, &painter, owner, lane,
                             label, lane_index, rect,
                             canvas.left() + TRACK_HEADER_W, self.zoom, self.snap,
-                            &mut self.automation_drag, *parameter)
+                            &mut self.automation_drag, *parameter, &selected_points,
+                            play_tick)
                         {
                             automation_edit = Some(edit);
                         }
@@ -2569,6 +2609,11 @@ impl Studio {
         }
         if let Some((id, additive)) = solo_click {
             self.project.toggle_track_solo(id, additive);
+        }
+        // Knob reports feed the automation gesture recorder before the mixer
+        // reacts, so a touch can bypass or write into the lane it concerns.
+        for (track, target, value) in automation_changes.drain(..) {
+            self.automation_knob_change(track, target, value);
         }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if let Some((id, edge, delta)) = drop_trim {
