@@ -284,6 +284,10 @@ pub struct Studio {
     midi_receivers: Vec<(String, Receiver<RoutedMidi>)>,
     /// Hardware MIDI outputs for external instruments, keyed by port name.
     midi_outputs: BTreeMap<String, MidiOutputConnection>,
+    /// External notes by (input port, input channel, note), so a release
+    /// reaches the output that received the note even after a route or track
+    /// change. The value is (output port, output channel).
+    midi_external_held: HashMap<(Arc<str>, u8, u8), (String, u8)>,
     /// Per-port Track/Remote/Sync flags from Settings > DEVICES.
     midi_ports: BTreeMap<String, MidiPortSetting>,
     /// Per-port per-channel destination table read by the input thread.
@@ -303,7 +307,8 @@ pub struct Studio {
     /// Computer keyboard as a MIDI port (K): the A-K row plays notes, Z/X
     /// shifts the octave and C/V sets velocity.
     computer_keyboard: bool,
-    computer_keyboard_held: HashMap<egui::Key, (u8, u8)>,
+    /// Key -> (note, velocity, node that received the note-on).
+    computer_keyboard_held: HashMap<egui::Key, (u8, u8, u32)>,
     computer_velocity: u8,
     /// Target node and engine sender shared with the MIDI input thread.
     midi_live: LiveMidiShared,
@@ -832,6 +837,7 @@ impl Studio {
             midi_connections: BTreeMap::new(),
             midi_receivers: Vec::new(),
             midi_outputs: BTreeMap::new(),
+            midi_external_held: HashMap::new(),
             midi_ports,
             midi_port_targets: BTreeMap::new(),
             midi_port_track_flags: BTreeMap::new(),

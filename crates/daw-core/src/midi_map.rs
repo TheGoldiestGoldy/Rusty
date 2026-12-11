@@ -208,8 +208,8 @@ fn default_max() -> f32 {
 pub struct MidiMappingState {
     /// Pickup has seen the hardware pass the current parameter value.
     pub armed: bool,
-    /// Previous raw position, for pickup crossing and button edges.
-    pub last_raw: f32,
+    /// Previous normalized position, for pickup crossing.
+    pub last_value: f32,
     /// Pickup has received its first position, which only initialises it.
     pub seen: bool,
     /// Previous button gate.
@@ -240,10 +240,11 @@ impl MidiMapping {
         match self.mode {
             MidiLearnMode::Absolute => {
                 let incoming = f32::from(raw.min(127)) / 127.0;
-                if !self.pickup_allows(incoming, current, state) {
+                let value = low + (high - low) * incoming;
+                if !self.pickup_allows(value, current, state) {
                     return None;
                 }
-                Some(low + (high - low) * incoming)
+                Some(value)
             }
             MidiLearnMode::RelativeTwosComplement => {
                 let delta = if raw < 64 {
@@ -274,7 +275,13 @@ impl MidiMapping {
                 let pressed = raw >= 64;
                 let changed = pressed != state.last_gate;
                 state.last_gate = pressed;
-                if !changed && pressed {
+                if !state.seen {
+                    state.seen = true;
+                    if !pressed {
+                        return None;
+                    }
+                }
+                if !changed {
                     return None;
                 }
                 Some(if pressed { high } else { low })
@@ -297,21 +304,21 @@ impl MidiMapping {
     fn pickup_allows(&self, incoming: f32, current: f32, state: &mut MidiMappingState) -> bool {
         if self.takeover == MidiTakeover::Jump || state.armed {
             state.armed = true;
-            state.last_raw = incoming;
+            state.last_value = incoming;
             return true;
         }
         if !state.seen {
             state.seen = true;
-            state.last_raw = incoming;
+            state.last_value = incoming;
             return (incoming - current).abs() < 1e-4;
         }
-        let previous = state.last_raw;
+        let previous = state.last_value;
         let crossed = if previous < current {
             incoming >= current
         } else {
             incoming <= current
         };
-        state.last_raw = incoming;
+        state.last_value = incoming;
         if crossed {
             state.armed = true;
         }
@@ -320,7 +327,10 @@ impl MidiMapping {
 
     fn relative(&self, current: f32, delta: i32, low: f32, high: f32) -> f32 {
         let span = high - low;
-        let step = delta as f32 / 127.0 * span.max(1.0);
+        if span <= 0.0 {
+            return low;
+        }
+        let step = delta as f32 / 127.0 * span;
         (current + step).clamp(low, high)
     }
 
@@ -383,18 +393,6 @@ pub struct MidiOutRoute {
     /// Round-trip latency of the external instrument, in milliseconds.
     #[serde(default)]
     pub return_offset_ms: f32,
-}
-
-impl MidiOutRoute {
-    /// Frames to trim from a recording of the external return at `rate`.
-    pub fn offset_frames(&self, rate: u32) -> i64 {
-        let ms = if self.return_offset_ms.is_finite() {
-            self.return_offset_ms.clamp(0.0, 2_000.0)
-        } else {
-            0.0
-        };
-        (f64::from(rate) * f64::from(ms) / 1000.0).round() as i64
-    }
 }
 
 /// Default note map used by the computer keyboard and the generic template:
@@ -515,6 +513,12 @@ mod tests {
         assert_eq!(momentary.value(127, 0.0, &mut state), Some(1.0));
         assert_eq!(momentary.value(127, 1.0, &mut state), None);
         assert_eq!(momentary.value(0, 1.0, &mut state), Some(0.0));
+
+        // A release with no preceding press must not write the minimum.
+        let mut release_first = mapping(MidiLearnMode::Momentary, MidiTakeover::Jump);
+        let mut state = MidiMappingState::default();
+        assert_eq!(release_first.value(0, 0.3, &mut state), None);
+        assert_eq!(release_first.value(127, 0.3, &mut state), Some(1.0));
     }
 
     #[test]
@@ -541,6 +545,32 @@ mod tests {
         let jump = mapping(MidiLearnMode::Absolute, MidiTakeover::Jump);
         let mut state = MidiMappingState::default();
         assert_eq!(jump.value(10, 0.9, &mut state), Some(10.0 / 127.0));
+    }
+
+    #[test]
+    fn pickup_compares_the_mapped_range_not_the_raw_value() {
+        let mut pickup = mapping(MidiLearnMode::Absolute, MidiTakeover::Pickup);
+        pickup.min = 0.25;
+        pickup.max = 0.75;
+        let mut state = MidiMappingState::default();
+        // Parameter sits at the top of the mapped range.
+        assert_eq!(pickup.value(0, 0.75, &mut state), None);
+        assert_eq!(pickup.value(100, 0.75, &mut state), None);
+        // Only raw 127 maps to 0.75; the crossing message already tracks it.
+        let top = pickup.value(127, 0.75, &mut state).unwrap();
+        assert!((top - 0.75).abs() < 1e-4, "{top}");
+    }
+
+    #[test]
+    fn relative_steps_scale_to_the_mapped_span() {
+        let mut relative = mapping(MidiLearnMode::RelativeBinaryOffset, MidiTakeover::Jump);
+        relative.min = 0.25;
+        relative.max = 0.75;
+        let mut state = MidiMappingState::default();
+        let moved = relative.value(74, 0.5, &mut state).unwrap(); // +10
+        let expected = 0.5 + 10.0 / 127.0 * 0.5;
+        assert!((moved - expected).abs() < 1e-5, "{moved} vs {expected}");
+        assert!(moved < 0.55, "{moved}");
     }
 
     #[test]

@@ -112,9 +112,12 @@ impl Studio {
     }
 
     /// True when some input is available for playing or recording: an open
-    /// port or the computer keyboard.
+    /// port with Track enabled, or the computer keyboard.
     fn midi_keyboard_available(&self) -> bool {
-        !self.midi_connections.is_empty() || self.computer_keyboard
+        self.midi_port_track_flags
+            .values()
+            .any(|flag| flag.load(Ordering::Acquire))
+            || self.computer_keyboard
     }
 
     /// Hardware output route for a MIDI track, if configured.
@@ -131,25 +134,29 @@ impl Studio {
     /// demand and closed when the route is removed; a failed send drops the
     /// port so the next UI frame can reopen it.
     fn midi_send_hardware(&mut self, route: &MidiOutRoute, event: MidiInputEvent) -> bool {
-        if route.port.is_empty() {
+        self.midi_send_to(&route.port, route.channel, event)
+    }
+
+    fn midi_send_to(&mut self, port: &str, channel: u8, event: MidiInputEvent) -> bool {
+        if port.is_empty() {
             return false;
         }
-        if !self.midi_outputs.contains_key(&route.port) {
+        if !self.midi_outputs.contains_key(port) {
             let opened = (|| -> Result<MidiOutputConnection, String> {
                 let output = midir::MidiOutput::new("Rusty MIDI output")
                     .map_err(|error| error.to_string())?;
                 let port = output
                     .ports()
                     .into_iter()
-                    .find(|port| output.port_name(port).ok().as_deref() == Some(route.port.as_str()))
-                    .ok_or_else(|| format!("MIDI output port not found: {}", route.port))?;
+                    .find(|candidate| output.port_name(candidate).ok().as_deref() == Some(port))
+                    .ok_or_else(|| format!("MIDI output port not found: {port}"))?;
                 output
                     .connect(&port, "Rusty external instrument")
                     .map_err(|error| error.to_string())
             })();
             match opened {
                 Ok(connection) => {
-                    self.midi_outputs.insert(route.port.clone(), connection);
+                    self.midi_outputs.insert(port.to_owned(), connection);
                 }
                 Err(error) => {
                     self.error = Some(format!("MIDI output: {error}"));
@@ -157,10 +164,10 @@ impl Studio {
                 }
             }
         }
-        let Some(output) = self.midi_outputs.get_mut(&route.port) else {
+        let Some(output) = self.midi_outputs.get_mut(port) else {
             return false;
         };
-        let channel = route.channel.min(15);
+        let channel = channel.min(15);
         let bytes: Vec<u8> = match event {
             MidiInputEvent::NoteOn { note, velocity, .. } => {
                 vec![0x90 | channel, note & 127, velocity & 127]
@@ -178,7 +185,7 @@ impl Studio {
             MidiInputEvent::ProgramChange { program, .. } => vec![0xc0 | channel, program & 127],
         };
         if output.send(&bytes).is_err() {
-            self.midi_outputs.remove(&route.port);
+            self.midi_outputs.remove(port);
             return false;
         }
         true
@@ -193,6 +200,8 @@ impl Studio {
                 let _ = output.send(&[0xb0 | channel, 123, 0]);
             }
         }
+        self.midi_external_held
+            .retain(|_, (output, _)| output != port);
     }
 
     /// Stop every note on every external instrument, on project close.
@@ -201,6 +210,7 @@ impl Studio {
         for port in ports {
             self.midi_panic_output(&port);
         }
+        self.midi_external_held.clear();
     }
 
     /// The current normalized value of a mapping target on the selected track.
@@ -228,7 +238,7 @@ impl Studio {
                     return Some(info.normalize(effect.param_values()[usize::from(param)]));
                 }
                 let instrument = track.instrument.as_ref()?;
-                if instrument.uid != device_uid || instrument.native_params.is_none() {
+                if instrument.uid != device_uid {
                     return None;
                 }
                 let info = daw_core::params::instrument_param_info(instrument, param)?;
@@ -302,7 +312,6 @@ impl Studio {
                     effect.set_param_value(param, info.denormalize(value));
                 } else if let Some(instrument) = track.instrument.as_ref()
                     && instrument.uid == device_uid
-                    && instrument.native_params.is_some()
                     && let Some(info) = daw_core::params::instrument_param_info(instrument, param)
                 {
                     native_update = Some((device_uid, info.index, info.denormalize(value)));
@@ -772,6 +781,7 @@ impl Studio {
         if let Some(index) = remove_global {
             self.midi_global_mappings.remove(index);
             self.save_global_midi_mappings();
+            self.midi_mapping_states.clear();
         }
     }
 
@@ -993,6 +1003,17 @@ mod midi_map_ui_tests {
         assert!(studio.midi_held.is_empty());
         assert!(!studio.midi_port_targets.contains_key("Keys"));
         assert!(!studio.midi_connections.contains_key("Keys"));
+    }
+
+    #[test]
+    fn closing_outputs_clears_external_note_ownership() {
+        let mut studio = studio();
+        studio.midi_external_held.insert(
+            (Arc::from("Keys"), 0, 60),
+            ("Synth".into(), 2),
+        );
+        studio.midi_close_outputs();
+        assert!(studio.midi_external_held.is_empty());
     }
 
     #[test]
