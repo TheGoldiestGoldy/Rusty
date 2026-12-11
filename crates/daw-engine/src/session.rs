@@ -89,6 +89,10 @@ impl SessionClock {
     fn bar_ticks_at(&self, tick: i64) -> i64 {
         daw_core::meter::bar_ticks(self.meter.bar_at_tick(tick.max(0)).2)
     }
+    /// Tick where `bar` starts, for a follow action's boundary.
+    fn tick_at_bar(&self, bar: u64) -> Option<i64> {
+        self.meter.start_tick(bar)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -328,10 +332,10 @@ pub struct SessionLane {
     rows: Vec<u16>,
     /// Follow-action chance state; seeded per project on the control thread.
     rng: u64,
-    /// Tick where the playing clip's follow countdown starts.
-    follow_origin: i64,
     /// Tick of the next Repeat-mode retrigger.
     repeat_next: i64,
+    /// Tick where the playing clip's follow action fires (`i64::MAX` = none).
+    follow_at: i64,
 }
 
 /// Length of every Session gain ramp.
@@ -386,8 +390,8 @@ impl SessionLane {
             block: 0,
             rows,
             rng: 1,
-            follow_origin: cycle_tick,
             repeat_next: i64::MAX,
+            follow_at: i64::MAX,
         }
     }
 
@@ -471,8 +475,8 @@ impl SessionLane {
         self.next_frame = old.next_frame;
         self.block = old.block;
         self.rng = old.rng;
-        self.follow_origin = old.follow_origin;
         self.repeat_next = old.repeat_next;
+        self.follow_at = old.follow_at;
         for (new, old) in self.voices.iter_mut().zip(&mut old.voices) {
             match (&mut new.audio, &mut old.audio) {
                 (
@@ -715,7 +719,6 @@ impl SessionLane {
                 .min(duration.saturating_sub(1));
             self.cycle_tick = if skip > 0 { tick - skip } else { tick };
             self.cycle_end = 0;
-            self.follow_origin = self.cycle_tick;
             self.voices[new].meter.origin.store(at, Ordering::Relaxed);
             // Fade in only against a clip that is still sounding; from
             // silence the track gate makes the ramp.
@@ -729,8 +732,10 @@ impl SessionLane {
             }
             self.begin_cycle_from(new, frame, skip);
             self.schedule_repeat(new);
+            self.schedule_follow(new);
         } else {
             self.repeat_next = i64::MAX;
+            self.follow_at = i64::MAX;
         }
         self.publish(previous);
         self.publish(target);
@@ -755,22 +760,29 @@ impl SessionLane {
         self.repeat_next != i64::MAX && frame >= self.clock.frame(self.repeat_next)
     }
 
-    /// True when the playing clip's follow action fires at this loop
-    /// boundary. Bars count from the launch on the project's meter.
-    fn follow_due_at(&self, anchor_tick: i64, index: usize) -> bool {
+    /// Schedule the playing clip's follow boundary from its launch anchor:
+    /// `Linked` fires one clip length later, `N bars` at the bar line N bars
+    /// on. Computed once per launch; the per-frame test is a comparison.
+    fn schedule_follow(&mut self, index: usize) {
         let Some(follow) = self.voices[index].launch.follow else {
-            return false;
+            self.follow_at = i64::MAX;
+            return;
         };
-        match follow.bars() {
-            None => anchor_tick.saturating_sub(self.follow_origin) >= self.voices[index].duration,
+        self.follow_at = match follow.bars() {
+            None => self.cycle_tick.saturating_add(self.voices[index].duration),
             Some(bars) => {
-                let passed = self
+                let bar = self
                     .clock
-                    .bar_at_tick(anchor_tick)
-                    .saturating_sub(self.clock.bar_at_tick(self.follow_origin));
-                passed >= u64::from(bars)
+                    .bar_at_tick(self.cycle_tick)
+                    .saturating_add(u64::from(bars));
+                self.clock.tick_at_bar(bar).unwrap_or(i64::MAX)
             }
-        }
+        };
+    }
+
+    /// True when the summary frame reaches the follow boundary.
+    fn follow_due(&self, frame: u64) -> bool {
+        self.follow_at != i64::MAX && frame >= self.clock.frame(self.follow_at)
     }
 
     /// Take the follow action at this loop boundary, which becomes the next
@@ -956,7 +968,15 @@ impl SessionLane {
                 self.schedule_repeat(index);
             }
             self.emit_due(index, frame, rate, source, effects, midi_fx);
-            let wrapped = frame >= self.cycle_end;
+            // A follow action fires at its own boundary, which may fall part
+            // way through a pass longer than the follow interval.
+            if self.follow_due(frame) {
+                let at = self.follow_at;
+                self.apply_follow(at, frame, rate, source, effects, midi_fx);
+            }
+        }
+        if let Some(index) = self.active {
+            let wrapped = self.cycle_end != 0 && frame >= self.cycle_end;
             let repeated = self.repeat_due(frame);
             if wrapped || repeated {
                 // Repeat cuts the pass short at its rate step; a plain loop
@@ -966,17 +986,13 @@ impl SessionLane {
                 } else {
                     self.cycle_tick.saturating_add(self.voices[index].duration)
                 };
-                if wrapped && self.follow_due_at(anchor, index) {
-                    self.apply_follow(anchor, frame, rate, source, effects, midi_fx);
-                } else {
-                    if repeated {
-                        self.release(index, frame, rate, source, effects, midi_fx);
-                    }
-                    self.cycle_tick = anchor;
-                    self.begin_cycle(index, frame);
-                    self.schedule_repeat(index);
-                    self.emit_due(index, frame, rate, source, effects, midi_fx);
+                if repeated {
+                    self.release(index, frame, rate, source, effects, midi_fx);
                 }
+                self.cycle_tick = anchor;
+                self.begin_cycle(index, frame);
+                self.schedule_repeat(index);
+                self.emit_due(index, frame, rate, source, effects, midi_fx);
             }
         }
         if let Some(index) = self.active {
@@ -1809,6 +1825,40 @@ mod tests {
                 VoiceMessage::Midi(LiveMidiMessage::ControlChange(74, _))
             )),
             "the clip carries its controller envelope"
+        );
+    }
+
+    #[test]
+    fn follow_after_n_bars_fires_mid_pass_on_the_bar_line() {
+        let follow = FollowAction {
+            after: FollowAfter::Bars(1),
+            chance: 100,
+            a: FollowStep::Next,
+            b: FollowStep::Stop,
+        };
+        // A four-bar clip: the follow still fires at the first bar line.
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices: Vec<_> = (1..=2)
+            .map(|id| {
+                dc_clip_bars(id, 0.125, 4).with_launch(
+                    ClipLaunch {
+                        follow: Some(follow),
+                        ..ClipLaunch::default()
+                    },
+                    id as u32 - 1,
+                    id,
+                )
+            })
+            .collect();
+        let mut lane = SessionLane::new(clock, 0, voices, None).with_follow_seed(11);
+        launch(&mut lane, 0, 0, TrackLaunch::Clip(1));
+        run_all(&mut lane, 0, 96_000);
+        assert_eq!(lane.active_clip(), Some(1), "still the first bar");
+        run_all(&mut lane, 96_000, 96_001);
+        assert_eq!(
+            lane.active_clip(),
+            Some(2),
+            "the follow action fires on the bar line inside the four-bar pass"
         );
     }
 

@@ -155,6 +155,18 @@ impl MeterTimeline {
         Self(segments)
     }
 
+    /// Tick where `bar` starts (the inverse of [`Self::bar_at_tick`]).
+    /// Requires `bar` to be within the timeline; allocation-free.
+    pub fn start_tick(&self, bar: u64) -> Option<i64> {
+        let index = self
+            .0
+            .partition_point(|&(segment_bar, _, _)| segment_bar <= bar)
+            .checked_sub(1)?;
+        let (segment_bar, start, meter) = self.0[index];
+        let delta = i64::try_from(bar - segment_bar).ok()?;
+        start.checked_add(delta.checked_mul(bar_ticks(meter))?)
+    }
+
     pub fn bar_at_tick(&self, tick: i64) -> (u64, i64, TimeSignature) {
         let tick = tick.max(0);
         let index = self
@@ -247,6 +259,22 @@ mod tests {
             bars,
             vec![(2, 7680, SEVEN_EIGHT), (3, 7680 + 3360, SEVEN_EIGHT)]
         );
+    }
+
+    #[test]
+    fn meter_timeline_bar_starts_invert_bar_positions() {
+        let three_four = TimeSignature::new(3, 4).unwrap();
+        let changes = vec![(2_u32, SEVEN_EIGHT), (5, three_four)];
+        let timeline = MeterTimeline::new(FOUR, &changes);
+        for bar in 0..12_u64 {
+            let (found_bar, start, meter) = timeline.bar_at_tick(timeline.start_tick(bar).unwrap());
+            assert_eq!(found_bar, bar, "bar {bar} round-trips");
+            assert_eq!(start, timeline.start_tick(bar).unwrap());
+            assert_eq!(meter, meter_at(&changes, FOUR, bar));
+        }
+        assert_eq!(timeline.start_tick(0), Some(0));
+        assert_eq!(timeline.start_tick(2), Some(2 * 3840));
+        assert_eq!(timeline.start_tick(5), Some(2 * 3840 + 3 * 3360));
     }
 
     #[test]
