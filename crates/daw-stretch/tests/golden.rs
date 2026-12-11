@@ -159,55 +159,201 @@ const RATES: [u32; 3] = [44_100, 48_000, 96_000];
 /// slow-down where the library randomises phases (the seeded path).
 const CASES: [(f64, f32); 4] = [(1.0, 3.0), (0.75, 0.0), (1.3, 2.0), (0.4, 0.0)];
 
-/// Golden FNV-1a hashes of the first second of output, host block 128, seed 7,
-/// for each RATES x CASES entry in order. They pin the vendored headers, the
-/// shim and the compiler flags; regenerate deliberately (and bump the engine
-/// revision) with
-/// `GOLDEN_PRINT=1 cargo test -p daw-stretch --test golden print_goldens -- --nocapture`.
-const GOLDEN: [u64; 12] = [
-    0xc4fe82a1d1a0d31c, // 44100 Hz speed 1 +3 st
-    0xae47ef5194c8e994, // 44100 Hz speed 0.75 +0 st
-    0x39689d9d5495e420, // 44100 Hz speed 1.3 +2 st
-    0xb6cba5bd94fbc33e, // 44100 Hz speed 0.4 +0 st
-    0xac27dc57e9533484, // 48000 Hz speed 1 +3 st
-    0x8d3871dbb34e879f, // 48000 Hz speed 0.75 +0 st
-    0x3d1d13eee40749a0, // 48000 Hz speed 1.3 +2 st
-    0x60b7bc40ecf65530, // 48000 Hz speed 0.4 +0 st
-    0x511d70f0aad4ae44, // 96000 Hz speed 1 +3 st
-    0x16e80b60951117f6, // 96000 Hz speed 0.75 +0 st
-    0x74d06e4300c9fd43, // 96000 Hz speed 1.3 +2 st
-    0x53975b0337e7b550, // 96000 Hz speed 0.4 +0 st
-];
+/// A compact stored reference for one case: per-2048-frame RMS and peak for
+/// both channels, plus every 509th sample of the left channel.
+const BLOCK: usize = 2048;
+const STRIDE: usize = 509;
 
+struct Reference {
+    blocks: Vec<[f32; 4]>,
+    samples: Vec<f32>,
+}
+
+fn summarise(out: &[Vec<f32>; 2]) -> Reference {
+    let mut blocks = Vec::new();
+    for start in (0..out[0].len()).step_by(BLOCK) {
+        let end = (start + BLOCK).min(out[0].len());
+        let mut m = [0.0f32; 4];
+        for (c, channel) in out.iter().enumerate() {
+            let slice = &channel[start..end];
+            m[c] = (slice.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / slice.len() as f64)
+                .sqrt() as f32;
+            m[2 + c] = slice.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        }
+        blocks.push(m);
+    }
+    let samples = out[0].iter().step_by(STRIDE).copied().collect();
+    Reference { blocks, samples }
+}
+
+/// Whole-output statistics: RMS of each channel and the largest peak.
+fn global(r: &Reference, frames: usize) -> [f32; 3] {
+    let (mut sum, mut peak) = ([0.0f64; 2], 0.0f32);
+    for (i, b) in r.blocks.iter().enumerate() {
+        let len = BLOCK.min(frames - i * BLOCK) as f64;
+        for c in 0..2 {
+            sum[c] += f64::from(b[c]).powi(2) * len;
+        }
+        peak = peak.max(b[2]).max(b[3]);
+    }
+    [
+        (sum[0] / frames as f64).sqrt() as f32,
+        (sum[1] / frames as f64).sqrt() as f32,
+        peak,
+    ]
+}
+
+fn reference_text(rate: u32, speed: f64, semitones: f32, r: &Reference) -> String {
+    let join = |values: &mut dyn Iterator<Item = f32>| {
+        values
+            .map(|v| format!("{v:e}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!(
+        "case {rate} {speed} {semitones}\nblocks {}\nsamples {}\n",
+        join(&mut r.blocks.iter().flatten().copied()),
+        join(&mut r.samples.iter().copied())
+    )
+}
+
+fn stored_references() -> Vec<Reference> {
+    let mut list = Vec::new();
+    let mut lines = include_str!("reference.txt").lines();
+    while let Some(header) = lines.next() {
+        assert!(header.starts_with("case "), "{header}");
+        let numbers = |line: &str, tag: &str| -> Vec<f32> {
+            line.strip_prefix(tag)
+                .unwrap()
+                .split_whitespace()
+                .map(|t| t.parse().unwrap())
+                .collect()
+        };
+        let flat = numbers(lines.next().unwrap(), "blocks ");
+        let blocks = flat
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect();
+        let samples = numbers(lines.next().unwrap(), "samples ");
+        list.push(Reference { blocks, samples });
+    }
+    list
+}
+
+/// Regenerate `tests/reference.txt` deliberately (and bump the engine revision):
+/// `GOLDEN_PRINT=1 cargo test -p daw-stretch --test golden print_reference -- --nocapture`
+/// then keep only the lines starting with `case`, `blocks` and `samples`.
 #[test]
-fn print_goldens() {
+fn print_reference() {
     if std::env::var_os("GOLDEN_PRINT").is_none() {
         return;
     }
     for rate in RATES {
         for (speed, semitones) in CASES {
-            println!(
-                "    0x{:016x}, // {rate} Hz speed {speed} {semitones:+} st",
-                fnv(&render(rate, speed, semitones, 128, 0))
+            let out = render(rate, speed, semitones, 128, 0);
+            print!(
+                "{}",
+                reference_text(rate, speed, semitones, &summarise(&out))
             );
         }
     }
 }
 
+/// Cross-environment comparison against the stored reference, with numeric
+/// bounds instead of hashes: the library calls libm and, beyond a 2x slow-down,
+/// the C++ standard library's random distribution, whose results can differ in
+/// the last bits (or, for the random path, in the stream) between toolchains.
+/// Bit identity is still required on one build: see the next test.
+///
+/// Bounds (see the comment on each constant for the measured spread):
+/// * deterministic cases (speed >= 0.5): sampled values and per-block RMS/peak.
+/// * the randomised case (speed 0.4, phases drawn from the library's RNG): only
+///   energy statistics per block, because a different RNG stream gives a
+///   different but equally valid waveform.
 #[test]
-fn output_matches_the_golden_hashes() {
+fn output_stays_within_tolerance_of_the_stored_reference() {
+    let references = stored_references();
+    assert_eq!(references.len(), RATES.len() * CASES.len());
+    let mut problems = Vec::new();
     let mut index = 0;
     for rate in RATES {
         for (speed, semitones) in CASES {
-            let got = fnv(&render(rate, speed, semitones, 128, 0));
-            assert_eq!(
-                got, GOLDEN[index],
-                "{rate} Hz speed {speed} {semitones:+} st: 0x{got:016x}"
-            );
+            let got = summarise(&render(rate, speed, semitones, 128, 0));
+            let want = &references[index];
             index += 1;
+            let label = format!("{rate} Hz speed {speed} {semitones:+} st");
+            if got.blocks.len() != want.blocks.len() || got.samples.len() != want.samples.len() {
+                problems.push(format!("{label}: length changed"));
+                continue;
+            }
+            let sample_err = got
+                .samples
+                .iter()
+                .zip(&want.samples)
+                .fold(0.0f32, |m, (g, w)| m.max((g - w).abs()));
+            let (mut rms_err, mut peak_err) = (0.0f32, 0.0f32);
+            for (g, w) in got.blocks.iter().zip(&want.blocks) {
+                for c in 0..2 {
+                    rms_err = rms_err.max((g[c] - w[c]).abs() / w[c].max(RMS_FLOOR));
+                    peak_err = peak_err.max((g[2 + c] - w[2 + c]).abs());
+                }
+            }
+            println!(
+                "{label}: sample_max_abs={sample_err:.3e} block_rms_rel={rms_err:.3e} block_peak_abs={peak_err:.3e}"
+            );
+            let randomised = speed < 0.5;
+            if randomised {
+                let (g, w) = (global(&got, rate as usize), global(want, rate as usize));
+                let rms = (g[0] - w[0]).abs().max((g[1] - w[1]).abs()) / w[0].min(w[1]);
+                let peak = (g[2] - w[2]).abs() / w[2];
+                println!("{label}: global_rms_rel={rms:.3e} global_peak_rel={peak:.3e}");
+                if rms > RANDOM_RMS_TOLERANCE || peak > RANDOM_PEAK_TOLERANCE {
+                    problems.push(format!(
+                        "{label}: energy statistics moved (rms {rms:e}, peak {peak:e})"
+                    ));
+                }
+                continue;
+            }
+            if sample_err > SAMPLE_TOLERANCE {
+                problems.push(format!("{label}: sampled values differ by {sample_err:e}"));
+            }
+            if rms_err > RMS_TOLERANCE {
+                problems.push(format!(
+                    "{label}: block RMS differs by {rms_err:e} (relative)"
+                ));
+            }
+            if peak_err > PEAK_TOLERANCE {
+                problems.push(format!("{label}: block peak differs by {peak_err:e}"));
+            }
         }
     }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// Blocks quieter than this RMS are compared against this floor, so a near-silent
+/// block cannot turn rounding noise into a large relative error.
+const RMS_FLOOR: f32 = 1e-3;
+/// Deterministic cases. Measured spread when the shim was rebuilt with
+/// `-O3 -march=native -ffp-contract=fast` (FMA contraction, the largest
+/// legitimate floating-point difference found) under GCC 16 and Clang 23:
+/// sampled values up to 5.7e-3 absolute (most cases below 1e-3), block RMS up
+/// to 5.7e-4 relative, block peaks up to 3.9e-3 absolute. With the shipped
+/// `-ffp-contract=off -O2` flags GCC and Clang were bit-identical to the
+/// stored reference. Bounds keep a margin of 3.5x or more over those spreads
+/// and are still far below the changes a real regression makes (a drift of a
+/// few frames or a few cents moves sampled values by 0.1 or more).
+const SAMPLE_TOLERANCE: f32 = 2.0e-2;
+const RMS_TOLERANCE: f32 = 5.0e-3;
+const PEAK_TOLERANCE: f32 = 2.0e-2;
+/// The randomised slow-down case (speed 0.4) draws phases from the C++ library's
+/// generator, so another standard library or seed gives a different but equally
+/// valid waveform. Over seeds 1-5 and 99 at all three rates the whole-output RMS
+/// moved by at most 4.8e-3 relative and the peak by at most 15%; the bounds
+/// below keep a margin of about 4x and 2.6x. Only energy is checked here: sample
+/// level regressions of this path are covered by the deterministic cases, by the
+/// bit-identity tests and by the seed test.
+const RANDOM_RMS_TOLERANCE: f32 = 2.0e-2;
+const RANDOM_PEAK_TOLERANCE: f32 = 0.4;
 
 #[test]
 fn identical_runs_and_any_host_block_give_identical_bits() {

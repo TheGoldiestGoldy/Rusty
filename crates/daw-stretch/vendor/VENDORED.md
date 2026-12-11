@@ -19,3 +19,14 @@ update the pins and digests here, regenerate the golden hashes in
 
 Own code in this crate (`src/shim.cpp`, `src/lib.rs`, `build.rs`) is
 GPL-3.0-or-later like the rest of Rusty.
+
+## Static analysis note
+
+GitHub CodeQL (cpp/integer-multiplication-cast-to-long) flags four integer or
+float multiplications in these unmodified headers (`signalsmith-stretch.h`
+lines 81, 87, 93 and `signalsmith-linear/stft.h` line 688). They cannot overflow
+through this crate: the shim accepts at most 2 channels and a 384 kHz sample
+rate, so `bands` is at most about 23,000 and `bands * channels` about 46,000,
+and the float product is of window values no larger than 1. The files are kept
+byte-identical to upstream on purpose, so the alerts are handled by dismissal
+with this reason rather than by editing vendored code.
