@@ -10,6 +10,7 @@ struct RecordingPlan {
     /// Loop recording (brief 210): the engine keeps this project loop on
     /// and the take is split into one pass per `end - start` frames.
     loop_pass: Option<(u64, u64)>,
+    session_ticket: u32,
 }
 
 impl RecordingPlan {
@@ -103,6 +104,7 @@ impl Studio {
             end,
             count_in,
             loop_pass: None,
+            session_ticket: 0,
         }
     }
 
@@ -333,6 +335,7 @@ mod record_timing_tests {
             end: Some(48_000),
             count_in: None,
             loop_pass: None,
+            session_ticket: 0,
         });
         take.note_on(0, 55, 100, 23_999);
         take.note_on(0, 60, 100, 24_000);

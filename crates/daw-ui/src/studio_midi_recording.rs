@@ -9,7 +9,10 @@ struct MidiTake {
     tempo_map: daw_core::TempoMap,
     overdub_clip: Option<u64>,
     timing: Option<RecordingPlan>,
+    session_loop_offset: i64,
+    session_overdub: Option<Arc<daw_engine::session::SlotMeter>>,
     held: HashMap<(u8, u8), (u64, u8)>,
+    session_held_ports: HashMap<(u8, u8), Arc<str>>,
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
     controllers: std::collections::BTreeMap<ControllerTarget, ControllerLane>,
@@ -20,7 +23,9 @@ impl MidiTake {
         let start_tick = tick_at_project_frame(&tempo_map, sample_rate, start_frame);
         Self {
             track_id, start_tick, sample_rate, tempo_map, overdub_clip: None, timing: None,
-            held: HashMap::new(), notes: Vec::new(),
+            session_loop_offset: 0,
+            session_overdub: None,
+            held: HashMap::new(), session_held_ports: HashMap::new(), notes: Vec::new(),
             controllers: Default::default(),
         }
     }
@@ -51,6 +56,11 @@ impl MidiTake {
             .saturating_sub(self.start_tick).max(0)
     }
 
+    fn session_overdub_valid(&self) -> bool {
+        self.session_overdub.as_ref().and_then(|meter| meter.first_overdub_change())
+            .is_none_or(|frame| self.timing.and_then(|plan| plan.end).is_some_and(|end| frame >= end))
+    }
+
     fn note_on(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64) {
         if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
         self.note_off(channel, pitch, frame);
@@ -58,6 +68,7 @@ impl MidiTake {
     }
 
     fn note_off(&mut self, channel: u8, pitch: u8, frame: u64) {
+        self.session_held_ports.remove(&(channel, pitch));
         let Some((start, velocity)) = self.held.remove(&(channel, pitch)) else {
             return;
         };
@@ -68,6 +79,17 @@ impl MidiTake {
             start: MusicalTime::from_ticks(start_tick),
             duration: MusicalTime::from_ticks(end_tick.saturating_sub(start_tick).max(1)),
         });
+    }
+
+    fn note_on_from_port(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64, port: Arc<str>) {
+        self.note_on(channel, pitch, velocity, frame);
+        if self.held.get(&(channel, pitch)) == Some(&(frame, velocity)) {
+            self.session_held_ports.insert((channel, pitch), port);
+        }
+    }
+
+    fn holds_port_note(&self, port: &str, channel: u8, pitch: u8) -> bool {
+        self.session_held_ports.get(&(channel, pitch)).is_some_and(|held| held.as_ref() == port)
     }
 
     fn finish(mut self, frame: u64) -> (u64, MidiClip, i64) {
@@ -152,12 +174,29 @@ impl Studio {
 
     fn finish_midi_take(&mut self) {
         let Some(take) = self.midi_take.take() else { return; };
+        let session_slot = self.session_record_target.take();
+        if !take.session_overdub_valid() {
+            self.error = Some("the clip relaunched or stopped. overdub cancelled.".into());
+            return;
+        }
         let end_frame = self.midi_transport_frame();
         let start_ticks = take.start_tick;
         let overdub_clip = take.overdub_clip;
+        let plan = take.timing;
+        let phase = take.session_loop_offset;
         let (track_id, midi, duration) = take.finish(end_frame);
         if midi.notes.is_empty() && midi.controllers.is_empty() {
             self.status = "midi take finished without notes; project unchanged".into();
+            return;
+        }
+        if let Some(slot) = session_slot {
+            let plan = plan.expect("Session takes always use a plan");
+            let duration = if slot.bars.is_some() {
+                self.session_take_duration(slot, plan, 0).max(duration)
+            } else {
+                duration
+            };
+            self.finish_session_midi_take(slot, midi, duration, phase);
             return;
         }
         if !self.arrangement_tracks_unfrozen([track_id]) {
