@@ -79,14 +79,21 @@ impl PresetBlob {
         })
     }
 
-    pub fn to_state(&self) -> Result<PluginStateBlob, String> {
+    /// Decode the payload for validation or apply. The capture path in
+    /// `studio.rs` maps an empty worker reply to `None` rather than an empty
+    /// state, so a zero-length document payload means "no state" too.
+    pub fn to_state(&self) -> Result<Option<PluginStateBlob>, String> {
         let bytes = base64_decode(&self.data)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
         PluginStateBlob::from_bytes(
             self.format.clone(),
             self.plugin_uid.clone(),
             self.sample_rate,
             &bytes,
         )
+        .map(Some)
     }
 }
 
@@ -604,8 +611,11 @@ pub fn apply_plugin_preset(
     if !class_id.is_empty() && class_id != insert.class_id {
         return Err("This preset is for a different plug-in".into());
     }
-    if let Some(blob) = &preset.state_blob {
-        let state = blob.to_state()?;
+    let state = match &preset.state_blob {
+        Some(blob) => blob.to_state()?,
+        None => None,
+    };
+    if let Some(state) = state {
         let same_class = if state.format == FORMAT_VST3 {
             state.plugin_uid.eq_ignore_ascii_case(&insert.class_id)
         } else {
@@ -616,6 +626,8 @@ pub fn apply_plugin_preset(
         }
         insert.state = Some(state);
     } else {
+        // A zero-length payload is the document form of "this plug-in has no
+        // opaque state"; never hand an empty blob back to the worker.
         insert.state = None;
     }
     Ok(preset
@@ -1261,13 +1273,7 @@ impl PresetStore {
     }
 
     pub fn load(&self, path: &Path) -> Result<DevicePreset, String> {
-        let bytes = fs::read(path).map_err(|error| error.to_string())?;
-        if bytes.len() > MAX_PRESET_BYTES {
-            return Err(format!(
-                "Preset is {} bytes; the limit is {MAX_PRESET_BYTES}",
-                bytes.len()
-            ));
-        }
+        let bytes = read_bounded(path)?;
         let preset: DevicePreset = serde_json::from_slice(&bytes)
             .map_err(|error| format!("Invalid preset JSON: {error}"))?;
         preset.validate()?;
@@ -1324,7 +1330,16 @@ impl PresetStore {
     }
 
     pub fn favourites(&self) -> PresetFavourites {
-        fs::read_to_string(self.favourites_path())
+        let path = self.favourites_path();
+        // The index is as untrusted as any downloaded preset: reject an
+        // oversized file from its metadata before allocating its contents.
+        let Ok(metadata) = fs::metadata(&path) else {
+            return PresetFavourites::default();
+        };
+        if metadata.len() > MAX_PRESET_BYTES as u64 {
+            return PresetFavourites::default();
+        }
+        fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
@@ -1355,6 +1370,26 @@ impl PresetStore {
         }
         Ok(())
     }
+}
+
+/// Read one preset document only after its metadata proves it fits the limit.
+/// A file that grows between the check and the read is rejected afterwards
+/// rather than parsed.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let length = fs::metadata(path).map_err(|error| error.to_string())?.len();
+    if length > MAX_PRESET_BYTES as u64 {
+        return Err(format!(
+            "Preset is {length} bytes; the limit is {MAX_PRESET_BYTES}"
+        ));
+    }
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_PRESET_BYTES {
+        return Err(format!(
+            "Preset is {} bytes; the limit is {MAX_PRESET_BYTES}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Turn a device-kind part into one safe directory name.
@@ -1631,6 +1666,71 @@ mod tests {
         assert_eq!(
             target.state.as_ref().unwrap().decode(FORMAT_CLAP).unwrap(),
             b"hello"
+        );
+    }
+
+    #[test]
+    fn oversized_preset_and_favourites_are_rejected_from_metadata() {
+        let store = store("oversized");
+        let good = effect_preset(&BuiltinEffect::new(BuiltinEffectKind::Delay), "Good");
+        store.save(&good).unwrap();
+        // Sparse, so creating it costs nothing even if a reader ignores the
+        // limit. The size check must happen before the payload is read.
+        let oversized = store.root().join("oversized.rustypreset");
+        let file = fs::File::create(&oversized).unwrap();
+        file.set_len((MAX_PRESET_BYTES + 1) as u64).unwrap();
+        drop(file);
+
+        let (found, errors) = store.list();
+        assert_eq!(found.len(), 1, "the good preset still lists");
+        assert_eq!(found[0].preset.name, "Good");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("limit"), "{errors:?}");
+        let error = store.load(&oversized).unwrap_err();
+        assert!(error.contains("limit"), "{error}");
+
+        let file = fs::File::create(store.favourites_path()).unwrap();
+        file.set_len((MAX_PRESET_BYTES + 1) as u64).unwrap();
+        drop(file);
+        assert!(store.favourites().ids.is_empty());
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn empty_plugin_state_payload_maps_to_no_state() {
+        let mut insert = ClapLiveInsert {
+            uid: 21,
+            bundle: PathBuf::from("test.clap"),
+            class_id: "org.rusty.test".into(),
+            enabled: true,
+            state: Some(
+                PluginStateBlob::from_bytes(FORMAT_CLAP, "org.rusty.test", 48_000, b"old").unwrap(),
+            ),
+            last_touched: None,
+            sidechain: None,
+        };
+        let mut preset = plugin_preset(&insert, &[(2, 0.5)], "Empty state");
+        preset.state_blob = Some(PresetBlob {
+            format: FORMAT_CLAP.into(),
+            plugin_uid: "org.rusty.test".into(),
+            sample_rate: 48_000,
+            data: String::new(),
+        });
+        preset.validate().unwrap();
+        assert!(
+            preset
+                .state_blob
+                .as_ref()
+                .unwrap()
+                .to_state()
+                .unwrap()
+                .is_none()
+        );
+        let params = apply_plugin_preset(&mut insert, &preset).unwrap();
+        assert_eq!(params, [(2, 0.5)]);
+        assert!(
+            insert.state.is_none(),
+            "an empty payload must not become an empty state"
         );
     }
 

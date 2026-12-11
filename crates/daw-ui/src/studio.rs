@@ -3451,6 +3451,9 @@ impl Studio {
         missing: Vec<crate::project_media::MissingMedia>,
     ) {
         self.error = None;
+        // A crash during an earlier collect leaves owned staging files in this
+        // project's media folder; remove them as the project becomes current.
+        let _ = crate::project_media::sweep_orphaned_temporaries(&path);
         // A parked graph can keep the old workers alive until the next start.
         for runtime in self.live_plugin_runtimes.values() {
             if matches!(
