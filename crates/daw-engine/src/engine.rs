@@ -62,6 +62,7 @@ pub enum EngineCommand {
         start_frame: u64,
         count_in: Option<CountIn>,
     },
+    CancelRecording,
     Stop,
     /// Allow live instrument audition without advancing transport or samples.
     SetMonitoring(bool),
@@ -437,7 +438,7 @@ pub struct Controller {
     retired: Consumer<Box<AudioGraph>>,
     sequencers: Producer<Box<ArrangementSequencer>>,
     retired_sequencers: Consumer<Box<ArrangementSequencer>>,
-    captures: Producer<TrackCapture>,
+    captures: Producer<PendingTrackCapture>,
     retired_captures: Consumer<TrackCapture>,
     live_midi: LiveMidiSender,
     telemetry: Arc<EngineTelemetry>,
@@ -460,6 +461,11 @@ enum QueuedCommand {
     },
 }
 
+struct PendingTrackCapture {
+    capture: TrackCapture,
+    begin: Option<(u64, Option<CountIn>)>,
+}
+
 #[derive(Clone, Copy)]
 struct PendingCommand {
     event: ScheduledCommand,
@@ -473,8 +479,26 @@ pub enum QueueError {
 
 impl Controller {
     pub fn start_track_capture(&mut self, capture: TrackCapture) -> Result<(), QueueError> {
+        self.enqueue_track_capture(PendingTrackCapture { capture, begin: None })
+    }
+
+    /// Begin the take at the same time as attaching the capture to the graph.
+    /// A full queue rejects both operations.
+    pub fn begin_track_capture(
+        &mut self,
+        capture: TrackCapture,
+        start_frame: u64,
+        count_in: Option<CountIn>,
+    ) -> Result<(), QueueError> {
+        self.enqueue_track_capture(PendingTrackCapture {
+            capture,
+            begin: Some((start_frame, count_in)),
+        })
+    }
+
+    fn enqueue_track_capture(&mut self, pending: PendingTrackCapture) -> Result<(), QueueError> {
         while self.retired_captures.pop().is_ok() {}
-        self.captures.push(capture).map_err(|_| QueueError::Full)
+        self.captures.push(pending).map_err(|_| QueueError::Full)
     }
 
     /// One SPSC publication admits or rejects an entire multi-track launch.
@@ -692,7 +716,7 @@ pub struct RenderEngine {
     retired: Producer<Box<AudioGraph>>,
     sequencers: Consumer<Box<ArrangementSequencer>>,
     retired_sequencers: Producer<Box<ArrangementSequencer>>,
-    captures: Consumer<TrackCapture>,
+    captures: Consumer<PendingTrackCapture>,
     retired_captures: Producer<TrackCapture>,
     capture: Option<TrackCapture>,
     live_midi: Consumer<TimedLiveMidi>,
@@ -1205,6 +1229,10 @@ impl RenderEngine {
                     .recording_start
                     .store(end.saturating_add(1), Ordering::Release);
             }
+            EngineCommand::CancelRecording => {
+                self.clear_count_in();
+                self.telemetry.recording_start.store(0, Ordering::Release);
+            }
             EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
             EngineCommand::ResetClipMeters => {
                 self.telemetry.master_clip.store(false, Ordering::Relaxed);
@@ -1622,6 +1650,10 @@ impl RenderEngine {
         }
         if let Some(count) = &self.count_in {
             len = len.min(count.end.saturating_sub(self.engine_frame));
+            let click_start = count.end.saturating_sub(count.spec.frames());
+            if self.engine_frame < click_start {
+                len = len.min(click_start - self.engine_frame);
+            }
             if self.engine_frame < count.playback_start {
                 len = len.min(count.playback_start - self.engine_frame);
             }
@@ -1715,11 +1747,12 @@ impl RenderEngine {
     fn mix_count_in(&mut self, len: usize) {
         if let Some(count) = &self.count_in {
             let remaining = count.end.saturating_sub(self.engine_frame);
-            let position = count
-                .spec
-                .frames()
-                .saturating_sub(remaining)
-                .saturating_sub(len as u64);
+            let frames = count.spec.frames();
+            if remaining >= frames {
+                self.telemetry.count_in_remaining.store(frames, Ordering::Release);
+                return;
+            }
+            let position = frames.saturating_sub(remaining).saturating_sub(len as u64);
             for (offset, frame) in self.block[..len].iter_mut().enumerate() {
                 let click = crate::graph::metronome_click(
                     position + offset as u64,
@@ -1789,8 +1822,11 @@ impl RenderEngine {
             // Retain ownership on the callback if publication fails.
             self.capture = Some(capture);
         }
-        if self.capture.is_none() {
-            self.capture = self.captures.pop().ok();
+        if self.capture.is_none() && let Ok(pending) = self.captures.pop() {
+            if !pending.capture.stopped() && let Some((start_frame, count_in)) = pending.begin {
+                self.apply_command(EngineCommand::BeginRecording { start_frame, count_in });
+            }
+            self.capture = Some(pending.capture);
         }
     }
 

@@ -12,7 +12,7 @@ use daw_core::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering},
 };
 
 mod streamed;
@@ -99,10 +99,16 @@ impl SessionClock {
 pub struct SlotMeter {
     flags: AtomicU8,
     origin: AtomicU64,
+    cycle_anchor: AtomicI64,
     cycle_start: AtomicU64,
     cycle_end: AtomicU64,
 }
 impl SlotMeter {
+    /// Tick phase of the active clip, including a legato start.
+    pub fn cycle_anchor(&self) -> i64 {
+        self.cycle_anchor.load(Ordering::Acquire)
+    }
+
     pub fn progress(&self, frame: u64) -> f32 {
         let start = self.cycle_start.load(Ordering::Acquire);
         let end = self.cycle_end.load(Ordering::Relaxed);
@@ -657,6 +663,7 @@ impl SessionLane {
             .meter
             .cycle_end
             .store(self.cycle_end, Ordering::Relaxed);
+        voice.meter.cycle_anchor.store(self.cycle_tick, Ordering::Release);
         voice.meter.cycle_start.store(frame, Ordering::Release);
         self.next_event = if skip_ticks > 0 {
             voice

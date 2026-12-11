@@ -9,6 +9,7 @@ struct MidiTake {
     tempo_map: daw_core::TempoMap,
     overdub_clip: Option<u64>,
     timing: Option<RecordingPlan>,
+    session_loop_offset: i64,
     held: HashMap<(u8, u8), (u64, u8)>,
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
@@ -20,6 +21,7 @@ impl MidiTake {
         let start_tick = tick_at_project_frame(&tempo_map, sample_rate, start_frame);
         Self {
             track_id, start_tick, sample_rate, tempo_map, overdub_clip: None, timing: None,
+            session_loop_offset: 0,
             held: HashMap::new(), notes: Vec::new(),
             controllers: Default::default(),
         }
@@ -152,12 +154,25 @@ impl Studio {
 
     fn finish_midi_take(&mut self) {
         let Some(take) = self.midi_take.take() else { return; };
+        let session_slot = self.session_record_target.take();
         let end_frame = self.midi_transport_frame();
         let start_ticks = take.start_tick;
         let overdub_clip = take.overdub_clip;
+        let plan = take.timing;
+        let phase = take.session_loop_offset;
         let (track_id, midi, duration) = take.finish(end_frame);
         if midi.notes.is_empty() && midi.controllers.is_empty() {
             self.status = "midi take finished without notes; project unchanged".into();
+            return;
+        }
+        if let Some(slot) = session_slot {
+            let plan = plan.expect("Session takes always use a plan");
+            let duration = if slot.bars.is_some() {
+                self.session_take_duration(slot, plan, 0).max(duration)
+            } else {
+                duration
+            };
+            self.finish_session_midi_take(slot, midi, duration, phase);
             return;
         }
         if !self.arrangement_tracks_unfrozen([track_id]) {

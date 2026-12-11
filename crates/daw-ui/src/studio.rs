@@ -457,6 +457,8 @@ pub struct Studio {
     session_active: HashMap<u64, u64>,
     /// Focused Session cell `(track id, scene id)` for keyboard launching.
     session_slot: Option<(u64, u64)>,
+    session_record_bars: Option<u8>,
+    session_record_target: Option<SessionRecordTarget>,
     /// Track whose Gate-mode clip is playing while its launch key is held.
     session_gate: Option<u64>,
     /// Scene playing by launch and the frame it started, for scene follow.
@@ -1020,6 +1022,8 @@ impl Studio {
             export_job: None,
             session_active: HashMap::new(),
             session_slot: None,
+            session_record_bars: None,
+            session_record_target: None,
             session_gate: None,
             session_scene: None,
             playback_view: View::Arrangement,
@@ -4371,6 +4375,7 @@ include!("studio_piano_tools.rs");
 include!("studio_midi_lanes.rs");
 include!("studio_midi_files.rs");
 include!("studio_session.rs");
+include!("studio_session_recording.rs");
 include!("studio_hover_help.rs");
 include!("studio_recording.rs");
 include!("studio_input_calibration.rs");

@@ -59,11 +59,12 @@ fn follow_step_combo(
 }
 
 impl Studio {
-    fn change_view(&mut self, next: View) {        if self.view == next {
+    fn change_view(&mut self, next: View) {
+        if self.view == next {
             return;
         }
-        if self.recorder.is_some() {
-            self.error = Some("finish the wav take before switching views.".into());
+        if self.recorder.is_some() || self.session_record_target.is_some() {
+            self.error = Some("finish the take before switching views.".into());
             return;
         }
         self.view = next;
@@ -91,7 +92,7 @@ impl Studio {
             .find(|s| !track.session_slots.contains_key(s))
     }
 
-    fn insert_session_clip(&mut self, track_id: u64, scene: u64, mut clip: Clip) {
+    fn insert_session_clip(&mut self, track_id: u64, scene: u64, mut clip: Clip) -> bool {
         if self
             .project
             .tracks
@@ -101,13 +102,18 @@ impl Studio {
             >= MAX_SESSION_SLOTS
         {
             self.error = Some(format!("session clip limit reached ({MAX_SESSION_SLOTS})"));
-            return;
+            return false;
+        }
+        if !self.project.session.as_ref().is_some_and(|session| session.scenes.contains(&scene)) {
+            return false;
         }
         let Some(track) = self.project.track_mut(track_id) else {
-            return;
+            return false;
         };
-        if track.session_slots.contains_key(&scene) {
-            return;
+        if track.session_slots.contains_key(&scene)
+            || !matches!((track.kind, &clip.kind), (TrackKind::Midi, ClipKind::Midi(_)) | (TrackKind::Audio, ClipKind::Audio(_)))
+        {
+            return false;
         }
         clip.start = MusicalTime::ZERO;
         // Session clips are independent launch cells, not comp segments;
@@ -122,6 +128,7 @@ impl Studio {
         self.piano_selected = None;
         self.dirty = true;
         self.restart_for_edit();
+        true
     }
 
     fn session_append_midi(&mut self, track: u64, scene: u64) {
@@ -862,6 +869,8 @@ impl Studio {
         let mut stop_all = false;
         let mut append_midi = None;
         let mut append_audio = None;
+        let mut arm_track = None;
+        let mut record_slot = None;
         let mut track_action = None;
         let input_devices = self.input_devices_snapshot();
         let tap_sources = input_tap_sources(&self.project);
@@ -876,6 +885,9 @@ impl Studio {
         let mut focus_slot: Option<(u64, u64)> = None;
 
         self.session_keys(ui);
+        if self.session_record_target.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.cancel_session_take();
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("LAUNCH GRID").font(eg_mono(9.0)).color(EG_ASH))
                 .help("LAUNCH GRID", "launched clips wait for the next grid step.");
@@ -899,6 +911,21 @@ impl Studio {
                 self.submit_session_launch(launch);
             }
             if ui.button(eg_legend("STOP ALL")).help("STOP ALL", "stop every playing clip.").clicked() { stop_all = true; }
+            ui.add_enabled_ui(self.session_record_target.is_none(), |ui| {
+                let label = |bars: Option<u8>| bars.map_or_else(|| "free".into(), |bars| format!("{bars} bar{}", if bars == 1 { "" } else { "s" }));
+                egui::ComboBox::from_id_salt("session-record-length")
+                    .selected_text(label(self.session_record_bars))
+                    .show_ui(ui, |ui| {
+                        for bars in [None, Some(1), Some(2), Some(4), Some(8)] {
+                            ui.selectable_value(&mut self.session_record_bars, bars, label(bars));
+                        }
+                    })
+                    .response.help("slot length", "choose how many bars to record into a slot.");
+                if ui.selectable_label(self.midi_overdub, "overdub")
+                    .help("overdub", "add notes to an armed midi slot while it loops.").clicked() {
+                    self.midi_overdub = !self.midi_overdub;
+                }
+            });
         });
         self.session_launch_controls(ui);
         ui.add_space(4.0);
@@ -924,6 +951,8 @@ impl Studio {
         let playing = self.playing && self.playback_view == View::Session;
         let selected_track = self.selected_track;
         let selected_clip = self.selected_clip;
+        let recording_slot = self.session_record_target.map(|slot| (slot.track, slot.scene));
+        let recording_waiting = self.waiting_for_record_start();
         let focused_slot = self.session_slot;
         let active = &self.session_active;
         let meters = &self.session_meters;
@@ -996,7 +1025,7 @@ impl Studio {
                         track_meters.get(&track.id).copied().unwrap_or_default(), 24, false);
                     let track_id = track.id;
                     if ui.put(Rect::from_min_size(
-                        header.min + Vec2::new(track_w - 69.0, 25.0), Vec2::new(24.0, 22.0)),
+                        header.min + Vec2::new(track_w - 87.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-mute", track_id),
                             Vec2::new(24.0, 22.0), "M", track.muted, EgKeyStyle::Toggle))
                         .help("MUTE", "silence this track.").clicked() {
@@ -1004,12 +1033,19 @@ impl Studio {
                         changed_tracks.push(track.id);
                     }
                     if ui.put(Rect::from_min_size(
-                        header.min + Vec2::new(track_w - 42.0, 25.0), Vec2::new(24.0, 22.0)),
+                        header.min + Vec2::new(track_w - 60.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-solo", track_id),
                             Vec2::new(24.0, 22.0), "S", track.solo, EgKeyStyle::Toggle))
                         .help("SOLO", "solo this channel. ctrl-click adds or removes it from the solo set.").clicked() {
                         solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                         changed_tracks.push(track.id);
+                    }
+                    if matches!(track.kind, TrackKind::Midi | TrackKind::Audio) && ui.put(
+                        Rect::from_min_size(header.min + Vec2::new(track_w - 33.0, 25.0), Vec2::new(24.0, 22.0)),
+                        |ui: &mut egui::Ui| eg_key(ui, ("session-arm", track_id), Vec2::new(24.0, 22.0),
+                            "●", track.armed, if track.armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle }),
+                    ).help("arm", "enable slot recording on this track.").clicked() {
+                        arm_track = Some(track.id);
                     }
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(12.0, 53.0),
@@ -1035,7 +1071,7 @@ impl Studio {
                             view.channels = channels;
                         }
                         ui.put(Rect::from_min_size(
-                            header.min + Vec2::new(track_w - 106.0, 25.0), Vec2::new(33.0, 22.0)),
+                            header.min + Vec2::new(track_w - 124.0, 25.0), Vec2::new(33.0, 22.0)),
                             |ui: &mut egui::Ui| {
                                 if let Some(choice) = input_dropdown(ui, ("session-input", track_id),
                                     &view, input_devices.as_ref(), &tap_sources, input_editable) {
@@ -1090,6 +1126,11 @@ impl Studio {
                             focus_slot = Some((track.id, scene_id));
                         }
                         let id = track.id;
+                        let slot_id = (id, scene_id);
+                        let taking = recording_slot == Some(slot_id);
+                        let empty = !track.session_slots.contains_key(&scene_id);
+                        let can_record = taking || (recording_slot.is_none() && track.armed &&
+                            (empty || track.kind == TrackKind::Midi && self.midi_overdub));
                         help_at(ui, slot, "CLIP SLOT", "drop audio or midi onto an empty slot, or drag a device onto the track. right-click for track actions.");
                         lane_response.context_menu(|ui| track_context_menu(
                             ui, id, track.kind, track.group_id, &groups, can_paste, &mut track_action));
@@ -1154,15 +1195,17 @@ impl Studio {
                             painter.text(slot.min + Vec2::new(6.0, 7.5),
                                 egui::Align2::LEFT_CENTER, label.to_uppercase(),
                                 eg_mono(9.5), EG_VOID);
-                            let status = if is_queued && is_active { "STOPPING" } else if is_queued { "QUEUED" }
+                            let status = if taking && recording_waiting { "waiting" }
+                                else if taking { "recording" }
+                                else if is_queued && is_active { "STOPPING" } else if is_queued { "QUEUED" }
                                 else if is_active && playing { "LOOPING" }
                                 else if is_active { "ARMED" } else { "READY" };
                             let status_pos = slot.min + Vec2::new(12.0, 30.0);
-                            eg_led(&painter, status_pos, is_active || is_queued,
-                                if is_queued { EG_AMBER } else { EG_EMBER });
+                            eg_led(&painter, status_pos, taking || is_active || is_queued,
+                                if taking { EG_REC } else if is_queued { EG_AMBER } else { EG_EMBER });
                             painter.text(status_pos + Vec2::new(9.0, 0.0),
                                 egui::Align2::LEFT_CENTER, status, eg_mono(9.0),
-                                if is_active { EG_EMBER_HI } else if is_queued { EG_AMBER } else { EG_ASH });
+                                if taking { EG_REC } else if is_active { EG_EMBER_HI } else if is_queued { EG_AMBER } else { EG_ASH });
                             if is_active && playing {
                                 let progress = meters.get(&clip.id).map_or(0.0, |m| m.progress(playhead));
                                 let y = slot.bottom() - 5.0;
@@ -1224,7 +1267,10 @@ impl Studio {
                             }
                             painter.rect_stroke(slot, 2.0,
                                 Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
-                            {
+                            if taking {
+                                eg_label(&painter, slot.min + Vec2::new(12.0, 30.0), egui::Align2::LEFT_CENTER,
+                                    if recording_waiting { "waiting" } else { "recording" }, EG_REC);
+                            } else {
                                 let title = if track.kind == TrackKind::Midi {
                                     "+ NEW MIDI CLIP"
                                 } else {
@@ -1232,7 +1278,7 @@ impl Studio {
                                 };
                                 if ui.put(Rect::from_min_size(
                                     Pos2::new(slot.left() + 9.0, slot.top() + 12.0),
-                                    Vec2::new(slot.width() - 18.0, 30.0)),
+                                    Vec2::new(slot.width() - if can_record { 52.0 } else { 18.0 }, 30.0)),
                                     egui::Button::new(eg_legend(title)).small())
                                     .help(if track.kind == TrackKind::Midi { "NEW CLIP" } else { "IMPORT" },
                                         if track.kind == TrackKind::Midi { "make an empty midi clip in this slot." }
@@ -1243,6 +1289,20 @@ impl Studio {
                                         append_audio = Some((track.id, scene_id));
                                     }
                                 }
+                            }
+                        }
+                        if can_record {
+                            let x = slot.right() - if empty { 39.0 } else { 74.0 };
+                            let label = if taking { "■" } else { "●" };
+                            let help = if !taking { "record into this slot." }
+                                else if recording_waiting { "cancel the queued take." }
+                                else { "finish the take. esc cancels it." };
+                            if ui.put(
+                                Rect::from_min_size(Pos2::new(x, slot.top() + 18.0), Vec2::new(32.0, 30.0)),
+                                |ui: &mut egui::Ui| eg_key(ui, ("slot-record", slot_id), Vec2::new(32.0, 30.0),
+                                    label, taking, EgKeyStyle::Record),
+                            ).help("record", help).clicked() {
+                                record_slot = Some(slot_id);
                             }
                         }
                         // Keep the drop outline above the slot fill and controls.
@@ -1305,6 +1365,8 @@ impl Studio {
             self.import_audio_cell(track, Some(scene), path);
         }
         if let Some(action) = track_action { self.apply_track_action(action); }
+        if let Some(track) = arm_track { self.toggle_arm(track); }
+        if let Some((track, scene)) = record_slot { self.toggle_session_take(track, scene); }
         if let Some((id, choice)) = input_pick { self.apply_track_input(id, choice); }
         if let Some(action) = clip_action { self.apply_clip_action(action); }
         if let Some((track, scene, item)) = library_drop {
