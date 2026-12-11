@@ -31,6 +31,7 @@ pub mod sfz;
 
 pub mod snapshot;
 pub mod time;
+pub mod utility;
 
 pub use beat_fx::{
     BeatFxParams, DelaySync, FilterMode, LfoShape, LfoSync, SatCurve, choice_at, choice_index,
@@ -83,3 +84,4 @@ pub use sampler::SamplerState;
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
 pub use snapshot::ProjectSnapshot;
 pub use time::{MusicalTime, PPQ, Tempo, TempoMap, TimeError, TimeSignature};
+pub use utility::{UtilityParams, UtilityPhase};

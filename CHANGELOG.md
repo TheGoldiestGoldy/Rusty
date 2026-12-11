@@ -1,5 +1,12 @@
 # Rusty changelog
 
+## 11 December 2026: Mixer utility, meters and track colour (brief 270)
+
+- Add the native UTILITY insert: gain, balance, stereo width, mono, bass mono, phase invert L/R/both, L/R swap and a DC filter. Every control is live and automatable, and defaults stay out of the project file.
+- Mixer strips now show peak and RMS bars, an engine-latched CLIP LED that resets when clicked, an inserts summary, a REC arm key and collapsible INPUT/OUTPUT/SENDS sections.
+- The master strip shows live momentary, short-term and integrated EBU R128 loudness plus 4x true peak and a latched clip. Integrated loudness resets on Play from stop. The realtime analysers are preallocated and allocation-free.
+- Track colour (five Ember/Grid palette entries) is saved per track and used by clips, the mixer strip, the Arrangement lane and the Session column. Exclusive/additive solo and solo-safe returns keep their existing rules, now covered for nested groups.
+
 ## 2026-12-10 — launch 290: LV2 audio, MIDI and parameters
 
 - The supervised `daw-plugin-host` now discovers LV2 bundles with Lilv and hosts their audio effects and MIDI instruments behind the existing isolated bridge. Atom MIDI, `time:Position` transport, URID/options/worker/log, control-port parameters and POD state are carried over the same block protocol as CLAP/VST3.

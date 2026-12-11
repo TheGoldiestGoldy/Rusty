@@ -8,7 +8,7 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 11] = [
+const BUILTIN_EFFECTS: [BuiltinEffectKind; 12] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
     BuiltinEffectKind::Compressor,
@@ -20,6 +20,7 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 11] = [
     BuiltinEffectKind::Limiter,
     BuiltinEffectKind::Bitcrusher,
     BuiltinEffectKind::Chorus,
+    BuiltinEffectKind::Utility,
 ];
 
 const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
@@ -45,6 +46,7 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Limiter => "Brickwall limiter for the master: nothing passes the ceiling.",
         BuiltinEffectKind::Bitcrusher => "Lo-fi: fewer bits and a lower sample rate.",
         BuiltinEffectKind::Chorus => "Stereo chorus with two to four modulated delay voices.",
+        BuiltinEffectKind::Utility => "Gain, balance, width, mono, phase, swap and a DC filter.",
     }
 }
 
@@ -690,6 +692,9 @@ impl Studio {
                             changed |= draw_beat_fx(ui, effect, id, index, gain_reduction,
                                 sample_rate);
                         }
+                        BuiltinEffectKind::Utility => {
+                            changed |= draw_utility(ui, effect, id, index);
+                        }
                         BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
                             let defaults = daw_core::BuiltinEffect::new(effect.kind);
                             ui.horizontal(|ui| {
@@ -788,6 +793,7 @@ fn fx_card_width(kind: BuiltinEffectKind) -> f32 {
         BuiltinEffectKind::Filter => 400.0,
         BuiltinEffectKind::Saturator => 330.0,
         BuiltinEffectKind::Limiter => 430.0,
+        BuiltinEffectKind::Utility => 380.0,
         _ => 300.0,
     }
 }

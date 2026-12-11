@@ -1,0 +1,65 @@
+# Rustie Agent Report: 2026-12-11 / launch 270 — mixer controls, meters and solo
+
+> **Status:** Implemented and locally verified; independent review and the owner's project-format decision remain. Not merged, not installed, no physical listening.
+> **Workspace:** `~/Projects/Rustie-wt/270-mixer-controls`
+> **Agent and date:** OpenCode / DeepSeek V4.1 Flash, 11 December 2026 (Europe/Lisbon)
+
+## 1. What I implemented
+
+| Area | Exact files | Change | Status |
+| --- | --- | --- | --- |
+| UTILITY device | `crates/daw-core/src/utility.rs`, `model.rs`, `params.rs`, `crates/daw-engine/src/effects.rs`, `crates/daw-ui/src/studio_beat_fx.rs`, `studio_devices.rs` | Native insert with gain (-INF..+24 dB), balance, width 0-200 %, mono, bass mono 50-500 Hz, phase L/R/both, L/R swap and a 10 Hz DC filter. Eight stable parameter slots (47-54) for live edits and Arrangement automation; defaults stay out of the file. | Working, unit-tested |
+| Strip metering | `crates/daw-engine/src/graph.rs`, `engine.rs`, `crates/daw-ui/src/studio_meters.rs`, `studio_track_management.rs` | Per-node RMS beside the existing peak, peak-hold meter, and an engine-latched clip flag. Mixer strips now draw a peak bar and an RMS bar plus a CLIP key that resets every clip latch through `EngineCommand::ResetClipMeters`. | Working, engine + UI tests |
+| Master loudness | `crates/daw-engine/src/loudness.rs`, `engine.rs`, `crates/daw-ui/src/studio_meters.rs`, `studio_track_management.rs` | Realtime EBU R128 momentary (400 ms), short-term (3 s) and gated integrated loudness, plus a 4x windowed-sinc true-peak estimator. Integrated resets on Play from stop; true peak and sample peak latch the master CLIP. All buffers are preallocated and the analysers are boxed to keep the engine value small on the stack. | Working, reference-signal tests |
+| Track colour | `crates/daw-core/src/model.rs`, `crates/daw-ui/src/ember_grid.rs`, `studio_views.rs`, `studio_session.rs`, `studio_track_management.rs` | Optional per-track colour from the existing five-colour Ember/Grid timeline palette. Header/mixer right-click menu sets or clears it; clips, the Arrangement lane, the Session column and the mixer strip use it. Defaults preserve the old kind/position palette. | Working, round-trip and UI tests |
+| Strip sections and inserts | `crates/daw-ui/src/studio_track_management.rs` | Each strip shows an INSERTS summary (built-in names plus plug-in count), a REC ARM key, and a SECTIONS toggle that collapses INPUT/OUTPUT/SENDS while keeping mute, solo, arm, fader, meters and pan. | Working, mixer header test |
+| Solo and taps | `crates/daw-core/src/model.rs` | Existing exclusive/additive solo and solo-safe returns kept. Added a nested-group regression proving a child's send survives track solo and return solo, and that an ancestor mute still wins. | Verified; existing pre/post tap test rerun |
+
+## 2. Current state and real screenshots
+
+No screenshot was produced in this session. The mixer changes are covered by headless egui tests and the engine tests below; a visual retest of the new strip layout, clip LEDs and colour palette is still an owner step. The canonical project-format decision is also open: a project saved with `BuiltinEffectKind::Utility` or a track colour cannot be opened by builds from before this branch. That follows the existing Chorus precedent at schema 9, but it is still a format change.
+
+## 3. Verification
+
+| Check | Exact command or procedure | Observed result |
+| --- | --- | --- |
+| Rust format | `cargo +1.97.0 fmt --all -- --check` | Passed |
+| Rust tests | `rusty-cargo +1.97.0 test --workspace --locked` | 1156 passed, 0 failed, 37 ignored |
+| Clippy | `rusty-cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| Release RT guard | `rusty-cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 56 passed, 0 failed |
+| Width/phase/gain | `effects::tests::utility_width_mono_phase_swap_gain_and_bass_mono_are_real` | Width 0 gives 0.25/0.25 from 0.4/0.1; width 200 % gives 0.55/-0.05; phase inversion cancels sample for sample; +6 dB lands at 0.1995 |
+| Bass mono / DC | `utility_*` tests | 60 Hz out-of-phase side falls below 0.02; 2 kHz side stays above 0.08; a 0.5 DC offset decays below 1e-3 |
+| LUFS | `loudness_tests::live_loudness_matches_the_offline_meter_and_resets_integration` | Live and offline read -20.04 LUFS for a -20 dBFS 1 kHz stereo sine; momentary/short/integrated all within 0.2 LU; integration clears on reset |
+| True peak | `live_true_peak_catches_inter_sample_peaks_and_takes_the_block_peak` | fs/4 45-degree sine: true peak above sample peak by more than 0.05 and the block peak resets |
+| Engine loudness | `master_loudness_reads_a_reference_tone_and_resets_integration_on_play` | Integrated/momentary/short all near -20.04 LUFS; true peak ≈ 0.1; Play after Stop has no integrated value until a full block |
+| Clip latch | `clip_meters_latch_until_the_reset_command` | Node and master flags latch at 0 dBFS and clear only through `ResetClipMeters` |
+| Export parity | `export_tests::utility_gain_phase_width_and_dc_match_export_and_playback` | Exported WAV equals live playback sample for sample with gain, width, phase, bass mono and DC filter engaged |
+| Solo | `cargo test -p daw-core solo` | 5 passed, including the new nested-group send test and the existing exclusive/return/nested solo cases |
+| Pre/post taps | `track_post_mixer_take_matches_pdc_output_and_reopens_at_the_exact_sample` | Passed |
+| RT allocation | `rt_no_alloc::beat_effects_pack_sweeps_render_without_allocations` | Passed with UTILITY in the chain and all its parameters moving while the live meters run |
+
+## 4. Known issues and limitations
+
+- The live true peak is a 12-tap-per-phase estimate; the export summary keeps the FFT analyser. They can differ by a few tenths of a dB on synthetic inter-sample peaks.
+- Live integrated loudness keeps one hour of 100 ms blocks; older blocks are replaced on a longer session.
+- Utility bass mono is a 24 dB/oct minimum-phase side high-pass. It adds phase shift above the cutoff; it is not a linear-phase crossover.
+- No physical listening or visual owner check was performed. The master LUFS/true-peak figures are measured from rendered samples, not heard.
+- The new `BuiltinEffectKind::Utility` and optional `Track.color` are format additions. Projects that use them need a current build. Owner decision required before merge under the standing format rule.
+
+## 5. What remains: next priorities
+
+P0 — Owner/architect decision: accept the format additions (new Utility variant and optional track colour) for a pre-1.0 build, or require a schema bump/migration. The branch is otherwise ready.
+P0 — Independent exact-head review for callback safety, the new DSP and the saved format.
+P1 — Visual retest of the mixer strip (peak/RMS bars, clip reset, sections toggle, inserts summary, colour menu) and physical listening of Utility width/phase/bass mono.
+P1 — Optional: show master LUFS/true peak in the top bar as well as the mixer master strip.
+
+## 6. Git state and deliverables
+
+- Branch: `launch/270-mixer-controls`; base `591877099c87a28e42af8288d73d532a04fb97db`.
+- Committed/pushed state is recorded in the live brief handoff after this report.
+- Changed files: 22 modified, 1 new (`crates/daw-core/src/utility.rs`); about 1458 insertions and 55 deletions.
+- No artifacts or screenshots were produced. Storage was 33.1 GB / 60 GB after a 429 MB reproducible-cache reclaim.
+
+## 7. Next-agent handoff
+
+Read the live brief handoff and this report. Rebase/merge current `origin/main` before any review if it moved. Review `effects.rs` (`Utility`), `graph.rs` (RMS/energy and clip latch), `engine.rs` (`LiveLoudness`/`TruePeak` publication and `ResetClipMeters`), `loudness.rs`, and the model/params additions. The first concrete checks are the exact-head workspace suite, strict Clippy, release `rt_no_alloc`, and the reference-signal tests listed above. Do not merge without the owner format decision and independent review.

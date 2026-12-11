@@ -214,6 +214,16 @@ pub struct Studio {
     master_meter_right: EgMeter,
     /// Per-track meters fed by engine node peaks.
     track_meters: HashMap<u64, EgMeter>,
+    /// Per-track RMS meters fed by the engine's node RMS.
+    track_rms_meters: HashMap<u64, EgMeter>,
+    /// Tracks whose meter has latched a clip since the LED was clicked.
+    track_clips: HashSet<u64>,
+    /// Show each mixer strip's input/inserts/output/sends sections.
+    mixer_sections_open: bool,
+    /// Master output has latched a clip (sample or true peak at 0 dBFS).
+    master_clip: bool,
+    /// Latest live master loudness and true peak from the engine.
+    master_loudness: daw_engine::MasterLoudness,
     meters_need_repaint: bool,
     /// Newest master scope samples read from the engine ring (reused).
     scope_buffer: Vec<f32>,
@@ -808,6 +818,11 @@ impl Studio {
             master_meter_left: EgMeter::default(),
             master_meter_right: EgMeter::default(),
             track_meters: HashMap::new(),
+            track_rms_meters: HashMap::new(),
+            track_clips: HashSet::new(),
+            mixer_sections_open: true,
+            master_clip: false,
+            master_loudness: daw_engine::MasterLoudness::default(),
             meters_need_repaint: false,
             scope_buffer: vec![0.0; MASTER_SCOPE_SAMPLES],
             scope_samples: Vec::with_capacity(512),

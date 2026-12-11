@@ -183,6 +183,8 @@ pub enum EngineCommand {
         target: f32,
         duration_frames: u32,
     },
+    /// Clear every latched clip LED (master and per node).
+    ResetClipMeters,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -314,6 +316,20 @@ pub struct EngineTelemetry {
     pub loop_wraps: AtomicU64,
     /// Per-node peaks of the latest callback block, for track meters.
     pub node_peaks: NodePeaks,
+    /// Per-node RMS of the latest callback block, same packing, for the
+    /// second bar of each strip meter.
+    pub node_rms: NodePeaks,
+    /// Per-node clip latches (1.0 = latched), same packing. Cleared by
+    /// [`EngineCommand::ResetClipMeters`], not by reading.
+    pub node_clips: NodePeaks,
+    /// Master clip latch, cleared by [`EngineCommand::ResetClipMeters`].
+    pub master_clip: std::sync::atomic::AtomicBool,
+    /// Live master loudness (EBU R128) and true peak. A zero word means no
+    /// measurement yet; the engine stores -inf for a gated-out reading.
+    pub master_momentary_bits: AtomicU32,
+    pub master_short_term_bits: AtomicU32,
+    pub master_integrated_bits: AtomicU32,
+    pub master_true_peak_bits: AtomicU32,
     /// Per-node deepest compressor gain reduction (positive dB) of the latest
     /// callback block, same packing as `node_peaks`. 0 for nodes without one.
     pub node_gain_reduction: NodePeaks,
@@ -336,7 +352,32 @@ pub struct EngineTelemetry {
     clock_playing: AtomicU32,
 }
 
+/// One live master reading. `None` means the gate has no reading yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MasterLoudness {
+    pub momentary: Option<f32>,
+    pub short_term: Option<f32>,
+    pub integrated: Option<f32>,
+    pub true_peak: f32,
+}
+
 impl EngineTelemetry {
+    /// Latest live master loudness and true peak. Values are absent until
+    /// the meter has a gated reading (silence, or less than a full window).
+    pub fn master_loudness(&self) -> MasterLoudness {
+        let read = |word: &AtomicU32| {
+            let bits = word.load(Ordering::Relaxed);
+            (bits != 0)
+                .then(|| f32::from_bits(bits))
+                .filter(|value| value.is_finite())
+        };
+        MasterLoudness {
+            momentary: read(&self.master_momentary_bits),
+            short_term: read(&self.master_short_term_bits),
+            integrated: read(&self.master_integrated_bits),
+            true_peak: f32::from_bits(self.master_true_peak_bits.load(Ordering::Relaxed)),
+        }
+    }
     /// The latest callback's live MIDI clock, or None before the first
     /// callback. Retries while the callback is writing it.
     pub fn live_clock(&self) -> Option<LiveClockSnapshot> {
@@ -691,6 +732,10 @@ pub struct RenderEngine {
     loop_seam_frames: u64,
     /// Frames until the next scope sample (see [`ScopeRing::DECIMATION`]).
     scope_phase: u32,
+    /// Live master EBU R128 and true-peak measurements (preallocated and
+    /// boxed so the engine value stays small on a test or UI thread stack).
+    live_loudness: Box<crate::loudness::LiveLoudness>,
+    live_true_peak: Box<crate::loudness::LiveTruePeak>,
     count_in: Option<ActiveCountIn>,
 }
 
@@ -707,6 +752,7 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
 
 pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     let loop_seam_frames = u64::from(graph.sample_rate()) * LOOP_SEAM_MS / 1000;
+    let sample_rate = graph.sample_rate();
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);
     let (graph_queue, graphs) = RingBuffer::new(GRAPH_SWAP_CAPACITY);
@@ -777,6 +823,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         loop_range: None,
         timeline_frame: 0,
         scope_phase: 0,
+        live_loudness: Box::new(crate::loudness::LiveLoudness::new(sample_rate)),
+        live_true_peak: Box::new(crate::loudness::LiveTruePeak::new()),
         count_in: None,
     };
     (controller, engine)
@@ -1106,6 +1154,8 @@ impl RenderEngine {
             if let Some(old) = &mut self.fading {
                 old.rebase_midi_fx_clock(self.engine_frame, self.project_frame);
             }
+            // Play from stop starts a new integrated-loudness take.
+            self.live_loudness.reset_integration();
         }
         self.playing = true;
     }
@@ -1156,6 +1206,10 @@ impl RenderEngine {
                     .store(end.saturating_add(1), Ordering::Release);
             }
             EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
+            EngineCommand::ResetClipMeters => {
+                self.telemetry.master_clip.store(false, Ordering::Relaxed);
+                self.graph.reset_clip_meters();
+            }
             EngineCommand::Stop => {
                 self.clear_count_in();
                 self.telemetry.recording_start.store(0, Ordering::Release);
@@ -1867,6 +1921,8 @@ impl RenderEngine {
                 };
                 peak_left = peak_left.max(left.abs());
                 peak_right = peak_right.max(right.abs());
+                self.live_loudness.push_frame(left, right);
+                self.live_true_peak.push_frame(left, right);
                 if self.scope_phase == 0 {
                     self.telemetry.scope.push((left + right) * 0.5);
                     self.scope_phase = ScopeRing::DECIMATION;
@@ -1888,11 +1944,32 @@ impl RenderEngine {
         self.telemetry
             .current_peak_right_bits
             .store(peak_right.to_bits(), Ordering::Relaxed);
+        let loudness = self.live_loudness.snapshot();
+        let lufs_bits =
+            |value: Option<f32>| value.map_or_else(|| f32::NEG_INFINITY.to_bits(), f32::to_bits);
+        self.telemetry
+            .master_momentary_bits
+            .store(lufs_bits(loudness.momentary), Ordering::Relaxed);
+        self.telemetry
+            .master_short_term_bits
+            .store(lufs_bits(loudness.short_term), Ordering::Relaxed);
+        self.telemetry
+            .master_integrated_bits
+            .store(lufs_bits(loudness.integrated), Ordering::Relaxed);
+        let true_peak = self.live_true_peak.take_block_peak();
+        self.telemetry
+            .master_true_peak_bits
+            .store(true_peak.to_bits(), Ordering::Relaxed);
+        if peak >= 1.0 || true_peak >= 1.0 {
+            self.telemetry.master_clip.store(true, Ordering::Relaxed);
+        }
         self.graph.publish_node_peaks(
             &self.telemetry.node_peaks,
+            &self.telemetry.node_rms,
             &self.telemetry.node_gain_reduction,
             &self.telemetry.node_key_level,
         );
+        self.graph.publish_node_clips(&self.telemetry.node_clips);
         self.telemetry
             .stream_underruns
             .store(self.graph.media_underruns(), Ordering::Relaxed);
@@ -2608,6 +2685,14 @@ mod graph_swap_tests {
         let master = peaks.peak_of(99).unwrap();
         assert!((master - tone).abs() < 1e-6, "master carries the tone");
         assert_eq!(peaks.iter().count(), 3);
+        let rms = controller.telemetry().node_rms.peak_of(1).unwrap();
+        assert!(rms > 0.005, "tone RMS should meter, got {rms}");
+        assert!(rms < tone, "RMS {rms} should sit below peak {tone}");
+        assert_eq!(
+            controller.telemetry().node_rms.peak_of(2),
+            Some(0.0),
+            "a silent node meters RMS 0"
+        );
 
         controller.immediate(EngineCommand::Stop).unwrap();
         engine.process_interleaved(&mut block, 2);
@@ -2617,6 +2702,98 @@ mod graph_swap_tests {
             Some(0.0),
             "peaks reset every block"
         );
+    }
+
+    #[test]
+    fn master_loudness_reads_a_reference_tone_and_resets_integration_on_play() {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut tone = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 1_000.0,
+                phase: 0.0,
+            },
+        );
+        // The tone source peaks at 0.15; 0.6667 makes a -20 dBFS sine.
+        tone.gain = 0.1 / 0.15;
+        builder.add_node(tone).add_node(NodeSpec::master(99));
+        builder.route(1, 99, 1.0);
+        let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+        let mut block = [0.0_f32; 512];
+        controller.immediate(EngineCommand::Play).unwrap();
+        // 700 stereo frames per callback? `block` is 512 f32 = 256 frames,
+        // so this covers the three-second short-term window.
+        for _ in 0..700 {
+            engine.process_interleaved(&mut block, 2);
+        }
+        let loudness = controller.telemetry().master_loudness();
+        let integrated = loudness.integrated.expect("audible reference tone");
+        assert!(
+            (integrated - -20.04).abs() < 0.5,
+            "live integrated {integrated:.2} LUFS"
+        );
+        let momentary = loudness.momentary.expect("momentary reading");
+        assert!((momentary - -20.04).abs() < 0.5, "momentary {momentary:.2}");
+        let short = loudness.short_term.expect("short-term reading");
+        assert!((short - -20.04).abs() < 0.5, "short-term {short:.2}");
+        assert!(
+            loudness.true_peak >= 0.08 && loudness.true_peak < 0.2,
+            "true peak {:.3}",
+            loudness.true_peak
+        );
+
+        // Stop then Play starts a new integrated take: the old take must not
+        // leak into the fresh reading.
+        controller.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert!(
+            controller
+                .telemetry()
+                .master_loudness()
+                .integrated
+                .is_none(),
+            "a new take needs a full 400 ms block"
+        );
+    }
+
+    #[test]
+    fn clip_meters_latch_until_the_reset_command() {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut tone = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        );
+        tone.gain = 10.0;
+        builder.add_node(tone).add_node(NodeSpec::master(99));
+        builder.route(1, 99, 1.0);
+        let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+        let mut block = [0.0_f32; 512];
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert_eq!(
+            controller.telemetry().node_clips.peak_of(1),
+            Some(1.0),
+            "an over node latches its clip flag"
+        );
+        assert!(controller.telemetry().master_clip.load(Ordering::Relaxed));
+        assert_eq!(controller.telemetry().node_clips.peak_of(99), Some(1.0));
+
+        controller
+            .immediate(EngineCommand::SetGain { node: 1, gain: 0.0 })
+            .unwrap();
+        engine.process_interleaved(&mut block, 2);
+        controller
+            .immediate(EngineCommand::ResetClipMeters)
+            .unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert_eq!(controller.telemetry().node_clips.peak_of(1), Some(0.0));
+        assert_eq!(controller.telemetry().node_clips.peak_of(99), Some(0.0));
+        assert!(!controller.telemetry().master_clip.load(Ordering::Relaxed));
     }
 
     #[test]

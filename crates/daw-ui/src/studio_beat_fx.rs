@@ -156,6 +156,59 @@ fn eg_choice_keys<T: Copy + PartialEq>(
     changed
 }
 
+/// UTILITY controls: gain, balance, width, mono/bass-mono, phase, swap and
+/// DC filter. Every control edits the saved device; the engine reads the
+/// live bank, so none of these knobs rebuilds the graph.
+fn draw_utility(ui: &mut egui::Ui, effect: &mut BuiltinEffect, track_id: u64, index: usize) -> bool {
+    use daw_core::UtilityPhase;
+    let defaults = BuiltinEffect::new(effect.kind);
+    let d = &defaults.utility;
+    let mut changed = false;
+    let key = |name: &'static str| (name, track_id, index);
+    let params = &mut effect.utility;
+    let gain_text = |db: f32| {
+        if db <= -59.5 {
+            "-INF".to_owned()
+        } else {
+            format!("{db:+.1} dB")
+        }
+    };
+    ui.horizontal(|ui| {
+        changed |= eg_device_knob(ui, key("util-gain"), "GAIN", &mut params.gain_db,
+            -60.0..=24.0, d.gain_db, gain_text,
+            "Channel gain. The bottom is silence. Double-click resets.");
+        changed |= eg_device_knob(ui, key("util-pan"), "PAN", &mut params.pan,
+            -1.0..=1.0, d.pan,
+            |pan| if pan.abs() < 0.02 { "C".to_owned() }
+                else if pan < 0.0 { format!("L{:.0}", -pan * 100.0) }
+                else { format!("R{:.0}", pan * 100.0) },
+            "Balance between left and right. Double-click centres.");
+        changed |= eg_device_knob(ui, key("util-width"), "WIDTH", &mut params.width,
+            0.0..=2.0, d.width,
+            |width| format!("{:.0}%", width * 100.0),
+            "Stereo width: 0 % sums to mono, 100 % is unchanged, 200 % widens.");
+        changed |= eg_device_knob(ui, key("util-bass"), "BASS MONO", &mut params.bass_mono_hz,
+            0.0..=500.0, d.bass_mono_hz,
+            |hz| if hz <= 1.0 { "OFF".to_owned() } else { format!("{hz:.0} Hz") },
+            "Folds everything below this frequency to mono. The bottom is off.");
+    });
+    ui.horizontal(|ui| {
+        changed |= eg_flag_key(ui, key("util-mono"), "MONO", &mut params.mono,
+            "MONO", "Fold the whole channel to mono.");
+        changed |= eg_flag_key(ui, key("util-swap"), "SWAP L/R", &mut params.swap,
+            "SWAP", "Exchange the left and right channels.");
+        changed |= eg_flag_key(ui, key("util-dc"), "DC FILTER", &mut params.dc_filter,
+            "DC FILTER", "Remove DC offset and sub-audio rumble.");
+    });
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("PHASE").font(eg_mono(9.0)).color(EG_ASH));
+        changed |= eg_choice_keys(ui, key("util-phase"), &UtilityPhase::ALL,
+            &mut params.phase, UtilityPhase::label, "PHASE",
+            "Invert the left, the right or both channels.");
+    });
+    changed
+}
+
 /// One on/off key.
 fn eg_flag_key(
     ui: &mut egui::Ui,

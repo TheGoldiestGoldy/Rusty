@@ -25,6 +25,8 @@ enum TrackAction {
     PasteChannel(u64),
     /// A new return channel ("A Return" …) with a wet reverb.
     AddReturn,
+    /// Persisted strip/clip/Session colour (`None` follows the palette).
+    SetColor(u64, Option<daw_core::TimelineColor>),
 }
 
 struct GroupMenuEntry {
@@ -58,6 +60,19 @@ fn track_context_menu(
         *action = Some(TrackAction::BeginRename(track_id));
         ui.close();
     }
+    ui.menu_button("Track colour ▸", |ui| {
+        for color in daw_core::TimelineColor::ALL {
+            if ui.button(color.label()).clicked() {
+                *action = Some(TrackAction::SetColor(track_id, Some(color)));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Default").clicked() {
+            *action = Some(TrackAction::SetColor(track_id, None));
+            ui.close();
+        }
+    }).response.help("TRACK COLOUR", "Colour this channel's clips, mixer strip and Session column.");
     ui.separator();
     if ui.button("＋ New MIDI track").clicked() {
         *action = Some(TrackAction::AddMidi);
@@ -187,6 +202,12 @@ impl Studio {
             }
             TrackAction::AddMidi => self.add_midi_track(),
             TrackAction::AddReturn => self.add_return_track(),
+            TrackAction::SetColor(id, color) => {
+                if let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id) {
+                    track.color = color;
+                    self.dirty = true;
+                }
+            }
             TrackAction::AddAutomation(id, target) => self.add_automation_lane(id, target),
             TrackAction::AddLastTouchedAutomation(id) => self.add_last_touched_automation(id),
             TrackAction::AddAudio => self.add_audio_track(),
@@ -389,6 +410,7 @@ impl Studio {
     }
 
     fn mixer_editor(&mut self, ui: &mut egui::Ui) {
+        let sections_open = self.mixer_sections_open;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("MIXER").font(eg_display(14.0)).color(EG_BONE));
             ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_EMBER));
@@ -397,15 +419,29 @@ impl Studio {
                 "Add a return track with a reverb. Each channel's send knob feeds it.").clicked() {
                 self.add_return_track();
             }
+            if ui.small_button(if sections_open { "SECTIONS ▾" } else { "SECTIONS ▸" })
+                .help("STRIP SECTIONS",
+                    "Show or hide each strip's input, inserts, output and sends. The fader, meters and mute/solo stay visible.")
+                .clicked()
+            {
+                self.mixer_sections_open = !sections_open;
+            }
         });
         ui.add_space(4.0);
 
         let mut changed = false;
         let mut gesture_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
+        let mut arm_click = None;
         let mut select = None;
         let meters = self.track_meters.clone();
+        let rms_meters = self.track_rms_meters.clone();
+        let clip_latches = self.track_clips.clone();
         let master_meters = (self.master_meter_left, self.master_meter_right);
+        let loudness = self.master_loudness;
+        let master_clip = self.master_clip;
+        let mut master_clip_reset = false;
+        let mut clip_reset = None;
         let mut action = None;
         let groups = group_menu_entries(&self.project);
         let selected = self.selected_track;
@@ -465,8 +501,10 @@ impl Studio {
                         let kind = track.kind;
                         let id = track.id;
                         let group_id = track.group_id;
-                        let color = eg_track_color(kind, index);
+                        let color = eg_track_color_of(track, index);
                         let meter = meters.get(&id).copied().unwrap_or_default();
+                        let rms = rms_meters.get(&id).copied().unwrap_or_default();
+                        let clipped = clip_latches.contains(&id);
                         let strip = egui::Frame::new()
                             .fill(if selected == Some(id) { EG_EMBER_LO } else { EG_CARBON })
                             .stroke(Stroke::new(1.0_f32, if selected == Some(id) {
@@ -504,7 +542,23 @@ impl Studio {
                                         else if is_return { "RETURN" }
                                         else if kind == TrackKind::Midi { "INSTRUMENT" }
                                         else { "AUDIO" }).font(eg_mono(8.5)).color(EG_ASH));
-                                    if kind == TrackKind::Audio {
+                                    let mut insert_names: Vec<String> = track.effects.iter()
+                                        .map(|effect| effect.kind.label().to_uppercase())
+                                        .collect();
+                                    if !track.live_inserts.is_empty() {
+                                        insert_names.push(format!("{} PLUG", track.live_inserts.len()));
+                                    }
+                                    let inserts = if insert_names.is_empty() {
+                                        "NO INSERTS".to_owned()
+                                    } else {
+                                        insert_names.join(" · ")
+                                    };
+                                    ui.add(egui::Label::new(egui::RichText::new(inserts)
+                                        .font(eg_mono(7.5))
+                                        .color(if insert_names.is_empty() { EG_SMOKE } else { EG_ASH }))
+                                        .truncate())
+                                        .help("INSERTS", "Devices on this channel, in signal order. Double-click the name to edit them.");
+                                    if sections_open && kind == TrackKind::Audio {
                                         let mut view = TrackInputView::of(track);
                                         if let Some(&channels) = self.session_input_channels.get(&track.id) {
                                             view.channels = channels;
@@ -518,27 +572,33 @@ impl Studio {
                                             .map(|(_, elapsed)| elapsed.as_str());
                                         paint_input_meter(ui, meter_rect, id, input_meter.as_ref(), elapsed);
                                     }
-                                    if let Some(pair) = hardware_output_picker(ui, ("mixer-output", id),
+                                    if sections_open
+                                        && let Some(pair) = hardware_output_picker(ui, ("mixer-output", id),
                                         self.hardware_outputs.tracks.get(&id).copied(), output_pairs, "To Master", output_editable)
                                     {
                                         output_pick = Some((Some(id), pair));
                                     }
                                     ui.add_space(5.0);
                                     ui.horizontal(|ui| {
-                                        if eg_key(ui, ("mixer-mute", id), Vec2::new(49.0, 24.0), "M",
+                                        if eg_key(ui, ("mixer-mute", id), Vec2::new(32.0, 24.0), "M",
                                             track.muted, EgKeyStyle::Toggle)
                                             .help("MUTE", "Silence this channel.").clicked() {
                                             track.muted = !track.muted;
                                             changed = true;
                                         }
-                                        if eg_key(ui, ("mixer-solo", id), Vec2::new(49.0, 24.0), "S",
+                                        if eg_key(ui, ("mixer-solo", id), Vec2::new(32.0, 24.0), "S",
                                             track.solo, EgKeyStyle::Toggle)
                                             .help("SOLO", "Solo this channel. Ctrl-click adds or removes it from the solo set.").clicked() {
                                             solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                                             changed = true;
                                         }
+                                        if eg_key(ui, ("mixer-arm", id), Vec2::new(32.0, 24.0), "R",
+                                            track.armed, EgKeyStyle::Toggle)
+                                            .help("REC ARM", "Arm this channel for recording.").clicked() {
+                                            arm_click = Some(track.id);
+                                        }
                                     });
-                                    if !returns.is_empty() {
+                                    if sections_open && !returns.is_empty() {
                                         ui.add_space(5.0);
                                         if sends_to_returns(kind) {
                                             if let Some(edit) = mixer_send_knobs(ui, id, &track.sends, &returns) {
@@ -561,11 +621,18 @@ impl Studio {
                                             });
                                         }
                                     }
-                                    ui.add_space(7.0);
-                                    ui.label(egui::RichText::new("LEVEL")
-                                        .font(eg_mono(8.5)).color(EG_ASH));
+                                    ui.add_space(5.0);
+                                    if eg_key(ui, ("mixer-clip", id), Vec2::new(58.0, 12.0),
+                                        "CLIP", clipped, EgKeyStyle::Toggle)
+                                        .help("CLIP", "Lit when this channel reached 0 dBFS. Click to reset.")
+                                        .clicked()
+                                    {
+                                        clip_reset = Some(id);
+                                    }
+                                    ui.label(egui::RichText::new("LEVEL · PEAK / RMS")
+                                        .font(eg_mono(8.0)).color(EG_ASH));
                                     ui.horizontal(|ui| {
-                                        ui.add_space(30.0);
+                                        ui.add_space(26.0);
                                         if ui.add_sized([34.0, fader_height],
                                             egui::Slider::new(&mut track.volume, 0.0..=1.5)
                                                 .vertical().show_value(false).trailing_fill(true))
@@ -575,10 +642,15 @@ impl Studio {
                                         }
                                         ui.add_space(4.0);
                                         let (meter_rect, meter_response) = ui.allocate_exact_size(
-                                            Vec2::new(8.0, fader_height), Sense::hover());
-                                        eg_segment_meter(ui.painter(), meter_rect, meter, 24, true);
+                                            Vec2::new(20.0, fader_height), Sense::hover());
+                                        let half = Vec2::new((meter_rect.width() - 3.0) / 2.0, meter_rect.height());
+                                        eg_segment_meter(ui.painter(), Rect::from_min_size(meter_rect.min, half),
+                                            meter, 24, true);
+                                        eg_segment_meter(ui.painter(), Rect::from_min_size(
+                                            meter_rect.min + Vec2::new(half.x + 3.0, 0.0), half),
+                                            rms, 24, true);
                                         meter_response.help("CHANNEL METER",
-                                            "Level of this channel after its fader.");
+                                            "Left bar: block peak after the fader. Right bar: RMS. A peak at 0 dBFS latches CLIP.");
                                     });
                                     ui.label(egui::RichText::new(format!("{:.0}%", track.volume * 100.0))
                                         .font(eg_mono(11.0)).color(EG_BONE));
@@ -664,6 +736,26 @@ impl Studio {
                                     format!("{:.1} dB", 20.0 * peak.log10())
                                 } else { "-INF".to_string() })
                                     .font(eg_mono(11.0)).color(EG_BONE));
+                                ui.add_space(5.0);
+                                ui.label(egui::RichText::new(format!(
+                                    "LUFS M {}  S {}  I {}",
+                                    Self::lufs_text(loudness.momentary),
+                                    Self::lufs_text(loudness.short_term),
+                                    Self::lufs_text(loudness.integrated)))
+                                    .font(eg_mono(8.0)).color(EG_BONE))
+                                    .help("LOUDNESS",
+                                        "Live EBU R128 loudness: momentary (400 ms), short-term (3 s) and integrated since Play from stop.");
+                                ui.label(egui::RichText::new(format!(
+                                    "TRUE PEAK {} dBTP", Self::true_peak_text(loudness.true_peak)))
+                                    .font(eg_mono(8.0)).color(EG_ASH))
+                                    .help("TRUE PEAK", "4x oversampled master peak. Above 0 dBTP latches CLIP.");
+                                if eg_key(ui, "master-clip", Vec2::new(58.0, 12.0),
+                                    "CLIP", master_clip, EgKeyStyle::Toggle)
+                                    .help("CLIP", "Lit when the master reached 0 dBFS or 0 dBTP. Click to reset.")
+                                    .clicked()
+                                {
+                                    master_clip_reset = true;
+                                }
                                 ui.add_space(8.0);
                                 let fx = if master_fx.is_empty() {
                                     "NO MASTER FX".to_string()
@@ -699,6 +791,20 @@ impl Studio {
         if let Some(id) = open_channel { self.open_channel(id); }
         if let Some((id, additive)) = solo_click {
             self.project.toggle_track_solo(id, additive);
+        }
+        if clip_reset.is_some() || master_clip_reset {
+            self.reset_clip_meters();
+        }
+        if let Some(id) = arm_click {
+            if self.recorder.is_some() || self.midi_take.is_some() {
+                self.status = "Stop the current take before changing the armed track".into();
+            } else {
+                self.toggle_arm(id);
+                let armed = self.project.tracks.iter().find(|t| t.id == id)
+                    .filter(|t| t.armed).map(|t| t.name.clone());
+                self.status = armed.map_or_else(|| "Record arm off".into(),
+                    |name| format!("{name} armed • press REC to record"));
+            }
         }
         for (track, target, value) in gesture_changes.drain(..) {
             self.automation_knob_change(track, target, value);
@@ -794,6 +900,29 @@ mod group_mixer_tests {
     }
 
     #[test]
+    fn track_colour_override_reaches_the_strip_palette_and_undoable_action() {
+        let mut studio = Studio::with_sample_rate(44_100);
+        let id = studio.project.tracks[0].id;
+        let default = eg_track_color_of(&studio.project.tracks[0], 0);
+        studio.apply_track_action(TrackAction::SetColor(
+            id,
+            Some(daw_core::TimelineColor::Sky),
+        ));
+        assert_eq!(
+            studio.project.tracks[0].color,
+            Some(daw_core::TimelineColor::Sky)
+        );
+        assert_ne!(
+            eg_track_color_of(&studio.project.tracks[0], 0),
+            default,
+            "the saved colour must win over the position palette"
+        );
+        studio.apply_track_action(TrackAction::SetColor(id, None));
+        assert_eq!(studio.project.tracks[0].color, None);
+        assert_eq!(eg_track_color_of(&studio.project.tracks[0], 0), default);
+    }
+
+    #[test]
     fn mixer_header_keeps_returns_without_duplicate_track_add_keys() {
         let ctx = eg_test_context();
         install_midnight_ember_theme(&ctx);
@@ -810,6 +939,8 @@ mod group_mixer_tests {
         }).collect::<Vec<_>>();
         assert!(labels.iter().any(|label| label == "MIXER"));
         assert!(labels.iter().any(|label| label == "+ RETURN"), "return controls stay");
+        assert!(labels.iter().any(|label| label == "NO INSERTS"), "inserts summary shows");
+        assert!(labels.iter().any(|label| label.starts_with("SECTIONS")), "sections toggle shows");
         for duplicate in ["+ MIDI", "+ AUDIO", "+ GROUP"] {
             assert!(!labels.iter().any(|label| label == duplicate),
                 "Mixer must not duplicate {duplicate}");
