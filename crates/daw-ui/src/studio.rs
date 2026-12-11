@@ -3322,7 +3322,7 @@ impl Studio {
             return;
         }
         self.capture_live_plugin_states(None);
-        let copy_media = (save_as || is_new_project) && ask_copy_media_into_project();
+        let copy_media = self.wants_media_copy(save_as || is_new_project);
         self.start_save_with_media(path, copy_media);
     }
 

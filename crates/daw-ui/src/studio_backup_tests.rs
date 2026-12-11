@@ -403,4 +403,75 @@ mod backup_tests {
         assert_eq!(jumped.history.rows().len(), 3);
         assert_eq!(jumped.history.rows()[2], "Pan track");
     }
+
+    #[test]
+    fn a_foreign_lock_is_never_overwritten_or_deleted_by_this_window() {
+        let root = profile("foreign-lock");
+        let mut studio = studio_in(&root);
+        studio.project = project_named("Shared", 1);
+        let dir = studio.autosave_dir();
+        let own_start = process_start_time(std::process::id()).unwrap();
+        // A crashed session of the same project name left its lock behind.
+        let stale = lock(std::process::id(), own_start + 1, "Shared", None);
+        write_lock_file(&dir, &stale);
+        write_autosave(&dir, &bytes_of(&studio.project), 4_000, 5).unwrap();
+        studio.refresh_sessions();
+        assert_eq!(studio.pending_sessions.len(), 1);
+        // Startup claims and a clean exit leave the offer intact.
+        studio.write_own_lock();
+        studio.release_own_lock();
+        assert_eq!(read_session_lock(&dir).as_ref(), Some(&stale));
+        // Recovering removes exactly that lock, and the new lock survives it.
+        let session = studio.pending_sessions[0].clone();
+        studio.recover_session(&session);
+        assert!(lock_is_ours(&dir), "recovery leaves this window's own lock");
+        assert!(dir.join("autosave-4000.rusty").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_a_live_session_read_only_leaves_its_lock_alone() {
+        let root = profile("live-readonly");
+        let saved = root.join("Live.rusty");
+        fs::write(&saved, bytes_of(&project_named("Live", 1))).unwrap();
+        let mut studio = studio_in(&root);
+        let parent = std::os::unix::process::parent_id();
+        let owner = lock(parent, process_start_time(parent).unwrap(), "Live", Some(saved.clone()));
+        let mut probe = studio_in(&root);
+        probe.project.name = "Live".into();
+        probe.project_path = Some(saved.clone());
+        let dir = probe.autosave_dir();
+        write_lock_file(&dir, &owner);
+        let session = StaleSession { dir: dir.clone(), lock: owner.clone(), newest: None, live: true };
+        studio.open_session_read_only(&session);
+        assert!(studio.read_only.is_some(), "{:?}", studio.error);
+        assert_eq!(read_session_lock(&dir).as_ref(), Some(&owner));
+        studio.release_own_lock();
+        assert_eq!(read_session_lock(&dir).as_ref(), Some(&owner));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn template_media_survives_a_saved_project_and_a_first_save_always_collects_it() {
+        let root = profile("instance-keep");
+        let sample = root.join("a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("T", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let template = studio.save_as_template("T").unwrap();
+        studio.instantiate_template(&template).unwrap();
+        let instance = studio.template_instance.clone().unwrap();
+        // No dialog is shown: the first save collects without asking.
+        assert!(studio.wants_media_copy(true));
+        assert!(!studio.wants_media_copy(false));
+        // Saved (even without collection) then replaced: the copies stay.
+        studio.project_path = Some(root.join("Saved.rusty"));
+        studio.discard_template_instance();
+        assert!(instance.join("media/a.wav").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -29,3 +29,12 @@ fmt, clippy `-D warnings`, `xvfb-run test --workspace --locked` (daw-ui 534 pass
 - Undo labels are derived by snapshot diff, so unusual edits fall back to "Edit project"/"Edit track".
 - Template "New" does not yet offer rename/delete/set-default from the dialog (default is set in Settings).
 - One flaky observation: `lv2_file_state_reopens_cold_and_export_matches_playback` failed once in an isolated `-p daw-ui` run (plug-in worker not built), and passed in the full workspace run; not touched.
+
+## Independent review follow-up (fresh read-only agent on head 427d108)
+Fixed in the next commit, each with a test:
+1. Template media no longer deleted under a saved project: instance folders are removed only while the project is unsaved; the first save of a template project always collects media (`wants_media_copy`).
+2. `offset_object_ids` now covers compressor/plug-in sidechain sources (tracks and master) and MIDI transport track targets.
+3./4. Lock ownership: a foreign lock (live or not-yet-recovered stale) is never overwritten or deleted by this window; only the exact offered stale lock is removed on Recover/Open, then this window claims the folder. Read-only open of a live session leaves its lock alone. No lock is written without `/proc` start time.
+5. History jump no longer stalls when a gesture is pending (stops after two stalls in a row); a misleading comment corrected.
+Not changed: in-memory media paths after a collected save (review item 7, left pointing at the kept instance folder, which is no longer deleted); rotation re-parse cost; note-label heuristics.
+Re-run gates: fmt, clippy -D warnings, workspace tests (1280 passed, 39 ignored), rt_no_alloc, scripts, licence checks, diff check. This fix pass has not itself been re-reviewed.

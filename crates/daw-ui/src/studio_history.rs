@@ -170,7 +170,8 @@ impl ProjectHistory {
         for entry in &self.undo {
             rows.push(entry.label.clone());
         }
-        // The redo stack is furthest-future first; show it in time order.
+        // The redo stack's last entry is the next redo, so reversing it gives
+        // time order (nearest future first).
         for entry in self.redo.iter().rev() {
             rows.push(entry.label.clone());
         }
@@ -262,22 +263,16 @@ impl Studio {
         if target > total {
             return;
         }
+        // A step first commits any pending gesture, which can cancel the
+        // first undo's effect on `position()`; only two stalls in a row mean
+        // the move is impossible.
         let mut guard = 0;
-        while self.history.position() > target && guard < 10_000 {
+        let mut stalls = 0;
+        while self.history.position() != target && guard < 10_000 && stalls < 2 {
             let before = self.history.position();
-            self.history_step(false);
+            self.history_step(self.history.position() < target);
             guard += 1;
-            if self.history.position() == before {
-                break;
-            }
-        }
-        while self.history.position() < target && guard < 10_000 {
-            let before = self.history.position();
-            self.history_step(true);
-            guard += 1;
-            if self.history.position() == before {
-                break;
-            }
+            stalls = if self.history.position() == before { stalls + 1 } else { 0 };
         }
         if self.history.position() == target {
             self.status = format!("History: step {target} of {total}");

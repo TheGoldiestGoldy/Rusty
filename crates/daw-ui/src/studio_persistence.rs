@@ -401,9 +401,13 @@ fn process_start_time(pid: u32) -> Option<u64> {
 /// Best effort: a lock is written for crash detection, never for correctness.
 fn write_session_lock(dir: &Path, project: &str, path: Option<&Path>) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("Create session folder: {error}"))?;
+    // Without /proc a lock could never be told from a dead one, so none is
+    // written rather than risk offering a live window's work for recovery.
+    let start_time = process_start_time(std::process::id())
+        .ok_or("process start time is unavailable")?;
     let lock = SessionLock {
         pid: std::process::id(),
-        start_time: process_start_time(std::process::id()).unwrap_or(0),
+        start_time,
         project: project.to_string(),
         path: path.map(Path::to_path_buf),
         written: unix_now(),
@@ -421,6 +425,20 @@ fn read_session_lock(dir: &Path) -> Option<SessionLock> {
 /// runs, so a recycled PID is correctly treated as a dead owner.
 fn lock_is_live(lock: &SessionLock) -> bool {
     process_start_time(lock.pid) == Some(lock.start_time)
+}
+
+/// True when `dir` holds a lock written by this very process.
+fn lock_is_ours(dir: &Path) -> bool {
+    read_session_lock(dir).is_some_and(|lock| {
+        lock.pid == std::process::id()
+            && process_start_time(lock.pid).is_some_and(|start| start == lock.start_time)
+    })
+}
+
+/// True when `dir` holds a lock that some other process (or an earlier run
+/// of this PID) wrote.
+fn lock_is_foreign(dir: &Path) -> bool {
+    read_session_lock(dir).is_some() && !lock_is_ours(dir)
 }
 
 /// Sessions in the autosave root that this window does not own, newest first.
@@ -478,8 +496,16 @@ impl Studio {
         let dir = self.autosave_dir();
         if self.current_lock_dir.as_ref().is_some_and(|current| *current != dir)
             && let Some(previous) = self.current_lock_dir.take()
+            && lock_is_ours(&previous)
         {
             let _ = std::fs::remove_file(previous.join("session.lock"));
+        }
+        // A lock someone else wrote (a live window, or a crashed one not yet
+        // recovered or dismissed) is evidence, never ours to replace. The
+        // recovery offer keeps working because that lock stays.
+        if lock_is_foreign(&dir) {
+            self.current_lock_dir = None;
+            return;
         }
         match write_session_lock(&dir, &self.project.name, self.project_path.as_deref()) {
             Ok(()) => self.current_lock_dir = Some(dir),
@@ -489,17 +515,31 @@ impl Studio {
 
     /// A clean shutdown releases only the lock this window wrote.
     fn release_own_lock(&mut self) {
-        if let Some(dir) = self.current_lock_dir.take() {
+        if let Some(dir) = self.current_lock_dir.take()
+            && lock_is_ours(&dir)
+        {
             let _ = std::fs::remove_file(dir.join("session.lock"));
         }
     }
 
-    /// Remove a stale lock for a session the user just recovered or opened.
-    /// A lock whose owner is alive is never touched.
-    fn release_stale_lock(&self, session: &StaleSession) {
-        if !lock_is_live(&session.lock) {
+    /// Remove the stale lock of a session the user just recovered or opened,
+    /// then claim the folder. Only the exact lock that was offered, with a dead
+    /// owner, is removed; a live owner's lock or a newer one is never touched.
+    fn release_stale_lock(&mut self, session: &StaleSession) {
+        if !lock_is_live(&session.lock)
+            && read_session_lock(&session.dir).as_ref() == Some(&session.lock)
+        {
             let _ = std::fs::remove_file(session.dir.join("session.lock"));
         }
+        self.write_own_lock();
+    }
+
+    /// Whether a first save collects media into the project. A project made
+    /// from a template owns copies in the template's instance folder, so it
+    /// always collects them instead of asking: the saved file must never point
+    /// into a folder that is not part of the project.
+    fn wants_media_copy(&self, first_save: bool) -> bool {
+        first_save && (self.template_instance.is_some() || ask_copy_media_into_project())
     }
 
     fn refresh_templates(&mut self) {
@@ -679,10 +719,14 @@ impl Studio {
         Ok(())
     }
 
-    /// Remove media copies made for an instantiated template once the project
-    /// owns them (a collected save) or another project replaces it.
+    /// Forget the media copies made for an instantiated template. They are
+    /// deleted only while the project has never been saved: once a file on
+    /// disk exists (and in-memory references may outlive a collected save) the
+    /// folder is left in place rather than risk the project's audio.
     fn discard_template_instance(&mut self) {
-        if let Some(dir) = self.template_instance.take() {
+        if let Some(dir) = self.template_instance.take()
+            && self.project_path.is_none()
+        {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -891,11 +935,8 @@ impl Studio {
                 }
                 // Edits made while the thread wrote stay unsaved.
                 if self.history.revision() == job.revision { self.dirty = false; }
-                if result.collected {
-                    // The project now owns its media copies, so the template
-                    // instance folder is no longer needed.
-                    self.discard_template_instance();
-                }
+                // The instance folder is kept: the open project may still
+                // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();
             }
             Err(error) => {

@@ -544,6 +544,22 @@ impl Project {
                     bump(return_id, offset)?;
                 }
             }
+            // A compressor or plug-in key from another track.
+            for effect in &mut track.effects {
+                if let Some(sidechain) = &mut effect.sidechain {
+                    bump(&mut sidechain.source_track, offset)?;
+                }
+            }
+            for insert in &mut track.live_inserts {
+                if let Some(sidechain) = &mut insert.sidechain {
+                    bump(&mut sidechain.source_track, offset)?;
+                }
+            }
+        }
+        for effect in &mut self.master.effects {
+            if let Some(sidechain) = &mut effect.sidechain {
+                bump(&mut sidechain.source_track, offset)?;
+            }
         }
         for side in &mut self.ab_sides {
             bump(&mut side.track, offset)?;
@@ -557,11 +573,17 @@ impl Project {
             }
         }
         for mapping in &mut self.midi_mappings {
-            if let crate::midi_map::MidiTarget::Param(crate::model::AutomationTarget::Send {
-                return_id,
-            }) = &mut mapping.target
-            {
-                bump(return_id, offset)?;
+            match &mut mapping.target {
+                crate::midi_map::MidiTarget::Param(crate::model::AutomationTarget::Send {
+                    return_id,
+                }) => bump(return_id, offset)?,
+                crate::midi_map::MidiTarget::Transport(
+                    crate::midi_map::TransportAction::TrackArm(id)
+                    | crate::midi_map::TransportAction::TrackMute(id)
+                    | crate::midi_map::TransportAction::TrackSolo(id)
+                    | crate::midi_map::TransportAction::TrackSelect(id),
+                ) => bump(id, offset)?,
+                _ => {}
             }
         }
         self.prepare_session()
@@ -1175,6 +1197,19 @@ mod tests {
             groove: None,
             color: None,
         });
+        let mut comp =
+            crate::model::BuiltinEffect::new(crate::model::BuiltinEffectKind::Compressor);
+        comp.sidechain = Some(crate::model::SidechainConfig::new(9));
+        member.effects.push(comp);
+        member.live_inserts.push(crate::model::ClapLiveInsert {
+            uid: 77,
+            bundle: "x.clap".into(),
+            class_id: String::new(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: Some(crate::model::SidechainConfig::new(8)),
+        });
         p.tracks.push(member);
         p.tracks.push(group);
         p.ab_sides.push(crate::model::DeviceAbSide {
@@ -1200,6 +1235,10 @@ mod tests {
                 return_id: 8,
             }),
         });
+        let mut transport = p.midi_mappings[0].clone();
+        transport.target =
+            crate::midi_map::MidiTarget::Transport(crate::midi_map::TransportAction::TrackMute(9));
+        p.midi_mappings.push(transport);
         let launch = p.session.as_mut().unwrap().launch_mut(20);
         launch.follow = Some(crate::session::FollowAction::default());
         let offset = p.next_object_id().unwrap();
@@ -1229,6 +1268,24 @@ mod tests {
         assert_eq!(lane.take.take_id, Some(40 + offset));
         assert_eq!(member.clips[0].id, 42 + offset);
         assert_eq!(member.clips[0].take_id, Some(40 + offset));
+        assert_eq!(
+            member.effects[0].sidechain.as_ref().unwrap().source_track,
+            9 + offset
+        );
+        assert_eq!(
+            member.live_inserts[0]
+                .sidechain
+                .as_ref()
+                .unwrap()
+                .source_track,
+            8 + offset
+        );
+        assert_eq!(
+            p.midi_mappings[1].target,
+            crate::midi_map::MidiTarget::Transport(crate::midi_map::TransportAction::TrackMute(
+                9 + offset
+            ))
+        );
         assert_eq!(p.ab_sides[0].track, 9 + offset);
         assert_eq!(p.markers[0].id, 55 + offset);
         assert!(p.session.as_ref().unwrap().launch(20 + offset).is_some());
