@@ -331,6 +331,7 @@ mod instrument_source_isolation_tests {
                 kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
                     pitch, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ), velocity: 100, muted: false,
                 }])), scale_override: None, groove: None,
+                color: None,
             }];
             track.automation.clear();
             studio.show_native_instrument_lane(&egui::Context::default(), track_id, uid, param);

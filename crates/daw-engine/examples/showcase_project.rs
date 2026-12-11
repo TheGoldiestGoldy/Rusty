@@ -46,6 +46,7 @@ fn midi_clip(id: u64, start_bar: f64, bars: f64, notes: &[Note]) -> Clip {
         )),
         scale_override: None,
         groove: None,
+        color: None,
     }
 }
 

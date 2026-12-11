@@ -336,6 +336,18 @@ pub struct Studio {
     view: View,
     detail: Detail,
     track_rename: Option<(u64, String)>,
+    /// Arrangement marker being renamed: (marker id, draft name).
+    marker_rename: Option<(u64, String)>,
+    /// Mutable time range selected on the ruler, in ticks. Insert/delete time
+    /// act on it; the loop bracket is separate.
+    time_selection: Option<(i64, i64)>,
+    /// Scroll the Arrangement horizontally to keep the playhead visible.
+    follow_playhead: bool,
+    /// Last rendered horizontal viewport of the Arrangement lane content:
+    /// (scroll offset, visible width). The overview strip reads it next frame.
+    arrangement_viewport: Option<(f32, f32)>,
+    /// Incoming clip whose crossfade handle is being dragged.
+    crossfade_drag: Option<u64>,
     track_delete: Option<u64>,
     clip_delete: Option<(u64, u64)>,
     /// The open "Slice to Drum Rack" window, if any.
@@ -664,6 +676,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
 
@@ -689,6 +702,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(bass_notes)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(bass);
 
@@ -718,6 +732,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(chord_notes)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(chords);
 
@@ -844,6 +859,11 @@ impl Studio {
                 Detail::Clip
             },
             track_rename: None,
+            marker_rename: None,
+            time_selection: None,
+            follow_playhead: false,
+            arrangement_viewport: None,
+            crossfade_drag: None,
             track_delete: None,
             clip_delete: None,
             slice_dialog: None,
@@ -1149,9 +1169,12 @@ impl Studio {
                 reversed: false,
                 pitch_semitones: 0.0,
                 fine_cents: 0.0,
+                crossfade_in_ms: None,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         };
         if self.view == View::Session {
             track
@@ -1236,6 +1259,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
             groove: None,
+            color: None,
         };
         if self.view == View::Session {
             track
@@ -3604,6 +3628,10 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::ArrowUp),
                 input.key_pressed(egui::Key::ArrowDown),
                 input.key_pressed(egui::Key::R),
+                input.key_pressed(egui::Key::M),
+                input.key_pressed(egui::Key::Comma),
+                input.key_pressed(egui::Key::Period),
+                input.key_pressed(egui::Key::Z),
             )
         });
         if !tool_modal && !ctx.wants_keyboard_input() {
@@ -3630,6 +3658,10 @@ impl eframe::App for Studio {
                 key_up,
                 key_down,
                 key_r,
+                key_m,
+                key_comma,
+                key_period,
+                key_z,
             ) = keys;
             if command {
                 self.edit_shortcut(key_c, key_v, key_x, key_d);
@@ -3673,6 +3705,20 @@ impl eframe::App for Studio {
                     && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
                 if key_l && self.view == View::Arrangement && !typing_keyboard {
                     self.toggle_arrangement_loop();
+                }
+                if key_m && self.view == View::Arrangement && !typing_keyboard {
+                    self.add_marker_at_playhead();
+                }
+                if (key_comma || key_period) && !typing_keyboard {
+                    self.step_marker(if key_comma { -1 } else { 1 });
+                }
+                if key_z && self.view == View::Arrangement && !typing_keyboard {
+                    if shift {
+                        self.zoom_to_arrangement_selection();
+                    } else {
+                        self.zoom_to_fit_arrangement();
+                    }
+                    ctx.request_repaint();
                 }
                 if key_home {
                     self.seek_to_frame(0);
@@ -3915,6 +3961,7 @@ impl eframe::App for Studio {
         self.detail_panel(ctx);
         paint_library_drag_ghost(ctx);
         self.draw_rename_window(ctx);
+        self.draw_marker_rename_window(ctx);
         self.draw_delete_window(ctx);
         self.draw_clip_delete_window(ctx);
         self.draw_slice_dialog(ctx);

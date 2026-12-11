@@ -208,6 +208,7 @@ impl Studio {
                 kind: ClipKind::Midi(midi),
                 scale_override: None,
                 groove: None,
+                color: None,
             });
             self.next_id = self.next_id.saturating_add(1);
             self.selected_clip = Some(new_id);
@@ -267,6 +268,7 @@ mod midi_take_tests {
         track.clips.push(Clip {
             id: 2, start: MusicalTime::from_ticks(clip_start), duration: MusicalTime::from_ticks(2 * PPQ),
             kind: ClipKind::Midi(original), scale_override: None, groove: None,
+            color: None,
         });
         studio.project.tracks = vec![track];
         studio.project.tempo_map.insert(MusicalTime::from_ticks(2 * PPQ), Tempo::from_bpm(60.0).unwrap()).unwrap();

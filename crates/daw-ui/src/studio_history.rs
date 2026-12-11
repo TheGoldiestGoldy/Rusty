@@ -271,6 +271,7 @@ mod history_tests {
             }], ..Default::default()}),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
         let mut history = ProjectHistory::new(&project);

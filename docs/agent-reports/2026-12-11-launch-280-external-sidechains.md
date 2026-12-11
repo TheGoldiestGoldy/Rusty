@@ -31,16 +31,16 @@ and export of the same keyed project.
 | --- | --- | --- |
 | Rust format | `cargo +1.97.0 fmt --all -- --check` | Passed |
 | Strict Clippy | `rusty-cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Workspace tests | `rusty-cargo +1.97.0 test --workspace --locked` | 1065 passed, 0 failed, 35 ignored across 25 suites; test functions 1097 → 1105 |
-| Realtime guards | `rusty-cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 55 passed, 0 failed |
+| Workspace tests | `rusty-cargo +1.97.0 test --workspace --locked` | 1090 passed, 0 failed, 35 ignored across 25 suites on the merged tree (origin/main `485dfd8`, PR #107); source test functions 1097 → 1105 before the merge |
+| Realtime guards | `rusty-cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 56 passed, 0 failed on the merged tree |
 | Transport fixtures | `rusty-cargo +1.97.0 test -p daw-plugin-host --test sidechain_transport --locked` | 3 passed: CLAP pipe, CLAP shared memory, VST3 aux bus; each output `main + 2*key` = 1.25 from main 0.25 and key 0.5 |
 | UI key routes | `rusty-cargo +1.97.0 test -p daw-ui sidechain --locked` | 4 passed: acyclic routes, feedback rejection, worker adoption across swap plus reload from saved project, native ghost-key regression |
 | Playback/export parity | `rusty-cargo +1.97.0 test -p daw-ui keyed_external_insert --locked` | Passed: pulses stay on source frames in export and shift by the fixed 256-frame shared bridge delay in paced playback; main 0.125 and key 0.5 on both paths |
 | Project fixtures | `rusty-cargo +1.97.0 test -p daw-core --test project_fixtures --locked` | 17 passed, 1 ignored |
 | Licensing/notices | No `Cargo.lock` change | Not required |
 
-Storage: 26.20 GB before launch; 26.64 GB at checkpoint; final check recorded
-in the numbered brief. Controlled target `~/.cache/rusty-build/target` via
+Storage: 26.20 GB before launch; 26.64 GB at checkpoint; 28.48 GB at final
+handoff. Controlled target `~/.cache/rusty-build/target` via
 `rusty-cargo`, serialization via its build lock. Another lane shared that
 target and once overwrote a `daw-core`/worker artifact; sources were touched
 and all final gates were rerun on this candidate.
@@ -71,9 +71,10 @@ and all final gates were rerun on this candidate.
 ## 6. Git state and deliverables
 
 - Branch `launch/280-sidechain-external-plugins`, starting SHA
-  `fd0a5fce53bd75f78cb8f89a6bd7ee3876a7bda6`; tested SHA recorded in the
-  numbered brief.
-- Committed and pushed state: recorded in the numbered brief at exit.
+  `fd0a5fce53bd75f78cb8f89a6bd7ee3876a7bda6`; implementation commit `5df5b27`,
+  merged with `origin/main` `485dfd8` (PR #107). Final tip and push/PR state
+  are recorded in the numbered brief.
+- Committed; pushed state recorded in the numbered brief at exit.
 - New file: `crates/daw-plugin-host/tests/sidechain_transport.rs`; new report:
   this file.
 - Secrets: none added.

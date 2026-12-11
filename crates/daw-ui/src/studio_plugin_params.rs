@@ -670,6 +670,7 @@ mod plugin_param_tests {
                         kind: ClipKind::Midi(MidiClip::new(Vec::new())),
                         scale_override: None,
                         groove: None,
+                        color: None,
                     }),
                 }
                 let graph = studio
