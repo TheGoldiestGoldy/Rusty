@@ -3504,7 +3504,8 @@ fn spatial_convolution_fdn_spectrum_and_tuner_remain_allocation_free_through_a_l
         }
     });
     assert!(control.collect_retired() > 0);
-    assert!(next_readers[0].1.spectrum(0.0, 0.0, false).is_some());
+    let (_, _, reader) = &mut next_readers[0];
+    assert!(reader.spectrum(0.0, 0.0, false).is_some());
 }
 
 /// Measured product graph workload. Run the release test with --ignored and
@@ -3586,7 +3587,7 @@ fn spatial_product_graph_callback_cost() {
                 durations.push(then.elapsed().as_nanos());
                 black_box(&buffer);
                 if index % 120 == 119 {
-                    for (_, reader) in &mut readers {
+                    for (_, _, reader) in &mut readers {
                         black_box(reader.spectrum(0.0, 0.0, false));
                     }
                 }
