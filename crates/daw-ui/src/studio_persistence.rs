@@ -61,6 +61,45 @@ struct AutosaveEntry {
     /// Seconds since the Unix epoch when it was written.
     written: u64,
     bytes: u64,
+    /// Project summary when the file loads completely. `None` means the
+    /// candidate is damaged or foreign: it stays on disk and is never
+    /// offered as a restore and never deleted by rotation.
+    preview: Option<AutosavePreview>,
+}
+
+/// What a valid autosave holds, so the recovery window can preview it before
+/// anything is replaced.
+#[derive(Clone, Debug, PartialEq)]
+struct AutosavePreview {
+    name: String,
+    tracks: usize,
+    clips: usize,
+}
+
+/// The app data folder (~/.local/share/rustie). None in unit tests so they
+/// never touch the real user profile.
+fn default_state_root() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("rustie"))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/rustie"))
+        })
+}
+
+/// User templates live in the User Library, beside samples and presets:
+/// ~/Music/Rusty/User Library/Templates. None in unit tests so they never
+/// touch the real home folder.
+fn default_templates_root() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home).join("Music/Rusty/User Library/Templates")
+    })
 }
 
 fn unix_now() -> u64 {
@@ -79,8 +118,19 @@ fn age_label(written: u64, now: u64) -> String {
     }
 }
 
-/// Timestamped Rusty autosaves in `dir`, newest first.
+/// Timestamped Rusty autosaves in `dir`, newest first, with a preview only
+/// when the file loads completely. Damaged files are listed (so they can be
+/// reported) and are never deleted.
 fn list_autosaves(dir: &Path) -> Vec<AutosaveEntry> {
+    let mut list = list_autosave_files(dir);
+    for entry in &mut list {
+        entry.preview = read_autosave_preview(&entry.path);
+    }
+    list
+}
+
+/// Timestamps and sizes only: rotation of a full folder stays cheap.
+fn list_autosave_files(dir: &Path) -> Vec<AutosaveEntry> {
     let mut list: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -100,6 +150,7 @@ fn list_autosaves(dir: &Path) -> Vec<AutosaveEntry> {
                 path: item.path(),
                 written,
                 bytes: item.metadata().ok()?.len(),
+                preview: None,
             })
         })
         .collect();
@@ -107,10 +158,47 @@ fn list_autosaves(dir: &Path) -> Vec<AutosaveEntry> {
     list
 }
 
-/// Delete all but the newest `keep` autosaves in `dir`.
+/// A project summary for a complete autosave, or None when the bytes do not
+/// load as a project. Reading and validating is the same path File → Open
+/// uses, so a candidate that previews is a candidate that opens.
+fn read_autosave_preview(path: &Path) -> Option<AutosavePreview> {
+    let bytes = std::fs::read(path).ok()?;
+    let loaded = daw_core::load_project_bytes(&bytes).ok()?;
+    let clips = loaded
+        .project
+        .tracks
+        .iter()
+        .map(|track| track.clips.len() + track.session_slots.len())
+        .sum();
+    Some(AutosavePreview {
+        name: loaded.project.name.clone(),
+        tracks: loaded.project.tracks.len(),
+        clips,
+    })
+}
+
+/// The newest candidate that actually loads.
+fn newest_valid_autosave(entries: &[AutosaveEntry]) -> Option<&AutosaveEntry> {
+    entries.iter().find(|entry| entry.preview.is_some())
+}
+
+/// Delete old autosaves, oldest first, but only files that still load as a
+/// project: our own completed writes. A damaged or foreign file is evidence
+/// and is kept; it never hides a valid candidate from Recover.
 fn rotate_autosaves(dir: &Path, keep: usize) {
-    for old in list_autosaves(dir).into_iter().skip(keep) {
-        let _ = std::fs::remove_file(old.path);
+    let candidates = list_autosave_files(dir);
+    let mut kept = 0usize;
+    for entry in candidates {
+        let valid = read_autosave_preview(&entry.path).is_some();
+        if valid {
+            kept += 1;
+            if kept <= keep {
+                continue;
+            }
+        }
+        if valid {
+            let _ = std::fs::remove_file(&entry.path);
+        }
     }
 }
 
@@ -129,13 +217,448 @@ fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<Pat
     Ok(path)
 }
 
+/// One user template: a project file plus copies of the media it uses.
+/// Templates are ordinary project folders under the User Library, so a user
+/// can inspect, back up or delete one with a file manager.
+#[derive(Clone, Debug, PartialEq)]
+struct TemplateEntry {
+    /// Folder name, also the stable value stored in preferences.
+    slug: String,
+    /// Display name from the template's project file.
+    name: String,
+    project: PathBuf,
+}
+
+/// A stable folder name for a template. Letters, digits, `-` and `_` survive;
+/// every other run of characters becomes one `-`.
+fn template_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut dash = false;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            slug.push(c);
+            dash = false;
+        } else if !dash && !slug.is_empty() {
+            slug.push('-');
+            dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug.chars().take(64).collect()
+}
+
+/// Every template under `root`, by display name. A folder without a loadable
+/// project file is skipped; it is never modified or deleted.
+fn list_templates(root: &Path) -> Vec<TemplateEntry> {
+    let mut list = Vec::new();
+    let Ok(items) = std::fs::read_dir(root) else {
+        return list;
+    };
+    for item in items.flatten() {
+        if !item.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let slug = item.file_name().to_string_lossy().into_owned();
+        if slug.starts_with('.') {
+            continue;
+        }
+        let project = item.path().join(format!("{slug}.rusty"));
+        if !project.is_file() {
+            continue;
+        }
+        let name = std::fs::read(&project)
+            .ok()
+            .and_then(|bytes| daw_core::load_project_bytes(&bytes).ok())
+            .map(|loaded| loaded.project.name)
+            .unwrap_or_else(|| slug.clone());
+        list.push(TemplateEntry {
+            slug,
+            name,
+            project,
+        });
+    }
+    list.sort_by_cached_key(|entry| entry.name.to_lowercase());
+    list
+}
+
+/// A distinct file name inside `dir`, keeping the extension.
+fn free_name_in(dir: &Path, file_name: &str) -> String {
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "media".into());
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let mut candidate = format!("{stem}{extension}");
+    let mut bump = 1;
+    while dir.join(&candidate).exists() {
+        candidate = format!("{stem}-{bump}{extension}");
+        bump += 1;
+    }
+    candidate
+}
+
+/// Which template dialog is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TemplateMode {
+    Save,
+    New,
+}
+
+/// File → Save as Template / New from Template dialog state.
+#[derive(Clone, Debug)]
+struct TemplateUi {
+    mode: TemplateMode,
+    name: String,
+    entries: Vec<TemplateEntry>,
+    selected: Option<usize>,
+    error: Option<String>,
+}
+
+/// What a running Rusty writes beside its autosaves. A lock whose process is
+/// gone marks a session that did not close cleanly.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SessionLock {
+    pid: u32,
+    /// `/proc/<pid>/stat` start time: PIDs are reused, start times are not.
+    start_time: u64,
+    project: String,
+    #[serde(default)]
+    path: Option<PathBuf>,
+    written: u64,
+}
+
+/// A session found at startup that this window does not own.
+#[derive(Clone, Debug, PartialEq)]
+struct StaleSession {
+    dir: PathBuf,
+    lock: SessionLock,
+    /// Newest autosave that still loads, if any.
+    newest: Option<AutosaveEntry>,
+    /// True when the writing process is still running.
+    live: bool,
+}
+
+impl StaleSession {
+    /// Recovering would replace work a live writer still owns.
+    fn can_recover(&self) -> bool {
+        !self.live && self.newest.is_some()
+    }
+
+    fn can_open_saved(&self) -> bool {
+        self.lock.path.as_ref().is_some_and(|path| path.is_file())
+    }
+
+    fn can_save_as(&self) -> bool {
+        self.can_recover()
+    }
+}
+
+/// Field 22 of `/proc/<pid>/stat` (start time in clock ticks). The command
+/// name is in parentheses and may contain spaces, so parse after the last `)`.
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Best effort: a lock is written for crash detection, never for correctness.
+fn write_session_lock(dir: &Path, project: &str, path: Option<&Path>) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("Create session folder: {error}"))?;
+    let lock = SessionLock {
+        pid: std::process::id(),
+        start_time: process_start_time(std::process::id()).unwrap_or(0),
+        project: project.to_string(),
+        path: path.map(Path::to_path_buf),
+        written: unix_now(),
+    };
+    let bytes = serde_json::to_vec_pretty(&lock).map_err(|error| error.to_string())?;
+    atomic_save_project(&dir.join("session.lock"), &bytes)
+}
+
+fn read_session_lock(dir: &Path) -> Option<SessionLock> {
+    let bytes = std::fs::read(dir.join("session.lock")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// A lock is live only when its exact process (PID and start time) still
+/// runs, so a recycled PID is correctly treated as a dead owner.
+fn lock_is_live(lock: &SessionLock) -> bool {
+    process_start_time(lock.pid) == Some(lock.start_time)
+}
+
+/// Sessions in the autosave root that this window does not own, newest first.
+fn scan_sessions(root: &Path) -> Vec<StaleSession> {
+    let mut sessions = Vec::new();
+    let Ok(items) = std::fs::read_dir(root) else {
+        return sessions;
+    };
+    for item in items.flatten() {
+        if !item.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let dir = item.path();
+        let Some(lock) = read_session_lock(&dir) else {
+            continue;
+        };
+        let live = lock_is_live(&lock);
+        // Our own session is not something to offer back to us.
+        if live && lock.pid == std::process::id() {
+            continue;
+        }
+        let newest = newest_valid_autosave(&list_autosaves(&dir)).cloned();
+        sessions.push(StaleSession {
+            dir,
+            lock,
+            newest,
+            live,
+        });
+    }
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.lock.written));
+    sessions
+}
+
 impl Studio {
+    /// Folder holding every project's autosaves and session locks.
+    fn autosaves_root(&self) -> PathBuf {
+        self.state_root
+            .clone()
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join(".local/share/rustie")
+            })
+            .join("autosaves")
+    }
+
+    /// Publish this window's ownership of the current project. Called after a
+    /// project is installed, saved or autosaved; a failed lock never blocks
+    /// the project write.
+    fn write_own_lock(&mut self) {
+        if self.state_root.is_none() {
+            return;
+        }
+        let dir = self.autosave_dir();
+        if self.current_lock_dir.as_ref().is_some_and(|current| *current != dir)
+            && let Some(previous) = self.current_lock_dir.take()
+        {
+            let _ = std::fs::remove_file(previous.join("session.lock"));
+        }
+        match write_session_lock(&dir, &self.project.name, self.project_path.as_deref()) {
+            Ok(()) => self.current_lock_dir = Some(dir),
+            Err(error) => self.status = format!("Session lock not written: {error}"),
+        }
+    }
+
+    /// A clean shutdown releases only the lock this window wrote.
+    fn release_own_lock(&mut self) {
+        if let Some(dir) = self.current_lock_dir.take() {
+            let _ = std::fs::remove_file(dir.join("session.lock"));
+        }
+    }
+
+    /// Remove a stale lock for a session the user just recovered or opened.
+    /// A lock whose owner is alive is never touched.
+    fn release_stale_lock(&self, session: &StaleSession) {
+        if !lock_is_live(&session.lock) {
+            let _ = std::fs::remove_file(session.dir.join("session.lock"));
+        }
+    }
+
+    fn refresh_templates(&mut self) {
+        self.templates = self
+            .templates_root
+            .as_deref()
+            .map(list_templates)
+            .unwrap_or_default();
+    }
+
+    /// Startup: a configured default template replaces the demo project when
+    /// no project was opened from the command line.
+    fn open_default_template_if_set(&mut self) {
+        if self.project_path.is_some() || self.settings.default_template.is_empty() {
+            return;
+        }
+        self.refresh_templates();
+        let slug = self.settings.default_template.clone();
+        let Some(template) = self.template_by_slug(&slug) else {
+            return;
+        };
+        if let Err(error) = self.instantiate_template(&template) {
+            self.error = Some(format!("Default template: {error}"));
+        }
+    }
+
+    fn template_by_slug(&self, slug: &str) -> Option<TemplateEntry> {
+        self.templates.iter().find(|entry| entry.slug == slug).cloned()
+    }
+
+    /// File → Save as Template. The template owns copies of the media, so
+    /// later edits to the project or its source files cannot change it.
+    fn save_as_template(&mut self, name: &str) -> Result<TemplateEntry, String> {
+        let root = self
+            .templates_root
+            .clone()
+            .ok_or("Templates need the user data folder")?;
+        let slug = template_slug(name);
+        if slug.is_empty() {
+            return Err("Give the template a name with at least one letter or digit.".into());
+        }
+        let dir = root.join(&slug);
+        if dir.exists() {
+            return Err(format!(
+                "A template named \"{name}\" already exists. Choose another name; the existing template was left untouched."
+            ));
+        }
+        std::fs::create_dir_all(dir.join("media"))
+            .map_err(|error| format!("Create template folder: {error}"))?;
+        let project_file = dir.join(format!("{slug}.rusty"));
+        let result = (|| -> Result<(), String> {
+            let mut project = self.history.snapshot(&mut self.project).to_project();
+            let mut rewrites = HashMap::new();
+            for source in crate::project_media::referenced_paths(&project) {
+                if !source.is_file() {
+                    return Err(format!(
+                        "Template needs media that is missing: {}",
+                        source.display()
+                    ));
+                }
+                let file_name = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .ok_or_else(|| format!("Template cannot copy {}", source.display()))?;
+                let candidate = free_name_in(&dir.join("media"), &file_name);
+                let destination = dir.join("media").join(&candidate);
+                std::fs::copy(&source, &destination)
+                    .map_err(|error| format!("Copy template media: {error}"))?;
+                rewrites.insert(source, PathBuf::from("media").join(candidate));
+            }
+            crate::project_media::rewrite_project_references(
+                &mut project,
+                &project_file,
+                &rewrites,
+            )?;
+            let bytes = daw_core::project_to_json(&project, true)?;
+            atomic_save_project(&project_file, &bytes)
+        })();
+        if let Err(error) = result {
+            // Never leave a half-written template that blocks the name.
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(error);
+        }
+        let template = TemplateEntry {
+            slug,
+            name: name.trim().to_string(),
+            project: project_file,
+        };
+        self.refresh_templates();
+        self.status = format!("Saved template \"{}\"", template.name);
+        Ok(template)
+    }
+
+    /// File → New from Template: a fresh unsaved project with its own media
+    /// copies and its own object IDs. The template itself is only read.
+    fn instantiate_template(&mut self, template: &TemplateEntry) -> Result<(), String> {
+        let (mut project, read_only) = Self::read_project_file(&template.project)?;
+        if let Some(reason) = read_only {
+            return Err(reason);
+        }
+        let template_dir = template
+            .project
+            .parent()
+            .ok_or("Template path has no folder")?
+            .to_path_buf();
+        let instance = template_dir
+            .parent()
+            .ok_or("Template folder has no parent")?
+            .join(".instances")
+            .join(format!(
+                "{}-{}-{}",
+                template.slug,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |time| time.as_nanos())
+            ));
+        std::fs::create_dir_all(instance.join("media"))
+            .map_err(|error| format!("Create template instance: {error}"))?;
+        let result = (|| -> Result<(), String> {
+            for source in Self::project_audio_sources(&project) {
+                if !source.is_file() {
+                    return Err(format!(
+                        "Template media is missing: {}",
+                        source.display()
+                    ));
+                }
+                let file_name = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "media.wav".into());
+                let candidate = free_name_in(&instance.join("media"), &file_name);
+                let destination = instance.join("media").join(&candidate);
+                std::fs::copy(&source, &destination)
+                    .map_err(|error| format!("Copy template media: {error}"))?;
+                crate::project_media::replace_project_reference(
+                    &mut project,
+                    &source,
+                    &destination,
+                );
+            }
+            // Independent IDs: a template clone never shares identity with
+            // the project it was saved from.
+            let offset = project
+                .next_object_id()
+                .ok_or("Template ID space exhausted")?;
+            project.offset_object_ids(offset)?;
+            let mut media = HashMap::new();
+            let mut missing = Vec::new();
+            for source in Self::project_audio_sources(&project) {
+                match Self::prepare_audio_file(&mut self.media_loader, &source, self.sample_rate) {
+                    Ok(prepared) => {
+                        media.insert(source, prepared);
+                    }
+                    Err(reason) => missing.push(crate::project_media::MissingMedia {
+                        path: source,
+                        reason,
+                        expected: None,
+                    }),
+                }
+            }
+            self.install_project(template.project.clone(), project, media, missing);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_dir_all(&instance);
+            return Err(error);
+        }
+        self.project_path = None;
+        self.dirty = true;
+        self.template_instance = Some(instance);
+        self.write_own_lock();
+        self.status = format!(
+            "New project from template \"{}\" • Save As to keep it",
+            template.name
+        );
+        Ok(())
+    }
+
+    /// Remove media copies made for an instantiated template once the project
+    /// owns them (a collected save) or another project replaces it.
+    fn discard_template_instance(&mut self) {
+        if let Some(dir) = self.template_instance.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// Folder holding this project's rotating autosaves.
     fn autosave_dir(&self) -> PathBuf {
-        let base = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".local/share/rustie/autosaves");
+        let base = self.autosaves_root();
         let name = self
             .project
             .name
@@ -304,6 +827,12 @@ impl Studio {
                 }
                 // Edits made while the thread wrote stay unsaved.
                 if self.history.revision() == job.revision { self.dirty = false; }
+                if result.collected {
+                    // The project now owns its media copies, so the template
+                    // instance folder is no longer needed.
+                    self.discard_template_instance();
+                }
+                self.write_own_lock();
             }
             Err(error) => {
                 self.status = "Operation failed".into();
@@ -351,7 +880,10 @@ impl Studio {
             self.autosave_job = None;
             if let Some(revision) = revision {
                 match result {
-                    Ok(_) => self.autosaved_revision = revision,
+                    Ok(_) => {
+                        self.autosaved_revision = revision;
+                        self.write_own_lock();
+                    }
                     Err(err) => self.error = Some(format!("Autosave warning: {err}")),
                 }
             }
@@ -400,6 +932,7 @@ impl Studio {
         if self.error.is_none(){
             self.project_path=None; // Save As, don't overwrite recovery file accidentally.
             self.dirty=true;
+            self.write_own_lock();
             self.status=format!("Recovered {}; use Save As to keep it",path.display());
         }
     }
@@ -409,16 +942,43 @@ impl Studio {
         let mut open = true;
         let mut chosen = None;
         let now = unix_now();
+        let saved_at = self.project_saved_at();
         egui::Window::new("RECOVER AUTOSAVE").open(&mut open).collapsible(false)
             .resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-                ui.label(egui::RichText::new("Newest first. Opening one keeps it unsaved, so use Save As to keep it.")
+                ui.label(egui::RichText::new("Newest first. Only files that load as a project can be opened; a damaged file stays on disk untouched.")
                     .font(eg_mono(10.0)).color(EG_ASH));
                 ui.add_space(6.0);
                 for (index, entry) in list.iter().enumerate() {
-                    let text = format!("{}  ·  {} KB{}", age_label(entry.written, now),
-                        entry.bytes.div_ceil(1024), if index == 0 { "  ·  NEWEST" } else { "" });
-                    if ui.button(text).on_hover_text(entry.path.display().to_string()).clicked() {
-                        chosen = Some(entry.path.clone());
+                    let age = age_label(entry.written, now);
+                    let size = format!("{} KB", entry.bytes.div_ceil(1024));
+                    match &entry.preview {
+                        Some(preview) => {
+                            let newer = saved_at.is_some_and(|saved| entry.written > saved);
+                            let text = format!(
+                                "{}  ·  {} tracks  ·  {} clips  ·  {size}  ·  {age}{}{}",
+                                preview.name,
+                                preview.tracks,
+                                preview.clips,
+                                if newer { "  ·  NEWER THAN SAVED" } else { "" },
+                                if index == 0 { "  ·  NEWEST" } else { "" }
+                            );
+                            if ui.button(text).on_hover_text(entry.path.display().to_string()).clicked() {
+                                chosen = Some(entry.path.clone());
+                            }
+                        }
+                        None => {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(format!(
+                                    "damaged  ·  {size}  ·  {age}{}",
+                                    if index == 0 { "  ·  NEWEST" } else { "" }
+                                )),
+                            )
+                            .on_hover_text(format!(
+                                "This file does not load as a project and is not offered for recovery. It stays on disk: {}",
+                                entry.path.display()
+                            ));
+                        }
                     }
                 }
             });
@@ -429,6 +989,294 @@ impl Studio {
             self.recover_list = None;
         }
     }
+
+    /// When the open project's file was last written, for "newer than saved".
+    fn project_saved_at(&self) -> Option<u64> {
+        let modified = fs::metadata(self.project_path.as_ref()?).ok()?.modified().ok()?;
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|age| age.as_secs())
+    }
+
+    /// Startup: list sessions whose lock this window does not own. A live
+    /// writer is only offered read-only access; a dead owner can be recovered.
+    fn refresh_sessions(&mut self) {
+        if self.state_root.is_none() {
+            return;
+        }
+        let root = self.autosaves_root();
+        self.pending_sessions = scan_sessions(&root);
+        self.show_sessions = !self.pending_sessions.is_empty();
+    }
+
+    fn recover_session(&mut self, session: &StaleSession) {
+        let Some(newest) = session.newest.clone() else { return };
+        self.recover_from(newest.path);
+        if self.error.is_none() {
+            self.release_stale_lock(session);
+        }
+    }
+
+    fn open_session_read_only(&mut self, session: &StaleSession) {
+        let Some(path) = session.lock.path.clone() else { return };
+        self.load_project_path(path);
+        if self.error.is_none() {
+            self.read_only = Some(if session.live {
+                "This project is still open in another Rusty window. This window is read-only."
+                    .into()
+            } else {
+                "Opened the last saved file; newer autosave work was not applied. This window is read-only."
+                    .into()
+            });
+            self.status = "Opened read-only • use Save As for a separate copy".into();
+            self.release_stale_lock(session);
+        }
+    }
+
+    fn recover_session_and_save_as(&mut self, session: &StaleSession) {
+        let Some(newest) = session.newest.clone() else { return };
+        let Some(chosen) = Self::pick_path(true, false) else { return };
+        let target = match project_folder_target(&chosen) {
+            Ok(target) => target,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        if let Err(error) = self.ensure_safe_save_target(&target) {
+            self.error = Some(error);
+            return;
+        }
+        self.recover_from(newest.path);
+        if self.error.is_none() {
+            self.release_stale_lock(session);
+            self.start_save_with_media(target, true);
+        }
+    }
+
+    /// Startup recovery offers for sessions that did not close cleanly.
+    fn sessions_window(&mut self, ctx: &egui::Context) {
+        if !self.show_sessions || self.pending_sessions.is_empty() {
+            return;
+        }
+        let mut open = true;
+        let now = unix_now();
+        let mut action = None;
+        egui::Window::new("RECOVER SESSION")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Rusty found work that did not close cleanly. Recovering opens the newest autosave as an unsaved project, so Save As keeps it.",
+                    )
+                    .font(eg_mono(10.0))
+                    .color(EG_ASH),
+                );
+                ui.add_space(6.0);
+                for (index, session) in self.pending_sessions.iter().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        let state = if session.live {
+                            "still open in another window"
+                        } else {
+                            "closed unexpectedly"
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{}  ·  {state}", session.lock.project))
+                                .font(eg_mono(11.0))
+                                .color(EG_BONE),
+                        );
+                        if let Some(path) = &session.lock.path {
+                            ui.label(
+                                egui::RichText::new(path.display().to_string())
+                                    .font(eg_mono(9.5))
+                                    .color(EG_ASH),
+                            );
+                        }
+                        match &session.newest {
+                            Some(entry) => match &entry.preview {
+                                Some(preview) => ui.label(
+                                    egui::RichText::new(format!(
+                                        "autosave: {} · {} tracks · {} clips · {}",
+                                        preview.name,
+                                        preview.tracks,
+                                        preview.clips,
+                                        age_label(entry.written, now)
+                                    ))
+                                    .font(eg_mono(10.0))
+                                    .color(EG_ASH),
+                                ),
+                                None => ui.label(format!(
+                                    "autosave from {} does not load; kept on disk",
+                                    age_label(entry.written, now)
+                                )),
+                            },
+                            None => ui.label("no autosave loads; its files are untouched"),
+                        };
+                        ui.horizontal(|ui| {
+                            if session.can_recover()
+                                && ui.button("Recover autosave").clicked()
+                            {
+                                action = Some((index, "recover"));
+                            }
+                            if session.can_save_as()
+                                && ui.button("Recover and Save As…").clicked()
+                            {
+                                action = Some((index, "save_as"));
+                            }
+                            if session.can_open_saved()
+                                && ui.button("Open saved file read-only").clicked()
+                            {
+                                action = Some((index, "read_only"));
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                action = Some((index, "dismiss"));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some((index, what)) = action
+            && let Some(session) = self.pending_sessions.get(index).cloned()
+        {
+            match what {
+                "recover" => self.recover_session(&session),
+                "save_as" => self.recover_session_and_save_as(&session),
+                "read_only" => self.open_session_read_only(&session),
+                // Dismissing hides the offer for this run and never touches
+                // the autosave or the lock, so the work stays recoverable.
+                _ => {}
+            }
+            self.pending_sessions.remove(index);
+            if self.pending_sessions.is_empty() {
+                self.show_sessions = false;
+            }
+        } else if !open {
+            self.show_sessions = false;
+        }
+    }
+
+    /// File → Save as Template / File → New from Template dialog.
+    fn template_window(&mut self, ctx: &egui::Context) {
+        let Some(mut ui_state) = self.template_ui.clone() else { return };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(match ui_state.mode {
+            TemplateMode::Save => "SAVE AS TEMPLATE",
+            TemplateMode::New => "NEW FROM TEMPLATE",
+        })
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(420.0)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            match ui_state.mode {
+                TemplateMode::Save => {
+                    ui.label(
+                        egui::RichText::new("A template keeps this setup with copies of its media. Saving the same name twice is refused, never overwritten.")
+                            .font(eg_mono(10.0))
+                            .color(EG_ASH),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ui_state.name)
+                                .desired_width(260.0)
+                                .hint_text("Template name"),
+                        );
+                        if ui.add_enabled(!ui_state.name.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                TemplateMode::New => {
+                    if ui_state.entries.is_empty() {
+                        ui.label(
+                            "No templates yet. Use File → Save as Template to make one from this project.",
+                        );
+                    }
+                    for (index, entry) in ui_state.entries.iter().enumerate() {
+                        let text = if self.settings.default_template == entry.slug {
+                            format!("{}  ·  default", entry.name)
+                        } else {
+                            entry.name.clone()
+                        };
+                        if ui.button(text)
+                            .on_hover_text(entry.project.display().to_string())
+                            .clicked()
+                        {
+                            ui_state.selected = Some(index);
+                            close = true;
+                        }
+                    }
+                }
+            }
+            if let Some(error) = &ui_state.error {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(error).color(EG_EMBER));
+            }
+        });
+        if close {
+            match ui_state.mode {
+                TemplateMode::Save => {
+                    match self.save_as_template(&ui_state.name) {
+                        Ok(_) => self.template_ui = None,
+                        Err(error) => {
+                            ui_state.error = Some(error);
+                            self.template_ui = Some(ui_state);
+                        }
+                    }
+                }
+                TemplateMode::New => {
+                    if let Some(index) = ui_state.selected
+                        && let Some(template) = ui_state.entries.get(index).cloned()
+                    {
+                        match self.instantiate_template(&template) {
+                            Ok(()) => self.template_ui = None,
+                            Err(error) => {
+                                ui_state.error = Some(error);
+                                self.template_ui = Some(ui_state);
+                            }
+                        }
+                    } else {
+                        self.template_ui = None;
+                    }
+                }
+            }
+        } else if !open {
+            self.template_ui = None;
+        } else {
+            self.template_ui = Some(ui_state);
+        }
+    }
+
+    fn open_template_save(&mut self) {
+        self.template_ui = Some(TemplateUi {
+            mode: TemplateMode::Save,
+            name: format!("{} template", self.project.name),
+            entries: Vec::new(),
+            selected: None,
+            error: None,
+        });
+    }
+
+    fn open_template_new(&mut self) {
+        self.refresh_templates();
+        self.template_ui = Some(TemplateUi {
+            mode: TemplateMode::New,
+            name: String::new(),
+            entries: self.templates.clone(),
+            selected: None,
+            error: None,
+        });
+    }
+
 
     fn collect_all_and_save(&mut self) {
         if self.recorder.is_some() {

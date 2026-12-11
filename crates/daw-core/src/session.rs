@@ -495,6 +495,79 @@ impl Project {
             .checked_add(1)
     }
 
+    /// Give a cloned project its own object identity without breaking any
+    /// reference: every track, clip, take and marker id and every id that
+    /// points at one (group, send, input tap, take origin, Session launch
+    /// entry, A/B side, automation/MIDI send target) moves by the same
+    /// `offset`. The offset must be at least the current id space so no two
+    /// ids can meet. A template clone uses this so editing it can never be
+    /// confused with the project it came from.
+    pub fn offset_object_ids(&mut self, offset: u64) -> Result<(), &'static str> {
+        if offset == 0 {
+            return Err("ID offset must be positive");
+        }
+        fn bump(id: &mut u64, offset: u64) -> Result<(), &'static str> {
+            *id = id.checked_add(offset).ok_or("ID space exhausted")?;
+            Ok(())
+        }
+        for track in &mut self.tracks {
+            bump(&mut track.id, offset)?;
+            if let Some(group) = &mut track.group_id {
+                bump(group, offset)?;
+            }
+            for send in &mut track.sends {
+                bump(&mut send.return_id, offset)?;
+            }
+            if let Some(crate::model::AudioInputTap::Track { track_id, .. }) =
+                &mut track.input_tap
+            {
+                bump(track_id, offset)?;
+            }
+            for lane in &mut track.take_lanes {
+                bump(&mut lane.id, offset)?;
+                bump(&mut lane.take.id, offset)?;
+                if let Some(origin) = &mut lane.take.take_id {
+                    bump(origin, offset)?;
+                }
+            }
+            for clip in track
+                .clips
+                .iter_mut()
+                .chain(track.session_slots.values_mut())
+            {
+                bump(&mut clip.id, offset)?;
+                if let Some(origin) = &mut clip.take_id {
+                    bump(origin, offset)?;
+                }
+            }
+            for lane in &mut track.automation {
+                if let crate::model::AutomationTarget::Send { return_id } = &mut lane.target {
+                    bump(return_id, offset)?;
+                }
+            }
+        }
+        for side in &mut self.ab_sides {
+            bump(&mut side.track, offset)?;
+        }
+        for marker in &mut self.markers {
+            bump(&mut marker.id, offset)?;
+        }
+        if let Some(session) = &mut self.session {
+            for launch in &mut session.clip_launch {
+                bump(&mut launch.clip, offset)?;
+            }
+        }
+        for mapping in &mut self.midi_mappings {
+            if let crate::midi_map::MidiTarget::Param(
+                crate::model::AutomationTarget::Send { return_id },
+            ) = &mut mapping.target
+            {
+                bump(return_id, offset)?;
+            }
+        }
+        self.prepare_session()
+    }
+
     /// Called before installing a deserialized project or decoding its assets.
     pub fn prepare_session(&mut self) -> Result<(), &'static str> {
         let mut ids = HashSet::new();
@@ -1061,6 +1134,111 @@ mod tests {
                 .unwrap(),
             140.0
         );
+    }
+
+    #[test]
+    fn offset_object_ids_moves_every_object_and_reference_together() {
+        let mut p = session_project();
+        // A group bus, a member routed into it, a send, an input tap, a take
+        // lane, an A/B side, a marker, a MIDI-learn send and Session launch
+        // data all point at object ids, so they must move with them.
+        let group = Track::new(8, "Bus", TrackKind::Group);
+        let mut member = Track::new(9, "Member", TrackKind::Audio);
+        member.group_id = Some(8);
+        member.sends.push(crate::model::TrackSend::post_fader(8, 0.5));
+        member.input_tap = Some(crate::model::AudioInputTap::Track {
+            track_id: 9,
+            stage: crate::model::TrackTapStage::PreFx,
+        });
+        member.take_lanes.push(crate::model::TakeLane {
+            id: 40,
+            take: Clip {
+                id: 41,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ),
+                kind: ClipKind::Audio(crate::model::AudioClip::new("take.wav".into())),
+                scale_override: None,
+                take_id: Some(40),
+                groove: None,
+                color: None,
+            },
+            partial: false,
+        });
+        member.clips.push(Clip {
+            id: 42,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(crate::model::AudioClip::new("comp.wav".into())),
+            scale_override: None,
+            take_id: Some(40),
+            groove: None,
+            color: None,
+        });
+        p.tracks.push(member);
+        p.tracks.push(group);
+        p.ab_sides.push(crate::model::DeviceAbSide {
+            track: 9,
+            device: 3,
+            side: crate::model::AbSide::B,
+        });
+        p.markers.push(crate::model::Marker {
+            id: 55,
+            at: MusicalTime::ZERO,
+            name: "Intro".into(),
+            color: crate::model::TimelineColor::Ember,
+        });
+        p.midi_mappings.push(crate::midi_map::MidiMapping {
+            port: String::new(),
+            channel: None,
+            control: crate::midi_map::MidiControl::Cc(20),
+            mode: crate::midi_map::MidiLearnMode::Absolute,
+            min: 0.0,
+            max: 1.0,
+            takeover: crate::midi_map::MidiTakeover::Jump,
+            target: crate::midi_map::MidiTarget::Param(
+                crate::model::AutomationTarget::Send { return_id: 8 },
+            ),
+        });
+        let launch = p.session.as_mut().unwrap().launch_mut(20);
+        launch.follow = Some(crate::session::FollowAction::default());
+        let offset = p.next_object_id().unwrap();
+        let before = p.clone();
+        p.offset_object_ids(offset).unwrap();
+        assert_eq!(p.next_object_id(), before.next_object_id().map(|id| id + offset));
+        let member = p.tracks.iter().find(|track| track.id == 9 + offset).unwrap();
+        assert_eq!(member.group_id, Some(8 + offset));
+        assert_eq!(member.sends[0].return_id, 8 + offset);
+        assert_eq!(
+            member.input_tap,
+            Some(crate::model::AudioInputTap::Track {
+                track_id: 9 + offset,
+                stage: crate::model::TrackTapStage::PreFx,
+            })
+        );
+        let lane = &member.take_lanes[0];
+        assert_eq!(lane.id, 40 + offset);
+        assert_eq!(lane.take.id, 41 + offset);
+        assert_eq!(lane.take.take_id, Some(40 + offset));
+        assert_eq!(member.clips[0].id, 42 + offset);
+        assert_eq!(member.clips[0].take_id, Some(40 + offset));
+        assert_eq!(p.ab_sides[0].track, 9 + offset);
+        assert_eq!(p.markers[0].id, 55 + offset);
+        assert_eq!(p.session.as_ref().unwrap().launch(20 + offset).is_some(), true);
+        assert!(p.session.as_ref().unwrap().launch(20).is_none());
+        assert_eq!(
+            p.midi_mappings[0].target,
+            crate::midi_map::MidiTarget::Param(crate::model::AutomationTarget::Send {
+                return_id: 8 + offset
+            })
+        );
+        // The moved project still validates and round-trips.
+        let restored: Project =
+            serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        let mut restored = restored;
+        restored.prepare_session().unwrap();
+        assert_eq!(restored, p);
+        // A zero offset cannot be mistaken for independence.
+        assert!(p.offset_object_ids(0).is_err());
     }
 
     #[test]
