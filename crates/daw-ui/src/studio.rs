@@ -212,6 +212,8 @@ pub struct Studio {
     templates: Vec<TemplateEntry>,
     /// How many times the template folder was scanned (tests assert it).
     template_scans: usize,
+    /// Instance folders whose removal waits for a running save to finish.
+    deferred_instance_cleanup: Vec<PathBuf>,
     /// Stale session locks found at startup, with their best autosave.
     pending_sessions: Vec<StaleSession>,
     show_sessions: bool,
@@ -855,6 +857,7 @@ impl Studio {
             templates_root: default_templates_root(),
             templates: Vec::new(),
             template_scans: 0,
+            deferred_instance_cleanup: Vec::new(),
             pending_sessions: Vec::new(),
             show_sessions: false,
             current_lock_dir: None,

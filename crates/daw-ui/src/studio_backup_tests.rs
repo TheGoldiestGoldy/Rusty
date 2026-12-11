@@ -525,7 +525,7 @@ mod backup_tests {
         let file = instances.join("Kit-4294967293-9");
         fs::write(&file, b"f").unwrap();
 
-        assert_eq!(sweep_stale_template_instances(&root.join("Templates")), 1);
+        assert_eq!(sweep_stale_template_instances(&root.join("Templates"), &[]), 1);
         assert!(!dead.exists());
         for kept in [&live_self, &live_parent, &foreign_name, &not_plain] {
             assert!(kept.join("media/x.wav").is_file(), "{kept:?}");
@@ -657,6 +657,96 @@ mod backup_tests {
             let _ = ctx.run(egui::RawInput::default(), |ctx| studio.settings_window(ctx));
         }
         assert_eq!(studio.template_scans, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_sweep_keeps_media_a_pending_recovery_still_needs() {
+        let root = profile("sweep-recovery");
+        let sample = root.join("a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("R", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let template = studio.save_as_template("R").unwrap();
+        studio.instantiate_template(&template).unwrap();
+        let instance = studio.template_instance.clone().unwrap();
+        let unreferenced = root.join("Templates/.instances/Other-4294967295-1");
+        fs::create_dir_all(unreferenced.join("media")).unwrap();
+        // The window crashed: its autosave names the instance media.
+        let autosave = write_autosave(&studio.autosave_dir(), &bytes_of(&studio.project), 5_000, 5).unwrap();
+        // Rename the instance to a dead owner, as after the crash.
+        let dead = instance.with_file_name("R-4294967295-77");
+        fs::rename(&instance, &dead).unwrap();
+        let mut project = studio.project.clone();
+        crate::project_media::replace_project_reference(
+            &mut project,
+            &instance.join("media/a.wav"),
+            &dead.join("media/a.wav"),
+        );
+        let recovered = write_autosave(
+            &studio.autosave_dir(),
+            &bytes_of(&project),
+            5_001,
+            5,
+        )
+        .unwrap();
+        let keep = project_file_media(&recovered);
+        assert!(keep.iter().all(|p| p.starts_with(&dead)), "{keep:?}");
+        assert_eq!(sweep_stale_template_instances(&root.join("Templates"), &keep), 1);
+        assert!(dead.join("media/a.wav").is_file(), "needed by the recovery");
+        assert!(!unreferenced.exists(), "an unreferenced dead folder is swept");
+        // Recovering loads the project with its media present.
+        let mut next = studio_in(&root);
+        next.recover_from(recovered);
+        // The fixture is not decodable audio, so only "unavailable" may be said.
+        assert!(
+            next.error.as_deref().is_none_or(|e| e.contains("unavailable")),
+            "{:?}",
+            next.error
+        );
+        let ClipKind::Audio(clip) = &next.project.tracks[0].clips[0].kind else { panic!() };
+        assert_eq!(fs::read(&clip.source).unwrap(), b"abc", "the media is still there");
+        // Saving it collects instead of asking, so the sweep can never orphan it.
+        assert!(next.wants_media_copy(true));
+        assert!(next.wants_media_copy(false));
+        let _ = autosave;
+        // Once the autosave is no longer pending, the folder is swept.
+        assert_eq!(sweep_stale_template_instances(&root.join("Templates"), &[]), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_template_project_while_a_save_runs_defers_the_cleanup() {
+        let root = profile("defer");
+        let sample = root.join("a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("D", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let template = studio.save_as_template("D").unwrap();
+        studio.instantiate_template(&template).unwrap();
+        let instance = studio.template_instance.clone().unwrap();
+        // A save is running: install another project now.
+        let (_tx, rx) = autosave_mpsc::channel();
+        studio.save_job = Some(SaveJob {
+            path: root.join("D.rusty"),
+            revision: 0,
+            started: Instant::now(),
+            rx,
+        });
+        studio.discard_template_instance();
+        assert!(instance.join("media/a.wav").is_file(), "not deleted mid-save");
+        assert_eq!(studio.deferred_instance_cleanup.len(), 1);
+        studio.save_job = None;
+        studio.flush_deferred_instance_cleanup();
+        assert!(!instance.exists(), "removed once the save is over");
         fs::remove_dir_all(root).unwrap();
     }
 }

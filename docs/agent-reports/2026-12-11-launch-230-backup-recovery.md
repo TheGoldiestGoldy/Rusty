@@ -48,3 +48,9 @@ Merged origin/main 7f292b0 (library/menus redesign); template, recovery and hist
 - Blocking 2: instance copies removed when the project is replaced and on clean exit (when unsaved, or when the saved file loads and never names the folder); start-up sweep of dead-pid instances with exact-name/real-dir/no-link rules. Deviation from the request: removal happens on replace/exit, not immediately after the save, because the open project still points at the copies and the saved file is already independent (test reads the saved file).
 - Small: rotation protects the file just written and orders by max(name stamp, mtime) (skew test); Discard action added; non-ASCII template error; known limits documented in `docs/PROJECT_RECOVERY_AND_TEMPLATES.md`.
 Tests: 21 backup tests; three mutations (no protection, per-frame scan, sweep ignoring liveness) each failed tests, then reverted.
+
+## Delta review of 39dbe4e (APPROVE-WITH-NITS) — follow-ups
+- N1: the boot sweep skips instance folders named by the newest valid autosave of a pending session; any project referencing `.instances` now always collects on save. Tests: keep needed folder / sweep unreferenced / recovered project loads media / saving collects; later sweep removes it once not pending.
+- N2: replacing a project while a save runs defers the instance removal (`deferred_instance_cleanup`, flushed when the save ends and on exit). Test with a running save job.
+- N3 (collect failing loudly on a missing source) not done: it belongs to the 220 collect code and is larger than a nit; unchanged.
+- Mutation checks: sweep ignoring `keep`, and immediate delete during a save, each failed tests; reverted.

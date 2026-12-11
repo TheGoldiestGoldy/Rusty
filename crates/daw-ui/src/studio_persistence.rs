@@ -358,9 +358,10 @@ fn instance_owner_pid(name: &str) -> Option<u32> {
 
 /// Remove template instance folders left by windows that are gone (a crash, a
 /// kill, quitting without a clean exit). Only real directories with the exact
-/// instance name whose owning process no longer exists are touched; links, other
+/// instance name whose owning process no longer exists, and that no `keep`
+/// path (media a pending recovery still needs) lives in, are touched; links, other
 /// names and a running window's folder are left alone. Returns the count.
-fn sweep_stale_template_instances(templates_root: &Path) -> usize {
+fn sweep_stale_template_instances(templates_root: &Path, keep: &[PathBuf]) -> usize {
     let Ok(entries) = std::fs::read_dir(templates_root.join(".instances")) else {
         return 0;
     };
@@ -375,11 +376,25 @@ fn sweep_stale_template_instances(templates_root: &Path) -> usize {
         {
             continue;
         }
+        // A recoverable autosave may still name this folder's media.
+        let path = entry.path();
+        if keep.iter().any(|used| used.starts_with(&path)) {
+            continue;
+        }
         if std::fs::remove_dir_all(entry.path()).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+/// Media paths a project file names, or none when it does not load.
+fn project_file_media(path: &Path) -> Vec<PathBuf> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| daw_core::load_project_bytes(&bytes).ok())
+        .map(|loaded| crate::project_media::referenced_paths(&loaded.project))
+        .unwrap_or_default()
 }
 
 /// Which template dialog is open.
@@ -611,11 +626,14 @@ impl Studio {
     /// the first save always does, instead of asking. The saved file therefore
     /// never points into a folder that is not part of the project.
     fn wants_media_copy(&self, first_save: bool) -> bool {
-        if let Some(instance) = &self.template_instance {
+        if let Some(root) = &self.templates_root {
+            // Any template instance folder counts, including one a recovered
+            // autosave names: the next start-up sweep may remove it.
+            let instances = root.join(".instances");
             let referenced = crate::project_media::referenced_paths(&self.project)
                 .iter()
-                .any(|path| path.starts_with(instance));
-            if first_save || referenced {
+                .any(|path| path.starts_with(&instances));
+            if referenced || (first_save && self.template_instance.is_some()) {
                 return true;
             }
         }
@@ -816,8 +834,23 @@ impl Studio {
             None => true,
             Some(saved) => saved_file_is_independent_of(saved, &dir),
         };
-        if safe {
+        if !safe {
+            return;
+        }
+        if self.save_job.is_some() {
+            // A collecting save may still be copying out of this folder.
+            self.deferred_instance_cleanup.push(dir);
+        } else {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Run cleanups that waited for a save to finish.
+    fn flush_deferred_instance_cleanup(&mut self) {
+        if self.save_job.is_none() {
+            for dir in self.deferred_instance_cleanup.drain(..) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 
@@ -1037,6 +1070,7 @@ impl Studio {
     }
 
     fn poll_save(&mut self, ctx: &egui::Context) {
+        self.flush_deferred_instance_cleanup();
         let Some(job) = &self.save_job else { return };
         match job.rx.try_recv() {
             Ok(result) => {
