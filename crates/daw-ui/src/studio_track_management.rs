@@ -706,7 +706,7 @@ impl Studio {
                                 ui.add_space(6.0);
                                 let name = ui.add_sized([115.0, 28.0],
                                     egui::Button::new(egui::RichText::new("MASTER")
-                                        .font(eg_display(14.0))
+                                        .font(eg_mono(12.0))
                                         .color(if master_selected { EG_EMBER } else { EG_BONE }))
                                         .fill(EG_GRAPHITE))
                                     .help("MASTER", "click to show the master's effects in the CHANNEL tab. drop an effect here to put it on the master.");

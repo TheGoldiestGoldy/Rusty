@@ -130,7 +130,7 @@ impl Studio {
         panel
             .frame(egui::Frame::default()
                 .fill(EG_VOID)
-                .stroke(Stroke::new(1.0_f32, EG_LINE))
+                .stroke(Stroke::new(1.0_f32, EG_LINE2))
                 .inner_margin(egui::Margin::symmetric(12, 12)))
             // Video-confirmed drift: egui used the content-measured panel width
             // as its NEXT frame's persisted width. Clamp it explicitly so text
@@ -143,17 +143,22 @@ impl Studio {
                     let (label, _) = ui.allocate_exact_size(Vec2::new(64.0, 14.0), Sense::hover());
                     eg_label(ui.painter(), label.left_center(), egui::Align2::LEFT_CENTER, "library", EG_ASH);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("↻").help("RESCAN", "look again for new samples and plug-ins.").clicked() {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let key = Vec2::new(24.0, 20.0);
+                        if eg_key(ui, "library-rescan", key, "↻", false, EgKeyStyle::Toggle)
+                            .help("RESCAN", "look again for new samples and plug-ins.").clicked() {
                             refresh = true;
                         }
                         // The arrows point where the inner edge moves: toward
                         // the arrangement grows the Library, toward the
                         // window edge shrinks it. Mirrored on the left.
                         let (narrower, wider) = if on_left { ("‹", "›") } else { ("›", "‹") };
-                        if ui.small_button(narrower).help("NARROWER", "make the library narrower.").clicked() {
+                        if eg_key(ui, "library-narrower", key, narrower, false, EgKeyStyle::Toggle)
+                            .help("NARROWER", "make the library narrower.").clicked() {
                             self.browser_width = (self.browser_width - 24.0).max(220.0);
                         }
-                        if ui.small_button(wider).help("WIDER", "make the library wider.").clicked() {
+                        if eg_key(ui, "library-wider", key, wider, false, EgKeyStyle::Toggle)
+                            .help("WIDER", "make the library wider.").clicked() {
                             self.browser_width = (self.browser_width + 24.0).min(350.0);
                         }
                     });

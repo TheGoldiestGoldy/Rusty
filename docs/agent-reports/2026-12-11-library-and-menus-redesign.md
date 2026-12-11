@@ -54,6 +54,16 @@ The owner asked for the Library and menus to be reimagined, then for the remaini
 - **Unit-safe silkscreen.** `eg_label` keeps dB, Hz, kHz and ms in standard case, so the master shows `STEREO OUT · 0 dB`.
 - **Other fixes:** the shortcut help was rewritten in plain lowercase, the launch-grid picker shows lowercase values, and the lane tools menu became `LANE TOOLS` so it no longer collides with the piano-roll `TOOLS` menu.
 
+### Pass 3: owner touch-up (`ui touchup.pdf`, `ui fix guide111227.pdf`)
+
+| Owner note | Change |
+| --- | --- |
+| "colour scheme doesn't work with gray; swap the background to black and bolden the borders" (Settings, Session, Mixer) | Panels, windows, track headers and filled session slots sit on black (`EG_VOID`, or `EG_CARBON` where a fill must be opaque). Window title bars and open combos are no longer egui's mid gray. Panel, window, card, slot and track-header borders went from `EG_LINE` (35) to `EG_LINE2` (54) at 1 px. Window outlines use `EG_SMOKE`. Faint guides (ruler ticks, row underlines) stay faint. |
+| "actual output · PulseAudio · AIR 192 6 Analog Stereo · pulseaudio:alsa_output…: cluttered and hard to understand" | One `output …… AIR 192 6 Analog Stereo` line, using the new `eg_value_row` (name dim on the left, value in mono on the right, cut rather than wrapped). The driver, device and system id move into the hover. The repeated "selected driver" line is gone, since the driver keys above already show it. |
+| "buttons awkwardly sized, fonts inconsistent, text/symbols often too large for their buttons" | `eg_key` now draws every lettered legend (M, S, R, TAP, SAVE) in mono 11. Symbol legends (▶ ■ ‹ › ↻ ●) scale to half the key's short side, from 9 to 16 pt, so a 22 px key gets an 11 pt glyph instead of 16. LEDs only appear on keys at least 30 px wide, so they no longer crowd M and S. The mixer MASTER key uses mono instead of the display face. Menu titles never get a key body, and the open title is lit ember; "settings" matches the other titles. The launch-grid picker is lowercase ("1 bar"). |
+| "every box the same size, components fit or use their box" (Channel) | The default-voice card and the drop socket share `EG_CARD_SIZE` (360 x 64). The card's copy is cut to one line. |
+| Library header and empty-state arrows | The three header keys (‹ › ↻) are equal 24 x 20 `eg_key`s with fitted glyphs. The SoundFont empty note uses the row glyph's column and size, a shorter line and a 20 px key. |
+
 ### Files
 
 Every `crates/daw-ui/src/studio*.rs` file whose copy changed (66 files), plus `ember_grid.rs` and `theme.rs`. No engine, project format, drag payload or audio-thread code changed.
@@ -69,13 +79,15 @@ All are captures of the compiled debug app under Xvfb at 1540x940, using an isol
 | `mixer-1540x940.png` | Mixer tab under Arrangement |
 | `settings-1540x940.png` | Settings, AUDIO page |
 | `track-and-clip-menus.png` | Track and clip context menus |
-| `file-menu.png`, `edit-menu.png`, `library-*.png`, `channel-empty.png` | Pass 1 captures of the same branch; Library and menu copy changed little after them |
+| `channel-equal-cards.png` | Channel: default voice and drop socket at one size |
+| `file-menu.png`, `edit-menu.png`, `library-*.png` | Pass 1 captures of the same branch; Library and menu copy changed little after them |
 
 ## 3. Verification (toolchain 1.97.0, as CI)
 
 - `cargo fmt --all -- --check`: pass.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: pass.
-- `xvfb-run cargo test --workspace --locked`: 1157 passed, 0 failed, 37 ignored. After the last edits, the daw-ui suite on its own: 484 passed, 0 failed, 30 ignored. 513 daw-ui tests are listed; none were removed and 4 were added.
+- After pass 3: workspace 1247 passed, 0 failed, 37 ignored. One earlier full run had 7 LV2 fixture failures in `daw-plugin-host`, which this branch does not touch. After rebuilding the worker in the shared target they passed, and so did the full rerun; most likely another agent's build was in the shared target.
+- Before pass 3: `xvfb-run cargo test --workspace --locked`: 1157 passed, 0 failed, 37 ignored. After the last edits, the daw-ui suite on its own: 484 passed, 0 failed, 30 ignored. 513 daw-ui tests are listed; none were removed and 4 were added.
 - **About 60 test expectations** were updated from old copy to new copy. Every update was a string assertion, not a behaviour change.
 - **One flaky test:** `changing_clap_latency_preserves_paced_playback_and_export_positions` failed once in a run and passed on the next two. It is timing-based and was not caused by copy changes.
 - `git diff --check`: clean. Storage: 25.31 GB of 60 GB.

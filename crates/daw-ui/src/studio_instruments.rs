@@ -643,7 +643,7 @@ impl Studio {
     ) {
         if self.soundfont_banks.is_empty() {
             // Not an error: SoundFonts are optional. A quiet object, one line.
-            if eg_empty_state(ui, EgGlyph::Crate, "no soundfont banks yet. drop a .sf2 in assets/soundfonts, then rescan.", Some("rescan"))
+            if eg_empty_state(ui, EgGlyph::Crate, "no soundfont banks. add .sf2 files to assets/soundfonts.", Some("rescan"))
                 .is_some_and(|key| key.help("RESCAN", "look again for soundfont banks.").clicked())
             {
                 *rescan = true;

@@ -475,6 +475,22 @@ fn eg_legend(text: &str) -> egui::RichText {
     egui::RichText::new(text).font(eg_mono(11.0))
 }
 
+/// Point size of a symbol legend: about half the key's short side, so a
+/// glyph never crowds its key. 22 px keys get 11 pt, 40 px keys get 16 pt.
+fn eg_key_glyph_size(size: Vec2) -> f32 {
+    (size.min_elem() * 0.5).clamp(9.0, 16.0)
+}
+
+/// Every lettered legend (M, S, TAP, SAVE) is the same mono 11 face; only a
+/// symbol legend (▶ ■ ‹ › ↻) is drawn in the interface face, scaled to fit.
+fn eg_key_legend_font(label: &str, size: Vec2) -> egui::FontId {
+    if label.chars().any(char::is_alphanumeric) {
+        eg_mono(11.0)
+    } else {
+        eg_ui(eg_key_glyph_size(size))
+    }
+}
+
 /// Square hardware key. `on` lights the LED (or fills a Primary key).
 fn eg_key(
     ui: &mut egui::Ui,
@@ -520,19 +536,18 @@ fn eg_key(
         EgKeyStyle::Record => EG_REC,
         _ => EG_EMBER,
     };
-    // Small step keys (under 24 pt) have no room for an LED.
-    if style != EgKeyStyle::Primary && size.x >= 24.0 {
+    // Keys under 30 pt wide (M, S, ‹, ›) have no room for an LED.
+    if style != EgKeyStyle::Primary && size.x >= 30.0 {
         eg_led(&painter, Pos2::new(body.right() - 7.0, body.top() + 7.0), on, led_color);
     }
     let text_color = if style == EgKeyStyle::Record { EG_REC } else if on && style == EgKeyStyle::Toggle { EG_EMBER } else { text };
     if label == "●" {
         // Archivo has no black circle; paint it so the key never shows tofu.
-        painter.circle_filled(body.center(), 6.5, text_color);
+        painter.circle_filled(body.center(), eg_key_glyph_size(size) * 0.4, text_color);
         return response;
     }
-    let glyph = label.chars().count() <= 2;
     painter.text(body.center(), egui::Align2::CENTER_CENTER, label,
-        if glyph { eg_ui(16.0) } else { eg_mono(11.0) }, text_color);
+        eg_key_legend_font(label, size), text_color);
     response
 }
 
@@ -941,9 +956,38 @@ fn eg_disclosure_row(ui: &mut egui::Ui, id: egui::Id, label: &str, count: usize,
 
 /// An empty socket in a chain: a dashed outline the size of a device card
 /// and one line. It brightens while a Library row is being dragged.
+/// A settings line: `name …… value`, the name dim on the left and the
+/// value right-aligned in mono. Long values are cut, never wrapped; the full
+/// text is in the hover.
+fn eg_value_row(ui: &mut egui::Ui, name: &str, value: &str) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        painter.text(rect.left_center(), egui::Align2::LEFT_CENTER, name, eg_ui(12.0), EG_ASH);
+        let room = (width - 96.0).max(40.0);
+        let font = eg_mono(11.0);
+        let mut shown = value.to_owned();
+        let fits = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), EG_BONE).size().x <= room;
+        if !fits(&shown) {
+            while !shown.is_empty() && !fits(&format!("{shown}…")) {
+                shown.pop();
+            }
+            shown.push('…');
+        }
+        painter.text(rect.right_center(), egui::Align2::RIGHT_CENTER, shown, font, EG_BONE);
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, EG_LINE));
+    }
+    response
+}
+
+/// One size for every card in a device chain (the default voice, a drop
+/// socket), so a chain reads as a row of equal modules.
+const EG_CARD_SIZE: Vec2 = Vec2::new(360.0, 64.0);
+
 fn eg_drop_slot(ui: &mut egui::Ui, line: &str) {
-    let width = ui.available_width().clamp(120.0, 220.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::hover());
+    let width = ui.available_width().clamp(120.0, EG_CARD_SIZE.x);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, EG_CARD_SIZE.y), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -969,8 +1013,10 @@ fn eg_empty_state(ui: &mut egui::Ui, glyph: EgGlyph, line: &str, key: Option<&st
     let mut pressed = None;
     ui.add_space(4.0);
     ui.horizontal_top(|ui| {
-        let (icon, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-        let object = icon.shrink(6.0);
+        // Same column and size as a list row's glyph, so the note sits in
+        // the list instead of beside it.
+        let (icon, _) = ui.allocate_exact_size(Vec2::new(28.0, 18.0), Sense::hover());
+        let object = Rect::from_center_size(icon.center(), Vec2::splat(11.0));
         eg_glyph_icon(ui.painter(), object, glyph, EG_ASH);
         let (time, quiet) = ui.input(|input| (input.time, input.pointer.time_since_last_movement()));
         let still = ui.ctx().style().animation_time <= 0.0;
@@ -981,12 +1027,12 @@ fn eg_empty_state(ui: &mut egui::Ui, glyph: EgGlyph, line: &str, key: Option<&st
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
         ui.vertical(|ui| {
-            ui.add_space(5.0);
+            ui.add_space(1.0);
             ui.add(egui::Label::new(egui::RichText::new(line).font(eg_ui(11.5)).color(EG_ASH)).wrap());
             if let Some(key) = key {
-                ui.add_space(6.0);
-                let width = ui.painter().layout_no_wrap(key.to_string(), eg_mono(11.0), EG_BONE).size().x + 24.0;
-                pressed = Some(eg_key(ui, key, Vec2::new(width.max(56.0), 24.0), key, false, EgKeyStyle::Toggle));
+                ui.add_space(4.0);
+                let width = ui.painter().layout_no_wrap(key.to_string(), eg_mono(11.0), EG_BONE).size().x + 20.0;
+                pressed = Some(eg_key(ui, key, Vec2::new(width.max(56.0), 20.0), key, false, EgKeyStyle::Toggle));
             }
         });
     });
@@ -1032,7 +1078,7 @@ fn eg_track_color_of(track: &daw_core::Track, index: usize) -> Color32 {
 fn eg_panel_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(EG_VOID)
-        .stroke(Stroke::new(1.0_f32, EG_LINE))
+        .stroke(Stroke::new(1.0_f32, EG_LINE2))
         .inner_margin(egui::Margin::same(EG_GRID as i8))
 }
 

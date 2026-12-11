@@ -17,16 +17,18 @@ const ACCENT_TINT: Color32 = EG_EMBER_LO;
 fn install_midnight_ember_theme(ctx: &egui::Context) {
     install_ember_grid_fonts(ctx);
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = INK_1;
-    visuals.window_fill = INK_2;
+    // Owner, 11 Dec 2026: gray grounds read muddy; panels and windows sit on
+    // black and their borders carry the structure instead.
+    visuals.panel_fill = INK_0;
+    visuals.window_fill = INK_0;
     visuals.extreme_bg_color = INK_0;
-    visuals.faint_bg_color = INK_2;
+    visuals.faint_bg_color = INK_1;
     visuals.override_text_color = Some(STUDIO_TEXT);
     visuals.selection.bg_fill = ACCENT_DARK;
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BRIGHT);
     visuals.hyperlink_color = ACCENT_BRIGHT;
-    visuals.widgets.noninteractive.bg_fill = INK_1;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(0.7_f32, STUDIO_BORDER);
+    visuals.widgets.noninteractive.bg_fill = INK_0;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, STUDIO_BORDER);
     visuals.widgets.inactive.bg_fill = INK_3;
     visuals.widgets.inactive.weak_bg_fill = INK_2;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, STUDIO_BORDER);
@@ -39,6 +41,10 @@ fn install_midnight_ember_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_fill = ACCENT_DARK;
     visuals.widgets.active.weak_bg_fill = ACCENT_DARK;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    // Window title bars and open combo boxes: black, not egui's mid gray.
+    visuals.widgets.open.weak_bg_fill = INK_1;
+    visuals.widgets.open.bg_fill = INK_1;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, STUDIO_BORDER);
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
         // 8 px grid; keys, not pills.
@@ -57,7 +63,7 @@ fn install_midnight_ember_theme(ctx: &egui::Context) {
         }
         style.visuals.window_corner_radius = egui::CornerRadius::same(6);
         style.visuals.menu_corner_radius = egui::CornerRadius::same(4);
-        style.visuals.window_stroke = Stroke::new(1.0_f32, EG_LINE2);
+        style.visuals.window_stroke = Stroke::new(1.0_f32, EG_SMOKE);
         style.visuals.window_shadow = egui::Shadow::NONE;
         style.visuals.popup_shadow = egui::Shadow::NONE;
         style.visuals.selection.bg_fill = EG_EMBER_LO;

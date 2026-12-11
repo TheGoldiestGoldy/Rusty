@@ -881,9 +881,9 @@ impl Studio {
                 .help("LAUNCH GRID", "launched clips wait for the next grid step.");
             let layout = self.project.session.as_mut().unwrap();
             let before = layout.quantization;
-            egui::ComboBox::from_id_salt("launch_grid").selected_text(before.label()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("launch_grid").selected_text(before.label().to_lowercase()).show_ui(ui, |ui| {
                 for grid in LaunchGrid::ALL {
-                    ui.selectable_value(&mut layout.quantization, grid, grid.label());
+                    ui.selectable_value(&mut layout.quantization, grid, grid.label().to_lowercase());
                 }
             }).response.help("LAUNCH GRID", "launched clips wait for this step; a clip may override it.");
             self.dirty |= before != layout.quantization;
@@ -1068,7 +1068,7 @@ impl Studio {
                         Vec2::new(scene_w, row_h));
                     painter.rect_filled(scene_header, 0.0, EG_CARBON);
                     painter.line_segment([scene_header.left_bottom(), scene_header.right_bottom()],
-                        Stroke::new(1.0_f32, EG_LINE));
+                        Stroke::new(1.0_f32, EG_LINE2));
                     painter.text(scene_header.min + Vec2::new(12.0, 10.0),
                         egui::Align2::LEFT_TOP, format!("SCENE {:02}", scene + 1),
                         eg_mono(10.0), EG_BONE);
@@ -1106,7 +1106,7 @@ impl Studio {
                                 else if is_active { EG_EMBER }
                                 else { eg_track_color_of(track, track_idx) };
                             painter.rect_filled(slot, 2.0,
-                                if is_active { EG_EMBER_LO } else { EG_GRAPHITE });
+                                if is_active { EG_EMBER_LO } else { EG_CARBON });
                             painter.rect_filled(Rect::from_min_size(slot.min,
                                 Vec2::new(slot.width(), 14.0)),
                                 egui::CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, tone);
@@ -1223,7 +1223,7 @@ impl Studio {
                                     egui::StrokeKind::Inside);
                             }
                             painter.rect_stroke(slot, 2.0,
-                                Stroke::new(1.0_f32, EG_LINE), egui::StrokeKind::Inside);
+                                Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
                             {
                                 let title = if track.kind == TrackKind::Midi {
                                     "+ NEW MIDI CLIP"
@@ -1401,7 +1401,7 @@ mod piano_tests {
         )).expect("occupied slot shows a refused-drop outline");
         let fill = hover.shapes.iter().rposition(|shape| matches!(&shape.shape,
             egui::epaint::Shape::Rect(rect) if rect.rect.contains(target_pos)
-                && rect.fill == EG_GRAPHITE
+                && rect.fill == EG_CARBON
         )).expect("occupied slot has an opaque fill");
         assert!(outline > fill, "drop outline must be painted over the occupied slot");
         frame(&mut studio, vec![Event::PointerButton {

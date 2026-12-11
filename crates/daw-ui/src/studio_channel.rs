@@ -230,7 +230,12 @@ impl Studio {
             // The fallback voice is a plain sine, so the card draws one: a
             // static picture of what plays, not an animation.
             eg_panel_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // Same box as the drop socket below it: the frame adds its
+                // 8 px margin and 1 px stroke on each side.
+                let inner = EG_CARD_SIZE - Vec2::splat(2.0 * (EG_GRID + 1.0));
+                ui.set_width(inner.x.min(ui.available_width()));
+                ui.set_height(inner.y);
+                ui.horizontal_centered(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 28.0), Sense::hover());
                     let painter = ui.painter_at(rect);
                     painter.line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0_f32, EG_LINE));
@@ -247,8 +252,8 @@ impl Studio {
                             ui.label(egui::RichText::new("SINE").font(eg_display(13.0)).color(EG_BONE));
                             ui.label(egui::RichText::new("default voice").font(eg_mono(9.0)).color(EG_ASH));
                         });
-                        ui.label(egui::RichText::new("drag a synth from the library onto this track to swap it.")
-                            .font(eg_ui(11.0)).color(EG_ASH));
+                        ui.add(egui::Label::new(egui::RichText::new("drag a synth here from the library to swap it.")
+                            .font(eg_ui(11.0)).color(EG_ASH)).truncate());
                     });
                 });
             });

@@ -929,7 +929,7 @@ impl Studio {
         let progress = self.factory.previewer.progress_fraction().unwrap_or(0.0);
         egui::Frame::new()
             .fill(EG_CARBON)
-            .stroke(Stroke::new(1.0_f32, EG_LINE))
+            .stroke(Stroke::new(1.0_f32, EG_LINE2))
             .inner_margin(egui::Margin::same(7))
             .corner_radius(3.0)
             .show(ui, |ui| {
@@ -1199,7 +1199,7 @@ impl Studio {
         }
         let pack = row_pack(library, row);
         let m = &pack.manifest;
-        let frame = egui::Frame::new().fill(EG_CARBON).stroke(Stroke::new(1.0_f32, EG_LINE))
+        let frame = egui::Frame::new().fill(EG_CARBON).stroke(Stroke::new(1.0_f32, EG_LINE2))
             .inner_margin(egui::Margin::same(8)).corner_radius(3.0);
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());

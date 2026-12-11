@@ -235,7 +235,6 @@ impl Studio {
     }
 
     fn audio_route_controls(&mut self, ui: &mut egui::Ui) {
-        ui.label(format!("selected driver · {}", backend_key(self.backend)));
         if self.backend == Backend::Alsa {
             let selected = self.settings.alsa_output.as_ref();
             let label = selected.map_or_else(|| "auto (alsa default first)".into(), |id| {
@@ -278,7 +277,12 @@ impl Studio {
                 Some(peers) => peers,
                 None => &info.device_id,
             };
-            ui.label(format!("actual output · {} · {} · {actual}", info.backend, info.device));
+            // One plain line: the device people recognise. The driver is on
+            // the keys above; the system id is only for the curious.
+            let device = info.device.trim();
+            let shown = if route.is_some() || device.is_empty() { actual } else { device };
+            eg_value_row(ui, "output", shown).on_hover_text(format!(
+                "{} · {} · {actual}", info.backend, info.device));
         }
     }
 

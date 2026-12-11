@@ -11,7 +11,7 @@ const TEMPO_LANE_HEIGHT: f32 = 70.0;
 const TRACK_ROW_H: f32 = 78.0;
 const AUDIO_TRACK_ROW_H: f32 = 98.0;
 const BG_CANVAS: Color32 = INK_0;
-const BG_HEADER: Color32 = INK_2;
+const BG_HEADER: Color32 = INK_0;
 const SUNSET: Color32 = ACCENT_BRIGHT;
 const RECORDING_RED: Color32 = Color32::from_rgb(255, 132, 121);
 const RECORDING_FILL: Color32 = Color32::from_rgb(74, 28, 31);
@@ -593,7 +593,7 @@ impl Studio {
         egui::TopBottomPanel::top("slate_main_transport")
             .frame(egui::Frame::default()
                 .fill(EG_VOID)
-                .stroke(Stroke::new(1.0_f32, EG_LINE))
+                .stroke(Stroke::new(1.0_f32, EG_LINE2))
                 .inner_margin(egui::Margin::symmetric(12, 6)))
             .show(ctx, |ui| {
                 help_region(ui, ui.max_rect(), "TOP BAR");
@@ -875,8 +875,17 @@ impl Studio {
                     let menu_bar_visuals = ui.visuals().clone();
                     {
                         let widgets = &mut ui.visuals_mut().widgets;
-                        widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                        widgets.inactive.bg_stroke = Stroke::NONE;
+                        // No key body at all: a menu title is a word. Hover
+                        // brightens it and an open menu lights it ember.
+                        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+                            state.weak_bg_fill = Color32::TRANSPARENT;
+                            state.bg_fill = Color32::TRANSPARENT;
+                            state.bg_stroke = Stroke::NONE;
+                        }
+                        widgets.inactive.fg_stroke.color = EG_ASH;
+                        widgets.hovered.fg_stroke.color = EG_BONE;
+                        widgets.open.fg_stroke.color = EG_EMBER;
+                        widgets.active.fg_stroke.color = EG_EMBER;
                     }
                     ui.menu_button("file", |ui| {
                         if ui.add(egui::Button::new("open…").shortcut_text("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
@@ -962,7 +971,10 @@ impl Studio {
                         self.hover_help_mode_menu(ui);
                     }).response.help("VIEW", "tempo lane, audio / midi devices and hover help.");
                     self.plugins_menu(ui);
-                    if ui.selectable_label(self.settings.open, "settings")
+                    // Lit like an open menu title: ember word, no box.
+                    let settings_title = egui::RichText::new("settings").text_style(egui::TextStyle::Body);
+                    let settings_title = if self.settings.open { settings_title.color(EG_EMBER) } else { settings_title };
+                    if ui.add(egui::Button::new(settings_title).frame(false))
                         .help("SETTINGS", "open preferences. F1 or ctrl+/ searches settings, help, and shortcuts.")
                         .clicked()
                     {
@@ -1585,12 +1597,12 @@ impl Studio {
                     painter.line_segment(
                         [Pos2::new(row_rect.left(), row_rect.bottom() - 0.5),
                          Pos2::new(row_rect.right(), row_rect.bottom() - 0.5)],
-                        Stroke::new(1.0_f32, EG_LINE),
+                        Stroke::new(1.0_f32, EG_LINE2),
                     );
                     painter.line_segment(
                         [Pos2::new(head_rect.right() - 0.5, row_y),
                          Pos2::new(head_rect.right() - 0.5, row_y + row_h)],
-                        Stroke::new(1.0_f32, EG_LINE),
+                        Stroke::new(1.0_f32, EG_LINE2),
                     );
                     // The timeline *lane* belongs to this track, including
                     // empty spaces between clips. Right-click anywhere here
@@ -2447,7 +2459,7 @@ impl Studio {
                 ruler_painter.rect_filled(Rect::from_min_size(ruler_band.min,
                     Vec2::new(TRACK_HEADER_W, TIMELINE_TOP)), 0.0, EG_VOID);
                 ruler_painter.line_segment([Pos2::new(lanes_left - 0.5, ruler_y),
-                    Pos2::new(lanes_left - 0.5, ruler_y + TIMELINE_TOP)], Stroke::new(1.0_f32, EG_LINE));
+                    Pos2::new(lanes_left - 0.5, ruler_y + TIMELINE_TOP)], Stroke::new(1.0_f32, EG_LINE2));
                 eg_label(&ruler_painter, ruler_band.min + Vec2::new(14.0, TIMELINE_TOP / 2.0),
                     egui::Align2::LEFT_CENTER, "TRACKS", EG_ASH);
                 if play_x >= lanes_left {
@@ -2870,7 +2882,7 @@ impl Studio {
         painter.rect_filled(viewport, 1.0, EG_EMBER.gamma_multiply(0.3));
         painter.rect_stroke(viewport, 1.0, Stroke::new(1.0_f32, EG_EMBER),
             egui::StrokeKind::Inside);
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, EG_LINE),
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, EG_LINE2),
             egui::StrokeKind::Inside);
         if (response.clicked() || response.dragged())
             && let Some(pos) = response.interact_pointer_pos() {
