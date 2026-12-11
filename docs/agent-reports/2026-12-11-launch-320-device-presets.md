@@ -38,7 +38,7 @@ No audio was heard; owner listening is pending. The preset strip is chrome over 
 | Focused UI tests | `xvfb-run … -p daw-ui preset` | 11 passed, 0 failed |
 | Project fixtures | `-p daw-core --test project_fixtures` | 19 passed, 1 ignored; v10 (210) kept, v11 generated |
 | Strict Clippy | `clippy -p daw-ui -p daw-core --all-targets --locked -- -D warnings` | Passed |
-| Workspace tests | `xvfb-run … test --workspace --locked` | Pending final clean run (previous merged tree: 1,175 passed, 0 failed, 36 ignored) |
+| Workspace tests | `xvfb-run … test --workspace --locked` on exact head `41d8fdd` | 1,177 passed, 0 failed, 37 ignored (all binaries) |
 | Release RT guard | `test -p daw-engine --release --locked --test rt_no_alloc` | Pending (no new engine code) |
 | App launch/UI | compiled app under Xvfb with a schema 11 project; SAVE AS wrote a real preset, browse loaded `Pizzicato`, A/B switched, project saved and reopened on side B | Verified (screenshots above) |
 | Audio output | not tested | Not tested |
@@ -59,7 +59,7 @@ P2: consider a live multi-sampler/SoundFont parameter path so their A/B never re
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `launch/320-device-presets`, base `591877099c87a28e42af8288d73d532a04fb97db`; final commit recorded in the live handoff.
+- Branch and HEAD: `launch/320-device-presets`; feature base `591877099c87a28e42af8288d73d532a04fb97db`, merged with `origin/main` `d35041b`; tested head `41d8fdd9e8ee2a7afe92c32e58e02b67c0342bd5` before the report commit.
 - Committed: pending. Pushed: pending.
 - Changed/untracked files: see `git status` in the live handoff.
 - New artifacts/screenshots: recorded in the live handoff.
