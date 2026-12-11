@@ -402,12 +402,9 @@ fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
     let note = pitch.map_or_else(
         || "—".to_owned(),
         |pitch| {
-            const NAMES: [&str; 12] = [
-                "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
-            ];
             format!(
                 "{}{}",
-                NAMES[pitch.note.rem_euclid(12) as usize],
+                PIANO_NAMES[pitch.note.rem_euclid(12) as usize],
                 pitch.note.div_euclid(12) - 1
             )
         },
