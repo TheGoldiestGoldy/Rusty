@@ -134,7 +134,9 @@ impl SlotMeter {
     pub fn overdub_state(&self) -> Option<(u64, i64)> {
         let revision = self.activation.load(Ordering::Acquire);
         let anchor = self.cycle_anchor.load(Ordering::Acquire);
-        (revision % 2 == 0 && self.state().0 && self.activation.load(Ordering::Acquire) == revision)
+        (revision.is_multiple_of(2)
+            && self.state().0
+            && self.activation.load(Ordering::Acquire) == revision)
             .then_some((revision, anchor))
     }
 
