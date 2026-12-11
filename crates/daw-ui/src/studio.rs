@@ -3327,6 +3327,13 @@ impl Studio {
         self.plugin_editors.clear();
         self.last_plugin_touch.clear();
         self.stop_playback();
+        // Lane indices and track ids belong to the previous project.
+        self.automation_armed = false;
+        self.automation_gesture = None;
+        self.automation_drag = None;
+        self.automation_reenable.clear();
+        self.automation_selected.clear();
+        self.automation_clipboard = None;
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;
         self.input_probes.clear();

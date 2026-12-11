@@ -147,6 +147,11 @@ impl Studio {
         value: f32,
         latch_holding: bool,
     ) {
+        // A second knob must not silently abandon the first write: close it
+        // into its lane before opening the new gesture.
+        if self.automation_gesture.is_some() {
+            self.finish_automation_gesture();
+        }
         let Some(lane_index) = self.ensure_lane_for_gesture(track, target, value) else {
             return;
         };
@@ -291,16 +296,34 @@ impl Studio {
         let thinned = thinned_envelope_points(&gesture.samples, min_gap, tolerance);
         let label = self.automation_lane_label(gesture.track, gesture.target);
         let points = thinned.len();
-        if let Some(lanes) = self.automation_lanes_mut(gesture.track)
-            && let Some(lane) = lanes.get_mut(gesture.lane_index)
-        {
-            lane.merge_recorded_region(
-                &gesture.baseline,
-                gesture.start_tick,
-                gesture.last_tick,
-                &thinned,
-            );
-            lane.enabled = gesture.enabled_before;
+        let mut merged = false;
+        if let Some(lanes) = self.automation_lanes_mut(gesture.track) {
+            let index = if lanes
+                .get(gesture.lane_index)
+                .is_some_and(|lane| lane.target == gesture.target)
+            {
+                Some(gesture.lane_index)
+            } else {
+                lanes.iter().position(|lane| lane.target == gesture.target)
+            };
+            if let Some(index) = index
+                && let Some(lane) = lanes.get_mut(index)
+            {
+                lane.merge_recorded_region(
+                    &gesture.baseline,
+                    gesture.start_tick,
+                    gesture.last_tick,
+                    &thinned,
+                );
+                lane.enabled = gesture.enabled_before;
+                merged = true;
+            }
+        }
+        if !merged {
+            // The lane was removed while the knob was held: nothing to merge,
+            // and the project must not be marked dirty for a lost write.
+            self.status = format!("{label} automation lane no longer exists; write discarded");
+            return;
         }
         self.dirty = true;
         self.refresh_arrangement_schedule();
@@ -494,6 +517,41 @@ mod automation_gesture_tests {
             lane.points.iter().all(|point| point.time.ticks() <= 1_000),
             "nothing was written after the stop"
         );
+    }
+
+    #[test]
+    fn a_second_knob_finishes_the_first_gesture() {
+        let mut studio = armed_studio();
+        let track = midi_track(&studio);
+        drag(&mut studio, track, AutomationTarget::Volume, 0, 0.6);
+        drag(&mut studio, track, AutomationTarget::Pan, 100, -0.5);
+        let volume = studio
+            .project
+            .track_mut(track)
+            .unwrap()
+            .automation
+            .iter()
+            .find(|lane| lane.target == AutomationTarget::Volume)
+            .expect("the first gesture wrote its lane");
+        assert!(volume.enabled, "the first lane is restored, not left bypassed");
+        assert!(!volume.points.is_empty());
+        assert!(
+            studio
+                .automation_gesture
+                .as_ref()
+                .is_some_and(|gesture| gesture.target == AutomationTarget::Pan),
+            "the second knob owns the open gesture"
+        );
+        studio.automation_pointer_released();
+        let pan = studio
+            .project
+            .track_mut(track)
+            .unwrap()
+            .automation
+            .iter()
+            .find(|lane| lane.target == AutomationTarget::Pan)
+            .expect("the second gesture wrote its lane");
+        assert!(pan.enabled);
     }
 
     #[test]
