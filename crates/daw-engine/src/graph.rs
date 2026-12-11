@@ -3167,7 +3167,7 @@ impl GraphBuilder {
             }
             degrees[b] += 1;
             key_pairs[a].push((b, slot));
-            keys[b].connected |= 1 << slot;
+            keys[b].connected |= 1u16 << slot;
         }
 
         // Kahn's DAG ordering, deterministic based on user node insertion order.

@@ -183,6 +183,8 @@
 .tracks[].live_inserts[].class_id
 .tracks[].live_inserts[].enabled
 .tracks[].live_inserts[].last_touched
+.tracks[].live_inserts[].sidechain
+.tracks[].live_inserts[].sidechain.source_track
 .tracks[].live_inserts[].state
 .tracks[].live_inserts[].state.data_hex
 .tracks[].live_inserts[].state.format

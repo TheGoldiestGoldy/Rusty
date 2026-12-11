@@ -311,7 +311,8 @@ impl Studio {
             enabled: true,
             state: None,
             last_touched: None,
-        };
+                    sidechain: None,
+};
         let Some(track) = self.project.track_mut(target.track_id) else { return };
         if let Some(index) = replaced {
             track.live_inserts[index] = insert;

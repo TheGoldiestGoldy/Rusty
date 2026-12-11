@@ -389,7 +389,8 @@ mod channel_clipboard_tests {
             enabled: false,
             state: None,
             last_touched: None,
-        }];
+                    sidechain: None,
+}];
         let mut lane = daw_core::AutomationLane::new(daw_core::AutomationTarget::Volume);
         lane.set_point(MusicalTime::from_ticks(PPQ), 0.5);
         lane.set_point(MusicalTime::from_ticks(PPQ * 2), 0.75);

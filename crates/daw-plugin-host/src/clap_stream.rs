@@ -31,6 +31,7 @@ use clack_host::prelude::*;
 use clack_host::stream::{InputStream, OutputStream};
 use clap_sys::{
     ext::{
+        audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports},
         latency::{CLAP_EXT_LATENCY, clap_plugin_latency},
         note_ports::{CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_MIDI, clap_plugin_note_ports},
         params::{
@@ -46,7 +47,8 @@ use daw_engine::live_plugin::{
     LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage, PluginTiming,
 };
 use daw_engine::plugin_editor::{
-    EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, encode_notices,
+    EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, OPCODE_SIDECHAIN, STATUS_CONTROL,
+    STATUS_NOTICES, encode_notices,
 };
 use daw_engine::plugin_params::{
     OPCODE_REFRESH, PluginParamInfo, PluginParamValue, flags as param_flags,
@@ -144,6 +146,54 @@ impl PluginStateExt {
             Ok(())
         } else {
             Err("CLAP plugin refused the saved state".into())
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+/// Host-side view of the CLAP audio-ports extension. The raw table is queried
+/// on the main thread while the plugin is live; the audio thread only uses the
+/// resulting port count.
+struct PluginAudioPortsExt(RawExtension<PluginExtensionSide, clap_plugin_audio_ports>);
+
+// SAFETY: the identifier matches the ABI-compatible `clap_plugin_audio_ports`.
+unsafe impl Extension for PluginAudioPortsExt {
+    const IDENTIFIERS: &[&CStr] = &[CLAP_EXT_AUDIO_PORTS];
+    type ExtensionSide = PluginExtensionSide;
+
+    #[inline]
+    unsafe fn from_raw(raw: RawExtension<Self::ExtensionSide>) -> Self {
+        Self(unsafe { raw.cast() })
+    }
+}
+
+impl PluginAudioPortsExt {
+    /// Whether the plug-in declares exactly two stereo input ports: the main
+    /// port and the second port that carries the key.
+    fn has_second_input(self, plugin: *const clap_plugin) -> bool {
+        // SAFETY: the extension pointer belongs to the live plugin instance.
+        let ports = unsafe { self.0.as_ptr().as_ref() };
+        let (Some(count), Some(get)) = (ports.count, ports.get) else {
+            return false;
+        };
+        // SAFETY: queried for the live plugin instance on its main thread.
+        unsafe {
+            // We supply exactly two input buffers; a plug-in declaring more
+            // ports must not be given a shorter array than it advertised.
+            if count(plugin, true) != 2 {
+                return false;
+            }
+            let mut info = clap_audio_port_info {
+                id: 0,
+                name: [0; clap_sys::string_sizes::CLAP_NAME_SIZE],
+                flags: 0,
+                channel_count: 0,
+                port_type: std::ptr::null(),
+                in_place_pair: 0,
+            };
+            // Only a stereo aux port can carry the stereo key unchanged.
+            // Anything else stays unkeyed rather than being miswired.
+            get(plugin, 1, true, &mut info) && info.channel_count == 2
         }
     }
 }
@@ -549,6 +599,12 @@ fn run_mode(
         && shared
             .get_extension::<PluginNotePorts>()
             .is_some_and(|ports| ports.supports_midi(shared.as_raw()));
+    // The second input is negotiated once on the main thread. A plug-in with
+    // no aux input still runs normally; its key input is simply unused.
+    let sidechain_inputs = !instrument
+        && shared
+            .get_extension::<PluginAudioPortsExt>()
+            .is_some_and(|ports| ports.has_second_input(shared.as_raw()));
     let config = PluginAudioConfiguration {
         sample_rate: f64::from(rate),
         min_frames_count: STREAM_BLOCK as u32,
@@ -620,6 +676,7 @@ fn run_mode(
                     &mut audio_infos,
                     instrument,
                     raw_midi,
+                    sidechain_inputs,
                     shm,
                 )
             }))
@@ -893,11 +950,17 @@ fn audio_loop(
     infos: &mut HashMap<u32, PluginParamInfo>,
     instrument: bool,
     raw_midi: bool,
+    sidechain_inputs: bool,
     mut shm: Option<daw_engine::live_shm::ChildShm>,
 ) -> Result<(), String> {
-    let mut in_ports = AudioPorts::with_capacity(2, 1);
+    // `with_capacity(total_channels, port_count)`.
+    let mut in_ports = AudioPorts::with_capacity(
+        if sidechain_inputs { 4 } else { 2 },
+        if sidechain_inputs { 2 } else { 1 },
+    );
     let mut out_ports = AudioPorts::with_capacity(2, 1);
     let mut input_buf = [[0.0_f32; STREAM_BLOCK]; CHANNELS];
+    let mut sidechain_buf = [[0.0_f32; STREAM_BLOCK]; CHANNELS];
     let mut output_buf = [[0.0_f32; STREAM_BLOCK]; CHANNELS];
     let mut in_events = EventBuffer::with_capacity(256);
     let mut out_events = EventBuffer::new();
@@ -906,11 +969,39 @@ fn audio_loop(
     let mut input = stdin.lock();
     let mut output = stdout.lock();
     let mut encoded = [0_u8; BYTES];
+    let mut key_encoded = [0_u8; BYTES];
     let mut midi_bytes = [0_u8; LIVE_MIDI_PACKET_BYTES];
     let mut param_events = Vec::with_capacity(daw_engine::plugin_params::LIVE_PARAM_CAPACITY);
     let mut touched = Vec::new();
     let mut gestures = Vec::new();
     let mut reply = Vec::with_capacity(BYTES + 64);
+    macro_rules! effect_inputs {
+        ($ports:expr) => {
+            if sidechain_inputs {
+                $ports.with_input_buffers([
+                    AudioPortBuffer {
+                        latency: 0,
+                        channels: AudioPortBufferType::f32_input_only(
+                            input_buf.iter_mut().map(InputChannel::variable),
+                        ),
+                    },
+                    AudioPortBuffer {
+                        latency: 0,
+                        channels: AudioPortBufferType::f32_input_only(
+                            sidechain_buf.iter_mut().map(InputChannel::variable),
+                        ),
+                    },
+                ])
+            } else {
+                $ports.with_input_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_input_only(
+                        input_buf.iter_mut().map(InputChannel::variable),
+                    ),
+                }])
+            }
+        };
+    }
 
     if let Some(mut shm) = shm.take() {
         let _ = daw_engine::realtime::request_realtime_for_tid(
@@ -1034,6 +1125,13 @@ fn audio_loop(
                 time_signature_denominator: u16::from(transport.time_signature_denominator),
             };
             let frames = job.input_frames();
+            let key = job.input_sidechain_frames();
+            for (ch, channel) in sidechain_buf.iter_mut().enumerate() {
+                for (i, sample) in channel.iter_mut().enumerate() {
+                    let value = if ch == 0 { key[i].left } else { key[i].right };
+                    *sample = if value.is_finite() { value } else { 0.0 };
+                }
+            }
             for (ch, channel) in input_buf.iter_mut().enumerate() {
                 for (i, sample) in channel.iter_mut().enumerate() {
                     *sample = if (if ch == 0 {
@@ -1120,12 +1218,7 @@ fn audio_loop(
                     )
                     .map_err(|e| format!("Live CLAP instrument process: {e}"))?;
             } else {
-                let ins = in_ports.with_input_buffers([AudioPortBuffer {
-                    latency: 0,
-                    channels: AudioPortBufferType::f32_input_only(
-                        input_buf.iter_mut().map(InputChannel::variable),
-                    ),
-                }]);
+                let ins = effect_inputs!(&mut in_ports);
                 let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
                     latency: 0,
                     channels: AudioPortBufferType::f32_output_only(
@@ -1284,6 +1377,25 @@ fn audio_loop(
             if !read_block(&mut input, &mut encoded, "audio")? {
                 break;
             }
+            let keyed = opcode & OPCODE_SIDECHAIN != 0;
+            if keyed && !read_block(&mut input, &mut key_encoded, "sidechain")? {
+                break;
+            }
+            for (ch, channel) in sidechain_buf.iter_mut().enumerate() {
+                for (i, sample_out) in channel.iter_mut().enumerate() {
+                    let offset = (i * CHANNELS + ch) * 4;
+                    let sample = if keyed {
+                        f32::from_le_bytes(
+                            key_encoded[offset..offset + 4]
+                                .try_into()
+                                .expect("slice has four bytes"),
+                        )
+                    } else {
+                        0.0
+                    };
+                    *sample_out = if sample.is_finite() { sample } else { 0.0 };
+                }
+            }
             for (ch, channel) in input_buf.iter_mut().enumerate() {
                 for (i, sample_out) in channel.iter_mut().enumerate() {
                     let offset = (i * CHANNELS + ch) * 4;
@@ -1364,12 +1476,7 @@ fn audio_loop(
                     )
                     .map_err(|e| format!("Live CLAP instrument process: {e}"))?;
             } else {
-                let ins = in_ports.with_input_buffers([AudioPortBuffer {
-                    latency: 0,
-                    channels: AudioPortBufferType::f32_input_only(
-                        input_buf.iter_mut().map(InputChannel::variable),
-                    ),
-                }]);
+                let ins = effect_inputs!(&mut in_ports);
                 let mut outs = out_ports.with_output_buffers([AudioPortBuffer {
                     latency: 0,
                     channels: AudioPortBufferType::f32_output_only(

@@ -707,7 +707,8 @@ mod track_print_tests {
         frozen.live_inserts.push(daw_core::ClapLiveInsert {
             uid: 4, bundle: "unused.clap".into(), class_id: "unused".into(), enabled: true,
             state: None, last_touched: None,
-        });
+                    sidechain: None,
+});
         for (target, value) in [(AutomationTarget::Volume, 0.5), (AutomationTarget::Pan, -1.0)] {
             let mut lane = AutomationLane::new(target);
             lane.set_point(MusicalTime::ZERO, value);
@@ -1048,7 +1049,8 @@ mod track_print_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        });
+                    sidechain: None,
+});
         studio.project.tracks.push(track);
         let reference = capture(&mut studio);
         assert!(reference.iter().any(|sample| sample.abs() > 0.01));

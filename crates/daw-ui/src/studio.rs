@@ -1628,6 +1628,9 @@ impl Studio {
         let mut routes = vec![(METRONOME_ID, MASTER_ID)];
         // Nodes carrying each track's effect rack: sidechain sources and targets.
         let mut key_nodes = HashMap::<u64, Vec<u32>>::new();
+        // External inserts live on a different node than built-in effects on
+        // some audio tracks; their keys need their own target list.
+        let mut plugin_key_nodes = HashMap::<u64, Vec<u32>>::new();
         // Mixed audio racks run on the shared bus. Keep separate source
         // nodes for pre-FX input taps, but route sidechain keys via the rack.
         let mut shared_effect_nodes = HashMap::<u64, Vec<u32>>::new();
@@ -1695,6 +1698,11 @@ impl Studio {
                                 runtime,
                                 true,
                             );
+                            if insert.sidechain.is_some()
+                                && let Some(slot) = plugin_key_slot(group, index)
+                            {
+                                effect.set_sidechain_slot(slot);
+                            }
                             bus.effects.add_live(effect);
                         }
                         Err(err) => {
@@ -1719,6 +1727,7 @@ impl Studio {
             }
             builder.add_node(bus);
             key_nodes.entry(group.id).or_default().push(node_id);
+            plugin_key_nodes.entry(group.id).or_default().push(node_id);
             if group.kind == TrackKind::Return {
                 return_nodes.push((group.id, node_id));
             } else {
@@ -1938,6 +1947,11 @@ impl Studio {
                                             runtime,
                                             primary,
                                         );
+                                        if insert.sidechain.is_some()
+                                            && let Some(slot) = plugin_key_slot(track, index)
+                                        {
+                                            effect.set_sidechain_slot(slot);
+                                        }
                                         spec.effects.add_live(effect);
                                     }
                                     Err(err) => {
@@ -1958,6 +1972,7 @@ impl Studio {
                                 }
                             }
                         }
+                        plugin_key_nodes.entry(track.id).or_default().push(id);
                         if let Some(chain) = &track.device_chain {
                             spec.effects.reorder_effects(&chain.effects);
                         }
@@ -2100,6 +2115,11 @@ impl Studio {
                                         runtime,
                                         true,
                                     );
+                                    if insert.sidechain.is_some()
+                                        && let Some(slot) = plugin_key_slot(track, index)
+                                    {
+                                        effect.set_sidechain_slot(slot);
+                                    }
                                     bus.effects.add_live(effect);
                                 }
                                 Err(err) => {
@@ -2125,6 +2145,7 @@ impl Studio {
                         audio_destination = node_id;
                         post_fader_bus = Some(node_id);
                         send_nodes.insert(track.id, vec![node_id]);
+                        plugin_key_nodes.entry(track.id).or_default().push(node_id);
                     }
                     // Input monitoring: always present, gated by arm. The
                     // node runs the track's own effects, fader, pan and group,
@@ -2465,7 +2486,7 @@ impl Studio {
             builder.route(from, to, gain);
         }
         key_nodes.extend(shared_effect_nodes);
-        add_sidechain_routes(&mut builder, &self.project, &key_nodes);
+        add_sidechain_routes(&mut builder, &self.project, &key_nodes, &plugin_key_nodes);
         let mut graph = builder
             .build()
             .map_err(|err| format!("Cannot compile audio graph: {err:?}"))?;

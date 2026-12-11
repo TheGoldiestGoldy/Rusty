@@ -12,6 +12,12 @@
 - MIDI learn maps a control to the automation parameter space (mixer, native effect/instrument, send) or to play, stop, record, loop, tap, metronome, scene/clip launch and track arm/mute/solo/select. Modes are absolute, relative two's complement, relative binary offset, toggle and momentary, with pickup or jump takeover. Mappings save in the project; transport mappings save in the app.
 - The generic 8-knob + 8-fader + transport template, computer-key MIDI (A-K, Z/X octave, C/V velocity) and per-track hardware MIDI out with an external-instrument return input and millisecond offset are available. Removing a route, disconnecting a port, or receiving a controller panic sends note-offs to external instruments.
 
+## 11 December 2026: External plug-in sidechains (brief 280)
+
+- Effect inserts now have a KEY selector that routes another track's post-effects signal into the plug-in's second CLAP input port or VST3 aux input bus, with the same cycle checks as native COMP keys.
+- Primary audio and key stay separate through shared memory and pipe transport and in offline export; key frames use their own tag and never enter the main input slot.
+- The current project schema stays at 9: the new insert field is optional and older projects load unchanged.
+
 ## 9 December 2026: MIDI effects (brief 170)
 
 - Add ARP, CHORD, SCALE, NOTE LEN, RANDOM, VELOCITY and PITCH from the Library's MIDI category tile, and play them in order before the instrument in the Channel for Arrangement, live MIDI, Session and WAV export.

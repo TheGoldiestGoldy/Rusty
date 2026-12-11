@@ -1160,8 +1160,9 @@ mod export_tests {
             enabled: true,
             state: None,
             last_touched: None,
+            sidechain: None,
         }
-    }
+}
 
     #[test]
     fn plugin_export_sums_serial_and_nested_group_latency_and_tails() {
@@ -1283,7 +1284,8 @@ mod export_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        }];
+                    sidechain: None,
+}];
 
         let compiled = studio.compiled_plugin_export_graph().unwrap();
         assert!(
@@ -1401,6 +1403,173 @@ mod export_tests {
         });
     }
 
+    #[test]
+    fn keyed_external_insert_export_matches_paced_playback_alignment() {
+        super::plugin_param_tests::with_fixture(|clap| {
+            const RATE: u32 = 48_000;
+            const FRAMES: u64 = 6_400;
+            const PULSES: [u64; 4] = [512, 2_200, 3_300, 4_700];
+            let dir = std::env::temp_dir().join(format!(
+                "rusty-plugin-sidechain-{}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("target.wav");
+            let key = dir.join("key.wav");
+            let write = |path: &std::path::Path, left: bool| {
+                let mut wav = hound::WavWriter::create(path, hound::WavSpec {
+                    channels: 2,
+                    sample_rate: RATE,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                })
+                .unwrap();
+                for frame in 0..FRAMES {
+                    let pulse = if PULSES.contains(&frame) { 0.125_f32 } else { 0.0 };
+                    wav.write_sample(if left { pulse } else { 0.0 }).unwrap();
+                    wav.write_sample(if left { 0.0 } else { 2.0 * pulse }).unwrap();
+                }
+                wav.finalize().unwrap();
+            };
+            write(&target, true);
+            write(&key, false);
+
+            let mut studio = Studio::with_sample_rate(RATE);
+            studio.view = View::Arrangement;
+            studio.project = Project::new("plug-in sidechain", Tempo::default());
+            studio.project.tracks.clear();
+            studio.add_audio(target);
+            let target_id = studio.selected_track.unwrap();
+            studio.add_audio(key);
+            let key_id = studio.selected_track.unwrap();
+            let mut insert = super::plugin_param_tests::fixture_insert(clap);
+            insert.class_id = "org.rusty.test.sidechain".into();
+            insert.sidechain = Some(daw_core::SidechainConfig::new(key_id));
+            studio
+                .project
+                .track_mut(target_id)
+                .unwrap()
+                .live_inserts
+                .push(insert);
+            // The key track is a ghost: heard nowhere, but still drives the
+            // plug-in's second input from its post-effects signal.
+            studio.project.track_mut(key_id).unwrap().muted = true;
+
+            let schedule = studio.compiled_arrangement_schedule();
+            let compiled = studio.compiled_plugin_export_graph().unwrap();
+            let output = dir.join("export.wav");
+            render_mix_to_wav_compensated(
+                compiled.graph,
+                &schedule,
+                FRAMES,
+                compiled.latency_frames,
+                &output,
+                RATE,
+                compiled.runtimes,
+            )
+            .unwrap();
+            let exported: Vec<f32> = hound::WavReader::open(&output)
+                .unwrap()
+                .into_samples::<f32>()
+                .map(Result::unwrap)
+                .collect();
+            let impulses = |samples: &[f32]| {
+                samples
+                    .chunks_exact(2)
+                    .enumerate()
+                    .filter(|(_, s)| s[0].abs() > 0.001 || s[1].abs() > 0.001)
+                    .map(|(i, s)| (i as u64, s[0], s[1]))
+                    .collect::<Vec<_>>()
+            };
+            let export = impulses(&exported);
+            assert_eq!(
+                export.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(),
+                PULSES,
+                "export pulses must stay on their source frames"
+            );
+            for (_, left, right) in export {
+                assert!((left - 0.125).abs() < 1e-5, "export main {left}");
+                assert!((right - 0.5).abs() < 1e-5, "export key {right}");
+            }
+
+            let mut graph = studio.compiled_graph_with_live(true).unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller
+                .immediate(EngineCommand::SetGain {
+                    node: METRONOME_ID,
+                    gain: 0.0,
+                })
+                .unwrap();
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut played = Vec::new();
+            let mut buffer = [0.0; 128 * 2];
+            while played.len() < (FRAMES as usize + 1024) * 2 {
+                let before = std::time::Instant::now();
+                engine.process_interleaved(&mut buffer, 2);
+                played.extend_from_slice(&buffer);
+                let period = std::time::Duration::from_secs_f64(128.0 / f64::from(RATE));
+                std::thread::sleep(period.saturating_sub(before.elapsed()));
+            }
+            let playback = impulses(&played);
+            // Shared playback's fixed bridge delay delays every pulse equally;
+            // the key travels in the same tagged block as the main signal.
+            let delay = studio
+                .live_plugin_runtimes
+                .values()
+                .next()
+                .unwrap()
+                .bridge_delay_blocks
+                * 128;
+            assert_eq!(
+                playback.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(),
+                PULSES.map(|p| p + delay as u64)
+            );
+            for (_, left, right) in playback {
+                assert!((left - 0.125).abs() < 1e-5, "playback main {left}");
+                assert!((right - 0.5).abs() < 1e-5, "playback key {right}");
+            }
+
+            // A dropped key must become silence, never a replay of the last
+            // key block through an adopted worker. Check both NONE and a
+            // persisted source whose track no longer exists.
+            let mut render_key = |source: Option<u64>| {
+                studio.project.track_mut(target_id).unwrap().live_inserts[0].sidechain =
+                    source.map(daw_core::SidechainConfig::new);
+                let compiled = studio.compiled_plugin_export_graph().unwrap();
+                let path = dir.join("key-check.wav");
+                render_mix_to_wav_compensated(
+                    compiled.graph,
+                    &schedule,
+                    FRAMES,
+                    compiled.latency_frames,
+                    &path,
+                    RATE,
+                    compiled.runtimes,
+                )
+                .unwrap();
+                let samples: Vec<f32> = hound::WavReader::open(&path)
+                    .unwrap()
+                    .into_samples::<f32>()
+                    .map(Result::unwrap)
+                    .collect();
+                impulses(&samples)
+            };
+            assert!(
+                render_key(None).iter().all(|(_, _, right)| right.abs() < 1e-5),
+                "NONE must send a silent key"
+            );
+            assert!(
+                render_key(Some(999))
+                    .iter()
+                    .all(|(_, _, right)| right.abs() < 1e-5),
+                "a missing source must send a silent key"
+            );
+            fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
     /// Export of a real LSP CLAP limiter matches a paced playback capture
     /// of the same project once playback's plug-in latency is removed.
     #[test]
@@ -1448,7 +1617,8 @@ mod export_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        }];
+                    sidechain: None,
+}];
         let schedule = studio.compiled_arrangement_schedule();
 
         let compiled = studio.compiled_plugin_export_graph().unwrap();
@@ -1551,7 +1721,8 @@ mod export_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        });
+                    sidechain: None,
+});
         track.clips.push(Clip {
             id: 2,
             start: MusicalTime::ZERO,

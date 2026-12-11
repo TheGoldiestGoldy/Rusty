@@ -330,7 +330,8 @@ mod plugin_editor_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        });
+                    sidechain: None,
+});
         studio.project.tracks.push(track);
         assert_eq!(studio.plugin_editor_title(5, 0), "Bass · Surge XT");
         assert_eq!(studio.plugin_editor_title(9, 0), "Plug-in");
@@ -351,7 +352,8 @@ mod plugin_editor_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        });
+                    sidechain: None,
+});
         studio.project.tracks.push(track);
         let before = serde_json::to_string(&studio.project).unwrap();
         studio.plugin_editors.insert((5, 101), EditorWish::default());
@@ -380,7 +382,8 @@ mod plugin_editor_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        });
+                    sidechain: None,
+});
         project.tracks.push(track);
         studio.install_project(
             PathBuf::from("first.rusty"),
@@ -415,7 +418,8 @@ mod plugin_editor_tests {
             track.live_inserts.push(ClapLiveInsert {
                 uid, bundle: PathBuf::from(format!("/no/such/{uid}.clap")),
                 class_id: format!("test.{uid}"), enabled: true, state: None, last_touched: None,
-            });
+                            sidechain: None,
+});
         }
         studio.project.tracks.push(track);
         studio.plugin_editors.insert((5, 101), EditorWish::default());

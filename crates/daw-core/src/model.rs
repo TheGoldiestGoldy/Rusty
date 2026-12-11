@@ -1293,6 +1293,12 @@ pub struct ClapLiveInsert {
     /// automation). The parameter values themselves live in `state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_touched: Option<u32>,
+    /// Optional key source for the plug-in's second audio input (CLAP) or
+    /// aux input bus (VST3). Only `source_track` is used by the host: the key
+    /// is sent unchanged on a separate input, never mixed into primary audio.
+    /// Absent in projects written before external sidechains; no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain: Option<SidechainConfig>,
 }
 
 fn default_enabled() -> bool {
@@ -2739,6 +2745,7 @@ mod live_clap_persistence_tests {
                 .unwrap(),
             ),
             last_touched: None,
+            sidechain: None,
         });
         project.tracks.push(track);
         let text = serde_json::to_string(&project).unwrap();
@@ -2779,6 +2786,7 @@ mod live_clap_persistence_tests {
             enabled: true,
             state: None,
             last_touched: None,
+            sidechain: None,
         };
         let key = insert.runtime_key(7, 0);
         let mut tweaked = insert.clone();
@@ -2820,6 +2828,7 @@ mod live_clap_persistence_tests {
                 .unwrap(),
             ),
             last_touched: None,
+            sidechain: None,
         };
         track.live_inserts.push(insert.clone());
         project.tracks.push(track);
