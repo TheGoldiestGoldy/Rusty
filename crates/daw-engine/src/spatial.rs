@@ -14,6 +14,7 @@ pub use fdn::{FdnVoice, PlateHall};
 use predelay::Predelay;
 
 pub const MAX_IR_FRAMES: usize = 192_000;
+pub const MAX_IR_SOURCE_FRAMES: u32 = 1_536_000;
 pub const MAX_PREDELAY_MS: f32 = 500.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -55,6 +56,7 @@ pub enum IrError {
     Empty,
     UnsupportedWav,
     TooLong { frames: u64 },
+    SourceTooLong { frames: u32 },
     InvalidSample,
     Decode(String),
 }
@@ -67,6 +69,10 @@ impl fmt::Display for IrError {
             Self::TooLong { frames } => write!(
                 out,
                 "impulse response needs {frames} frames at this size and sample rate. reduce size to fit {MAX_IR_FRAMES} frames"
+            ),
+            Self::SourceTooLong { frames } => write!(
+                out,
+                "wav has {frames} source frames. choose one with at most {MAX_IR_SOURCE_FRAMES} frames"
             ),
             Self::InvalidSample => write!(out, "impulse response contains a nonfinite sample"),
             Self::Decode(reason) => write!(out, "could not read impulse response. {reason}"),
@@ -133,7 +139,13 @@ fn load_wav(path: &Path, effective_rate: u32) -> Result<(Vec<StereoFrame>, bool)
     if !(1..=2).contains(&spec.channels) || !(8_000..=192_000).contains(&spec.sample_rate) {
         return Err(IrError::UnsupportedWav);
     }
-    let frames = (u64::from(wav.duration()) * u64::from(effective_rate))
+    let source_frames = wav.duration();
+    if source_frames > MAX_IR_SOURCE_FRAMES {
+        return Err(IrError::SourceTooLong {
+            frames: source_frames,
+        });
+    }
+    let frames = (u64::from(source_frames) * u64::from(effective_rate))
         .div_ceil(u64::from(spec.sample_rate));
     if frames > MAX_IR_FRAMES as u64 {
         return Err(IrError::TooLong { frames });
@@ -142,7 +154,7 @@ fn load_wav(path: &Path, effective_rate: u32) -> Result<(Vec<StereoFrame>, bool)
     let read = |sample: Result<f32, hound::Error>| {
         sample.map_err(|error| IrError::Decode(error.to_string()))
     };
-    let mut raw = Vec::with_capacity(wav.duration() as usize);
+    let mut raw = Vec::with_capacity(source_frames as usize);
     fn unpack(
         mut samples: impl Iterator<Item = Result<f32, IrError>>,
         raw: &mut Vec<StereoFrame>,
@@ -307,6 +319,7 @@ impl ConvolutionReverb {
         }
         let rate = rate.max(1);
         let max_delay = (MAX_PREDELAY_MS * rate as f32 / 1000.0).ceil() as usize + 2;
+        let defaults = ConvolutionControls::default();
         Self {
             left,
             right,
@@ -314,10 +327,14 @@ impl ConvolutionReverb {
             rate,
             delay: Predelay::new(max_delay),
             damping_state: StereoFrame::ZERO,
-            mix: AutomatedLinear::new(controls.mix.clamp(0.0, 1.0)),
-            damping: AutomatedLinear::new(controls.damping.clamp(0.0, 1.0)),
-            width: AutomatedLinear::new(controls.width.clamp(0.0, 2.0)),
-            predelay: AutomatedLinear::new(controls.predelay_ms.clamp(0.0, MAX_PREDELAY_MS)),
+            mix: AutomatedLinear::new(finite(controls.mix, defaults.mix).clamp(0.0, 1.0)),
+            damping: AutomatedLinear::new(
+                finite(controls.damping, defaults.damping).clamp(0.0, 1.0),
+            ),
+            width: AutomatedLinear::new(finite(controls.width, defaults.width).clamp(0.0, 2.0)),
+            predelay: AutomatedLinear::new(
+                finite(controls.predelay_ms, defaults.predelay_ms).clamp(0.0, MAX_PREDELAY_MS),
+            ),
         }
     }
 
@@ -519,5 +536,59 @@ mod tests {
             assert_ne!(previous, first.frames);
             previous = first.frames;
         }
+    }
+    #[test]
+    fn nonfinite_reverb_controls_cannot_poison_convolution_output() {
+        let ir = PreparedIr::load(IrSource::Factory(FactoryIr::Room), 48_000, 1.0, 1.0).unwrap();
+        let mut actual = ConvolutionReverb::new(
+            &ir,
+            48_000,
+            ConvolutionControls {
+                mix: f32::NAN,
+                damping: f32::INFINITY,
+                width: f32::NAN,
+                predelay_ms: f32::NEG_INFINITY,
+            },
+        );
+        let mut expected = ConvolutionReverb::new(&ir, 48_000, ConvolutionControls::default());
+        assert_no_alloc(|| {
+            for i in 0..1000 {
+                let x = if i == 0 {
+                    StereoFrame {
+                        left: 0.7,
+                        right: -0.5,
+                    }
+                } else {
+                    StereoFrame::ZERO
+                };
+                assert_eq!(actual.process(x), expected.process(x));
+            }
+        });
+    }
+    #[test]
+    fn wav_source_frame_budget_is_checked_before_low_rate_decode() {
+        let path =
+            std::env::temp_dir().join(format!("rusty-380-source-cap-{}.wav", std::process::id()));
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 192_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..=MAX_IR_SOURCE_FRAMES {
+            writer.write_sample(0_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        assert_eq!(
+            PreparedIr::load(IrSource::Wav(&path), 8_000, 0.5, 1.0).unwrap_err(),
+            IrError::SourceTooLong {
+                frames: MAX_IR_SOURCE_FRAMES + 1
+            },
+        );
+        fs::remove_file(path).unwrap();
     }
 }

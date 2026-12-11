@@ -11,6 +11,8 @@ use std::sync::{
 };
 
 pub const N: usize = 4096;
+pub const TUNER_MIN_HZ: f32 = 50.0;
+pub const TUNER_MAX_HZ: f32 = 2_000.0;
 const BINS: usize = N / 2 + 1;
 struct Yin {
     factor: usize,
@@ -23,7 +25,7 @@ impl Yin {
     fn new(rate: u32) -> Self {
         let factor = (rate / 12_000).clamp(1, 16) as usize;
         let analysis_rate = rate as f32 / factor as f32;
-        let max_lag = (analysis_rate / 50.0).ceil() as usize;
+        let max_lag = ((analysis_rate / 40.0).ceil() as usize).min(N / factor - 16);
         Self {
             factor,
             rate: rate as f32,
@@ -35,7 +37,7 @@ impl Yin {
     fn frequency(&mut self, input: &[f32]) -> Option<f32> {
         let mean = input.iter().sum::<f32>() / input.len() as f32;
         let power = input.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / input.len() as f32;
-        if !power.is_finite() || power < 1e-8 {
+        if !power.is_finite() || power < 1e-8 || self.has_high_fundamental(input) {
             return None;
         }
         for (sample, chunk) in self.coarse.iter_mut().zip(input.chunks_exact(self.factor)) {
@@ -57,7 +59,7 @@ impl Yin {
                 1.0
             };
         }
-        let min_lag = ((self.rate / self.factor as f32 / 2000.0).floor() as usize).max(3);
+        let min_lag = 2;
         let mut peak = (min_lag..max_lag).find(|&lag| self.cmnd[lag] < 0.10)?;
         while peak + 1 < max_lag && self.cmnd[peak + 1] < self.cmnd[peak] {
             peak += 1;
@@ -86,7 +88,48 @@ impl Yin {
             } else {
                 0.0
             };
-        Some((f64::from(self.rate) / refined) as f32)
+        let hz = (f64::from(self.rate) / refined) as f32;
+        (TUNER_MIN_HZ..=TUNER_MAX_HZ).contains(&hz).then_some(hz)
+    }
+
+    /// Reject a strong first periodic match above the tuner band before
+    /// downsampling can alias it or a later multiple can pass as an octave.
+    fn has_high_fundamental(&self, input: &[f32]) -> bool {
+        let last = (self.rate / TUNER_MAX_HZ).ceil() as usize + 2;
+        let window = 384;
+        let mut total = 0.0_f64;
+        let mut previous_difference = 0.0;
+        let mut previous_ratio = 1.0;
+        let mut previous_previous_difference = 0.0;
+        for lag in 1..=last {
+            let square_difference = input[..window]
+                .iter()
+                .zip(&input[lag..lag + window])
+                .map(|(x, y)| f64::from(x - y).powi(2))
+                .sum::<f64>();
+            if lag > 2
+                && previous_ratio < 0.16
+                && previous_difference < previous_previous_difference
+                && previous_difference <= square_difference
+            {
+                let curvature = 2.0
+                    * (previous_previous_difference - 2.0 * previous_difference
+                        + square_difference);
+                let peak = (lag - 1) as f64
+                    + ((previous_previous_difference - square_difference) / curvature)
+                        .clamp(-0.5, 0.5);
+                return f64::from(self.rate) / peak > f64::from(TUNER_MAX_HZ);
+            }
+            total += square_difference;
+            previous_ratio = if total > 0.0 {
+                square_difference * lag as f64 / total
+            } else {
+                1.0
+            };
+            previous_previous_difference = previous_difference;
+            previous_difference = square_difference;
+        }
+        false
     }
 }
 
@@ -218,7 +261,8 @@ pub struct AnalysisReader {
     write: usize,
     last: Option<u32>,
     rate: u32,
-    has_update: bool,
+    spectrum_dirty: bool,
+    pitch_dirty: bool,
     spectrum: Option<Spectrum>,
     tuner: Option<Tune>,
 }
@@ -240,7 +284,8 @@ pub fn analysis_tap(sample_rate: u32) -> (AnalysisTap, AnalysisReader) {
             write: 0,
             last: None,
             rate: sample_rate.clamp(8_000, 192_000),
-            has_update: false,
+            spectrum_dirty: false,
+            pitch_dirty: false,
             spectrum: None,
             tuner: None,
         },
@@ -257,7 +302,8 @@ impl AnalysisReader {
             }
             self.last = None;
             self.filled = 0;
-            self.has_update = false;
+            self.spectrum_dirty = false;
+            self.pitch_dirty = false;
             if let Some(spectrum) = &mut self.spectrum {
                 spectrum.initialized = false;
                 spectrum.peaks.fill(-120.0);
@@ -297,7 +343,8 @@ impl AnalysisReader {
             self.samples[self.write] = capture.sample;
             self.write = (self.write + 1) % N;
             self.filled = (self.filled + 1).min(N);
-            self.has_update = true;
+            self.spectrum_dirty = true;
+            self.pitch_dirty = true;
         }
     }
 
@@ -312,7 +359,7 @@ impl AnalysisReader {
             return None;
         }
         let state = self.spectrum.get_or_insert_with(Spectrum::new);
-        if self.has_update || !state.initialized {
+        if self.spectrum_dirty || !state.initialized {
             state.update(
                 &self.samples,
                 self.write,
@@ -321,7 +368,7 @@ impl AnalysisReader {
                 average,
                 peak_hold,
             );
-            self.has_update = false;
+            self.spectrum_dirty = false;
         }
         Some((&state.display, &state.peaks))
     }
@@ -336,7 +383,7 @@ impl AnalysisReader {
             work: vec![0.0; N],
             last: None,
         });
-        if self.has_update {
+        if self.pitch_dirty {
             let (left, right) =
                 self.samples
                     .iter()
@@ -365,7 +412,7 @@ impl AnalysisReader {
                     cents: (semitones - note as f32) * 100.0,
                 }
             });
-            self.has_update = false;
+            self.pitch_dirty = false;
         }
         state.last
     }
@@ -410,6 +457,60 @@ mod tests {
             let pitch = tuner.pitch().unwrap();
             assert_eq!(pitch.note, 69);
             assert!(pitch.cents.abs() <= 1.0);
+        }
+    }
+    #[test]
+    fn interleaved_spectrum_and_pitch_readers_each_observe_fresh_capture() {
+        let (mut tap, mut reader) = analysis_tap(48_000);
+        reader.set_active(true);
+        let write = |tap: &mut AnalysisTap, hz: f32| {
+            for frame in 0..N {
+                let v = (frame as f32 * TAU * hz / 48_000.0).sin();
+                tap.capture(StereoFrame { left: v, right: -v });
+            }
+        };
+        let bin = |power: &[f32]| {
+            power
+                .iter()
+                .enumerate()
+                .skip(1)
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        write(&mut tap, 440.0);
+        assert_eq!(bin(reader.spectrum(0.0, 0.0, false).unwrap().0), 38);
+        assert_eq!(reader.pitch().unwrap().note, 69);
+        write(&mut tap, 880.0);
+        assert_eq!(reader.pitch().unwrap().note, 81);
+        assert_eq!(bin(reader.spectrum(0.0, 0.0, false).unwrap().0), 75);
+    }
+    #[test]
+    fn tuner_tracks_guitar_and_harmonic_rich_notes_and_rejects_out_of_range_tones() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let mut tuner = Yin::new(rate);
+            let mut input = [0.0; N];
+            let mut fixture = |frequency: f32, overtone: f32| {
+                for (i, sample) in input.iter_mut().enumerate() {
+                    let phase = 0.47_f32 + i as f32 * TAU * frequency / rate as f32;
+                    *sample = 0.25 * phase.sin() + overtone * (phase * 2.0 + 0.85).sin();
+                }
+                tuner.frequency(&input)
+            };
+            for (note, hz, overtone) in [
+                ("E2", 82.40689, 0.0),
+                ("A4", 440.0, 0.0),
+                ("C3", 130.81278, 0.32),
+            ] {
+                let actual = fixture(hz, overtone).unwrap_or_else(|| panic!("{note} at {rate} Hz"));
+                assert!(
+                    (1200.0 * (actual / hz).log2()).abs() <= 1.0,
+                    "{note} at {rate}: {actual}"
+                );
+            }
+            assert_eq!(fixture(48.0, 0.0), None, "low tone at {rate} Hz");
+            assert_eq!(fixture(2200.0, 0.0), None, "high tone at {rate} Hz");
+            assert_eq!(fixture(3000.0, 0.0), None, "very high tone at {rate} Hz");
         }
     }
 }
