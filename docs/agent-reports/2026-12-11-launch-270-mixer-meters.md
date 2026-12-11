@@ -63,3 +63,14 @@ P1 — Optional: show master LUFS/true peak in the top bar as well as the mixer 
 ## 7. Next-agent handoff
 
 Read the live brief handoff and this report. Rebase/merge current `origin/main` before any review if it moved. Review `effects.rs` (`Utility`), `graph.rs` (RMS/energy and clip latch), `engine.rs` (`LiveLoudness`/`TruePeak` publication and `ResetClipMeters`), `loudness.rs`, and the model/params additions. The first concrete checks are the exact-head workspace suite, strict Clippy, release `rt_no_alloc`, and the reference-signal tests listed above. Do not merge without the owner format decision and independent review.
+
+## 8. Design check
+
+The `rusty-design` skill was loaded after implementation. The touched surface is a dense editor (mixer) plus status meters, so the grammar and palette rules apply, not the four-control device-face cap.
+
+- Existing Ember/Grid tokens and painters only: no new colour, gradient, shadow, texture or widget style. Track colour reuses the five existing timeline tokens as content; chrome does not borrow them.
+- The peak/RMS bars reuse the existing segment ladder and peak-hold; `EG_REC` is used only for the clip alert, and every lit segment is driven by engine telemetry (node peak/RMS/clip, master LUFS/true peak).
+- Labels stay in the mixer's existing uppercase hardware-key grammar instead of half-converting one screen to lowercase. The inserts summary and section toggle are plain controls, with hover help.
+- No new motion or idle loop was added. Meters keep the existing decay/peak-hold behaviour and repaint only while they are active.
+- The rubric and five-second test are **not claimed**: no screenshot of the running app and no visual owner pass were produced. A visual retest remains an owner step.
+
