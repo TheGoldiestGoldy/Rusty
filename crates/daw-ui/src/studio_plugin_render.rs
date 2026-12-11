@@ -97,6 +97,8 @@ impl Studio {
             .duration_since(std::time::UNIX_EPOCH).map_or(0, |v| v.as_millis());
         let out = output_dir.join(format!("Plugin-{now}-{}.wav", clip.id));
         let request = cache_dir.join(format!("render-{now}-{}.json", clip.id));
+        let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
+            .map_or(120.0, |t| t.bpm());
         let (kind, input, prepared_audio) = match &clip.kind {
             ClipKind::Audio(audio) => {
                 let Some(cached) = self.media.get(&audio.source) else {
@@ -127,8 +129,6 @@ impl Studio {
                     Some(prepared))
             }
             ClipKind::Midi(midi) => {
-                let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
-                    .map_or(120.0, |t| t.bpm());
                 let to_frame = |ticks: i64| {
                     (ticks as f64 / PPQ as f64 * 60.0 / bpm
                         * 48_000.0).round().max(0.0) as u64
@@ -191,6 +191,8 @@ impl Studio {
                         .arg(&input).arg(&out);
                     if (is_clap || is_lv2)
                         && let Some(id)=selected_clap_class.as_deref() {command.arg(id);}
+                    // Tempo-synced effects must see the project tempo, as in playback.
+                    if is_lv2 && kind == "render-lv2-effect" {command.arg(bpm.to_string());}
                     let result=command.output();
                     match result {
                         Ok(output) if output.status.success() && out.is_file() => Ok(out.clone()),

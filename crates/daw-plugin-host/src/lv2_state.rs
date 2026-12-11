@@ -72,11 +72,63 @@ pub struct StateDir {
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
+const DIR_PREFIX: &str = "rusty-lv2-state-";
+
+/// The owning pid of a folder named exactly `rusty-lv2-state-<pid>-<n>`.
+fn owner_pid(name: &str) -> Option<i32> {
+    let rest = name.strip_prefix(DIR_PREFIX)?;
+    let (pid, counter) = rest.split_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if !digits(pid) || !digits(counter) {
+        return None;
+    }
+    pid.parse().ok().filter(|pid| *pid > 0)
+}
+
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let result = unsafe { libc::kill(pid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 impl StateDir {
+    /// Remove state folders left by workers that were killed (a render under
+    /// `timeout`, a crash): only real directories named exactly
+    /// `rusty-lv2-state-<pid>-<n>` whose pid is no longer running. Links are
+    /// never followed and other workers' folders are never touched. Returns
+    /// how many folders were removed.
+    pub fn sweep_stale_in(root: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(owner_pid) else {
+                continue;
+            };
+            // DirEntry::file_type does not follow links.
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || process_alive(pid) {
+                continue;
+            }
+            if std::fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn sweep_stale() -> usize {
+        Self::sweep_stale_in(&std::env::temp_dir())
+    }
+
     pub fn create() -> Result<Self, String> {
         use std::os::unix::fs::DirBuilderExt;
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| {
+            Self::sweep_stale();
+        });
         let path = std::env::temp_dir().join(format!(
-            "rusty-lv2-state-{}-{}",
+            "{DIR_PREFIX}{}-{}",
             std::process::id(),
             NEXT_DIR.fetch_add(1, Ordering::Relaxed)
         ));
@@ -583,6 +635,41 @@ mod tests {
         for bad in ["", "/etc/passwd", "../x", "a/../../x", "a\0b"] {
             assert!(safe_relative(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn stale_state_folders_are_swept_but_live_and_foreign_ones_are_not() {
+        let root = std::env::temp_dir().join(format!("rusty-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // A pid that has exited.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let live = std::process::id();
+        let stale = root.join(format!("rusty-lv2-state-{dead}-0"));
+        let alive = root.join(format!("rusty-lv2-state-{live}-9"));
+        let foreign = root.join("other-folder");
+        let near_miss = root.join(format!("rusty-lv2-state-{dead}-x"));
+        let no_pid = root.join("rusty-lv2-state-abc-1");
+        for dir in [&stale, &alive, &foreign, &near_miss, &no_pid] {
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("sub/file"), b"x").unwrap();
+        }
+        // A link with a stale name must not be followed or removed through.
+        let target = root.join("link-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep"), b"keep").unwrap();
+        let link = root.join(format!("rusty-lv2-state-{dead}-7"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_eq!(StateDir::sweep_stale_in(&root), 1);
+        assert!(!stale.exists(), "dead worker's folder was not swept");
+        for kept in [&alive, &foreign, &near_miss, &no_pid] {
+            assert!(kept.join("sub/file").exists(), "{kept:?} was removed");
+        }
+        assert!(target.join("keep").exists(), "link target was followed");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

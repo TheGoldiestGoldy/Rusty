@@ -86,7 +86,13 @@ impl Sink {
     }
 }
 
-pub fn render_effect(bundle: &Path, input: &Path, out: &Path, uri: &str) -> Result<(), String> {
+pub fn render_effect(
+    bundle: &Path,
+    input: &Path,
+    out: &Path,
+    uri: &str,
+    bpm: f64,
+) -> Result<(), String> {
     let source = daw_engine::decode_to_source(input, RATE, 0)
         .map_err(|e| format!("Decode LV2 input: {e}"))?;
     let daw_engine::Source::Samples { frames, .. } = source else {
@@ -108,9 +114,9 @@ pub fn render_effect(bundle: &Path, input: &Path, out: &Path, uri: &str) -> Resu
             left[index] = frame.map_or(0.0, |f| f.left);
             right[index] = frame.map_or(0.0, |f| f.right);
         }
-        let (out_l, out_r) =
-            rig.0
-                .process(&left, &right, transport(cursor as u64, 120.0), &[], &[]);
+        let (out_l, out_r) = rig
+            .0
+            .process(&left, &right, transport(cursor as u64, bpm), &[], &[]);
         let n = LV2_BLOCK.min(total - cursor);
         sink.write(&out_l[..n], &out_r[..n])?;
         cursor += n;

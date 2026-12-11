@@ -30,6 +30,7 @@ const UNSUPPORTED_URI: &str = "urn:rusty:test:lv2:unsupported";
 const CRASH_URI: &str = "urn:rusty:test:lv2:crash";
 const LOG_URI: &str = "urn:rusty:test:lv2:log";
 const WORKER_URI: &str = "urn:rusty:test:lv2:worker";
+const TEMPO_URI: &str = "urn:rusty:test:lv2:tempo";
 const FILESTATE_URI: &str = "urn:rusty:test:lv2:filestate";
 
 struct Bundle {
@@ -159,6 +160,12 @@ fn bundle() -> &'static Bundle {
         compile(
             &source.join("stereo.c"),
             &lv2.join("rusty-test.lv2").join("rusty-stereo.so"),
+            &lv2_cflags,
+        )
+        .unwrap();
+        compile(
+            &source.join("tempo.c"),
+            &lv2.join("rusty-test.lv2").join("rusty-tempo.so"),
             &lv2_cflags,
         )
         .unwrap();
@@ -944,4 +951,60 @@ fn knob_positions_of_a_stateless_plugin_survive_a_cold_reopen() {
         "knob did not return: {}",
         reply.left[0]
     );
+}
+
+fn write_ramp(path: &Path) {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    for _ in 0..2_000 {
+        writer.write_sample(0.5_f32).unwrap();
+        writer.write_sample(0.5_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
+#[test]
+fn offline_effect_render_uses_the_project_tempo() {
+    let dir = bundle().root.join("render-tempo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    write_ramp(&input);
+    let head = |bpm: Option<&str>| {
+        let out = dir.join(format!("out-{}.wav", bpm.unwrap_or("default")));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
+        command
+            .arg("render-lv2-effect")
+            .arg(&bundle().path)
+            .arg(&input)
+            .arg(&out)
+            .arg(TEMPO_URI);
+        if let Some(bpm) = bpm {
+            command.arg(bpm);
+        }
+        let result = command.env("LV2_PATH", lv2_path()).output().unwrap();
+        assert!(result.status.success(), "render with {bpm:?} failed");
+        read_wav(&out)[1_000]
+    };
+    // Output is 0.5 * bpm / 100: the worker must apply the passed tempo.
+    assert!((head(Some("60")) - 0.3).abs() < 1e-5);
+    assert!((head(Some("200")) - 1.0).abs() < 1e-5);
+    // No tempo argument keeps the old 120 BPM behaviour.
+    assert!((head(None) - 0.6).abs() < 1e-5);
+    // An out-of-range tempo is refused.
+    let refused = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"))
+        .arg("render-lv2-effect")
+        .arg(&bundle().path)
+        .arg(&input)
+        .arg(dir.join("bad.wav"))
+        .arg(TEMPO_URI)
+        .arg("5")
+        .env("LV2_PATH", lv2_path())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
 }

@@ -361,11 +361,23 @@ fn main() -> ExitCode {
             clap_render::render_effect(
                 Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
                 args.get(5).and_then(|id| id.to_str())),
-        Some("render-lv2-effect") if args.len() == 6 => match args[5].to_str() {
-            Some(uri) => lv2_render::render_effect(
-                Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), uri),
-            None => Err("LV2 URI is not UTF-8".to_string()),
-        },
+        Some("render-lv2-effect") if args.len() == 6 || args.len() == 7 => {
+            // The optional seventh argument is the project tempo (default 120).
+            let bpm = match args.get(6) {
+                None => Ok(120.0),
+                Some(raw) => raw
+                    .to_str()
+                    .and_then(|text| text.parse::<f64>().ok())
+                    .filter(|bpm| (20.0..=300.0).contains(bpm))
+                    .ok_or_else(|| "Invalid LV2 render tempo".to_string()),
+            };
+            match (args[5].to_str(), bpm) {
+                (Some(uri), Ok(bpm)) => lv2_render::render_effect(
+                    Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), uri, bpm),
+                (_, Err(error)) => Err(error),
+                (None, _) => Err("LV2 URI is not UTF-8".to_string()),
+            }
+        }
         Some("render-lv2-midi") if args.len() == 6 => match args[5].to_str() {
             Some(uri) => lv2_render::render_midi(
                 Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), uri),
@@ -380,7 +392,7 @@ fn main() -> ExitCode {
         Some("render-vst2-midi") if args.len() == 5 => vst2::render_midi(
             Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
         _ => Err(
-            "Usage: daw-plugin-host stream-clap-effect BUNDLE CLASS RATE | stream-clap-instrument BUNDLE CLASS RATE | stream-clap-shm-effect BUNDLE CLASS RATE | stream-clap-shm-instrument BUNDLE CLASS RATE | stream-vst3-effect BUNDLE RATE | stream-vst3-instrument BUNDLE RATE | save-state-clap BUNDLE CLASS RATE STATE | save-state-clap-instrument BUNDLE CLASS RATE STATE-IN STATE-OUT | save-state-vst3 BUNDLE RATE STATE | save-state-vst3-instrument BUNDLE RATE STATE-IN STATE-OUT | render-lv2-effect BUNDLE.lv2 AUDIO.wav OUT.wav URI | render-lv2-midi BUNDLE.lv2 EVENTS.json OUT.wav URI | render-midi PLUGIN.vst3 EVENTS.json OUT.wav | render-effect PLUGIN.vst3 AUDIO.wav OUT.wav"
+            "Usage: daw-plugin-host stream-clap-effect BUNDLE CLASS RATE | stream-clap-instrument BUNDLE CLASS RATE | stream-clap-shm-effect BUNDLE CLASS RATE | stream-clap-shm-instrument BUNDLE CLASS RATE | stream-vst3-effect BUNDLE RATE | stream-vst3-instrument BUNDLE RATE | save-state-clap BUNDLE CLASS RATE STATE | save-state-clap-instrument BUNDLE CLASS RATE STATE-IN STATE-OUT | save-state-vst3 BUNDLE RATE STATE | save-state-vst3-instrument BUNDLE RATE STATE-IN STATE-OUT | render-lv2-effect BUNDLE.lv2 AUDIO.wav OUT.wav URI [BPM] | render-lv2-midi BUNDLE.lv2 EVENTS.json OUT.wav URI | render-midi PLUGIN.vst3 EVENTS.json OUT.wav | render-effect PLUGIN.vst3 AUDIO.wav OUT.wav"
                 .into(),
         ),
     };

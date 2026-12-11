@@ -1,6 +1,6 @@
 # Rustie Agent Report: 2026-12-11 / Launch 300 LV2 state, editors and export
 
-> **Status:** Partial. State and export are IMPLEMENTED and locally TESTED; LV2 plug-in windows are not hosted (generic parameter card only). Nothing is committed, reviewed, merged or installed.
+> **Status:** Partial. State and export are IMPLEMENTED and locally TESTED; LV2 plug-in windows are not hosted (generic parameter card only). Committed as `a09f16d` on `launch/300-lv2-state` (PR #124); not yet REVIEWED, MERGED or INSTALLED.
 > **Workspace:** `/home/johnny/Projects/Rustie-wt/300-lv2-state`, branch `launch/300-lv2-state`, base `fb5c3b9516d7e3cb74f996d2f6c4c59207766a2d`.
 > **Agent and date:** Claude Code (Sonnet 5.5), 2026-12-11.
 
@@ -54,8 +54,14 @@ Logs: `/home/johnny/.cache/rusty-build/brief300-logs/`. Storage 25.35 GB before,
 
 ## 6. Git and files
 
-Branch `launch/300-lv2-state` at `fb5c3b9`, **nothing committed or pushed**. Changed: `lv2_host.rs`, `lv2_sys.rs`, `main.rs`, `lv2_fixture.rs`, fixture ttl, `studio_live_plugins.rs`, `studio_plugin_editors.rs`, `studio_plugin_render.rs`, `FEATURE_MATRIX.md`. New: `lv2_state.rs`, `lv2_render.rs`, `filestate.c`, `docs/LV2_HOSTING.md`, this report.
+Branch `launch/300-lv2-state`, base `fb5c3b9`, committed as `a09f16d` (PR #124). Review follow-ups below are in the working tree, uncommitted until authorised. Changed: `lv2_host.rs`, `lv2_sys.rs`, `main.rs`, `lv2_fixture.rs`, fixture ttl, `studio_live_plugins.rs`, `studio_plugin_editors.rs`, `studio_plugin_render.rs`, `FEATURE_MATRIX.md`. New: `lv2_state.rs`, `lv2_render.rs`, `filestate.c`, `docs/LV2_HOSTING.md`, this report.
 
 ## 7. Next agent
 
 Review the diff, commit as one scoped PR (suggested title "Launch 300: LV2 state, project-local paths and offline export"), and rerun the gates on the combined tree.
+
+## 8. Review follow-ups (gitar-bot, PR #124) · working tree, TESTED locally
+
+1. Clip render tempo: `render-lv2-effect` takes an optional seventh argument (project tempo, 20-300, default 120) and the Plug-in clip render passes it; test `offline_effect_render_uses_the_project_tempo` (new `tempo.c` fixture, output = input x bpm/100) written red first (the seventh argument was rejected), now passes for 60, 200 and default 120, and refuses 5.
+2. Leaked state folders: `StateDir::sweep_stale` removes only real directories named `rusty-lv2-state-<pid>-<n>` whose pid is gone, once per worker before creating a folder; test covers a dead pid (swept), a live pid, a foreign name, near-miss names and a stale-named symlink (not followed). `docs/LV2_HOSTING.md` now describes this.
+Gates: plugin-host 11 unit + 16 LV2 integration pass; `daw-ui lv2_` 2 pass; fmt, clippy `-D warnings`, `git diff --check` pass. Full workspace not re-run.

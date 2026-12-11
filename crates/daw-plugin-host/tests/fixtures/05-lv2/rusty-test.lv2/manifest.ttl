@@ -21,3 +21,8 @@
     a lv2:Plugin ;
     lv2:binary <rusty-filestate.so> ;
     rdfs:seeAlso <fixture.ttl> .
+
+<urn:rusty:test:lv2:tempo>
+    a lv2:Plugin ;
+    lv2:binary <rusty-tempo.so> ;
+    rdfs:seeAlso <fixture.ttl> .
