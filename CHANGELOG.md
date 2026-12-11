@@ -7,6 +7,12 @@
 - The master strip shows live momentary, short-term and integrated EBU R128 loudness plus 4x true peak and a latched clip. Integrated loudness resets on Play from stop. The realtime analysers are preallocated and allocation-free.
 - Track colour (five Ember/Grid palette entries) is saved per track and used by clips, the mixer strip, the Arrangement lane and the Session column. Exclusive/additive solo and solo-safe returns keep their existing rules, now covered for nested groups.
 
+## 11 December 2026: Project media collection and relink (brief 220)
+
+- Save As now uses a `<Name>/<Name>.rusty` project folder with a `media/` directory and offers “Copy media into project”. Collect All and Save copies external audio, frozen renders and sampler/drum-rack/SFZ files, deduplicates identical content by full xxh3-128, verifies every byte and keeps the original files untouched.
+- `manifest.json` records each asset's project-relative path, byte size, quick xxh3 and full xxh3-128. References inside the project save as relative paths; parent-directory and symlink escapes are rejected.
+- Opening a project with missing media lists the files in MISSING MEDIA. Search folder finds candidates by size and both checksums, Locate verifies one file, and Skip keeps the reference. Skipped clips show MISSING and play silence; the project still opens, edits, saves and relinks after a checksum match.
+
 ## 2026-12-10 — launch 290: LV2 audio, MIDI and parameters
 
 - The supervised `daw-plugin-host` now discovers LV2 bundles with Lilv and hosts their audio effects and MIDI instruments behind the existing isolated bridge. Atom MIDI, `time:Position` transport, URID/options/worker/log, control-port parameters and POD state are carried over the same block protocol as CLAP/VST3.
