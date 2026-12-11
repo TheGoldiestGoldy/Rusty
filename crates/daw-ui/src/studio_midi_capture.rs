@@ -402,6 +402,7 @@ mod midi_capture_tests {
                 duration: MusicalTime::from_ticks(PPQ),
                 kind: ClipKind::Midi(MidiClip::new(Vec::new())),
                 scale_override: None,
+                take_id: None,
                 groove: None,
                 color: None,
             },

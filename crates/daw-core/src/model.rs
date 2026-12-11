@@ -841,6 +841,27 @@ pub struct Track {
     /// `None` is a normal live track; old projects load as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<FrozenRender>,
+    /// Loop-recorded passes on an Audio track, oldest first (schema 10).
+    /// The main lane plays the comp: ordinary clips whose `take_id` names
+    /// the pass they were cut from. Old projects have no take lanes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub take_lanes: Vec<TakeLane>,
+    /// Arrangement hides the take lanes under the track when set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub take_lanes_collapsed: bool,
+}
+
+/// One recorded loop pass. Its source file is never overwritten or reused
+/// by another pass; comping and flattening only read it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TakeLane {
+    /// Stable take identity, never reused within the project.
+    pub id: u64,
+    /// The pass as an ordinary audio clip over its project range.
+    pub take: Clip,
+    /// The pass was cut short by Stop or an input failure.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial: bool,
 }
 
 /// A frozen track's rendered device chain. The file holds the track's
@@ -1527,6 +1548,12 @@ impl Track {
     pub fn all_clips_mut(&mut self) -> impl Iterator<Item = &mut Clip> {
         self.clips.iter_mut().chain(self.session_slots.values_mut())
     }
+    /// Take identities and their clip IDs, which share the project ID space.
+    pub fn take_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.take_lanes
+            .iter()
+            .flat_map(|lane| [lane.id, lane.take.id])
+    }
     pub fn playback_clips(&self, session: bool) -> impl Iterator<Item = &Clip> {
         self.clips
             .iter()
@@ -1562,6 +1589,8 @@ impl Track {
             pitch_bend_range: default_bend_range(),
             sends: Vec::new(),
             frozen: None,
+            take_lanes: Vec::new(),
+            take_lanes_collapsed: false,
         }
     }
 }
@@ -1905,6 +1934,10 @@ pub struct Clip {
     /// Per-clip colour override. `None` follows the track colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<TimelineColor>,
+    /// The take lane this comp segment was cut from (schema 10). `None` for
+    /// every other clip, including a flattened comp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2644,6 +2677,7 @@ mod controller_persistence_tests {
             duration: MusicalTime::from_ticks(3840),
             kind: ClipKind::Midi(midi),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });

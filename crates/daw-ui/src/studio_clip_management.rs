@@ -754,6 +754,17 @@ impl Studio {
                 self.error = Some("The selection needs all of its original tracks to paste".into());
                 return;
             }
+            // A comp segment's take belongs to its track. Pasting onto a
+            // track without that lane would leave a dangling reference, so
+            // the copy becomes an ordinary audio clip.
+            if clip.take_id.is_some_and(|id| {
+                !self.project.tracks.iter().any(|track| {
+                    track.id == *track_id
+                        && track.take_lanes.iter().any(|lane| lane.id == id)
+                })
+            }) {
+                clip.take_id = None;
+            }
             let Some(start) = clip.start.ticks().checked_add(delta).filter(|start| {
                 *start >= 0 && start.checked_add(clip.duration.ticks()).is_some()
             }) else {
@@ -1047,6 +1058,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(end.saturating_sub(start).max(1)),
             kind: ClipKind::Midi(merged),
             scale_override: first.scale_override,
+            take_id: None,
             groove: first.groove,
             color,
         });
@@ -1295,6 +1307,7 @@ mod clip_edit_tests {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
@@ -1457,6 +1470,7 @@ mod clip_edit_tests {
                     crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                 }),
                 scale_override: None,
+                take_id: None,
                 groove: None,
                 color: None,
             });
@@ -1668,7 +1682,7 @@ mod clip_edit_tests {
         ];
         track.clips.push(Clip {
             id: 2, start: MusicalTime::from_ticks(8 * PPQ), duration: MusicalTime::from_ticks(4 * PPQ),
-            kind: ClipKind::Midi(midi), scale_override: None, groove: None,
+            kind: ClipKind::Midi(midi), scale_override: None, take_id: None, groove: None,
             color: None,
         });
         project.tracks.push(track);

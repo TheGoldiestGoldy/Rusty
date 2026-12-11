@@ -116,6 +116,7 @@ mod studio_stress_tests {
                     duration: bar(1),
                     kind,
                     scale_override: None,
+                    take_id: None,
                     groove: None,
                     color: None,
                 });

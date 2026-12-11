@@ -150,7 +150,7 @@ mod physical_channel_tests {
         let take = root.join(format!("{backend}-channel-5.wav"));
         if take.exists() { fs::remove_file(&take).unwrap(); }
         input.wait_ready().unwrap();
-        let parts = input.prepare_take(&take, VIRTUAL_RATE, InputChannelMap::Mono(4)).unwrap();
+        let parts = input.prepare_take(&take, VIRTUAL_RATE, InputChannelMap::Mono(4), None).unwrap();
         let _ = arm_capture(&parts.clock);
         let deadline = Instant::now() + Duration::from_secs(3);
         while parts.clock.accepted_frames.load(Ordering::Acquire) < 2048 {
