@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::meter;
+use crate::time::{MusicalTime, PPQ, Tempo, TimeSignature};
 use crate::{ClipKind, Project, TrackKind};
 
 /// Tracks per project. Each Arrangement track is one engine node (plus one
@@ -21,12 +23,373 @@ pub const MAX_SCENES: usize = 1024;
 /// bounds the files a single track can accumulate.
 pub const MAX_TAKE_LANES_PER_TRACK: usize = 256;
 
+/// Quantum of the Session launch grid: the step a launched clip waits for.
+/// Every clip may override it with its own [`LaunchQuantize`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LaunchGrid {
+    /// No wait: a launch starts on the block that carries it.
+    None,
+    ThirtySecond,
     Sixteenth,
+    Eighth,
     Quarter,
+    Half,
     #[default]
     Bar,
+    TwoBars,
+    FourBars,
+    EightBars,
+}
+
+impl LaunchGrid {
+    pub const ALL: [Self; 10] = [
+        Self::None,
+        Self::ThirtySecond,
+        Self::Sixteenth,
+        Self::Eighth,
+        Self::Quarter,
+        Self::Half,
+        Self::Bar,
+        Self::TwoBars,
+        Self::FourBars,
+        Self::EightBars,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::ThirtySecond => "1/32",
+            Self::Sixteenth => "1/16",
+            Self::Eighth => "1/8",
+            Self::Quarter => "1/4",
+            Self::Half => "1/2",
+            Self::Bar => "1 Bar",
+            Self::TwoBars => "2 Bars",
+            Self::FourBars => "4 Bars",
+            Self::EightBars => "8 Bars",
+        }
+    }
+
+    /// Launch step in ticks; `0` means "start immediately". `bar_ticks` is the
+    /// bar length at the launch position, so a bar step follows meter changes.
+    pub fn ticks(self, bar_ticks: i64) -> i64 {
+        let bar = bar_ticks.max(1);
+        match self {
+            Self::None => 0,
+            Self::ThirtySecond => (PPQ / 8).max(1),
+            Self::Sixteenth => (PPQ / 4).max(1),
+            Self::Eighth => (PPQ / 2).max(1),
+            Self::Quarter => PPQ,
+            Self::Half => 2 * PPQ,
+            Self::Bar => bar,
+            Self::TwoBars => 2 * bar,
+            Self::FourBars => 4 * bar,
+            Self::EightBars => 8 * bar,
+        }
+    }
+}
+
+/// How a clip starts and stops when it is launched.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum LaunchMode {
+    /// Starts on the launch grid and loops until stopped or replaced.
+    #[default]
+    Trigger,
+    /// Plays while the launch is held; released, it stops. The UI sends the
+    /// release as a track stop.
+    Gate,
+    /// First press starts, a second press on the playing clip stops it.
+    Toggle,
+    /// Restarts from the clip top on every [`RepeatRate`] step.
+    Repeat,
+}
+
+impl LaunchMode {
+    pub const ALL: [Self; 4] = [Self::Trigger, Self::Gate, Self::Toggle, Self::Repeat];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Trigger => "Trigger",
+            Self::Gate => "Gate",
+            Self::Toggle => "Toggle",
+            Self::Repeat => "Repeat",
+        }
+    }
+}
+
+/// Retrigger interval of a [`LaunchMode::Repeat`] clip.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum RepeatRate {
+    Sixteenth,
+    Eighth,
+    #[default]
+    Quarter,
+    Half,
+    Bar,
+}
+
+impl RepeatRate {
+    pub const ALL: [Self; 5] = [
+        Self::Sixteenth,
+        Self::Eighth,
+        Self::Quarter,
+        Self::Half,
+        Self::Bar,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sixteenth => "1/16",
+            Self::Eighth => "1/8",
+            Self::Quarter => "1/4",
+            Self::Half => "1/2",
+            Self::Bar => "1 Bar",
+        }
+    }
+
+    /// Retrigger interval in ticks. `bar_ticks` is the bar length at the launch.
+    pub fn ticks(self, bar_ticks: i64) -> i64 {
+        match self {
+            Self::Sixteenth => (PPQ / 4).max(1),
+            Self::Eighth => (PPQ / 2).max(1),
+            Self::Quarter => PPQ,
+            Self::Half => 2 * PPQ,
+            Self::Bar => bar_ticks.max(1),
+        }
+    }
+}
+
+/// Per-clip launch quantum. `Global` follows [`Session::quantization`];
+/// `None` starts the clip on the block that carries the launch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum LaunchQuantize {
+    #[default]
+    Global,
+    None,
+    ThirtySecond,
+    Sixteenth,
+    Eighth,
+    Quarter,
+    Half,
+    Bar,
+    TwoBars,
+    FourBars,
+    EightBars,
+}
+
+impl LaunchQuantize {
+    pub const ALL: [Self; 11] = [
+        Self::Global,
+        Self::None,
+        Self::ThirtySecond,
+        Self::Sixteenth,
+        Self::Eighth,
+        Self::Quarter,
+        Self::Half,
+        Self::Bar,
+        Self::TwoBars,
+        Self::FourBars,
+        Self::EightBars,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Global => "Global",
+            Self::None => "None",
+            Self::ThirtySecond => "1/32",
+            Self::Sixteenth => "1/16",
+            Self::Eighth => "1/8",
+            Self::Quarter => "1/4",
+            Self::Half => "1/2",
+            Self::Bar => "1 Bar",
+            Self::TwoBars => "2 Bars",
+            Self::FourBars => "4 Bars",
+            Self::EightBars => "8 Bars",
+        }
+    }
+
+    /// Launch step in ticks; `0` means "start immediately". `global_ticks` is
+    /// the already resolved Session grid step.
+    pub fn ticks(self, global_ticks: i64, bar_ticks: i64) -> i64 {
+        let grid = match self {
+            Self::Global => return global_ticks.max(0),
+            Self::None => None,
+            Self::ThirtySecond => Some(LaunchGrid::ThirtySecond),
+            Self::Sixteenth => Some(LaunchGrid::Sixteenth),
+            Self::Eighth => Some(LaunchGrid::Eighth),
+            Self::Quarter => Some(LaunchGrid::Quarter),
+            Self::Half => Some(LaunchGrid::Half),
+            Self::Bar => Some(LaunchGrid::Bar),
+            Self::TwoBars => Some(LaunchGrid::TwoBars),
+            Self::FourBars => Some(LaunchGrid::FourBars),
+            Self::EightBars => Some(LaunchGrid::EightBars),
+        };
+        grid.map_or(0, |grid| grid.ticks(bar_ticks))
+    }
+}
+
+/// One step of a follow action.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum FollowStep {
+    #[default]
+    Stop,
+    /// Restart the clip from its top.
+    Again,
+    Previous,
+    Next,
+    First,
+    Last,
+    /// A random clip of the track (the current one included).
+    Any,
+    /// A random clip of the track other than the current one.
+    Other,
+    /// The clip in scene `N` of the same track.
+    JumpToScene(u64),
+}
+
+impl FollowStep {
+    pub const ALL: [Self; 8] = [
+        Self::Stop,
+        Self::Again,
+        Self::Previous,
+        Self::Next,
+        Self::First,
+        Self::Last,
+        Self::Any,
+        Self::Other,
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Stop => "Stop".into(),
+            Self::Again => "Again".into(),
+            Self::Previous => "Previous".into(),
+            Self::Next => "Next".into(),
+            Self::First => "First".into(),
+            Self::Last => "Last".into(),
+            Self::Any => "Any".into(),
+            Self::Other => "Other".into(),
+            Self::JumpToScene(scene) => format!("Scene {scene}"),
+        }
+    }
+}
+
+/// When a follow action fires, counted from the launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum FollowAfter {
+    /// After `N` bars. Zero reads as one bar.
+    Bars(u16),
+    /// After one pass of the clip's own length.
+    Linked,
+}
+
+impl Default for FollowAfter {
+    fn default() -> Self {
+        Self::Bars(4)
+    }
+}
+
+impl FollowAfter {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bars(_) => "Bars",
+            Self::Linked => "Linked",
+        }
+    }
+}
+
+/// Ableton-style follow action: after the interval, take `a` with `chance`
+/// percent probability, otherwise `b`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct FollowAction {
+    #[serde(default)]
+    pub after: FollowAfter,
+    /// Chance of `a`, in percent (clamped to 0..=100 on load).
+    #[serde(default = "full_chance")]
+    pub chance: u8,
+    #[serde(default = "default_follow_a")]
+    pub a: FollowStep,
+    #[serde(default)]
+    pub b: FollowStep,
+}
+
+fn full_chance() -> u8 {
+    100
+}
+
+fn default_follow_a() -> FollowStep {
+    FollowStep::Next
+}
+
+impl Default for FollowAction {
+    fn default() -> Self {
+        Self {
+            after: FollowAfter::default(),
+            chance: full_chance(),
+            a: default_follow_a(),
+            b: FollowStep::default(),
+        }
+    }
+}
+
+impl FollowAction {
+    pub fn bars(&self) -> Option<u16> {
+        match self.after {
+            FollowAfter::Bars(bars) => Some(bars.max(1)),
+            FollowAfter::Linked => None,
+        }
+    }
+}
+
+/// Launch behaviour of one Session clip. Stored sparsely by clip id, so an
+/// Arrangement clip and a slot with the stock behaviour keep no entry.
+#[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ClipLaunch {
+    pub clip: u64,
+    #[serde(default)]
+    pub mode: LaunchMode,
+    #[serde(default)]
+    pub repeat: RepeatRate,
+    /// Start at the play position of the clip that was already playing.
+    #[serde(default)]
+    pub legato: bool,
+    #[serde(default)]
+    pub quantize: LaunchQuantize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<FollowAction>,
+}
+
+impl ClipLaunch {
+    /// True when the entry only states the stock behaviour.
+    pub fn is_stock(&self) -> bool {
+        self.mode == LaunchMode::Trigger
+            && self.repeat == RepeatRate::Quarter
+            && !self.legato
+            && self.quantize == LaunchQuantize::Global
+            && self.follow.is_none()
+    }
+}
+
+/// Scene properties applied when the scene is launched.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SceneSetting {
+    pub scene: u64,
+    /// Tempo applied at the scene's launch boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<Tempo>,
+    /// Meter applied from the bar that holds the launch boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_signature: Option<TimeSignature>,
+    /// Scene follow action (Jump to scene N, Stop, Again, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<FollowAction>,
+}
+
+impl SceneSetting {
+    /// True when the setting holds nothing worth saving.
+    pub fn is_empty(&self) -> bool {
+        self.tempo.is_none() && self.time_signature.is_none() && self.follow.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,6 +397,17 @@ pub struct Session {
     pub scenes: Vec<u64>,
     #[serde(default)]
     pub quantization: LaunchGrid,
+    /// Per-clip launch modes, quantize overrides and follow actions. Sparse by
+    /// clip id; scenes without an entry use the stock behaviour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clip_launch: Vec<ClipLaunch>,
+    /// Scene tempo/meter/follow, sparse by scene id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scene_settings: Vec<SceneSetting>,
+    /// Follow-action chance seed. Saved with the project so a recorded
+    /// performance repeats; older projects derive it from the project name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_seed: Option<u64>,
 }
 
 impl Default for Session {
@@ -41,7 +415,64 @@ impl Default for Session {
         Self {
             scenes: (1..=8).collect(),
             quantization: LaunchGrid::Bar,
+            clip_launch: Vec::new(),
+            scene_settings: Vec::new(),
+            follow_seed: None,
         }
+    }
+}
+
+impl Session {
+    pub fn launch(&self, clip: u64) -> Option<&ClipLaunch> {
+        self.clip_launch.iter().find(|launch| launch.clip == clip)
+    }
+
+    /// The clip's launch settings, created with the stock behaviour if needed.
+    pub fn launch_mut(&mut self, clip: u64) -> &mut ClipLaunch {
+        if let Some(index) = self
+            .clip_launch
+            .iter()
+            .position(|launch| launch.clip == clip)
+        {
+            return &mut self.clip_launch[index];
+        }
+        self.clip_launch.push(ClipLaunch {
+            clip,
+            ..ClipLaunch::default()
+        });
+        self.clip_launch.last_mut().expect("just pushed")
+    }
+
+    /// Drop a clip's launch entry when it holds only stock behaviour.
+    pub fn prune_launch(&mut self, clip: u64) {
+        self.clip_launch
+            .retain(|launch| launch.clip != clip || !launch.is_stock());
+    }
+
+    pub fn scene_setting(&self, scene: u64) -> Option<&SceneSetting> {
+        self.scene_settings
+            .iter()
+            .find(|setting| setting.scene == scene)
+    }
+
+    pub fn scene_setting_mut(&mut self, scene: u64) -> &mut SceneSetting {
+        if let Some(index) = self
+            .scene_settings
+            .iter()
+            .position(|setting| setting.scene == scene)
+        {
+            return &mut self.scene_settings[index];
+        }
+        self.scene_settings.push(SceneSetting {
+            scene,
+            ..SceneSetting::default()
+        });
+        self.scene_settings.last_mut().expect("just pushed")
+    }
+
+    pub fn prune_scene_setting(&mut self, scene: u64) {
+        self.scene_settings
+            .retain(|setting| setting.scene != scene || !setting.is_empty());
     }
 }
 
@@ -158,8 +589,107 @@ impl Project {
                 }
             }
         }
+        // Sparse launch settings name a Session clip or scene. A stale name is
+        // recoverable metadata, like a stale take origin: drop it instead of
+        // refusing to open the project.
+        let clip_ids: HashSet<u64> = self
+            .tracks
+            .iter()
+            .flat_map(|track| track.session_slots.values().map(|clip| clip.id))
+            .collect();
+        if let Some(session) = self.session.as_mut() {
+            let mut seen = HashSet::new();
+            session.clip_launch.retain_mut(|launch| {
+                if !clip_ids.contains(&launch.clip) || !seen.insert(launch.clip) {
+                    return false;
+                }
+                if let Some(follow) = &mut launch.follow {
+                    follow.chance = follow.chance.min(100);
+                    if let FollowAfter::Bars(bars) = follow.after {
+                        follow.after = FollowAfter::Bars(bars.clamp(1, 1024));
+                    }
+                }
+                !launch.is_stock()
+            });
+            let mut seen = HashSet::new();
+            session.scene_settings.retain_mut(|setting| {
+                if !scenes.contains(&setting.scene) || !seen.insert(setting.scene) {
+                    return false;
+                }
+                if setting.time_signature.is_some_and(|signature| {
+                    TimeSignature::new(signature.numerator, signature.denominator).is_err()
+                }) {
+                    setting.time_signature = None;
+                }
+                if let Some(follow) = &mut setting.follow {
+                    follow.chance = follow.chance.min(100);
+                }
+                !setting.is_empty()
+            });
+            if session.clip_launch.len() > MAX_SESSION_SLOTS {
+                return Err("too many Session launch settings");
+            }
+        }
         self.next_object_id().ok_or("ID space exhausted")?;
         Ok(())
+    }
+
+    /// Stable seed for follow-action chance. A project that uses follow
+    /// actions saves its seed; older projects derive one from the name, so a
+    /// reopened performance repeats the same choices.
+    pub fn follow_seed(&self) -> u64 {
+        self.session
+            .as_ref()
+            .and_then(|session| session.follow_seed)
+            .unwrap_or_else(|| {
+                crate::model::midi_fx_seed_for_name(&self.name) ^ 0x9E37_79B9_7F4A_7C15
+            })
+    }
+
+    /// Bar length in ticks at `tick`, following the project's meter changes.
+    pub fn bar_ticks_at(&self, tick: i64) -> i64 {
+        let (_, _, signature) = meter::MeterTimeline::new(self.time_signature, &self.meter_changes)
+            .bar_at_tick(tick.max(0));
+        meter::bar_ticks(signature)
+    }
+
+    /// Apply a scene's tempo and meter at `tick`, the launch boundary the
+    /// Session grid chose. The tempo lands on the tempo map at that exact
+    /// tick, so every frame before it keeps its timing; the meter applies from
+    /// the bar that holds the boundary. Returns whether either changed.
+    pub fn apply_scene_at(&mut self, scene: u64, tick: i64) -> bool {
+        let Some(setting) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.scene_setting(scene))
+            .cloned()
+        else {
+            return false;
+        };
+        let tick = tick.max(0);
+        let mut changed = false;
+        if let Some(tempo) = setting.tempo
+            && self.tempo_map.tempo_at(MusicalTime::from_ticks(tick)).ok() != Some(tempo)
+            && self
+                .tempo_map
+                .insert(MusicalTime::from_ticks(tick), tempo)
+                .is_ok()
+        {
+            changed = true;
+        }
+        if let Some(signature) = setting.time_signature {
+            let (bar, offset) =
+                meter::bar_and_offset_of_tick(&self.meter_changes, self.time_signature, tick);
+            let bar = if offset == 0 { bar } else { bar + 1 };
+            let bar = u32::try_from(bar).unwrap_or(u32::MAX);
+            if meter::meter_at(&self.meter_changes, self.time_signature, u64::from(bar))
+                != signature
+            {
+                meter::set_meter(&mut self.meter_changes, self.time_signature, bar, signature);
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -294,5 +824,233 @@ mod tests {
         p.tracks[1].session_slots.clear();
         p.tracks[0].session_slots.insert(1, Clip { id: 9, ..slot });
         assert!(p.prepare_session().is_err());
+    }
+
+    fn session_project() -> Project {
+        let mut p = Project::new("Launch", Tempo::from_bpm(120.0).unwrap());
+        let mut track = Track::new(7, "Drums", TrackKind::Midi);
+        for (scene, id) in [(1_u64, 20_u64), (2, 21), (4, 22)] {
+            track.session_slots.insert(
+                scene,
+                Clip {
+                    id,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(4 * PPQ),
+                    kind: ClipKind::Midi(MidiClip::default()),
+                    scale_override: None,
+                    take_id: None,
+                    groove: None,
+                    color: None,
+                },
+            );
+        }
+        p.tracks.push(track);
+        p.prepare_session().unwrap();
+        p
+    }
+
+    #[test]
+    fn launch_steps_follow_the_bar_and_meter() {
+        assert_eq!(LaunchGrid::None.ticks(3840), 0);
+        assert_eq!(LaunchGrid::ThirtySecond.ticks(3840), PPQ / 8);
+        assert_eq!(LaunchGrid::Sixteenth.ticks(3840), PPQ / 4);
+        assert_eq!(LaunchGrid::Eighth.ticks(3840), PPQ / 2);
+        assert_eq!(LaunchGrid::Quarter.ticks(3840), PPQ);
+        assert_eq!(LaunchGrid::Half.ticks(3840), 2 * PPQ);
+        assert_eq!(LaunchGrid::Bar.ticks(3360), 3360, "7/8 bar");
+        assert_eq!(LaunchGrid::TwoBars.ticks(3360), 2 * 3360);
+        assert_eq!(LaunchGrid::FourBars.ticks(3360), 4 * 3360);
+        assert_eq!(LaunchGrid::EightBars.ticks(3360), 8 * 3360);
+        // Global and None resolve around the Session grid step.
+        assert_eq!(LaunchQuantize::Global.ticks(960, 3840), 960);
+        assert_eq!(LaunchQuantize::Global.ticks(0, 3840), 0);
+        assert_eq!(LaunchQuantize::None.ticks(960, 3840), 0);
+        assert_eq!(LaunchQuantize::Bar.ticks(960, 3360), 3360);
+        assert_eq!(LaunchQuantize::EightBars.ticks(960, 3360), 8 * 3360);
+        assert_eq!(RepeatRate::Sixteenth.ticks(3840), PPQ / 4);
+        assert_eq!(RepeatRate::Bar.ticks(3360), 3360);
+        assert_eq!(FollowAction::default().bars(), Some(4));
+        assert_eq!(
+            FollowAction {
+                after: FollowAfter::Linked,
+                ..FollowAction::default()
+            }
+            .bars(),
+            None
+        );
+    }
+
+    #[test]
+    fn clip_launch_and_scene_settings_roundtrip_and_survive_reopen() {
+        let mut p = session_project();
+        let layout = p.session.as_mut().unwrap();
+        layout.quantization = LaunchGrid::Eighth;
+        layout.follow_seed = Some(0x1234_5678_9ABC_DEF0);
+        let launch = layout.launch_mut(21);
+        launch.mode = LaunchMode::Repeat;
+        launch.repeat = RepeatRate::Half;
+        launch.legato = true;
+        launch.quantize = LaunchQuantize::TwoBars;
+        launch.follow = Some(FollowAction {
+            after: FollowAfter::Bars(2),
+            chance: 40,
+            a: FollowStep::Next,
+            b: FollowStep::JumpToScene(4),
+        });
+        // A stock entry is not stored.
+        layout.launch_mut(20);
+        layout.prune_launch(20);
+        let scene = layout.scene_setting_mut(2);
+        scene.tempo = Tempo::from_bpm(140.0).ok();
+        scene.time_signature = TimeSignature::new(7, 8).ok();
+        scene.follow = Some(FollowAction {
+            after: FollowAfter::Bars(8),
+            chance: 100,
+            a: FollowStep::JumpToScene(1),
+            b: FollowStep::Stop,
+        });
+        let bytes = serde_json::to_vec(&p).unwrap();
+        let mut restored: Project = serde_json::from_slice(&bytes).unwrap();
+        restored.prepare_session().unwrap();
+        assert_eq!(restored, p);
+        let restored = restored.session.as_ref().unwrap();
+        assert_eq!(restored.clip_launch.len(), 1);
+        assert_eq!(restored.launch(21), p.session.as_ref().unwrap().launch(21));
+        assert_eq!(restored.follow_seed, Some(0x1234_5678_9ABC_DEF0));
+        assert_eq!(
+            restored.scene_setting(2).and_then(|scene| scene.tempo),
+            Tempo::from_bpm(140.0).ok()
+        );
+    }
+
+    #[test]
+    fn projects_without_launch_settings_load_unchanged() {
+        let p = session_project();
+        let mut old = serde_json::to_value(&p).unwrap();
+        let session = old
+            .get_mut("session")
+            .and_then(serde_json::Value::as_object_mut)
+            .unwrap();
+        for field in ["clip_launch", "scene_settings", "follow_seed"] {
+            assert!(
+                session.remove(field).is_none(),
+                "{field} is skipped when empty"
+            );
+        }
+        let mut loaded: Project = serde_json::from_value(old).unwrap();
+        loaded.prepare_session().unwrap();
+        assert_eq!(loaded, p);
+        assert_eq!(loaded.session.as_ref().unwrap().clip_launch.len(), 0);
+        assert_eq!(loaded.schema_version, crate::CURRENT_SCHEMA_VERSION);
+        // A project without a saved seed still repeats its follow choices.
+        assert_eq!(loaded.follow_seed(), p.follow_seed());
+    }
+
+    #[test]
+    fn stale_launch_settings_are_repaired_on_load() {
+        let mut p = session_project();
+        let layout = p.session.as_mut().unwrap();
+        layout.launch_mut(999).mode = LaunchMode::Toggle;
+        layout.launch_mut(21).follow = Some(FollowAction {
+            chance: 200,
+            ..FollowAction::default()
+        });
+        layout.scene_setting_mut(99).tempo = Tempo::from_bpm(90.0).ok();
+        layout.scene_setting_mut(1).time_signature = Some(TimeSignature {
+            numerator: 0,
+            denominator: 3,
+        });
+        let mut restored: Project =
+            serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        restored.prepare_session().unwrap();
+        let layout = restored.session.as_ref().unwrap();
+        assert!(layout.launch(999).is_none(), "unknown clip is dropped");
+        assert_eq!(layout.launch(21).unwrap().follow.unwrap().chance, 100);
+        assert!(
+            layout.scene_setting(99).is_none(),
+            "unknown scene is dropped"
+        );
+        assert!(
+            layout.scene_setting(1).is_none(),
+            "an invalid meter is dropped, not the project"
+        );
+    }
+
+    #[test]
+    fn scene_tempo_applies_at_its_launch_tick_without_moving_earlier_frames() {
+        let mut p = session_project();
+        p.session.as_mut().unwrap().scene_setting_mut(2).tempo = Tempo::from_bpm(140.0).ok();
+        let rate = 48_000;
+        let boundary = 2 * p.bar_ticks_at(0); // bar 3, the scene's launch step
+        let old_boundary = p
+            .tempo_map
+            .sample_frame_at(MusicalTime::from_ticks(boundary), rate)
+            .unwrap();
+        assert!(p.apply_scene_at(2, boundary));
+        assert_eq!(
+            p.tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(boundary), rate)
+                .unwrap(),
+            old_boundary,
+            "every frame up to the launch boundary keeps its timing"
+        );
+        assert_eq!(
+            p.tempo_map
+                .bpm_at(MusicalTime::from_ticks(boundary))
+                .unwrap(),
+            140.0
+        );
+        assert_eq!(
+            p.tempo_map
+                .bpm_at(MusicalTime::from_ticks(boundary - 1))
+                .unwrap(),
+            120.0
+        );
+        // The next bar is shorter in frames at 140 than at 120.
+        let next = p
+            .tempo_map
+            .sample_frame_at(
+                MusicalTime::from_ticks(boundary + p.bar_ticks_at(boundary)),
+                rate,
+            )
+            .unwrap();
+        let span_at_120 = old_boundary
+            - p.tempo_map
+                .sample_frame_at(MusicalTime::ZERO, rate)
+                .unwrap();
+        assert!(
+            next - old_boundary < span_at_120,
+            "launching scene 2 speeds up"
+        );
+        // Reopening keeps the scene and the tempo the launch applied.
+        let mut reopened: Project =
+            serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        reopened.prepare_session().unwrap();
+        assert!(!reopened.apply_scene_at(2, boundary));
+        assert_eq!(
+            reopened
+                .tempo_map
+                .bpm_at(MusicalTime::from_ticks(boundary))
+                .unwrap(),
+            140.0
+        );
+    }
+
+    #[test]
+    fn scene_meter_applies_from_the_bar_that_holds_the_boundary() {
+        let mut p = session_project();
+        p.session
+            .as_mut()
+            .unwrap()
+            .scene_setting_mut(4)
+            .time_signature = TimeSignature::new(3, 4).ok();
+        // Mid-bar boundary: the change takes effect at the next bar line.
+        assert!(p.apply_scene_at(4, PPQ));
+        assert_eq!(p.bar_ticks_at(0), 4 * PPQ);
+        assert_eq!(p.bar_ticks_at(4 * PPQ), 3 * PPQ);
+        assert_eq!(
+            p.meter_changes,
+            vec![(1, TimeSignature::new(3, 4).unwrap())]
+        );
     }
 }

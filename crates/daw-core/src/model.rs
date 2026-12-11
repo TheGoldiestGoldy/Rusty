@@ -1720,7 +1720,7 @@ impl MidiEffect {
 
 const DEFAULT_MIDI_FX_SEED: u64 = 0x5255_5354_594d_4944;
 
-fn midi_fx_seed_for_name(name: &str) -> u64 {
+pub(crate) fn midi_fx_seed_for_name(name: &str) -> u64 {
     let mut seed = DEFAULT_MIDI_FX_SEED;
     for byte in name.bytes() {
         seed ^= u64::from(byte);

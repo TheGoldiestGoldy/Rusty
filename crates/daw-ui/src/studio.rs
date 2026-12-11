@@ -444,6 +444,12 @@ pub struct Studio {
     export_summary: Option<Vec<(String, ExportMeasurement)>>,
     export_job: Option<ArrangementExportJob>,
     session_active: HashMap<u64, u64>,
+    /// Focused Session cell `(track id, scene id)` for keyboard launching.
+    session_slot: Option<(u64, u64)>,
+    /// Track whose Gate-mode clip is playing while its launch key is held.
+    session_gate: Option<u64>,
+    /// Scene playing by launch and the frame it started, for scene follow.
+    session_scene: Option<(u64, u64)>,
     playback_view: View,
     session_meters: HashMap<u64, Arc<daw_engine::session::SlotMeter>>,
     project_path: Option<PathBuf>,
@@ -994,6 +1000,9 @@ impl Studio {
             export_summary: None,
             export_job: None,
             session_active: HashMap::new(),
+            session_slot: None,
+            session_gate: None,
+            session_scene: None,
             playback_view: View::Arrangement,
             session_meters: HashMap::new(),
             project_path: None,
@@ -1385,10 +1394,33 @@ impl Studio {
         clock: &Arc<daw_engine::session::SessionClock>,
         lane: usize,
         voices: Vec<daw_engine::session::SessionVoice>,
+        seed: u64,
     ) -> daw_engine::session::SessionLane {
-        let lane = daw_engine::session::SessionLane::new(clock.clone(), lane, voices, active);
+        let lane = daw_engine::session::SessionLane::new(clock.clone(), lane, voices, active)
+            .with_follow_seed(seed);
         meters.extend(lane.meters());
         lane
+    }
+
+    /// A slot clip's saved launch behaviour, with its Session row and scene
+    /// id, so the lane can walk rows and jump to a scene.
+    fn session_launch_of(&self, clip: &Clip, scene: u64) -> (daw_core::ClipLaunch, u32, u64) {
+        let session = self.project.session.as_ref();
+        let launch = session
+            .and_then(|session| session.launch(clip.id))
+            .cloned()
+            .unwrap_or(daw_core::ClipLaunch {
+                clip: clip.id,
+                ..daw_core::ClipLaunch::default()
+            });
+        let row = session.map_or(0, |session| {
+            session
+                .scenes
+                .iter()
+                .position(|&id| id == scene)
+                .unwrap_or(0)
+        });
+        (launch, row as u32, scene)
     }
 
     fn group_node(id: u64) -> Result<u32, String> {
@@ -1609,9 +1641,11 @@ impl Studio {
             self.soundfont_handles.clear();
         }
         let clock = if session {
-            Some(Arc::new(daw_engine::session::SessionClock::new(
+            Some(Arc::new(daw_engine::session::SessionClock::with_meter(
                 &self.project.tempo_map,
                 self.sample_rate,
+                self.project.time_signature,
+                &self.project.meter_changes,
             )?))
         } else {
             None
@@ -1821,15 +1855,17 @@ impl Studio {
                         let pads = track_pad_grooves(track);
                         let voices = track
                             .session_slots
-                            .values()
-                            .map(|clip| {
+                            .iter()
+                            .map(|(&scene, clip)| {
                                 let groove = self.clip_groove_plan(clip);
+                                let (launch, row, scene) = self.session_launch_of(clip, scene);
                                 daw_engine::session::SessionVoice::new_grooved(
                                     clip,
                                     groove.as_ref(),
                                     pads.as_ref(),
                                     &self.project.tempo_map,
                                 )
+                                .with_launch(launch, row, scene)
                             })
                             .collect();
                         let session_lane = Self::session_lane(
@@ -1840,6 +1876,7 @@ impl Studio {
                             clock,
                             lane,
                             voices,
+                            self.project.follow_seed(),
                         );
                         nodes.push((Self::session_midi_node(track.id)?, Some(session_lane)));
                     }
@@ -2282,7 +2319,7 @@ impl Studio {
                         continue;
                     }
                     let mut voices = Vec::with_capacity(track.session_slots.len());
-                    for clip in track.session_slots.values() {
+                    for (&scene, clip) in &track.session_slots {
                         let ClipKind::Audio(audio) = &clip.kind else {
                             continue;
                         };
@@ -2318,7 +2355,8 @@ impl Studio {
                                 },
                             ),
                         };
-                        voices.push(voice);
+                        let (launch, row, scene) = self.session_launch_of(clip, scene);
+                        voices.push(voice.with_launch(launch, row, scene));
                     }
                     let id = Self::track_audio_node(track.id)?;
                     let mut spec = NodeSpec::audio(id, Source::Silence);
@@ -2334,6 +2372,7 @@ impl Studio {
                         clock,
                         lane,
                         voices,
+                        self.project.follow_seed(),
                     ));
                     spec.effects = effect_rack(
                         &mut self.effect_params,
@@ -2872,6 +2911,7 @@ impl Studio {
         self.automation_write_frame();
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
+            self.scene_follow_upkeep();
         }
     }
 

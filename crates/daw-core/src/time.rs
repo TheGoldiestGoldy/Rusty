@@ -504,6 +504,37 @@ impl TempoTimeline {
         };
         (segment.tick as f64 + offset, start_bpm + offset * slope)
     }
+
+    /// First multiple of `step` ticks whose frame is strictly after `frame`.
+    /// A fractional inverse gives a fast estimate, but only the forward
+    /// conversion can decide which side of a rounded sample a tick is on.
+    pub fn next_grid(&self, frame: u64, step: i64) -> i64 {
+        let step = step.max(1);
+        let last = i64::MAX / step;
+        let estimate = ((self.position_at_frame(frame as f64 + 0.5).0 / step as f64).ceil() as i64)
+            .clamp(0, last);
+        let is_future = |index| self.frame_at_tick(index * step) > frame;
+        let (mut low, mut high) = if is_future(estimate) {
+            if estimate == 0 || !is_future(estimate - 1) {
+                return estimate * step;
+            }
+            (0, estimate - 1)
+        } else {
+            if estimate < last && is_future(estimate + 1) {
+                return (estimate + 1) * step;
+            }
+            (estimate.saturating_add(1).min(last), last)
+        };
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if is_future(mid) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        low * step
+    }
 }
 
 /// Nanoseconds elapsed over `ticks` starting at `tempo`, ramping linearly in

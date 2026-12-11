@@ -1643,6 +1643,93 @@ fn one_hundred_twenty_eight_session_lanes_launch_every_sixteenth_for_ten_seconds
 }
 
 #[test]
+fn follow_action_retrigger_and_chance_evaluate_without_allocating() {
+    use daw_core::{
+        AudioClip, Clip, ClipKind, FollowAction, FollowAfter, FollowStep, LaunchMode,
+        LaunchQuantize, MusicalTime, PPQ, RepeatRate, TempoMap,
+    };
+    use daw_engine::session::{
+        SessionClock, SessionLane, SessionLaunch, SessionVoice, TrackLaunch,
+    };
+    use std::sync::Arc;
+
+    let rate = 48_000;
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), rate).unwrap());
+    let clip = |id: u64| Clip {
+        id,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Audio(AudioClip::new("synthetic".into())),
+        scale_override: None,
+        take_id: None,
+        groove: None,
+        color: None,
+    };
+    let voice = |id: u64, mode: LaunchMode, follow: Option<FollowAction>| {
+        let clip = clip(id);
+        SessionVoice::new(&clip)
+            .with_audio(Source::LoopedSamples {
+                frames: vec![
+                    StereoFrame {
+                        left: 0.05,
+                        right: 0.05
+                    };
+                    48_000
+                ]
+                .into(),
+                start_frame: 0,
+                loop_frames: 1,
+                source_offset_frames: 0,
+                gain: 1.0,
+                fade_in_frames: 16,
+                fade_out_frames: 16,
+                play: daw_engine::ClipPlayback::NORMAL,
+            })
+            .with_launch(
+                daw_core::ClipLaunch {
+                    mode,
+                    repeat: RepeatRate::Bar,
+                    legato: id.is_multiple_of(2),
+                    quantize: LaunchQuantize::Sixteenth,
+                    follow,
+                    ..daw_core::ClipLaunch::default()
+                },
+                id as u32 - 1,
+                id,
+            )
+    };
+    let follow = FollowAction {
+        after: FollowAfter::Bars(1),
+        chance: 50,
+        a: FollowStep::Next,
+        b: FollowStep::Any,
+    };
+    let voices = vec![
+        voice(1, LaunchMode::Repeat, Some(follow)),
+        voice(2, LaunchMode::Trigger, Some(follow)),
+        voice(3, LaunchMode::Toggle, Some(follow)),
+    ];
+    let mut node = NodeSpec::audio(1, Source::Silence);
+    node.session =
+        Some(SessionLane::new(clock, 0, voices, None).with_follow_seed(0x00DD_EEAA_55AA_55AA));
+    let mut builder = GraphBuilder::new(rate);
+    builder.add_node(node).add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut launch = SessionLaunch::new(PPQ / 4);
+    launch.tracks[0] = TrackLaunch::Clip(1);
+    control.launch_session(launch).unwrap();
+    let mut block = vec![0.0; 512];
+    // Two bars of 4/4 at 120 BPM is 192000 frames: the follow actions and the
+    // Repeat retrigger both fire inside this window.
+    for _ in 0..(2 * 192_000 / 512) {
+        assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
+    }
+    assert!(block.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
 fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
     use daw_core::{AudioClip, Clip, ClipKind, MusicalTime, PPQ, Tempo, TempoMap};
     use daw_engine::session::{SessionClock, SessionLane, SessionVoice};
