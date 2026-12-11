@@ -3483,6 +3483,9 @@ impl Studio {
         // Media copies made for a template instance belong to the project
         // being replaced, not to this one.
         self.discard_template_instance();
+        // A crash during an earlier collect leaves owned staging files in this
+        // project's media folder; remove them as the project becomes current.
+        let _ = crate::project_media::sweep_orphaned_temporaries(&path);
         // A parked graph can keep the old workers alive until the next start.
         for runtime in self.live_plugin_runtimes.values() {
             if matches!(
