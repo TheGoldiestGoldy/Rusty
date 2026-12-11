@@ -2,7 +2,7 @@
 
 ## Current project persistence
 
-The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The field list here is a summary; the authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v10-keys.txt`. Main fields:
+The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The field list here is a summary; the authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v11-keys.txt`. Main fields:
 
 ```text
 Project
@@ -27,7 +27,7 @@ Project
 
 ## Schema versions and migrations
 
-- `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 10** (`daw_core::CURRENT_SCHEMA_VERSION`).
+- `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 11** (`daw_core::CURRENT_SCHEMA_VERSION`).
 - Loading (`daw_core::load_project_bytes`): a current file deserializes directly. Any other file is parsed to a JSON tree, run through `migrate(value, from)` one step at a time (`v0_to_v1`, `v1_to_v2`, ...), then deserialized. Version 0 → 1 changes no shape; it makes two old fix-ups explicit: a blank `record_input`/`record_input_id` means automatic input, and a missing `name` becomes "Untitled".
 - Additive fields that do not bump the version (2 December 2026, launch 09): `AudioClip.reversed`, `pitch_semitones`, `fine_cents` and `DrumPad.region` (`start_frame`, `end_frame`, `rate`). All are `#[serde(default)]` and omitted at their defaults, so older files load unchanged and untouched clips save as before. An older Rusty that opens a file using them ignores the fields and plays the clip forward at its original pitch.
 - Launch 13 adds optional `Track.frozen` at the current schema version. Its `path` identifies the hidden Arrangement render, typically in the saved project's `media` folder, and `frames` records the rendered length. Original clips and devices remain in the project for Unfreeze. The field is omitted for ordinary tracks, and older project files load with every track unfrozen.
@@ -39,6 +39,7 @@ Project
 - Version 7 → 8 (launch 160) adds an optional outgoing `segment` to an automation point. An omitted segment is linear. `"hold"` holds the left value up to the right point. `{"curve": {"bend": 0.5}}` applies a bend in the range [-1, 1], with zero equivalent to linear. Existing device chains retain their order.
 - Version 8 → 9 (brief 170) adds optional `Track.midi_effects`, the ordered list of devices before a MIDI instrument. Each entry saves its device kind, enabled state, stable UID and physical parameter values. Older projects have an empty MIDI effect chain, and an empty chain is omitted when saved. RANDOM derives its seed from the existing project name and device UID.
 - Version 9 → 10 (brief 210, owner-approved 11 December 2026) adds loop-recorded take lanes. `Track.take_lanes` lists the passes oldest first; each `TakeLane` has a stable `id` (never reused in the project), the pass as an ordinary audio `take` clip with its own WAV, and `partial` when Stop or an input failure cut the pass short. `Track.take_lanes_collapsed` hides them in Arrangement. The comp is ordinary audio clips in `Track.clips` whose `Clip.take_id` names the take they were cut from; adjacent comp segments overlap by up to 5 ms and use the existing `crossfade_in_ms`. A flattened comp is a normal clip with no `take_id`, and the take files stay. The migration only bumps the version: older projects load with no take lanes, and the new keys are omitted when empty.
+- Version 10 → 11 (brief 320) adds optional `Project.ab_sides`, the active A/B comparison side per device. Each entry stores the owning track, the device UID (0 for a track instrument) and `a` or `b`. Only the active side is saved; the opposite snapshot stays in the app session. Side A is the default and writes no entry, so projects that never used A/B keep the field omitted. Older projects load with every device on side A.
 - A file from a **newer** Rusty (higher `schema_version`) opens read-only when the known model can be decoded. An unknown enum variant, such as a schema 5 track automation target read by a schema 4 build, may instead prevent opening. A newer file is never overwritten by the older reader. Keep old originals and use Save As for migration review.
 - Saving always writes the current version (`ProjectSnapshot::to_json` / `project_to_json`). Downgrading to an older format is not supported.
 
@@ -61,7 +62,29 @@ until an input is selected. An Audio clip can save `placement_offset_ns`
 for a recorded start between musical ticks. Both fields are optional under
 version 5. Earlier builds ignore them.
 
-Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every saved field: groups, mute/solo, effects with sidechain, input routing and channels, live plug-in state, drum rack, sampler, LNF-1, native params, automation, controller lanes, clip groove, Session slots, loop, tempo change, scale) and version 0 shapes derived from it: `v0-pre-group`, `v0-pre-input-channels`, `v0-pre-plugin-state`, `v0-wave1` (no loop, Session, groove or controller lanes) and `v0-blank-input-no-name`. `v2-current` adds plug-in inserts without a `uid`; `v3-current` adds a Return track, sends and a master chain; `v4-current` adds insert UIDs and plug-in parameter lanes, including one on a Return track. `v5-current` adds native instrument UIDs and native device, send and master automation targets. `v6-current` adds count-in and punch settings. `v7-current` adds explicit instruments and mixed effect ordering. `v8-current` adds automation segment shapes. The fixtures were generated from the model.
+Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every saved field: groups, mute/solo, effects with sidechain, input routing and channels, live plug-in state, drum rack, sampler, LNF-1, native params, automation, controller lanes, clip groove, Session slots, loop, tempo change, scale) and version 0 shapes derived from it: `v0-pre-group`, `v0-pre-input-channels`, `v0-pre-plugin-state`, `v0-wave1` (no loop, Session, groove or controller lanes) and `v0-blank-input-no-name`. `v2-current` adds plug-in inserts without a `uid`; `v3-current` adds a Return track, sends and a master chain; `v4-current` adds insert UIDs and plug-in parameter lanes, including one on a Return track. `v5-current` adds native instrument UIDs and native device, send and master automation targets. `v6-current` adds count-in and punch settings. `v7-current` adds explicit instruments and mixed effect ordering. `v8-current` adds automation segment shapes. The fixtures were generated from the model. `v9-current` is the last schema before take lanes; `v10-current` adds take lanes; `v11-current` adds one active `ab_sides` entry for the synth instrument.
+
+## Device presets (.rustypreset)
+
+Device presets are separate JSON documents, not project fields. The schema is
+`{ format_version: 1, device_kind, name, author, tags, params, instrument?,
+state_blob?, created }`:
+
+- `device_kind` is `native_effect/<slug>`, `native_instrument/<bank>`,
+  `midi_effect/<slug>` or `plugin/<format>[/<class-id>]`.
+- Native effects and MIDI effects store stable parameter indices and their
+  engine-unit values. Native instruments store the complete instrument payload
+  (bank, starting preset name, native values, sampler/drum-rack/multi-sampler
+  state), without the instance UID.
+- Plug-ins store a normalized 0..1 parameter snapshot and an optional
+  `state_blob` with `format`, `plugin_uid`, `sample_rate` and base64 worker
+  bytes. The blob is validated through `PluginStateBlob` before use.
+- User presets live under `$XDG_DATA_HOME/rusty/presets/<family>/` (default
+  `~/.local/share/rusty/presets/`). Writes are atomic (temporary file then
+  rename). Broken or wrong-type documents are reported and skipped; they never
+  alter the active device.
+- Favourites are an optional `favourites.json` index beside the preset folders.
+  Factory effect presets are compiled into `daw_core` and are immutable.
 
 ## Saving, autosave and recovery
 

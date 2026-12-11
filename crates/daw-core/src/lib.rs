@@ -21,6 +21,7 @@ pub mod native_params;
 pub mod note_tools;
 pub mod params;
 pub mod plugin_state;
+pub mod preset;
 pub mod preview;
 pub mod rack_params;
 pub mod sampler;
@@ -57,12 +58,12 @@ pub use instruments::{
 pub use midi_file::{ExportMidiTrack, ImportedMidi, ImportedMidiTrack, export_midi, import_midi};
 pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, project_to_json};
 pub use model::{
-    ArrangementLoop, AudioClip, AutomationBend, AutomationLane, AutomationPoint, AutomationSegment,
-    AutomationTarget, BuiltinEffect, BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind,
-    CrossfadeCurve, FrozenRender, MAX_RETURNS, Marker, MasterChannel, MidiClip, MidiEffect,
-    MidiEffectKind, MidiNote, Project, RecordInputChannels, SidechainConfig, TakeLane,
-    TimelineColor, Track, TrackDeviceChain, TrackEffectRef, TrackEffectSlot, TrackKind, TrackSend,
-    thinned_envelope_points,
+    AbSide, ArrangementLoop, AudioClip, AutomationBend, AutomationLane, AutomationPoint,
+    AutomationSegment, AutomationTarget, BuiltinEffect, BuiltinEffectKind, ClapLiveInsert, Clip,
+    ClipKind, CrossfadeCurve, DeviceAbSide, FrozenRender, MAX_RETURNS, Marker, MasterChannel,
+    MidiClip, MidiEffect, MidiEffectKind, MidiNote, Project, RecordInputChannels, SidechainConfig,
+    TakeLane, TimelineColor, Track, TrackDeviceChain, TrackEffectRef, TrackEffectSlot, TrackKind,
+    TrackSend, thinned_envelope_points,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use note_tools::{
@@ -77,6 +78,15 @@ pub use params::{
 };
 pub use plugin_state::{
     FORMAT_CLAP, FORMAT_VST3, MAX_PLUGIN_STATE_BYTES, PLUGIN_STATE_VERSION, PluginStateBlob,
+};
+pub use preset::{
+    DevicePreset, FactoryPreset, PresetBlob, PresetFamily, PresetFavourites, PresetParam,
+    PresetStore, StoredPreset, apply_effect_preset, apply_instrument_preset,
+    apply_midi_effect_preset, apply_plugin_preset, effect_device_kind, effect_kind_from_slug,
+    effect_kind_slug, effect_preset, factory_effect_preset, factory_effect_preset_count,
+    factory_effect_presets, factory_preset_id, instrument_device_kind, instrument_preset,
+    midi_device_kind, midi_effect_preset, midi_kind_from_slug, midi_kind_slug, plugin_device_kind,
+    plugin_preset,
 };
 pub use preview::{PreviewItem, PreviewManifest, PreviewPhrase, PreviewRole};
 pub use sampler::SamplerState;
