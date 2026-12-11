@@ -723,6 +723,108 @@ impl BuiltinEffect {
         values
     }
 
+    /// Write one live parameter by its stable bank index. `value` uses the
+    /// effect's stored unit (dB, Hz, seconds…), the inverse of
+    /// [`Self::param_values`]. Returns false for an index this kind does not
+    /// expose. Used by MIDI learn so one mapped knob needs no second path.
+    pub fn set_param_value(&mut self, index: u16, value: f32) -> bool {
+        let Some(info) = effect_param_info(self.kind, index) else {
+            return false;
+        };
+        let value = if value.is_finite() {
+            value.clamp(info.min, info.max)
+        } else {
+            info.default
+        };
+        match index as usize {
+            0..=7 => self.gains_db[index as usize] = value,
+            i if i == EffectParam::Wet.index() => self.wet = value,
+            i if i == EffectParam::Decay.index() => self.decay_s = value,
+            i if i == EffectParam::Tone.index() => self.tone = value,
+            i if i == EffectParam::Threshold.index() => self.threshold_db = value,
+            i if i == EffectParam::Ratio.index() => self.ratio = value,
+            i if i == EffectParam::Attack.index() => self.attack_ms = value,
+            i if i == EffectParam::Release.index() => self.release_ms = value,
+            i if i == EffectParam::Makeup.index() => self.makeup_db = value,
+            i if i == EffectParam::KeyGain.index() => {
+                if let Some(key) = &mut self.sidechain {
+                    key.key_gain_db = value;
+                }
+            }
+            i if i == EffectParam::KeyHpf.index() => {
+                if let Some(key) = &mut self.sidechain {
+                    key.hpf_hz = value;
+                }
+            }
+            i if i == EffectParam::KeyListen.index() => {
+                if let Some(key) = &mut self.sidechain {
+                    key.listen = value >= 0.5;
+                }
+            }
+            i if i == EffectParam::DelaySync.index() => {
+                self.beat.delay_sync = crate::choice_at(&crate::DelaySync::ALL, value);
+            }
+            i if i == EffectParam::DelayMs.index() => self.beat.delay_ms = value,
+            i if i == EffectParam::Feedback.index() => self.beat.feedback = value,
+            i if i == EffectParam::PingPong.index() => self.beat.ping_pong = value >= 0.5,
+            i if i == EffectParam::DelayHp.index() => self.beat.delay_hp_hz = value,
+            i if i == EffectParam::DelayLp.index() => self.beat.delay_lp_hz = value,
+            i if i == EffectParam::FilterMode.index() => {
+                self.beat.filter_mode = crate::choice_at(&crate::FilterMode::ALL, value);
+            }
+            i if i == EffectParam::Slope24.index() => self.beat.slope_24 = value >= 0.5,
+            i if i == EffectParam::Cutoff.index() => self.beat.cutoff_hz = value,
+            i if i == EffectParam::Resonance.index() => self.beat.resonance = value,
+            i if i == EffectParam::FilterDrive.index() => self.beat.filter_drive_db = value,
+            i if i == EffectParam::LfoSync.index() => {
+                let sync = crate::choice_at(&crate::LfoSync::ALL, value);
+                if self.kind == BuiltinEffectKind::Chorus {
+                    self.beat.chorus.sync = sync;
+                } else {
+                    self.beat.lfo_sync = sync;
+                }
+            }
+            i if i == EffectParam::LfoHz.index() => {
+                if self.kind == BuiltinEffectKind::Chorus {
+                    self.beat.chorus.rate_hz = value;
+                } else {
+                    self.beat.lfo_hz = value;
+                }
+            }
+            i if i == EffectParam::LfoDepth.index() => {
+                if self.kind == BuiltinEffectKind::Chorus {
+                    self.beat.chorus.depth = value;
+                } else {
+                    self.beat.lfo_depth = value;
+                }
+            }
+            i if i == EffectParam::LfoShape.index() => {
+                self.beat.lfo_shape = crate::choice_at(&crate::LfoShape::ALL, value);
+            }
+            i if i == EffectParam::SatDrive.index() => self.beat.sat_drive_db = value,
+            i if i == EffectParam::SatCurve.index() => {
+                self.beat.sat_curve = crate::choice_at(&crate::SatCurve::ALL, value);
+            }
+            i if i == EffectParam::SatTone.index() => self.beat.sat_tone_db = value,
+            i if i == EffectParam::SatOutput.index() => self.beat.sat_output_db = value,
+            i if i == EffectParam::Ceiling.index() => self.beat.ceiling_db = value,
+            i if i == EffectParam::LimiterGain.index() => self.beat.limiter_gain_db = value,
+            i if i == EffectParam::Bits.index() => self.beat.bits = value,
+            i if i == EffectParam::Downsample.index() => self.beat.downsample = value,
+            i if i == EffectParam::ChorusDelay.index() => self.beat.chorus.delay_ms = value,
+            i if i == EffectParam::ChorusSpread.index() => self.beat.chorus.spread = value,
+            i if i == EffectParam::ChorusFeedback.index() => self.beat.chorus.feedback = value,
+            i if i == EffectParam::ChorusVoices.index() => {
+                self.beat.chorus.voices = value.round().clamp(1.0, 4.0) as u8;
+            }
+            i if i == EffectParam::ChorusEnsemble.index() => {
+                self.beat.chorus.ensemble = value >= 0.5;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// What about this effect needs a graph rebuild when it changes: kind,
     /// identity, bypass and the sidechain source. Everything else is live.
     pub fn structure(&self) -> (u64, BuiltinEffectKind, bool, Option<u64>) {
@@ -941,6 +1043,42 @@ mod tests {
                 );
                 assert_eq!(effect_param_info(kind, info.index), Some(info));
             }
+        }
+    }
+
+    #[test]
+    fn midi_map_set_param_value_round_trips_every_live_parameter() {
+        for kind in [
+            BuiltinEffectKind::Eq8,
+            BuiltinEffectKind::VocalReverb,
+            BuiltinEffectKind::Compressor,
+            BuiltinEffectKind::Filter,
+            BuiltinEffectKind::Delay,
+            BuiltinEffectKind::Chorus,
+        ] {
+            let mut effect = BuiltinEffect::new(kind);
+            effect.sidechain = Some(crate::SidechainConfig::new(2));
+            let values = effect.param_values();
+            for info in effect_param_infos(kind) {
+                let (lo, hi) = (info.normalize(info.min), info.normalize(info.max));
+                let middle = info.denormalize((lo + hi) * 0.5);
+                assert!(
+                    effect.set_param_value(info.index, middle),
+                    "{kind:?} {info:?}"
+                );
+                assert!(
+                    (effect.param_values()[info.index as usize] - middle).abs() < 1e-3,
+                    "{kind:?} {}",
+                    info.name
+                );
+            }
+            // Restoring every original value brings the whole bank back.
+            for info in effect_param_infos(kind) {
+                effect.set_param_value(info.index, values[info.index as usize]);
+            }
+            assert_eq!(effect.param_values(), values, "{kind:?}");
+            // An index this kind does not expose is rejected.
+            assert!(!effect.set_param_value(200, 0.5));
         }
     }
 

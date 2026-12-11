@@ -170,7 +170,7 @@ impl Studio {
         if self.plugin_graph_editable() && self.plugin_manager.blocked_reason(path).is_none() {
             self.plugin_manager.rebuild_pending = true;
             self.status = if self.playing
-                || self.midi_connection.is_some()
+                || !self.midi_connections.is_empty()
                 || self.any_audio_armed()
                 || !self.plugin_editors.is_empty()
             {

@@ -1176,7 +1176,10 @@ impl eframe::App for RustyApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // A Save still running on its thread finishes before the app quits.
-        if let AppPhase::Running(studio) = &mut self.phase { studio.wait_for_save(); }
+        if let AppPhase::Running(studio) = &mut self.phase {
+            studio.midi_close_outputs();
+            studio.wait_for_save();
+        }
         if let Some(size) = self.last_size {
             let path = window_size_path();
             if let Some(parent) = path.parent() {

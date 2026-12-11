@@ -6,6 +6,12 @@
 - Mono effects receive the stereo sum and duplicate their output; stereo keeps both channels; extra audio ports are ignored with a warning and unsupported required port classes are rejected explicitly.
 - The Library and plug-in manager inspect `.lv2` bundles, list effect/instrument classes and allow live inserts. LV2 uses the pipe bridge for now; editors, file-backed state and export remain brief 300.
 
+## 10 December 2026: MIDI controllers and external MIDI (brief 410)
+
+- Settings > DEVICES lists every ALSA input with independent TRACK and REMOTE flags; the selected MIDI track can filter by port and channel, and vanished ports release their held notes.
+- MIDI learn maps a control to the automation parameter space (mixer, native effect/instrument, send) or to play, stop, record, loop, tap, metronome, scene/clip launch and track arm/mute/solo/select. Modes are absolute, relative two's complement, relative binary offset, toggle and momentary, with pickup or jump takeover. Mappings save in the project; transport mappings save in the app.
+- The generic 8-knob + 8-fader + transport template, computer-key MIDI (A-K, Z/X octave, C/V velocity) and per-track hardware MIDI out with an external-instrument return input and millisecond offset are available. Removing a route, disconnecting a port, or receiving a controller panic sends note-offs to external instruments.
+
 ## 9 December 2026: MIDI effects (brief 170)
 
 - Add ARP, CHORD, SCALE, NOTE LEN, RANDOM, VELOCITY and PITCH from the Library's MIDI category tile, and play them in order before the instrument in the Channel for Arrangement, live MIDI, Session and WAV export.
