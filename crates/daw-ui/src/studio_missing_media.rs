@@ -255,6 +255,7 @@ impl Studio {
         if self.missing_media.is_empty() {
             self.show_missing_media = false;
             self.cancel_media_search();
+            self.error = None;
         }
     }
 
