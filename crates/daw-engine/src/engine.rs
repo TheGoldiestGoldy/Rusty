@@ -75,7 +75,9 @@ pub enum EngineCommand {
         start_frame: u64,
         count_in: Option<CountIn>,
     },
-    CancelSessionRecording { ticket: u32 },
+    CancelSessionRecording {
+        ticket: u32,
+    },
     Stop,
     /// Allow live instrument audition without advancing transport or samples.
     SetMonitoring(bool),
@@ -493,7 +495,10 @@ pub enum QueueError {
 
 impl Controller {
     pub fn start_track_capture(&mut self, capture: TrackCapture) -> Result<(), QueueError> {
-        self.enqueue_track_capture(PendingTrackCapture { capture, begin: None })
+        self.enqueue_track_capture(PendingTrackCapture {
+            capture,
+            begin: None,
+        })
     }
 
     /// Begin the take at the same time as attaching the capture to the graph.
@@ -1213,10 +1218,18 @@ impl RenderEngine {
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
             EngineCommand::Play => self.start_playing_with_midi_clock(),
-            EngineCommand::BeginSessionRecording { ticket, start_frame, count_in } => {
+            EngineCommand::BeginSessionRecording {
+                ticket,
+                start_frame,
+                count_in,
+            } => {
                 self.begin_session_recording(ticket, start_frame, count_in, false);
             }
-            EngineCommand::BeginLiveSessionRecording { ticket, start_frame, count_in } => {
+            EngineCommand::BeginLiveSessionRecording {
+                ticket,
+                start_frame,
+                count_in,
+            } => {
                 self.begin_session_recording(ticket, start_frame, count_in, true);
             }
             EngineCommand::BeginRecording {
@@ -1758,7 +1771,11 @@ impl RenderEngine {
             if count.click_started {
                 self.graph.set_gain(
                     count.spec.metronome_node,
-                    if count.spec.playback_click { count.spec.gain } else { 0.0 },
+                    if count.spec.playback_click {
+                        count.spec.gain
+                    } else {
+                        0.0
+                    },
                 );
             }
             self.telemetry
@@ -1772,7 +1789,9 @@ impl RenderEngine {
             let remaining = count.end.saturating_sub(self.engine_frame);
             let frames = count.spec.frames();
             if remaining >= frames {
-                self.telemetry.count_in_remaining.store(frames, Ordering::Release);
+                self.telemetry
+                    .count_in_remaining
+                    .store(frames, Ordering::Release);
                 return;
             }
             let position = frames.saturating_sub(remaining).saturating_sub(len as u64);
@@ -1854,7 +1873,9 @@ impl RenderEngine {
             // Retain ownership on the callback if publication fails.
             self.capture = Some(capture);
         }
-        if self.capture.is_none() && let Ok(pending) = self.captures.pop() {
+        if self.capture.is_none()
+            && let Ok(pending) = self.captures.pop()
+        {
             if !pending.capture.stopped()
                 && let Some((ticket, start_frame, count_in)) = pending.begin
                 && !self.begin_session_recording(ticket, start_frame, count_in, true)
@@ -1878,10 +1899,15 @@ impl RenderEngine {
         self.session_recording_ticket = ticket;
         let lead = count_in.map_or(0, CountIn::frames);
         if continuing && (!self.playing || start_frame < self.project_frame.saturating_add(lead)) {
-            self.telemetry.session_recording_rejected.store(ticket, Ordering::Release);
+            self.telemetry
+                .session_recording_rejected
+                .store(ticket, Ordering::Release);
             return false;
         }
-        self.apply_command(EngineCommand::BeginRecording { start_frame, count_in });
+        self.apply_command(EngineCommand::BeginRecording {
+            start_frame,
+            count_in,
+        });
         true
     }
 

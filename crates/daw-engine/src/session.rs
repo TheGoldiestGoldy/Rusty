@@ -7,8 +7,8 @@ use crate::media::{MediaTransport, StreamedAsset};
 use crate::midi_fx::{MidiFxChain, MidiFxEventBuffer};
 use daw_core::{
     Clip, ClipKind, ClipLaunch, ControllerTarget, FollowStep, GroovePlan, LaunchGrid, LaunchMode,
-    PitchGrooves, TempoMap, TimeSignature, clip_controller_events, groove_clip_notes, meter::MeterTimeline,
-    time::TempoTimeline,
+    PitchGrooves, TempoMap, TimeSignature, clip_controller_events, groove_clip_notes,
+    meter::MeterTimeline, time::TempoTimeline,
 };
 use std::sync::{
     Arc,
@@ -92,12 +92,16 @@ impl SessionClock {
             LaunchGrid::EightBars => 8,
             _ => return self.frame(self.next_grid(frame, grid.ticks(0))),
         };
-        let (bar, start, _) = self.meter.bar_at_tick(self.tick(frame as f64).floor() as i64);
+        let (bar, start, _) = self
+            .meter
+            .bar_at_tick(self.tick(frame as f64).floor() as i64);
         if bar.is_multiple_of(bars) && self.frame(start) > frame {
             return self.frame(start);
         }
         let next = bar.saturating_sub(bar % bars).saturating_add(bars);
-        self.meter.start_tick(next).map_or(u64::MAX, |tick| self.frame(tick))
+        self.meter
+            .start_tick(next)
+            .map_or(u64::MAX, |tick| self.frame(tick))
     }
     /// Bar the tick falls in, for bar-counted follow actions.
     fn bar_at_tick(&self, tick: i64) -> u64 {
@@ -142,7 +146,8 @@ impl SlotMeter {
         // A single total order makes the renderer's transition and this
         // registration race in only one direction. Either it sees the
         // watch, or its new revision is visible to the validation below.
-        self.watched_activation.store(revision.wrapping_add(1), Ordering::SeqCst);
+        self.watched_activation
+            .store(revision.wrapping_add(1), Ordering::SeqCst);
         (self.activation.load(Ordering::SeqCst) == revision).then_some((revision, anchor))
     }
 
@@ -424,7 +429,10 @@ impl SessionLane {
                 .origin
                 .store(if on { origin } else { 0 }, Ordering::Relaxed);
             if on {
-                voice.meter.cycle_anchor.store(cycle_tick, Ordering::Relaxed);
+                voice
+                    .meter
+                    .cycle_anchor
+                    .store(cycle_tick, Ordering::Relaxed);
             }
         }
         let mut rows: Vec<u16> = (0..voices.len() as u16).collect();
@@ -715,7 +723,10 @@ impl SessionLane {
             .meter
             .cycle_end
             .store(self.cycle_end, Ordering::Relaxed);
-        voice.meter.cycle_anchor.store(self.cycle_tick, Ordering::Release);
+        voice
+            .meter
+            .cycle_anchor
+            .store(self.cycle_tick, Ordering::Release);
         voice.meter.cycle_start.store(frame, Ordering::Release);
         self.next_event = if skip_ticks > 0 {
             voice
@@ -803,7 +814,10 @@ impl SessionLane {
         self.publish(previous);
         self.publish(target);
         for index in changed.into_iter().flatten() {
-            self.voices[index].meter.activation.fetch_add(1, Ordering::Release);
+            self.voices[index]
+                .meter
+                .activation
+                .fetch_add(1, Ordering::Release);
         }
     }
 
@@ -1061,7 +1075,10 @@ impl SessionLane {
                 self.schedule_repeat(index);
                 self.emit_due(index, frame, rate, source, effects, midi_fx);
                 if repeated {
-                    self.voices[index].meter.activation.fetch_add(1, Ordering::Release);
+                    self.voices[index]
+                        .meter
+                        .activation
+                        .fetch_add(1, Ordering::Release);
                 }
             }
         }

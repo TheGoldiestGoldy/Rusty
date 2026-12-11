@@ -3369,9 +3369,18 @@ fn live_session_take_begin_cancel_replacement_and_retirement_do_not_allocate() {
 
     assert!(std::mem::size_of::<EngineCommand>() <= 32);
     let mut builder = GraphBuilder::new(1_000);
-    let mut click = NodeSpec::audio(1, Source::Tone { frequency_hz: 123.0, phase: 0.0 });
+    let mut click = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 123.0,
+            phase: 0.0,
+        },
+    );
     click.gain = 0.25;
-    builder.add_node(click).add_node(NodeSpec::master(9)).route(1, 9, 1.0);
+    builder
+        .add_node(click)
+        .add_node(NodeSpec::master(9))
+        .route(1, 9, 1.0);
     let (mut control, mut engine) = create_engine(builder.build().unwrap());
     control.immediate(EngineCommand::Play).unwrap();
     let mut output = [0.0; 257 * 2];
@@ -3379,21 +3388,34 @@ fn live_session_take_begin_cancel_replacement_and_retirement_do_not_allocate() {
 
     let (mut first, first_frames, first_status) = TrackCapture::new(9, true, 512);
     first.set_range(800, Some(820));
-    control.begin_track_capture(first, 1, 800, Some(CountIn {
-        frames_per_beat: 25.0,
-        beats_per_bar: 4,
-        bars: 1,
-        metronome_node: 1,
-        gain: 0.25,
-        playback_click: true,
-    })).unwrap();
+    control
+        .begin_track_capture(
+            first,
+            1,
+            800,
+            Some(CountIn {
+                frames_per_beat: 25.0,
+                beats_per_bar: 4,
+                bars: 1,
+                metronome_node: 1,
+                gain: 0.25,
+                playback_click: true,
+            }),
+        )
+        .unwrap();
     assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
     assert_eq!(engine.project_frame(), 514);
-    assert_eq!(engine.graph().gain_of(1), Some(0.25), "the ordinary click stays on before count-in");
+    assert_eq!(
+        engine.graph().gain_of(1),
+        Some(0.25),
+        "the ordinary click stays on before count-in"
+    );
     assert_eq!(first_frames.slots(), 0);
 
     first_status.stop();
-    control.immediate(EngineCommand::CancelSessionRecording { ticket: 1 }).unwrap();
+    control
+        .immediate(EngineCommand::CancelSessionRecording { ticket: 1 })
+        .unwrap();
     let (mut second, mut second_frames, second_status) = TrackCapture::new(9, true, 512);
     second.set_range(900, Some(920));
     control.begin_track_capture(second, 2, 900, None).unwrap();
