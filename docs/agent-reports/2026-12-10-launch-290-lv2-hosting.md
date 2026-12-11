@@ -33,7 +33,7 @@ No GUI screenshots were taken; the UI paths were compiled and unit-tested, not c
 | Format | `cargo +1.97.0 fmt --all -- --check` | Passed |
 | Strict Clippy | `cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Workspace tests | `cargo +1.97.0 test --workspace --locked` | **1068 passed, 0 failed, 36 ignored** |
-| RT allocation guard | `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | **54 passed** |
+| RT allocation guard | `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | **56 passed** |
 | LV2 worker tests | `cargo +1.97.0 test -p daw-plugin-host --test lv2_fixture --locked` | **9 passed** (mono, stereo, MIDI/transport, state, unsupported port, crash, hang fixture build, log, worker response) |
 | Notices | `python3 scripts/generate-third-party-notices.py --check` | Passed |
 | Fixture graph probes | `daw-ui --probe-live-lv2` / `--probe-live-lv2-instrument` | 400 blocks mono and stereo, 550 blocks instrument, **0 fallback/missed blocks**, 44.1 kHz, 512-frame pipe bridge |
@@ -65,7 +65,7 @@ These are device-free graph renders. **No speaker, listening or physical latency
 - Branch: `launch/290-lv2-hosting`, base `fd0a5fce53bd75f78cb8f89a6bd7ee3876a7bda6` (origin/main at pickup).
 - Committed and pushed: yes, [PR #108](https://github.com/TheGoldiestGoldy/Rusty/pull/108) (see the handoff for the exact tested code head and the report-only head). Independent review, merge and install are pending.
 - Changed paths: listed in the handoff.
-- Logs: `/home/johnny/.cache/rusty-build/brief290-logs/` (`final5-workspace.log`, `final5-clippy.log`, `final5-rt.log`, `fixture-verify.log`, `probes.log`).
+- Logs: `/home/johnny/.cache/rusty-build/brief290-logs/` (`final7-workspace.log`, `final7-clippy.log`, `final7-rt.log`, `fixture-verify.log`, `probes.log`).
 - No secrets; all fixture sources are original GPL-3.0-or-later test code.
 
 **Hosted CI:** the first `check` run failed only on the crash-test stderr assertion: Lilv printed duplicate-plugin warnings before the child aborted. `World::load_bundle` now skips a second load and the test asserts no readiness plus a failed exit. Local final gates are green; the hosted rerun is pending at handoff.
