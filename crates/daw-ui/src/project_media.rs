@@ -446,7 +446,9 @@ pub(crate) fn manifest_for_project(
     let project_dir = project_file
         .parent()
         .ok_or_else(|| "Project path has no parent directory".to_owned())?;
-    let mut manifest = previous.clone();
+    // Build only from current references so entries dropped from the project
+    // do not accumulate, while a still-missing file keeps its identity.
+    let mut manifest = MediaManifest::default();
     let mut rewrites = HashMap::new();
     let mut unique_sources = sources.to_vec();
     unique_sources.sort();
@@ -463,9 +465,11 @@ pub(crate) fn manifest_for_project(
                     || (!asset.path.is_absolute()
                         && resolve_project_path(project_dir, &asset.path)
                             .is_ok_and(|path| path == absolute))
-            }) && !asset.path.is_absolute()
-            {
-                rewrites.insert(absolute, asset.path.clone());
+            }) {
+                if !asset.path.is_absolute() {
+                    rewrites.insert(absolute.clone(), asset.path.clone());
+                }
+                manifest.assets.push(asset.clone());
             }
             continue;
         }

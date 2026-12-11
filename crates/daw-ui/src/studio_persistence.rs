@@ -751,6 +751,12 @@ mod persistence_tests {
             &reopened.project.tracks[0].clips[0].kind,
             ClipKind::Audio(audio) if audio.source == renamed
         ));
+        // Saving after relink drops the stale path instead of accumulating it.
+        reopened.start_save_with_media(project_file.clone(), false);
+        reopened.wait_for_save();
+        let manifest = crate::project_media::read_manifest(&project_file).unwrap();
+        assert_eq!(manifest.assets.len(), 1);
+        assert_eq!(manifest.assets[0].path, renamed);
         let after = dir.join("after.wav");
         let graph = reopened.compiled_graph_with_live(false).unwrap();
         render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &after, 48_000)
