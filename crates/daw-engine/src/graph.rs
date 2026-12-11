@@ -18,6 +18,7 @@ use std::sync::{
 mod offline_clip;
 #[path = "graph_pdc.rs"]
 pub(crate) mod pdc;
+mod spatial;
 mod streamed_clip;
 pub use offline_clip::OfflineLaneClip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
@@ -1402,6 +1403,7 @@ impl Edge {
 }
 
 pub struct AudioGraph {
+    spatial_reservation: usize,
     has_blocking_media: bool,
     sample_rate: u32,
     plugin_transport: PluginTransportTimeline,
@@ -2597,6 +2599,9 @@ impl AudioGraph {
             self.nodes[index]
                 .effects
                 .copy_state_from(&old.nodes[from].effects);
+            self.nodes[index]
+                .effects
+                .adopt_spatial_state_from(&mut old.nodes[from].effects);
             // A live plug-in whose running-worker identity is unchanged keeps
             // its worker process and bridge across the swap, whatever else
             // changed in the node (clips, devices, track name).
@@ -3481,6 +3486,7 @@ impl GraphBuilder {
                 .collect();
         }
         Ok(AudioGraph {
+            spatial_reservation: 0,
             has_blocking_media,
             media_underruns: None,
             sample_rate: self.sample_rate,

@@ -87,6 +87,77 @@ pub struct PreparedIr {
     mono: bool,
 }
 
+/// Conservative control-side reservation. Resident memory persists with the
+/// graph, while at most one IR's transient loader reservation is in use.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpatialMemory {
+    pub resident: usize,
+    pub transient: usize,
+}
+
+pub fn convolution_memory(
+    source: IrSource<'_>,
+    rate: u32,
+    size: f32,
+    trim: f32,
+) -> Result<SpatialMemory, IrError> {
+    let source_rate = (rate as f32 * finite(size, 1.0).clamp(0.5, 2.0)).round() as u32;
+    let (source_frames, resampled, mono, transient) = match source {
+        IrSource::Factory(kind) => (0, factory_ir_frames(kind, source_rate), false, 0),
+        IrSource::Wav(path) => {
+            let wav =
+                hound::WavReader::open(path).map_err(|error| IrError::Decode(error.to_string()))?;
+            let spec = wav.spec();
+            let frames = checked_wav_frames(spec, wav.duration(), source_rate)?;
+            // Rubato chooses an FFT size aligned to integer source/target
+            // ratios, with four planar buffers plus returned staging.
+            let scratch = 64 * spec.sample_rate.max(source_rate).max(4096) as usize;
+            (wav.duration() as usize, frames, spec.channels == 1, scratch)
+        }
+    };
+    let prepared = (resampled as f32 * finite(trim, 1.0).clamp(0.1, 1.0)).ceil() as usize;
+    let spectrum_bytes = (convolution::P + 1) * 2 * std::mem::size_of::<f32>();
+    let partitions = prepared.div_ceil(convolution::P).saturating_sub(1);
+    let spectra = partitions * spectrum_bytes * if mono { 3 } else { 4 };
+    let predelay = (rate as usize / 2 + 2).max(258) * std::mem::size_of::<StereoFrame>();
+    Ok(SpatialMemory {
+        resident: spectra + predelay + 128 * 1024,
+        transient: transient + 2 * (source_frames + resampled) * std::mem::size_of::<StereoFrame>(),
+    })
+}
+
+fn factory_ir_frames(kind: FactoryIr, effective_rate: u32) -> usize {
+    let seconds = match kind {
+        FactoryIr::Room => 0.46_f32,
+        FactoryIr::Chamber => 0.85,
+        FactoryIr::Plate => 1.45,
+        FactoryIr::Hall => 2.45,
+        FactoryIr::Spring => 0.96,
+    };
+    ((seconds * effective_rate.max(1) as f32).ceil() as usize).clamp(1, MAX_IR_FRAMES)
+}
+
+fn checked_wav_frames(
+    spec: hound::WavSpec,
+    source_frames: u32,
+    effective_rate: u32,
+) -> Result<usize, IrError> {
+    if !(1..=2).contains(&spec.channels) || !(8_000..=192_000).contains(&spec.sample_rate) {
+        return Err(IrError::UnsupportedWav);
+    }
+    if source_frames > MAX_IR_SOURCE_FRAMES {
+        return Err(IrError::SourceTooLong {
+            frames: source_frames,
+        });
+    }
+    let frames = (u64::from(source_frames) * u64::from(effective_rate))
+        .div_ceil(u64::from(spec.sample_rate));
+    if frames > MAX_IR_FRAMES as u64 {
+        return Err(IrError::TooLong { frames });
+    }
+    Ok(frames as usize)
+}
+
 impl PreparedIr {
     pub fn load(source: IrSource<'_>, rate: u32, size: f32, trim: f32) -> Result<Self, IrError> {
         let size = finite(size, 1.0).clamp(0.5, 2.0);
@@ -136,20 +207,8 @@ fn load_wav(path: &Path, effective_rate: u32) -> Result<(Vec<StereoFrame>, bool)
     let mut wav =
         hound::WavReader::open(path).map_err(|error| IrError::Decode(error.to_string()))?;
     let spec = wav.spec();
-    if !(1..=2).contains(&spec.channels) || !(8_000..=192_000).contains(&spec.sample_rate) {
-        return Err(IrError::UnsupportedWav);
-    }
     let source_frames = wav.duration();
-    if source_frames > MAX_IR_SOURCE_FRAMES {
-        return Err(IrError::SourceTooLong {
-            frames: source_frames,
-        });
-    }
-    let frames = (u64::from(source_frames) * u64::from(effective_rate))
-        .div_ceil(u64::from(spec.sample_rate));
-    if frames > MAX_IR_FRAMES as u64 {
-        return Err(IrError::TooLong { frames });
-    }
+    checked_wav_frames(spec, source_frames, effective_rate)?;
     let mono = spec.channels == 1;
     let read = |sample: Result<f32, hound::Error>| {
         sample.map_err(|error| IrError::Decode(error.to_string()))
@@ -195,37 +254,32 @@ fn load_wav(path: &Path, effective_rate: u32) -> Result<(Vec<StereoFrame>, bool)
 /// exponentially decaying seeded stereo noise tail. The spring uses
 /// dispersive descending chirps in evenly spaced returns.
 fn factory_ir(kind: FactoryIr, effective_rate: u32) -> Vec<StereoFrame> {
-    let (seconds, onset, color, taps, mut seed): (f32, f32, f32, &[(f32, f32)], u32) = match kind {
+    let (onset, color, taps, mut seed): (f32, f32, &[(f32, f32)], u32) = match kind {
         FactoryIr::Room => (
-            0.46,
             0.009,
             0.48,
             &[(0.004, 0.6), (0.011, -0.5), (0.021, 0.35)],
             0x9186_3af1,
         ),
         FactoryIr::Chamber => (
-            0.85,
             0.016,
             0.35,
             &[(0.008, 0.55), (0.021, 0.5), (0.033, -0.33)],
             0x13d2_aaef,
         ),
         FactoryIr::Plate => (
-            1.45,
             0.004,
             0.65,
             &[(0.002, 0.4), (0.009, -0.24), (0.015, 0.17)],
             0x27ec_9b6b,
         ),
         FactoryIr::Hall => (
-            2.45,
             0.061,
             0.24,
             &[(0.018, 0.52), (0.036, 0.34), (0.052, -0.31)],
             0x9acc_278d,
         ),
         FactoryIr::Spring => (
-            0.96,
             0.031,
             0.68,
             &[(0.006, -0.3), (0.037, 0.4), (0.067, -0.26)],
@@ -233,7 +287,7 @@ fn factory_ir(kind: FactoryIr, effective_rate: u32) -> Vec<StereoFrame> {
         ),
     };
     let rate = effective_rate.max(1) as f32;
-    let len = ((seconds * rate).ceil() as usize).clamp(1, MAX_IR_FRAMES);
+    let len = factory_ir_frames(kind, effective_rate);
     let mut left = 0.0;
     let mut right = 0.0;
     let mut noise = || {
@@ -392,6 +446,10 @@ impl ConvolutionReverb {
         }
         if self.left.adopt(&mut old.left) && self.right.adopt(&mut old.right) {
             self.damping_state = old.damping_state;
+            self.mix.copy_manual_from(&old.mix);
+            self.damping.copy_manual_from(&old.damping);
+            self.width.copy_manual_from(&old.width);
+            self.predelay.copy_manual_from(&old.predelay);
             self.delay.adopt(&mut old.delay);
             true
         } else {

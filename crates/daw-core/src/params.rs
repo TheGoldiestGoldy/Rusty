@@ -138,7 +138,7 @@ pub const MIXER_VOLUME: u16 = 0;
 pub const MIXER_PAN: u16 = 1;
 
 /// Cells in an effect's parameter bank. Indices 0..8 are the EQ band gains.
-pub const EFFECT_PARAM_COUNT: usize = 55;
+pub const EFFECT_PARAM_COUNT: usize = 57;
 
 /// Fixed slots of a built-in effect's parameters (shared by every kind; a
 /// kind uses the slots [`effect_params`] lists for it).
@@ -208,6 +208,8 @@ pub enum EffectParam {
     UtilityPhase = 52,
     UtilitySwap = 53,
     UtilityDc = 54,
+    SpatialPredelay = 55,
+    SpatialWidth = 56,
 }
 
 impl EffectParam {
@@ -239,6 +241,19 @@ pub fn effect_params(kind: BuiltinEffectKind) -> &'static [(u16, &'static str, f
             (9, "Decay", 0.2, 8.0),
             (10, "Damp", 0.0, 1.0),
         ],
+        BuiltinEffectKind::Convolution => &[
+            (8, "Mix", 0.0, 1.0),
+            (10, "Damp", 0.0, 1.0),
+            (55, "Predelay", 0.0, 500.0),
+            (56, "Width", 0.0, 2.0),
+        ],
+        BuiltinEffectKind::PlateHall => &[
+            (8, "Mix", 0.0, 1.0),
+            (9, "Decay", 0.2, 8.0),
+            (10, "Damp", 0.0, 1.0),
+            (56, "Width", 0.0, 2.0),
+        ],
+        BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner => &[],
         BuiltinEffectKind::Compressor => &[
             (11, "Threshold", -60.0, 0.0),
             (12, "Ratio", 1.0, 20.0),
@@ -660,12 +675,12 @@ const fn effect_param_unit(index: u16) -> ParamUnit {
         8 | 10 | 21 | 28 | 32 | 43 | 44 => ParamUnit::Percent,
         9 => ParamUnit::Seconds,
         12 => ParamUnit::Ratio,
-        13 | 14 | 20 | 42 => ParamUnit::Milliseconds,
+        13 | 14 | 20 | 42 | 55 => ParamUnit::Milliseconds,
         17 | 23 | 24 | 27 | 31 | 51 => ParamUnit::Hertz,
         18 | 22 | 26 | 46 | 50 | 53 | 54 => ParamUnit::Boolean,
         19 | 25 | 30 | 33 | 35 | 52 => ParamUnit::Choice,
         40 => ParamUnit::Bits,
-        41 | 49 => ParamUnit::Multiplier,
+        41 | 49 | 56 => ParamUnit::Multiplier,
         _ => ParamUnit::Unitless,
     }
 }
@@ -751,6 +766,8 @@ impl BuiltinEffect {
             crate::choice_index(&crate::UtilityPhase::ALL, utility.phase);
         values[EffectParam::UtilitySwap.index()] = flag(utility.swap);
         values[EffectParam::UtilityDc.index()] = flag(utility.dc_filter);
+        values[EffectParam::SpatialPredelay.index()] = self.spatial.predelay_ms;
+        values[EffectParam::SpatialWidth.index()] = self.spatial.width;
         values
     }
 
@@ -863,6 +880,8 @@ impl BuiltinEffect {
             }
             i if i == EffectParam::UtilitySwap.index() => self.utility.swap = value >= 0.5,
             i if i == EffectParam::UtilityDc.index() => self.utility.dc_filter = value >= 0.5,
+            i if i == EffectParam::SpatialPredelay.index() => self.spatial.predelay_ms = value,
+            i if i == EffectParam::SpatialWidth.index() => self.spatial.width = value,
             _ => return false,
         }
         true
@@ -882,7 +901,17 @@ impl BuiltinEffect {
     /// A copy with every live parameter at its default: two effects whose
     /// `without_live_params` are equal differ only in knob positions.
     pub fn without_live_params(&self) -> Self {
-        let defaults = Self::new(self.kind);
+        let mut defaults = Self::defaults_for_metadata(self.kind);
+        match self.kind {
+            BuiltinEffectKind::Convolution => {
+                defaults.spatial.response = self.spatial.response.clone();
+                defaults.spatial.size = self.spatial.size;
+                defaults.spatial.trim = self.spatial.trim;
+            }
+            BuiltinEffectKind::PlateHall => defaults.spatial.voice = self.spatial.voice,
+            BuiltinEffectKind::Eq8 => defaults.spatial.eq_overlay = self.spatial.eq_overlay,
+            _ => {}
+        }
         Self {
             uid: self.uid,
             kind: self.kind,
@@ -990,7 +1019,7 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
 mod tests {
     use super::*;
 
-    const EFFECT_KINDS: [BuiltinEffectKind; 12] = [
+    const EFFECT_KINDS: [BuiltinEffectKind; 16] = [
         BuiltinEffectKind::Eq3,
         BuiltinEffectKind::Eq8,
         BuiltinEffectKind::VocalReverb,
@@ -1003,6 +1032,10 @@ mod tests {
         BuiltinEffectKind::Bitcrusher,
         BuiltinEffectKind::Chorus,
         BuiltinEffectKind::Utility,
+        BuiltinEffectKind::Convolution,
+        BuiltinEffectKind::PlateHall,
+        BuiltinEffectKind::Spectrum,
+        BuiltinEffectKind::Tuner,
     ];
 
     #[test]
@@ -1048,6 +1081,9 @@ mod tests {
                 BuiltinEffectKind::Bitcrusher => &[40, 41, 8],
                 BuiltinEffectKind::Chorus => &[31, 30, 32, 42, 43, 44, 45, 46, 8],
                 BuiltinEffectKind::Utility => &[47, 48, 49, 50, 51, 52, 53, 54],
+                BuiltinEffectKind::Convolution => &[8, 10, 55, 56],
+                BuiltinEffectKind::PlateHall => &[8, 9, 10, 56],
+                BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner => &[],
             };
             let actual: Vec<u16> = effect_param_infos(kind).map(|info| info.index).collect();
             assert_eq!(actual, expected, "{kind:?}");

@@ -8,11 +8,14 @@
 // generation once per block and retargets per-sample glides, so a knob
 // never rebuilds the graph and never zippers. Filters recompute their
 // coefficients at most once per `COEFF_INTERVAL` frames while moving.
+mod spatial;
+use spatial::SpatialUnit;
 use std::sync::Arc;
 
 use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
 use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 
+use crate::analysis::{AnalysisReader, AnalysisTap, analysis_tap};
 use crate::arrangement_schedule::AutomationSpan;
 use crate::beat_effects::{Bitcrusher, Chorus, Delay, Filter, Limiter, RackTempo, Saturator};
 use crate::graph::StereoFrame;
@@ -82,6 +85,8 @@ struct RackUnit {
     params: Option<Arc<EffectParams>>,
     seen: u32,
     unit: EffectUnit,
+    analysis_tap: Option<AnalysisTap>,
+    analysis_reader: Option<AnalysisReader>,
     curves: Vec<(daw_core::params::DeviceParamInfo, AutomationSpan)>,
 }
 
@@ -96,6 +101,21 @@ impl RackUnit {
 }
 
 impl EffectRack {
+    pub fn spatial_memory(
+        specs: &[BuiltinEffect],
+        sample_rate: u32,
+    ) -> crate::spatial::SpatialMemory {
+        specs.iter().take(BUILTIN_KEY_SLOTS).fold(
+            crate::spatial::SpatialMemory::default(),
+            |mut memory, spec| {
+                let item = spatial::estimate(spec, sample_rate);
+                memory.resident = memory.resident.saturating_add(item.resident);
+                memory.transient = memory.transient.max(item.transient);
+                memory
+            },
+        )
+    }
+
     /// Build with private parameter banks (offline renders, tests).
     pub fn prepare(specs: &[BuiltinEffect], sample_rate: u32) -> Self {
         Self::prepare_with_tempo(specs, sample_rate, RackTempo::default())
@@ -172,12 +192,31 @@ impl EffectRack {
                     BuiltinEffectKind::Utility => {
                         EffectUnit::Utility(Box::new(Utility::new(spec, sample_rate)))
                     }
+                    BuiltinEffectKind::Convolution
+                    | BuiltinEffectKind::PlateHall
+                    | BuiltinEffectKind::Spectrum
+                    | BuiltinEffectKind::Tuner => {
+                        EffectUnit::Spatial(SpatialUnit::prepare(spec, sample_rate), sample_rate)
+                    }
+                };
+                let (analysis_tap, analysis_reader) = if matches!(
+                    spec.kind,
+                    BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner
+                ) || (spec.kind == BuiltinEffectKind::Eq8
+                    && spec.spatial.eq_overlay)
+                {
+                    let (tap, reader) = analysis_tap(sample_rate);
+                    (Some(tap), Some(reader))
+                } else {
+                    (None, None)
                 };
                 RackUnit {
                     uid: spec.uid,
                     params: Some(params),
                     seen,
                     unit,
+                    analysis_tap,
+                    analysis_reader,
                     curves: Vec::with_capacity(daw_core::params::effect_params(spec.kind).len()),
                 }
             })
@@ -203,6 +242,8 @@ impl EffectRack {
             params: None,
             seen: 0,
             unit: EffectUnit::Live(Box::new(effect)),
+            analysis_tap: None,
+            analysis_reader: None,
             curves: Vec::new(),
         });
     }
@@ -320,7 +361,7 @@ impl EffectRack {
         // back to its self key when its slot is disconnected.
         let output = inserts.iter_mut().fold(pre_fx, |frame, unit| {
             unit.advance_curves();
-            match &mut unit.unit {
+            let rendered = match &mut unit.unit {
                 EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
                 EffectUnit::Live(plugin) if plugin.has_sidechain() => {
                     let slot = plugin.sidechain_slot();
@@ -332,7 +373,11 @@ impl EffectRack {
                     plugin.process_with_key(frame, key)
                 }
                 other => other.process(frame, position),
+            };
+            if let Some(tap) = &mut unit.analysis_tap {
+                tap.capture(rendered);
             }
+            rendered
         });
         (pre_fx, output)
     }
@@ -505,6 +550,7 @@ impl EffectRack {
                 EffectUnit::Bitcrusher(crusher) => crusher.clear_automation(),
                 EffectUnit::Chorus(chorus) => chorus.clear_automation(),
                 EffectUnit::Reverb(reverb) => reverb.clear_automation(),
+                EffectUnit::Spatial(device, _) => device.clear_automation(),
                 EffectUnit::Compressor(comp) => comp.clear_automation(),
                 EffectUnit::Delay(delay) => delay.clear_automation(),
                 EffectUnit::Saturator(sat) => sat.clear_automation(),
@@ -526,6 +572,9 @@ impl EffectRack {
     pub fn reset(&mut self) {
         for unit in &mut self.units {
             unit.unit.reset();
+            if let Some(tap) = &mut unit.analysis_tap {
+                tap.discontinuity();
+            }
         }
     }
 
@@ -604,6 +653,64 @@ impl EffectRack {
         matched
     }
 
+    pub(crate) fn take_analysis_readers(&mut self, into: &mut Vec<(u64, AnalysisReader)>) {
+        into.extend(
+            self.units
+                .iter_mut()
+                .filter_map(|unit| unit.analysis_reader.take().map(|reader| (unit.uid, reader))),
+        );
+    }
+
+    pub(crate) fn native_spatial_tail(&self) -> u64 {
+        self.units
+            .iter()
+            .filter_map(|unit| match &unit.unit {
+                EffectUnit::Spatial(spatial, _) => Some(spatial.tail()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    pub(crate) fn spatial_workload_frames(&self) -> u64 {
+        self.units
+            .iter()
+            .filter_map(|unit| match &unit.unit {
+                EffectUnit::Spatial(spatial, _) => Some(spatial.workload_frames()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    pub(crate) fn impulse_response_error(&self) -> Option<(u64, &crate::spatial::IrError)> {
+        self.units.iter().find_map(|unit| match &unit.unit {
+            EffectUnit::Spatial(spatial, _) => spatial.error().map(|error| (unit.uid, error)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn adopt_spatial_state_from(&mut self, old: &mut Self) {
+        for unit in &mut self.units {
+            if let EffectUnit::Spatial(next, _) = &mut unit.unit
+                && let Some(previous) = old.units.iter_mut().find(|old| old.uid == unit.uid)
+                && let EffectUnit::Spatial(previous, _) = &mut previous.unit
+                && next.adopt(previous)
+            {
+                unit.seen = 0;
+            }
+        }
+    }
+
+    pub(crate) fn finish_spatial_overlap(&mut self, old: &mut Self) {
+        for unit in &mut self.units {
+            if let EffectUnit::Spatial(next, _) = &mut unit.unit
+                && let Some(previous) = old.units.iter_mut().find(|old| old.uid == unit.uid)
+                && let EffectUnit::Spatial(previous, _) = &mut previous.unit
+            {
+                next.finish_overlap(previous);
+            }
+        }
+    }
+
     /// Move each running live plug-in bridge of `other` whose stamped
     /// [`LivePluginEffect::runtime_key`] matches a unit here into this rack,
     /// so the worker process and its bridge survive the graph swap. The
@@ -657,6 +764,7 @@ enum EffectUnit {
     Bitcrusher(Bitcrusher),
     Chorus(Box<Chorus>),
     Utility(Box<Utility>),
+    Spatial(SpatialUnit, u32),
     Live(Box<LivePluginEffect>),
 }
 
@@ -680,6 +788,7 @@ impl EffectUnit {
             Self::Bitcrusher(crusher) => crusher.automate(param, value, frames),
             Self::Chorus(chorus) => chorus.automate(param, value, frames),
             Self::Utility(utility) => utility.automate(param, value, frames),
+            Self::Spatial(device, _) => device.set_control(param, value, frames, true),
             Self::Reverb(reverb) if param == P::Wet as u16 => reverb.automate_wet(value, frames),
             Self::Reverb(reverb) if param == P::Decay as u16 => {
                 reverb.automate_decay(value, frames)
@@ -707,6 +816,7 @@ impl EffectUnit {
             Self::Bitcrusher(crusher) => crusher.process(frame),
             Self::Chorus(chorus) => chorus.process(frame, position),
             Self::Utility(utility) => utility.process(frame),
+            Self::Spatial(device, _) => device.process(frame),
             Self::Live(plugin) => plugin.process(frame),
         }
     }
@@ -723,6 +833,7 @@ impl EffectUnit {
             Self::Bitcrusher(crusher) => crusher.reset(),
             Self::Chorus(chorus) => chorus.reset(),
             Self::Utility(utility) => utility.reset(),
+            Self::Spatial(device, _) => device.reset(),
             Self::Live(plugin) => plugin.reset(),
         }
     }
@@ -739,6 +850,7 @@ impl EffectUnit {
             Self::Bitcrusher(crusher) => crusher.retarget(values),
             Self::Chorus(chorus) => chorus.retarget(values),
             Self::Utility(utility) => utility.retarget(values),
+            Self::Spatial(device, rate) => device.retarget(values, *rate),
             Self::Live(_) => {}
         }
     }
@@ -764,6 +876,7 @@ impl EffectUnit {
             Self::Bitcrusher(_) => BuiltinEffectKind::Bitcrusher,
             Self::Chorus(_) => BuiltinEffectKind::Chorus,
             Self::Utility(_) => BuiltinEffectKind::Utility,
+            Self::Spatial(device, _) => device.kind(),
             Self::Live(_) => return None,
         })
     }
@@ -781,6 +894,7 @@ impl EffectUnit {
             Self::Bitcrusher(_) => Some(10),
             Self::Chorus(_) => Some(11),
             Self::Utility(_) => Some(12),
+            Self::Spatial(device, _) => Some(device.kind_tag()),
             Self::Live(_) => None,
         }
     }
@@ -819,6 +933,7 @@ impl EffectUnit {
                 a.copy_state_from(b);
                 true
             }
+            (Self::Spatial(a, _), Self::Spatial(b, _)) => a.copy_small_state_from(b),
             _ => false,
         }
     }
@@ -2587,7 +2702,7 @@ mod tests {
                 i if i == P::UtilityDc.index() => unit.dc.current(),
                 _ => panic!("unknown utility parameter"),
             },
-            EffectUnit::Live(_) => unreachable!(),
+            EffectUnit::Live(_) | EffectUnit::Spatial(_, _) => unreachable!(),
         }
     }
 

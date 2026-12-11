@@ -304,4 +304,49 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn plate_hall_modulated_damping_stays_finite_and_flushes_the_quiet_tail() {
+        let rate = 48_000;
+        for voice in [FdnVoice::Plate, FdnVoice::Hall] {
+            let mut effect = PlateHall::new(voice, rate, 1.0, 8.0, 0.1, 1.0);
+            let mut seed = 0x1147_2ab1_u32;
+            let mut peak = 0.0_f32;
+            assert_no_alloc(|| {
+                for frame in 0..(2 * rate) {
+                    if frame % 127 == 0 {
+                        let s = ((frame / 127) % 80) as f32 / 79.0;
+                        effect.set_control(ReverbControl::Damping, s, 127, true);
+                        effect.set_control(ReverbControl::Decay, 0.2 + 7.8 * s, 127, true);
+                    }
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let signal = (seed >> 8) as f32 / 8_388_608.0 - 1.0;
+                    let wet = effect.process(StereoFrame {
+                        left: signal,
+                        right: -0.5 * signal,
+                    });
+                    assert!(wet.left.is_finite() && wet.right.is_finite());
+                    peak = peak.max(wet.left.abs()).max(wet.right.abs());
+                }
+                effect.set_control(ReverbControl::Decay, 0.2, 0, true);
+                for _ in 0..(4 * rate) {
+                    effect.process(StereoFrame::ZERO);
+                }
+                let last = effect.process(StereoFrame::ZERO);
+                assert!(last.left.abs() < 1e-14 && last.right.abs() < 1e-14);
+                for line in &effect.lines {
+                    assert!(
+                        line.delay
+                            .iter()
+                            .all(|sample| *sample == 0.0 || sample.abs() >= 1e-20)
+                    );
+                    assert!(
+                        !line.damping_state.is_subnormal() && !line.modulation_state.is_subnormal()
+                    );
+                }
+            });
+            assert!(peak > 0.05 && peak < 16.0, "{voice:?}: {peak}");
+        }
+    }
 }

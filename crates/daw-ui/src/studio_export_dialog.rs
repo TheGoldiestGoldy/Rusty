@@ -580,7 +580,7 @@ impl Studio {
         self.project = previous;
         let compiled = compiled?;
         let tail = match (tail_mode, options.range) {
-            (true, _) => u64::from(source_rate) * 10,
+            (true, _) => (u64::from(source_rate) * 10).max(compiled.tail_frames),
             (_, ExportRange::Song) => compiled.tail_frames + u64::from(source_rate) / 2,
             _ => 0,
         };

@@ -2,7 +2,7 @@
 use super::{BuiltinEffect, BuiltinEffectKind, GLIDE_S, P, StereoFrame, Values, glide_frames};
 use crate::spatial::{
     ConvolutionControls, ConvolutionReverb, FactoryIr, FdnVoice, IrError, IrSource, PlateHall,
-    PreparedIr, ReverbControl,
+    PreparedIr, ReverbControl, SpatialMemory, convolution_memory,
 };
 use daw_core::spatial_fx::{self, ImpulseResponse};
 
@@ -15,20 +15,52 @@ pub(super) enum SpatialUnit {
     Tuner,
 }
 
+fn convolution_source(response: &ImpulseResponse) -> IrSource<'_> {
+    match response {
+        ImpulseResponse::Factory(kind) => IrSource::Factory(match kind {
+            spatial_fx::FactoryIr::Room => FactoryIr::Room,
+            spatial_fx::FactoryIr::Chamber => FactoryIr::Chamber,
+            spatial_fx::FactoryIr::Plate => FactoryIr::Plate,
+            spatial_fx::FactoryIr::Hall => FactoryIr::Hall,
+            spatial_fx::FactoryIr::Spring => FactoryIr::Spring,
+        }),
+        ImpulseResponse::Wav(path) => IrSource::Wav(path),
+    }
+}
+
+pub(super) fn estimate(spec: &BuiltinEffect, rate: u32) -> SpatialMemory {
+    if !spec.enabled {
+        return SpatialMemory::default();
+    }
+    match spec.kind {
+        BuiltinEffectKind::Convolution => convolution_memory(
+            convolution_source(&spec.spatial.response),
+            rate,
+            spec.spatial.size,
+            spec.spatial.trim,
+        )
+        .unwrap_or_default(),
+        BuiltinEffectKind::PlateHall => SpatialMemory {
+            resident: rate as usize * 2 + 4096,
+            transient: 0,
+        },
+        BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner => SpatialMemory {
+            resident: 256 * 1024,
+            transient: 0,
+        },
+        BuiltinEffectKind::Eq8 if spec.spatial.eq_overlay => SpatialMemory {
+            resident: 256 * 1024,
+            transient: 0,
+        },
+        _ => SpatialMemory::default(),
+    }
+}
+
 impl SpatialUnit {
     pub fn prepare(spec: &BuiltinEffect, rate: u32) -> Self {
         match spec.kind {
             BuiltinEffectKind::Convolution => {
-                let source = match &spec.spatial.response {
-                    ImpulseResponse::Factory(kind) => IrSource::Factory(match kind {
-                        spatial_fx::FactoryIr::Room => FactoryIr::Room,
-                        spatial_fx::FactoryIr::Chamber => FactoryIr::Chamber,
-                        spatial_fx::FactoryIr::Plate => FactoryIr::Plate,
-                        spatial_fx::FactoryIr::Hall => FactoryIr::Hall,
-                        spatial_fx::FactoryIr::Spring => FactoryIr::Spring,
-                    }),
-                    ImpulseResponse::Wav(path) => IrSource::Wav(path),
-                };
+                let source = convolution_source(&spec.spatial.response);
                 match PreparedIr::load(source, rate, spec.spatial.size, spec.spatial.trim) {
                     Ok(ir) => Self::Convolution(Box::new(ConvolutionReverb::new(
                         &ir,

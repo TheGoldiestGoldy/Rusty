@@ -3430,3 +3430,181 @@ fn live_session_take_begin_cancel_replacement_and_retirement_do_not_allocate() {
     assert_eq!(second_frames.slots(), 20);
     assert!(second_frames.pop().unwrap().left.abs() > 0.0001);
 }
+
+#[test]
+fn spatial_convolution_fdn_spectrum_and_tuner_remain_allocation_free_through_a_live_swap() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+    let rate = 48_000;
+    let mut effects = [
+        BuiltinEffect::new(BuiltinEffectKind::Convolution),
+        BuiltinEffect::new(BuiltinEffectKind::PlateHall),
+        BuiltinEffect::new(BuiltinEffectKind::Spectrum),
+        BuiltinEffect::new(BuiltinEffectKind::Tuner),
+    ];
+    effects[0].spatial.predelay_ms = 25.5;
+    let samples: std::sync::Arc<[_]> = (0..4096)
+        .map(|frame| {
+            let tone = (frame as f32 * std::f32::consts::TAU * 440.0 / rate as f32).sin() * 0.4;
+            StereoFrame {
+                left: tone,
+                right: -tone * 0.5,
+            }
+        })
+        .collect();
+    let graph = || {
+        let mut builder = GraphBuilder::new(rate);
+        let mut node = NodeSpec::audio(
+            1,
+            Source::Samples {
+                frames: std::sync::Arc::clone(&samples),
+                start_frame: 0,
+            },
+        );
+        node.effects = EffectRack::prepare(&effects, rate);
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let graph = builder.build().unwrap();
+        assert_eq!(graph.node_output_latency(2), Some(0));
+        graph
+    };
+    let mut first = graph();
+    let mut readers = first.take_analysis_readers();
+    assert_eq!(readers.len(), 2);
+    for (_, reader) in &mut readers {
+        reader.set_active(true);
+    }
+    let (mut control, mut engine) = create_engine(first);
+    let (mut expected_control, mut expected_engine) = create_engine(graph());
+    control.immediate(EngineCommand::Play).unwrap();
+    expected_control.immediate(EngineCommand::Play).unwrap();
+    let mut before = [0.0; 574];
+    let mut expected = [0.0; 574];
+    for _ in 0..15 {
+        assert_no_alloc(|| engine.process_interleaved(&mut before, 2));
+        expected_engine.process_interleaved(&mut expected, 2);
+        assert_eq!(before, expected);
+    }
+    let mut candidate = graph();
+    let mut next_readers = candidate.take_analysis_readers();
+    for (_, reader) in &mut next_readers {
+        reader.set_active(true);
+    }
+    assert!(control.replace_graph_live(candidate, 1).is_ok());
+    let mut block = [0.0; 64];
+    let mut expected = [0.0; 64];
+    assert_no_alloc(|| {
+        for _ in 0..240 {
+            engine.process_interleaved(&mut block, 2);
+            expected_engine.process_interleaved(&mut expected, 2);
+            assert_eq!(
+                block, expected,
+                "compatible effect state should survive the fade"
+            );
+        }
+    });
+    assert!(control.collect_retired() > 0);
+    assert!(next_readers[0].1.spectrum(0.0, 0.0, false).is_some());
+}
+
+/// Measured product graph workload. Run the release test with --ignored and
+/// --nocapture on the reference host. Allocation and PCM assertions are in
+/// the focused tests; this reports callback timing without imposing a
+/// nondeterministic wall-clock requirement on other CI machines.
+#[test]
+#[ignore = "opt-in callback timing probe"]
+fn spatial_product_graph_callback_cost() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+    use std::{hint::black_box, time::Instant};
+
+    for rate in [48_000_u32, 96_000, 192_000] {
+        for (label, kinds) in [
+            ("baseline", &[][..]),
+            ("convolution", &[BuiltinEffectKind::Convolution][..]),
+            ("plate_hall", &[BuiltinEffectKind::PlateHall][..]),
+            ("spectrum", &[BuiltinEffectKind::Spectrum][..]),
+            ("tuner", &[BuiltinEffectKind::Tuner][..]),
+            (
+                "stack",
+                &[
+                    BuiltinEffectKind::Convolution,
+                    BuiltinEffectKind::Convolution,
+                    BuiltinEffectKind::PlateHall,
+                    BuiltinEffectKind::Spectrum,
+                    BuiltinEffectKind::Tuner,
+                ][..],
+            ),
+        ] {
+            let specs: Vec<_> = kinds
+                .iter()
+                .map(|&kind| {
+                    let mut device = BuiltinEffect::new(kind);
+                    device.spatial.response = daw_core::spatial_fx::ImpulseResponse::Factory(
+                        daw_core::spatial_fx::FactoryIr::Hall,
+                    );
+                    device.spatial.size = 2.0;
+                    device
+                })
+                .collect();
+            let make_graph = || {
+                let mut builder = GraphBuilder::new(rate);
+                let mut node = NodeSpec::audio(
+                    1,
+                    Source::Tone {
+                        frequency_hz: 440.0,
+                        phase: 0.0,
+                    },
+                );
+                node.effects = EffectRack::prepare(&specs, rate);
+                builder.add_node(node).add_node(NodeSpec::master(2));
+                builder.route(1, 2, 1.0);
+                builder.build().unwrap()
+            };
+            let mut graph = make_graph();
+            let frames = graph.spatial_workload_frames();
+            let mut readers = graph.take_analysis_readers();
+            for (_, reader) in &mut readers {
+                reader.set_active(true);
+            }
+            let (mut control, mut engine) = create_engine(graph);
+            control.immediate(EngineCommand::Play).unwrap();
+            let mut buffer = [0.0; 64];
+            for index in 0..6500 {
+                engine.process_interleaved(&mut buffer, 2);
+                if index % 120 == 119 {
+                    for (_, reader) in &mut readers {
+                        black_box(reader.spectrum(0.0, 0.0, false));
+                    }
+                }
+            }
+            let callback_ns = 32_000_000_000_u64 / u64::from(rate);
+            let mut durations = Vec::with_capacity(2_000);
+            for index in 0..2000 {
+                let then = Instant::now();
+                engine.process_interleaved(&mut buffer, 2);
+                durations.push(then.elapsed().as_nanos());
+                black_box(&buffer);
+                if index % 120 == 119 {
+                    for (_, reader) in &mut readers {
+                        black_box(reader.spectrum(0.0, 0.0, false));
+                    }
+                }
+            }
+            durations.sort_unstable();
+            let mean = durations.iter().sum::<u128>() as f64 / 2000.0;
+            let p99 = durations[1980] as f64;
+            let missed = durations
+                .iter()
+                .filter(|&&time| time > u128::from(callback_ns))
+                .count();
+            eprintln!(
+                "SPATIAL_PRODUCT rate={rate} callback=32 fixture={label} prepared_ir_frames={frames} mean_us={:.2} p99_us={:.2} max_us={:.2} p99_deadline_pct={:.1} missed={missed}/2000",
+                mean / 1e3,
+                p99 / 1e3,
+                durations[1999] as f64 / 1e3,
+                100.0 * p99 / callback_ns as f64
+            );
+        }
+    }
+}

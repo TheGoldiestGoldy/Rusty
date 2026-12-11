@@ -1065,11 +1065,13 @@ impl RenderEngine {
         }
         self.fade_left -= 1;
         if self.fade_left == 0
-            && let Some(old) = self.fading.take()
-            && let Err(rtrb::PushError::Full(old)) = self.retired.push(old)
+            && let Some(mut old) = self.fading.take()
         {
-            // Unreachable: adoption reserved this slot.
-            std::mem::forget(old);
+            self.graph.finish_spatial_overlap(&mut old);
+            if let Err(rtrb::PushError::Full(old)) = self.retired.push(old) {
+                // Unreachable: adoption reserved this slot.
+                std::mem::forget(old);
+            }
         }
         // Written so a signal equal in both graphs passes bit-exactly.
         StereoFrame {

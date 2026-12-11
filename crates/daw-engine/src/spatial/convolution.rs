@@ -7,7 +7,7 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-const P: usize = 256;
+pub(super) const P: usize = 256;
 const FFT: usize = 2 * P;
 const BINS: usize = P + 1;
 const _: () = assert!(P >= crate::engine::LIVE_SWAP_FADE_FRAMES as usize);

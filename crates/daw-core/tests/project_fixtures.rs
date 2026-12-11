@@ -334,6 +334,14 @@ fn full_project() -> Project {
     {
         effect.uid = 101 + n as u64;
     }
+    let mut convolution = BuiltinEffect::new(BuiltinEffectKind::Convolution);
+    convolution.uid = 7008;
+    convolution.spatial.response =
+        daw_core::spatial_fx::ImpulseResponse::Wav("media/impulse.wav".into());
+    convolution.spatial.width = 0.6;
+    project.tracks[0].effects.push(convolution.clone());
+    convolution.uid = 7009;
+    project.master.effects.push(convolution);
     // Keep legacy fixture effect IDs when adding the mixed-order example.
     let keys = project.track_mut(3).unwrap();
     let mut filter = BuiltinEffect::new(BuiltinEffectKind::Filter);

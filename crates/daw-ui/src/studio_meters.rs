@@ -37,7 +37,7 @@ impl Studio {
             }
             TrackKind::Group => nodes.extend(Self::group_node(track.id).ok()),
             TrackKind::Return => nodes.extend(Self::return_node(track.id).ok()),
-            TrackKind::Audio if track.has_interleaved_effects()
+            TrackKind::Audio if (track.has_interleaved_effects() || Self::audio_uses_spatial_insert(&track.effects))
                 && (view == View::Session || track.frozen.is_none()) => {
                 nodes.extend(Self::live_audio_bus_node(track.id).ok());
             }

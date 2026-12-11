@@ -267,6 +267,14 @@ pub struct AnalysisReader {
     tuner: Option<Tune>,
 }
 
+impl std::fmt::Debug for AnalysisReader {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("AnalysisReader")
+            .field("rate", &self.rate)
+            .finish_non_exhaustive()
+    }
+}
+
 pub fn analysis_tap(sample_rate: u32) -> (AnalysisTap, AnalysisReader) {
     let (producer, consumer) = RingBuffer::new(2 * N);
     let active = Arc::new(AtomicBool::new(false));

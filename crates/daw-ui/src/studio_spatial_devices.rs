@@ -64,7 +64,10 @@ fn draw_convolution(
     ui.data_mut(|data| {
         data.insert_temp(ui.id().with(("convolution page", track, effect.uid)), shape);
     });
-    let defaults = BuiltinEffect::defaults_for_metadata(effect.kind);
+    let default = |param| {
+        daw_core::params::effect_param_info(effect.kind, param as u16)
+            .map_or(0.0, |info| info.default)
+    };
     let response = &mut effect.spatial.response;
     let response_name = response.path().map_or_else(
         || match *response {
@@ -116,7 +119,7 @@ fn draw_convolution(
                 Pos2::new(start, y),
                 Pos2::new(start + distance / 5.0 * value, y),
             ],
-            Stroke::new(2.0, color),
+            Stroke::new(2.0_f32, color),
         );
     }
     if shape {
@@ -147,7 +150,7 @@ fn draw_convolution(
                 "mix",
                 &mut effect.wet,
                 0.0..=1.0,
-                defaults.wet,
+                default(daw_core::EffectParam::Wet),
                 EG_COBALT,
                 spatial_percent,
             );
@@ -165,7 +168,7 @@ fn draw_convolution(
                 "damp",
                 &mut effect.tone,
                 0.0..=1.0,
-                defaults.tone,
+                default(daw_core::EffectParam::Tone),
                 EG_BONE,
                 spatial_percent,
             );
@@ -201,7 +204,10 @@ fn draw_convolution(
 }
 
 fn draw_plate_hall(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> bool {
-    let defaults = BuiltinEffect::defaults_for_metadata(effect.kind);
+    let default = |param| {
+        daw_core::params::effect_param_info(effect.kind, param as u16)
+            .map_or(0.0, |info| info.default)
+    };
     let mut changed = false;
     ui.horizontal(|ui| {
         for voice in [FdnVoice::Plate, FdnVoice::Hall] {
@@ -221,21 +227,21 @@ fn draw_plate_hall(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> bool {
             center - Vec2::new(length, 0.0),
             center + Vec2::new(length, 0.0),
         ],
-        Stroke::new(2.0, EG_AMBER),
+        Stroke::new(2.0_f32, EG_AMBER),
     );
     painter.line_segment(
         [
             center - Vec2::new(width, 10.0),
             center - Vec2::new(width, -10.0),
         ],
-        Stroke::new(2.0, EG_EMBER),
+        Stroke::new(2.0_f32, EG_EMBER),
     );
     painter.line_segment(
         [
             center + Vec2::new(width, -10.0),
             center + Vec2::new(width, 10.0),
         ],
-        Stroke::new(2.0, EG_EMBER),
+        Stroke::new(2.0_f32, EG_EMBER),
     );
     painter.circle_filled(
         center - Vec2::new(0.0, 7.0),
@@ -253,7 +259,7 @@ fn draw_plate_hall(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> bool {
             "mix",
             &mut effect.wet,
             0.0..=1.0,
-            defaults.wet,
+            default(daw_core::EffectParam::Wet),
             EG_COBALT,
             spatial_percent,
         );
@@ -262,7 +268,7 @@ fn draw_plate_hall(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> bool {
             "decay",
             &mut effect.decay_s,
             0.2..=8.0,
-            defaults.decay_s,
+            default(daw_core::EffectParam::Decay),
             EG_AMBER,
             |v| format!("{v:.1} s"),
         );
@@ -271,7 +277,7 @@ fn draw_plate_hall(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> bool {
             "damp",
             &mut effect.tone,
             0.0..=1.0,
-            defaults.tone,
+            default(daw_core::EffectParam::Tone),
             EG_BONE,
             spatial_percent,
         );
@@ -306,8 +312,18 @@ fn draw_spectrum_trace(
     let points = (0..=steps)
         .map(|step| {
             let fraction = step as f32 / steps as f32;
-            let hz = (from + (to - from) * fraction).exp();
-            let db = bins[(hz / bin_hz).round().min((bins.len() - 1) as f32) as usize];
+            let at = |edge: f32| {
+                ((from + (to - from) * edge.clamp(0.0, 1.0)).exp() / bin_hz)
+                    .round()
+                    .min((bins.len() - 1) as f32) as usize
+            };
+            let half = 0.5 / steps as f32;
+            let low = at(fraction - half);
+            let high = at(fraction + half);
+            let db = bins[low..=high]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
             let value = ((db - limits.0) / (limits.1 - limits.0)).clamp(0.0, 1.0);
             Pos2::new(
                 plot.left() + fraction * plot.width(),
@@ -315,7 +331,7 @@ fn draw_spectrum_trace(
             )
         })
         .collect();
-    painter.add(egui::Shape::line(points, Stroke::new(1.0, color)));
+    painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, color)));
 }
 
 fn draw_spectrum(
@@ -329,7 +345,7 @@ fn draw_spectrum(
     let plot = stage.shrink2(Vec2::new(8.0, 12.0));
     for level in [0.25, 0.5, 0.75] {
         let y = plot.top() + level * plot.height();
-        painter.hline(plot.x_range(), y, Stroke::new(1.0, EG_LINE));
+        painter.hline(plot.x_range(), y, Stroke::new(1.0_f32, EG_LINE));
     }
     if let Some(reader) = reader {
         let rate = reader.sample_rate();
@@ -411,7 +427,7 @@ fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
                 Pos2::new(x, center.y - height / 2.0),
                 Pos2::new(x, center.y + height / 2.0),
             ],
-            Stroke::new(1.0, if marker == 0 { EG_ASH } else { EG_LINE2 }),
+            Stroke::new(1.0_f32, if marker == 0 { EG_ASH } else { EG_LINE2 }),
         );
     }
     if let Some(pitch) = pitch {
@@ -424,7 +440,7 @@ fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
             let x = center.x - 75.0 + phase.rem_euclid(150.0);
             painter.line_segment(
                 [Pos2::new(x, center.y + 11.0), Pos2::new(x, center.y + 17.0)],
-                Stroke::new(1.0, EG_LINE2),
+                Stroke::new(1.0_f32, EG_LINE2),
             );
         }
         painter.text(
@@ -442,5 +458,292 @@ fn draw_tuner(ui: &mut egui::Ui, pitch: Option<Pitch>) {
             eg_ui(10.0),
             EG_ASH,
         );
+    }
+}
+
+struct VisibleAnalysis {
+    reader: AnalysisReader,
+    last_drawn: f64,
+}
+
+impl VisibleAnalysis {
+    fn show(&mut self, ui: &egui::Ui, active: bool) -> Option<&mut AnalysisReader> {
+        self.last_drawn = ui.input(|input| input.time);
+        self.reader.set_active(active);
+        if active {
+            ui.ctx().request_repaint_after(Duration::from_millis(32));
+            Some(&mut self.reader)
+        } else {
+            None
+        }
+    }
+}
+
+struct ImpulseLoadJob {
+    owner: u64,
+    uid: u64,
+    project: PathBuf,
+    rate: u32,
+    response_before: ImpulseResponse,
+    size_before: f32,
+    trim_before: f32,
+    receiver: std::sync::mpsc::Receiver<Result<PathBuf, String>>,
+}
+
+#[derive(Default)]
+struct SpatialUi {
+    readers: HashMap<u64, VisibleAnalysis>,
+    load: Option<ImpulseLoadJob>,
+    resident_bytes: usize,
+    previous_bytes: usize,
+    workload_frames: u64,
+    deferred_graph: bool,
+}
+
+impl SpatialUi {
+    fn held_graph_bytes(&self) -> usize {
+        self.resident_bytes.saturating_add(self.previous_bytes)
+    }
+
+    fn expire_hidden(&mut self, ctx: &egui::Context) {
+        let since_last_draw = ctx.input(|input| input.time);
+        for entry in self.readers.values_mut() {
+            let remaining = 0.10 - (since_last_draw - entry.last_drawn);
+            if remaining <= 0.0 {
+                entry.reader.set_active(false);
+                entry.last_drawn = f64::NEG_INFINITY;
+            } else {
+                // A just-hidden card gets one final poll even when the rest
+                // of the UI becomes idle immediately after the view switch.
+                ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+            }
+        }
+    }
+
+    fn activate(&mut self, graph: SpatialGraphUi, retains_old: bool) {
+        self.previous_bytes = if retains_old { self.resident_bytes } else { 0 };
+        self.resident_bytes = graph.reservation;
+        self.workload_frames = graph.workload;
+        self.deferred_graph = false;
+        self.readers = graph
+            .readers
+            .into_iter()
+            .map(|(uid, reader)| {
+                (
+                    uid,
+                    VisibleAnalysis {
+                        reader,
+                        last_drawn: f64::NEG_INFINITY,
+                    },
+                )
+            })
+            .collect();
+    }
+}
+
+struct SpatialGraphUi {
+    readers: Vec<(u64, AnalysisReader)>,
+    reservation: usize,
+    workload: u64,
+}
+
+impl SpatialGraphUi {
+    fn take(graph: &mut daw_engine::AudioGraph) -> Self {
+        Self {
+            readers: graph.take_analysis_readers(),
+            reservation: graph.spatial_reservation(),
+            workload: graph.spatial_workload_frames(),
+        }
+    }
+}
+
+impl Studio {
+    fn start_impulse_load(&mut self, owner: u64, uid: u64) {
+        if self.spatial_ui.load.is_some() {
+            return;
+        }
+        let Some(project) = self.project_path.clone() else {
+            self.status = "save the project before loading an impulse response".into();
+            return;
+        };
+        let Some(effect) = self
+            .effect_chain(owner)
+            .and_then(|chain| chain.iter().find(|effect| effect.uid == uid))
+        else {
+            return;
+        };
+        let response_before = effect.spatial.response.clone();
+        let size_before = effect.spatial.size;
+        let trim_before = effect.spatial.trim;
+        let Some(path) = Self::pick_path(false, true) else {
+            return;
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let target = project.clone();
+        let rate = self.sample_rate;
+        std::thread::spawn(move || {
+            use daw_engine::spatial::{IrSource, PreparedIr};
+            let result = PreparedIr::load(IrSource::Wav(&path), rate, size_before, trim_before)
+                .map_err(|error| error.to_string())
+                .and_then(|_| crate::project_media::stage_impulse_response(&target, &path));
+            let _ = sender.send(result);
+        });
+        self.spatial_ui.load = Some(ImpulseLoadJob {
+            owner,
+            uid,
+            project,
+            rate,
+            response_before,
+            size_before,
+            trim_before,
+            receiver,
+        });
+        self.status = "loading impulse response…".into();
+    }
+
+    fn poll_impulse_load(&mut self, ctx: &egui::Context) {
+        self.spatial_ui.expire_hidden(ctx);
+        let Some(job) = &self.spatial_ui.load else {
+            return;
+        };
+        let response = match job.receiver.try_recv() {
+            Ok(response) => response,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("impulse response reader stopped".into())
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(32));
+                return;
+            }
+        };
+        let Some(job) = self.spatial_ui.load.take() else {
+            return;
+        };
+        if self.project_path.as_ref() != Some(&job.project) || self.sample_rate != job.rate {
+            return;
+        }
+        let Some(path) = self.apply_error(response) else {
+            return;
+        };
+        let Some(chain) = self.effect_chain_mut(job.owner) else {
+            return;
+        };
+        let Some(effect) = chain.iter_mut().find(|effect| effect.uid == job.uid) else {
+            return;
+        };
+        if effect.spatial.response != job.response_before
+            || effect.spatial.size != job.size_before
+            || effect.spatial.trim != job.trim_before
+        {
+            self.status = "impulse controls changed while loading. load the wav again.".into();
+            return;
+        }
+        effect.spatial.response = ImpulseResponse::Wav(path);
+        self.fx_rebuild_pending = true;
+        self.dirty = true;
+        self.status = "loaded impulse response".into();
+    }
+}
+
+fn live_spatial_render_budget(rate: u32, frames: u32) -> u64 {
+    // At 32 frames the product probe qualified one capped IR above 48 kHz
+    // and two at 48 kHz. Keep the aggregate within the tested size range
+    // as callback time increases.
+    let at_32 = if rate <= 48_000 { 384_000 } else { 192_000 };
+    (at_32 * u64::from(frames.clamp(1, 128)) / 32).min(384_000)
+}
+
+fn live_spatial_fade_budget(rate: u32, frames: u32) -> u64 {
+    // At 192 kHz/32 frames, roughly two 48,000-frame stereo processors
+    // consumed ~60–63% of a callback at p99 in the isolated fade fixture.
+    // Scale down at shorter periods. Larger periods get up to the test's
+    // normal 128-frame quantum rather than extrapolating indefinitely.
+    96_000_u64 * u64::from(frames.clamp(1, 128)) * 192_000 / (32 * u64::from(rate.max(1)))
+}
+
+#[cfg(test)]
+mod spatial_device_tests {
+    use super::*;
+
+    #[test]
+    fn custom_impulse_stays_inside_save_as_and_reopens_from_the_copy() {
+        let temp = std::env::temp_dir().join(format!(
+            "rusty-spatial-save-as-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let original_file = temp.join("original/original.rusty");
+        let copy = temp.join("copy/copy.rusty");
+        std::fs::create_dir_all(original_file.parent().unwrap()).unwrap();
+        let import = temp.join("source.wav");
+        let mut writer = hound::WavWriter::create(
+            &import,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        writer.write_sample(30_000_i16).unwrap();
+        for _ in 0..400 {
+            writer.write_sample(0_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let staged = crate::project_media::stage_impulse_response(&original_file, &import).unwrap();
+        assert!(staged.starts_with(original_file.parent().unwrap()));
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("source", Tempo::default());
+        studio.project_path = Some(original_file.clone());
+        let mut device = BuiltinEffect::new(BuiltinEffectKind::Convolution);
+        device.spatial.response = ImpulseResponse::Wav(staged.clone());
+        studio.project.master.effects = vec![device];
+
+        studio.start_save(copy.clone());
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let saved = load_project_bytes(&std::fs::read(&copy).unwrap()).unwrap();
+        let relative = saved.project.master.effects[0]
+            .spatial
+            .response
+            .path()
+            .unwrap();
+        assert!(
+            relative.starts_with("media") && relative.is_relative(),
+            "{relative:?}"
+        );
+        let contained = copy.parent().unwrap().join(relative);
+        assert_eq!(
+            std::fs::read(&contained).unwrap(),
+            std::fs::read(&import).unwrap()
+        );
+        assert_eq!(
+            studio.project.master.effects[0].spatial.response.path(),
+            Some(contained.as_path())
+        );
+        let manifest = crate::project_media::read_manifest(&copy).unwrap();
+        assert!(manifest.assets.iter().any(|asset| asset.path == relative));
+        std::fs::remove_file(&staged).unwrap();
+        let (reopened, _) = Studio::read_project_file(&copy).unwrap();
+        assert_eq!(
+            reopened.master.effects[0].spatial.response.path(),
+            Some(contained.as_path())
+        );
+
+        let mut escaped = reopened;
+        escaped.master.effects[0].spatial.response = ImpulseResponse::Wav("../source.wav".into());
+        let outside = temp.join("copy/escaped.rusty");
+        std::fs::write(
+            &outside,
+            daw_core::project_to_json(&escaped, false).unwrap(),
+        )
+        .unwrap();
+        assert!(Studio::read_project_file(&outside).is_err());
+        std::fs::remove_dir_all(&temp).unwrap();
     }
 }

@@ -30,6 +30,9 @@ impl Studio {
         {
             return false;
         }
+        if self.spatial_ui.deferred_graph {
+            return true;
+        }
         let session = self.playback_view == View::Session;
         if session {
             // The rebuilt lanes resume what is playing now.
@@ -43,6 +46,21 @@ impl Studio {
         let Ok(mut graph) = compiled else {
             return false;
         };
+        let workload = graph.spatial_workload_frames();
+        let current = self.spatial_ui.workload_frames;
+        let frames = self.driver.as_ref().map_or(self.buffer_frames, |driver| {
+            let actual = driver.telemetry().health.last_buffer_frames.load(Ordering::Relaxed);
+            if actual == 0 { self.buffer_frames } else { actual.min(self.buffer_frames) }
+        });
+        if workload.saturating_add(current) > live_spatial_fade_budget(self.sample_rate, frames)
+            || ((workload > 0 || current > 0) && self.live_swap_pending)
+        {
+            self.spatial_ui.deferred_graph = true;
+            self.planned_live_adoptions.clear();
+            self.status = "spatial changes will apply after playback stops".into();
+            return true;
+        }
+        let spatial = SpatialGraphUi::take(&mut graph);
         if !session {
             graph.set_sequencer(self.arrangement_sequencer(&schedule));
             graph.set_live_arrangement_loop(self.playback_loop_frames());
@@ -54,6 +72,7 @@ impl Studio {
         if driver.replace_graph_live(graph, revision).is_err() {
             return false;
         }
+        self.spatial_ui.activate(spatial, true);
         self.arrangement_seek_revision = revision;
         self.pending_arrangement_seek = None;
         self.schedule = schedule;

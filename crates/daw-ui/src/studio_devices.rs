@@ -8,7 +8,7 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 12] = [
+const BUILTIN_EFFECTS: [BuiltinEffectKind; 16] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
     BuiltinEffectKind::Compressor,
@@ -21,6 +21,10 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 12] = [
     BuiltinEffectKind::Bitcrusher,
     BuiltinEffectKind::Chorus,
     BuiltinEffectKind::Utility,
+    BuiltinEffectKind::Convolution,
+    BuiltinEffectKind::PlateHall,
+    BuiltinEffectKind::Spectrum,
+    BuiltinEffectKind::Tuner,
 ];
 
 const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
@@ -47,6 +51,10 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Bitcrusher => "lo-fi: fewer bits and a lower sample rate.",
         BuiltinEffectKind::Chorus => "stereo chorus with two to four modulated delay voices.",
         BuiltinEffectKind::Utility => "gain, balance, width, mono, phase, swap and a dc filter.",
+        BuiltinEffectKind::Convolution => "reverb shaped by an impulse response.",
+        BuiltinEffectKind::PlateHall => "modulated plate and hall reverb.",
+        BuiltinEffectKind::Spectrum => "frequency levels on a logarithmic scale.",
+        BuiltinEffectKind::Tuner => "note and cents for one pitch from 50 Hz to 2 kHz.",
     }
 }
 
@@ -488,6 +496,12 @@ impl Studio {
         let mut native_lane = None;
         let mut gesture_reports: Vec<(u64, u16, f32)> = Vec::new();
         let mut preset_action = None;
+        let mut impulse_load = None;
+        let mut impulse_error = None;
+        let can_load_wav = self.project_path.is_some() && self.read_only.is_none()
+            && self.spatial_ui.load.is_none();
+        let analyzing = self.driver.is_some();
+        let mut analysis_readers = std::mem::take(&mut self.spatial_ui.readers);
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
@@ -640,8 +654,13 @@ impl Studio {
                             });
                         }
                         BuiltinEffectKind::Eq8 => {
-                            changed |=
-                                draw_eq8_curve(ui, &mut effect.gains_db, sample_rate, id, index);
+                            let overlay = &mut effect.spatial.eq_overlay;
+                            changed |= ui.toggle_value(overlay, "spectrum").changed();
+                            let reader = analysis_readers.get_mut(&card_uid)
+                                .and_then(|reader| reader.show(ui, *overlay && analyzing && effect.enabled));
+                            let measured = reader.and_then(|reader| reader.spectrum(0.0, 0.55, false))
+                                .map(|(bins, _)| bins);
+                            changed |= draw_eq8_curve(ui, &mut effect.gains_db, sample_rate, id, index, measured);
                             ui.small("band gain (dB)    ·    fixed q 1.1");
                             ui.horizontal_wrapped(|ui| {
                                 for (i, hz) in daw_engine::effects::EQ8_HZ.iter().enumerate() {
@@ -709,6 +728,35 @@ impl Studio {
                         BuiltinEffectKind::Utility => {
                             changed |= draw_utility(ui, effect, id, index);
                         }
+                        BuiltinEffectKind::Convolution => {
+                            let old_shape = (effect.spatial.size, effect.spatial.trim);
+                            let edit = draw_convolution(ui, effect, id, can_load_wav);
+                            changed |= edit.changed;
+                            if edit.load_wav {
+                                impulse_load = Some(card_uid);
+                            }
+                            if old_shape != (effect.spatial.size, effect.spatial.trim)
+                                && let Some(path) = effect.spatial.response.path()
+                                && let Err(error) = daw_engine::spatial::convolution_memory(
+                                    daw_engine::spatial::IrSource::Wav(path), sample_rate,
+                                    effect.spatial.size, effect.spatial.trim,
+                                )
+                            {
+                                (effect.spatial.size, effect.spatial.trim) = old_shape;
+                                impulse_error = Some(error.to_string());
+                            }
+                        }
+                        BuiltinEffectKind::PlateHall => changed |= draw_plate_hall(ui, effect),
+                        BuiltinEffectKind::Spectrum => {
+                            let reader = analysis_readers.get_mut(&card_uid)
+                                .and_then(|reader| reader.show(ui, analyzing && effect.enabled));
+                            changed |= draw_spectrum(ui, &mut effect.spatial.spectrum, reader);
+                        }
+                        BuiltinEffectKind::Tuner => {
+                            let reader = analysis_readers.get_mut(&card_uid)
+                                .and_then(|reader| reader.show(ui, analyzing && effect.enabled));
+                            draw_tuner(ui, reader.and_then(AnalysisReader::pitch));
+                        }
                         BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
                             let defaults = daw_core::BuiltinEffect::new(effect.kind);
                             ui.horizontal(|ui| {
@@ -748,6 +796,13 @@ impl Studio {
                 }
             }
                 }));
+        }
+        self.spatial_ui.readers = analysis_readers;
+        if let Some(error) = impulse_error {
+            self.error = Some(error);
+        }
+        if let Some(uid) = impulse_load {
+            self.start_impulse_load(id, uid);
         }
         if let Some(action) = preset_action {
             self.apply_preset_action(action);
@@ -832,6 +887,7 @@ fn draw_eq8_curve(
     rate: u32,
     track_id: u64,
     effect_index: usize,
+    spectrum: Option<&[f32]>,
 ) -> bool {
     use daw_engine::effects::{EQ8_HZ, eq8_response_db};
     let width = ui.available_width().min(750.0);
@@ -849,6 +905,9 @@ fn draw_eq8_curve(
     let log_range = 16_000.0_f32.ln() - log_min;
     let x_of = |hz: f32| plot.left() + (hz.ln() - log_min) / log_range * plot.width();
     let y_of = |db: f32| plot.center().y - db.clamp(-24.0, 24.0) * plot.height() / 48.0;
+    if let Some(bins) = spectrum {
+        draw_spectrum_trace(&painter, plot, bins, rate, (-90.0, 0.0), EG_COBALT);
+    }
     for db in [-24, -12, 0, 12, 24] {
         let y = y_of(db as f32);
         painter.hline(
@@ -952,7 +1011,7 @@ mod eq8_interaction_tests {
                             ui.cursor().min,
                             Vec2::new(ui.available_width(), 148.0),
                         );
-                        draw_eq8_curve(ui, &mut gains, 48_000, 1, 0);
+                        draw_eq8_curve(ui, &mut gains, 48_000, 1, 0, None);
                     });
                 },
             );

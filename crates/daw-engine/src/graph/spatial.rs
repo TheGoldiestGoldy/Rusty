@@ -2,6 +2,14 @@
 use super::{AudioGraph, RouteTap};
 
 impl AudioGraph {
+    pub fn set_spatial_reservation(&mut self, bytes: usize) {
+        self.spatial_reservation = bytes;
+    }
+
+    pub fn spatial_reservation(&self) -> usize {
+        self.spatial_reservation
+    }
+
     /// Prepared native reverb tail through the actual render graph, including
     /// return and master paths and post-FX versus pre-FX send taps. This is
     /// called by export preparation, never from render.
@@ -25,6 +33,20 @@ impl AudioGraph {
                 input.saturating_add(self.nodes[node].effects.native_spatial_tail());
         }
         output_tail[self.master]
+    }
+
+    pub fn take_analysis_readers(&mut self) -> Vec<(u64, crate::analysis::AnalysisReader)> {
+        let mut readers = Vec::new();
+        for node in &mut self.nodes {
+            node.effects.take_analysis_readers(&mut readers);
+        }
+        readers
+    }
+
+    pub fn impulse_response_error(&self) -> Option<(u64, &crate::spatial::IrError)> {
+        self.nodes
+            .iter()
+            .find_map(|node| node.effects.impulse_response_error())
     }
 
     /// The convolution workload estimate for one advancing branch of this

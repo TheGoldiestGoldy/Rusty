@@ -281,6 +281,7 @@ impl Studio {
                 return Err(err);
             }
         };
+        let tail_frames = tail_frames.saturating_add(graph.native_spatial_tail_frames());
         Ok(PluginExportGraph {
             graph,
             runtimes,
@@ -642,6 +643,59 @@ mod export_tests {
             None,
             "UTILITY export and playback differ"
         );
+    }
+
+    #[test]
+    fn spatial_return_tail_matches_playback_and_export_samples() {
+        let (mut studio, _) = automated_studio();
+        studio.project.metronome_enabled = false;
+        let convolution = BuiltinEffect::new(BuiltinEffectKind::Convolution);
+        let mut hall = BuiltinEffect::new(BuiltinEffectKind::PlateHall);
+        hall.spatial.voice = FdnVoice::Hall;
+        hall.wet = 0.6;
+        hall.decay_s = 2.4;
+        let track = studio.project.track_mut(91).unwrap();
+        track.automation.clear();
+        let ClipKind::Midi(notes) = &mut track.clips[0].kind else { unreachable!() };
+        notes.notes.truncate(1);
+        track.clips[0].duration = MusicalTime::from_ticks(PPQ);
+        // Keep the dry signal too, with no delay compensation for convolution.
+        track.sends = vec![daw_core::TrackSend::post_fader(92, 0.65)];
+        let mut returns = Track::new(92, "space", TrackKind::Return);
+        returns.effects = vec![convolution, hall];
+        studio.project.tracks.push(returns);
+        studio.project.master.effects.push(BuiltinEffect::new(BuiltinEffectKind::Spectrum));
+        studio.project.master.effects.push(BuiltinEffect::new(BuiltinEffectKind::Tuner));
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        assert_eq!(graph.node_output_latency(MASTER_ID), Some(0));
+        assert!(graph.native_spatial_tail_frames() >= 16 * 48_000);
+        assert_eq!(graph.take_analysis_readers().len(), 2);
+        let schedule = studio.compiled_arrangement_schedule();
+        let exported_graph = studio.compiled_plugin_export_graph().unwrap();
+        assert_eq!(exported_graph.latency_frames, 0);
+        assert_eq!(exported_graph.tail_frames, graph.native_spatial_tail_frames());
+        // The performance ends before this 3 s render. Compare actual
+        // samples across both render chunk sizes, including the wet tail.
+        let frames = 3 * 48_000;
+        let mut exported = Vec::new();
+        stream_export(exported_graph, &schedule, 0, frames, false, |samples| {
+            exported.extend_from_slice(samples);
+            Ok(())
+        }).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut played = Vec::new();
+        let mut buffer = vec![0.0_f32; 157 * 2];
+        while played.len() < exported.len() {
+            engine.process_interleaved(&mut buffer, 2);
+            played.extend_from_slice(&buffer);
+        }
+        played.truncate(exported.len());
+        assert_eq!(exported.len(), frames as usize * 2);
+        assert!(exported[2 * 96_000..].iter().any(|sample| sample.abs() > 0.00001));
+        assert_eq!(exported.iter().zip(&played).position(|(a, b)| a != b), None);
     }
 
     #[test]
