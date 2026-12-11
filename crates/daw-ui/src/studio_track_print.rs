@@ -38,6 +38,23 @@ fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Option<TrackA
     ) {
         return;
     }
+    if !track.take_lanes.is_empty() {
+        if ui.button(if track.take_lanes_collapsed { "Show take lanes" } else { "Hide take lanes" })
+            .help("TAKE LANES", "Show or hide the loop-recorded takes under this track.")
+            .clicked()
+        {
+            *action = Some(TrackAction::ToggleTakeLanes(track.id));
+            ui.close();
+        }
+        if track.clips.iter().any(|clip| clip.take_id.is_some())
+            && ui.button("Flatten comp")
+                .help("FLATTEN COMP", "Render the comp into one new audio clip. The takes and their files stay; Undo restores the comp.")
+                .clicked()
+        {
+            *action = Some(TrackAction::FlattenComp(track.id));
+            ui.close();
+        }
+    }
     ui.menu_button("Render track", |ui| {
         if ui.button("Bounce to new audio track")
             .help("BOUNCE", "Render the device chain before the fader and mute the original track.")
@@ -653,6 +670,7 @@ fn printed_clip(id: u64, path: PathBuf, start: i64, end: i64) -> Clip {
         duration: MusicalTime::from_ticks(end.saturating_sub(start).max(1)),
         kind: ClipKind::Audio(daw_core::AudioClip::new(path)),
         scale_override: None,
+        take_id: None,
         groove: None,
         color: None,
     }
@@ -1106,6 +1124,7 @@ mod track_print_tests {
                 duration: MusicalTime::from_ticks(PPQ),
             }])),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });

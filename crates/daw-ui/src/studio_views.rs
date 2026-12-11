@@ -553,11 +553,19 @@ impl Studio {
 
     fn recording_track_display(&self) -> Option<RecordingTrackDisplay> {
         let take = self.recorder.as_ref()?;
-        let (frames_per_bin, peaks) = take.preview.snapshot();
+        let (frames_per_bin, mut peaks) = take.preview.snapshot();
+        // A loop take shows only the pass being written over the loop.
+        let mut frames = take.progress_frames;
+        if let Some(passes) = &take.passes {
+            let done = frames / passes.length * passes.length;
+            frames -= done;
+            let skip = (done / frames_per_bin.max(1)) as usize;
+            peaks.drain(..skip.min(peaks.len()));
+        }
         Some(RecordingTrackDisplay {
             track_id: take.track_id,
             start_frame: take.start_frame,
-            frames: take.progress_frames,
+            frames,
             elapsed: recording_elapsed(take.progress_frames, self.sample_rate),
             frames_per_bin,
             peaks,
@@ -1333,6 +1341,7 @@ impl Studio {
         });
         let mut drop_trim: Option<(u64, ClipTrimEdge, f32)> = None;
         let mut track_action: Option<TrackAction> = None;
+        let mut take_comp: Option<(u64, u64, i64, i64)> = None;
         let mut clip_action: Option<ClipAction> = None;
         let mut input_pick: Option<(u64, InputChoice)> = None;
         let input_devices = self.input_devices_snapshot();
@@ -1500,7 +1509,7 @@ impl Studio {
                     let track = &mut self.project.tracks[track_idx];
                     let row_y = next_row_y;
                     let row_h = arrangement_track_height(track);
-                    next_row_y += row_h + automation_lanes_height(track);
+                    next_row_y += row_h + under_track_height(track);
                     let row_rect = Rect::from_min_size(
                         Pos2::new(canvas.left(), row_y),
                         Vec2::new(canvas.width(), row_h),
@@ -1508,7 +1517,7 @@ impl Studio {
                     // A row scrolled out of view gets no widgets or paint,
                     // only its span and clip rectangles for band selection.
                     let row_seen = Rect::from_min_size(row_rect.min, Vec2::new(
-                        canvas.width(), row_h + automation_lanes_height(track)));
+                        canvas.width(), row_h + under_track_height(track)));
                     if !ui.is_rect_visible(row_seen) && !ui.ctx().is_being_dragged(
                         egui::Id::new(("arrangement_track_head", track.id)))
                     {
@@ -1544,7 +1553,7 @@ impl Studio {
                     if track_selected {
                         eg_selected_header(&painter, head_rect);
                     }
-                    row_spans.push((track.id, row_y, row_y + row_h + automation_lanes_height(track)));
+                    row_spans.push((track.id, row_y, row_y + row_h + under_track_height(track)));
                     // The header body: click selects (Shift/Ctrl adds), drag
                     // moves the selected tracks. Buttons and sliders added
                     // after this sit on top of it and keep working.
@@ -2168,6 +2177,24 @@ impl Studio {
                             automation_edit = Some(edit);
                         }
                     }
+                    // Loop-recorded take lanes follow the automation lanes.
+                    if index < master_index {
+                        let (tempo_map, rate) = (&self.project.tempo_map, self.sample_rate);
+                        let tick_to_frame = |tick: i64| tempo_map
+                            .sample_frame_at(MusicalTime::from_ticks(tick.max(0)), rate).unwrap_or(0);
+                        let (signature, meters, grid, snap) = (self.project.time_signature,
+                            &self.project.meter_changes, self.grid, self.snap);
+                        let snap = |tick| snap_timeline_tick(signature, meters, grid, snap, tick);
+                        let geometry = TakeLaneGeometry {
+                            left: canvas.left(), right: canvas.right(), zoom: self.zoom,
+                            tick_to_frame: &tick_to_frame, snap: &snap,
+                        };
+                        if let Some((take, start, end)) = take_lanes_ui(ui, &painter,
+                            &self.project.tracks[index], &self.media, &geometry, &mut lane_y)
+                        {
+                            take_comp = Some((owner, take, start, end));
+                        }
+                    }
                 }
                 // Time selection: a faint ember wash over the lanes it edits.
                 if let Some((start, end)) = self.time_selection.filter(|(a, b)| b > a) {
@@ -2665,6 +2692,11 @@ impl Studio {
         }
         if let Some(frame) = seek_to { self.seek_to_frame(frame); ui.ctx().request_repaint(); }
         if let Some(action) = track_action { self.apply_track_action(action); }
+        if let Some((track, take, start, end)) = take_comp
+            && let Err(error) = self.comp_select(track, take, start, end)
+        {
+            self.error = Some(error);
+        }
         if let Some(action) = clip_action { self.apply_clip_action(action); }
     }
 }
@@ -3159,6 +3191,64 @@ mod track_lane_context_tests {
 
     fn pointer_button(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }
+    }
+
+    /// Brief 210: dragging across a take lane comps exactly that range as
+    /// one undo step; clicking a take's header comps the whole take.
+    #[test]
+    fn dragging_across_a_take_lane_comps_that_range_in_one_undo_step() {
+        let dir = std::env::temp_dir().join(format!("rusty-take-drag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Comp drag", Tempo::from_bpm(120.0).unwrap());
+        studio.view = View::Arrangement;
+        studio.zoom = 80.0;
+        studio.snap = false;
+        let mut track = Track::new(1, "Vox", TrackKind::Audio);
+        for take in 1..=3_u64 {
+            let path = dir.join(format!("take{take}.wav"));
+            write_export_wav(&path, 48_000, None, DitherMode::Truncation,
+                std::iter::once(Ok(vec![0.1 * take as f32; 2 * 96_000]))).unwrap();
+            track.take_lanes.push(daw_core::TakeLane {
+                id: 10 + take,
+                take: Clip {
+                    id: 20 + take, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(4 * PPQ),
+                    kind: ClipKind::Audio(AudioClip::new(path)),
+                    scale_override: None, take_id: None, groove: None, color: None,
+                },
+                partial: false,
+            });
+        }
+        studio.project.tracks = vec![track];
+        studio.next_id = 100;
+        let ctx = eg_test_context();
+        let plain = egui::Modifiers::NONE;
+        for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], plain); }
+        // Commit the test's own setup edits before counting.
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let undo_before = studio.history.undo_len();
+
+        let lane = ctx.read_response(egui::Id::new(("take_lane", 1_u64, 11_u64))).unwrap().rect;
+        let start = Pos2::new(lane.left() + studio.zoom, lane.center().y);
+        let end = Pos2::new(lane.left() + 2.0 * studio.zoom, lane.center().y);
+        arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(start), pointer_button(start, true, plain)], plain);
+        arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(end)], plain);
+        arrangement_frame(&ctx, &mut studio, vec![pointer_button(end, false, plain)], plain);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let comp: Vec<_> = studio.project.tracks[0].clips.iter()
+            .map(|clip| (clip.start.ticks(), clip.duration.ticks(), clip.take_id)).collect();
+        assert_eq!(comp, [(PPQ, PPQ, Some(11))]);
+        assert_eq!(studio.history.undo_len(), undo_before + 1);
+
+        let head = ctx.read_response(egui::Id::new(("take_lane_head", 1_u64, 13_u64))).unwrap().rect;
+        arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(head.center()), pointer_button(head.center(), true, plain)], plain);
+        arrangement_frame(&ctx, &mut studio, vec![pointer_button(head.center(), false, plain)], plain);
+        let comp: Vec<_> = studio.project.tracks[0].clips.iter().map(|clip| clip.take_id).collect();
+        assert_eq!(comp, [Some(13)], "the whole take replaces the comp");
+        assert_eq!(studio.history.undo_len(), undo_before + 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

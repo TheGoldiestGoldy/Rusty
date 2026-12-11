@@ -60,8 +60,8 @@ pub use model::{
     ArrangementLoop, AudioClip, AutomationBend, AutomationLane, AutomationPoint, AutomationSegment,
     AutomationTarget, BuiltinEffect, BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind,
     CrossfadeCurve, FrozenRender, MAX_RETURNS, Marker, MasterChannel, MidiClip, MidiEffect,
-    MidiEffectKind, MidiNote, Project, RecordInputChannels, SidechainConfig, TimelineColor, Track,
-    TrackDeviceChain, TrackEffectRef, TrackEffectSlot, TrackKind, TrackSend,
+    MidiEffectKind, MidiNote, Project, RecordInputChannels, SidechainConfig, TakeLane,
+    TimelineColor, Track, TrackDeviceChain, TrackEffectRef, TrackEffectSlot, TrackKind, TrackSend,
     thinned_envelope_points,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};

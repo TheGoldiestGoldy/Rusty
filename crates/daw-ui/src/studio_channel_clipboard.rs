@@ -236,7 +236,10 @@ impl Studio {
             self.error = Some(format!("Maximum {MAX_SESSION_SLOTS} Session clips"));
             return false;
         }
-        let ids = 1 + source.clips.len() + source.session_slots.len();
+        let ids = 1usize
+            .saturating_add(source.clips.len())
+            .saturating_add(source.session_slots.len())
+            .saturating_add(source.take_lanes.len().saturating_mul(2));
         if self.next_id.checked_add(ids as u64).is_none() {
             self.error = Some("No track IDs available".into());
             return false;
@@ -257,9 +260,21 @@ impl Studio {
     fn duplicate_of(&mut self, source: &Track) -> Track {
         let mut copy = source.clone();
         self.project.rekey_copied_devices(&mut copy);
+        // Take lanes own two IDs each (the lane and its take clip), and the
+        // comp clips point at the lane ID. Rekey both so the copy can be
+        // saved and reopened without duplicate or dangling take identities.
+        let mut take_ids = std::collections::HashMap::new();
+        for lane in &mut copy.take_lanes {
+            let new_lane = self.take_next_id();
+            take_ids.insert(lane.id, new_lane);
+            lane.id = new_lane;
+            lane.take.id = self.take_next_id();
+            lane.take.take_id = None;
+        }
         copy.id = self.take_next_id();
         for clip in copy.clips.iter_mut().chain(copy.session_slots.values_mut()) {
             clip.id = self.take_next_id();
+            clip.take_id = clip.take_id.and_then(|id| take_ids.get(&id).copied());
         }
         copy.name = self.copy_name(&source.name);
         copy.armed = false;
@@ -420,6 +435,128 @@ mod channel_clipboard_tests {
 
     fn track(studio: &Studio, id: u64) -> &Track {
         studio.project.tracks.iter().find(|t| t.id == id).unwrap()
+    }
+
+    /// An audio channel with two loop passes and an A/B comp segment.
+    fn take_studio() -> (Studio, u64) {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.add_audio_track();
+        let track_id = studio.selected_track.unwrap();
+        let lane_a = studio.next_id;
+        studio.next_id += 1;
+        let take_a = studio.next_id;
+        studio.next_id += 1;
+        let lane_b = studio.next_id;
+        studio.next_id += 1;
+        let take_b = studio.next_id;
+        studio.next_id += 1;
+        let comp_id = studio.next_id;
+        studio.next_id += 1;
+        let track = studio.project.track_mut(track_id).unwrap();
+        for (lane_id, take_id, source) in
+            [(lane_a, take_a, "a.wav"), (lane_b, take_b, "b.wav")]
+        {
+            track.take_lanes.push(daw_core::TakeLane {
+                id: lane_id,
+                take: Clip {
+                    id: take_id,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(PPQ),
+                    kind: ClipKind::Audio(daw_core::AudioClip::new(source.into())),
+                    scale_override: None,
+                    take_id: None,
+                    groove: None,
+                    color: None,
+                },
+                partial: false,
+            });
+        }
+        track.clips.push(Clip {
+            id: comp_id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(daw_core::AudioClip::new("a.wav".into())),
+            scale_override: None,
+            take_id: Some(lane_a),
+            groove: None,
+            color: None,
+        });
+        studio.history = ProjectHistory::new(&studio.project);
+        (studio, track_id)
+    }
+
+    #[test]
+    fn duplicating_a_track_with_takes_rekeys_lanes_and_comp_links() {
+        let (mut studio, source_id) = take_studio();
+        let source = track(&studio, source_id).clone();
+        let before = studio.project.tracks.len();
+        studio.duplicate_channel(source_id);
+        assert_eq!(studio.project.tracks.len(), before + 1);
+        let copy_id = studio.selected_track.unwrap();
+        let copy = track(&studio, copy_id).clone();
+        let source_lane_ids: HashSet<_> =
+            source.take_lanes.iter().map(|lane| lane.id).collect();
+        let source_take_ids: HashSet<_> =
+            source.take_lanes.iter().map(|lane| lane.take.id).collect();
+        assert_eq!(copy.take_lanes.len(), source.take_lanes.len());
+        for lane in &copy.take_lanes {
+            assert!(!source_lane_ids.contains(&lane.id));
+            assert!(!source_take_ids.contains(&lane.take.id));
+            assert_eq!(lane.take.take_id, None);
+        }
+        let comp = copy.clips.iter().find(|clip| clip.take_id.is_some()).unwrap();
+        assert!(
+            copy.take_lanes
+                .iter()
+                .any(|lane| Some(lane.id) == comp.take_id),
+            "the copied comp must point at the copied lane"
+        );
+        assert!(studio.project.prepare_session().is_ok());
+        assert_eq!(&source, track(&studio, source_id));
+    }
+
+    #[test]
+    fn pasting_a_comp_segment_on_another_track_drops_the_take_link() {
+        let (mut studio, source_id) = take_studio();
+        let comp = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == source_id)
+            .unwrap()
+            .clips
+            .iter()
+            .find(|clip| clip.take_id.is_some())
+            .unwrap()
+            .clone();
+        studio.add_audio_track();
+        let target_id = studio.selected_track.unwrap();
+        assert_ne!(target_id, source_id);
+        studio.clip_clipboard = vec![(source_id, comp)];
+        studio.selected_track = Some(target_id);
+        studio.selected_clip = None;
+        studio.paste_clip();
+        let pasted = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == target_id)
+            .unwrap()
+            .clips
+            .last()
+            .unwrap();
+        assert_eq!(pasted.take_id, None);
+        assert!(studio.project.prepare_session().is_ok());
+    }
+
+    #[test]
+    fn take_lane_ids_are_reserved_when_checking_channel_id_space() {
+        let (mut studio, source_id) = take_studio();
+        let before = studio.project.tracks.len();
+        studio.next_id = u64::MAX - 4;
+        studio.duplicate_channel(source_id);
+        assert_eq!(studio.project.tracks.len(), before);
+        assert_eq!(studio.error.as_deref(), Some("No track IDs available"));
     }
 
     #[test]

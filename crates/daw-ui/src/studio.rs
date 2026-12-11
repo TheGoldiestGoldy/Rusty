@@ -729,6 +729,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
@@ -755,6 +756,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(bass_notes)),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
@@ -785,6 +787,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(chord_notes)),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
@@ -1251,6 +1254,7 @@ impl Studio {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         };
@@ -1336,6 +1340,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(16 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         };
@@ -2704,7 +2709,15 @@ impl Studio {
         };
         self.rebase_display(self.playhead_frame);
         self.pending_arrangement_seek = None;
-        let loop_command = if recording.is_some() || capture.is_some() {
+        let loop_pass = recording.as_ref().and_then(|(plan, _)| plan.loop_pass);
+        let loop_command = if let Some((start, end)) = loop_pass {
+            self.display_loop = Some((start, end));
+            EngineCommand::SetArrangementLoop {
+                start,
+                end,
+                enabled: true,
+            }
+        } else if recording.is_some() || capture.is_some() {
             self.display_loop = None;
             EngineCommand::SetArrangementLoop {
                 start: 0,
@@ -3347,7 +3360,11 @@ impl Studio {
         let mut sources = project
             .tracks
             .iter()
-            .flat_map(Track::all_clips)
+            .flat_map(|track| {
+                track
+                    .all_clips()
+                    .chain(track.take_lanes.iter().map(|lane| &lane.take))
+            })
             .filter_map(|clip| match &clip.kind {
                 ClipKind::Audio(a) => Some(a.source.clone()),
                 _ => None,
@@ -4343,6 +4360,7 @@ include!("studio_media_tests.rs");
 include!("studio_tap_tempo.rs");
 include!("studio_steps.rs");
 include!("studio_sends.rs");
+include!("studio_take_lanes.rs");
 
 #[cfg(test)]
 mod sample_rate_selection_tests {

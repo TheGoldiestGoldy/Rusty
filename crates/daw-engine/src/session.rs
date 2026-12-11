@@ -824,6 +824,7 @@ mod tests {
             duration: MusicalTime::from_ticks(4 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         };
@@ -877,6 +878,7 @@ mod tests {
             duration: MusicalTime::from_ticks(2 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         };
@@ -927,6 +929,7 @@ mod tests {
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(midi),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         };
@@ -975,6 +978,7 @@ mod tests {
                 crossfade_curve: CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         };

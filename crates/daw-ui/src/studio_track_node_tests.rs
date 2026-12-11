@@ -37,6 +37,7 @@ mod track_node_tests {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         }
@@ -121,6 +122,7 @@ mod session_lane_tests {
                 muted: false,
             }])),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         }
@@ -245,6 +247,7 @@ mod session_golden_tests {
                     crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                 }),
                 scale_override: None,
+                take_id: None,
                 groove: None,
                 color: None,
             },
