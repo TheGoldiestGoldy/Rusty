@@ -23,6 +23,9 @@
 //! the one that asked: status bit 0 (saved) or 1 (failed) is the answer.
 use std::io::Read;
 
+/// Opcode bit: a second, separately tagged 128-frame input block follows the
+/// primary audio payload. This is the plug-in's key/sidechain input.
+pub const OPCODE_SIDECHAIN: u8 = 16;
 /// Opcode bit: an editor command follows the block's other payloads.
 pub const OPCODE_COMMAND: u8 = 8;
 /// Opcode bit: a control packet with no audio.

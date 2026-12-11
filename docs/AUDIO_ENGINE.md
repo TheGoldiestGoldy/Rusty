@@ -303,6 +303,27 @@ With an arrangement loop set, every clip lane gets a `LoopSeam` (`graph.rs`): ov
 
 A node's input latency is the latest arrival among its audio inputs and its key routes. Audio inputs that arrive earlier go through the existing edge delays; when a key is the latest, the node's own source is delayed too (`source_delays`). Each key route has its own delay line (`key_delays`, parallel to `key_incoming`) padded to the destination's input latency, so a key behind a 512-sample plug-in ducks on the same frame of the mix as with no latency, and a fast key waits for a slow destination. Both the per-frame and block paths use the same lines.
 
+## External plug-in sidechains (brief 280)
+
+The same acyclic key routes that feed a native COMP can now terminate on an
+external effect. `ClapLiveInsert.sidechain` persists the source track; the UI
+KEY row reuses the cycle check and compiles a graph key edge into slot 8..16 of
+`KeyInputs` (native COMP slots stay 0..8). The edge feeds the rack node that
+owns the insert, so it inherits the node's PDC exactly like a native key.
+`EffectRack::process_tapped` passes the key frame to `LivePluginEffect` without
+mixing it into primary audio.
+
+The 128-frame key block travels beside the main input through the isolated
+worker. Shared memory version 3 adds a separate input region tagged per block
+by `FLAG_HAS_SIDECHAIN`; the pipe path appends a second audio block tagged by
+`OPCODE_SIDECHAIN`. An unkeyed block carries silence. CLAP workers query the
+audio-ports extension and use input port 1 when it is stereo; VST3 workers
+activate audio input bus 1 before `start_processing` and feed it as the next
+two flat input channels. A plug-in without a stereo second input keeps working
+with a silent key rather than being miswired. Fixtures prove distinguishable
+main/key signals on both transports, feedback rejection, reload/graph swaps
+and export sample alignment.
+
 ## Live MIDI timestamps (maturity 2, third stage)
 
 The MIDI input thread stamps every message with `live_clock_ns` (monotonic), routes it to the selected MIDI track (`LiveMidiRouter` in `studio_midi_input.rs`: NoteOff to the node holding the note, sustain-off to the node that got sustain-on) and pushes it through `Controller::live_midi_sender` into a 1,024-slot ring, bypassing the UI. Each callback updates a smoothed clock (`LiveClock`, `live_midi.rs`: weight 1/128 per callback, reset when more than two buffers off) and places each event at its stamp plus one buffer, through the pending store, so it plays on its exact frame. The clock is published to the UI under a sequence lock (`EngineTelemetry::live_clock`); recordings store `project_frame_at(stamp)`. A full ring counts as a queue overflow (DROPPED). The on-screen keyboard still uses `immediate`.

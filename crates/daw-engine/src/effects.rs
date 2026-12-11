@@ -14,13 +14,18 @@ use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
 use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 
 use crate::arrangement_schedule::AutomationSpan;
-use crate::beat_effects::{Bitcrusher, Delay, Filter, Limiter, RackTempo, Saturator};
+use crate::beat_effects::{Bitcrusher, Chorus, Delay, Filter, Limiter, RackTempo, Saturator};
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect, PluginTransport};
 use crate::params::{AutomatedGain, AutomatedLinear, EffectParams};
 
-/// Most built-in inserts a rack holds; also the number of key slots.
-pub const KEY_SLOTS: usize = 8;
+/// Built-in inserts a rack holds. Their effect-list positions are key slots
+/// 0..8; external plug-in inserts use slots 8..16 (see [`PLUGIN_KEY_SLOTS`]).
+pub const BUILTIN_KEY_SLOTS: usize = 8;
+/// External inserts that can be keyed independently in one rack.
+pub const PLUGIN_KEY_SLOTS: usize = 8;
+/// Total key slots carried per graph node: one bit per slot in `KeyInputs`.
+pub const KEY_SLOTS: usize = BUILTIN_KEY_SLOTS + PLUGIN_KEY_SLOTS;
 
 /// Parameters with a graph-local automation path. Used by the lane picker
 /// and schedule compiler so unsupported parameters stay inert on load.
@@ -49,13 +54,13 @@ fn glide_frames(seconds: f32, rate: u32) -> u32 {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct KeyInputs {
     pub frames: [StereoFrame; KEY_SLOTS],
-    pub connected: u8,
+    pub connected: u16,
 }
 
 impl KeyInputs {
     #[inline]
     pub fn is_connected(&self, slot: usize) -> bool {
-        slot < KEY_SLOTS && self.connected & (1 << slot) != 0
+        slot < KEY_SLOTS && self.connected & (1u16 << slot) != 0
     }
 }
 
@@ -122,7 +127,7 @@ impl EffectRack {
     ) -> Self {
         let units = specs
             .iter()
-            .take(KEY_SLOTS)
+            .take(BUILTIN_KEY_SLOTS)
             .enumerate()
             .filter(|(_, spec)| spec.enabled)
             .map(|(slot, spec)| {
@@ -156,6 +161,11 @@ impl EffectRack {
                     BuiltinEffectKind::Limiter => {
                         EffectUnit::Limiter(Box::new(Limiter::new(&params.load(), sample_rate)))
                     }
+                    BuiltinEffectKind::Chorus => EffectUnit::Chorus(Box::new(Chorus::new(
+                        &params.load(),
+                        sample_rate,
+                        tempo,
+                    ))),
                     BuiltinEffectKind::Bitcrusher => {
                         EffectUnit::Bitcrusher(Bitcrusher::new(&params.load(), sample_rate))
                     }
@@ -300,20 +310,27 @@ impl EffectRack {
         } else {
             (input, self.units.as_mut_slice())
         };
-        let output = if keys.connected == 0 {
-            inserts.iter_mut().fold(pre_fx, |frame, unit| {
-                unit.advance_curves();
-                unit.unit.process(frame, position)
-            })
-        } else {
-            inserts.iter_mut().fold(pre_fx, |frame, unit| {
-                unit.advance_curves();
-                match &mut unit.unit {
-                    EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
-                    other => other.process(frame, position),
+        // A keyed plug-in must receive a fresh key on every frame, including
+        // frames whose route was dropped (deleted source, loop or NONE).
+        // Replaying the last key block would duck forever while the UI says
+        // the second input is silent. A COMP's `process_keyed` already falls
+        // back to its self key when its slot is disconnected.
+        let output = inserts.iter_mut().fold(pre_fx, |frame, unit| {
+            unit.advance_curves();
+            match &mut unit.unit {
+                EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
+                EffectUnit::Live(plugin) if plugin.has_sidechain() => {
+                    let slot = plugin.sidechain_slot();
+                    let key = if keys.is_connected(slot) {
+                        keys.frames[slot]
+                    } else {
+                        StereoFrame::ZERO
+                    };
+                    plugin.process_with_key(frame, key)
                 }
-            })
-        };
+                other => other.process(frame, position),
+            }
+        });
         (pre_fx, output)
     }
 
@@ -483,6 +500,7 @@ impl EffectRack {
                 }
                 EffectUnit::Filter(filter) => filter.clear_automation(),
                 EffectUnit::Bitcrusher(crusher) => crusher.clear_automation(),
+                EffectUnit::Chorus(chorus) => chorus.clear_automation(),
                 EffectUnit::Reverb(reverb) => reverb.clear_automation(),
                 EffectUnit::Compressor(comp) => comp.clear_automation(),
                 EffectUnit::Delay(delay) => delay.clear_automation(),
@@ -598,6 +616,9 @@ impl EffectRack {
             if key == 0 {
                 continue;
             }
+            // The adopted worker is reused, but its key route belongs to this
+            // rack's insert position, which may have moved during the edit.
+            let sidechain_slot = effect.sidechain_slot();
             let Some(source) =
                 other
                     .units
@@ -612,6 +633,7 @@ impl EffectRack {
                 continue;
             };
             std::mem::swap(effect, source);
+            effect.set_sidechain_slot(sidechain_slot);
             matched += 1;
         }
         matched
@@ -629,6 +651,7 @@ enum EffectUnit {
     Saturator(Box<Saturator>),
     Limiter(Box<Limiter>),
     Bitcrusher(Bitcrusher),
+    Chorus(Box<Chorus>),
     Live(Box<LivePluginEffect>),
 }
 
@@ -650,6 +673,7 @@ impl EffectUnit {
             }
             Self::Filter(filter) => filter.automate(param, normalized, value, frames),
             Self::Bitcrusher(crusher) => crusher.automate(param, value, frames),
+            Self::Chorus(chorus) => chorus.automate(param, value, frames),
             Self::Reverb(reverb) if param == P::Wet as u16 => reverb.automate_wet(value, frames),
             Self::Reverb(reverb) if param == P::Decay as u16 => {
                 reverb.automate_decay(value, frames)
@@ -675,6 +699,7 @@ impl EffectUnit {
             Self::Saturator(saturator) => saturator.process(frame),
             Self::Limiter(limiter) => limiter.process(frame),
             Self::Bitcrusher(crusher) => crusher.process(frame),
+            Self::Chorus(chorus) => chorus.process(frame, position),
             Self::Live(plugin) => plugin.process(frame),
         }
     }
@@ -689,6 +714,7 @@ impl EffectUnit {
             Self::Saturator(saturator) => saturator.reset(),
             Self::Limiter(limiter) => limiter.reset(),
             Self::Bitcrusher(crusher) => crusher.reset(),
+            Self::Chorus(chorus) => chorus.reset(),
             Self::Live(plugin) => plugin.reset(),
         }
     }
@@ -703,6 +729,7 @@ impl EffectUnit {
             Self::Saturator(saturator) => saturator.retarget(values),
             Self::Limiter(limiter) => limiter.retarget(values),
             Self::Bitcrusher(crusher) => crusher.retarget(values),
+            Self::Chorus(chorus) => chorus.retarget(values),
             Self::Live(_) => {}
         }
     }
@@ -726,6 +753,7 @@ impl EffectUnit {
             Self::Saturator(_) => BuiltinEffectKind::Saturator,
             Self::Limiter(_) => BuiltinEffectKind::Limiter,
             Self::Bitcrusher(_) => BuiltinEffectKind::Bitcrusher,
+            Self::Chorus(_) => BuiltinEffectKind::Chorus,
             Self::Live(_) => return None,
         })
     }
@@ -741,6 +769,7 @@ impl EffectUnit {
             Self::Saturator(_) => Some(8),
             Self::Limiter(_) => Some(9),
             Self::Bitcrusher(_) => Some(10),
+            Self::Chorus(_) => Some(11),
             Self::Live(_) => None,
         }
     }
@@ -770,6 +799,7 @@ impl EffectUnit {
                 true
             }
             (Self::Limiter(a), Self::Limiter(b)) => a.copy_state_from(b),
+            (Self::Chorus(a), Self::Chorus(b)) => a.copy_state_from(b),
             (Self::Bitcrusher(a), Self::Bitcrusher(b)) => {
                 a.copy_state_from(b);
                 true
@@ -1722,6 +1752,49 @@ mod tests {
         (std::f32::consts::TAU * freq * i as f32 / 48_000.0).sin() * amp
     }
 
+    #[test]
+    fn a_dropped_key_clears_the_next_plug_in_block() {
+        use crate::live_plugin::{LIVE_BLOCK, live_plugin_pair};
+
+        let (effect, mut worker) = live_plugin_pair();
+        let mut effect = effect;
+        effect.set_sidechain_slot(BUILTIN_KEY_SLOTS);
+        let mut rack = EffectRack::default();
+        rack.add_live(effect);
+        let mut frames = [StereoFrame::ZERO; KEY_SLOTS];
+        frames[BUILTIN_KEY_SLOTS] = StereoFrame {
+            left: 0.5,
+            right: 0.5,
+        };
+        let mut keys = KeyInputs {
+            frames,
+            connected: 1u16 << BUILTIN_KEY_SLOTS,
+        };
+        for _ in 0..LIVE_BLOCK {
+            rack.process_tapped(StereoFrame::ZERO, &keys);
+        }
+        let keyed = worker.recv().expect("keyed block");
+        assert!(keyed.has_sidechain);
+        assert_eq!(keyed.sidechain[0].left, 0.5);
+
+        // The route disappears while the same worker and slot are reused.
+        // Every subsequent block must carry a fresh silent key, not a copy
+        // of the last keyed block.
+        keys.connected = 0;
+        for _ in 0..LIVE_BLOCK {
+            rack.process_tapped(StereoFrame::ZERO, &keys);
+        }
+        let silent = worker.recv().expect("unkeyed block");
+        assert!(silent.has_sidechain, "the insert is still key-capable");
+        assert!(
+            silent
+                .sidechain
+                .iter()
+                .all(|frame| frame.left == 0.0 && frame.right == 0.0),
+            "a dropped key must not replay the last key block"
+        );
+    }
+
     fn connected(frame: StereoFrame) -> KeyInputs {
         let mut keys = KeyInputs::default();
         keys.frames[0] = frame;
@@ -2282,6 +2355,7 @@ mod tests {
             EffectUnit::Saturator(unit) => unit.automation_value(param),
             EffectUnit::Limiter(unit) => unit.automation_value(param),
             EffectUnit::Bitcrusher(unit) => unit.automation_value(param),
+            EffectUnit::Chorus(unit) => unit.automation_value(param),
             EffectUnit::Live(_) => unreachable!(),
         }
     }
@@ -2300,6 +2374,7 @@ mod tests {
             Saturator,
             Limiter,
             Bitcrusher,
+            Chorus,
         ];
         let mut count = 0;
         for kind in kinds {
@@ -2364,7 +2439,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 52);
+        assert_eq!(count, 61);
     }
 
     #[test]

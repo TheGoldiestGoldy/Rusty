@@ -60,7 +60,7 @@ impl Studio {
             return false;
         }
         let Ok(tempo) = Tempo::from_bpm(bpm) else { return false };
-        self.project.tempo_map = daw_core::TempoMap::new(tempo);
+        let _ = self.project.tempo_map.insert(MusicalTime::ZERO, tempo);
         self.dirty = true;
         true
     }

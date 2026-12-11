@@ -8,7 +8,7 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
+const BUILTIN_EFFECTS: [BuiltinEffectKind; 11] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
     BuiltinEffectKind::Compressor,
@@ -19,6 +19,7 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
     BuiltinEffectKind::Saturator,
     BuiltinEffectKind::Limiter,
     BuiltinEffectKind::Bitcrusher,
+    BuiltinEffectKind::Chorus,
 ];
 
 const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
@@ -43,6 +44,7 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Saturator => "Warmth and grit: soft, hard or tape curve.",
         BuiltinEffectKind::Limiter => "Brickwall limiter for the master: nothing passes the ceiling.",
         BuiltinEffectKind::Bitcrusher => "Lo-fi: fewer bits and a lower sample rate.",
+        BuiltinEffectKind::Chorus => "Stereo chorus with two to four modulated delay voices.",
     }
 }
 
@@ -486,6 +488,7 @@ impl Studio {
         let mut changed = false;
         let mut operation: Option<(usize, Option<usize>)> = None;
         let mut native_lane = None;
+        let mut gesture_reports: Vec<(u64, u16, f32)> = Vec::new();
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
@@ -520,6 +523,9 @@ impl Studio {
                     }
                 }
                 let card_width = fx_card_width(effect.kind);
+                let card_uid = effect.uid;
+                let card_kind = effect.kind;
+                let values_before = effect.param_values();
                 ui.allocate_ui_with_layout(Vec2::new(card_width, ui.available_height()),
                     egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(card_width);
@@ -576,6 +582,10 @@ impl Studio {
                     let lane_actions: &[(daw_core::EffectParam, &str)] = match effect.kind {
                         BuiltinEffectKind::Filter => &[(daw_core::EffectParam::Cutoff, "Show cutoff automation"), (daw_core::EffectParam::Resonance, "Show resonance automation")],
                         BuiltinEffectKind::Bitcrusher => &[(daw_core::EffectParam::Wet, "Show wet automation")],
+                        BuiltinEffectKind::Chorus => &[
+                            (daw_core::EffectParam::Wet, "Show mix automation"),
+                            (daw_core::EffectParam::LfoDepth, "Show depth automation"),
+                        ],
                         _ => &[],
                     };
                     for &(param, label) in lane_actions {
@@ -675,7 +685,8 @@ impl Studio {
                         | BuiltinEffectKind::Filter
                         | BuiltinEffectKind::Saturator
                         | BuiltinEffectKind::Limiter
-                        | BuiltinEffectKind::Bitcrusher => {
+                        | BuiltinEffectKind::Bitcrusher
+                        | BuiltinEffectKind::Chorus => {
                             changed |= draw_beat_fx(ui, effect, id, index, gain_reduction,
                                 sample_rate);
                         }
@@ -706,6 +717,16 @@ impl Studio {
                     }
                 });
                 });
+                // Report the knobs this card moved to the automation gesture
+                // recorder, in the lane's normalized (0..=1) domain.
+                let values_after = effect.param_values();
+                for (bank, (before, after)) in values_before.iter().zip(&values_after).enumerate() {
+                    if before != after
+                        && let Some(info) = daw_core::params::effect_param_info(card_kind, bank as u16)
+                    {
+                        gesture_reports.push((card_uid, info.index, info.normalize(*after)));
+                    }
+                }
             }
                 }));
         }
@@ -738,6 +759,14 @@ impl Studio {
             // Knobs go to the live parameter banks; only structural edits
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
+        }
+        for (uid, param, normalized) in gesture_reports {
+            let target = if master {
+                AutomationTarget::MasterDevice { device_uid: uid, param }
+            } else {
+                AutomationTarget::DeviceParam { device_uid: uid, param }
+            };
+            self.automation_knob_change(id, target, normalized);
         }
         if let Some((uid, param)) = native_lane {
             self.show_native_effect_lane_index(ui.ctx(), id, uid, param);

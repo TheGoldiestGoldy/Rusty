@@ -209,6 +209,8 @@ impl Studio {
             self.project.tracks.iter().any(|t| t.id == *track && t.session_slots.values().any(|c|c.id == *clip)));
         self.dirty = true;
         self.status = if redo {"Redid project edit".into()} else {"Undid project edit".into()};
+        // Automation point indices refer to the pre-undo lanes.
+        self.automation_selected.clear();
         self.sync_native_handles();
         // The restored project's plug-in state is the truth now: values the
         // running workers moved must not be captured back over it.
@@ -271,6 +273,7 @@ mod history_tests {
             }], ..Default::default()}),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
         let mut history = ProjectHistory::new(&project);

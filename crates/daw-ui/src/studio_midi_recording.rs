@@ -113,8 +113,11 @@ impl Studio {
             self.error = Some("Select a MIDI track before recording MIDI notes".into());
             return;
         };
-        if self.midi_connection.is_none() {
-            self.error = Some("Connect a hardware MIDI keyboard in Devices before recording MIDI".into());
+        if !self.arrangement_tracks_unfrozen([track_id]) {
+            return;
+        }
+        if !self.midi_keyboard_available() {
+            self.error = Some("Enable a MIDI port or the computer keys in Devices before recording MIDI".into());
             return;
         }
         self.prepare_recording_rate();
@@ -155,6 +158,9 @@ impl Studio {
         let (track_id, midi, duration) = take.finish(end_frame);
         if midi.notes.is_empty() && midi.controllers.is_empty() {
             self.status = "MIDI take finished without notes; project unchanged".into();
+            return;
+        }
+        if !self.arrangement_tracks_unfrozen([track_id]) {
             return;
         }
         if let Some(target) = overdub_clip
@@ -202,6 +208,7 @@ impl Studio {
                 kind: ClipKind::Midi(midi),
                 scale_override: None,
                 groove: None,
+                color: None,
             });
             self.next_id = self.next_id.saturating_add(1);
             self.selected_clip = Some(new_id);
@@ -219,6 +226,34 @@ mod midi_take_tests {
     use super::*;
 
     #[test]
+    fn brief201_midi_record_and_publication_reject_frozen_arrangement_target() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Session;
+        let mut track = Track::new(1, "Frozen Keys", TrackKind::Midi);
+        track.frozen = Some(daw_core::FrozenRender {
+            path: "unused.wav".into(),
+            frames: 1,
+        });
+        studio.project.tracks = vec![track];
+        studio.selected_track = Some(1);
+        let before = studio.project.clone();
+
+        studio.start_midi_take();
+        assert!(studio.midi_take.is_none());
+        let start_error = studio.error.take();
+
+        let mut take = MidiTake::new(1, 0, studio.sample_rate, studio.project.tempo_map.clone());
+        take.note_on(0, 60, 87, 0);
+        studio.midi_take = Some(take);
+        studio.playhead_frame = 24_000;
+        studio.finish_midi_take();
+
+        assert_eq!(studio.project, before);
+        assert!(start_error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
+        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
+    }
+
+    #[test]
     fn overdub_uses_the_start_clip_and_project_tempo_map() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = Project::new("Overdub", Tempo::default());
@@ -233,6 +268,7 @@ mod midi_take_tests {
         track.clips.push(Clip {
             id: 2, start: MusicalTime::from_ticks(clip_start), duration: MusicalTime::from_ticks(2 * PPQ),
             kind: ClipKind::Midi(original), scale_override: None, groove: None,
+            color: None,
         });
         studio.project.tracks = vec![track];
         studio.project.tempo_map.insert(MusicalTime::from_ticks(2 * PPQ), Tempo::from_bpm(60.0).unwrap()).unwrap();

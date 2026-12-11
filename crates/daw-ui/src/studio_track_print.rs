@@ -7,6 +7,8 @@ enum TrackPrint {
     Bounce,
     BounceSelection,
     Freeze,
+    /// Render the selected clips' lane (no track effects) into one clip.
+    Consolidate,
 }
 
 struct TrackPrintJob {
@@ -16,6 +18,8 @@ struct TrackPrintJob {
     wav: PathBuf,
     track: u64,
     purpose: TrackPrint,
+    /// Source clips replaced when `purpose` is Consolidate.
+    selection: Vec<u64>,
     start_tick: i64,
     end_tick: i64,
     rate: u32,
@@ -132,15 +136,15 @@ fn make_track_print_project(project: &Project, id: u64) -> Result<Project, Strin
 fn open_track_print_wav(
     directory: &Path,
     name: &str,
-    freeze: bool,
+    purpose: TrackPrint,
 ) -> Result<(PathBuf, fs::File), String> {
     let safe_name = export_media_name(name, 224);
     fs::create_dir_all(directory)
         .map_err(|error| format!("Create project media folder: {error}"))?;
-    let stem = if freeze {
-        format!(".{safe_name} freeze")
-    } else {
-        format!("{safe_name} bounce")
+    let stem = match purpose {
+        TrackPrint::Freeze => format!(".{safe_name} freeze"),
+        TrackPrint::Consolidate => format!("{safe_name} consolidated"),
+        TrackPrint::Bounce | TrackPrint::BounceSelection => format!("{safe_name} bounce"),
     };
     for index in 1.. {
         let path = directory.join(format!("{stem} {index}.wav"));
@@ -219,9 +223,30 @@ impl Studio {
             {
                 return Err("Freeze this audio plug-in chain at unity gain and centre pan with fader automation disabled".into());
             }
-        } else if self.project.tracks.len() >= MAX_TRACKS || self.clip_count() >= MAX_CLIPS {
+        } else if purpose != TrackPrint::Consolidate
+            && (self.project.tracks.len() >= MAX_TRACKS || self.clip_count() >= MAX_CLIPS)
+        {
             return Err("Free an Arrangement track and clip slot before bouncing".into());
         }
+        let selection: Vec<u64> = if purpose == TrackPrint::Consolidate {
+            if source.frozen.is_some() {
+                return Err("Unfreeze the track before consolidating".into());
+            }
+            if source.kind != TrackKind::Audio {
+                return Err("Consolidate renders audio clips into one audio clip".into());
+            }
+            let ids: Vec<u64> = self
+                .selected_arrangement_clips()
+                .filter(|(track, _)| track.id == id)
+                .map(|(_, clip)| clip.id)
+                .collect();
+            if ids.is_empty() {
+                return Err("Select the audio clips to consolidate".into());
+            }
+            ids
+        } else {
+            Vec::new()
+        };
         self.error = None;
         self.capture_live_plugin_states(None);
         if let Some(error) = self.error.take() {
@@ -229,6 +254,17 @@ impl Studio {
         }
 
         let mut render = make_track_print_project(&self.project, id)?;
+        if purpose == TrackPrint::Consolidate {
+            let track = render.tracks.iter_mut().find(|track| track.id == id).unwrap();
+            track.clips.retain(|clip| selection.contains(&clip.id));
+            // The lane only: keep clip gain/fades, drop the channel chain.
+            track.effects.clear();
+            track.live_inserts.clear();
+            track.device_chain = None;
+            track.instrument = None;
+            track.automation.clear();
+            track.frozen = None;
+        }
         let name = render
             .tracks
             .iter()
@@ -263,9 +299,24 @@ impl Studio {
         } else if bounds.is_none() {
             return Err("This track has no Arrangement clips".into());
         }
+        if (purpose == TrackPrint::Bounce || purpose == TrackPrint::Consolidate) && first > 0 {
+            let nominal_start = self.tick_to_frame(first);
+            let earliest = render.tracks.iter().flat_map(|track| &track.clips).try_fold(
+                nominal_start,
+                |earliest, clip| match &clip.kind {
+                    ClipKind::Audio(audio) => self.arrangement_audio_placement(clip, audio)
+                        .map(|placement| earliest.min(placement.start_frame)),
+                    ClipKind::Midi(_) => Ok(earliest),
+                },
+            )?;
+            if earliest < nominal_start {
+                let tick = self.tick_at_frame(earliest);
+                first = tick - i64::from(self.tick_to_frame(tick) > earliest);
+            }
+        }
         let (start_tick, end_tick) = match purpose {
             TrackPrint::Freeze => (0, last),
-            TrackPrint::Bounce => (first, last),
+            TrackPrint::Bounce | TrackPrint::Consolidate => (first, last),
             TrackPrint::BounceSelection => self
                 .arrangement_export_selection()
                 .or_else(|| {
@@ -290,7 +341,7 @@ impl Studio {
         let start = self.tick_to_frame(start_tick);
         let content_end = self.tick_to_frame(end_tick);
         let nominal = content_end.saturating_sub(start);
-        let tail = if purpose == TrackPrint::BounceSelection {
+        let tail = if matches!(purpose, TrackPrint::BounceSelection | TrackPrint::Consolidate) {
             0
         } else if render.tracks.iter().any(|track| {
             track.frozen.is_none()
@@ -312,7 +363,7 @@ impl Studio {
             .unwrap_or_else(|| Path::new("."))
             .join("media");
         let (wav, file) =
-            match open_track_print_wav(&directory, &name, purpose == TrackPrint::Freeze) {
+            match open_track_print_wav(&directory, &name, purpose) {
                 Ok(output) => output,
                 Err(error) => {
                     discard_plugin_export(compiled);
@@ -386,6 +437,7 @@ impl Studio {
             wav,
             track: id,
             purpose,
+            selection,
             start_tick,
             end_tick,
             rate,
@@ -478,6 +530,17 @@ impl Studio {
                 frames: span.frames,
             });
             self.status = format!("Frozen {}", source.name);
+        } else if job.purpose == TrackPrint::Consolidate {
+            let clip_id = self.next_id;
+            self.next_id = clip_id.checked_add(1).ok_or("No clip IDs remain")?;
+            source.clips.retain(|clip| !job.selection.contains(&clip.id));
+            let clip = printed_clip(clip_id, job.wav.clone(), start_tick, end_tick);
+            source.clips.push(clip);
+            source.clips.sort_by_key(|clip| clip.start.ticks());
+            self.selected_track = Some(job.track);
+            self.selected_clip = Some(clip_id);
+            self.arrangement_selection = vec![clip_id];
+            self.status = "Consolidated the selected clips into one audio clip".into();
         } else {
             let id = self.next_id;
             let clip_id = id.checked_add(1).ok_or("No track and clip IDs remain")?;
@@ -591,6 +654,7 @@ fn printed_clip(id: u64, path: PathBuf, start: i64, end: i64) -> Clip {
         kind: ClipKind::Audio(daw_core::AudioClip::new(path)),
         scale_override: None,
         groove: None,
+        color: None,
     }
 }
 
@@ -643,7 +707,8 @@ mod track_print_tests {
         frozen.live_inserts.push(daw_core::ClapLiveInsert {
             uid: 4, bundle: "unused.clap".into(), class_id: "unused".into(), enabled: true,
             state: None, last_touched: None,
-        });
+                    sidechain: None,
+});
         for (target, value) in [(AutomationTarget::Volume, 0.5), (AutomationTarget::Pan, -1.0)] {
             let mut lane = AutomationLane::new(target);
             lane.set_point(MusicalTime::ZERO, value);
@@ -721,6 +786,66 @@ mod track_print_tests {
     }
 
     #[test]
+    fn consolidate_rejects_a_frozen_track_before_any_mutation() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project_path = Some(std::env::temp_dir().join("Song.rusty"));
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: "frozen.wav".into(),
+            frames: 1,
+        });
+        studio.arrangement_selection = vec![2];
+        studio.selected_clip = Some(2);
+        let before = studio.project.clone();
+        let error = studio.print_track(1, TrackPrint::Consolidate).unwrap_err();
+        assert!(error.contains("Unfreeze"), "{error}");
+        assert_eq!(studio.project, before);
+    }
+
+    #[test]
+    fn audio_consolidate_replaces_the_selection_with_one_exact_length_clip() {
+        let directory = std::env::temp_dir().join(format!(
+            "rusty-consolidate-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let wav = directory.join("tone.wav");
+        write_export_wav(
+            &wav, 48_000, None, DitherMode::Truncation,
+            std::iter::once(Ok(vec![0.25; 96_000])),
+        ).unwrap();
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("Consolidate", Tempo::default());
+        studio.project_path = Some(directory.join("Song.rusty"));
+        studio.next_id = 100;
+        studio.decode_cached(&wav).unwrap();
+        let mut track = Track::new(1, "Guitar", TrackKind::Audio);
+        let mut first = printed_clip(4, wav.clone(), 0, PPQ);
+        let mut second = printed_clip(5, wav.clone(), 2 * PPQ, 3 * PPQ);
+        if let (ClipKind::Audio(a), ClipKind::Audio(b)) = (&mut first.kind, &mut second.kind) {
+            a.source_offset_frames = 0;
+            b.source_offset_frames = 0;
+        }
+        track.clips = vec![first, second];
+        track.effects.push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+        studio.project.tracks = vec![track];
+        studio.arrangement_selection = vec![4, 5];
+        studio.selected_clip = Some(5);
+
+        studio.print_track(1, TrackPrint::Consolidate).unwrap();
+        wait_for_print(&mut studio);
+        let track = &studio.project.tracks[0];
+        assert_eq!(track.clips.len(), 1);
+        assert_eq!(track.clips[0].start.ticks(), 0);
+        assert_eq!(track.clips[0].duration.ticks(), 3 * PPQ,
+            "the consolidated clip spans the exact selected range");
+        assert_eq!(track.effects.len(), 1, "the original channel chain stays editable");
+        assert_eq!(studio.arrangement_selection, vec![track.clips[0].id]);
+        assert!(wav.exists(), "the source media is unchanged");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn frozen_media_reopens_after_a_relative_save_project_move_and_save_as() {
         let directory = PathBuf::from("target").join(format!("rusty-freeze-path-{}", std::process::id()));
         let original = directory.join("original");
@@ -759,6 +884,144 @@ mod track_print_tests {
     }
 
     #[test]
+    fn brief201_legacy_frozen_path_opens_and_prepares_media_at_open_and_boot() {
+        let directory = PathBuf::from("target").join(format!(
+            "rusty-legacy-freeze-path-{}", std::process::id()
+        ));
+        let media = directory.join("media");
+        fs::create_dir_all(&media).unwrap();
+        let wav = media.join("frozen.wav");
+        write_export_wav(
+            &wav, 48_000, None, DitherMode::Truncation,
+            std::iter::once(Ok(vec![0.25; 4096])),
+        ).unwrap();
+        let wav_absolute = std::path::absolute(&wav).unwrap();
+        let project_path = directory.join("Song.rusty");
+        let mut project = Project::new("Legacy freeze", Tempo::default());
+        let mut frozen_track = Track::new(1, "Frozen", TrackKind::Audio);
+        frozen_track.frozen = Some(daw_core::FrozenRender {
+            path: wav.clone(),
+            frames: 2048,
+        });
+        project.tracks.push(frozen_track);
+        fs::write(&project_path, serde_json::to_vec(&project).unwrap()).unwrap();
+
+        // The early writer saved a path prefixed with the project's relative folder.
+        // Boot receives a relative argument and File Open may receive an absolute one.
+        let boot = load_project_for_boot(project_path.clone(), 48_000, true, &BootCounter::default())
+            .unwrap();
+        assert!(boot.missing.is_empty(), "{:?}", boot.missing);
+        assert!(boot.media.contains_key(&wav_absolute));
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_project_path(std::path::absolute(&project_path).unwrap());
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.media.contains_key(&wav_absolute));
+        assert_eq!(&capture(&mut studio)[..2], &[0.25, 0.25]);
+
+        // Current portable form is preferred and missing frozen media is reported at Open.
+        let frozen = project.tracks[0].frozen.as_mut().unwrap();
+        frozen.path = PathBuf::from("media").join("frozen.wav");
+        fs::write(&project_path, serde_json::to_vec(&project).unwrap()).unwrap();
+        studio.load_project_path(project_path.clone());
+        assert!(studio.media.contains_key(&wav_absolute));
+        fs::remove_file(wav).unwrap();
+        studio.load_project_path(project_path.clone());
+        assert!(studio.error.as_deref().is_some_and(|error| error.contains("frozen.wav")));
+        let boot = load_project_for_boot(project_path, 48_000, true, &BootCounter::default())
+            .unwrap();
+        assert_eq!(boot.missing.len(), 1);
+        assert!(boot.missing[0].contains("frozen.wav"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn brief201_legacy_frozen_fallback_stays_inside_project_and_prefers_portable_path() {
+        let directory = std::env::temp_dir().join(format!(
+            "rusty-freeze-fallback-{}", std::process::id()
+        ));
+        let project = directory.join("project");
+        fs::create_dir_all(project.join("media")).unwrap();
+        let outside = directory.join("outside.wav");
+        fs::write(&outside, []).unwrap();
+        let legacy = project.join("media").join("old.wav");
+        std::os::unix::fs::symlink(&outside, &legacy).unwrap();
+        let saved = Path::new("project/media/old.wav");
+        let primary = project.join(saved);
+
+        assert_eq!(Studio::resolve_relative_frozen_path(&project, saved), primary);
+        fs::remove_file(&legacy).unwrap();
+        fs::write(&legacy, []).unwrap();
+        assert_eq!(Studio::resolve_relative_frozen_path(&project, saved), legacy);
+
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        fs::write(&primary, []).unwrap();
+        assert_eq!(Studio::resolve_relative_frozen_path(&project, saved), primary);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn brief201_whole_track_and_group_bounce_keep_calibrated_leading_frames() {
+        let directory = std::env::temp_dir().join(format!(
+            "rusty-calibrated-bounce-{}", std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let wav = directory.join("source.wav");
+        let mut source = vec![0.0; 4096];
+        source[..32].fill(0.25);
+        write_export_wav(
+            &wav, 48_000, None, DitherMode::Truncation,
+            std::iter::once(Ok(source)),
+        ).unwrap();
+
+        for grouped in [false, true] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.view = View::Arrangement;
+            studio.project = Project::new("Calibrated bounce", Tempo::default());
+            studio.project_path = Some(directory.join("Song.rusty"));
+            studio.next_id = 100;
+            let mut track = Track::new(2, "Source", TrackKind::Audio);
+            let mut clip = printed_clip(3, wav.clone(), PPQ / 4, PPQ / 2);
+            let ClipKind::Audio(audio) = &mut clip.kind else { unreachable!() };
+            audio.placement_offset_ns = -1_000_000;
+            track.clips.push(clip);
+            if grouped {
+                track.group_id = Some(1);
+                studio.project.tracks.push(Track::new(1, "Parent", TrackKind::Group));
+            }
+            studio.project.tracks.push(track);
+
+            let reference = capture(&mut studio);
+            let first = 2 * (6000 - 48);
+            assert_eq!(&reference[first..first + 2], &[0.25, 0.25]);
+            let target = if grouped { 1 } else { 2 };
+            studio.print_track(target, TrackPrint::Bounce).unwrap();
+            wait_for_print(&mut studio);
+            assert!(capture(&mut studio) == reference, "bounce moved or lost audio");
+
+            // Explicit ranges must keep their authored bounds, even if a clip began early.
+            studio.arrangement_selection.clear();
+            studio.selected_clip = Some(3);
+            studio.print_track(target, TrackPrint::BounceSelection).unwrap();
+            let pending = studio.track_print_job.as_ref().unwrap();
+            assert_eq!((pending.start_tick, pending.end_tick), (PPQ / 4, PPQ / 2));
+            wait_for_print(&mut studio);
+
+            studio.arrangement_selection.clear();
+            studio.selected_clip = None;
+            studio.project.arrangement_loop = Some(daw_core::ArrangementLoop {
+                start: MusicalTime::from_ticks(PPQ / 4),
+                end: MusicalTime::from_ticks(PPQ / 2),
+                enabled: true,
+            });
+            studio.print_track(target, TrackPrint::BounceSelection).unwrap();
+            let pending = studio.track_print_job.as_ref().unwrap();
+            assert_eq!((pending.start_tick, pending.end_tick), (PPQ / 4, PPQ / 2));
+            wait_for_print(&mut studio);
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires /usr/lib/clap/lsp-plugins.clap and RUSTY_PLUGIN_WORKER"]
     fn frozen_lsp_track_replays_the_same_samples_without_an_insert_worker() {
         let directory =
@@ -786,7 +1049,8 @@ mod track_print_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        });
+                    sidechain: None,
+});
         studio.project.tracks.push(track);
         let reference = capture(&mut studio);
         assert!(reference.iter().any(|sample| sample.abs() > 0.01));
@@ -838,6 +1102,7 @@ mod track_print_tests {
             }])),
             scale_override: None,
             groove: None,
+            color: None,
         });
         studio.project.tracks.push(track);
         studio.project.tracks[0].solo = true;

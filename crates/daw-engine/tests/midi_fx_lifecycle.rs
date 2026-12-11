@@ -445,6 +445,7 @@ fn session_midi_fx_matches_transposed_clip_and_clears_a_pending_gate_on_stop() {
             }])),
             scale_override: None,
             groove: None,
+            color: None,
         };
         let mut track = NodeSpec::midi(TRACK);
         track.session = Some(SessionLane::new(

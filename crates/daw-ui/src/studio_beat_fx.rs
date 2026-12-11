@@ -358,6 +358,108 @@ fn draw_beat_fx(
                     "How fast it lets go after a peak. Double-click resets.");
             });
         }
+        BuiltinEffectKind::Chorus => {
+            let chorus = &mut effect.beat.chorus;
+            let defaults_chorus = &d.chorus;
+            ui.horizontal_wrapped(|ui| {
+                changed |= eg_choice_knob(
+                    ui,
+                    key("chorus-sync"),
+                    "SYNC",
+                    &LfoSync::ALL,
+                    &mut chorus.sync,
+                    defaults_chorus.sync,
+                    LfoSync::label,
+                    "Tempo-locked modulation period.",
+                );
+                ui.add_enabled_ui(chorus.sync == LfoSync::Free, |ui| {
+                    changed |= eg_hz_knob(
+                        ui,
+                        key("chorus-rate"),
+                        "RATE",
+                        &mut chorus.rate_hz,
+                        0.05,
+                        20.0,
+                        defaults_chorus.rate_hz,
+                        "Free modulation frequency.",
+                    );
+                });
+                changed |= eg_device_knob(
+                    ui,
+                    key("chorus-depth"),
+                    "DEPTH",
+                    &mut chorus.depth,
+                    0.0..=1.0,
+                    defaults_chorus.depth,
+                    percent,
+                    "How far the delay times move.",
+                );
+                changed |= eg_device_knob(
+                    ui,
+                    key("chorus-delay"),
+                    "DELAY",
+                    &mut chorus.delay_ms,
+                    2.0..=30.0,
+                    defaults_chorus.delay_ms,
+                    |v| format!("{v:.1} ms"),
+                    "Center delay time.",
+                );
+                changed |= eg_device_knob(
+                    ui,
+                    key("chorus-spread"),
+                    "SPREAD",
+                    &mut chorus.spread,
+                    0.0..=1.0,
+                    defaults_chorus.spread,
+                    percent,
+                    "Phase offset between left and right.",
+                );
+                changed |= eg_device_knob(
+                    ui,
+                    key("chorus-feedback"),
+                    "FEEDBACK",
+                    &mut chorus.feedback,
+                    -0.75..=0.75,
+                    defaults_chorus.feedback,
+                    |v| format!("{:+.0}%", v * 100.0),
+                    "Amount fed back into each channel's delay.",
+                );
+                changed |= eg_choice_knob(
+                    ui,
+                    key("chorus-voices"),
+                    "VOICES",
+                    &[2, 3, 4],
+                    &mut chorus.voices,
+                    defaults_chorus.voices,
+                    |v| match v {
+                        2 => "2",
+                        3 => "3",
+                        _ => "4",
+                    },
+                    "Number of phase-staggered delay voices.",
+                );
+                changed |= eg_choice_knob(
+                    ui,
+                    key("chorus-ensemble"),
+                    "ENSEMBLE",
+                    &[false, true],
+                    &mut chorus.ensemble,
+                    defaults_chorus.ensemble,
+                    |v| if v { "ON" } else { "OFF" },
+                    "Blend a second modulation harmonic into each voice.",
+                );
+                changed |= eg_device_knob(
+                    ui,
+                    key("chorus-wet"),
+                    "MIX",
+                    &mut effect.wet,
+                    0.0..=1.0,
+                    defaults.wet,
+                    percent,
+                    "Blend between original and delayed audio.",
+                );
+            });
+        }
         BuiltinEffectKind::Bitcrusher => {
             let beat = &mut effect.beat;
             ui.horizontal(|ui| {
@@ -388,6 +490,7 @@ mod beat_fx_panel_tests {
             BuiltinEffectKind::Saturator,
             BuiltinEffectKind::Limiter,
             BuiltinEffectKind::Bitcrusher,
+            BuiltinEffectKind::Chorus,
         ] {
             assert!(BUILTIN_EFFECTS.contains(&kind), "{kind:?} missing from the Library");
             assert!(!effect_description(kind).is_empty());

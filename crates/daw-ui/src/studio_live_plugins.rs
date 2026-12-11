@@ -87,7 +87,7 @@ use daw_engine::live_plugin::{
 };
 use daw_engine::plugin_editor::{
     EditorFailure, EditorState, MAX_TITLE_BYTES, OPCODE_COMMAND, OPCODE_CONTROL,
-    STATUS_AUDIO_SUBSTITUTED, STATUS_CONTROL,
+    OPCODE_SIDECHAIN, STATUS_AUDIO_SUBSTITUTED, STATUS_CONTROL,
     STATUS_NOTICES, notice, read_notices,
 };
 use daw_engine::plugin_params::{
@@ -354,6 +354,10 @@ fn prepare_offline_plugin(
     rate: u32,
     instrument: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
+    if insert.bundle.extension().is_some_and(|ext| ext == "lv2") {
+        // Brief 300 owns LV2 state paths, editors and export parity.
+        return Err("LV2 offline export arrives with brief 300".into());
+    }
     prepare_live_plugin(insert, rate, instrument, true)
 }
 
@@ -465,14 +469,15 @@ fn prepare_live_plugin_with_transport(
     }
     let is_clap = insert.bundle.extension().is_some_and(|ext| ext == "clap");
     let is_vst3 = insert.bundle.extension().is_some_and(|ext| ext == "vst3");
-    if !insert.bundle.exists() || !(is_clap || is_vst3) {
+    let is_lv2 = insert.bundle.extension().is_some_and(|ext| ext == "lv2");
+    if !insert.bundle.exists() || !(is_clap || is_vst3 || is_lv2) {
         return Err(format!(
-            "Live CLAP/VST3 bundle unavailable: {}",
+            "Live CLAP/VST3/LV2 bundle unavailable: {}",
             insert.bundle.display()
         ).into());
     }
-    if is_clap && insert.class_id.trim().is_empty() {
-        return Err(String::from("Select a CLAP effect class before enabling live processing").into());
+    if (is_clap || is_lv2) && insert.class_id.trim().is_empty() {
+        return Err(String::from("Select a plug-in class before enabling live processing").into());
     }
     let host = crate::plugin_worker_path()?;
     if !host.is_file() {
@@ -481,7 +486,13 @@ fn prepare_live_plugin_with_transport(
 
     // A malformed, oversized, wrong-format or wrong-class native state blob
     // is never passed to another plugin. The insert still loads with defaults.
-    let state_format = if is_vst3 { FORMAT_VST3 } else { FORMAT_CLAP };
+    let state_format = if is_vst3 {
+        FORMAT_VST3
+    } else if is_lv2 {
+        daw_core::plugin_state::FORMAT_LV2
+    } else {
+        FORMAT_CLAP
+    };
     let decoded_state = decode_state_for_insert(insert, state_format);
     if offline
         && let Err(err) = &decoded_state
@@ -512,9 +523,9 @@ fn prepare_live_plugin_with_transport(
     if offline {
         effect.enable_offline_wait();
     }
-    // Live CLAP and VST3 use shared slots when available. Control payloads
-    // and offline audio use the paired worker's pipes.
-    let shm_host = if !offline && !force_pipe {
+    // Live CLAP and VST3 use shared slots when available. The LV2 worker and
+    // offline audio use the paired worker's pipes.
+    let shm_host = if !offline && !force_pipe && !is_lv2 {
         daw_engine::live_shm::HostShm::create(rate).map(|(shm, _)| shm)
     } else {
         None
@@ -533,7 +544,17 @@ fn prepare_live_plugin_with_transport(
         .spawn(move || {
             let mut command = Command::new(host);
             let shm = shm_host.filter(|ring| ring.configure_child(&mut command).is_ok());
-            if is_vst3 {
+            if is_lv2 {
+                command
+                    .arg(if instrument {
+                        "stream-lv2-instrument"
+                    } else {
+                        "stream-lv2-effect"
+                    })
+                    .arg(&path)
+                    .arg(&class_id)
+                    .arg(rate.to_string());
+            } else if is_vst3 {
                 command
                     .arg(match (shm.is_some(), instrument) {
                         (true, true) => "stream-vst3-shm-instrument",
@@ -595,8 +616,10 @@ fn prepare_live_plugin_with_transport(
                 return;
             }
             const AUDIO_BYTES: usize = LIVE_BLOCK * 2 * 4;
+            // An optional second audio block carries the key. Its presence is
+            // tagged by OPCODE_SIDECHAIN, so unkeyed packets keep the old shape.
             let mut encoded = [0_u8; 1
-                + AUDIO_BYTES
+                + AUDIO_BYTES * 2
                 + LIVE_MIDI_PACKET_BYTES
                 + LIVE_PARAM_PACKET_BYTES
                 + 3
@@ -818,13 +841,22 @@ fn prepare_live_plugin_with_transport(
                 encoded[0] = u8::from(want_state)
                     | if block.param_count > 0 { OPCODE_PARAMS } else { 0 }
                     | if refresh { OPCODE_REFRESH } else { 0 }
+                    | if block.has_sidechain { OPCODE_SIDECHAIN } else { 0 }
                     | if command.is_some() { OPCODE_COMMAND } else { 0 };
                 for (i, frame) in block.frames.iter().enumerate() {
                     let at = 1 + i * 8;
                     encoded[at..at + 4].copy_from_slice(&frame.left.to_le_bytes());
                     encoded[at + 4..at + 8].copy_from_slice(&frame.right.to_le_bytes());
                 }
-                let mut send_size = 1 + AUDIO_BYTES;
+                if block.has_sidechain {
+                    for (i, frame) in block.sidechain.iter().enumerate() {
+                        let at = 1 + AUDIO_BYTES + i * 8;
+                        encoded[at..at + 4].copy_from_slice(&frame.left.to_le_bytes());
+                        encoded[at + 4..at + 8].copy_from_slice(&frame.right.to_le_bytes());
+                    }
+                }
+                let mut send_size = 1 + AUDIO_BYTES
+                    + if block.has_sidechain { AUDIO_BYTES } else { 0 };
                 if instrument {
                     let notes_at = send_size;
                     encoded[notes_at] = block.midi_count;
@@ -982,6 +1014,68 @@ fn prepare_live_plugin_with_transport(
     Ok((effect, control, runtime))
 }
 
+/// Device-free probe of the production deadline path: the first LV2 block
+/// stalls, the bridge must abandon the child and keep rendering aligned dry
+/// audio. No speaker output is produced.
+pub(crate) fn probe_live_lv2_timeout(path: &Path, uri: &str, rate: u32) -> Result<(), String> {
+    let binding = ClapLiveInsert {
+        uid: 0,
+        bundle: path.to_path_buf(),
+        class_id: uri.into(),
+        enabled: true,
+        state: None,
+        last_touched: None,
+        sidechain: None,
+    };
+    let (effect, control, _runtime) = prepare_live_clap(&binding, rate)?;
+    let missed = effect.missed_counter();
+    let reported_latency = control.latency_samples() as usize;
+    let mut builder = GraphBuilder::new(rate);
+    let mut generator = NodeSpec::audio(
+        9,
+        Source::Tone { frequency_hz: 440.0, phase: 0.0 },
+    );
+    generator.effects.add_live(effect);
+    generator.latency_samples = daw_engine::live_plugin::LIVE_DELAY + reported_latency;
+    builder.add_node(generator).add_node(NodeSpec::master(MASTER_ID));
+    builder.route(9, MASTER_ID, 1.0);
+    let mut graph = builder.build().map_err(|e| format!("LV2 timeout graph: {e:?}"))?;
+    let blocks = 120_u64;
+    let block_time = Duration::from_secs_f64(LIVE_BLOCK as f64 / f64::from(rate));
+    let mut peak = 0.0_f32;
+    let started = std::time::Instant::now();
+    for block in 0..blocks {
+        let block_started = std::time::Instant::now();
+        for frame in block * LIVE_BLOCK as u64..(block + 1) * LIVE_BLOCK as u64 {
+            let output = graph.render_frame(frame);
+            peak = peak.max(output.left.abs()).max(output.right.abs());
+        }
+        if let Some(rest) = block_time.checked_sub(block_started.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+    let misses = missed.load(Ordering::Relaxed);
+    println!(
+        "LV2 timeout probe: {blocks} blocks in {:?}, peak {peak:.5}, missed blocks {misses}",
+        started.elapsed()
+    );
+    if peak < 0.001 {
+        return Err("LV2 timeout fallback produced no dry audio".into());
+    }
+    if misses == 0 {
+        return Err("Hung LV2 worker did not miss a deadline".into());
+    }
+    // A stalled bridge keeps queueing input, so the counter is not bounded by
+    // the rendered block count; a dry peak plus a fast return is the gate.
+    if started.elapsed() > Duration::from_secs(5) {
+        return Err(format!(
+            "Hung LV2 worker delayed the render for {:?}",
+            started.elapsed()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod live_clap_tests {
     use super::*;
@@ -1091,7 +1185,8 @@ mod live_clap_tests {
             let config = ClapLiveInsert {
                 uid: u64::from(id), bundle: path.clone(), class_id: class.clone(),
                 enabled: true, state: None, last_touched: None,
-            };
+                            sidechain: None,
+};
             let (mut effect, _, runtime) = prepare_live_plugin_with_transport(&config, 48000, false, false, force_pipe).unwrap();
             effect.set_bridge_delay_blocks(delay);
             let mut spec = NodeSpec::audio(id, Source::Tone { frequency_hz: 440.0, phase: 0.0 });
@@ -1151,8 +1246,26 @@ mod live_clap_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        };
+                    sidechain: None,
+};
         assert!(prepare_live_clap(&config, 44_100).is_err());
+    }
+
+    #[test]
+    fn lv2_offline_export_is_deferred_to_brief_300() {
+        let insert = ClapLiveInsert {
+            uid: 1,
+            bundle: PathBuf::from("/tmp/test.lv2"),
+            class_id: "urn:test".into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        };
+        assert_eq!(
+            prepare_offline_plugin(&insert, 48_000, false).err().unwrap(),
+            "LV2 offline export arrives with brief 300"
+        );
     }
 
     #[test]
@@ -1168,7 +1281,8 @@ mod live_clap_tests {
                     .unwrap(),
             ),
             last_touched: None,
-        };
+                    sidechain: None,
+};
         let mismatch = decode_state_for_insert(&insert, FORMAT_CLAP).unwrap_err();
         assert_eq!(mismatch, "Saved state belongs to a different plug-in");
         assert!(!mismatch.contains("foreign.class"));
@@ -1204,7 +1318,8 @@ mod live_clap_tests {
                 enabled: true,
                 state: None,
                 last_touched: None,
-            },
+                            sidechain: None,
+},
             false,
         );
     }
@@ -1225,7 +1340,8 @@ mod live_clap_tests {
                 enabled: true,
                 state: None,
                 last_touched: None,
-            },
+                            sidechain: None,
+},
             true,
         );
     }
@@ -1246,7 +1362,8 @@ mod live_clap_tests {
                 enabled: true,
                 state: None,
                 last_touched: None,
-            },
+                            sidechain: None,
+},
             true,
         );
     }
@@ -1262,7 +1379,8 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         enabled: true,
         state: None,
         last_touched: None,
-    };
+            sidechain: None,
+};
     let (effect, control, runtime) = prepare_live_clap(&binding, rate)?;
     let missed = effect.missed_counter();
     let reported_latency = control.latency_samples() as usize;
@@ -1313,7 +1431,8 @@ pub(crate) fn probe_live_clap_instrument(path: &Path, class_id: &str, rate: u32)
         enabled: true,
         state: None,
         last_touched: None,
-    };
+            sidechain: None,
+};
     let (instrument, control, runtime) = prepare_live_instrument(&binding, rate)?;
     let misses = instrument.missed_counter();
     let reported_latency = control.latency_samples() as usize;

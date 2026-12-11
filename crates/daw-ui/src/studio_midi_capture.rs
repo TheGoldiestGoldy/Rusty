@@ -170,6 +170,9 @@ impl Studio {
             self.error = Some("Select a MIDI track or arm a single MIDI track to capture".into());
             return;
         };
+        if !self.arrangement_tracks_unfrozen([track_id]) {
+            return;
+        }
         if self.clip_count() >= MAX_CLIPS {
             self.error = Some(format!("Maximum {MAX_CLIPS} clips; cannot capture MIDI"));
             return;
@@ -313,6 +316,30 @@ mod midi_capture_tests {
     }
 
     #[test]
+    fn brief201_capture_midi_rejects_frozen_arrangement_target_from_session() {
+        let mut studio = keys();
+        studio.view = View::Session;
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: "unused.wav".into(),
+            frames: 1,
+        });
+        studio.sync_live_midi();
+        riff(&mut LiveMidiRouter::new(studio.midi_live.clone()));
+        let before = studio.project.clone();
+        let undo = studio.history.undo_len();
+
+        studio.capture_recent_midi(1_500_000_000);
+
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.history.undo_len(), undo);
+        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
+
+        studio.session_append_midi(1, 1);
+        assert!(studio.project.tracks[0].session_slots.contains_key(&1));
+        assert!(studio.project.tracks[0].clips.is_empty());
+    }
+
+    #[test]
     fn stopped_midi_capture_detects_tempo_and_undoes_clip_and_tempo_together() {
         let mut studio = keys();
         studio.playhead_frame = 48_000;
@@ -376,6 +403,7 @@ mod midi_capture_tests {
                 kind: ClipKind::Midi(MidiClip::new(Vec::new())),
                 scale_override: None,
                 groove: None,
+                color: None,
             },
         );
         studio.sync_live_midi();

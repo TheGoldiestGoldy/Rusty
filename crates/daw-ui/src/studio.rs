@@ -9,6 +9,10 @@ use std::{
     time::Duration,
 };
 
+use daw_core::midi_map::{
+    MidiControl, MidiLearnMode, MidiMapping, MidiMappingState, MidiOutRoute, MidiTakeover,
+    MidiTarget, TransportAction,
+};
 use daw_core::model::{AudioInputTap, TrackTapStage};
 use daw_core::{
     ArpeggioPattern, AudioClip, BuiltinEffect, BuiltinEffectKind, BuiltinInstrument,
@@ -34,6 +38,7 @@ use daw_engine::{
     monitor::RecordingMonitor,
 };
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use midir::{MidiInputConnection, MidiOutputConnection};
 
 const MASTER_ID: u32 = 900_000;
 const METRONOME_ID: u32 = 990_000;
@@ -275,11 +280,38 @@ pub struct Studio {
     /// every audio track reading its ring, so arming is a gain ramp, never a
     /// graph rebuild or a transport restart.
     track_monitors: HashMap<u64, Arc<RecordingMonitor>>,
-    midi_connection: Option<MidiInputConnection<()>>,
-    midi_receiver: Option<Receiver<RoutedMidi>>,
+    midi_connections: BTreeMap<String, MidiInputConnection<()>>,
+    midi_receivers: Vec<(String, Receiver<RoutedMidi>)>,
+    /// Hardware MIDI outputs for external instruments, keyed by port name.
+    midi_outputs: BTreeMap<String, MidiOutputConnection>,
+    /// External notes by (input port, input channel, note), so a release
+    /// reaches the output that received the note even after a route or track
+    /// change. The value is (output port, output channel).
+    midi_external_held: HashMap<(Arc<str>, u8, u8), (String, u8)>,
+    /// Per-port Track/Remote/Sync flags from Settings > DEVICES.
+    midi_ports: BTreeMap<String, MidiPortSetting>,
+    /// Per-port per-channel destination table read by the input thread.
+    midi_port_targets: BTreeMap<String, PortTargets>,
+    /// Per-port Track flag shared with its router.
+    midi_port_track_flags: BTreeMap<String, Arc<AtomicBool>>,
+    /// Last hotplug scan; ports are rescanned once a second.
+    midi_last_scan: Option<Instant>,
+    /// The MIDI mappings window (Ctrl+M).
+    midi_mappings_panel: bool,
+    /// A target waiting for the next hardware control.
+    midi_learn: Option<MidiLearnArm>,
+    /// Pickup/button state per mapping ((global, index)).
+    midi_mapping_states: HashMap<(bool, usize), MidiMappingState>,
+    /// App-level transport mappings, shared by every project.
+    midi_global_mappings: Vec<MidiMapping>,
+    /// Computer keyboard as a MIDI port (K): the A-K row plays notes, Z/X
+    /// shifts the octave and C/V sets velocity.
+    computer_keyboard: bool,
+    /// Key -> (note, velocity, node that received the note-on).
+    computer_keyboard_held: HashMap<egui::Key, (u8, u8, u32)>,
+    computer_velocity: u8,
     /// Target node and engine sender shared with the MIDI input thread.
     midi_live: LiveMidiShared,
-    midi_name: Option<String>,
     midi_held: HashMap<(u8, u8), u32>,
     midi_sustain_node: [Option<u32>; 16],
     midi_pending_panics: std::collections::BTreeSet<u32>,
@@ -336,6 +368,18 @@ pub struct Studio {
     view: View,
     detail: Detail,
     track_rename: Option<(u64, String)>,
+    /// Arrangement marker being renamed: (marker id, draft name).
+    marker_rename: Option<(u64, String)>,
+    /// Mutable time range selected on the ruler, in ticks. Insert/delete time
+    /// act on it; the loop bracket is separate.
+    time_selection: Option<(i64, i64)>,
+    /// Scroll the Arrangement horizontally to keep the playhead visible.
+    follow_playhead: bool,
+    /// Last rendered horizontal viewport of the Arrangement lane content:
+    /// (scroll offset, visible width). The overview strip reads it next frame.
+    arrangement_viewport: Option<(f32, f32)>,
+    /// Incoming clip whose crossfade handle is being dragged.
+    crossfade_drag: Option<u64>,
     track_delete: Option<u64>,
     clip_delete: Option<(u64, u64)>,
     /// The open "Slice to Drum Rack" window, if any.
@@ -442,6 +486,19 @@ pub struct Studio {
     punch_drag: Option<LoopDrag>,
     /// Automation breakpoint being dragged: (track, lane, point index).
     automation_drag: Option<(u64, usize, usize)>,
+    /// Global automation ARM (190): armed and playing, knob moves write into
+    /// their lanes. Session state; the project schema is untouched.
+    automation_armed: bool,
+    /// TOUCH or LATCH (Settings > Arrangement).
+    automation_record_mode: AutomationRecordMode,
+    /// The open touch/latch write, if any.
+    automation_gesture: Option<AutomationGesture>,
+    /// Lanes bypassed by a manual touch while disarmed, awaiting RE-ENABLE.
+    automation_reenable: BTreeSet<(u64, AutomationTarget)>,
+    /// Selected automation points: (track, lane, point index).
+    automation_selected: Vec<(u64, usize, usize)>,
+    /// Copied automation points, anchored to their earliest tick.
+    automation_clipboard: Option<AutomationClipboard>,
     /// Plug-in parameter cards (studio_plugin_params.rs): the search text,
     /// whether an idle engine may start to load a card's parameters (the app
     /// does; headless tests do not), and the inserts already tried.
@@ -513,8 +570,12 @@ impl Studio {
         .unwrap_or(48_000)
     }
 
+    fn opening_time_signature(&self) -> TimeSignature {
+        daw_core::meter::meter_at(&self.project.meter_changes, self.project.time_signature, 0)
+    }
+
     fn bar_ticks(&self) -> i64 {
-        bar_ticks_for(self.project.time_signature)
+        bar_ticks_for(self.opening_time_signature())
     }
 
     /// Playhead shown to the user: the engine's generated frame minus the
@@ -523,9 +584,31 @@ impl Studio {
         generated.saturating_sub(delay_us.saturating_mul(u64::from(rate)) / 1_000_000)
     }
 
-    fn beats_per_bar(&self) -> f64 {
-        self.project.time_signature.numerator as f64 * 4.0
-            / self.project.time_signature.denominator as f64
+    fn playhead_step_tick(&self, direction: i64, by_beat: bool) -> i64 {
+        let current = self.tick_at_frame(self.playhead_frame);
+        let changes = &self.project.meter_changes;
+        if changes.is_empty() {
+            let bar = self.bar_ticks();
+            let step = if by_beat { (bar / 4).max(1) } else { bar };
+            return current.saturating_add(direction * step).max(0);
+        }
+        let initial_meter = self.project.time_signature;
+        let query = if direction < 0 {
+            current.saturating_sub(1).max(0)
+        } else {
+            current
+        };
+        let (left, right) = if by_beat {
+            let (bar, offset) =
+                daw_core::meter::bar_and_offset_of_tick(changes, initial_meter, query);
+            let meter = daw_core::meter::meter_at(changes, initial_meter, bar);
+            let step = 4 * PPQ / i64::from(meter.denominator.max(1));
+            let left = query - offset % step;
+            (left, left.saturating_add(step))
+        } else {
+            timeline_grid_interval(initial_meter, changes, ArrangeGrid::Bar, query)
+        };
+        if direction < 0 { left } else { right }
     }
 
     fn seek_to_frame(&mut self, frame: u64) {
@@ -614,6 +697,7 @@ impl Studio {
 
     fn with_sample_rate(sample_rate: u32) -> Self {
         let settings = AppSettings::load(default_config_dir());
+        let automation_record_mode = settings.automation_record_mode;
         let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
         let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
         let mut project = Project::new("Untitled Session", Tempo::default());
@@ -638,6 +722,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
 
@@ -663,6 +748,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(bass_notes)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(bass);
 
@@ -692,6 +778,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(chord_notes)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(chords);
 
@@ -701,6 +788,8 @@ impl Studio {
         project.session = None;
         project.prepare_session().expect("valid starter Session");
         let next_id = project.next_object_id().unwrap();
+        let midi_ports = load_midi_ports(settings.config_dir.as_deref());
+        let midi_global_mappings = load_global_midi_mappings(settings.config_dir.as_deref());
         let mut studio = Self {
             history: ProjectHistory::new(&project),
             autosaved_revision: 0,
@@ -759,10 +848,22 @@ impl Studio {
             top_bar_meter_rect: Rect::NOTHING,
             recorder: None,
             track_monitors: HashMap::new(),
-            midi_connection: None,
-            midi_receiver: None,
+            midi_connections: BTreeMap::new(),
+            midi_receivers: Vec::new(),
+            midi_outputs: BTreeMap::new(),
+            midi_external_held: HashMap::new(),
+            midi_ports,
+            midi_port_targets: BTreeMap::new(),
+            midi_port_track_flags: BTreeMap::new(),
+            midi_last_scan: None,
+            midi_mappings_panel: false,
+            midi_learn: None,
+            midi_mapping_states: HashMap::new(),
+            midi_global_mappings,
+            computer_keyboard: false,
+            computer_keyboard_held: HashMap::new(),
+            computer_velocity: 100,
             midi_live: LiveMidiShared::default(),
-            midi_name: None,
             midi_held: HashMap::new(),
             midi_sustain_node: [None; 16],
             midi_pending_panics: std::collections::BTreeSet::new(),
@@ -818,6 +919,11 @@ impl Studio {
                 Detail::Clip
             },
             track_rename: None,
+            marker_rename: None,
+            time_selection: None,
+            follow_playhead: false,
+            arrangement_viewport: None,
+            crossfade_drag: None,
             track_delete: None,
             clip_delete: None,
             slice_dialog: None,
@@ -906,6 +1012,12 @@ impl Studio {
             loop_drag: None,
             punch_drag: None,
             automation_drag: None,
+            automation_armed: false,
+            automation_record_mode,
+            automation_gesture: None,
+            automation_reenable: BTreeSet::new(),
+            automation_selected: Vec::new(),
+            automation_clipboard: None,
             param_search: String::new(),
             param_automated_only: false,
             plugin_autoload: false,
@@ -1123,9 +1235,12 @@ impl Studio {
                 reversed: false,
                 pitch_semitones: 0.0,
                 fine_cents: 0.0,
+                crossfade_in_ms: None,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         };
         if self.view == View::Session {
             track
@@ -1210,6 +1325,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
             groove: None,
+            color: None,
         };
         if self.view == View::Session {
             track
@@ -1484,7 +1600,11 @@ impl Studio {
             self.session_meters.clear();
         }
         let mut builder = GraphBuilder::new(self.sample_rate);
-        builder.plugin_transport(&self.project.tempo_map, self.project.time_signature);
+        let click_source = builder.project_timeline(
+            &self.project.tempo_map,
+            self.project.time_signature,
+            &self.project.meter_changes,
+        );
         let bpm = self
             .project
             .tempo_map
@@ -1492,19 +1612,13 @@ impl Studio {
             .map_or(120.0, |tempo| tempo.bpm());
         // DELAY and FILTER LFO sync to the opening tempo; a tempo change
         // rebuilds the graph.
+        let opening_meter = self.opening_time_signature();
         let rack_tempo = daw_engine::beat_effects::RackTempo {
             bpm: bpm as f32,
-            quarters_per_bar: self.project.time_signature.numerator as f32 * 4.0
-                / self.project.time_signature.denominator.max(1) as f32,
+            quarters_per_bar: opening_meter.numerator as f32 * 4.0
+                / opening_meter.denominator.max(1) as f32,
         };
-        let mut click = NodeSpec::audio(
-            METRONOME_ID,
-            Source::Metronome {
-                bpm,
-                beats_per_bar: self.project.time_signature.numerator,
-                beat_denominator: self.project.time_signature.denominator,
-            },
-        );
+        let mut click = NodeSpec::audio(METRONOME_ID, click_source);
         click.gain = if self.project.metronome_enabled {
             self.project.metronome_volume.clamp(0.0, 1.0)
         } else {
@@ -1514,6 +1628,9 @@ impl Studio {
         let mut routes = vec![(METRONOME_ID, MASTER_ID)];
         // Nodes carrying each track's effect rack: sidechain sources and targets.
         let mut key_nodes = HashMap::<u64, Vec<u32>>::new();
+        // External inserts live on a different node than built-in effects on
+        // some audio tracks; their keys need their own target list.
+        let mut plugin_key_nodes = HashMap::<u64, Vec<u32>>::new();
         // Mixed audio racks run on the shared bus. Keep separate source
         // nodes for pre-FX input taps, but route sidechain keys via the rack.
         let mut shared_effect_nodes = HashMap::<u64, Vec<u32>>::new();
@@ -1581,6 +1698,11 @@ impl Studio {
                                 runtime,
                                 true,
                             );
+                            if insert.sidechain.is_some()
+                                && let Some(slot) = plugin_key_slot(group, index)
+                            {
+                                effect.set_sidechain_slot(slot);
+                            }
                             bus.effects.add_live(effect);
                         }
                         Err(err) => {
@@ -1605,6 +1727,7 @@ impl Studio {
             }
             builder.add_node(bus);
             key_nodes.entry(group.id).or_default().push(node_id);
+            plugin_key_nodes.entry(group.id).or_default().push(node_id);
             if group.kind == TrackKind::Return {
                 return_nodes.push((group.id, node_id));
             } else {
@@ -1717,7 +1840,7 @@ impl Studio {
                                     rack_tempo.bpm,
                                     self.project.global_scale,
                                 )
-                                .with_time_signature(self.project.time_signature),
+                                .with_time_signature(opening_meter),
                             ));
                         }
                         spec.gain = self.project.source_gain(track);
@@ -1824,6 +1947,11 @@ impl Studio {
                                             runtime,
                                             primary,
                                         );
+                                        if insert.sidechain.is_some()
+                                            && let Some(slot) = plugin_key_slot(track, index)
+                                        {
+                                            effect.set_sidechain_slot(slot);
+                                        }
                                         spec.effects.add_live(effect);
                                     }
                                     Err(err) => {
@@ -1844,6 +1972,7 @@ impl Studio {
                                 }
                             }
                         }
+                        plugin_key_nodes.entry(track.id).or_default().push(id);
                         if let Some(chain) = &track.device_chain {
                             spec.effects.reorder_effects(&chain.effects);
                         }
@@ -1986,6 +2115,11 @@ impl Studio {
                                         runtime,
                                         true,
                                     );
+                                    if insert.sidechain.is_some()
+                                        && let Some(slot) = plugin_key_slot(track, index)
+                                    {
+                                        effect.set_sidechain_slot(slot);
+                                    }
                                     bus.effects.add_live(effect);
                                 }
                                 Err(err) => {
@@ -2011,6 +2145,7 @@ impl Studio {
                         audio_destination = node_id;
                         post_fader_bus = Some(node_id);
                         send_nodes.insert(track.id, vec![node_id]);
+                        plugin_key_nodes.entry(track.id).or_default().push(node_id);
                     }
                     // Input monitoring: always present, gated by arm. The
                     // node runs the track's own effects, fader, pan and group,
@@ -2351,7 +2486,7 @@ impl Studio {
             builder.route(from, to, gain);
         }
         key_nodes.extend(shared_effect_nodes);
-        add_sidechain_routes(&mut builder, &self.project, &key_nodes);
+        add_sidechain_routes(&mut builder, &self.project, &key_nodes, &plugin_key_nodes);
         let mut graph = builder
             .build()
             .map_err(|err| format!("Cannot compile audio graph: {err:?}"))?;
@@ -2627,6 +2762,7 @@ impl Studio {
         }
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
+        self.finish_automation_writes();
         self.playing = false;
         if self.recorder.is_some() {
             self.finish_recording();
@@ -2646,6 +2782,7 @@ impl Studio {
     fn stop_playback(&mut self) {
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
+        self.finish_automation_writes();
         self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
@@ -2694,7 +2831,7 @@ impl Studio {
             self.playing = false;
             self.start_playback_with_sources(false);
             self.view = visible;
-        } else if self.midi_connection.is_some()
+        } else if !self.midi_connections.is_empty()
             || self.any_audio_armed()
             || !self.plugin_editors.is_empty()
         {
@@ -2708,6 +2845,7 @@ impl Studio {
     /// UI-side playback upkeep each frame. Arrangement events play from the
     /// engine's sequencer, so only Session launches need the UI thread.
     fn playback_upkeep(&mut self) {
+        self.automation_write_frame();
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
         }
@@ -2987,10 +3125,10 @@ impl Studio {
                     continue;
                 }
                 let control = &runtime.control;
-                let format = if insert.bundle.extension().is_some_and(|ext| ext == "vst3") {
-                    daw_core::plugin_state::FORMAT_VST3
-                } else {
-                    daw_core::plugin_state::FORMAT_CLAP
+                let format = match insert.bundle.extension().and_then(|ext| ext.to_str()) {
+                    Some("vst3") => daw_core::plugin_state::FORMAT_VST3,
+                    Some("lv2") => daw_core::plugin_state::FORMAT_LV2,
+                    _ => daw_core::plugin_state::FORMAT_CLAP,
                 };
                 // Values moved before this capture are in the blob it returns.
                 control.take_params_dirty();
@@ -3085,6 +3223,7 @@ impl Studio {
     /// Loading through the File menu and through --project shares one path.
     /// Invalid or missing files leave the current project intact.
     fn load_project_path(&mut self, path: PathBuf) {
+        self.midi_close_outputs();
         if self.recorder.is_some() {
             self.error =
                 Some("Finish and save the current WAV take before opening another project.".into());
@@ -3118,6 +3257,36 @@ impl Studio {
         }
     }
 
+    /// Resolve portable frozen media and the earlier writer's project-prefixed paths.
+    fn resolve_relative_frozen_path(directory: &Path, saved: &Path) -> PathBuf {
+        let current = directory.join(saved);
+        if !matches!(current.try_exists(), Ok(false)) {
+            return current;
+        }
+
+        // The earlier writer stored <project directory>/media/<name>.wav.
+        // Match that directory as a suffix of the project currently being opened.
+        let Some(media) = saved.parent().filter(|path| path.ends_with("media")) else {
+            return current;
+        };
+        let Some(prefix) = media.parent().filter(|path| {
+            path.components().next().is_some()
+                && path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                && directory.ends_with(path)
+        }) else {
+            return current;
+        };
+        let legacy = directory.join(saved.strip_prefix(prefix).expect("known parent prefix"));
+        if let (Ok(root), Ok(resolved)) = (directory.canonicalize(), legacy.canonicalize())
+            && resolved.starts_with(root)
+        {
+            return legacy;
+        }
+        current
+    }
+
     /// Read, parse and validate a project file without touching the Studio.
     fn read_project_file(path: &Path) -> Result<(Project, Option<String>), String> {
         if !crate::is_native_project_path(path) {
@@ -3127,6 +3296,20 @@ impl Studio {
         let loaded = load_project_bytes(&bytes)?;
         let read_only = loaded.read_only;
         let mut project = loaded.project;
+        if project.tracks.iter().any(|track| track.frozen.is_some()) {
+            let project_file = std::path::absolute(path)
+                .map_err(|error| format!("Resolve project path: {error}"))?;
+            let directory = project_file.parent().expect("project path has a file name");
+            for frozen in project
+                .tracks
+                .iter_mut()
+                .filter_map(|track| track.frozen.as_mut())
+            {
+                if frozen.path.is_relative() {
+                    frozen.path = Self::resolve_relative_frozen_path(directory, &frozen.path);
+                }
+            }
+        }
         crate::project_media::resolve_project_references(&mut project, path)?;
         project
             .prepare_session()
@@ -3147,6 +3330,12 @@ impl Studio {
                 ClipKind::Audio(a) => Some(a.source.clone()),
                 _ => None,
             })
+            .chain(
+                project
+                    .tracks
+                    .iter()
+                    .filter_map(|track| track.frozen.as_ref().map(|frozen| frozen.path.clone())),
+            )
             .collect::<Vec<_>>();
         sources.sort();
         sources.dedup();
@@ -3175,6 +3364,13 @@ impl Studio {
         self.plugin_editors.clear();
         self.last_plugin_touch.clear();
         self.stop_playback();
+        // Lane indices and track ids belong to the previous project.
+        self.automation_armed = false;
+        self.automation_gesture = None;
+        self.automation_drag = None;
+        self.automation_reenable.clear();
+        self.automation_selected.clear();
+        self.automation_clipboard = None;
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.missing_jack_capture = None;
         self.input_probes.clear();
@@ -3236,7 +3432,7 @@ impl Studio {
             self.status = "Project opened with missing audio".into();
         }
         self.dirty = false;
-        if self.midi_connection.is_some() {
+        if !self.midi_connections.is_empty() {
             self.start_midi_monitor();
         }
         self.sync_live_midi();
@@ -3482,6 +3678,7 @@ impl eframe::App for Studio {
         self.collect_retired_graphs();
         self.poll_audio_health(ctx);
         self.settings_shortcuts(ctx);
+        self.midi_learn_shortcut(ctx);
         self.meters_need_repaint = false;
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
         if self.meters_need_repaint {
@@ -3531,6 +3728,10 @@ impl eframe::App for Studio {
                 input.key_pressed(egui::Key::ArrowUp),
                 input.key_pressed(egui::Key::ArrowDown),
                 input.key_pressed(egui::Key::R),
+                input.key_pressed(egui::Key::M),
+                input.key_pressed(egui::Key::Comma),
+                input.key_pressed(egui::Key::Period),
+                input.key_pressed(egui::Key::Z),
             )
         });
         if !tool_modal && !ctx.wants_keyboard_input() {
@@ -3557,6 +3758,10 @@ impl eframe::App for Studio {
                 key_up,
                 key_down,
                 key_r,
+                key_m,
+                key_comma,
+                key_period,
+                key_z,
             ) = keys;
             if command {
                 self.edit_shortcut(key_c, key_v, key_x, key_d);
@@ -3577,7 +3782,15 @@ impl eframe::App for Studio {
                 }
             } else {
                 if key_delete {
-                    self.delete_selected_clip();
+                    // An automation lane in focus takes Delete first; a clip
+                    // selection always keeps Delete for its clips.
+                    if self.edit_focus == EditFocus::Automation
+                        && !self.automation_selected.is_empty()
+                    {
+                        self.delete_selected_automation_points();
+                    } else {
+                        self.delete_selected_clip();
+                    }
                 }
                 if key_s && self.view == View::Arrangement {
                     self.split_selected_clip();
@@ -3601,6 +3814,20 @@ impl eframe::App for Studio {
                 if key_l && self.view == View::Arrangement && !typing_keyboard {
                     self.toggle_arrangement_loop();
                 }
+                if key_m && self.view == View::Arrangement && !typing_keyboard {
+                    self.add_marker_at_playhead();
+                }
+                if (key_comma || key_period) && !typing_keyboard {
+                    self.step_marker(if key_comma { -1 } else { 1 });
+                }
+                if key_z && self.view == View::Arrangement && !typing_keyboard {
+                    if shift {
+                        self.zoom_to_arrangement_selection();
+                    } else {
+                        self.zoom_to_fit_arrangement();
+                    }
+                    ctx.request_repaint();
+                }
                 if key_home {
                     self.seek_to_frame(0);
                 }
@@ -3614,15 +3841,8 @@ impl eframe::App for Studio {
                     false
                 };
                 if (key_left || key_right) && !moved_clip {
-                    let beat_ticks = (self.bar_ticks() / 4).max(1);
-                    let step = if shift { beat_ticks } else { self.bar_ticks() };
-                    let current = self.tick_at_frame(self.playhead_frame);
-                    let target = if key_left {
-                        current - step
-                    } else {
-                        current + step
-                    };
-                    let frame = self.tick_to_frame(target.max(0));
+                    let target = self.playhead_step_tick(if key_left { -1 } else { 1 }, shift);
+                    let frame = self.tick_to_frame(target);
                     self.seek_to_frame(frame);
                 }
             }
@@ -3690,6 +3910,8 @@ impl eframe::App for Studio {
         self.poll_autosave(ctx);
         self.recover_window(ctx);
         self.poll_midi_events();
+        self.computer_keyboard_input(ctx);
+        self.midi_mappings_window(ctx);
         if self
             .midi_take
             .as_ref()
@@ -3730,7 +3952,7 @@ impl eframe::App for Studio {
                 self.restart_for_edit();
             }
         }
-        if self.midi_connection.is_some() {
+        if !self.midi_connections.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         if self.plugin_scan_job.is_some()
@@ -3849,6 +4071,7 @@ impl eframe::App for Studio {
         self.detail_panel(ctx);
         paint_library_drag_ghost(ctx);
         self.draw_rename_window(ctx);
+        self.draw_marker_rename_window(ctx);
         self.draw_delete_window(ctx);
         self.draw_clip_delete_window(ctx);
         self.draw_slice_dialog(ctx);
@@ -3928,7 +4151,16 @@ impl eframe::App for Studio {
         }
         let gesture_active = ctx.input(|i| i.pointer.any_down())
             || ctx.wants_keyboard_input()
-            || self.tap.burst_active(tap_now);
+            || self.tap.burst_active(tap_now)
+            || self
+                .automation_gesture
+                .as_ref()
+                .is_some_and(|gesture| gesture.latch_holding);
+        // The pointer release ends a TOUCH automation write (LATCH continues
+        // until stop or disarm); the write is one undo step either way.
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.automation_pointer_released();
+        }
         // Returns live below every other track; a track added after a
         // return moves above it in the same undo step.
         self.project.keep_returns_last();
@@ -4035,6 +4267,7 @@ include!("studio_input_calibration.rs");
 include!("studio_record_timing.rs");
 include!("studio_midi_input.rs");
 include!("studio_midi_recording.rs");
+include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
 include!("studio_midi_fx_editor.rs");
@@ -4059,6 +4292,7 @@ include!("studio_sampler.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
+include!("studio_automation_gestures.rs");
 include!("studio_plugin_params.rs");
 include!("studio_plugin_editors.rs");
 include!("studio_editing.rs");

@@ -51,8 +51,15 @@ impl Studio {
 
     fn open_plugin_editor(&mut self, track_id: u64, index: usize) {
         self.project.ensure_insert_uids();
-        let Some(uid) = self.project.tracks.iter().find(|track| track.id == track_id)
-            .and_then(|track| track.live_inserts.get(index)).map(|insert| insert.uid) else { return; };
+        let Some(insert) = self.project.tracks.iter().find(|track| track.id == track_id)
+            .and_then(|track| track.live_inserts.get(index)) else { return; };
+        if insert.bundle.extension().is_some_and(|ext| ext == "lv2") {
+            // Native LV2 UIs are brief 300. The generic parameter card stays
+            // available without pretending a window is opening.
+            self.status = "LV2 plug-in editors arrive with brief 300; use the parameter card".into();
+            return;
+        }
+        let Some(uid) = Some(insert.uid) else { return; };
         self.plugin_editors
             .insert((track_id, uid), EditorWish::default());
         if self.plugin_control(track_id, index).is_none() && !self.playing {
@@ -323,7 +330,8 @@ mod plugin_editor_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        });
+                    sidechain: None,
+});
         studio.project.tracks.push(track);
         assert_eq!(studio.plugin_editor_title(5, 0), "Bass · Surge XT");
         assert_eq!(studio.plugin_editor_title(9, 0), "Plug-in");
@@ -344,7 +352,8 @@ mod plugin_editor_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        });
+                    sidechain: None,
+});
         studio.project.tracks.push(track);
         let before = serde_json::to_string(&studio.project).unwrap();
         studio.plugin_editors.insert((5, 101), EditorWish::default());
@@ -373,7 +382,8 @@ mod plugin_editor_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        });
+                    sidechain: None,
+});
         project.tracks.push(track);
         studio.install_project(
             PathBuf::from("first.rusty"),
@@ -408,7 +418,8 @@ mod plugin_editor_tests {
             track.live_inserts.push(ClapLiveInsert {
                 uid, bundle: PathBuf::from(format!("/no/such/{uid}.clap")),
                 class_id: format!("test.{uid}"), enabled: true, state: None, last_touched: None,
-            });
+                            sidechain: None,
+});
         }
         studio.project.tracks.push(track);
         studio.plugin_editors.insert((5, 101), EditorWish::default());

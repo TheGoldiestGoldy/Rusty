@@ -15,6 +15,45 @@ use daw_engine::{
 static ALLOCATOR: AllocDisabler = AllocDisabler;
 
 #[test]
+fn a_mapped_click_crosses_a_ramp_and_meter_change_without_allocating() {
+    use daw_core::{MusicalTime, PPQ, Tempo, TempoMap, TimeSignature};
+    let mut map = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+    map.insert(
+        MusicalTime::from_ticks(4 * PPQ),
+        Tempo::from_bpm(140.0).unwrap(),
+    )
+    .unwrap();
+    map.set_ramp(MusicalTime::ZERO, true);
+    let mut builder = GraphBuilder::new(48_000);
+    let click = builder.project_timeline(
+        &map,
+        TimeSignature::default(),
+        &[(1, TimeSignature::new(7, 8).unwrap())],
+    );
+    builder
+        .add_node(NodeSpec::audio(1, click))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    let frame = map
+        .sample_frame_at(MusicalTime::from_ticks(4 * PPQ), 48_000)
+        .unwrap();
+    control.seek_arrangement(frame - 73, 1).unwrap();
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0; 256];
+    let mut peak = 0.0_f32;
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut block, 2);
+            peak = block
+                .iter()
+                .fold(peak, |peak, sample| peak.max(sample.abs()));
+        }
+    });
+    assert!(peak > 0.12);
+}
+
+#[test]
 fn physical_pairs_are_isolated_and_live_edits_allocate_nothing() {
     let graph = |direct_pair: Option<usize>, master_pair| {
         let mut builder = GraphBuilder::new(48_000);
@@ -817,6 +856,8 @@ fn reversed_and_pitched_clip_lanes_render_without_allocation() {
             fade_in_frames: 16,
             fade_out_frames: 16,
             play: *play,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         })
         .collect();
     let mut builder = GraphBuilder::new(48_000);
@@ -832,6 +873,46 @@ fn reversed_and_pitched_clip_lanes_render_without_allocation() {
             command: EngineCommand::Seek { project_frame: 200 },
         })
         .unwrap();
+    let mut output = [0.0_f32; 1024];
+    let mut heard = false;
+    for _ in 0..16 {
+        assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+        heard |= output.iter().any(|sample| *sample != 0.0);
+    }
+    assert!(heard);
+}
+
+#[test]
+fn overlap_crossfade_lanes_render_without_allocation() {
+    let frames: std::sync::Arc<[StereoFrame]> = (0..4096)
+        .map(|i| StereoFrame {
+            left: (i as f32 * 0.01).sin(),
+            right: (i as f32 * 0.013).cos(),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let clip = |start: u64, crossfade: u64| LaneClip {
+        frames: std::sync::Arc::clone(&frames),
+        start_frame: start,
+        end_frame: start + 3_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        crossfade_frames: crossfade,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+        play: daw_engine::ClipPlayback::NORMAL,
+    };
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::clip_lane(vec![clip(0, 0), clip(1_000, u64::MAX), clip(2_000, 500)]),
+        ))
+        .add_node(NodeSpec::master(2))
+        .route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
     let mut output = [0.0_f32; 1024];
     let mut heard = false;
     for _ in 0..16 {
@@ -860,6 +941,7 @@ fn reversed_session_loop_renders_without_allocation() {
         }),
         scale_override: None,
         groove: None,
+        color: None,
     };
     let looped = Source::LoopedSamples {
         frames: (0..40_000)
@@ -916,6 +998,8 @@ fn clip_lane_renders_seeks_and_loops_without_allocation() {
             fade_in_frames: 8,
             fade_out_frames: 8,
             play: daw_engine::ClipPlayback::NORMAL,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         })
         .collect();
     let mut builder = GraphBuilder::new(48_000);
@@ -1236,6 +1320,7 @@ fn beat_effects_pack_sweeps_render_without_allocations() {
         BuiltinEffectKind::Saturator,
         BuiltinEffectKind::Limiter,
         BuiltinEffectKind::Bitcrusher,
+        BuiltinEffectKind::Chorus,
     ]
     .map(BuiltinEffect::new);
     let params: Vec<Arc<EffectParams>> = chain
@@ -1296,6 +1381,11 @@ fn beat_effects_pack_sweeps_render_without_allocations() {
                 bank.set(P::LimiterGain.index(), 24.0 * t);
                 bank.set(P::Bits.index(), 1.0 + 15.0 * t);
                 bank.set(P::Downsample.index(), 1.0 + 49.0 * t);
+                bank.set(P::ChorusDelay.index(), 2.0 + 28.0 * t);
+                bank.set(P::ChorusSpread.index(), t);
+                bank.set(P::ChorusFeedback.index(), 1.5 * t - 0.75);
+                bank.set(P::ChorusVoices.index(), 2.0 + step(3));
+                bank.set(P::ChorusEnsemble.index(), step(2));
             }
             engine.process_interleaved(&mut output, 2);
             assert!(output.iter().all(|sample| sample.is_finite()));
@@ -1418,6 +1508,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
                 }],
                 ..Default::default()
             }),
+            color: None,
         };
         let voice = SessionVoice::new(&clip);
         meters.push(voice.meter());
@@ -1506,6 +1597,7 @@ fn one_hundred_twenty_eight_session_lanes_launch_every_sixteenth_for_ten_seconds
             velocity: 90,
             muted: false,
         }])),
+        color: None,
     };
     let mut builder = GraphBuilder::new(rate);
     let mut meters = Vec::new();
@@ -1576,9 +1668,12 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             reversed: false,
             pitch_semitones: 0.0,
             fine_cents: 0.0,
+            crossfade_in_ms: None,
+            crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
         }),
         scale_override: None,
         groove: None,
+        color: None,
     };
     let looped = Source::LoopedSamples {
         frames: vec![
@@ -1642,6 +1737,32 @@ fn saturated_live_plugin_midi_bridge_is_allocation_free() {
             bridge.midi(7, LiveMidiMessage::PitchBend(8192));
             for _ in 0..LIVE_BLOCK {
                 bridge.process(StereoFrame::ZERO);
+            }
+        }
+    });
+}
+
+#[test]
+fn live_plugin_sidechain_input_is_allocation_free() {
+    use daw_engine::live_plugin::{LIVE_BLOCK, live_plugin_pair};
+
+    let (mut bridge, _worker) = live_plugin_pair();
+    // A keyed insert writes a second, fixed-size stereo buffer per sample;
+    // the ring still carries one Copy block per 128 frames.
+    bridge.set_sidechain_slot(daw_engine::effects::BUILTIN_KEY_SLOTS);
+    assert_no_alloc(|| {
+        for _ in 0..128 {
+            for _ in 0..LIVE_BLOCK {
+                bridge.process_with_key(
+                    StereoFrame {
+                        left: 0.25,
+                        right: 0.25,
+                    },
+                    StereoFrame {
+                        left: 0.5,
+                        right: 0.5,
+                    },
+                );
             }
         }
     });
@@ -1998,6 +2119,7 @@ fn swung_session_midi_loops_without_allocating() {
         kind: ClipKind::Midi(MidiClip::new(notes)),
         scale_override: None,
         groove: None,
+        color: None,
     };
     // Swung times are computed here, before the render thread runs.
     let plan = GroovePlan::swing(62.0, GrooveGrid::Sixteenth);
@@ -2056,6 +2178,7 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
         kind: ClipKind::Midi(midi),
         scale_override: None,
         groove: None,
+        color: None,
     };
     let tone: Arc<[StereoFrame]> = (0..48_000)
         .map(|i| {
@@ -2233,6 +2356,8 @@ fn streamed_arrangement_lane_seek_loop_replacement_and_retirement_do_not_allocat
             fade_in_frames: 0,
             fade_out_frames: 0,
             play: ClipPlayback::new(true, 1.25),
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         };
         let voice = StreamedLaneClip::new(placement, asset, &transport, 0, Some(start)).unwrap();
         let source = Source::prepared_clip_lane(vec![LaneClipSource::Streamed(Box::new(voice))]);
@@ -2352,6 +2477,7 @@ fn streamed_session_launch_switch_stop_relaunch_and_graph_swap_do_not_allocate()
                     kind: ClipKind::Audio(AudioClip::new(path.clone())),
                     scale_override: None,
                     groove: None,
+                    color: None,
                 };
                 SessionVoice::new(&clip)
                     .with_streamed_audio(
@@ -2365,6 +2491,8 @@ fn streamed_session_launch_switch_stop_relaunch_and_graph_swap_do_not_allocate()
                             fade_in_frames: 32,
                             fade_out_frames: 32,
                             play: ClipPlayback::new(id == 2, 1.0),
+                            crossfade_frames: 0,
+                            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
                         },
                     )
                     .unwrap()
@@ -2729,6 +2857,8 @@ fn loop_wrap_crossfade_on_clip_lanes_does_not_allocate() {
             fade_in_frames: 32,
             fade_out_frames: 32,
             play: daw_engine::ClipPlayback::NORMAL,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         })
         .collect();
     let mut builder = GraphBuilder::new(48_000);

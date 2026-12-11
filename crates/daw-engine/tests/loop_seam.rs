@@ -21,6 +21,8 @@ fn render_loop(crossfade: Option<u32>) -> Vec<f32> {
         gain: 1.0,
         fade_in_frames: 0,
         fade_out_frames: 0,
+        crossfade_frames: 0,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         play: daw_engine::ClipPlayback::NORMAL,
     };
     let mut builder = GraphBuilder::new(48_000);

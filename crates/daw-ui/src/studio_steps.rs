@@ -602,6 +602,7 @@ mod step_sequencer_tests {
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
             groove: None,
+            color: None,
         });
         studio.select_arrangement_clip(track_id, clip_id, false, false);
         studio.history.observe(&mut studio.project, EditorSelection::default(), false);

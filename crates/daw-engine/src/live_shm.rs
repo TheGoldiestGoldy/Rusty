@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// `b"RSH1"` — Rusty shared-memory exchange magic.
 pub const SHM_MAGIC: u32 = 0x31485352;
-pub const SHM_VERSION: u32 = 2;
+pub const SHM_VERSION: u32 = 3;
 /// Slots in flight. The bridge publishes and waits for each block, so two
 /// would do; three keeps one spare while the child wakes.
 pub const SHM_SLOTS: u32 = 3;
@@ -34,6 +34,8 @@ pub const SHM_SLOTS: u32 = 3;
 pub const FLAG_WANT_STATE: u32 = 1;
 /// Input flag: the host asks for changed parameters this block.
 pub const FLAG_WANT_REFRESH: u32 = 2;
+/// Input flag: the separate sidechain region carries this block's key signal.
+pub const FLAG_HAS_SIDECHAIN: u32 = 4;
 /// Output flag: the child appended a parameter report message on stdout.
 pub const FLAG_PARAMS_REPORT: u32 = 1;
 /// Output flag: the child skipped this sequence (it was already stale when
@@ -66,15 +68,18 @@ struct SlotHeader {
 }
 const SLOT_HEADER_BYTES: usize = 24;
 const INPUT_TRANSPORT_AT: usize = SLOT_HEADER_BYTES;
-/// The output frames follow the input packets, padded to 4 bytes so the
-/// `StereoFrame` copies stay aligned.
-const OUTPUT_FRAMES_AT: usize = (SLOT_HEADER_BYTES
+/// The sidechain region follows the input packets; it is always present so
+/// host and worker agree on geometry, and flagged per block when meaningful.
+const INPUT_SIDECHAIN_AT: usize = (SLOT_HEADER_BYTES
     + PLUGIN_TRANSPORT_BYTES
     + FRAMES_BYTES
     + LIVE_MIDI_PACKET_BYTES
     + LIVE_PARAM_PACKET_BYTES
     + 3)
     & !3;
+/// The output frames follow the sidechain input, padded to 4 bytes so the
+/// `StereoFrame` copies stay aligned.
+const OUTPUT_FRAMES_AT: usize = (INPUT_SIDECHAIN_AT + FRAMES_BYTES + 3) & !3;
 const SLOT_FIXED: usize = OUTPUT_FRAMES_AT + FRAMES_BYTES;
 const SLOT_BYTES: usize = (SLOT_FIXED + 7) & !7;
 /// Full region size in bytes.
@@ -464,7 +469,20 @@ impl HostShm {
                 base.add(input_params_at()),
                 LIVE_PARAM_PACKET_BYTES,
             );
-            slot.header.input_flags.store(flags, Ordering::Release);
+            std::ptr::copy_nonoverlapping(
+                block.sidechain.as_ptr().cast::<u8>(),
+                base.add(INPUT_SIDECHAIN_AT),
+                FRAMES_BYTES,
+            );
+            slot.header.input_flags.store(
+                flags
+                    | if block.has_sidechain {
+                        FLAG_HAS_SIDECHAIN
+                    } else {
+                        0
+                    },
+                Ordering::Release,
+            );
             // Publishes the whole slot: the child reads this last, with
             // acquire, so every byte above is visible first.
             slot.header
@@ -765,7 +783,7 @@ impl BlockJob<'_> {
     /// Reject malformed records before either format calls plug-in code.
     fn valid_input(&self) -> bool {
         if self.transport().is_none()
-            || self.input_flags() & !(FLAG_WANT_STATE | FLAG_WANT_REFRESH) != 0
+            || self.input_flags() & !(FLAG_WANT_STATE | FLAG_WANT_REFRESH | FLAG_HAS_SIDECHAIN) != 0
         {
             return false;
         }
@@ -824,6 +842,26 @@ impl BlockJob<'_> {
             std::ptr::copy_nonoverlapping(
                 (self.slot as *const u8)
                     .add(input_frames_at())
+                    .cast::<StereoFrame>(),
+                frames.as_mut_ptr(),
+                LIVE_BLOCK,
+            );
+        }
+        frames
+    }
+
+    /// Copy the separate key input out. Silence when the block did not tag a
+    /// sidechain, so an unkeyed insert never sees stale key bytes.
+    pub fn input_sidechain_frames(&self) -> [StereoFrame; LIVE_BLOCK] {
+        let mut frames = [StereoFrame::ZERO; LIVE_BLOCK];
+        if self.input_flags() & FLAG_HAS_SIDECHAIN == 0 {
+            return frames;
+        }
+        // SAFETY: the sidechain area is inside the slot extent.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (self.slot as *const u8)
+                    .add(INPUT_SIDECHAIN_AT)
                     .cast::<StereoFrame>(),
                 frames.as_mut_ptr(),
                 LIVE_BLOCK,
@@ -956,6 +994,39 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn sidechain_region_is_separate_and_flagged_per_block() {
+        let (mut host, mut child) = exchange();
+        let mut keyed = block(0.25);
+        for frame in &mut keyed.sidechain {
+            frame.left = 0.75;
+            frame.right = -0.75;
+        }
+        keyed.has_sidechain = true;
+        assert_eq!(host.publish(&keyed, FLAG_WANT_STATE), Some(1));
+        assert!(child.wait_ready());
+        let job = child.begin(1).expect("keyed slot is valid");
+        assert_eq!(job.input_flags() & FLAG_HAS_SIDECHAIN, FLAG_HAS_SIDECHAIN);
+        let key = job.input_sidechain_frames();
+        assert_eq!(key[0].left, 0.75);
+        assert_eq!(key[LIVE_BLOCK - 1].right, -0.75);
+        let main = job.input_frames();
+        assert_eq!(main[0].left, 0.25, "primary input must stay separate");
+        assert!(job.finish(0));
+
+        let plain = block(0.5);
+        assert_eq!(host.publish(&plain, 0), Some(2));
+        assert!(child.wait_ready());
+        let job = child.begin(2).expect("untagged slot is valid");
+        let silent = job.input_sidechain_frames();
+        assert!(
+            silent
+                .iter()
+                .all(|frame| frame.left == 0.0 && frame.right == 0.0)
+        );
+        assert!(job.finish(0));
     }
 
     #[test]

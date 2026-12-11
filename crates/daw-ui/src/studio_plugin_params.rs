@@ -211,18 +211,39 @@ impl Studio {
         control: &LivePluginControl,
         gesture: ParamGesture,
     ) {
-        let id = match gesture {
+        let (id, value) = match gesture {
             ParamGesture::Move(id, value) | ParamGesture::Commit(id, value) => {
                 control.set_param(id, value);
-                id
+                (id, Some(value))
             }
-            ParamGesture::End(id) => id,
+            ParamGesture::End(id) => (id, None),
             ParamGesture::ShowAutomation(id) => {
                 self.show_plugin_automation(track_id, index, id);
                 return;
             }
         };
         self.record_plugin_touch(track_id, index, LivePluginControl::next_touch_sequence(), id);
+        // An explicit move in Rusty's own plug-in card is a confirmed user
+        // gesture (worker feedback never is): record it for automation.
+        if let Some(value) = value
+            && self.automation_write_active()
+            && let Some(uid) = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.live_inserts.get(index))
+                .map(|insert| insert.uid)
+        {
+            self.automation_knob_change(
+                track_id,
+                AutomationTarget::PluginParam {
+                    insert_uid: uid,
+                    param_id: id,
+                },
+                value as f32,
+            );
+        }
         if matches!(gesture, ParamGesture::Commit(..) | ParamGesture::End(_)) {
             // One gesture, one undo step: the moved value lands in the state
             // blob once, when the hand lets go.
@@ -532,8 +553,9 @@ mod plugin_param_tests {
             enabled: true,
             state: None,
             last_touched: None,
+            sidechain: None,
         }
-    }
+}
 
     /// Run `frames` frames of a one-node graph around `effect`.
     fn render(effect: LivePluginEffect, frames: usize, mut at: impl FnMut(usize, &mut daw_engine::AudioGraph)) -> Vec<f32> {
@@ -669,6 +691,7 @@ mod plugin_param_tests {
                         kind: ClipKind::Midi(MidiClip::new(Vec::new())),
                         scale_override: None,
                         groove: None,
+                        color: None,
                     }),
                 }
                 let graph = studio
@@ -785,7 +808,8 @@ mod real_plugin_param_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        };
+                    sidechain: None,
+};
         let (effect, control, runtime) =
             prepare_offline_plugin(&insert, 48_000, instrument).unwrap();
         let (count, target) = control

@@ -77,6 +77,7 @@ impl Studio {
                 kind: ClipKind::Midi(MidiClip::default()),
                 scale_override: self.project.global_scale,
                 groove: None,
+                color: None,
             },
         );
     }
@@ -126,9 +127,12 @@ impl Studio {
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                crossfade_in_ms: None,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         };
         if let Some(scene) = scene {
             self.insert_session_clip(track_id, scene, clip);
@@ -282,6 +286,7 @@ impl Studio {
         let mut stop_track = None;
         let mut select = None;
         let mut changed_tracks = Vec::new();
+        let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
         let mut stop_all = false;
         let mut append_midi = None;
@@ -439,6 +444,7 @@ impl Studio {
                         .help("VOLUME", format!("Track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
                         .changed() {
                         changed_tracks.push(track.id);
+                        automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
                     }
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(track_w - 40.0, 53.0),
@@ -584,7 +590,12 @@ impl Studio {
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind: track.kind,
                                     parent: track.group_id, can_split: false,
                                     can_paste_channel: can_paste,
-                                    audio_reversed: audio_reversed(&clip.kind) }, &groups,
+                                    audio_reversed: audio_reversed(&clip.kind),
+                                    color: clip.color,
+                                    crossfade_curve: match &clip.kind {
+                                        ClipKind::Audio(audio) => Some(audio.crossfade_curve),
+                                        ClipKind::Midi(_) => None,
+                                    } }, &groups,
                                 &mut track_action, &mut clip_action));
                             if ui.put(Rect::from_min_size(Pos2::new(slot.right() - 39.0,
                                 slot.top() + 18.0), Vec2::new(32.0, 30.0)),
@@ -652,6 +663,9 @@ impl Studio {
         if let Some(id) = open_channel { self.open_channel(id); }
         if let Some((id, additive)) = solo_click {
             self.project.toggle_track_solo(id, additive);
+        }
+        for (track, target, value) in automation_changes.drain(..) {
+            self.automation_knob_change(track, target, value);
         }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if stop_all {

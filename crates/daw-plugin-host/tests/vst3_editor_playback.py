@@ -58,8 +58,10 @@ def editor_command(kind):
 SHARED = False
 
 class SharedRing:
-    # Version 2 fixed wire geometry, independently checked against the worker.
-    output_at = (24 + 80 + 1024 + 257 + 833 + 3) & ~3
+    # Version 3 fixed wire geometry, independently checked against the worker.
+    # The sidechain region follows the parameter packet and is always present.
+    sidechain_at = (24 + 80 + 1024 + 257 + 833 + 3) & ~3
+    output_at = (sidechain_at + 1024 + 3) & ~3
     slot_bytes = (output_at + 1024 + 7) & ~7
 
     def __init__(self):
@@ -69,7 +71,7 @@ class SharedRing:
         self.ready = os.eventfd(0, os.EFD_CLOEXEC)
         self.done = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
         self.map = mmap.mmap(self.fd, 0)
-        struct.pack_into("<7I", self.map, 0, 0x31485352, 2, RATE, 2, BLOCK, 3, self.slot_bytes)
+        struct.pack_into("<7I", self.map, 0, 0x31485352, 3, RATE, 2, BLOCK, 3, self.slot_bytes)
         self.sequence = 0
         self.sources = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 6) for fd in (self.fd, self.ready, self.done)]
 

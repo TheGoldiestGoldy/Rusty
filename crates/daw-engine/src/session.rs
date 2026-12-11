@@ -6,8 +6,8 @@ use crate::live_plugin::LiveMidiMessage;
 use crate::media::{MediaTransport, StreamedAsset};
 use crate::midi_fx::{MidiFxChain, MidiFxEventBuffer};
 use daw_core::{
-    Clip, ClipKind, ControllerTarget, GroovePlan, PPQ, PitchGrooves, TempoMap,
-    clip_controller_events, groove_clip_notes,
+    Clip, ClipKind, ControllerTarget, GroovePlan, PitchGrooves, TempoMap, clip_controller_events,
+    groove_clip_notes, time::TempoTimeline,
 };
 use std::sync::{
     Arc,
@@ -45,59 +45,46 @@ impl SessionLaunch {
 }
 
 #[derive(Debug)]
-struct Segment {
-    tick: i64,
-    frame: f64,
-    frames_per_tick: f64,
-}
-
-#[derive(Debug)]
-pub struct SessionClock(Vec<Segment>);
+pub struct SessionClock(TempoTimeline);
 
 impl SessionClock {
     pub fn new(map: &TempoMap, rate: u32) -> Result<Self, &'static str> {
-        let mut segments: Vec<Segment> = Vec::new();
-        for (at, tempo) in map.changes() {
-            let tick = at.ticks();
-            let frame = segments.last().map_or(0.0, |p| {
-                p.frame + (tick - p.tick) as f64 * p.frames_per_tick
-            });
-            if tempo.micro_bpm() == 0 || rate == 0 {
-                return Err("invalid Session clock");
-            }
-            segments.push(Segment {
-                tick,
-                frame,
-                frames_per_tick: rate as f64 * 60.0 / (tempo.bpm() * PPQ as f64),
-            });
-        }
-        if segments.first().is_none_or(|s| s.tick != 0) {
-            return Err("missing initial tempo");
-        }
-        Ok(Self(segments))
+        TempoTimeline::new(map, rate)
+            .map(Self)
+            .map_err(|_| "invalid Session clock")
     }
     pub fn frame(&self, tick: i64) -> u64 {
-        let index = self.0.partition_point(|s| s.tick <= tick).saturating_sub(1);
-        let s = &self.0[index];
-        (s.frame + (tick - s.tick) as f64 * s.frames_per_tick).round() as u64
+        self.0.frame_at_tick(tick)
     }
     fn tick(&self, frame: f64) -> f64 {
-        let index = self
-            .0
-            .partition_point(|s| s.frame <= frame)
-            .saturating_sub(1);
-        let s = &self.0[index];
-        s.tick as f64 + (frame - s.frame) / s.frames_per_tick
+        self.0.position_at_frame(frame).0
     }
     fn next_grid(&self, frame: u64, step: i64) -> i64 {
-        // Include rounded frame ties even at fractional BPM or sub-frame tick lengths.
-        let index = (self.tick(frame as f64 + 0.5) / step as f64).ceil() as i64;
-        let candidate = index.saturating_mul(step);
-        if self.frame(candidate) <= frame {
-            candidate.saturating_add(step)
+        // A fractional inverse gives a fast estimate, but only the forward
+        // conversion can decide which side of a rounded sample a tick is on.
+        let last = i64::MAX / step;
+        let estimate = ((self.tick(frame as f64 + 0.5) / step as f64).ceil() as i64).clamp(0, last);
+        let is_future = |index| self.frame(index * step) > frame;
+        let (mut low, mut high) = if is_future(estimate) {
+            if estimate == 0 || !is_future(estimate - 1) {
+                return estimate * step;
+            }
+            (0, estimate - 1)
         } else {
-            candidate
+            if estimate < last && is_future(estimate + 1) {
+                return (estimate + 1) * step;
+            }
+            (estimate.saturating_add(1).min(last), last)
+        };
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if is_future(mid) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
         }
+        low * step
     }
 }
 
@@ -367,11 +354,7 @@ impl SessionLane {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.track.hash(&mut h);
-        for segment in &self.clock.0 {
-            segment.tick.hash(&mut h);
-            segment.frame.to_bits().hash(&mut h);
-            segment.frames_per_tick.to_bits().hash(&mut h);
-        }
+        self.clock.0.hash(&mut h);
         for voice in &self.voices {
             voice.clip.hash(&mut h);
             voice.duration.hash(&mut h);
@@ -781,7 +764,19 @@ impl NodeSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use daw_core::{MusicalTime, Tempo};
+    use daw_core::PPQ;
+    use daw_core::{CrossfadeCurve, MusicalTime, Tempo};
+
+    #[test]
+    fn session_launch_uses_the_first_grid_line_that_rounds_to_a_future_frame() {
+        for (bpm, step, tick) in [(100.0, 120, 3720), (200.0, 240, 7440)] {
+            let map = TempoMap::new(Tempo::from_bpm(bpm).unwrap());
+            let clock = SessionClock::new(&map, 44_100).unwrap();
+            assert_eq!(clock.frame(tick), 102_533);
+            assert_eq!(clock.next_grid(102_532, step), tick);
+            assert_eq!(clock.next_grid(102_533, step), tick + step);
+        }
+    }
 
     #[test]
     fn session_grid_before_on_and_after_fractional_bpm_meter_and_tempo_boundaries() {
@@ -830,6 +825,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             groove: None,
+            color: None,
         };
         let plan = GroovePlan::swing(60.0, GrooveGrid::Sixteenth).unwrap();
         let voice = SessionVoice::new_grooved(&clip, Some(&plan), None, &map);
@@ -882,6 +878,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             groove: None,
+            color: None,
         };
         let mut rack = DrumRackState::default();
         let hat = rack.pad_for_note(42).unwrap();
@@ -931,6 +928,7 @@ mod tests {
             kind: ClipKind::Midi(midi),
             scale_override: None,
             groove: None,
+            color: None,
         };
         let plan = GroovePlan::swing(66.0, GrooveGrid::Sixteenth).unwrap();
         let voice = SessionVoice::new_grooved(&clip, Some(&plan), None, &map);
@@ -971,9 +969,14 @@ mod tests {
                 reversed: false,
                 pitch_semitones: 0.0,
                 fine_cents: 0.0,
+
+                crossfade_in_ms: None,
+
+                crossfade_curve: CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         };
         SessionVoice::new(&clip).with_audio(Source::LoopedSamples {
             frames: vec![

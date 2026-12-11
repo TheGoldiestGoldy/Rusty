@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+<urn:rusty:test:lv2:gain>
+    a lv2:Plugin ;
+    lv2:binary <rusty-test.so> ;
+    rdfs:seeAlso <fixture.ttl> .
+
+<urn:rusty:test:lv2:instrument>
+    a lv2:Plugin ;
+    lv2:binary <rusty-test.so> ;
+    rdfs:seeAlso <fixture.ttl> .
+
+<urn:rusty:test:lv2:stereo-gain>
+    a lv2:Plugin ;
+    lv2:binary <rusty-stereo.so> ;
+    rdfs:seeAlso <fixture.ttl> .

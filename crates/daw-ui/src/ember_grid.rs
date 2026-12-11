@@ -708,6 +708,17 @@ fn eg_list_row(
 }
 
 /// Track colour from the Ember/Grid palette: warm tones only, cycled by row.
+/// Colours offered for markers and per-clip overrides.
+fn eg_timeline_color(color: daw_core::TimelineColor) -> Color32 {
+    match color {
+        daw_core::TimelineColor::Ember => EG_EMBER,
+        daw_core::TimelineColor::Amber => EG_AMBER,
+        daw_core::TimelineColor::Sky => Color32::from_rgb(86, 170, 255),
+        daw_core::TimelineColor::Mint => Color32::from_rgb(95, 211, 165),
+        daw_core::TimelineColor::Rose => Color32::from_rgb(232, 105, 141),
+    }
+}
+
 fn eg_track_color(kind: TrackKind, index: usize) -> Color32 {
     const PALETTE: [Color32; 5] = [
         EG_BONE,

@@ -11,7 +11,9 @@ pub mod drum_rack;
 pub mod groove;
 pub mod instruments;
 pub mod lnf1_params;
+pub mod meter;
 pub mod midi_file;
+pub mod midi_map;
 pub mod migrate;
 pub mod model;
 pub mod multisampler;
@@ -57,9 +59,10 @@ pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, pro
 pub use model::{
     ArrangementLoop, AudioClip, AutomationBend, AutomationLane, AutomationPoint, AutomationSegment,
     AutomationTarget, BuiltinEffect, BuiltinEffectKind, ClapLiveInsert, Clip, ClipKind,
-    FrozenRender, MAX_RETURNS, MasterChannel, MidiClip, MidiEffect, MidiEffectKind, MidiNote,
-    Project, RecordInputChannels, SidechainConfig, Track, TrackDeviceChain, TrackEffectRef,
-    TrackEffectSlot, TrackKind, TrackSend,
+    CrossfadeCurve, FrozenRender, MAX_RETURNS, Marker, MasterChannel, MidiClip, MidiEffect,
+    MidiEffectKind, MidiNote, Project, RecordInputChannels, SidechainConfig, TimelineColor, Track,
+    TrackDeviceChain, TrackEffectRef, TrackEffectSlot, TrackKind, TrackSend,
+    thinned_envelope_points,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use note_tools::{

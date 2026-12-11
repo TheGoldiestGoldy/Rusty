@@ -63,6 +63,16 @@ LAME MP3 encoder (libmp3lame)
   Linkage: Optional system dynamic library loaded for MP3 export
   Source: https://lame.sourceforge.io/
 
+Lilv (liblilv-0)
+  Licence: ISC (individual Serd/Sord files also BSD-3-Clause)
+  Linkage: System dynamic library linked by daw-plugin-host for LV2 discovery and hosting (launch 290)
+  Source: https://github.com/lv2/lilv
+
+LV2 headers and specification bundles
+  Licence: ISC
+  Linkage: Build/runtime data for the LV2 worker and in-tree test plug-ins; not linked into the UI
+  Source: https://github.com/lv2/lv2
+
 X11 client libraries (Xlib, Xcursor, Xi, Xinerama, Xrandr)
   Licence: MIT/X11 family
   Linkage: System dynamic libraries reached through eframe/winit/glutin

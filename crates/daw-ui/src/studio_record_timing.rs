@@ -45,12 +45,11 @@ impl Studio {
         }
         let start = punch.map_or(self.playhead_frame, |(start, _)| start);
         let tick = self.tick_at_frame(start);
-        let bpm = self
-            .project
-            .tempo_map
-            .tempo_at(MusicalTime::from_ticks(tick))
-            .map_or(120.0, |tempo| tempo.bpm());
-        let meter = self.project.time_signature;
+        let bpm = self.project.tempo_map.bpm_at(MusicalTime::from_ticks(tick)).unwrap_or(120.0);
+        let changes = &self.project.meter_changes;
+        let initial = self.project.time_signature;
+        let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial, tick);
+        let meter = daw_core::meter::meter_at(changes, initial, bar);
         let frames_per_beat =
             f64::from(self.sample_rate) * 60.0 / bpm * 4.0 / f64::from(meter.denominator);
         let gain = self.project.metronome_volume.clamp(0.0, 1.0);
@@ -67,7 +66,9 @@ impl Studio {
         } else if self.playhead_frame < start {
             self.playhead_frame
         } else {
-            self.tick_to_frame(tick.saturating_sub(self.bar_ticks()).max(0))
+            let previous = daw_core::meter::bar_and_offset_of_tick(changes, initial, (tick - offset - 1).max(0)).0;
+            let previous_meter = daw_core::meter::meter_at(changes, initial, previous);
+            self.tick_to_frame(tick.saturating_sub(daw_core::meter::bar_ticks(previous_meter)).max(0))
         };
         Some(RecordingPlan {
             play_from,

@@ -313,8 +313,8 @@ impl GroovePlan {
         let mut level = f32::from(velocity) * self.accent(abs_tick);
         if let Some((seed, ms, spread)) = self.humanize {
             let bpm = tempo
-                .tempo_at(MusicalTime::from_ticks(abs_tick.max(0)))
-                .map_or(120.0, |t| t.bpm());
+                .bpm_at(MusicalTime::from_ticks(abs_tick.max(0)))
+                .unwrap_or(120.0);
             let ticks_per_ms = bpm * PPQ as f64 / 60_000.0;
             let (rt, rv) = humanize_noise(seed, rel_tick, pitch);
             tick += (f64::from(rt) * f64::from(ms) * ticks_per_ms).round() as i64;

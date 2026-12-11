@@ -997,11 +997,36 @@ impl Studio {
         }
         if knob_changed {
             let pad = selected;
+            let pad_before = old_pad.clone();
             self.edit_drum_rack(track_id, false, |rack| {
                 if let Some(slot) = rack.pads.get_mut(pad) {
-                    *slot = DrumPad { note: slot.note, sample: slot.sample.clone(), ..edited };
+                    *slot = DrumPad { note: slot.note, sample: slot.sample.clone(), ..edited.clone() };
                 }
             });
+            // A moved pad knob is a confirmed gesture: write its lane.
+            let uid = self.project.tracks.iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.instrument.as_ref())
+                .map(|instrument| instrument.uid);
+            if let Some(uid) = uid {
+                use daw_core::rack_params::DrumField;
+                for (field, before, after) in [
+                    (DrumField::Gain, pad_before.gain, edited.gain),
+                    (DrumField::Pan, pad_before.pan, edited.pan),
+                    (DrumField::Tune, pad_before.tune_st, edited.tune_st),
+                    (DrumField::Decay, pad_before.decay_s, edited.decay_s),
+                ] {
+                    if before != after
+                        && let Some(info) = field.info(pad)
+                    {
+                        self.automation_knob_change(
+                            track_id,
+                            AutomationTarget::DeviceParam { device_uid: uid, param: info.index },
+                            info.normalize(after),
+                        );
+                    }
+                }
+            }
         }
         if self.drum_ui.swing_refresh && !ui.input(|input| input.pointer.any_down()) {
             // Pad swing moves notes: rebuild the schedule like a groove edit.

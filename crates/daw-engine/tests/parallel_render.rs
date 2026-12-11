@@ -66,6 +66,8 @@ fn session_graph() -> daw_engine::AudioGraph {
                     fade_in_frames: 32,
                     fade_out_frames: 32,
                     play: daw_engine::ClipPlayback::NORMAL,
+                    crossfade_frames: 0,
+                    crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
                 })
                 .collect();
             NodeSpec::audio(track, Source::clip_lane(clips))

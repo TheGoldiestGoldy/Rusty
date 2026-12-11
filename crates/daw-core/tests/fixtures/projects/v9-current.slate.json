@@ -846,6 +846,9 @@
           "class_id": "michaelwillis.dragonfly-room-reverb",
           "enabled": true,
           "last_touched": 3,
+          "sidechain": {
+            "source_track": 1
+          },
           "uid": 7101
         }
       ],

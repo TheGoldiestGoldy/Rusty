@@ -56,6 +56,11 @@ const HOVER_MODE_CHOICES: [(HoverHelpMode, &str, &str); 3] = [
     (HoverHelpMode::Both, "BOTH", "The readout plus floating tooltips after a short rest."),
 ];
 
+const AUTOMATION_RECORD_MODE_CHOICES: [(AutomationRecordMode, &str, &str); 2] = [
+    (AutomationRecordMode::Touch, "TOUCH", "Write while a knob is held; the curve reconnects on release."),
+    (AutomationRecordMode::Latch, "LATCH", "Keep writing the last knob value after release until the transport stops."),
+];
+
 /// The saved Library side. A missing, unreadable or unknown file means LEFT.
 fn load_library_side(dir: Option<&Path>) -> LibrarySide {
     match read_pref(dir, "library-side").as_deref().map(str::trim) {
@@ -110,6 +115,8 @@ struct AppSettings {
     plugin_folders: Vec<PathBuf>,
     /// Window edge the Library panel is pinned to.
     library_side: LibrarySide,
+    /// How armed automation follows a knob (190): touch or latch.
+    automation_record_mode: AutomationRecordMode,
     query: String,
     results: Vec<usize>,
     focus_search: bool,
@@ -133,6 +140,7 @@ impl Default for AppSettings {
             autosave_keep: AUTOSAVE_KEEP_DEFAULT,
             plugin_folders: Vec::new(),
             library_side: LibrarySide::default(),
+            automation_record_mode: AutomationRecordMode::default(),
             query: String::new(),
             results: Vec::new(),
             focus_search: false,
@@ -202,10 +210,17 @@ impl AppSettings {
             })
             .unwrap_or_default();
         let library_side = load_library_side(dir);
+        let automation_record_mode = match read_pref(dir, "automation-record-mode")
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("latch") => AutomationRecordMode::Latch,
+            _ => AutomationRecordMode::Touch,
+        };
         let input_calibrations = load_input_calibrations(dir);
         let alsa_output = read_pref(dir, "alsa-output").and_then(|text| text.trim().parse::<cpal::DeviceId>().ok())
             .filter(|id| id.host() == cpal::HostId::Alsa && !id.id().is_empty());
-        Self { config_dir, input_calibrations, alsa_output, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, ..Self::default() }
+        Self { config_dir, input_calibrations, alsa_output, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, automation_record_mode, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
@@ -749,6 +764,22 @@ impl Studio {
         }
     }
 
+    /// Save and apply the TOUCH/LATCH choice (an app preference, not project
+    /// state, so it is not undoable).
+    fn set_automation_record_mode(&mut self, mode: AutomationRecordMode) {
+        if self.settings.automation_record_mode != mode {
+            self.settings.automation_record_mode = mode;
+            let text = match mode {
+                AutomationRecordMode::Touch => "touch",
+                AutomationRecordMode::Latch => "latch",
+            };
+            if let Err(error) = self.settings.save("automation-record-mode", &format!("{text}\n")) {
+                self.error = Some(format!("Could not save the automation record mode: {error}"));
+            }
+        }
+        self.automation_record_mode = mode;
+    }
+
     fn settings_arrangement(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "library menu location", None);
         ui.add_space(4.0);
@@ -764,6 +795,21 @@ impl Studio {
             }
         });
         self.settings_anchor(ui, "Library menu location", location.response.rect);
+        ui.add_space(8.0);
+        eg_group_row(ui, "automation record mode", None);
+        ui.add_space(4.0);
+        let mode = ui.horizontal(|ui| {
+            for (record_mode, label, help) in AUTOMATION_RECORD_MODE_CHOICES {
+                if eg_key(ui, ("settings-automation-mode", label), Vec2::new(96.0, 28.0), label,
+                    self.automation_record_mode == record_mode, EgKeyStyle::Toggle)
+                    .help("AUTOMATION RECORD MODE", help)
+                    .clicked()
+                {
+                    self.set_automation_record_mode(record_mode);
+                }
+            }
+        });
+        self.settings_anchor(ui, "Automation record mode", mode.response.rect);
     }
 
     fn settings_general(&mut self, ui: &mut egui::Ui) {
