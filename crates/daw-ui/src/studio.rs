@@ -3745,11 +3745,14 @@ impl eframe::App for Studio {
                 }
             } else {
                 if key_delete {
-                    // A live automation selection takes Delete first.
-                    if self.automation_selected.is_empty() {
-                        self.delete_selected_clip();
-                    } else {
+                    // An automation lane in focus takes Delete first; a clip
+                    // selection always keeps Delete for its clips.
+                    if self.edit_focus == EditFocus::Automation
+                        && !self.automation_selected.is_empty()
+                    {
                         self.delete_selected_automation_points();
+                    } else {
+                        self.delete_selected_clip();
                     }
                 }
                 if key_s && self.view == View::Arrangement {

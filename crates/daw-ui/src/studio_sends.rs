@@ -259,6 +259,7 @@ impl Studio {
 
     /// The MASTER strip was clicked: its chain shows in the CHANNEL tab.
     fn select_master(&mut self) {
+        self.automation_selected.clear();
         self.master_focus = Some(self.selected_track);
         self.detail = Detail::Channel;
         self.status = "Master: channel".into();

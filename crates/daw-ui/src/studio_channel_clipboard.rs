@@ -16,6 +16,8 @@ enum EditFocus {
     Clips,
     /// A channel header (or its menu) was used last: they edit the channel.
     Channel,
+    /// An automation lane was used last: they edit its selected points.
+    Automation,
 }
 
 /// A copied channel. Group buses copy as an empty bus (no member tracks).
@@ -79,7 +81,7 @@ impl Studio {
     fn edit_shortcut(&mut self, copy: bool, paste: bool, cut: bool, duplicate: bool) {
         // A live automation point selection owns Copy/Paste until it is
         // cleared (the lane menu can still copy/paste per lane).
-        if !self.automation_selected.is_empty() && self.edit_focus != EditFocus::Channel {
+        if self.edit_focus == EditFocus::Automation && !self.automation_selected.is_empty() {
             if copy || cut {
                 self.copy_selected_automation_points();
             }

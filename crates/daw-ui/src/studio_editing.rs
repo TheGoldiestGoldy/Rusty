@@ -390,6 +390,7 @@ impl Studio {
         self.selected_track = Some(id);
         self.master_focus = None;
         self.edit_focus = EditFocus::Channel;
+        self.automation_selected.clear();
     }
 
     #[cfg(test)]

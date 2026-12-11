@@ -1235,9 +1235,17 @@ impl Studio {
     }
 
     fn apply_automation_edit(&mut self, edit: AutomationEdit) {
+        // Any lane interaction makes automation the edit focus, so Delete and
+        // the clipboard shortcuts act on points until a clip or channel is
+        // selected again.
+        if !matches!(edit, AutomationEdit::Commit) {
+            self.edit_focus = EditFocus::Automation;
+        }
         let refresh = match edit {
             AutomationEdit::Commit => true,
             AutomationEdit::Add { track, lane, tick, value, hold } => {
+                // Inserting a point can shift every index after it.
+                self.automation_selected.clear();
                 if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
                     let index = l.set_point(MusicalTime::from_ticks(tick), value);
                     if hold {
@@ -1413,6 +1421,8 @@ impl Studio {
                 false
             }
             AutomationEdit::PastePoints { track, lane, tick } => {
+                // Sorting the pasted points reorders the lane's indices.
+                self.automation_selected.clear();
                 let Some(clipboard) = self.automation_clipboard.clone() else {
                     self.status = "Copy automation points first".into();
                     return;

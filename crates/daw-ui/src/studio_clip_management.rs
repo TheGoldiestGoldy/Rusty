@@ -643,6 +643,7 @@ impl Studio {
 
     fn select_arrangement_clip(&mut self, track: u64, clip: u64, toggle: bool, keep_group: bool) {
         self.edit_focus = EditFocus::Clips;
+        self.automation_selected.clear();
         if self.arrangement_selection.last().copied() != self.selected_clip {
             self.arrangement_selection = self.selected_clip.into_iter().collect();
         }
@@ -676,6 +677,7 @@ impl Studio {
         self.selected_clip = None;
         self.arrangement_selection.clear();
         self.piano_selected = None;
+        self.automation_selected.clear();
     }
 
     fn copy_selected_clip(&mut self) -> bool {

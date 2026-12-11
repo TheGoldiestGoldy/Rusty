@@ -151,6 +151,11 @@ impl Studio {
         // into its lane before opening the new gesture.
         if self.automation_gesture.is_some() {
             self.finish_automation_gesture();
+            // The finished write is one completed gesture. The frame loop
+            // still sees a held gesture (latch or the new drag), so commit it
+            // here or two gestures would share one undo step.
+            let selection = self.editor_selection();
+            self.history.observe(&mut self.project, selection, false);
         }
         let Some(lane_index) = self.ensure_lane_for_gesture(track, target, value) else {
             return;
@@ -927,6 +932,104 @@ mod automation_gesture_tests {
             studio.project.track_mut(track).unwrap().automation[0].points.len(),
             2,
             "a flat line simplifies to its endpoints"
+        );
+    }
+
+    #[test]
+    fn point_selection_clears_when_an_edit_can_reorder_points() {
+        let mut studio = armed_studio();
+        let track = midi_track(&studio);
+        studio.project.track_mut(track).unwrap().automation.push({
+            let mut lane = AutomationLane::new(AutomationTarget::Volume);
+            for step in 0..5 {
+                lane.set_point(MusicalTime::from_ticks(step * 480), 0.2 + step as f32 * 0.1);
+            }
+            lane
+        });
+        studio.apply_automation_edit(AutomationEdit::Select {
+            track,
+            lane: 0,
+            points: vec![1, 2],
+        });
+        assert_eq!(studio.edit_focus, EditFocus::Automation);
+        // Inserting a point before the selection invalidates those indices.
+        studio.apply_automation_edit(AutomationEdit::Add {
+            track,
+            lane: 0,
+            tick: 120,
+            value: 0.5,
+            hold: false,
+        });
+        assert!(studio.automation_selected.is_empty());
+        // Pasting re-sorts the lane, so its selection goes too.
+        studio.apply_automation_edit(AutomationEdit::Select {
+            track,
+            lane: 0,
+            points: vec![2, 3],
+        });
+        studio.apply_automation_edit(AutomationEdit::CopyPoints { track, lane: 0 });
+        studio.apply_automation_edit(AutomationEdit::PastePoints {
+            track,
+            lane: 0,
+            tick: 20_000,
+        });
+        assert!(studio.automation_selected.is_empty());
+    }
+
+    #[test]
+    fn selecting_a_clip_takes_the_shortcuts_back_from_automation() {
+        let mut studio = armed_studio();
+        let track = midi_track(&studio);
+        studio.project.track_mut(track).unwrap().automation.push({
+            let mut lane = AutomationLane::new(AutomationTarget::Volume);
+            lane.set_point(MusicalTime::from_ticks(0), 1.0);
+            lane.set_point(MusicalTime::from_ticks(480), 0.5);
+            lane
+        });
+        studio.apply_automation_edit(AutomationEdit::Select {
+            track,
+            lane: 0,
+            points: vec![0, 1],
+        });
+        assert_eq!(studio.edit_focus, EditFocus::Automation);
+        let clip = studio.project.track_mut(track).unwrap().clips[0].id;
+        studio.select_arrangement_clip(track, clip, false, false);
+        assert_eq!(studio.edit_focus, EditFocus::Clips);
+        assert!(
+            studio.automation_selected.is_empty(),
+            "a clip selection drops automation focus and selection"
+        );
+        studio.click_track_header(track, false);
+        assert_eq!(studio.edit_focus, EditFocus::Channel);
+    }
+
+    #[test]
+    fn latch_second_knob_is_a_separate_undo_step() {
+        let mut studio = armed_studio();
+        studio.automation_record_mode = AutomationRecordMode::Latch;
+        let track = midi_track(&studio);
+        studio.history = ProjectHistory::new(&studio.project);
+        let selection = studio.editor_selection();
+        drag(&mut studio, track, AutomationTarget::Volume, 0, 0.6);
+        studio.automation_pointer_released();
+        studio.history.observe(&mut studio.project, selection.clone(), true);
+        assert_eq!(studio.history.undo_len(), 0, "latch keeps its write open");
+        // A second knob ends the first write; it is its own undo step.
+        drag(&mut studio, track, AutomationTarget::Pan, 700, -0.4);
+        assert_eq!(studio.history.undo_len(), 1);
+        studio.automation_pointer_released();
+        studio.history.observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), 2);
+        studio.history_step(false);
+        assert!(
+            studio.project.track_mut(track).unwrap().automation.iter()
+                .all(|lane| lane.target != AutomationTarget::Pan),
+            "undo removes only the pan gesture"
+        );
+        studio.history_step(false);
+        assert!(
+            studio.project.track_mut(track).unwrap().automation.is_empty(),
+            "the second undo removes the volume gesture"
         );
     }
 
