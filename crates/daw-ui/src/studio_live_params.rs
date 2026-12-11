@@ -170,6 +170,10 @@ impl Studio {
             for effect in &mut copy.master.effects {
                 *effect = effect.without_live_params();
             }
+            // Which A/B side is active is bookkeeping, not graph shape. Undo
+            // and redo clear the comparison slots, so ignore the persisted
+            // side here too or a knob-only A/B switch takes the rebuild path.
+            copy.ab_sides.clear();
             copy
         }
         before.tracks.len() == self.project.tracks.len()
