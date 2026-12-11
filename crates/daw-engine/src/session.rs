@@ -139,9 +139,11 @@ impl SlotMeter {
     pub fn watch_overdub(&self) -> Option<(u64, i64)> {
         let (revision, anchor) = self.overdub_state()?;
         self.first_watched_change.store(u64::MAX, Ordering::Relaxed);
-        self.watched_activation.store(revision.wrapping_add(1), Ordering::Release);
-        let (current, _) = self.overdub_state()?;
-        (current == revision).then_some((revision, anchor))
+        // A single total order makes the renderer's transition and this
+        // registration race in only one direction. Either it sees the
+        // watch, or its new revision is visible to the validation below.
+        self.watched_activation.store(revision.wrapping_add(1), Ordering::SeqCst);
+        (self.activation.load(Ordering::SeqCst) == revision).then_some((revision, anchor))
     }
 
     pub fn first_overdub_change(&self) -> Option<u64> {
@@ -150,8 +152,8 @@ impl SlotMeter {
     }
 
     fn begin_activation_change(&self, frame: u64) {
-        let revision = self.activation.fetch_add(1, Ordering::AcqRel);
-        if self.watched_activation.load(Ordering::Acquire) == revision.wrapping_add(1) {
+        let revision = self.activation.fetch_add(1, Ordering::SeqCst);
+        if self.watched_activation.load(Ordering::SeqCst) == revision.wrapping_add(1) {
             self.first_watched_change.store(frame, Ordering::Release);
         }
     }
