@@ -369,7 +369,7 @@ impl Studio {
         let saved_slot = target_track.and_then(|track| {
             track.live_instrument_index().or_else(|| track.effect_slots().into_iter().find_map(|slot| match slot {
                 TrackEffectSlot::Plugin(index) => Some(index),
-                TrackEffectSlot::Builtin(_) => None,
+                TrackEffectSlot::Builtin(_) | TrackEffectSlot::Rack(_) => None,
             }))
         });
         let saved = target_track.zip(saved_slot).map(|(track, index)| &track.live_inserts[index]);

@@ -15,7 +15,7 @@ fn plugin_key_slot(track: &daw_core::Track, index: usize) -> Option<usize> {
         .into_iter()
         .filter_map(|slot| match slot {
             daw_core::TrackEffectSlot::Plugin(i) => Some(i),
-            daw_core::TrackEffectSlot::Builtin(_) => None,
+            daw_core::TrackEffectSlot::Builtin(_) | daw_core::TrackEffectSlot::Rack(_) => None,
         })
         .position(|i| i == index)?;
     (ordinal < daw_engine::effects::PLUGIN_KEY_SLOTS)

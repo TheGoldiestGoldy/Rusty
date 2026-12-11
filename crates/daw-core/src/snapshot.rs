@@ -139,6 +139,9 @@ impl ProjectSnapshot {
     /// Serialize with the current schema version. Safe to call on a
     /// background thread: the snapshot never changes.
     pub fn to_json(&self, pretty: bool) -> Result<Vec<u8>, String> {
+        for track in &self.tracks {
+            track.validate_racks().map_err(str::to_owned)?;
+        }
         // Only the small settings part goes through a JSON tree; tracks
         // stream straight into the output.
         let meta = serde_json::to_value(&*self.meta).map_err(|error| error.to_string())?;
@@ -302,6 +305,15 @@ fn track_change_label(before: &Track, after: &Track) -> String {
     }
     if before.group_id != after.group_id || before.sends != after.sends {
         return "Route track".into();
+    }
+    if before.racks != after.racks {
+        if before.racks.len() < after.racks.len() {
+            return "Group devices".into();
+        }
+        if before.racks.len() > after.racks.len() {
+            return "Ungroup devices".into();
+        }
+        return "Edit rack".into();
     }
     let devices_changed = before.effects != after.effects
         || before.midi_effects != after.midi_effects

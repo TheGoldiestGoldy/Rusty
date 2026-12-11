@@ -32,9 +32,10 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
         }
         _ => {}
     }
-    cards.extend(track.effect_slots().into_iter().map(|slot| match slot {
-        TrackEffectSlot::Builtin(index) => ChannelCard::Effect(index),
-        TrackEffectSlot::Plugin(index) => ChannelCard::Plugin(index),
+    cards.extend(track.effect_slots().into_iter().filter_map(|slot| match slot {
+        TrackEffectSlot::Builtin(index) => Some(ChannelCard::Effect(index)),
+        TrackEffectSlot::Plugin(index) => Some(ChannelCard::Plugin(index)),
+        TrackEffectSlot::Rack(_) => None,
     }));
     cards
 }
@@ -610,6 +611,7 @@ mod ordered_channel_tests {
                 for order in [[built_in, live], [live, built_in]] {
                     studio.project.tracks[0].device_chain = Some(daw_core::TrackDeviceChain {
                         instrument: None,
+                        instrument_rack: None,
                         effects: order.into(),
                     });
                     let mut graph = studio.compiled_graph_with_plugins(mode, false).unwrap();
