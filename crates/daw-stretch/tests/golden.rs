@@ -524,10 +524,11 @@ fn the_product_adapter_equals_the_fixture_grid_bit_for_bit() {
                 [(1usize, 0usize), (64, 0), (128, 0), (257, 0), (128, 37)]
             {
                 let mut adapter = GridStretcher::new(2, rate, SEED).unwrap();
-                adapter.start(0, speed, semitones, |start, out| {
-                    // Nothing precedes frame 0, so start() never calls this.
-                    let _ = (start, out);
-                });
+                adapter
+                    .start(0, speed, semitones, |_, _| {
+                        // Nothing precedes frame 0, so start() never calls this.
+                    })
+                    .unwrap();
                 let read = |start: u64, out: &mut [&mut [f32]]| {
                     for (channel, slice) in out.iter_mut().enumerate() {
                         for (i, sample) in slice.iter_mut().enumerate() {

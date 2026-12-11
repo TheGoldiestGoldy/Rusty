@@ -33,6 +33,8 @@ const MAX_CHANNELS: usize = crate::MAX_CHANNELS;
 /// Source frames one quantum can need at `MAX_SPEED`, plus one for rounding.
 const MAX_TAKE: usize = (QUANTUM as f64 * MAX_SPEED) as usize + 1;
 const RING: usize = 2 * QUANTUM;
+/// Output magnitude treated as a poisoned algorithm state (+120 dBFS).
+const OUTPUT_LIMIT: f32 = 1.0e6;
 
 /// A stretcher whose output does not depend on the host callback size.
 pub struct GridStretcher {
@@ -122,17 +124,29 @@ impl GridStretcher {
     /// `read(start, out)` must fill `out` (one slice per channel, zeroed
     /// beforehand) with source frames `start..start + out[0].len()`; frames it
     /// cannot supply, such as those past the clip end, stay silent.
-    pub fn start<R>(&mut self, source_frame: u64, speed: f64, semitones: f32, mut read: R)
+    ///
+    /// Restarting reproduces a fresh adapter's output exactly (the algorithm is
+    /// rebuilt with its seed), at every speed including beyond a 2x slow-down.
+    /// Returns an error only if that rebuild could not allocate; the adapter
+    /// then keeps its previous state and must not be rendered from.
+    pub fn start<R>(
+        &mut self,
+        source_frame: u64,
+        speed: f64,
+        semitones: f32,
+        mut read: R,
+    ) -> Result<(), StretchError>
     where
         R: FnMut(u64, &mut [&mut [f32]]),
     {
-        self.speed = if speed.is_finite() {
-            speed.clamp(MIN_SPEED, MAX_SPEED)
-        } else {
+        self.stretcher.restart()?;
+        // NaN has no direction, so it plays at 1x; infinities clamp.
+        self.speed = if speed.is_nan() {
             1.0
+        } else {
+            speed.clamp(MIN_SPEED, MAX_SPEED)
         };
         self.semitones = semitones;
-        self.stretcher.reset();
         self.stretcher.set_transpose_semitones(semitones);
         self.carry = 0.0;
         self.position = source_frame;
@@ -158,6 +172,7 @@ impl GridStretcher {
         let seek_input = &mut seek_input[..self.channels];
         // Shapes are fixed at construction, so this cannot fail.
         let _ = self.stretcher.seek(seek_input, self.speed);
+        Ok(())
     }
 
     /// Fills `out` (one slice per channel, equal lengths) with the next frames
@@ -210,7 +225,7 @@ impl GridStretcher {
         for channel in &mut self.input {
             sanitise(&mut channel[..take], &mut self.sanitised);
         }
-        self.position += take as u64;
+        self.position = self.position.saturating_add(take as u64);
         self.quanta += 1;
 
         let [in_l, in_r] = &self.input;
@@ -222,16 +237,18 @@ impl GridStretcher {
             .stretcher
             .process(&inputs[..channels], &mut outputs[..channels]);
 
+        // Poisoned state shows as NaN/inf or as absurd amplitude (a finite
+        // overflow such as 1e30 would otherwise reach the mix).
         let finite = self.quantum_out[..channels]
             .iter()
-            .all(|c| c.iter().all(|v| v.is_finite()));
+            .all(|c| c.iter().all(|v| v.is_finite() && v.abs() <= OUTPUT_LIMIT));
         if !finite {
-            // The algorithm state is poisoned: restart it cold. This is not a
-            // seamless restart: the pre-roll is not re-read (that needs the
-            // source off the audio thread), so output has a short transient
-            // for about one latency window. `resets()` counts it so the caller
-            // can schedule a proper off-callback `start` at the current
-            // `source_position()`.
+            // The algorithm state is poisoned: restart it cold. The pre-roll is
+            // not re-read (that needs the source off the audio thread), so this
+            // quantum and the following ones until the analysis window refills
+            // come out as silence, a dropout of roughly 0.13 to 0.17 s at 48
+            // kHz, not a seamless restart. `resets()` counts it so the caller
+            // can schedule a proper off-callback `start` at `source_position()`.
             self.stretcher.reset();
             self.stretcher.set_transpose_semitones(self.semitones);
             for channel in &mut self.quantum_out {

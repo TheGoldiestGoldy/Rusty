@@ -54,7 +54,7 @@ fn extreme_pitch_requests_are_clamped_and_never_poison_the_output() {
     let src = tone(48_000 * 3, 48_000, 440.0);
     for semitones in [1.0e9, f32::MAX, f32::MIN, f32::INFINITY, f32::NAN, -1.0e9] {
         let mut adapter = GridStretcher::new(2, 48_000, 1).unwrap();
-        adapter.start(0, 1.0, semitones, from_buffer(&src));
+        adapter.start(0, 1.0, semitones, from_buffer(&src)).unwrap();
         let out = render_seconds(&mut adapter, 48_000, 128, from_buffer(&src));
         assert!(all_finite(&out), "{semitones}");
         assert_eq!(adapter.resets(), 0, "{semitones}");
@@ -72,7 +72,7 @@ fn non_finite_source_samples_become_silence_and_are_counted() {
         src[1][i + 1] = f32::NAN;
     }
     let mut adapter = GridStretcher::new(2, 48_000, 1).unwrap();
-    adapter.start(0, 1.0, 0.0, from_buffer(&src));
+    adapter.start(0, 1.0, 0.0, from_buffer(&src)).unwrap();
     let out = render_seconds(&mut adapter, 48_000, 100, from_buffer(&src));
     assert!(all_finite(&out));
     assert!(adapter.sanitised_samples() > 0);
@@ -104,7 +104,9 @@ fn rendering_never_allocates_even_for_comb_and_noise_spectra() {
         let src = [signal.clone(), signal];
         for (speed, semitones) in [(1.0, 5.0), (0.7, -3.0), (1.6, 0.0)] {
             let mut adapter = GridStretcher::new(2, 48_000, 1).unwrap();
-            adapter.start(0, speed, semitones, from_buffer(&src));
+            adapter
+                .start(0, speed, semitones, from_buffer(&src))
+                .unwrap();
             let mut l = vec![0.0f32; 128];
             let mut r = vec![0.0f32; 128];
             let mut reader = from_buffer(&src);
@@ -129,18 +131,24 @@ fn start_reads_only_real_preroll_and_never_before_frame_zero() {
     assert!(want > 0);
     let mut adapter = GridStretcher::new(2, 48_000, 1).unwrap();
     let mut calls: Vec<(u64, usize)> = Vec::new();
-    adapter.start(0, 1.0, 0.0, |s, o: &mut [&mut [f32]]| {
-        calls.push((s, o[0].len()))
-    });
+    adapter
+        .start(0, 1.0, 0.0, |s, o: &mut [&mut [f32]]| {
+            calls.push((s, o[0].len()))
+        })
+        .unwrap();
     assert!(calls.is_empty(), "frame 0 has no pre-roll to read");
-    adapter.start(100, 1.0, 0.0, |s, o: &mut [&mut [f32]]| {
-        calls.push((s, o[0].len()))
-    });
+    adapter
+        .start(100, 1.0, 0.0, |s, o: &mut [&mut [f32]]| {
+            calls.push((s, o[0].len()))
+        })
+        .unwrap();
     assert_eq!(calls, vec![(0, 100)], "pre-roll is clipped at frame 0");
     calls.clear();
-    adapter.start(20_000, 1.0, 0.0, |s, o: &mut [&mut [f32]]| {
-        calls.push((s, o[0].len()))
-    });
+    adapter
+        .start(20_000, 1.0, 0.0, |s, o: &mut [&mut [f32]]| {
+            calls.push((s, o[0].len()))
+        })
+        .unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0].0 + calls[0].1 as u64,
@@ -154,24 +162,77 @@ fn start_reads_only_real_preroll_and_never_before_frame_zero() {
     assert!(adapter.source_position() > 20_000 + 4000);
 }
 
+/// A restart must reproduce a fresh adapter bit for bit at every speed. Below
+/// 0.5x the library draws phases from a seeded generator whose position `reset`
+/// alone would keep; the fractional speeds leave a non-zero carry after the
+/// first run, which a restart must also clear.
 #[test]
-fn restarting_gives_the_same_bits_as_a_fresh_adapter() {
-    let src = tone(48_000 * 2, 48_000, 523.0);
-    let mut a = GridStretcher::new(2, 48_000, 9).unwrap();
-    a.start(0, 0.8, 2.0, from_buffer(&src));
-    let first = render_seconds(&mut a, 20_000, 128, from_buffer(&src));
-    // Disturb it, then start again at the same place.
-    let _ = render_seconds(&mut a, 7_777, 33, from_buffer(&src));
-    a.start(0, 0.8, 2.0, from_buffer(&src));
-    let again = render_seconds(&mut a, 20_000, 257, from_buffer(&src));
-    assert_eq!(first[0], again[0]);
-    assert_eq!(first[1], again[1]);
+fn restarting_gives_the_same_bits_as_a_fresh_adapter_at_every_speed() {
+    let src = tone(48_000 * 3, 48_000, 523.0);
+    for speed in [0.25, 0.3, 0.45, 0.49, 0.5, 0.8, 1.0, 1.37, 2.5] {
+        for semitones in [0.0f32, 2.0] {
+            let mut fresh = GridStretcher::new(2, 48_000, 9).unwrap();
+            fresh.start(0, speed, semitones, from_buffer(&src)).unwrap();
+            let want = render_seconds(&mut fresh, 30_000, 128, from_buffer(&src));
+
+            let mut used = GridStretcher::new(2, 48_000, 9).unwrap();
+            used.start(0, speed, semitones, from_buffer(&src)).unwrap();
+            // 7_777 frames is not a multiple of 64, so a fractional carry and
+            // a mid-FIFO state are left behind.
+            let _ = render_seconds(&mut used, 7_777, 33, from_buffer(&src));
+            used.start(0, speed, semitones, from_buffer(&src)).unwrap();
+            let got = render_seconds(&mut used, 30_000, 257, from_buffer(&src));
+            assert_eq!(want[0], got[0], "speed {speed} {semitones:+} st");
+            assert_eq!(want[1], got[1], "speed {speed} {semitones:+} st");
+            assert_eq!(used.quantum_index(), fresh.quantum_index());
+            assert_eq!(used.source_position(), fresh.source_position());
+        }
+    }
+}
+
+/// Finite but huge source samples overflow the analysis and poison the
+/// algorithm state. The adapter must notice, count it, keep the mix finite,
+/// stay off the C++ heap while doing so, and recover to normal audio.
+#[test]
+fn poisoned_algorithm_state_is_detected_reset_and_recovers() {
+    let rate = 48_000u32;
+    let mut src = tone(rate as usize * 3, rate, 330.0);
+    for (i, value) in src[0][20_000..21_000].iter_mut().enumerate() {
+        *value = if i % 2 == 0 { 3.0e38 } else { -3.0e38 };
+    }
+    let burst = src[0][20_000..21_000].to_vec();
+    src[1][20_000..21_000].copy_from_slice(&burst);
+    let mut adapter = GridStretcher::new(2, rate, 1).unwrap();
+    adapter.start(0, 1.0, 0.0, from_buffer(&src)).unwrap();
+    let mut out = [Vec::new(), Vec::new()];
+    let mut reader = from_buffer(&src);
+    let calls = probe::count_cpp_heap_calls(|| {
+        let mut l = vec![0.0f32; 128];
+        let mut r = vec![0.0f32; 128];
+        for _ in 0..(rate as usize * 2 / 128) {
+            adapter
+                .render(&mut [&mut l[..], &mut r[..]], &mut reader)
+                .unwrap();
+            out[0].extend_from_slice(&l);
+            out[1].extend_from_slice(&r);
+        }
+    });
+    assert_eq!(calls, 0, "the reset path must not allocate");
+    assert!(adapter.resets() > 0, "the overflow was not noticed");
+    assert!(all_finite(&out));
+    assert!(out[0].iter().all(|v| v.abs() <= 1.0e6));
+    // After the burst has passed through, normal audio is back.
+    let tail = &out[0][out[0].len() - 8_000..];
+    let peak = tail.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 0.1 && peak < 2.0, "no recovery: peak {peak}");
 }
 
 #[test]
 fn bad_shapes_are_errors() {
     let mut adapter = GridStretcher::new(2, 48_000, 1).unwrap();
-    adapter.start(0, 1.0, 0.0, |_: u64, _: &mut [&mut [f32]]| {});
+    adapter
+        .start(0, 1.0, 0.0, |_: u64, _: &mut [&mut [f32]]| {})
+        .unwrap();
     let mut a = [0.0f32; 8];
     let mut b = [0.0f32; 7];
     let none = |_: u64, _: &mut [&mut [f32]]| {};
@@ -184,13 +245,18 @@ fn bad_shapes_are_errors() {
         Err(StretchError::Shape)
     );
     let mut mono = GridStretcher::new(1, 44_100, 1).unwrap();
-    mono.start(0, 1.0, 0.0, |_: u64, _: &mut [&mut [f32]]| {});
+    mono.start(0, 1.0, 0.0, |_: u64, _: &mut [&mut [f32]]| {})
+        .unwrap();
     let mut m = [0.0f32; 300];
     assert!(mono.render(&mut [&mut m[..]], none).is_ok());
     // Out-of-range speed is clamped, not an error.
     let mut slow = GridStretcher::new(2, 48_000, 1).unwrap();
-    slow.start(0, f64::NAN, 0.0, |_: u64, _: &mut [&mut [f32]]| {});
-    slow.start(0, 1.0e9, 0.0, |_: u64, _: &mut [&mut [f32]]| {});
+    slow.start(0, f64::NAN, 0.0, |_: u64, _: &mut [&mut [f32]]| {})
+        .unwrap();
+    slow.start(0, 1.0e9, 0.0, |_: u64, _: &mut [&mut [f32]]| {})
+        .unwrap();
+    slow.start(0, f64::INFINITY, 0.0, |_: u64, _: &mut [&mut [f32]]| {})
+        .unwrap();
     let mut x = [0.0f32; 64];
     let mut y = [0.0f32; 64];
     slow.render(&mut [&mut x[..], &mut y[..]], none).unwrap();
@@ -231,7 +297,7 @@ fn pitch_accuracy_is_recorded_against_the_five_cent_bar() {
         let src = tone(rate as usize * 5, rate, 440.0);
         for semitones in [-12.0f32, -7.0, -3.0, 3.0, 7.0, 12.0] {
             let mut adapter = GridStretcher::new(2, rate, 1).unwrap();
-            adapter.start(0, 1.0, semitones, from_buffer(&src));
+            adapter.start(0, 1.0, semitones, from_buffer(&src)).unwrap();
             let out = render_seconds(&mut adapter, rate as usize * 3, 128, from_buffer(&src));
             let want = 440.0 * 2f64.powf(f64::from(semitones) / 12.0);
             let got = measured_hz(&out[0], rate, rate as usize / 2);

@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn ss_create(channels: i32, sample_rate: i32, preset: i32, seed: u32) -> *mut Raw;
     fn ss_destroy(handle: *mut Raw);
     fn ss_reset(handle: *mut Raw);
+    fn ss_restart(handle: *mut Raw) -> i32;
     fn ss_input_latency(handle: *const Raw) -> i32;
     fn ss_output_latency(handle: *const Raw) -> i32;
     fn ss_block_samples(handle: *const Raw) -> i32;
@@ -161,6 +162,20 @@ impl Stretcher {
     pub fn reset(&mut self) {
         // SAFETY: exclusive access through `&mut self`.
         unsafe { ss_reset(self.raw.as_ptr()) }
+    }
+
+    /// Rebuilds the algorithm as `new` made it, including the seeded random
+    /// stream, so a clip restart reproduces a fresh instance bit for bit (plain
+    /// [`Self::reset`] keeps the stream position, which matters beyond a 2x
+    /// slow-down). Allocates: not realtime safe. On `Err` the previous state is
+    /// kept. Pitch must be set again afterwards.
+    pub fn restart(&mut self) -> Result<(), StretchError> {
+        // SAFETY: exclusive access through `&mut self`.
+        if unsafe { ss_restart(self.raw.as_ptr()) } == 1 {
+            Ok(())
+        } else {
+            Err(StretchError::Create)
+        }
     }
 
     /// Pitch shift in semitones, independent of the time ratio.

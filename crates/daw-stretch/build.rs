@@ -2,15 +2,30 @@
 //! Builds the C++ shim over the vendored Signalsmith headers. No bindgen, no
 //! network: the headers live in `vendor/` at the digests in `vendor/SHA256SUMS`.
 fn main() {
-    for var in [
-        "CXXFLAGS",
-        "CXXFLAGS_x86_64_unknown_linux_gnu",
-        "CXXFLAGS_x86_64-unknown-linux-gnu",
-    ] {
+    // Best effort: refuse flags that change floating-point results. `cc` also
+    // reads other variables (and `CXX` itself can carry flags), so this list
+    // covers the documented names, not every possible route.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let mut vars = vec![
+        "CXXFLAGS".to_string(),
+        "TARGET_CXXFLAGS".to_string(),
+        "HOST_CXXFLAGS".to_string(),
+        "CXX".to_string(),
+        format!("CXXFLAGS_{target}"),
+        format!("CXXFLAGS_{}", target.replace('-', "_")),
+        format!("CXX_{target}"),
+        format!("CXX_{}", target.replace('-', "_")),
+    ];
+    vars.sort();
+    vars.dedup();
+    for var in &vars {
+        println!("cargo:rerun-if-env-changed={var}");
         if let Ok(flags) = std::env::var(var) {
             for flag in flags.split_whitespace() {
-                let bad = matches!(flag, "-ffast-math" | "-Ofast" | "-ffp-contract=fast")
-                    || flag == "-funsafe-math-optimizations";
+                let bad = matches!(
+                    flag,
+                    "-ffast-math" | "-Ofast" | "-ffp-contract=fast" | "-funsafe-math-optimizations"
+                );
                 assert!(
                     !bad,
                     "daw-stretch: {var} contains `{flag}`; output must stay bit-identical \
@@ -40,7 +55,4 @@ fn main() {
     build.compile("rusty_stretch_shim");
     println!("cargo:rerun-if-changed=src/shim.cpp");
     println!("cargo:rerun-if-changed=vendor");
-    println!("cargo:rerun-if-env-changed=CXXFLAGS");
-    println!("cargo:rerun-if-env-changed=CXXFLAGS_x86_64_unknown_linux_gnu");
-    println!("cargo:rerun-if-env-changed=CXXFLAGS_x86_64-unknown-linux-gnu");
 }
