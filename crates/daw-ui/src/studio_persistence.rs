@@ -1039,7 +1039,10 @@ impl Studio {
             Ok(result) => {
                 if self.project_path.as_ref() != Some(&job.path) { self.read_only = None; }
                 self.project_path = Some(job.path.clone());
-                crate::project_media::apply_impulse_rewrites(&mut self.project, &result.impulse_rewrites);
+                // A user edit may arrive between starting the save and this
+                // frame's history observation. Record it before relocation.
+                self.history.sync(&mut self.project);
+                self.history.relocate_impulses(&mut self.project, &result.impulse_rewrites);
                 self.status = if result.collected {
                     format!(
                         "saved {} · collected {} asset(s), {} kb; copied {} file(s), {} kb ({} ms)",

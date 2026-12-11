@@ -101,6 +101,14 @@ impl RackUnit {
 }
 
 impl EffectRack {
+    pub fn convolution_workload_bound(specs: &[BuiltinEffect], sample_rate: u32) -> u64 {
+        specs
+            .iter()
+            .take(BUILTIN_KEY_SLOTS)
+            .map(|spec| spatial::convolution_workload_bound(spec, sample_rate))
+            .sum()
+    }
+
     pub fn spatial_memory(
         specs: &[BuiltinEffect],
         sample_rate: u32,
@@ -653,12 +661,10 @@ impl EffectRack {
         matched
     }
 
-    pub(crate) fn take_analysis_readers(&mut self, into: &mut Vec<(u64, AnalysisReader)>) {
-        into.extend(
-            self.units
-                .iter_mut()
-                .filter_map(|unit| unit.analysis_reader.take().map(|reader| (unit.uid, reader))),
-        );
+    pub(crate) fn take_analysis_readers(&mut self) -> impl Iterator<Item = (u64, AnalysisReader)> {
+        self.units
+            .iter_mut()
+            .filter_map(|unit| unit.analysis_reader.take().map(|reader| (unit.uid, reader)))
     }
 
     pub(crate) fn native_spatial_tail(&self) -> u64 {

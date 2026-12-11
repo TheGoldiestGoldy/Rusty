@@ -28,6 +28,19 @@ fn convolution_source(response: &ImpulseResponse) -> IrSource<'_> {
     }
 }
 
+pub(super) fn convolution_workload_bound(spec: &BuiltinEffect, rate: u32) -> u64 {
+    if spec.enabled && spec.kind == BuiltinEffectKind::Convolution {
+        crate::spatial::convolution_workload_bound(
+            convolution_source(&spec.spatial.response),
+            rate,
+            spec.spatial.size,
+            spec.spatial.trim,
+        )
+    } else {
+        0
+    }
+}
+
 pub(super) fn estimate(spec: &BuiltinEffect, rate: u32) -> SpatialMemory {
     if !spec.enabled {
         return SpatialMemory::default();

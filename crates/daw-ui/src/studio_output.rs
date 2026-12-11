@@ -61,9 +61,6 @@ impl Studio {
         }
         let mut graph = graph;
         let spatial = SpatialGraphUi::take(&mut graph);
-        if spatial.workload > live_spatial_render_budget(config.sample_rate, config.buffer_frames) {
-            return Err("convolution exceeds the current playback buffer budget. increase the buffer or reduce impulse size.".into());
-        }
         if let Some(parked) = self.parked_driver.take() {
             let callbacks = parked.driver.telemetry().callbacks.load(Ordering::Relaxed);
             let alive = callbacks > parked.callbacks_at_park
@@ -82,6 +79,10 @@ impl Studio {
                 && parked.driver.info().sample_rate == config.sample_rate
                 && config.device_id.as_ref().is_none_or(|id| parked.driver.info().device_id == id.to_string())
             {
+                if let Err(error) = parked.driver.check_spatial_workload(spatial.workload) {
+                    self.parked_driver = Some(parked);
+                    return Err(error.to_string());
+                }
                 let mut driver = parked.driver;
                 match driver.replace_graph(graph) {
                     Ok(()) => {

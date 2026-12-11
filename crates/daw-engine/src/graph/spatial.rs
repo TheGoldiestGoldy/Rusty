@@ -35,10 +35,16 @@ impl AudioGraph {
         output_tail[self.master]
     }
 
-    pub fn take_analysis_readers(&mut self) -> Vec<(u64, crate::analysis::AnalysisReader)> {
+    /// Return the graph node and effect UID with each reader. One effect in
+    /// the editor can be instantiated on separate monitor and clip nodes.
+    pub fn take_analysis_readers(&mut self) -> Vec<(u32, u64, crate::analysis::AnalysisReader)> {
         let mut readers = Vec::new();
         for node in &mut self.nodes {
-            node.effects.take_analysis_readers(&mut readers);
+            readers.extend(
+                node.effects
+                    .take_analysis_readers()
+                    .map(|(uid, reader)| (node.id, uid, reader)),
+            );
         }
         readers
     }

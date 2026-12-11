@@ -17,6 +17,12 @@ pub const MAX_IR_FRAMES: usize = 192_000;
 pub const MAX_IR_SOURCE_FRAMES: u32 = 1_536_000;
 pub const MAX_PREDELAY_MS: f32 = 500.0;
 
+/// Bound the steady callback cost by the measured aggregate IR workload.
+pub fn live_spatial_render_budget(rate: u32, frames: u32) -> u64 {
+    let at_32 = if rate <= 48_000 { 384_000 } else { 192_000 };
+    (at_32 * u64::from(frames.clamp(1, 128)) / 32).min(384_000)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FactoryIr {
     Room,
@@ -101,7 +107,7 @@ pub fn convolution_memory(
     size: f32,
     trim: f32,
 ) -> Result<SpatialMemory, IrError> {
-    let source_rate = (rate as f32 * finite(size, 1.0).clamp(0.5, 2.0)).round() as u32;
+    let source_rate = effective_ir_rate(rate, size);
     let (source_frames, resampled, mono, transient) = match source {
         IrSource::Factory(kind) => (0, factory_ir_frames(kind, source_rate), false, 0),
         IrSource::Wav(path) => {
@@ -115,7 +121,7 @@ pub fn convolution_memory(
             (wav.duration() as usize, frames, spec.channels == 1, scratch)
         }
     };
-    let prepared = (resampled as f32 * finite(trim, 1.0).clamp(0.1, 1.0)).ceil() as usize;
+    let prepared = trimmed_ir_frames(resampled, trim);
     let spectrum_bytes = (convolution::P + 1) * 2 * std::mem::size_of::<f32>();
     let partitions = prepared.div_ceil(convolution::P).saturating_sub(1);
     let spectra = partitions * spectrum_bytes * if mono { 3 } else { 4 };
@@ -124,6 +130,29 @@ pub fn convolution_memory(
         resident: spectra + predelay + 128 * 1024,
         transient: transient + 2 * (source_frames + resampled) * std::mem::size_of::<StereoFrame>(),
     })
+}
+
+fn effective_ir_rate(rate: u32, size: f32) -> u32 {
+    (rate as f64 * f64::from(finite(size, 1.0).clamp(0.5, 2.0))).round() as u32
+}
+
+fn trimmed_ir_frames(frames: usize, trim: f32) -> usize {
+    (frames as f32 * finite(trim, 1.0).clamp(0.1, 1.0)).ceil() as usize
+}
+
+pub(crate) fn convolution_workload_bound(
+    source: IrSource<'_>,
+    rate: u32,
+    size: f32,
+    trim: f32,
+) -> u64 {
+    let frames = match source {
+        IrSource::Factory(kind) => factory_ir_frames(kind, effective_ir_rate(rate, size)),
+        // A custom WAV could be replaced between inspection and preparation.
+        // Budget its maximum accepted length before changing the live graph.
+        IrSource::Wav(_) => MAX_IR_FRAMES,
+    };
+    trimmed_ir_frames(frames, trim) as u64
 }
 
 fn factory_ir_frames(kind: FactoryIr, effective_rate: u32) -> usize {
@@ -160,14 +189,12 @@ fn checked_wav_frames(
 
 impl PreparedIr {
     pub fn load(source: IrSource<'_>, rate: u32, size: f32, trim: f32) -> Result<Self, IrError> {
-        let size = finite(size, 1.0).clamp(0.5, 2.0);
-        let trim = finite(trim, 1.0).clamp(0.1, 1.0);
-        let effective_rate = (rate as f64 * f64::from(size)).round() as u32;
+        let effective_rate = effective_ir_rate(rate, size);
         let (mut frames, mono) = match source {
             IrSource::Factory(kind) => (factory_ir(kind, effective_rate), false),
             IrSource::Wav(path) => load_wav(path, effective_rate)?,
         };
-        let len = (frames.len() as f32 * trim).ceil() as usize;
+        let len = trimmed_ir_frames(frames.len(), trim);
         if len < frames.len() {
             frames.truncate(len);
             let fade = len.saturating_sub(1).min((rate / 200).max(1) as usize);

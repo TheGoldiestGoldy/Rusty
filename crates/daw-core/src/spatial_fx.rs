@@ -3,6 +3,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
+/// Apply one batch of equivalent file relocations to effect settings.
+pub fn relocate_impulse_paths(
+    effects: &mut [crate::BuiltinEffect],
+    rewrites: &[(PathBuf, PathBuf)],
+) {
+    for path in effects
+        .iter_mut()
+        .filter_map(|effect| effect.spatial.response.path_mut())
+    {
+        if let Some((_, target)) = rewrites.iter().find(|(source, _)| source == path) {
+            *path = target.clone();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FactoryIr {

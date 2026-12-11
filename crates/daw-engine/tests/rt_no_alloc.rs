@@ -3471,7 +3471,7 @@ fn spatial_convolution_fdn_spectrum_and_tuner_remain_allocation_free_through_a_l
     let mut first = graph();
     let mut readers = first.take_analysis_readers();
     assert_eq!(readers.len(), 2);
-    for (_, reader) in &mut readers {
+    for (_, _, reader) in &mut readers {
         reader.set_active(true);
     }
     let (mut control, mut engine) = create_engine(first);
@@ -3487,7 +3487,7 @@ fn spatial_convolution_fdn_spectrum_and_tuner_remain_allocation_free_through_a_l
     }
     let mut candidate = graph();
     let mut next_readers = candidate.take_analysis_readers();
-    for (_, reader) in &mut next_readers {
+    for (_, _, reader) in &mut next_readers {
         reader.set_active(true);
     }
     assert!(control.replace_graph_live(candidate, 1).is_ok());
@@ -3564,7 +3564,7 @@ fn spatial_product_graph_callback_cost() {
             let mut graph = make_graph();
             let frames = graph.spatial_workload_frames();
             let mut readers = graph.take_analysis_readers();
-            for (_, reader) in &mut readers {
+            for (_, _, reader) in &mut readers {
                 reader.set_active(true);
             }
             let (mut control, mut engine) = create_engine(graph);
@@ -3573,7 +3573,7 @@ fn spatial_product_graph_callback_cost() {
             for index in 0..6500 {
                 engine.process_interleaved(&mut buffer, 2);
                 if index % 120 == 119 {
-                    for (_, reader) in &mut readers {
+                    for (_, _, reader) in &mut readers {
                         black_box(reader.spectrum(0.0, 0.0, false));
                     }
                 }

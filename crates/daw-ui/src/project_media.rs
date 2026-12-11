@@ -274,11 +274,10 @@ pub(crate) fn missing_impulses(
 }
 
 pub(crate) fn apply_impulse_rewrites(project: &mut Project, rewrites: &[(PathBuf, PathBuf)]) {
-    for path in impulse_paths_mut(project) {
-        if let Some((_, target)) = rewrites.iter().find(|(source, _)| source == path) {
-            *path = target.clone();
-        }
+    for track in &mut project.tracks {
+        daw_core::spatial_fx::relocate_impulse_paths(&mut track.effects, rewrites);
     }
+    daw_core::spatial_fx::relocate_impulse_paths(&mut project.master.effects, rewrites);
 }
 
 pub(crate) fn stage_impulse_response(

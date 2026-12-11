@@ -154,6 +154,20 @@ impl ProjectHistory {
         self.last.clone()
     }
 
+    fn relocate_impulses(&mut self, project: &mut Project, rewrites: &[(PathBuf, PathBuf)]) {
+        if rewrites.is_empty() {
+            return;
+        }
+        crate::project_media::apply_impulse_rewrites(project, rewrites);
+        ProjectSnapshot::relocate_impulses(
+            std::iter::once(&mut self.last).chain(
+                self.pending.iter_mut().chain(&mut self.undo).chain(&mut self.redo)
+                    .map(|entry| &mut entry.project),
+            ),
+            rewrites,
+        );
+    }
+
     fn revision(&self) -> u64 { self.revision }
 
     /// Number of undoable steps: the index of the current state.

@@ -501,6 +501,7 @@ impl Studio {
         let can_load_wav = self.project_path.is_some() && self.read_only.is_none()
             && self.spatial_ui.load.is_none();
         let analyzing = self.driver.is_some();
+        let analysis_node = self.preferred_analysis_node(id);
         let mut analysis_readers = std::mem::take(&mut self.spatial_ui.readers);
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
@@ -657,6 +658,7 @@ impl Studio {
                             let overlay = &mut effect.spatial.eq_overlay;
                             changed |= ui.toggle_value(overlay, "spectrum").changed();
                             let reader = analysis_readers.get_mut(&card_uid)
+                                .and_then(|readers| select_analysis_reader(readers, analysis_node))
                                 .and_then(|reader| reader.show(ui, *overlay && analyzing && effect.enabled));
                             let measured = reader.and_then(|reader| reader.spectrum(0.0, 0.55, false))
                                 .map(|(bins, _)| bins);
@@ -749,11 +751,13 @@ impl Studio {
                         BuiltinEffectKind::PlateHall => changed |= draw_plate_hall(ui, effect),
                         BuiltinEffectKind::Spectrum => {
                             let reader = analysis_readers.get_mut(&card_uid)
+                                .and_then(|readers| select_analysis_reader(readers, analysis_node))
                                 .and_then(|reader| reader.show(ui, analyzing && effect.enabled));
                             changed |= draw_spectrum(ui, &mut effect.spatial.spectrum, reader);
                         }
                         BuiltinEffectKind::Tuner => {
                             let reader = analysis_readers.get_mut(&card_uid)
+                                .and_then(|readers| select_analysis_reader(readers, analysis_node))
                                 .and_then(|reader| reader.show(ui, analyzing && effect.enabled));
                             draw_tuner(ui, reader.and_then(AnalysisReader::pitch));
                         }
