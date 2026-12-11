@@ -448,6 +448,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(source.duration_ticks),
             kind: ClipKind::Midi(midi),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         };
@@ -610,6 +611,7 @@ mod clip_tool_tests {
             duration: MusicalTime::from_ticks(40),
             kind: ClipKind::Audio(AudioClip { source_offset_frames: 200, ..audio(true, 0.0) }),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
@@ -639,6 +641,7 @@ mod clip_tool_tests {
             duration: MusicalTime::from_ticks(40),
             kind: ClipKind::Audio(audio(false, 12.0)),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });

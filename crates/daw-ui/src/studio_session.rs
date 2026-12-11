@@ -55,6 +55,9 @@ impl Studio {
             return;
         }
         clip.start = MusicalTime::ZERO;
+        // Session clips are independent launch cells, not comp segments;
+        // a take reference would not have a lane on this Session slot.
+        clip.take_id = None;
         clip.id = self.next_id;
         self.selected_track = Some(track_id);
         self.selected_clip = Some(clip.id);
@@ -76,6 +79,7 @@ impl Studio {
                 duration: MusicalTime::from_ticks(4 * self.bar_ticks()),
                 kind: ClipKind::Midi(MidiClip::default()),
                 scale_override: self.project.global_scale,
+                take_id: None,
                 groove: None,
                 color: None,
             },
@@ -131,6 +135,7 @@ impl Studio {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         };

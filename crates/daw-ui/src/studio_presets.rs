@@ -5,7 +5,7 @@
 // in the owner's preset folder. A/B keeps the two snapshots in this session
 // only, applies the chosen set through the same live parameter path as a
 // knob (no graph rebuild), and stores just the active side in the project
-// (schema 10). Undo clears the session snapshots because the restored
+// (schema 11). Undo clears the session snapshots because the restored
 // project is then the truth.
 
 /// Identifies one card that can carry a preset strip.

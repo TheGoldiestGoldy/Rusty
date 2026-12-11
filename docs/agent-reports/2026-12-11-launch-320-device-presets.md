@@ -10,14 +10,14 @@
 | --- | --- | --- | --- |
 | Preset documents | `crates/daw-core/src/preset.rs`, `crates/daw-core/src/lib.rs` | Versioned `.rustypreset` JSON, factory + user presets, validation, base64 worker blob, atomic writes, favourites index, capture/apply for effects, MIDI effects, native instruments and plug-ins | Working |
 | Factory content | `crates/daw-core/src/preset.rs` | 57 original factory effect presets across 11 native effects (5-6 each) | Working |
-| Schema 10 | `crates/daw-core/src/model.rs`, `migrate.rs`, fixtures | Optional `Project.ab_sides`; v9→v10 no-op migration; v10 fixture and key list; schema 9 loads every device on A | Working |
+| Schema 11 | `crates/daw-core/src/model.rs`, `migrate.rs`, fixtures | Optional `Project.ab_sides`; v10→v11 no-op migration; v11 fixture and key list; schema 9 and 10 load every device on A. Schema 10 is brief 210 take lanes. | Working |
 | Card strip | `studio_presets.rs`, `studio_devices.rs`, `studio_channel.rs`, `studio_midi_fx_editor.rs`, `studio_native_devices.rs`, `studio_plugin_params.rs` | Previous/next, SAVE, SAVE AS, favourite star, A/B and A→B on effect, instrument, MIDI-FX and plug-in cards | Working |
 | Live A/B | `studio_presets.rs` | Effect banks, native/LNF-1/drum/sampler/multi instrument stores, MIDI FX through the existing `AutomateNativeEffect` command, plug-in parameter snapshot + captured state; no graph rebuild on those paths | Working |
 | Library | `studio_browser.rs` | Ninth `Presets` category (3×3 tiles), favourites, factory effects by device, user presets; click loads onto the selected track | Working |
 
 ## 2. Current state and real screenshots
 
-Compiled app, schema 10 test project, Xvfb X11 (no audio listening):
+Compiled app, schema 11 test project, Xvfb X11 (no audio listening):
 
 - `01-library-nine-tiles.png`: the Library's nine categories, including `Presets 57`.
 - `02-channel-preset-strips.png`: plug-in and native-instrument cards with `preset ‹ ›`, SAVE, SAVE AS, ★ and A/B/A→B.
@@ -25,7 +25,7 @@ Compiled app, schema 10 test project, Xvfb X11 (no audio listening):
 - `04-save-as-dialog.png`: the SAVE AS dialog (`save preset`, lowercase copy).
 - `05-reopen-side-b.png`: the same project reopened; the instrument reads `Pizzicato` and side B is lit.
 
-The app also wrote a real user preset (`saved-user-preset.rustypreset`) into the temporary HOME and the project saved schema 10 with `ab_sides: [{track:1, device:0, side:"b"}]`. Paths: `/home/johnny/Desktop/Rustie-launch-plan/optimized-manual-launch/agent-320-evidence/`. Checksums are in `SHA256SUMS`.
+The app also wrote a real user preset (`saved-user-preset.rustypreset`) into the temporary HOME and the project saved schema 11 with `ab_sides: [{track:1, device:0, side:"b"}]`. Paths: `/home/johnny/Desktop/Rustie-launch-plan/optimized-manual-launch/agent-320-evidence/`. Checksums are in `SHA256SUMS`.
 
 No audio was heard; owner listening is pending. The preset strip is chrome over existing device faces, so the device-face metaphor/four-actor rubric does not apply; the menu rules (lowercase copy, existing palette, shallow dialog, no new colour, no motion) were applied.
 
@@ -40,7 +40,7 @@ No audio was heard; owner listening is pending. The preset strip is chrome over 
 | Strict Clippy | `clippy -p daw-ui -p daw-core --all-targets --locked -- -D warnings` | Passed |
 | Workspace tests | `xvfb-run … test --workspace --locked` | Pending final clean run |
 | Release RT guard | `test -p daw-engine --release --locked --test rt_no_alloc` | Pending (no new engine code) |
-| App launch/UI | compiled app under Xvfb with a schema 10 project | Pending |
+| App launch/UI | compiled app under Xvfb with a schema 11 project | Pending |
 | Audio output | not tested | Not tested |
 
 ## 4. Known issues and limitations

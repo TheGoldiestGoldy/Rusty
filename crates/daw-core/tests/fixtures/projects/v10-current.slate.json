@@ -1,11 +1,4 @@
 {
-  "ab_sides": [
-    {
-      "device": 0,
-      "side": "b",
-      "track": 5
-    }
-  ],
   "arrangement_loop": {
     "enabled": true,
     "end": 7680,
@@ -863,6 +856,131 @@
       "name": "A Return",
       "pan": 0.0,
       "solo": false,
+      "volume": 1.0
+    },
+    {
+      "clips": [
+        {
+          "duration": 1920,
+          "id": 8021,
+          "kind": {
+            "Audio": {
+              "fade_in_ms": 0,
+              "fade_out_ms": 0,
+              "gain": 1.0,
+              "source": "Recordings/loop-pass-1.wav",
+              "source_offset_frames": 0,
+              "warped": false
+            }
+          },
+          "scale_override": null,
+          "start": 0,
+          "take_id": 8001
+        },
+        {
+          "duration": 1920,
+          "id": 8022,
+          "kind": {
+            "Audio": {
+              "crossfade_in_ms": 5,
+              "fade_in_ms": 0,
+              "fade_out_ms": 0,
+              "gain": 1.0,
+              "source": "Recordings/loop-pass-2.wav",
+              "source_offset_frames": 0,
+              "warped": false
+            }
+          },
+          "scale_override": null,
+          "start": 1920,
+          "take_id": 8002
+        },
+        {
+          "duration": 3840,
+          "id": 8023,
+          "kind": {
+            "Audio": {
+              "crossfade_in_ms": 5,
+              "fade_in_ms": 0,
+              "fade_out_ms": 0,
+              "gain": 1.0,
+              "source": "Recordings/loop-pass-3.wav",
+              "source_offset_frames": 0,
+              "warped": false
+            }
+          },
+          "scale_override": null,
+          "start": 3840,
+          "take_id": 8003
+        }
+      ],
+      "id": 8,
+      "kind": "Audio",
+      "muted": false,
+      "name": "Loop guitar",
+      "pan": 0.0,
+      "solo": false,
+      "take_lanes": [
+        {
+          "id": 8001,
+          "take": {
+            "duration": 7680,
+            "id": 8011,
+            "kind": {
+              "Audio": {
+                "fade_in_ms": 0,
+                "fade_out_ms": 0,
+                "gain": 1.0,
+                "source": "Recordings/loop-pass-1.wav",
+                "source_offset_frames": 0,
+                "warped": false
+              }
+            },
+            "scale_override": null,
+            "start": 0
+          }
+        },
+        {
+          "id": 8002,
+          "take": {
+            "duration": 7680,
+            "id": 8012,
+            "kind": {
+              "Audio": {
+                "fade_in_ms": 0,
+                "fade_out_ms": 0,
+                "gain": 1.0,
+                "source": "Recordings/loop-pass-2.wav",
+                "source_offset_frames": 0,
+                "warped": false
+              }
+            },
+            "scale_override": null,
+            "start": 0
+          }
+        },
+        {
+          "id": 8003,
+          "partial": true,
+          "take": {
+            "duration": 7680,
+            "id": 8013,
+            "kind": {
+              "Audio": {
+                "fade_in_ms": 0,
+                "fade_out_ms": 0,
+                "gain": 1.0,
+                "source": "Recordings/loop-pass-3.wav",
+                "source_offset_frames": 0,
+                "warped": false
+              }
+            },
+            "scale_override": null,
+            "start": 0
+          }
+        }
+      ],
+      "take_lanes_collapsed": true,
       "volume": 1.0
     }
   ]

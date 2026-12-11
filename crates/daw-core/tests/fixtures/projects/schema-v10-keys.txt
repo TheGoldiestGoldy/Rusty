@@ -1,7 +1,3 @@
-.ab_sides
-.ab_sides[].device
-.ab_sides[].side
-.ab_sides[].track
 .arrangement_loop
 .arrangement_loop.enabled
 .arrangement_loop.end
@@ -89,6 +85,7 @@
 .tracks[].clips[].id
 .tracks[].clips[].kind
 .tracks[].clips[].kind.Audio
+.tracks[].clips[].kind.Audio.crossfade_in_ms
 .tracks[].clips[].kind.Audio.fade_in_ms
 .tracks[].clips[].kind.Audio.fade_out_ms
 .tracks[].clips[].kind.Audio.gain
@@ -113,6 +110,7 @@
 .tracks[].clips[].scale_override.mode
 .tracks[].clips[].scale_override.root
 .tracks[].clips[].start
+.tracks[].clips[].take_id
 .tracks[].device_chain
 .tracks[].device_chain.effects
 .tracks[].device_chain.effects[].builtin
@@ -233,4 +231,21 @@
 .tracks[].session_slots.1.scale_override
 .tracks[].session_slots.1.start
 .tracks[].solo
+.tracks[].take_lanes
+.tracks[].take_lanes[].id
+.tracks[].take_lanes[].partial
+.tracks[].take_lanes[].take
+.tracks[].take_lanes[].take.duration
+.tracks[].take_lanes[].take.id
+.tracks[].take_lanes[].take.kind
+.tracks[].take_lanes[].take.kind.Audio
+.tracks[].take_lanes[].take.kind.Audio.fade_in_ms
+.tracks[].take_lanes[].take.kind.Audio.fade_out_ms
+.tracks[].take_lanes[].take.kind.Audio.gain
+.tracks[].take_lanes[].take.kind.Audio.source
+.tracks[].take_lanes[].take.kind.Audio.source_offset_frames
+.tracks[].take_lanes[].take.kind.Audio.warped
+.tracks[].take_lanes[].take.scale_override
+.tracks[].take_lanes[].take.start
+.tracks[].take_lanes_collapsed
 .tracks[].volume

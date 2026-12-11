@@ -61,6 +61,13 @@ pub struct TrackCapture {
     end: Option<u64>,
     next: Option<u64>,
     latency: Option<u64>,
+    /// Loop recording: the project range whose wrap continues the take.
+    wrap: Option<(u64, u64)>,
+    /// Project frame after the last block this tap saw, recorded or not.
+    rendered_end: Option<u64>,
+    /// Loop length times the wraps seen so far: project frame + shift is the
+    /// monotonic position of the take.
+    shift: u64,
 }
 
 impl TrackCapture {
@@ -80,6 +87,9 @@ impl TrackCapture {
             end: None,
             next: None,
             latency: None,
+            wrap: None,
+            rendered_end: None,
+            shift: 0,
         };
         (capture, consumer, status)
     }
@@ -88,6 +98,12 @@ impl TrackCapture {
     pub fn set_range(&mut self, start: u64, end: Option<u64>) {
         self.start = Some(start);
         self.end = end;
+    }
+
+    /// Keep recording when playback wraps from `end` back to `start`. The
+    /// take stays one monotonic stream; the writer splits it into passes.
+    pub fn set_loop(&mut self, start: u64, end: u64) {
+        self.wrap = (start < end).then_some((start, end));
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -132,6 +148,14 @@ impl TrackCapture {
     }
 
     fn capture(&mut self, frame: u64, latency: u64, samples: &[StereoFrame]) {
+        if let Some((start, end)) = self.wrap
+            && self.rendered_end == Some(end.saturating_add(self.shift))
+            && frame == start
+        {
+            self.shift = self.shift.saturating_add(end - start);
+        }
+        let frame = frame.saturating_add(self.shift);
+        self.rendered_end = Some(frame.saturating_add(samples.len() as u64));
         if self.latency.is_some_and(|expected| expected != latency) {
             self.status.latency_changed.store(true, Ordering::Release);
             self.interrupt();
@@ -355,5 +379,96 @@ mod punch_tests {
         assert_eq!(status.frames(), 5);
         assert!(status.producer_stopped());
         assert!(!status.interrupted());
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use crate::{EngineCommand, GraphBuilder, NodeSpec, Source, create_engine};
+
+    /// Brief 210: a loop-recorded tap keeps one monotonic stream across
+    /// every wrap. Pass k is frames k*L..(k+1)*L, where pass content is
+    /// the delayed source exactly as heard (no dropped or repeated frame).
+    #[test]
+    fn loop_capture_stays_contiguous_across_three_wraps_with_latency() {
+        let (mut capture, mut input, status) = TrackCapture::new(1, false, 64);
+        capture.set_range(10, None);
+        capture.set_loop(10, 18);
+        // Render frames on the project timeline, wrapping 18 -> 10. The
+        // tap carries `monotonic - 3` (3 frames of PDC).
+        let mut monotonic = 0_u64;
+        let mut project = 6_u64;
+        while monotonic < 40 {
+            let len = 4.min(18 - project) as usize;
+            let block = (0..len)
+                .map(|i| StereoFrame {
+                    left: (monotonic + i as u64) as f32 - 3.0,
+                    right: 0.0,
+                })
+                .collect::<Vec<_>>();
+            capture.capture(project, 3, &block);
+            monotonic += len as u64;
+            project += len as u64;
+            if project == 18 {
+                project = 10;
+            }
+        }
+        assert!(!status.interrupted());
+        assert_eq!(status.first_frame(), Some(10));
+        let written = std::iter::from_fn(|| input.pop().ok())
+            .map(|frame| frame.left)
+            .collect::<Vec<_>>();
+        // The first written sample is the source at project frame 10
+        // (monotonic 4 after the 6-frame pre-roll). Every later sample is
+        // the next monotonic one.
+        let first = written[0];
+        assert_eq!(first, 4.0);
+        assert!(
+            written.windows(2).all(|pair| pair[1] == pair[0] + 1.0),
+            "{written:?}"
+        );
+        assert!(
+            written.len() >= 3 * 8,
+            "three full passes: {}",
+            written.len()
+        );
+    }
+
+    #[test]
+    fn engine_keeps_the_loop_and_capture_running_through_wraps() {
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::audio(
+                1,
+                Source::Tone {
+                    frequency_hz: 440.0,
+                    phase: 0.0,
+                },
+            ))
+            .add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+        let (mut capture, mut recorded, status) = TrackCapture::new(2, true, 2048);
+        capture.set_range(0, None);
+        capture.set_loop(0, 193);
+        controller.start_track_capture(capture).unwrap();
+        controller
+            .immediate(EngineCommand::SetArrangementLoop {
+                start: 0,
+                end: 193,
+                enabled: true,
+            })
+            .unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut output = [0.0; 1024];
+        engine.process_interleaved(&mut output, 2);
+        assert!(!status.interrupted());
+        assert_eq!(status.first_frame(), Some(0));
+        assert_eq!(status.frames(), 512);
+        for sample in output.chunks_exact(2) {
+            let frame = recorded.pop().unwrap();
+            assert_eq!([frame.left, frame.right], sample);
+        }
     }
 }
