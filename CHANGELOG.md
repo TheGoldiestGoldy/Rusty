@@ -1,5 +1,12 @@
 # Rusty changelog
 
+## 11 December 2026: Device presets and A/B compare (brief 320)
+
+- Every native effect, native instrument, MIDI effect and plug-in card has a preset LCD with previous/next, SAVE, SAVE AS and a favourite star. The Library gains a Presets category and `~/.local/share/rusty/presets/` user folder.
+- `.rustypreset` documents carry a versioned device kind, name, author, tags and stable parameters. Native instruments store their full payload; plug-ins store the normalized parameter snapshot plus validated worker state. Writes are atomic, factory files are immutable, and broken or wrong-type files are skipped without touching a device.
+- A|B and A→B compare complete device settings live. Native effects, native synths, MIDI effects and plug-ins switch through the existing live parameter/automation path without recompiling; SoundFont and multi-sampler payload changes still rebuild. Only the active side is saved.
+- Project schema 10 adds the optional `Project.ab_sides` list. Older projects load every device on side A and write no entry until A/B is used.
+
 ## 2026-12-10 — launch 290: LV2 audio, MIDI and parameters
 
 - The supervised `daw-plugin-host` now discovers LV2 bundles with Lilv and hosts their audio effects and MIDI instruments behind the existing isolated bridge. Atom MIDI, `time:Position` transport, URID/options/worker/log, control-port parameters and POD state are carried over the same block protocol as CLAP/VST3.

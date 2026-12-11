@@ -50,6 +50,10 @@ impl Studio {
 
     fn record_plugin_touch(&mut self, track: u64, index: usize, sequence: u64, id: u32) {
         self.dirty |= self.project.ensure_insert_uids();
+        self.presets.current.remove(&(
+            track,
+            (1_u64 << 63) | index as u64,
+        ));
         if let Some(insert) = self.project.track_mut(track)
             .and_then(|track| track.live_inserts.get_mut(index))
         {

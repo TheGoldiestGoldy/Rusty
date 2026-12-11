@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -61,6 +61,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             6 => v6_to_v7(value),
             7 => v7_to_v8(value),
             8 => v8_to_v9(value),
+            9 => v9_to_v10(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -68,6 +69,13 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
         object.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
     }
     Ok(value)
+}
+
+/// Version 10 adds optional active A/B sides. The serde default leaves
+/// every device from an older project on side A, and devices that were
+/// never compared keep no entry at all.
+fn v9_to_v10(value: Value) -> Value {
+    value
 }
 
 /// Version 9 adds optional ordered track MIDI effects. The serde default
@@ -273,6 +281,7 @@ fn repair_project_device_uids(project: &mut Project) {
     {
         project.ensure_insert_uids();
     }
+    project.prune_ab_sides();
 }
 
 /// Serialize a project with the current schema version. `pretty` is for

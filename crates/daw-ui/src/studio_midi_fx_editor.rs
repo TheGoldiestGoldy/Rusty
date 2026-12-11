@@ -72,6 +72,29 @@ impl Studio {
         let Some(track_id) = self.selected_track else {
             return;
         };
+        let editing = self.recorder.is_none() && self.midi_take.is_none();
+        let midi_uids: Vec<u64> = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .map(|track| track.midi_effects.iter().map(|effect| effect.uid).collect())
+            .unwrap_or_default();
+        if midi_uids.is_empty() {
+            return;
+        }
+        let chosen = self
+            .midi_fx_editor
+            .selected
+            .filter(|&(owner, _)| owner == track_id)
+            .map(|(_, uid)| uid)
+            .filter(|uid| midi_uids.contains(uid))
+            .unwrap_or(midi_uids[0]);
+        let preset_info = self.preset_info(
+            PresetTarget::Midi { track: track_id, uid: chosen },
+            editing,
+        );
+        let mut preset_action = None;
         let Some(track) = self
             .project
             .tracks
@@ -94,7 +117,6 @@ impl Studio {
         editor.select((track_id, effects[position].uid));
         let compact = editor.dock_height.is_none() && visible_height < 355.0;
         let wide = !compact && ui.available_width() >= 875.0;
-        let editing = self.recorder.is_none() && self.midi_take.is_none();
         let clock = MidiFxPreviewClock::from_project(&self.project);
         let mut edits = Vec::new();
         let mut lane = None;
@@ -119,6 +141,11 @@ impl Studio {
                 self.detail_height = f32::MAX;
             }
         });
+        if let Some(info) = &preset_info
+            && let Some(action) = preset_strip_ui(ui, info)
+        {
+            preset_action = Some(action);
+        }
         ui.add_space(4.0);
         ui.push_id(("midi-fx", track_id), |ui| {
             if wide {
@@ -170,6 +197,9 @@ impl Studio {
         for edit in edits {
             self.apply_midi_fx_edit(track_id, uid, edit);
         }
+        if let Some(action) = preset_action {
+            self.apply_preset_action(action);
+        }
         if let Some(param) = lane {
             self.show_midi_effect_lane(ui.ctx(), track_id, uid, param);
         }
@@ -179,6 +209,7 @@ impl Studio {
         if self.recorder.is_some() || self.midi_take.is_some() {
             return;
         }
+        self.presets.current.remove(&(track_id, uid));
         let Some(track) = self
             .project
             .track_mut(track_id)
