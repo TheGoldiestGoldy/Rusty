@@ -1752,6 +1752,49 @@ mod tests {
         (std::f32::consts::TAU * freq * i as f32 / 48_000.0).sin() * amp
     }
 
+    #[test]
+    fn a_dropped_key_clears_the_next_plug_in_block() {
+        use crate::live_plugin::{LIVE_BLOCK, live_plugin_pair};
+
+        let (effect, mut worker) = live_plugin_pair();
+        let mut effect = effect;
+        effect.set_sidechain_slot(BUILTIN_KEY_SLOTS);
+        let mut rack = EffectRack::default();
+        rack.add_live(effect);
+        let mut frames = [StereoFrame::ZERO; KEY_SLOTS];
+        frames[BUILTIN_KEY_SLOTS] = StereoFrame {
+            left: 0.5,
+            right: 0.5,
+        };
+        let mut keys = KeyInputs {
+            frames,
+            connected: 1u16 << BUILTIN_KEY_SLOTS,
+        };
+        for _ in 0..LIVE_BLOCK {
+            rack.process_tapped(StereoFrame::ZERO, &keys);
+        }
+        let keyed = worker.recv().expect("keyed block");
+        assert!(keyed.has_sidechain);
+        assert_eq!(keyed.sidechain[0].left, 0.5);
+
+        // The route disappears while the same worker and slot are reused.
+        // Every subsequent block must carry a fresh silent key, not a copy
+        // of the last keyed block.
+        keys.connected = 0;
+        for _ in 0..LIVE_BLOCK {
+            rack.process_tapped(StereoFrame::ZERO, &keys);
+        }
+        let silent = worker.recv().expect("unkeyed block");
+        assert!(silent.has_sidechain, "the insert is still key-capable");
+        assert!(
+            silent
+                .sidechain
+                .iter()
+                .all(|frame| frame.left == 0.0 && frame.right == 0.0),
+            "a dropped key must not replay the last key block"
+        );
+    }
+
     fn connected(frame: StereoFrame) -> KeyInputs {
         let mut keys = KeyInputs::default();
         keys.frames[0] = frame;

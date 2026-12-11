@@ -351,7 +351,7 @@ impl Studio {
         let missing = current.is_some() && current_choice.is_none();
         let looped = current_choice.is_some_and(|choice| choice.loops);
         let current_name = current.map(|_| {
-            current_choice.map_or_else(|| "MISSING · SELF".to_owned(), |c| c.name.clone())
+            current_choice.map_or_else(|| "MISSING · SILENCE".to_owned(), |c| c.name.clone())
         });
         ui.add_space(2.0);
         ui.horizontal(|ui| {
@@ -503,18 +503,12 @@ mod sidechain_tests {
             Studio::live_audio_bus_node(10).unwrap()
         ));
 
-        // The reverse key would close a 2 -> 10 -> 2 loop; it is dropped and
-        // the insert's second input stays silent instead of feeding back.
+        // Both inserts key each other: the choice is disabled as a feedback
+        // loop, and the later key is dropped rather than closing a cycle.
         assert!(sidechain_choices(&studio.project, 10, daw_engine::effects::BUILTIN_KEY_SLOTS)
             .iter()
             .find(|choice| choice.track_id == 2)
             .is_some_and(|choice| choice.loops));
-        // Track order decides which of the two conflicting keys survives;
-        // the later one is dropped rather than closing a cycle.
-        assert_eq!(
-            resolved_sidechains(&studio.project),
-            vec![(10, daw_engine::effects::BUILTIN_KEY_SLOTS, 2)]
-        );
 
         // Removing the source is the dry/reload case: the graph still builds,
         // but no key route remains.

@@ -31,7 +31,7 @@ and export of the same keyed project.
 | --- | --- | --- |
 | Rust format | `cargo +1.97.0 fmt --all -- --check` | Passed |
 | Strict Clippy | `rusty-cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Workspace tests | isolated `CARGO_TARGET_DIR=.../target-280 cargo +1.97.0 test --workspace --locked` | 1089 passed, 0 failed, 37 ignored across 25 suites on the merged tree (origin/main `485dfd8`, PR #107); source test functions 1097 → 1105 before the merge |
+| Workspace tests | `cargo +1.97.0 test --workspace --locked` | 1090 passed, 0 failed, 37 ignored across 25 suites on the merged tree (origin/main `485dfd8`, PR #107); source test functions 1097 → 1106 before the merge |
 | Realtime guards | isolated `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 56 passed, 0 failed |
 | Transport fixtures | isolated `cargo +1.97.0 test -p daw-plugin-host --test sidechain_transport --locked` | 2 passed (CLAP pipe and shared memory); VST3 aux test is opt-in on a clean checkout and was run separately with `--ignored`: output `main + 2*key` = 1.25 from main 0.25 and key 0.5 |
 | UI key routes | `rusty-cargo +1.97.0 test -p daw-ui sidechain --locked` | 4 passed: acyclic routes, feedback rejection, worker adoption across swap plus reload from saved project, native ghost-key regression |
@@ -67,8 +67,14 @@ returned REQUEST CHANGES. All findings were fixed before this handoff:
   stereo input buses, the VST3 fixture null-checks aux channel pointers, and
   `has_sidechain` bounds-checks the slot before indexing `KeyInputs`.
 
-The remaining documented limitation is intra-rack key delay (below); the
-re-review verdict on the final pushed SHA is recorded in the numbered brief.
+The re-review returned APPROVE WITH MINOR ISSUES and asked for a regression
+test that would actually fail if the stale-key bug returned. `a_dropped_key_clears_the_next_plug_in_block`
+was added in `daw-engine/src/effects.rs`: it sends a keyed block through an
+adopted-style rack, drops the route, and asserts the next block's key bytes are
+silent. Stale comments, the plug-in "MISSING · SILENCE" label, and the
+capability note for >2 ports/buses were also corrected. The remaining
+documented limitation is intra-rack key delay; the final verdict is recorded
+in the numbered brief.
 
 ## 4. Known issues and limitations
 

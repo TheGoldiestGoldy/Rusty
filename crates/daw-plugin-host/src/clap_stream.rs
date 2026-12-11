@@ -168,7 +168,8 @@ unsafe impl Extension for PluginAudioPortsExt {
 }
 
 impl PluginAudioPortsExt {
-    /// Whether input port 1 exists and is at least stereo.
+    /// Whether the plug-in declares exactly two stereo input ports: the main
+    /// port and the second port that carries the key.
     fn has_second_input(self, plugin: *const clap_plugin) -> bool {
         // SAFETY: the extension pointer belongs to the live plugin instance.
         let ports = unsafe { self.0.as_ptr().as_ref() };

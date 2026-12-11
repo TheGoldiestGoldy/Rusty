@@ -269,8 +269,9 @@ fn run_stream(
         && plugin
             .set_bus_active(MediaType::Audio, BusDirection::Input, 1, true)
             .is_ok()
-        // Flat buffers map to active buses in index order. Only the main and
-        // aux buses may be active, or channels 2/3 would not be the key.
+        // Flat buffers map to active buses in index order. Require exactly
+        // the two expected active buses so a plug-in with a different layout
+        // runs unkeyed instead of silently miswiring the key channels.
         && plugin
             .audio_bus_layout()
             .is_ok_and(|layout| layout.inputs.iter().filter(|bus| bus.active).count() == 2);
