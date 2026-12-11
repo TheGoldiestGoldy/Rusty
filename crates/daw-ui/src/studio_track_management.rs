@@ -401,6 +401,7 @@ impl Studio {
         ui.add_space(4.0);
 
         let mut changed = false;
+        let mut gesture_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
         let mut select = None;
         let meters = self.track_meters.clone();
@@ -570,6 +571,7 @@ impl Studio {
                                                 .vertical().show_value(false).trailing_fill(true))
                                             .help("LEVEL", format!("Channel fader, now {:.0}%. 100% is unity gain.", track.volume * 100.0)).changed() {
                                             changed = true;
+                                            gesture_changes.push((id, AutomationTarget::Volume, track.volume));
                                         }
                                         ui.add_space(4.0);
                                         let (meter_rect, meter_response) = ui.allocate_exact_size(
@@ -581,12 +583,16 @@ impl Studio {
                                     ui.label(egui::RichText::new(format!("{:.0}%", track.volume * 100.0))
                                         .font(eg_mono(11.0)).color(EG_BONE));
                                     ui.add_space(5.0);
-                                    changed |= eg_device_knob(ui, ("mixer-pan", id), "PAN",
+                                    let pan_changed = eg_device_knob(ui, ("mixer-pan", id), "PAN",
                                         &mut track.pan, -1.0..=1.0, 0.0,
                                         |pan| if pan.abs() < 0.02 { "C".to_string() }
                                             else if pan < 0.0 { format!("L{:.0}", pan.abs() * 100.0) }
                                             else { format!("R{:.0}", pan * 100.0) },
                                         "Left to right. Double-click centres.");
+                                    changed |= pan_changed;
+                                    if pan_changed {
+                                        gesture_changes.push((id, AutomationTarget::Pan, track.pan));
+                                    }
                                     ui.add_space(3.0);
                                     ui.label(egui::RichText::new(if group_id.is_some() {
                                         "→ GROUP"
@@ -676,6 +682,11 @@ impl Studio {
             self.project.master.volume = master_volume;
             self.dirty = true;
             self.push_mixer_routes();
+            self.automation_knob_change(
+                MASTER_CHANNEL_KEY,
+                AutomationTarget::MasterVolume,
+                master_volume,
+            );
         }
         if let Some(item) = master_drop { self.apply_master_drop(item); }
         if let Some((track, ret, level)) = send_edit { self.set_send_level(track, ret, level); }
@@ -688,6 +699,9 @@ impl Studio {
         if let Some(id) = open_channel { self.open_channel(id); }
         if let Some((id, additive)) = solo_click {
             self.project.toggle_track_solo(id, additive);
+        }
+        for (track, target, value) in gesture_changes.drain(..) {
+            self.automation_knob_change(track, target, value);
         }
         if changed { self.volume_changed(self.selected_track.unwrap_or(0)); }
         if let Some(action) = action { self.apply_track_action(action); }

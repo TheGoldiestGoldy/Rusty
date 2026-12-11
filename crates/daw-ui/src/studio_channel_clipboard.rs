@@ -77,6 +77,20 @@ impl Studio {
     /// Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D. With the channel in focus they act
     /// on the selected channel (Ctrl+X does nothing there); otherwise on clips.
     fn edit_shortcut(&mut self, copy: bool, paste: bool, cut: bool, duplicate: bool) {
+        // A live automation point selection owns Copy/Paste until it is
+        // cleared (the lane menu can still copy/paste per lane).
+        if !self.automation_selected.is_empty() && self.edit_focus != EditFocus::Channel {
+            if copy || cut {
+                self.copy_selected_automation_points();
+            }
+            if cut {
+                self.delete_selected_automation_points();
+            }
+            if paste {
+                self.paste_automation_points();
+            }
+            return;
+        }
         let channel = self
             .selected_track
             .filter(|id| self.project.tracks.iter().any(|track| track.id == *id))

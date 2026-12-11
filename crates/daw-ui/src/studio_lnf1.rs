@@ -66,6 +66,7 @@ impl Studio {
             .map(daw_engine::Lnf1Params::from_values)
             .unwrap_or_default();
         let mut changed = false;
+        let values_before = *params.values();
         let electric = params.get(daw_engine::Lnf1ParamId::Instrument) >= 0.5;
         egui::Frame::new()
             .fill(LNF_CHASSIS)
@@ -170,6 +171,31 @@ impl Studio {
                     .set_params(params);
             }
             self.dirty = true;
+            // Maker a moved encoder a confirmed gesture: write its lane.
+            let uid = self.project.tracks.iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.instrument.as_ref())
+                .map(|instrument| instrument.uid);
+            if let Some(uid) = uid {
+                let values_after = *params.values();
+                for (param, (before, after)) in values_before.iter().zip(values_after.iter()).enumerate() {
+                    if before != after
+                        && let Some(info) = daw_core::params::instrument_param_info(
+                            self.project.tracks.iter()
+                                .find(|track| track.id == track_id)
+                                .and_then(|track| track.instrument.as_ref())
+                                .expect("instrument checked above"),
+                            param as u16,
+                        )
+                    {
+                        self.automation_knob_change(
+                            track_id,
+                            AutomationTarget::DeviceParam { device_uid: uid, param: info.index },
+                            info.normalize(*after),
+                        );
+                    }
+                }
+            }
         }
     }
 

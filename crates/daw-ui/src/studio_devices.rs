@@ -488,6 +488,7 @@ impl Studio {
         let mut changed = false;
         let mut operation: Option<(usize, Option<usize>)> = None;
         let mut native_lane = None;
+        let mut gesture_reports: Vec<(u64, u16, f32)> = Vec::new();
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
@@ -522,6 +523,9 @@ impl Studio {
                     }
                 }
                 let card_width = fx_card_width(effect.kind);
+                let card_uid = effect.uid;
+                let card_kind = effect.kind;
+                let values_before = effect.param_values();
                 ui.allocate_ui_with_layout(Vec2::new(card_width, ui.available_height()),
                     egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(card_width);
@@ -713,6 +717,16 @@ impl Studio {
                     }
                 });
                 });
+                // Report the knobs this card moved to the automation gesture
+                // recorder, in the lane's normalized (0..=1) domain.
+                let values_after = effect.param_values();
+                for (bank, (before, after)) in values_before.iter().zip(&values_after).enumerate() {
+                    if before != after
+                        && let Some(info) = daw_core::params::effect_param_info(card_kind, bank as u16)
+                    {
+                        gesture_reports.push((card_uid, info.index, info.normalize(*after)));
+                    }
+                }
             }
                 }));
         }
@@ -745,6 +759,14 @@ impl Studio {
             // Knobs go to the live parameter banks; only structural edits
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
+        }
+        for (uid, param, normalized) in gesture_reports {
+            let target = if master {
+                AutomationTarget::MasterDevice { device_uid: uid, param }
+            } else {
+                AutomationTarget::DeviceParam { device_uid: uid, param }
+            };
+            self.automation_knob_change(id, target, normalized);
         }
         if let Some((uid, param)) = native_lane {
             self.show_native_effect_lane_index(ui.ctx(), id, uid, param);

@@ -286,6 +286,7 @@ impl Studio {
         let mut stop_track = None;
         let mut select = None;
         let mut changed_tracks = Vec::new();
+        let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
         let mut stop_all = false;
         let mut append_midi = None;
@@ -443,6 +444,7 @@ impl Studio {
                         .help("VOLUME", format!("Track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
                         .changed() {
                         changed_tracks.push(track.id);
+                        automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
                     }
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(track_w - 40.0, 53.0),
@@ -661,6 +663,9 @@ impl Studio {
         if let Some(id) = open_channel { self.open_channel(id); }
         if let Some((id, additive)) = solo_click {
             self.project.toggle_track_solo(id, additive);
+        }
+        for (track, target, value) in automation_changes.drain(..) {
+            self.automation_knob_change(track, target, value);
         }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
         if stop_all {
