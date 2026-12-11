@@ -86,13 +86,41 @@ impl UtilityParams {
         *self == Self::default()
     }
 
-    /// Gain as a linear amplitude. The bottom of the knob is silence.
-    pub fn gain_amplitude(&self) -> f32 {
-        if self.gain_db <= -59.5 {
+    /// Clamp values loaded from a hand-edited or older file.
+    pub fn sanitized(mut self) -> Self {
+        self.gain_db = clamp_finite(self.gain_db, -60.0, 24.0);
+        self.pan = clamp_finite(self.pan, -1.0, 1.0);
+        self.width = clamp_finite(self.width, 0.0, 2.0);
+        self.bass_mono_hz = if !self.bass_mono_hz.is_finite() || self.bass_mono_hz <= 1.0 {
             0.0
         } else {
-            10_f32.powf(self.gain_db.clamp(-60.0, 24.0) / 20.0)
-        }
+            self.bass_mono_hz.clamp(50.0, 500.0)
+        };
+        self
+    }
+
+    /// Gain as a linear amplitude. The bottom of the knob is silence.
+    pub fn gain_amplitude(&self) -> f32 {
+        gain_amplitude_from_db(self.gain_db)
+    }
+}
+
+/// Shared dB-to-amplitude mapping for UTILITY gain. -60 dB and below is
+/// silence; every other value is a normal amplitude.
+pub fn gain_amplitude_from_db(db: f32) -> f32 {
+    let db = if db.is_finite() { db } else { -60.0 };
+    if db <= -59.5 {
+        0.0
+    } else {
+        10_f32.powf(db.clamp(-60.0, 24.0) / 20.0)
+    }
+}
+
+fn clamp_finite(value: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        0.0
     }
 }
 

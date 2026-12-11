@@ -17,14 +17,14 @@
 
 ## 2. Current state and real screenshots
 
-No screenshot was produced in this session. The mixer changes are covered by headless egui tests and the engine tests below; a visual retest of the new strip layout, clip LEDs and colour palette is still an owner step. The canonical project-format decision is also open: a project saved with `BuiltinEffectKind::Utility` or a track colour cannot be opened by builds from before this branch. That follows the existing Chorus precedent at schema 9, but it is still a format change.
+No screenshot was produced in this session. The mixer changes are covered by headless egui tests and the engine tests below; a visual retest of the new strip layout, clip LEDs and colour palette is still an owner step. The canonical project-format decision is also open: a project that actually contains a `BuiltinEffectKind::Utility` insert cannot be deserialized by a pre-270 build. `Track.color` and a default-valued `utility` block are ignored as unknown fields by older readers. The variant follows the existing Chorus precedent at schema 9, but it is still a writable-format addition.
 
 ## 3. Verification
 
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo +1.97.0 fmt --all -- --check` | Passed |
-| Rust tests | `rusty-cargo +1.97.0 test --workspace --locked` | 1156 passed, 0 failed, 37 ignored |
+| Rust tests | `rusty-cargo +1.97.0 test --workspace --locked` | 1171 passed, 0 failed, 37 ignored (final review-fix head) |
 | Clippy | `rusty-cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Release RT guard | `rusty-cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 56 passed, 0 failed |
 | Width/phase/gain | `effects::tests::utility_width_mono_phase_swap_gain_and_bass_mono_are_real` | Width 0 gives 0.25/0.25 from 0.4/0.1; width 200 % gives 0.55/-0.05; phase inversion cancels sample for sample; +6 dB lands at 0.1995 |
@@ -44,11 +44,11 @@ No screenshot was produced in this session. The mixer changes are covered by hea
 - Live integrated loudness keeps one hour of 100 ms blocks; older blocks are replaced on a longer session.
 - Utility bass mono is a 24 dB/oct minimum-phase side high-pass. It adds phase shift above the cutoff; it is not a linear-phase crossover.
 - No physical listening or visual owner check was performed. The master LUFS/true-peak figures are measured from rendered samples, not heard.
-- The new `BuiltinEffectKind::Utility` and optional `Track.color` are format additions. Projects that use them need a current build. Owner decision required before merge under the standing format rule.
+- The new `BuiltinEffectKind::Utility` is the only pre-270 incompatibility: a project containing one cannot be deserialized by older builds. Optional `Track.color` and `utility` settings are ignored by older readers. Owner decision required before merge under the standing format rule.
 
 ## 5. What remains: next priorities
 
-P0 — Owner/architect decision: accept the format additions (new Utility variant and optional track colour) for a pre-1.0 build, or require a schema bump/migration. The branch is otherwise ready.
+P0 — Owner/architect decision: accept the new `BuiltinEffectKind::Utility` variant for a pre-1.0 build (older readers can ignore the optional colour/utility fields but cannot decode the variant), or require a schema bump/migration. The branch is otherwise ready.
 P0 — Independent exact-head review for callback safety, the new DSP and the saved format.
 P1 — Visual retest of the mixer strip (peak/RMS bars, clip reset, sections toggle, inserts summary, colour menu) and physical listening of Utility width/phase/bass mono.
 P1 — Optional: show master LUFS/true peak in the top bar as well as the mixer master strip.
@@ -57,8 +57,8 @@ P1 — Optional: show master LUFS/true peak in the top bar as well as the mixer 
 
 - Branch: `launch/270-mixer-controls`; base `591877099c87a28e42af8288d73d532a04fb97db`.
 - Committed/pushed state is recorded in the live brief handoff after this report.
-- Changed files: 22 modified, 1 new (`crates/daw-core/src/utility.rs`); about 1458 insertions and 55 deletions.
-- No artifacts or screenshots were produced. Storage was 33.1 GB / 60 GB after a 429 MB reproducible-cache reclaim.
+- Changed files: 27 modified, 1 new (`crates/daw-core/src/utility.rs`); the review fixes add the project-fixture coverage and docs updates.
+- No artifacts or screenshots were produced. Storage was 25.22 GB / 60 GB at the final gate after a 429 MB reproducible-cache reclaim and the shared target dropping back down.
 
 ## 7. Next-agent handoff
 
@@ -66,11 +66,26 @@ Read the live brief handoff and this report. Rebase/merge current `origin/main` 
 
 ## 8. Design check
 
-The `rusty-design` skill was loaded after implementation. The touched surface is a dense editor (mixer) plus status meters, so the grammar and palette rules apply, not the four-control device-face cap.
+The `rusty-design` skill was loaded after implementation. The mixer strip and status meters are a dense editor, while the UTILITY card is a device face. The card has four knobs plus three flag keys and four phase keys; that exceeds the four-primary-control rule and follows the existing EQ8/COMP precedent rather than a new page. It is a recorded deviation, not a new metaphor.
 
 - Existing Ember/Grid tokens and painters only: no new colour, gradient, shadow, texture or widget style. Track colour reuses the five existing timeline tokens as content; chrome does not borrow them.
 - The peak/RMS bars reuse the existing segment ladder and peak-hold; `EG_REC` is used only for the clip alert, and every lit segment is driven by engine telemetry (node peak/RMS/clip, master LUFS/true peak).
 - Labels stay in the mixer's existing uppercase hardware-key grammar instead of half-converting one screen to lowercase. The inserts summary and section toggle are plain controls, with hover help.
 - No new motion or idle loop was added. Meters keep the existing decay/peak-hold behaviour and repaint only while they are active.
+- The variant/format change and the device-card deviation are recorded above.
 - The rubric and five-second test are **not claimed**: no screenshot of the running app and no visual owner pass were produced. A visual retest remains an owner step.
 
+
+
+## 9. Independent review round 1 and fixes
+
+A subagent reviewed `68a7d78` with an adversarial checklist. Required findings and their disposition:
+
+- **R1 — O(n) gated integrated loudness on the callback.** Fixed: replaced the block history walk with a preallocated 0.1 LU histogram (760 bins). Each block updates O(1); the gated readout is O(760) per 100 ms hop, independent of session length. The old one-hour block array is gone.
+- **R2 — missing -70 LUFS absolute gate.** Fixed: `add_block` rejects sub-gate blocks exactly as the offline meter does; added `live_integrated_applies_the_minus_70_absolute_gate` with a -80 dBFS input.
+- **R3 — integrated reset leaked pre-Play hops.** Fixed: a separate four-hop post-reset ring and `hops_since_reset` start pooling only after four full post-Play hops; the partial hop restarts at reset. The engine test now plays a -40 dBFS take after a -20 dBFS take and checks both the empty 100 ms window and the settled -40 LUFS value.
+- **R4 — format gate overstated and fixture coverage missing.** Fixed: `full_project()` now exercises `Track.color` and a non-default UTILITY insert; the v10 fixture and key list were regenerated; `PROJECT_FORMAT.md` documents both fields and scopes the pre-270 incompatibility to the Utility enum variant; an explicit additive round-trip test was added. The handoff/PR wording was corrected.
+- **R5 — stale LUFS/true peak after driver loss.** Fixed: `refresh_master_loudness` clears to defaults with no driver and requests a repaint when the readout changes.
+- **R6 — live meters saw the clamped output.** Fixed: both analysers now read the graph's pre-clamp stereo master samples, matching the export analyser; the clip test asserts a pre-clamp true peak above 1.0.
+
+Also fixed from the optional list: width automation always advances and no longer stalls under mono; gain uses one shared dB-to-amplitude mapping in `daw-core`; saved/bank Utility values are clamped and bass-mono snaps to 50–500 Hz; the section/clip help text now matches the actual reset scope; `reset_clip_meters` reports a failed queue instead of falsely clearing the LEDs; and the device-card design deviation is recorded accurately.

@@ -1879,6 +1879,33 @@ impl RenderEngine {
             let master = self.graph.master_output_pair() * 2;
             let rendering = self.playing || self.monitoring;
             for (offset, (sample, frame)) in self.block[..len].iter().zip(&mut chunks).enumerate() {
+                // The live analysers see the graph's pre-clamp stereo output,
+                // the same signal the offline analyser measures, so clipping
+                // and loudness readings agree with export.
+                self.live_loudness.push_frame(
+                    if sample.left.is_finite() {
+                        sample.left
+                    } else {
+                        0.0
+                    },
+                    if sample.right.is_finite() {
+                        sample.right
+                    } else {
+                        0.0
+                    },
+                );
+                self.live_true_peak.push_frame(
+                    if sample.left.is_finite() {
+                        sample.left
+                    } else {
+                        0.0
+                    },
+                    if sample.right.is_finite() {
+                        sample.right
+                    } else {
+                        0.0
+                    },
+                );
                 let (left, right) = if channels == 1 && master == 0 {
                     frame[0] = shaped((sample.left + sample.right) * 0.5);
                     (frame[0], frame[0])
@@ -1921,8 +1948,6 @@ impl RenderEngine {
                 };
                 peak_left = peak_left.max(left.abs());
                 peak_right = peak_right.max(right.abs());
-                self.live_loudness.push_frame(left, right);
-                self.live_true_peak.push_frame(left, right);
                 if self.scope_phase == 0 {
                     self.telemetry.scope.push((left + right) * 0.5);
                     self.scope_phase = ScopeRing::DECIMATION;
@@ -2743,11 +2768,19 @@ mod graph_swap_tests {
         );
 
         // Stop then Play starts a new integrated take: the old take must not
-        // leak into the fresh reading.
+        // leak into the fresh reading. The second take is -40 dBFS.
         controller.immediate(EngineCommand::Stop).unwrap();
         engine.process_interleaved(&mut block, 2);
+        controller
+            .immediate(EngineCommand::SetGain {
+                node: 1,
+                gain: 0.01 / 0.15,
+            })
+            .unwrap();
         controller.immediate(EngineCommand::Play).unwrap();
-        engine.process_interleaved(&mut block, 2);
+        for _ in 0..20 {
+            engine.process_interleaved(&mut block, 2);
+        }
         assert!(
             controller
                 .telemetry()
@@ -2755,6 +2788,18 @@ mod graph_swap_tests {
                 .integrated
                 .is_none(),
             "a new take needs a full 400 ms block"
+        );
+        for _ in 0..80 {
+            engine.process_interleaved(&mut block, 2);
+        }
+        let integrated = controller
+            .telemetry()
+            .master_loudness()
+            .integrated
+            .expect("the quiet take now has a full block");
+        assert!(
+            (integrated - -40.04).abs() < 0.5,
+            "the reset must exclude the loud take, got {integrated:.2} LUFS"
         );
     }
 
@@ -2782,6 +2827,10 @@ mod graph_swap_tests {
         );
         assert!(controller.telemetry().master_clip.load(Ordering::Relaxed));
         assert_eq!(controller.telemetry().node_clips.peak_of(99), Some(1.0));
+        assert!(
+            controller.telemetry().master_loudness().true_peak >= 1.0,
+            "the live true peak must see pre-clamp overs"
+        );
 
         controller
             .immediate(EngineCommand::SetGain { node: 1, gain: 0.0 })

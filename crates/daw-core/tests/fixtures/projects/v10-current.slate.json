@@ -35,7 +35,7 @@
         ],
         "target": {
           "MasterDevice": {
-            "device_uid": 105,
+            "device_uid": 106,
             "param": 39
           }
         }
@@ -62,7 +62,7 @@
         "release_ms": 100.0,
         "threshold_db": -18.0,
         "tone": 0.5,
-        "uid": 105,
+        "uid": 106,
         "wet": 0.2199999988079071
       }
     ],
@@ -119,6 +119,7 @@
   "tracks": [
     {
       "clips": [],
+      "color": "Mint",
       "effects": [
         {
           "attack_ms": 10.0,
@@ -141,6 +142,39 @@
           "threshold_db": -18.0,
           "tone": 0.5,
           "uid": 101,
+          "wet": 0.2199999988079071
+        },
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "Utility",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "threshold_db": -18.0,
+          "tone": 0.5,
+          "uid": 102,
+          "utility": {
+            "bass_mono_hz": 120.0,
+            "dc_filter": true,
+            "gain_db": -6.0,
+            "mono": false,
+            "pan": 0.25,
+            "phase": "InvertLeft",
+            "swap": true,
+            "width": 0.5
+          },
           "wet": 0.2199999988079071
         }
       ],
@@ -750,7 +784,7 @@
           },
           "threshold_db": -18.0,
           "tone": 0.5,
-          "uid": 102,
+          "uid": 103,
           "wet": 0.2199999988079071
         },
         {
@@ -773,7 +807,7 @@
           "release_ms": 120.0,
           "threshold_db": -18.0,
           "tone": 0.5,
-          "uid": 103,
+          "uid": 104,
           "wet": 0.2199999988079071
         }
       ],
@@ -834,7 +868,7 @@
           "release_ms": 120.0,
           "threshold_db": -18.0,
           "tone": 0.5,
-          "uid": 104,
+          "uid": 105,
           "wet": 1.0
         }
       ],

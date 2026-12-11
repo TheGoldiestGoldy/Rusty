@@ -114,10 +114,17 @@ impl Studio {
     /// Read the live master loudness/true peak and latch the master clip LED.
     fn refresh_master_loudness(&mut self) {
         let Some(driver) = self.driver.as_ref() else {
+            // A lost or parked driver must not leave the last LUFS/TP reading
+            // frozen on screen while the peak meters read silence.
+            self.master_loudness = daw_engine::MasterLoudness::default();
             return;
         };
+        let before = self.master_loudness;
         let telemetry = driver.telemetry();
         self.master_loudness = telemetry.master_loudness();
+        if self.master_loudness != before {
+            self.meters_need_repaint = true;
+        }
         if telemetry.master_clip.load(Ordering::Relaxed) {
             self.master_clip = true;
         }
@@ -125,10 +132,19 @@ impl Studio {
 
     /// Clear the latched clip flags in the engine and in the two local sets.
     fn reset_clip_meters(&mut self) {
-        self.master_clip = false;
-        self.track_clips.clear();
-        if let Some(driver) = self.driver.as_mut() {
-            let _ = driver.controller().immediate(EngineCommand::ResetClipMeters);
+        let Some(driver) = self.driver.as_mut() else {
+            self.master_clip = false;
+            self.track_clips.clear();
+            return;
+        };
+        match driver.controller().immediate(EngineCommand::ResetClipMeters) {
+            Ok(()) => {
+                self.master_clip = false;
+                self.track_clips.clear();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not reset clip meters: {error:?}"));
+            }
         }
     }
 

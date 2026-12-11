@@ -434,7 +434,7 @@ impl Studio {
             }
             if ui.small_button(if sections_open { "SECTIONS ▾" } else { "SECTIONS ▸" })
                 .help("STRIP SECTIONS",
-                    "Show or hide each strip's input, inserts, output and sends. The fader, meters and mute/solo stay visible.")
+                    "Show or hide each strip's input, output and sends. The inserts summary, REC arm, fader, meters and mute/solo stay visible.")
                 .clicked()
             {
                 self.mixer_sections_open = !sections_open;
@@ -637,7 +637,7 @@ impl Studio {
                                     ui.add_space(5.0);
                                     if eg_key(ui, ("mixer-clip", id), Vec2::new(58.0, 12.0),
                                         "CLIP", clipped, EgKeyStyle::Toggle)
-                                        .help("CLIP", "Lit when this channel reached 0 dBFS. Click to reset.")
+                                        .help("CLIP", "Lit when this channel reached 0 dBFS. Click to clear all clip LEDs.")
                                         .clicked()
                                     {
                                         clip_reset = Some(id);
@@ -764,7 +764,7 @@ impl Studio {
                                     .help("TRUE PEAK", "4x oversampled master peak. Above 0 dBTP latches CLIP.");
                                 if eg_key(ui, "master-clip", Vec2::new(58.0, 12.0),
                                     "CLIP", master_clip, EgKeyStyle::Toggle)
-                                    .help("CLIP", "Lit when the master reached 0 dBFS or 0 dBTP. Click to reset.")
+                                    .help("CLIP", "Lit when the master reached 0 dBFS or 0 dBTP. Click to clear all clip LEDs.")
                                     .clicked()
                                 {
                                     master_clip_reset = true;
@@ -913,7 +913,7 @@ mod group_mixer_tests {
     }
 
     #[test]
-    fn track_colour_override_reaches_the_strip_palette_and_undoable_action() {
+    fn track_colour_override_reaches_the_strip_palette() {
         let mut studio = Studio::with_sample_rate(44_100);
         let id = studio.project.tracks[0].id;
         let default = eg_track_color_of(&studio.project.tracks[0], 0);

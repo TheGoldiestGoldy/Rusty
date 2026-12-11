@@ -1000,10 +1000,10 @@ struct Utility {
 
 impl Utility {
     fn new(spec: &BuiltinEffect, rate: u32) -> Self {
-        let params = &spec.utility;
+        let params = spec.utility.clone().sanitized();
         let rate = rate.max(1);
         Self {
-            gain: AutomatedGain::new(utility_gain_amplitude(params.gain_db)),
+            gain: AutomatedGain::new(params.gain_amplitude()),
             pan: AutomatedLinear::new(params.pan),
             width: AutomatedLinear::new(params.width),
             bass_hz: AutomatedLinear::new(params.bass_mono_hz),
@@ -1026,24 +1026,34 @@ impl Utility {
 
     fn retarget(&mut self, values: &Values) {
         self.gain.set_manual(
-            utility_gain_amplitude(values[P::UtilityGain.index()]),
+            daw_core::utility::gain_amplitude_from_db(values[P::UtilityGain.index()]),
             self.glide,
         );
         self.pan
-            .set_manual(values[P::UtilityPan.index()], self.glide);
+            .set_manual(values[P::UtilityPan.index()].clamp(-1.0, 1.0), self.glide);
         self.width
-            .set_manual(values[P::UtilityWidth.index()], self.glide);
-        self.bass_hz
-            .set_manual(values[P::UtilityBassMono.index()], self.glide);
-        self.mono.set_manual(values[P::UtilityMono.index()], 0);
-        self.phase.set_manual(values[P::UtilityPhase.index()], 0);
-        self.swap.set_manual(values[P::UtilitySwap.index()], 0);
-        self.dc.set_manual(values[P::UtilityDc.index()], 0);
+            .set_manual(values[P::UtilityWidth.index()].clamp(0.0, 2.0), self.glide);
+        let bass = values[P::UtilityBassMono.index()];
+        let bass = if bass.is_finite() && bass > 1.0 {
+            bass.clamp(50.0, 500.0)
+        } else {
+            0.0
+        };
+        self.bass_hz.set_manual(bass, self.glide);
+        self.mono
+            .set_manual(flag(values[P::UtilityMono.index()] >= 0.5), 0);
+        self.phase
+            .set_manual(values[P::UtilityPhase.index()].clamp(0.0, 3.0).round(), 0);
+        self.swap
+            .set_manual(flag(values[P::UtilitySwap.index()] >= 0.5), 0);
+        self.dc
+            .set_manual(flag(values[P::UtilityDc.index()] >= 0.5), 0);
     }
 
     fn automate(&mut self, param: u16, value: f32, frames: u32) {
         if param == P::UtilityGain.index() as u16 {
-            self.gain.automate(utility_gain_amplitude(value), frames);
+            self.gain
+                .automate(daw_core::utility::gain_amplitude_from_db(value), frames);
         } else if param == P::UtilityPan.index() as u16 {
             self.pan.automate(value, frames);
         } else if param == P::UtilityWidth.index() as u16 {
@@ -1086,10 +1096,11 @@ impl Utility {
                 side -= self.bass_hp[stage];
             }
         }
+        let width = self.width.next();
         if self.mono.next() >= 0.5 {
             side = 0.0;
         } else {
-            side *= self.width.next();
+            side *= width;
         }
         left = mid + side;
         right = mid - side;
@@ -1152,15 +1163,6 @@ impl Utility {
 #[inline]
 fn flag(value: bool) -> f32 {
     if value { 1.0 } else { 0.0 }
-}
-
-#[inline]
-fn utility_gain_amplitude(db: f32) -> f32 {
-    if db <= -59.5 {
-        0.0
-    } else {
-        10_f32.powf(db.clamp(-60.0, 24.0) / 20.0)
-    }
 }
 
 #[inline]
@@ -2694,6 +2696,18 @@ mod tests {
         assert!((out.left - 0.55).abs() < 1e-5, "side x2: {out:?}");
         assert!((out.right - -0.05).abs() < 1e-5, "side x2: {out:?}");
 
+        // MONO folds the whole channel; balance at -1 silences only the right.
+        let mut folded = spec(BuiltinEffectKind::Utility);
+        folded.utility.mono = true;
+        let mut rack = EffectRack::prepare(&[folded], 48_000);
+        let out = rack.process(input);
+        assert!((out.left - 0.25).abs() < 1e-5 && (out.right - 0.25).abs() < 1e-5);
+        let mut hard_left = spec(BuiltinEffectKind::Utility);
+        hard_left.utility.pan = -1.0;
+        let mut rack = EffectRack::prepare(&[hard_left], 48_000);
+        let out = rack.process(input);
+        assert!((out.left - 0.4).abs() < 1e-5 && out.right.abs() < 1e-5);
+
         // Phase inversion cancels the untouched copy sample for sample.
         let mut inverted = spec(BuiltinEffectKind::Utility);
         inverted.utility.phase = daw_core::UtilityPhase::Both;
@@ -2794,6 +2808,41 @@ mod tests {
         // 12 dB is 3.98x; the mono sum is 0.075.
         assert!((out.left - 0.298).abs() < 0.01, "bank gain {out:?}");
         assert!((out.left - out.right).abs() < 1e-4, "bank width {out:?}");
+    }
+
+    #[test]
+    fn utility_automation_and_state_copy_keep_the_live_bank_path() {
+        let effect = spec(BuiltinEffectKind::Utility);
+        let (mut rack, params) = shared(&effect);
+        // Normalized 0 is hard left; the bank itself stays at the manual value.
+        rack.automate_native_effect(effect.uid, P::UtilityPan as u16, 0.0, 0);
+        let mut out = StereoFrame::ZERO;
+        for _ in 0..2_000 {
+            out = rack.process(StereoFrame {
+                left: 0.4,
+                right: 0.4,
+            });
+        }
+        assert!(out.right.abs() < 1e-4, "automated pan: {out:?}");
+        assert_eq!(params.get(P::UtilityPan.index()), 0.0);
+        rack.clear_native_effect_automation();
+        for _ in 0..2_000 {
+            out = rack.process(StereoFrame {
+                left: 0.4,
+                right: 0.4,
+            });
+        }
+        assert!(
+            (out.right - 0.4).abs() < 1e-3,
+            "manual pan restored: {out:?}"
+        );
+
+        // A live graph swap keeps UTILITY state instead of resetting it.
+        let other = spec(BuiltinEffectKind::Utility);
+        let same = other.clone();
+        let other_rack = EffectRack::prepare(&[other], 48_000);
+        let mut rack = EffectRack::prepare(&[same], 48_000);
+        assert_eq!(rack.copy_state_from(&other_rack), 1);
     }
 
     #[test]

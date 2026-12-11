@@ -469,12 +469,14 @@ paced host measured one CLAP and two VST3 render-period overruns even at
 
 The callback now publishes a per-node RMS beside the existing per-node peak,
 and latches a per-node and master clip flag that only
-`EngineCommand::ResetClipMeters` clears. The master output also feeds two
-preallocated analysers: `loudness::LiveLoudness` keeps the BS.1770 K-weighting,
+`EngineCommand::ResetClipMeters` clears. The graph's pre-clamp master output
+feeds two preallocated analysers: `loudness::LiveLoudness` keeps the BS.1770 K-weighting,
 100 ms hops, 400 ms momentary blocks, 3 s short-term window and the
-absolute/relative-gated integrated pool; `loudness::LiveTruePeak` runs a
-12-tap-per-phase windowed-sinc 4x interpolator. Both are constructed with the
-graph and never allocate in the callback. Integrated loudness resets when
+absolute/relative-gated integrated pool (one 0.1 LU histogram, so a long
+session costs O(760) per 100 ms hop instead of walking every block);
+`loudness::LiveTruePeak` runs a 12-tap-per-phase windowed-sinc 4x
+interpolator. Both are constructed with the graph and never allocate in the
+callback. Integrated loudness resets when
 playback starts from stop; momentary and short-term keep reading the signal.
 The offline export path keeps its FFT-based analyser, so the live meter is a
 display and the export summary remains the final measurement. `rt_no_alloc`
