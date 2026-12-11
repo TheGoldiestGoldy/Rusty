@@ -17,6 +17,7 @@
 | Relink | `crates/daw-ui/src/studio_missing_media.rs`, `crates/daw-ui/src/project_media.rs` | Only size + quick + full checksum matches are accepted; stale manifest paths are pruned on the next save | Working |
 | Dependency and notices | `crates/daw-ui/Cargo.toml`, `Cargo.lock`, `THIRD_PARTY_LICENSES.txt`, `docs/DEPENDENCIES.md` | `xxhash-rust 0.8.21` (BSL-1.0), owner-approved | Working |
 | Documentation | `docs/PROJECT_FORMAT.md`, `docs/FEATURE_MATRIX.md`, `docs/KNOWN_LIMITATIONS.md`, `CHANGELOG.md` | Manifest shape, layout, relink rules and limits | Updated |
+| Review fixes | `project_media.rs`, `studio_persistence.rs`, `studio_missing_media.rs` | Collect saves around unrecorded missing files; Save As carries missing checksums; foreign manifests never block a save; search/relink keyed by path | Working |
 
 ## 2. Current state and real screenshots
 
@@ -27,7 +28,7 @@ No screenshot is claimed. The missing-media window was not visually captured und
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `rusty-cargo +1.97.0 fmt --all -- --check` | Passed |
-| Rust tests | `xvfb-run -a rusty-cargo +1.97.0 test --workspace --locked` | 1,157 passed, 0 failed, 37 ignored |
+| Rust tests | `xvfb-run -a rusty-cargo +1.97.0 test --workspace --locked` | 1,160 passed, 0 failed, 37 ignored |
 | Clippy | `rusty-cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Notices | `python3 scripts/generate-third-party-notices.py --check` | Passed |
 | Release | not run | Not required for this UI/persistence change |
@@ -45,6 +46,9 @@ Focused acceptance tests:
 - `invalid_existing_manifest_is_never_overwritten` — malformed manifest rejected without touching project or manifest.
 - `collect_all_and_save_copies_media_and_matches_export_after_reopen` — collect, cold reopen and byte-identical WAV export.
 - `missing_external_media_relinks_by_hash_or_skips_silently` — rename, reopen, missing entry, silent skip, checksum relink and identical export.
+- `collect_skips_an_unrecorded_missing_source_and_keeps_saving` — an old project with a skipped clip still collects and saves the rest.
+- `save_as_keeps_the_checksum_of_a_missing_file` — Save As into a new folder preserves the missing file's quick and full hashes.
+- `a_foreign_manifest_does_not_block_the_project_save` — another tool's `manifest.json` is left byte-identical and the project still saves with a warning.
 
 ## 4. Known issues and limitations
 
@@ -58,7 +62,7 @@ Focused acceptance tests:
 
 ## 5. What remains: next priorities
 
-P0 — independent exact-head review of the current PR head (source-tested `e2b63fa15560`) for media identity, path containment, save ordering and missing-media behavior; merge only after green CI.
+P0 — independent exact-head review of the current PR head (source-tested `0ebdfea2ead3`) for media identity, path containment, save ordering and missing-media behavior; merge only after green CI.
 
 P1 — install from clean merged main, verify app/worker manifest, then run owner checks: Collect All on an old project, rename a samples folder, Search folder, Skip, cold reopen and export comparison.
 
@@ -66,7 +70,7 @@ P2 — extend checksum relink to sampler/drum-rack/SFZ device samples and decide
 
 ## 6. Git state and deliverables
 
-- Branch: `launch/220-collect-project-media`. Source/tested SHA: `e2b63fa15560`; documentation-only commits may follow on the same branch, so read `git rev-parse HEAD` for the exact review head.
+- Branch: `launch/220-collect-project-media`. Source/tested SHA: `0ebdfea2ead3`; documentation-only commits may follow on the same branch, so read `git rev-parse HEAD` for the exact review head.
 - Committed: Yes. Pushed: Yes. PR: https://github.com/TheGoldiestGoldy/Rusty/pull/113
 - Changed files: listed in section 1; `studio_missing_media.rs` is new.
 - New artifacts: none beyond source and documentation.
