@@ -6,6 +6,7 @@ members = [
     "crates/daw-engine",
     "crates/daw-plugin-host",
     "crates/daw-plugin-host/tests/fixtures/rusty-test-clap",
+    "crates/daw-stretch",
     "crates/daw-ui",
 ]
 

@@ -886,6 +886,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "daw-stretch"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "daw-stretch",
+]
+
+[[package]]
 name = "daw-ui"
 version = "0.1.0"
 dependencies = [
