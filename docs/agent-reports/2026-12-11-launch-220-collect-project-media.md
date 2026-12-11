@@ -58,7 +58,7 @@ Focused acceptance tests:
 
 ## 5. What remains: next priorities
 
-P0 — independent exact-head review of `0caa1ccb9b7f` for media identity, path containment, save ordering and missing-media behavior; merge only after green CI.
+P0 — independent exact-head review of the current PR head (source-tested `e2b63fa15560`) for media identity, path containment, save ordering and missing-media behavior; merge only after green CI.
 
 P1 — install from clean merged main, verify app/worker manifest, then run owner checks: Collect All on an old project, rename a samples folder, Search folder, Skip, cold reopen and export comparison.
 
@@ -66,7 +66,7 @@ P2 — extend checksum relink to sampler/drum-rack/SFZ device samples and decide
 
 ## 6. Git state and deliverables
 
-- Branch: `launch/220-collect-project-media`. Source/tested SHA: `0caa1ccb9b7f`; documentation-only commits follow on the same branch, so read `git rev-parse HEAD` for the exact review head.
+- Branch: `launch/220-collect-project-media`. Source/tested SHA: `e2b63fa15560`; documentation-only commits may follow on the same branch, so read `git rev-parse HEAD` for the exact review head.
 - Committed: Yes. Pushed: Yes. PR: https://github.com/TheGoldiestGoldy/Rusty/pull/113
 - Changed files: listed in section 1; `studio_missing_media.rs` is new.
 - New artifacts: none beyond source and documentation.
