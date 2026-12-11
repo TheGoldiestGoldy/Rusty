@@ -253,6 +253,16 @@ impl Studio {
             self.status = format!("{} loop takes saved beside {}", published.len(), passes.base.display());
             return;
         }
+        let held = self.project.track_mut(recording.track_id).map_or(0, |track| track.take_lanes.len());
+        if held + published.len() > daw_core::session::MAX_TAKE_LANES_PER_TRACK {
+            let saved = published.first().map(|(path, _)| path.display().to_string()).unwrap_or_default();
+            self.error = Some(format!(
+                "This track already holds {held} take lanes (limit {}). The passes were saved as files, not added. First pass: {saved}",
+                daw_core::session::MAX_TAKE_LANES_PER_TRACK
+            ));
+            self.status = "Loop takes saved as files; not added to the track".into();
+            return;
+        }
         let mut lanes = Vec::with_capacity(published.len());
         for (path, frames) in published {
             let (start, ticks, placement_offset_ns) = self.tap_take_placement(start_frame, frames);
