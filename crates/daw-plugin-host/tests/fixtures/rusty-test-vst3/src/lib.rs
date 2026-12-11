@@ -552,8 +552,10 @@ impl IAudioProcessorTrait for GainProcessor {
             let key_l = slice::from_raw_parts(key[0], num_samples);
             let key_r = slice::from_raw_parts(key[1], num_samples);
             for i in 0..num_samples {
-                let left = input_l[i] + 2.0 * key_l[i];
-                let right = input_r[i] + 2.0 * key_r[i];
+                // Keep the dry path's wet gain so the editor playback test
+                // (no key) still sees the same level; add the key separately.
+                let left = 0.5 * gain * input_l[i] + 2.0 * key_l[i];
+                let right = 0.5 * gain * input_r[i] + 2.0 * key_r[i];
                 output_l[i] = if left.is_finite() { left } else { 0.0 };
                 output_r[i] = if right.is_finite() { right } else { 0.0 };
             }

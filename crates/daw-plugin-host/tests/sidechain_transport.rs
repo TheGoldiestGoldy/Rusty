@@ -204,7 +204,7 @@ fn vst3_aux_bus_receives_the_tagged_second_input() {
     assert!(
         left.iter()
             .chain(&right)
-            .all(|value| (*value - 1.25).abs() < 1e-5),
+            .all(|value| (*value - 1.125).abs() < 1e-5),
         "unexpected aux-bus output: {:?} / {:?}",
         &left[..4],
         &right[..4]
