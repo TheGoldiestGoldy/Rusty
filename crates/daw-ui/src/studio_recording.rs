@@ -2029,8 +2029,9 @@ impl Studio {
             return;
         }
         if self.midi_take.is_some() {
+            let slot_take = self.session_record_target.is_some();
             self.finish_midi_take();
-            if self.playing { self.restart_for_edit(); }
+            if self.playing && !slot_take { self.restart_for_edit(); }
         } else if self.recorder.is_some() {
             self.finish_recording();
         } else {

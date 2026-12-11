@@ -65,22 +65,43 @@ impl Studio {
         let running = self.playing && self.playback_view == View::Session;
         let mut start = if running { now } else { self.playhead_frame };
         if running {
-            let count = self.plan_at(now, None).count_in.map_or(0, CountIn::frames);
-            // Give the command one render block to reach the running transport.
-            let earliest = now.saturating_add(count).saturating_add(128);
-            let step = self.project.session.as_ref().map_or(0, |session| {
-                session
-                    .quantization
-                    .ticks(self.project.bar_ticks_at(self.tick_at_frame(now)))
+            let lead = self.driver.as_ref().map_or(1024, |driver| {
+                let observed = driver
+                    .telemetry()
+                    .live_clock()
+                    .map_or(0, |clock| clock.latency);
+                let configured = driver
+                    .info()
+                    .requested_fixed_buffer_frames
+                    .map_or(0, u64::from);
+                observed.max(configured).max(512).saturating_mul(2)
             });
-            start = if step > 0 {
-                daw_core::time::TempoTimeline::new(&self.project.tempo_map, self.sample_rate)
-                    .map_or(earliest, |clock| {
-                        clock.frame_at_tick(clock.next_grid(earliest, step))
-                    })
-            } else {
-                earliest
-            };
+            let grid = self
+                .project
+                .session
+                .as_ref()
+                .map_or(LaunchGrid::None, |session| session.quantization);
+            let clock = daw_engine::session::SessionClock::with_meter(
+                &self.project.tempo_map,
+                self.sample_rate,
+                self.project.time_signature,
+                &self.project.meter_changes,
+            );
+            start = now.saturating_add(lead);
+            loop {
+                let count = self
+                    .plan_at(start, None)
+                    .count_in
+                    .map_or(0, CountIn::frames);
+                let earliest = now.saturating_add(lead).saturating_add(count);
+                if earliest < start || start == u64::MAX {
+                    break;
+                }
+                start = clock.as_ref().map_or_else(
+                    |_| earliest.saturating_add(1),
+                    |clock| clock.recording_boundary_after(earliest, grid),
+                );
+            }
         }
         let start_tick = self.tick_at_frame(start);
         let end = target.bars.map(|bars| {
@@ -106,10 +127,12 @@ impl Studio {
 
     fn begin_session_take(
         &mut self,
-        plan: RecordingPlan,
+        mut plan: RecordingPlan,
         capture: Option<TrackCapture>,
         input: Option<TimedHardwareInput<'_>>,
     ) -> bool {
+        self.session_record_ticket = self.session_record_ticket.saturating_add(1);
+        plan.session_ticket = self.session_record_ticket;
         if !self.playing || self.playback_view != View::Session {
             let previous = self.playhead_frame;
             self.playhead_frame = plan.play_from;
@@ -128,14 +151,16 @@ impl Studio {
         let telemetry = Arc::clone(driver.telemetry());
         telemetry.recording_start.store(0, Ordering::Release);
         let started = match capture {
-            Some(capture) => {
-                driver
-                    .controller()
-                    .begin_track_capture(capture, plan.start, plan.count_in)
-            }
+            Some(capture) => driver.controller().begin_track_capture(
+                capture,
+                plan.session_ticket,
+                plan.start,
+                plan.count_in,
+            ),
             None => driver
                 .controller()
-                .immediate(EngineCommand::BeginRecording {
+                .immediate(EngineCommand::BeginLiveSessionRecording {
+                    ticket: plan.session_ticket,
                     start_frame: plan.start,
                     count_in: plan.count_in,
                 }),
@@ -199,15 +224,17 @@ impl Studio {
         take.timing = Some(plan);
         if let Some(clip) = slot.overdub {
             if self.playing && self.playback_view == View::Session {
-                let Some(meter) = self
-                    .session_meters
-                    .get(&clip)
-                    .filter(|meter| meter.state().0)
+                let Some((meter, revision, anchor)) =
+                    self.session_meters.get(&clip).and_then(|meter| {
+                        let (revision, anchor) = meter.overdub_state()?;
+                        Some((Arc::clone(meter), revision, anchor))
+                    })
                 else {
                     self.error = Some("launch the midi clip before overdubbing it".into());
                     return;
                 };
-                take.session_loop_offset = take.start_tick.saturating_sub(meter.cycle_anchor());
+                take.session_loop_offset = take.start_tick.saturating_sub(anchor);
+                take.session_overdub = Some((meter, revision));
             } else {
                 self.session_active.insert(slot.track, clip);
             }
@@ -215,6 +242,21 @@ impl Studio {
         // BeginRecording replaces this before any stamped event can enter the take.
         if self.begin_session_take(plan, None, None) {
             self.session_record_target = Some(slot);
+            if let Some(clip) = slot.overdub
+                && take.session_overdub.is_none()
+            {
+                if let Some((meter, revision)) = self
+                    .session_meters
+                    .get(&clip)
+                    .and_then(|meter| Some((Arc::clone(meter), meter.overdub_state()?.0)))
+                {
+                    take.session_overdub = Some((meter, revision));
+                } else {
+                    self.cancel_session_take();
+                    self.error = Some("the clip is not playing. overdub cancelled.".into());
+                    return;
+                }
+            }
             self.midi_take = Some(take);
             self.sync_live_midi();
             self.error = None;
@@ -254,10 +296,15 @@ impl Studio {
             groove: None,
             color: None,
         };
-        if !self.insert_session_clip(slot.track, slot.scene, clip) {
+        if !self.publish_session_clip(slot.track, slot.scene, clip) {
             self.error =
                 Some("the target slot is unavailable. its contents were preserved.".into());
             return false;
+        }
+        if self.playing
+            && let Some(id) = self.selected_clip
+        {
+            self.session_uncompiled_clips.insert(id);
         }
         self.session_slot = Some((slot.track, slot.scene));
         true
@@ -303,6 +350,9 @@ impl Studio {
             self.session_slot = Some((slot.track, slot.scene));
             self.detail = Detail::Clip;
             self.dirty = true;
+            if self.playing {
+                self.session_uncompiled_clips.insert(id);
+            }
             self.status = "added midi to the slot".into();
         } else if self.insert_session_recording(slot, ClipKind::Midi(midi), duration) {
             self.status = "recorded midi into the slot".into();
@@ -327,7 +377,9 @@ impl Studio {
             advancing
                 && driver
                     .controller()
-                    .immediate(EngineCommand::CancelRecording)
+                    .immediate(EngineCommand::CancelSessionRecording {
+                        ticket: self.session_record_ticket,
+                    })
                     .is_ok()
         });
         if !keep_playing {
@@ -335,6 +387,32 @@ impl Studio {
         }
         self.sync_live_midi();
         self.status = "slot recording cancelled".into();
+    }
+
+    fn poll_session_recording(&mut self) {
+        if self.session_record_target.is_none() {
+            return;
+        }
+        let rejected = self.driver.as_ref().is_some_and(|driver| {
+            driver
+                .telemetry()
+                .session_recording_rejected
+                .load(Ordering::Acquire)
+                == self.session_record_ticket
+        });
+        if rejected {
+            self.cancel_session_take();
+            self.error = Some(
+                "the audio callback missed the recording boundary. try recording again.".into(),
+            );
+        } else if self
+            .midi_take
+            .as_ref()
+            .is_some_and(|take| !take.session_overdub_valid())
+        {
+            self.cancel_session_take();
+            self.error = Some("the clip relaunched or stopped. overdub cancelled.".into());
+        }
     }
 }
 
@@ -451,7 +529,16 @@ mod session_recording_tests {
         let path =
             std::env::temp_dir().join(format!("rusty-slot-record-test-{}.wav", std::process::id()));
         let mut builder = GraphBuilder::new(48_000);
-        builder.add_node(NodeSpec::master(MASTER_ID));
+        builder
+            .add_node(NodeSpec::audio(
+                1,
+                Source::Tone {
+                    frequency_hz: 440.0,
+                    phase: 0.0,
+                },
+            ))
+            .add_node(NodeSpec::master(MASTER_ID))
+            .route(1, MASTER_ID, 0.5);
         let (mut controller, mut engine) = daw_engine::create_engine(builder.build().unwrap());
         let slot = destination(Some(1));
         let plan = studio.session_record_plan(slot);
@@ -460,13 +547,23 @@ mod session_recording_tests {
             .unwrap();
         studio.session_record_target = Some(slot);
         studio.recorder = Some(recording);
+        controller.start_track_capture(capture).unwrap();
         controller
-            .begin_track_capture(capture, plan.start, plan.count_in)
+            .immediate(EngineCommand::BeginSessionRecording {
+                ticket: 1,
+                start_frame: plan.start,
+                count_in: plan.count_in,
+            })
             .unwrap();
         engine.process_interleaved(&mut vec![0.0; 2 * 97_000], 2);
         studio.finish_recording();
         assert!(studio.error.is_none(), "{:?}", studio.error);
-        assert_eq!(hound::WavReader::open(&path).unwrap().duration(), 96_000);
+        let mut wav = hound::WavReader::open(&path).unwrap();
+        assert_eq!(wav.duration(), 96_000);
+        assert!(
+            wav.samples::<f32>()
+                .any(|sample| sample.unwrap().abs() > 0.01)
+        );
         let saved = daw_core::project_to_json(&studio.project, false).unwrap();
         let reopened = daw_core::load_project_bytes(&saved).unwrap();
         let clip = &studio.project.tracks[0].session_slots[&1];
@@ -515,11 +612,19 @@ mod session_recording_tests {
         let mut builder = GraphBuilder::new(1_000);
         builder.add_node(NodeSpec::master(MASTER_ID));
         let (mut controller, mut engine) = daw_engine::create_engine(builder.build().unwrap());
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut [0.0; 2], 2);
         let (mut accepted, mut samples, handle) = TrackCapture::new(MASTER_ID, true, 64);
         accepted.set_range(8, Some(12));
-        controller.begin_track_capture(accepted, 8, None).unwrap();
+        controller
+            .begin_track_capture(accepted, 1, 8, None)
+            .unwrap();
         let (rejected, mut rejected_samples, _) = TrackCapture::new(MASTER_ID, true, 64);
-        assert!(controller.begin_track_capture(rejected, 28, None).is_err());
+        assert!(
+            controller
+                .begin_track_capture(rejected, 2, 28, None)
+                .is_err()
+        );
         engine.process_interleaved(&mut [0.0; 64], 2);
         assert_eq!(handle.first_frame(), Some(8));
         assert_eq!(samples.slots(), 4);
@@ -532,5 +637,169 @@ mod session_recording_tests {
                 .load(Ordering::Acquire),
             9
         );
+    }
+
+    #[test]
+    fn session_record_uses_count_in_tempo_at_the_candidate_boundary() {
+        let mut studio = slot_studio(TrackKind::Midi);
+        studio.playing = true;
+        studio.playback_view = View::Session;
+        studio.playhead_frame = 93_952;
+        studio.project.count_in_bars = 1;
+        studio
+            .project
+            .tempo_map
+            .insert(
+                MusicalTime::from_ticks(8 * PPQ),
+                Tempo::from_bpm(60.0).unwrap(),
+            )
+            .unwrap();
+        let plan = studio.session_record_plan(destination(Some(1)));
+        assert_eq!((plan.start, plan.end), (384_000, Some(576_000)));
+        assert_eq!(plan.count_in.unwrap().frames(), 192_000);
+    }
+
+    #[test]
+    fn session_record_old_cancel_cannot_clear_a_replacement_tap_and_late_record_is_rejected() {
+        let mut builder = GraphBuilder::new(1_000);
+        builder.add_node(NodeSpec::master(MASTER_ID));
+        let (mut controller, mut engine) = daw_engine::create_engine(builder.build().unwrap());
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut [0.0; 2 * 257], 2);
+
+        controller
+            .immediate(EngineCommand::BeginLiveSessionRecording {
+                ticket: 1,
+                start_frame: 128,
+                count_in: None,
+            })
+            .unwrap();
+        engine.process_interleaved(&mut [0.0; 2 * 257], 2);
+        assert_eq!(
+            controller
+                .telemetry()
+                .session_recording_rejected
+                .load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            controller
+                .telemetry()
+                .recording_start
+                .load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(engine.project_frame(), 514);
+
+        let (mut next, samples, handle) = TrackCapture::new(MASTER_ID, true, 32);
+        next.set_range(800, Some(810));
+        controller
+            .immediate(EngineCommand::CancelSessionRecording { ticket: 1 })
+            .unwrap();
+        controller.begin_track_capture(next, 2, 800, None).unwrap();
+        engine.process_interleaved(&mut [0.0; 2 * 500], 2);
+        assert_eq!(handle.first_frame(), Some(800));
+        assert_eq!(samples.slots(), 10);
+        assert_eq!(
+            controller
+                .telemetry()
+                .recording_start
+                .load(Ordering::Acquire),
+            801
+        );
+    }
+
+    #[test]
+    fn session_record_filters_controllers_by_destination_and_delivery() {
+        let mut studio = slot_studio(TrackKind::Midi);
+        let node = Studio::track_midi_node(1).unwrap();
+        studio.midi_take = Some(MidiTake::new(
+            1,
+            0,
+            48_000,
+            studio.project.tempo_map.clone(),
+        ));
+        studio.session_record_target = Some(destination(None));
+        for (node, delivered, value) in [
+            (Some(node), true, 87),
+            (None, false, 1),
+            (Some(node), false, 2),
+            (Some(node + 1), true, 3),
+        ] {
+            studio.apply_routed_midi(RoutedMidi {
+                port: "overdub input".into(),
+                event: MidiInputEvent::ControlChange {
+                    channel: 0,
+                    controller: 1,
+                    value,
+                },
+                time_ns: 0,
+                node,
+                delivered,
+            });
+        }
+        let take = studio.midi_take.take().unwrap();
+        let lane = &take.controllers[&ControllerTarget::Cc(1)];
+        assert_eq!(lane.points.len(), 1);
+        assert_eq!(lane.points[0].value, ControllerTarget::Cc(1).from_raw(87));
+    }
+
+    #[test]
+    fn session_record_overdub_keeps_natural_wrap_and_rejects_realized_relaunch() {
+        let mut studio = slot_studio(TrackKind::Midi);
+        studio.session_append_midi(1, 1);
+        let clip = studio.project.tracks[0].session_slots[&1].id;
+        studio.project.tracks[0]
+            .session_slots
+            .get_mut(&1)
+            .unwrap()
+            .duration = MusicalTime::from_ticks(PPQ / 8);
+        studio.session_active.insert(1, clip);
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let (mut control, mut engine) = daw_engine::create_engine(graph);
+        let meter = Arc::clone(&studio.session_meters[&clip]);
+        let (activation, _) = meter.overdub_state().unwrap();
+        control.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut [0.0; 8_000], 2);
+        assert_eq!(meter.overdub_state(), Some((activation, PPQ / 8)));
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.note_on(0, 61, 99, 300);
+        take.note_off(0, 61, 1_300);
+        take.session_overdub = Some((meter.clone(), activation));
+        studio.midi_take = Some(take);
+        studio.session_record_target = Some(SessionRecordTarget {
+            overdub: Some(clip),
+            ..destination(None)
+        });
+
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(clip);
+        control.launch_session(launch).unwrap();
+        engine.process_interleaved(&mut [0.0; 514], 2);
+        assert_ne!(meter.overdub_state().unwrap().0, activation);
+        let before = studio.project.clone();
+        studio.finish_midi_take();
+        assert_eq!(studio.project, before);
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("relaunch"))
+        );
+    }
+
+    #[test]
+    fn session_record_publishes_without_a_live_rebuild_and_rejects_stale_launch() {
+        let mut studio = slot_studio(TrackKind::Midi);
+        studio.playing = true;
+        studio.playback_view = View::Session;
+        let slot = destination(None);
+        assert!(studio.insert_session_recording(slot, ClipKind::Midi(MidiClip::default()), PPQ));
+        let id = studio.project.tracks[0].session_slots[&1].id;
+        assert!(studio.session_uncompiled_clips.contains(&id));
+        assert!(studio.playing);
+        assert!(!studio.live_swap_pending);
+        studio.session_launch_clip(1, id);
+        assert_eq!(studio.status, "pause and play to hear the updated slot");
     }
 }

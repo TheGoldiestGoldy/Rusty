@@ -110,6 +110,10 @@ impl TrackCapture {
         self.status.producer_stopped()
     }
 
+    pub(crate) fn cancel(&self) {
+        self.status.stop();
+    }
+
     fn interrupt(&self) {
         self.status.interrupted.store(true, Ordering::Release);
         self.status.stop();

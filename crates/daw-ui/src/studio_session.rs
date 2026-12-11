@@ -92,7 +92,15 @@ impl Studio {
             .find(|s| !track.session_slots.contains_key(s))
     }
 
-    fn insert_session_clip(&mut self, track_id: u64, scene: u64, mut clip: Clip) -> bool {
+    fn insert_session_clip(&mut self, track_id: u64, scene: u64, clip: Clip) -> bool {
+        let inserted = self.publish_session_clip(track_id, scene, clip);
+        if inserted {
+            self.restart_for_edit();
+        }
+        inserted
+    }
+
+    fn publish_session_clip(&mut self, track_id: u64, scene: u64, mut clip: Clip) -> bool {
         if self
             .project
             .tracks
@@ -127,7 +135,6 @@ impl Studio {
         self.detail = Detail::Clip;
         self.piano_selected = None;
         self.dirty = true;
-        self.restart_for_edit();
         true
     }
 
@@ -505,6 +512,10 @@ impl Studio {
     /// Queue a set of lane targets on the given grid step (`0` = immediate).
     fn session_targets_at(&mut self, targets: &[(u64, Option<u64>)], grid: i64) {
         if self.playing && self.playback_view == View::Session {
+            if targets.iter().filter_map(|(_, clip)| *clip).any(|clip| self.session_uncompiled_clips.contains(&clip)) {
+                self.status = "pause and play to hear the updated slot".into();
+                return;
+            }
             let mut launch = SessionLaunch::new(grid);
             for (lane, track) in self.project.tracks.iter().enumerate() {
                 if let Some((_, clip)) = targets.iter().find(|(id, _)| *id == track.id) {
@@ -549,6 +560,13 @@ impl Studio {
     }
 
     fn session_launch_scene(&mut self, scene: u64) {
+        if self.playing && self.playback_view == View::Session
+            && self.project.tracks.iter().filter_map(|track| track.session_slots.get(&scene))
+                .any(|clip| self.session_uncompiled_clips.contains(&clip.id))
+        {
+            self.status = "pause and play to launch the updated scene".into();
+            return;
+        }
         let retempo = self.scene_retempo(scene);
         let targets: Vec<_> = self
             .project
@@ -953,6 +971,7 @@ impl Studio {
         let selected_clip = self.selected_clip;
         let recording_slot = self.session_record_target.map(|slot| (slot.track, slot.scene));
         let recording_waiting = self.waiting_for_record_start();
+        let uncompiled_clips = &self.session_uncompiled_clips;
         let focused_slot = self.session_slot;
         let active = &self.session_active;
         let meters = &self.session_meters;
@@ -1197,6 +1216,7 @@ impl Studio {
                                 eg_mono(9.5), EG_VOID);
                             let status = if taking && recording_waiting { "waiting" }
                                 else if taking { "recording" }
+                                else if uncompiled_clips.contains(&clip.id) { "pause to update" }
                                 else if is_queued && is_active { "STOPPING" } else if is_queued { "QUEUED" }
                                 else if is_active && playing { "LOOPING" }
                                 else if is_active { "ARMED" } else { "READY" };

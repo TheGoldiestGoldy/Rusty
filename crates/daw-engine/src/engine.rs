@@ -52,6 +52,7 @@ struct ActiveCountIn {
     spec: CountIn,
     end: u64,
     playback_start: u64,
+    click_started: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,7 +63,19 @@ pub enum EngineCommand {
         start_frame: u64,
         count_in: Option<CountIn>,
     },
-    CancelRecording,
+    BeginSessionRecording {
+        ticket: u32,
+        start_frame: u64,
+        count_in: Option<CountIn>,
+    },
+    /// Begin on an already running Session clock. Missing the requested
+    /// sample rejects the take rather than starting in the wrong place.
+    BeginLiveSessionRecording {
+        ticket: u32,
+        start_frame: u64,
+        count_in: Option<CountIn>,
+    },
+    CancelSessionRecording { ticket: u32 },
     Stop,
     /// Allow live instrument audition without advancing transport or samples.
     SetMonitoring(bool),
@@ -308,6 +321,7 @@ pub struct EngineTelemetry {
     /// Engine frame of the planned take plus one. Zero until armed.
     pub recording_start: AtomicU64,
     pub count_in_remaining: AtomicU64,
+    pub session_recording_rejected: AtomicU32,
     /// Replacement graphs adopted by the callback since the stream opened.
     pub graph_swaps: AtomicU64,
     /// Unwrapped arrangement clock: like `project_frame`, but keeps counting
@@ -463,7 +477,7 @@ enum QueuedCommand {
 
 struct PendingTrackCapture {
     capture: TrackCapture,
-    begin: Option<(u64, Option<CountIn>)>,
+    begin: Option<(u32, u64, Option<CountIn>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -487,12 +501,13 @@ impl Controller {
     pub fn begin_track_capture(
         &mut self,
         capture: TrackCapture,
+        ticket: u32,
         start_frame: u64,
         count_in: Option<CountIn>,
     ) -> Result<(), QueueError> {
         self.enqueue_track_capture(PendingTrackCapture {
             capture,
-            begin: Some((start_frame, count_in)),
+            begin: Some((ticket, start_frame, count_in)),
         })
     }
 
@@ -761,6 +776,7 @@ pub struct RenderEngine {
     live_loudness: Box<crate::loudness::LiveLoudness>,
     live_true_peak: Box<crate::loudness::LiveTruePeak>,
     count_in: Option<ActiveCountIn>,
+    session_recording_ticket: u32,
 }
 
 /// Default loop-wrap crossfade for audio clips.
@@ -850,6 +866,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         live_loudness: Box::new(crate::loudness::LiveLoudness::new(sample_rate)),
         live_true_peak: Box::new(crate::loudness::LiveTruePeak::new()),
         count_in: None,
+        session_recording_ticket: 0,
     };
     (controller, engine)
 }
@@ -1196,6 +1213,12 @@ impl RenderEngine {
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
             EngineCommand::Play => self.start_playing_with_midi_clock(),
+            EngineCommand::BeginSessionRecording { ticket, start_frame, count_in } => {
+                self.begin_session_recording(ticket, start_frame, count_in, false);
+            }
+            EngineCommand::BeginLiveSessionRecording { ticket, start_frame, count_in } => {
+                self.begin_session_recording(ticket, start_frame, count_in, true);
+            }
             EngineCommand::BeginRecording {
                 start_frame,
                 count_in,
@@ -1207,12 +1230,11 @@ impl RenderEngine {
                 let end = self.engine_frame.saturating_add(until_start);
                 let playback_start = end.saturating_sub(preroll);
                 if let Some(spec) = count_in.filter(|_| count_frames > 0) {
-                    self.cancel_ramp(spec.metronome_node, RampParam::Gain);
-                    self.graph.set_gain(spec.metronome_node, 0.0);
                     self.count_in = Some(ActiveCountIn {
                         spec,
                         end,
                         playback_start,
+                        click_started: false,
                     });
                     self.telemetry
                         .count_in_remaining
@@ -1229,9 +1251,12 @@ impl RenderEngine {
                     .recording_start
                     .store(end.saturating_add(1), Ordering::Release);
             }
-            EngineCommand::CancelRecording => {
-                self.clear_count_in();
-                self.telemetry.recording_start.store(0, Ordering::Release);
+            EngineCommand::CancelSessionRecording { ticket } => {
+                if ticket >= self.session_recording_ticket {
+                    self.session_recording_ticket = ticket;
+                    self.clear_count_in();
+                    self.telemetry.recording_start.store(0, Ordering::Release);
+                }
             }
             EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
             EngineCommand::ResetClipMeters => {
@@ -1730,14 +1755,12 @@ impl RenderEngine {
     /// Commands due now are applied first; the block ends before the next.
     fn clear_count_in(&mut self) {
         if let Some(count) = self.count_in.take() {
-            self.graph.set_gain(
-                count.spec.metronome_node,
-                if count.spec.playback_click {
-                    count.spec.gain
-                } else {
-                    0.0
-                },
-            );
+            if count.click_started {
+                self.graph.set_gain(
+                    count.spec.metronome_node,
+                    if count.spec.playback_click { count.spec.gain } else { 0.0 },
+                );
+            }
             self.telemetry
                 .count_in_remaining
                 .store(0, Ordering::Release);
@@ -1785,6 +1808,15 @@ impl RenderEngine {
                 self.clear_count_in();
             }
         }
+        if let Some(count) = &mut self.count_in
+            && !count.click_started
+            && self.engine_frame >= count.end.saturating_sub(count.spec.frames())
+        {
+            count.click_started = true;
+            let metronome = count.spec.metronome_node;
+            self.cancel_ramp(metronome, RampParam::Gain);
+            self.graph.set_gain(metronome, 0.0);
+        }
         self.run_sequencer();
         let len = self.block_len(limit);
         if len == 1 {
@@ -1823,11 +1855,34 @@ impl RenderEngine {
             self.capture = Some(capture);
         }
         if self.capture.is_none() && let Ok(pending) = self.captures.pop() {
-            if !pending.capture.stopped() && let Some((start_frame, count_in)) = pending.begin {
-                self.apply_command(EngineCommand::BeginRecording { start_frame, count_in });
+            if !pending.capture.stopped()
+                && let Some((ticket, start_frame, count_in)) = pending.begin
+                && !self.begin_session_recording(ticket, start_frame, count_in, true)
+            {
+                pending.capture.cancel();
             }
             self.capture = Some(pending.capture);
         }
+    }
+
+    fn begin_session_recording(
+        &mut self,
+        ticket: u32,
+        start_frame: u64,
+        count_in: Option<CountIn>,
+        continuing: bool,
+    ) -> bool {
+        if ticket <= self.session_recording_ticket {
+            return false;
+        }
+        self.session_recording_ticket = ticket;
+        let lead = count_in.map_or(0, CountIn::frames);
+        if continuing && (!self.playing || start_frame < self.project_frame.saturating_add(lead)) {
+            self.telemetry.session_recording_rejected.store(ticket, Ordering::Release);
+            return false;
+        }
+        self.apply_command(EngineCommand::BeginRecording { start_frame, count_in });
+        true
     }
 
     /// Render interleaved f32. Supports mono, stereo, and multi-channel streams;

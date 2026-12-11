@@ -10,6 +10,7 @@ struct MidiTake {
     overdub_clip: Option<u64>,
     timing: Option<RecordingPlan>,
     session_loop_offset: i64,
+    session_overdub: Option<(Arc<daw_engine::session::SlotMeter>, u64)>,
     held: HashMap<(u8, u8), (u64, u8)>,
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
@@ -22,6 +23,7 @@ impl MidiTake {
         Self {
             track_id, start_tick, sample_rate, tempo_map, overdub_clip: None, timing: None,
             session_loop_offset: 0,
+            session_overdub: None,
             held: HashMap::new(), notes: Vec::new(),
             controllers: Default::default(),
         }
@@ -51,6 +53,12 @@ impl MidiTake {
     fn ticks_at(&self, frame: u64) -> i64 {
         tick_at_project_frame(&self.tempo_map, self.sample_rate, frame)
             .saturating_sub(self.start_tick).max(0)
+    }
+
+    fn session_overdub_valid(&self) -> bool {
+        self.session_overdub.as_ref().is_none_or(|(meter, captured)| {
+            meter.overdub_state().is_some_and(|(current, _)| current == *captured)
+        })
     }
 
     fn note_on(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64) {
@@ -155,6 +163,10 @@ impl Studio {
     fn finish_midi_take(&mut self) {
         let Some(take) = self.midi_take.take() else { return; };
         let session_slot = self.session_record_target.take();
+        if !take.session_overdub_valid() {
+            self.error = Some("the clip relaunched or stopped. overdub cancelled.".into());
+            return;
+        }
         let end_frame = self.midi_transport_frame();
         let start_ticks = take.start_tick;
         let overdub_clip = take.overdub_clip;

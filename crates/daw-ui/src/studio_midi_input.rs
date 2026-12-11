@@ -716,7 +716,12 @@ impl Studio {
     /// sustain, retries for undelivered messages, hardware MIDI output and
     /// the recording, at the frame the message played.
     fn apply_routed_midi(&mut self, routed: RoutedMidi) {
-        let frame = if let Some(plan) = self.midi_take.as_ref().and_then(|take| take.timing) {
+        let slot_event = self.session_record_target.is_none_or(|slot| {
+            routed.delivered && Self::track_midi_node(slot.track).ok().is_some_and(|node| routed.node == Some(node))
+        });
+        let frame = if !slot_event {
+            None
+        } else if let Some(plan) = self.midi_take.as_ref().and_then(|take| take.timing) {
             self.driver.as_ref().and_then(|driver| {
                 let telemetry = driver.telemetry();
                 let start = telemetry.recording_start.load(Ordering::Acquire).checked_sub(1)?;

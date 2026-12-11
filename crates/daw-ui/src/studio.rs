@@ -459,6 +459,8 @@ pub struct Studio {
     session_slot: Option<(u64, u64)>,
     session_record_bars: Option<u8>,
     session_record_target: Option<SessionRecordTarget>,
+    session_record_ticket: u32,
+    session_uncompiled_clips: HashSet<u64>,
     /// Track whose Gate-mode clip is playing while its launch key is held.
     session_gate: Option<u64>,
     /// Scene playing by launch and the frame it started, for scene follow.
@@ -1024,6 +1026,8 @@ impl Studio {
             session_slot: None,
             session_record_bars: None,
             session_record_target: None,
+            session_record_ticket: 0,
+            session_uncompiled_clips: HashSet::new(),
             session_gate: None,
             session_scene: None,
             playback_view: View::Arrangement,
@@ -2822,9 +2826,17 @@ impl Studio {
                     offset,
                 });
             }
-            EngineCommand::BeginRecording {
-                start_frame: plan.start,
-                count_in: plan.count_in,
+            if plan.session_ticket != 0 {
+                EngineCommand::BeginSessionRecording {
+                    ticket: plan.session_ticket,
+                    start_frame: plan.start,
+                    count_in: plan.count_in,
+                }
+            } else {
+                EngineCommand::BeginRecording {
+                    start_frame: plan.start,
+                    count_in: plan.count_in,
+                }
             }
         } else {
             EngineCommand::Play
@@ -2837,6 +2849,9 @@ impl Studio {
         self.watchdog_last_callbacks = driver.telemetry().callbacks.load(Ordering::Relaxed);
         self.watchdog_last_change = Instant::now();
         self.driver = Some(driver);
+        if self.playback_view == View::Session {
+            self.session_uncompiled_clips.clear();
+        }
         self.sync_live_midi();
         self.playing = true;
         self.playback_upkeep();
@@ -2878,6 +2893,7 @@ impl Studio {
         }
         self.session_active.clear();
         self.session_meters.clear();
+        self.session_uncompiled_clips.clear();
         self.playhead_frame = 0;
         self.schedule = ArrangementSchedule::default();
         self.status = if finishing_audio_take {
@@ -3511,6 +3527,7 @@ impl Studio {
         self.media_transport = None;
         self.session_active.clear();
         self.session_meters.clear();
+        self.session_uncompiled_clips.clear();
         self.piano_selected = None;
         self.piano_scroll_clip = None;
         self.arrangement_selection.clear();
@@ -4024,6 +4041,7 @@ impl eframe::App for Studio {
         self.poll_midi_events();
         self.computer_keyboard_input(ctx);
         self.midi_mappings_window(ctx);
+        self.poll_session_recording();
         if self
             .midi_take
             .as_ref()
@@ -4033,8 +4051,11 @@ impl eframe::App for Studio {
                 !self.waiting_for_record_start() && self.midi_transport_frame() >= end
             })
         {
+            let slot_take = self.session_record_target.is_some();
             self.finish_midi_take();
-            self.restart_for_edit();
+            if !slot_take {
+                self.restart_for_edit();
+            }
         }
         self.poll_soundfont_loads();
         for handle in self.soundfont_handles.values_mut() {
