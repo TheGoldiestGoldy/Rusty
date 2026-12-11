@@ -4396,6 +4396,7 @@ include!("studio_history.rs");
 include!("studio_live_edit.rs");
 include!("studio_live_params.rs");
 include!("studio_durability_tests.rs");
+include!("studio_backup_tests.rs");
 include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
 include!("studio_missing_media.rs");

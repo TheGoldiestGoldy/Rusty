@@ -180,6 +180,12 @@ fn read_autosave_preview(path: &Path) -> Option<AutosavePreview> {
     })
 }
 
+/// An autosave written after the saved file was last written holds work the
+/// file does not.
+fn autosave_is_newer_than_saved(entry: &AutosaveEntry, saved_at: Option<u64>) -> bool {
+    saved_at.is_some_and(|saved| entry.written > saved)
+}
+
 /// The newest candidate that actually loads.
 fn newest_valid_autosave(entries: &[AutosaveEntry]) -> Option<&AutosaveEntry> {
     entries.iter().find(|entry| entry.preview.is_some())
@@ -325,15 +331,37 @@ struct TemplateUi {
 
 /// What a running Rusty writes beside its autosaves. A lock whose process is
 /// gone marks a session that did not close cleanly.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 struct SessionLock {
     pid: u32,
     /// `/proc/<pid>/stat` start time: PIDs are reused, start times are not.
     start_time: u64,
     project: String,
-    #[serde(default)]
     path: Option<PathBuf>,
     written: u64,
+}
+
+impl SessionLock {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pid": self.pid,
+            "start_time": self.start_time,
+            "project": self.project,
+            "path": self.path,
+            "written": self.written,
+        })
+    }
+
+    /// A lock file with a missing or mistyped required field is not a lock.
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
+            start_time: value.get("start_time")?.as_u64()?,
+            project: value.get("project")?.as_str()?.to_string(),
+            path: value.get("path").and_then(|p| p.as_str()).map(PathBuf::from),
+            written: value.get("written")?.as_u64()?,
+        })
+    }
 }
 
 /// A session found at startup that this window does not own.
@@ -380,13 +408,13 @@ fn write_session_lock(dir: &Path, project: &str, path: Option<&Path>) -> Result<
         path: path.map(Path::to_path_buf),
         written: unix_now(),
     };
-    let bytes = serde_json::to_vec_pretty(&lock).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&lock.to_json()).map_err(|error| error.to_string())?;
     atomic_save_project(&dir.join("session.lock"), &bytes)
 }
 
 fn read_session_lock(dir: &Path) -> Option<SessionLock> {
     let bytes = std::fs::read(dir.join("session.lock")).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    SessionLock::from_json(&serde_json::from_slice(&bytes).ok()?)
 }
 
 /// A lock is live only when its exact process (PID and start time) still
@@ -989,7 +1017,7 @@ impl Studio {
                     let size = format!("{} KB", entry.bytes.div_ceil(1024));
                     match &entry.preview {
                         Some(preview) => {
-                            let newer = saved_at.is_some_and(|saved| entry.written > saved);
+                            let newer = autosave_is_newer_than_saved(entry, saved_at);
                             let text = format!(
                                 "{}  ·  {} tracks  ·  {} clips  ·  {size}  ·  {age}{}{}",
                                 preview.name,

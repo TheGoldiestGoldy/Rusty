@@ -223,7 +223,8 @@ fn meta_change_label(before: &Project, after: &Project) -> String {
     if before.tempo_map != after.tempo_map {
         return "Change tempo".into();
     }
-    if before.time_signature != after.time_signature || before.meter_changes != after.meter_changes {
+    if before.time_signature != after.time_signature || before.meter_changes != after.meter_changes
+    {
         return "Change meter".into();
     }
     if before.markers != after.markers {
@@ -238,7 +239,8 @@ fn meta_change_label(before: &Project, after: &Project) -> String {
     if before.master != after.master {
         return "Edit master".into();
     }
-    if before.arrangement_loop != after.arrangement_loop || before.punch_range != after.punch_range {
+    if before.arrangement_loop != after.arrangement_loop || before.punch_range != after.punch_range
+    {
         return "Change loop".into();
     }
     if before.metronome_enabled != after.metronome_enabled
@@ -272,13 +274,28 @@ fn track_change_label(before: &Track, after: &Track) -> String {
         return "Pan track".into();
     }
     if before.muted != after.muted {
-        return if after.muted { "Mute track" } else { "Unmute track" }.into();
+        return if after.muted {
+            "Mute track"
+        } else {
+            "Unmute track"
+        }
+        .into();
     }
     if before.solo != after.solo {
-        return if after.solo { "Solo track" } else { "Unsolo track" }.into();
+        return if after.solo {
+            "Solo track"
+        } else {
+            "Unsolo track"
+        }
+        .into();
     }
     if before.armed != after.armed {
-        return if after.armed { "Arm track" } else { "Disarm track" }.into();
+        return if after.armed {
+            "Arm track"
+        } else {
+            "Disarm track"
+        }
+        .into();
     }
     if before.color != after.color {
         return "Colour track".into();
@@ -315,7 +332,12 @@ fn track_change_label(before: &Track, after: &Track) -> String {
         return "Edit takes".into();
     }
     if before.frozen != after.frozen {
-        return if after.frozen.is_some() { "Freeze track" } else { "Unfreeze track" }.into();
+        return if after.frozen.is_some() {
+            "Freeze track"
+        } else {
+            "Unfreeze track"
+        }
+        .into();
     }
     if before.record_input != after.record_input
         || before.record_input_id != after.record_input_id
@@ -389,7 +411,8 @@ fn clips_change_label(before: &[crate::model::Clip], after: &[crate::model::Clip
                 if before.gain != after.gain {
                     return "Change clip gain".into();
                 }
-                if before.fade_in_ms != after.fade_in_ms || before.fade_out_ms != after.fade_out_ms {
+                if before.fade_in_ms != after.fade_in_ms || before.fade_out_ms != after.fade_out_ms
+                {
                     return "Change fades".into();
                 }
                 if before.warped != after.warped
@@ -427,7 +450,10 @@ fn clips_change_label(before: &[crate::model::Clip], after: &[crate::model::Clip
     "Edit project".into()
 }
 
-fn notes_change_label(before: &[crate::model::MidiNote], after: &[crate::model::MidiNote]) -> String {
+fn notes_change_label(
+    before: &[crate::model::MidiNote],
+    after: &[crate::model::MidiNote],
+) -> String {
     if before.len() != after.len() {
         let added = after.len() > before.len();
         let changed = before.len().abs_diff(after.len());
@@ -473,7 +499,10 @@ fn notes_change_label(before: &[crate::model::MidiNote], after: &[crate::model::
         return "Set velocity".into();
     }
     if pitch == count {
-        return format!("Transpose {count} note{}", if count == 1 { "" } else { "s" });
+        return format!(
+            "Transpose {count} note{}",
+            if count == 1 { "" } else { "s" }
+        );
     }
     format!("Edit {count} note{}", if count == 1 { "" } else { "s" })
 }

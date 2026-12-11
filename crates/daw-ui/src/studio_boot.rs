@@ -879,6 +879,11 @@ impl Boot {
         }
         // The banks loaded during boot need no extra graph rebuild.
         studio.soundfont_rebuild_pending = false;
+        // Crash recovery: look for sessions that did not close cleanly before
+        // this window publishes its own lock, then honour the default template.
+        studio.refresh_sessions();
+        studio.open_default_template_if_set();
+        studio.write_own_lock();
         studio
     }
 }
@@ -1187,6 +1192,8 @@ impl eframe::App for RustyApp {
         if let AppPhase::Running(studio) = &mut self.phase {
             studio.midi_close_outputs();
             studio.wait_for_save();
+            // A clean exit releases this window's lock; a crash leaves it.
+            studio.release_own_lock();
         }
         if let Some(size) = self.last_size {
             let path = window_size_path();

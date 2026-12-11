@@ -177,26 +177,6 @@ impl ProjectHistory {
         rows
     }
 
-    /// Jump to history state `target` using ordinary undo/redo steps.
-    /// Returns the selection to restore, or None when the move was not
-    /// possible (an unknown row or a pending gesture that never committed).
-    fn jump_to(&mut self, project: &mut Project, selection: EditorSelection, target: usize)
-        -> Option<EditorSelection> {
-        // A pending gesture must become a real entry first, so the target
-        // index refers to the list the caller saw.
-        self.observe(project, selection.clone(), false);
-        let mut last = None;
-        while self.position() > target {
-            last = self.step(project, selection.clone(), false);
-            if last.is_none() { return None; }
-        }
-        while self.position() < target {
-            last = self.step(project, selection.clone(), true);
-            if last.is_none() { return None; }
-        }
-        Some(last.unwrap_or(selection))
-    }
-
     fn can_undo(&self) -> bool {
         !self.undo.is_empty() || self.pending.is_some()
     }

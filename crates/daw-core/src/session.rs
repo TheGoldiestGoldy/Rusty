@@ -518,8 +518,7 @@ impl Project {
             for send in &mut track.sends {
                 bump(&mut send.return_id, offset)?;
             }
-            if let Some(crate::model::AudioInputTap::Track { track_id, .. }) =
-                &mut track.input_tap
+            if let Some(crate::model::AudioInputTap::Track { track_id, .. }) = &mut track.input_tap
             {
                 bump(track_id, offset)?;
             }
@@ -558,9 +557,9 @@ impl Project {
             }
         }
         for mapping in &mut self.midi_mappings {
-            if let crate::midi_map::MidiTarget::Param(
-                crate::model::AutomationTarget::Send { return_id },
-            ) = &mut mapping.target
+            if let crate::midi_map::MidiTarget::Param(crate::model::AutomationTarget::Send {
+                return_id,
+            }) = &mut mapping.target
             {
                 bump(return_id, offset)?;
             }
@@ -1145,7 +1144,9 @@ mod tests {
         let group = Track::new(8, "Bus", TrackKind::Group);
         let mut member = Track::new(9, "Member", TrackKind::Audio);
         member.group_id = Some(8);
-        member.sends.push(crate::model::TrackSend::post_fader(8, 0.5));
+        member
+            .sends
+            .push(crate::model::TrackSend::post_fader(8, 0.5));
         member.input_tap = Some(crate::model::AudioInputTap::Track {
             track_id: 9,
             stage: crate::model::TrackTapStage::PreFx,
@@ -1195,17 +1196,24 @@ mod tests {
             min: 0.0,
             max: 1.0,
             takeover: crate::midi_map::MidiTakeover::Jump,
-            target: crate::midi_map::MidiTarget::Param(
-                crate::model::AutomationTarget::Send { return_id: 8 },
-            ),
+            target: crate::midi_map::MidiTarget::Param(crate::model::AutomationTarget::Send {
+                return_id: 8,
+            }),
         });
         let launch = p.session.as_mut().unwrap().launch_mut(20);
         launch.follow = Some(crate::session::FollowAction::default());
         let offset = p.next_object_id().unwrap();
         let before = p.clone();
         p.offset_object_ids(offset).unwrap();
-        assert_eq!(p.next_object_id(), before.next_object_id().map(|id| id + offset));
-        let member = p.tracks.iter().find(|track| track.id == 9 + offset).unwrap();
+        assert_eq!(
+            p.next_object_id(),
+            before.next_object_id().map(|id| id + offset)
+        );
+        let member = p
+            .tracks
+            .iter()
+            .find(|track| track.id == 9 + offset)
+            .unwrap();
         assert_eq!(member.group_id, Some(8 + offset));
         assert_eq!(member.sends[0].return_id, 8 + offset);
         assert_eq!(
@@ -1223,7 +1231,7 @@ mod tests {
         assert_eq!(member.clips[0].take_id, Some(40 + offset));
         assert_eq!(p.ab_sides[0].track, 9 + offset);
         assert_eq!(p.markers[0].id, 55 + offset);
-        assert_eq!(p.session.as_ref().unwrap().launch(20 + offset).is_some(), true);
+        assert!(p.session.as_ref().unwrap().launch(20 + offset).is_some());
         assert!(p.session.as_ref().unwrap().launch(20).is_none());
         assert_eq!(
             p.midi_mappings[0].target,
@@ -1232,8 +1240,7 @@ mod tests {
             })
         );
         // The moved project still validates and round-trips.
-        let restored: Project =
-            serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        let restored: Project = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
         let mut restored = restored;
         restored.prepare_session().unwrap();
         assert_eq!(restored, p);
