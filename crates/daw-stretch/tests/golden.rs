@@ -3,12 +3,13 @@
 //! hashes, run-to-run and host-block determinism, zero allocation on the process
 //! path, latency values and API shape errors.
 //!
-//! `Grid` below is a **test fixture**, not the product adapter (slice 2). It
+//! `Grid` below is a **test fixture** written independently of the product
+//! adapter (`GridStretcher`); a test proves the two agree bit for bit. It
 //! drives the stretcher in fixed 64-frame quanta whose input counts come only
 //! from the quantum index, the property the qualification showed is required for
 //! output that does not depend on the host callback size.
 
-use daw_stretch::{Preset, StretchError, Stretcher, probe};
+use daw_stretch::{GridStretcher, Preset, StretchError, Stretcher, probe};
 use std::collections::VecDeque;
 
 const QUANTUM: usize = 64;
@@ -508,4 +509,51 @@ fn bad_arguments_are_errors_not_undefined_behaviour() {
     s.set_transpose_semitones(f32::NAN);
     let mono = Stretcher::new(1, 44_100, Preset::DefaultSplit, 1).unwrap();
     assert_eq!(mono.channels(), 1);
+}
+
+/// The product adapter must produce exactly the bits of the independent fixture
+/// above, for every case, rate and host block size.
+#[test]
+fn the_product_adapter_equals_the_fixture_grid_bit_for_bit() {
+    for rate in RATES {
+        for (speed, semitones) in CASES {
+            let total = rate as usize;
+            let src = source(total * 2 + 4096, rate);
+            let want = render(rate, speed, semitones, 128, 0);
+            for (host_block, odd_first) in
+                [(1usize, 0usize), (64, 0), (128, 0), (257, 0), (128, 37)]
+            {
+                let mut adapter = GridStretcher::new(2, rate, SEED).unwrap();
+                adapter.start(0, speed, semitones, |start, out| {
+                    // Nothing precedes frame 0, so start() never calls this.
+                    let _ = (start, out);
+                });
+                let read = |start: u64, out: &mut [&mut [f32]]| {
+                    for (channel, slice) in out.iter_mut().enumerate() {
+                        for (i, sample) in slice.iter_mut().enumerate() {
+                            *sample = src[channel].get(start as usize + i).copied().unwrap_or(0.0);
+                        }
+                    }
+                };
+                let mut got = [Vec::new(), Vec::new()];
+                let mut done = 0;
+                let mut block = if odd_first > 0 { odd_first } else { host_block };
+                while done < total {
+                    let n = block.min(total - done);
+                    let mut l = vec![0.0f32; n];
+                    let mut r = vec![0.0f32; n];
+                    adapter.render(&mut [&mut l[..], &mut r[..]], read).unwrap();
+                    got[0].extend_from_slice(&l);
+                    got[1].extend_from_slice(&r);
+                    done += n;
+                    block = host_block;
+                }
+                assert_eq!(
+                    fnv(&got),
+                    fnv(&want),
+                    "{rate} Hz speed {speed} {semitones:+} st host {host_block} first {odd_first}"
+                );
+            }
+        }
+    }
 }

@@ -5,14 +5,23 @@
 //! decide how a host drives it: the qualification (see the brief 240 handoff)
 //! showed that raw `process()` output depends on how the host slices calls, so
 //! the fixed-grid adapter that makes output independent of the callback size is
-//! the next slice. Until then treat [`Stretcher::process`] as a primitive and
-//! always call it with the same quantum sequence for the same clip.
+//! [`GridStretcher`]. Treat [`Stretcher::process`] as a primitive and drive it
+//! through the adapter.
 //!
 //! Realtime rules: every allocation happens in [`Stretcher::new`]. `process`,
 //! `seek`, `reset` and the setters never allocate or lock. Create and drop
 //! instances off the audio thread.
 
 use std::ptr::NonNull;
+
+mod adapter;
+
+pub use adapter::{GridStretcher, MAX_SPEED, MIN_SPEED, QUANTUM};
+
+/// Largest pitch shift, in semitones either way, that the model allows. Larger
+/// values (or non-finite ones) are clamped: absurd ratios such as `1e9` poison
+/// the algorithm's state with permanent NaN.
+pub const MAX_TRANSPOSE_SEMITONES: f32 = 24.0;
 
 /// Channel counts the shim supports (mono and stereo, matching the engine).
 pub const MAX_CHANNELS: usize = 2;
@@ -157,7 +166,7 @@ impl Stretcher {
     /// Pitch shift in semitones, independent of the time ratio.
     pub fn set_transpose_semitones(&mut self, semitones: f32) {
         let semitones = if semitones.is_finite() {
-            semitones
+            semitones.clamp(-MAX_TRANSPOSE_SEMITONES, MAX_TRANSPOSE_SEMITONES)
         } else {
             0.0
         };
