@@ -35,7 +35,16 @@ struct SaveJob {
     path: PathBuf,
     revision: u64,
     started: Instant,
-    rx: autosave_mpsc::Receiver<Result<usize, String>>,
+    rx: autosave_mpsc::Receiver<Result<SaveResult, String>>,
+}
+
+struct SaveResult {
+    project_bytes: usize,
+    copied_files: usize,
+    copied_bytes: u64,
+    assets_count: usize,
+    assets_bytes: u64,
+    collected: bool,
 }
 
 /// A pending autosave. Its revision may belong to a project that has since closed.
@@ -146,6 +155,10 @@ impl Studio {
     /// Save on a background thread from a shared snapshot. The UI thread
     /// only brings the snapshot up to date (changed tracks are copied).
     fn start_save(&mut self, path: PathBuf) {
+        self.start_save_with_media(path, false);
+    }
+
+    fn start_save_with_media(&mut self, path: PathBuf, collect_media: bool) {
         if let (Some(reason), Some(original)) = (&self.read_only, &self.project_path)
             && (path == *original
                 || fs::canonicalize(original).is_ok_and(|original| {
@@ -163,11 +176,59 @@ impl Studio {
                 .map_err(|error| format!("Resolve save path: {error}"))
                 .and_then(|path| {
                     let directory = path.parent().expect("save path has a file name");
-                    snapshot.relativize_frozen_renders(directory);
-                    snapshot.to_json(true)
+                    std::fs::create_dir_all(directory)
+                        .map_err(|error| format!("Create project folder: {error}"))?;
+                    let mut project = snapshot.to_project();
+                    let previous = crate::project_media::read_manifest(&target)?;
+                    let sources = crate::project_media::referenced_paths(&project);
+                    let (manifest, rewrites, copied_files, copied_bytes) = if collect_media {
+                        let collected = crate::project_media::collect_into_project(
+                            &target,
+                            &sources,
+                            &previous,
+                            || false,
+                        )?;
+                        (
+                            collected.manifest,
+                            collected.rewritten_sources,
+                            collected.copied_files,
+                            collected.copied_bytes,
+                        )
+                    } else {
+                        let (manifest, rewrites) =
+                            crate::project_media::manifest_for_project(&target, &sources, &previous)?;
+                        (manifest, rewrites, 0, 0)
+                    };
+                    let assets_count = manifest.assets.len();
+                    let assets_bytes = manifest
+                        .assets
+                        .iter()
+                        .map(|asset| asset.size_bytes)
+                        .sum();
+                    crate::project_media::rewrite_project_references(
+                        &mut project,
+                        &target,
+                        &rewrites,
+                    )?;
+                    let mut portable_snapshot = ProjectSnapshot::new(&project);
+                    portable_snapshot.relativize_frozen_renders(directory);
+                    let bytes = portable_snapshot
+                        .to_json(true)
+                        .map_err(|error| format!("Serialize project: {error}"))?;
+                    // The manifest is a safe superset of the old one; the
+                    // atomically replaced project remains the commit point.
+                    crate::project_media::write_manifest_atomic(&target, &manifest)?;
+                    atomic_save_project(&target, &bytes)?;
+                    Ok(SaveResult {
+                        project_bytes: bytes.len(),
+                        copied_files,
+                        copied_bytes,
+                        assets_count,
+                        assets_bytes,
+                        collected: collect_media,
+                    })
                 })
-                .map_err(|e| format!("Serialize project: {e}"))
-                .and_then(|bytes| atomic_save_project(&target, &bytes).map(|()| bytes.len()));
+                ;
             let _ = tx.send(result);
         });
         self.status = format!("Saving {}…", path.display());
@@ -175,13 +236,25 @@ impl Studio {
             started: Instant::now(), rx });
     }
 
-    fn finish_save(&mut self, job: SaveJob, result: Result<usize, String>) {
+    fn finish_save(&mut self, job: SaveJob, result: Result<SaveResult, String>) {
         match result {
-            Ok(bytes) => {
+            Ok(result) => {
                 if self.project_path.as_ref() != Some(&job.path) { self.read_only = None; }
                 self.project_path = Some(job.path.clone());
-                self.status = format!("Saved {} ({} KB, {} ms)", job.path.display(),
-                    bytes.div_ceil(1024), job.started.elapsed().as_millis());
+                self.status = if result.collected {
+                    format!(
+                        "Saved {} · collected {} asset(s), {} KB; copied {} file(s), {} KB ({} ms)",
+                        job.path.display(),
+                        result.assets_count,
+                        result.assets_bytes.div_ceil(1024),
+                        result.copied_files,
+                        result.copied_bytes.div_ceil(1024),
+                        job.started.elapsed().as_millis()
+                    )
+                } else {
+                    format!("Saved {} ({} KB, {} ms)", job.path.display(),
+                        result.project_bytes.div_ceil(1024), job.started.elapsed().as_millis())
+                };
                 // Edits made while the thread wrote stay unsaved.
                 if self.history.revision() == job.revision { self.dirty = false; }
             }
@@ -309,6 +382,90 @@ impl Studio {
             self.recover_list = None;
         }
     }
+
+    fn collect_all_and_save(&mut self) {
+        if self.recorder.is_some() {
+            self.error = Some("Finish the WAV take before collecting project media.".into());
+            return;
+        }
+        if self.save_job.is_some() {
+            self.status = "Still saving…".into();
+            return;
+        }
+        let target = if self.read_only.is_some() || self.project_path.is_none() {
+            let Some(chosen) = Self::pick_path(true, false) else { return };
+            match project_folder_target(&chosen) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        } else {
+            self.project_path.clone().expect("checked above")
+        };
+        if let Err(error) = self.ensure_safe_save_target(&target) {
+            self.error = Some(error);
+            return;
+        }
+        self.capture_live_plugin_states(None);
+        self.start_save_with_media(target, true);
+    }
+
+    fn ensure_safe_save_target(&self, path: &Path) -> Result<(), String> {
+        if !crate::is_native_project_path(path) {
+            return Err("Save Rusty projects with the .rusty extension.".into());
+        }
+        let same_current = self.project_path.as_ref().is_some_and(|current| {
+            current == path
+                || std::fs::canonicalize(current)
+                    .ok()
+                    .zip(std::fs::canonicalize(path).ok())
+                    .is_some_and(|(current, target)| current == target)
+        });
+        if path.exists() && !same_current {
+            return Err(format!(
+                "Destination already contains a project: {}. Choose a new project folder.",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn project_folder_target(chosen: &Path) -> Result<PathBuf, String> {
+    if !crate::is_native_project_path(chosen) {
+        return Err("Save Rusty projects with the .rusty extension.".into());
+    }
+    let parent = chosen
+        .parent()
+        .ok_or_else(|| "Project path has no parent directory".to_owned())?;
+    let filename = chosen
+        .file_name()
+        .ok_or_else(|| "Project path has no file name".to_owned())?;
+    let stem = chosen
+        .file_stem()
+        .ok_or_else(|| "Project path has no project name".to_owned())?;
+    let already_in_project_folder = parent.file_name() == Some(stem);
+    let directory = if already_in_project_folder {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+    Ok(directory.join(filename))
+}
+
+fn ask_copy_media_into_project() -> bool {
+    std::process::Command::new("zenity")
+        .args([
+            "--question",
+            "--title=Save Rusty project",
+            "--text=Copy referenced media into this project's media folder?",
+            "--ok-label=Copy media",
+            "--cancel-label=Keep external links",
+        ])
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]

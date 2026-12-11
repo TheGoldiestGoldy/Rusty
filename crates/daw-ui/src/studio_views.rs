@@ -514,6 +514,9 @@ impl Studio {
                         if ui.button("Save as…").help("SAVE AS", "Save the project under a new name or folder.").clicked() {
                             action = Some("save_as"); ui.close();
                         }
+                        if ui.button("Collect All and Save")
+                            .help("COLLECT MEDIA", "Copy referenced media into this project's media folder and save portable references.")
+                            .clicked() { action = Some("collect_media"); ui.close(); }
                         if ui.button("Recover this project's autosave…")
                             .help("RECOVER", "Open the latest autosave, then use Save As.")
                             .clicked() { action = Some("recover"); ui.close(); }
@@ -664,6 +667,7 @@ impl Studio {
             Some("open") => self.open_project(),
             Some("save") => self.save_project(false),
             Some("save_as") => self.save_project(true),
+            Some("collect_media") => self.collect_all_and_save(),
             Some("recover") => self.recover_autosave(),
             Some("audio") => {
                 if let Some(path) = Self::pick_path(false, true) { self.import_audio(path); }

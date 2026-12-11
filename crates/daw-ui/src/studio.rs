@@ -3043,18 +3043,33 @@ impl Studio {
             self.error = Some(format!("{reason} Save did not overwrite it."));
             return;
         }
-        let path = if save_as || self.project_path.is_none() {
+        let is_new_project = self.project_path.is_none();
+        let path = if save_as || is_new_project {
             Self::pick_path(true, false)
         } else {
             self.project_path.clone()
         };
-        let Some(path) = path else { return };
-        if !crate::is_native_project_path(&path) {
-            self.error = Some("Save Rusty projects with the .rusty extension.".into());
+        let Some(chosen_path) = path else { return };
+        let path = if save_as || is_new_project {
+            match project_folder_target(&chosen_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        } else {
+            chosen_path
+        };
+        if (save_as || is_new_project)
+            && let Err(error) = self.ensure_safe_save_target(&path)
+        {
+            self.error = Some(error);
             return;
         }
         self.capture_live_plugin_states(None);
-        self.start_save(path);
+        let copy_media = (save_as || is_new_project) && ask_copy_media_into_project();
+        self.start_save_with_media(path, copy_media);
     }
 
     fn open_project(&mut self) {
@@ -3112,20 +3127,7 @@ impl Studio {
         let loaded = load_project_bytes(&bytes)?;
         let read_only = loaded.read_only;
         let mut project = loaded.project;
-        if project.tracks.iter().any(|track| track.frozen.is_some()) {
-            let project_file = std::path::absolute(path)
-                .map_err(|error| format!("Resolve project path: {error}"))?;
-            let directory = project_file.parent().expect("project path has a file name");
-            for frozen in project
-                .tracks
-                .iter_mut()
-                .filter_map(|track| track.frozen.as_mut())
-            {
-                if frozen.path.is_relative() {
-                    frozen.path = directory.join(&frozen.path);
-                }
-            }
-        }
+        crate::project_media::resolve_project_references(&mut project, path)?;
         project
             .prepare_session()
             .map_err(|error| format!("Invalid Session project: {error}"))?;
