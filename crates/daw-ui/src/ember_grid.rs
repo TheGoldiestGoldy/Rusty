@@ -954,18 +954,23 @@ fn eg_disclosure_row(ui: &mut egui::Ui, id: egui::Id, label: &str, count: usize,
     shown
 }
 
-/// An empty socket in a chain: a dashed outline the size of a device card
-/// and one line. It brightens while a Library row is being dragged.
 /// Every floating window: black ground and smoke outline (from the theme),
 /// and the title as an uppercase display legend like ARRANGEMENT or SESSION.
 /// The id comes from the title as written, so callers keep lowercase copy.
+///
+/// First-open position steps by a small offset taken from the title, so two
+/// windows opened together do not land exactly on top of each other. Once a
+/// window is shown egui remembers where the user moved it.
 fn eg_window(title: &str) -> egui::Window<'static> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    title.hash(&mut hasher);
+    let step = (hasher.finish() % 6) as f32 * 28.0;
     egui::Window::new(egui::RichText::new(title.to_uppercase()))
         .id(egui::Id::new(("eg_window", title.to_owned())))
-        // No collapse arrow on any window, and a first position clear of the
-        // logo and transport; a window remembers where it was moved to.
+        // No collapse arrow on any window.
         .collapsible(false)
-        .default_pos(Pos2::new(380.0, 140.0))
+        .default_pos(Pos2::new(380.0 + step, 140.0 + step))
 }
 
 /// A settings line: `name …… value`, the name dim on the left and the
@@ -997,6 +1002,8 @@ fn eg_value_row(ui: &mut egui::Ui, name: &str, value: &str) -> egui::Response {
 /// socket), so a chain reads as a row of equal modules.
 const EG_CARD_SIZE: Vec2 = Vec2::new(360.0, 64.0);
 
+/// An empty socket in a chain: a dashed outline the size of a device card
+/// and one line. It brightens while a Library row is being dragged.
 fn eg_drop_slot(ui: &mut egui::Ui, line: &str) {
     let width = ui.available_width().clamp(120.0, EG_CARD_SIZE.x);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, EG_CARD_SIZE.y), Sense::hover());
