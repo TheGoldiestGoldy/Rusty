@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(momentary.value(0, 1.0, &mut state), Some(0.0));
 
         // A release with no preceding press must not write the minimum.
-        let mut release_first = mapping(MidiLearnMode::Momentary, MidiTakeover::Jump);
+        let release_first = mapping(MidiLearnMode::Momentary, MidiTakeover::Jump);
         let mut state = MidiMappingState::default();
         assert_eq!(release_first.value(0, 0.3, &mut state), None);
         assert_eq!(release_first.value(127, 0.3, &mut state), Some(1.0));
