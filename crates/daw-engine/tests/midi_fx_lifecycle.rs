@@ -444,6 +444,7 @@ fn session_midi_fx_matches_transposed_clip_and_clears_a_pending_gate_on_stop() {
                 muted: false,
             }])),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

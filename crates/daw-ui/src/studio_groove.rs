@@ -250,6 +250,7 @@ mod groove_ui_tests {
                 ..Default::default()
             }),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

@@ -368,6 +368,7 @@ mod history_tests {
                 start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             }], ..Default::default()}),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

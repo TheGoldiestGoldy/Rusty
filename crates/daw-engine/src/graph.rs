@@ -1407,6 +1407,8 @@ pub struct AudioGraph {
     plugin_transport: PluginTransportTimeline,
     media_underruns: Option<Arc<AtomicU64>>,
     nodes: Vec<NodeSpec>,
+    session_curve_nodes: Vec<usize>,
+    session_curve_actions: Vec<crate::arrangement_schedule::ArrangementAction>,
     edges: Vec<Edge>,
     outgoing: Vec<Vec<usize>>,
     /// Sidechain taps per source node: `(destination index, key slot,
@@ -1526,6 +1528,59 @@ impl AudioGraph {
         self.live_nodes.iter().fold(len, |len, &index| {
             self.nodes[index].effects.limit_latency_span(len)
         })
+    }
+
+    pub(crate) fn session_curve_boundary(&self) -> u64 {
+        self.session_curve_nodes
+            .iter()
+            .filter_map(|&index| {
+                self.nodes[index]
+                    .session
+                    .as_ref()
+                    .map(crate::session::SessionLane::envelope_boundary)
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn take_session_curve_actions(
+        &mut self,
+        frame: u64,
+    ) -> Option<Vec<crate::arrangement_schedule::ArrangementAction>> {
+        if frame < self.session_curve_boundary() {
+            return None;
+        }
+        let mut actions = std::mem::take(&mut self.session_curve_actions);
+        for &index in &self.session_curve_nodes {
+            let node = &mut self.nodes[index];
+            if let Some(lane) = &mut node.session {
+                lane.prepare_events(
+                    frame,
+                    self.sample_rate,
+                    &mut node.source,
+                    &mut node.effects,
+                    &mut node.midi_fx,
+                    true,
+                );
+                lane.restore_envelopes(frame, &mut actions);
+            }
+        }
+        // All released targets restore before any active target takes over.
+        // Track order settles simultaneous claims to a shared master target.
+        for &index in &self.session_curve_nodes {
+            if let Some(lane) = &mut self.nodes[index].session {
+                lane.chase_envelopes(frame, &mut actions);
+            }
+        }
+        Some(actions)
+    }
+
+    pub(crate) fn put_session_curve_actions(
+        &mut self,
+        mut actions: Vec<crate::arrangement_schedule::ArrangementAction>,
+    ) {
+        actions.clear();
+        self.session_curve_actions = actions;
     }
 
     /// Keep a continuous mix clock through plug-in latency decreases. This
@@ -2132,6 +2187,13 @@ impl AudioGraph {
                 schedule
                     .is_some_and(|schedule| schedule.owns_plugin_parameter(node.id, insert, param))
             });
+        }
+    }
+
+    pub(crate) fn release_plugin_parameter(&mut self, id: u32, insert: u64, param: u32) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.effects
+                .retain_plugin_automation(|owner, key| owner != insert || key != param);
         }
     }
 
@@ -3480,7 +3542,21 @@ impl GraphBuilder {
                 })
                 .collect();
         }
+        let mut session_curve_nodes = Vec::new();
+        let mut session_curve_capacity = 0;
+        for (index, node) in self.nodes.iter().enumerate() {
+            let capacity = node
+                .session
+                .as_ref()
+                .map_or(0, crate::session::SessionLane::envelope_capacity);
+            if capacity > 0 {
+                session_curve_nodes.push(index);
+                session_curve_capacity += capacity;
+            }
+        }
         Ok(AudioGraph {
+            session_curve_nodes,
+            session_curve_actions: Vec::with_capacity(session_curve_capacity),
             has_blocking_media,
             media_underruns: None,
             sample_rate: self.sample_rate,

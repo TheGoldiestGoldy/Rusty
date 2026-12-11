@@ -940,6 +940,7 @@ fn reversed_session_loop_renders_without_allocation() {
             ..daw_core::AudioClip::new("synthetic".into())
         }),
         scale_override: None,
+        envelopes: Vec::new(),
         take_id: None,
         groove: None,
         color: None,
@@ -1507,6 +1508,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ / 4),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             kind: ClipKind::Midi(MidiClip {
@@ -1600,6 +1602,7 @@ fn one_hundred_twenty_eight_session_lanes_launch_every_sixteenth_for_ten_seconds
         start: MusicalTime::ZERO,
         duration: MusicalTime::from_ticks(PPQ / 2),
         scale_override: None,
+        envelopes: Vec::new(),
         take_id: None,
         groove: None,
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
@@ -1670,6 +1673,7 @@ fn follow_action_retrigger_and_chance_evaluate_without_allocating() {
         duration: MusicalTime::from_ticks(PPQ),
         kind: ClipKind::Audio(AudioClip::new("synthetic".into())),
         scale_override: None,
+        envelopes: Vec::new(),
         take_id: None,
         groove: None,
         color: None,
@@ -1771,6 +1775,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
         }),
         scale_override: None,
+        envelopes: Vec::new(),
         take_id: None,
         groove: None,
         color: None,
@@ -2218,6 +2223,7 @@ fn swung_session_midi_loops_without_allocating() {
         duration: MusicalTime::from_ticks(2 * PPQ),
         kind: ClipKind::Midi(MidiClip::new(notes)),
         scale_override: None,
+        envelopes: Vec::new(),
         take_id: None,
         groove: None,
         color: None,
@@ -2278,6 +2284,7 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
         duration: MusicalTime::from_ticks(2 * PPQ),
         kind: ClipKind::Midi(midi),
         scale_override: None,
+        envelopes: Vec::new(),
         take_id: None,
         groove: None,
         color: None,
@@ -2578,6 +2585,7 @@ fn streamed_session_launch_switch_stop_relaunch_and_graph_swap_do_not_allocate()
                     duration: MusicalTime::from_ticks(24),
                     kind: ClipKind::Audio(AudioClip::new(path.clone())),
                     scale_override: None,
+                    envelopes: Vec::new(),
                     take_id: None,
                     groove: None,
                     color: None,
@@ -3429,4 +3437,94 @@ fn live_session_take_begin_cancel_replacement_and_retirement_do_not_allocate() {
     assert!(second_status.producer_stopped());
     assert_eq!(second_frames.slots(), 20);
     assert!(second_frames.pop().unwrap().left.abs() > 0.0001);
+}
+
+#[test]
+fn linked_and_independent_session_envelopes_use_the_render_clock_without_allocating() {
+    use daw_core::{
+        AutomationLane, AutomationTarget, Clip, ClipEnvelope, ClipKind, MidiClip, MusicalTime, PPQ,
+        TempoMap,
+    };
+    use daw_engine::session::{
+        SessionClock, SessionEnvelope, SessionLane, SessionLaunch, SessionVoice, TrackLaunch,
+    };
+    use std::sync::Arc;
+
+    for (length, expected_after_first_clip_wrap) in [
+        (None, 0.1_f32),
+        (std::num::NonZeroU64::new(3 * PPQ as u64), 0.3),
+    ] {
+        let map = TempoMap::default();
+        let clock = Arc::new(SessionClock::new(&map, 1_000).unwrap());
+        let tick = MusicalTime::from_ticks;
+        let clip = Clip {
+            id: 8,
+            start: tick(0),
+            duration: tick(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip::default()),
+            scale_override: None,
+            groove: None,
+            color: None,
+            envelopes: Vec::new(),
+            take_id: None,
+        };
+        let mut lane = AutomationLane::new(AutomationTarget::Volume);
+        lane.set_point(tick(0), 0.2);
+        lane.set_point(tick(PPQ), 0.6);
+        let voice = SessionVoice::new(&clip)
+            .with_audio(Source::LoopedSamples {
+                frames: vec![
+                    StereoFrame {
+                        left: 0.5,
+                        right: 0.5
+                    };
+                    2_000
+                ]
+                .into(),
+                start_frame: 0,
+                loop_frames: 2_000,
+                source_offset_frames: 0,
+                gain: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                play: daw_engine::ClipPlayback::NORMAL,
+            })
+            .with_envelopes(vec![SessionEnvelope::new(
+                1,
+                daw_engine::AutomationParam::Gain,
+                1.0,
+                ClipEnvelope {
+                    lane,
+                    loop_ticks: length,
+                },
+            )]);
+        let mut source = NodeSpec::audio(1, Source::Silence);
+        source.session = Some(SessionLane::new(clock, 0, vec![voice], Some((8, 0))));
+        let mut builder = GraphBuilder::new(1_000);
+        builder
+            .add_node(source)
+            .add_node(NodeSpec::master(9))
+            .route(1, 9, 1.0);
+        let (mut control, mut engine) = create_engine(builder.build().unwrap());
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut output = [0.0; 4_520];
+        assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+        for (frame, expected) in [
+            (250, 0.2),
+            (500, 0.3),
+            (2_000, expected_after_first_clip_wrap),
+        ] {
+            assert!(
+                (output[2 * frame] - expected).abs() <= 0.00001,
+                "envelope {length:?} at {frame}: {}",
+                output[2 * frame]
+            );
+        }
+        let mut stop = SessionLaunch::new(0);
+        stop.tracks[0] = TrackLaunch::Stop;
+        control.launch_session(stop).unwrap();
+        let mut tail = [0.0; 512];
+        assert_no_alloc(|| engine.process_interleaved(&mut tail, 2));
+        assert_eq!(engine.graph().gain_of(1), Some(1.0));
+    }
 }

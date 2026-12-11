@@ -1238,6 +1238,8 @@ impl Studio {
     }
 
     fn apply_automation_edit(&mut self, edit: AutomationEdit) {
+        let editing_envelope = self.view == View::Session && self.show_clip_envelopes
+            && self.detail == Detail::Clip;
         // Any lane interaction makes automation the edit focus, so Delete and
         // the clipboard shortcuts act on points until a clip or channel is
         // selected again.
@@ -1249,7 +1251,7 @@ impl Studio {
             AutomationEdit::Add { track, lane, tick, value, hold } => {
                 // Inserting a point can shift every index after it.
                 self.automation_selected.clear();
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     let index = l.set_point(MusicalTime::from_ticks(tick), value);
                     if hold {
                         self.automation_drag = Some((track, lane, index));
@@ -1265,7 +1267,7 @@ impl Studio {
                     .map(|(_, _, index)| *index)
                     .collect();
                 let multi = selection.len() > 1 && selection.contains(&point);
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     let target = l.target;
                     if let Some(origin) = l.points.get(point).copied() {
                         let tick_delta = tick - origin.time.ticks();
@@ -1295,7 +1297,7 @@ impl Studio {
                 false
             }
             AutomationEdit::Segment { track, lane, point, shape, commit } => {
-                if let Some(lane) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane))
+                if let Some(lane) = self.automation_edit_lane_mut(track, lane)
                     && point + 1 < lane.points.len()
                 {
                     lane.points[point].segment = shape;
@@ -1303,7 +1305,7 @@ impl Studio {
                 commit
             }
             AutomationEdit::Remove { track, lane, point } => {
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane))
+                if let Some(l) = self.automation_edit_lane_mut(track, lane)
                     && point < l.points.len()
                 {
                     l.points.remove(point);
@@ -1312,13 +1314,17 @@ impl Studio {
                 true
             }
             AutomationEdit::ToggleLane { track, lane } => {
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     l.enabled = !l.enabled;
                 }
                 true
             }
             AutomationEdit::RemoveLane { track, lane } => {
-                if let Some(lanes) = self.automation_lanes_mut(track)
+                if let Some(clip) = self.session_envelope_clip_mut(track) {
+                    if lane < clip.envelopes.len() {
+                        clip.envelopes.remove(lane);
+                    }
+                } else if let Some(lanes) = self.automation_lanes_mut(track)
                     && lane < lanes.len()
                 {
                     lanes.remove(lane);
@@ -1343,7 +1349,7 @@ impl Studio {
                     .collect();
                 indices.sort_unstable();
                 indices.dedup();
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     for index in indices.into_iter().rev() {
                         if index < l.points.len() {
                             l.points.remove(index);
@@ -1354,14 +1360,14 @@ impl Studio {
                 true
             }
             AutomationEdit::ClearLane { track, lane } => {
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     l.points.clear();
                 }
                 self.automation_selected.retain(|(t, l, _)| *t != track || *l != lane);
                 true
             }
             AutomationEdit::Simplify { track, lane } => {
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     let samples: Vec<(i64, f32)> = l.points.iter()
                         .map(|point| (point.time.ticks(), point.value))
                         .collect();
@@ -1398,7 +1404,7 @@ impl Studio {
                     .filter(|(t, l, _)| *t == track && *l == lane)
                     .map(|(_, _, index)| *index)
                     .collect();
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get(lane)) {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     let mut chosen: Vec<usize> = if selection.is_empty() {
                         (0..l.points.len()).collect()
                     } else {
@@ -1430,7 +1436,7 @@ impl Studio {
                     self.status = "copy automation points first".into();
                     return;
                 };
-                let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) else {
+                let Some(l) = self.automation_edit_lane_mut(track, lane) else {
                     return;
                 };
                 if l.target != clipboard.target {
@@ -1458,7 +1464,13 @@ impl Studio {
         };
         self.dirty = true;
         if refresh {
-            self.refresh_arrangement_schedule();
+            if editing_envelope {
+                if let Some(clip) = self.selected_clip {
+                    self.session_envelope_changed(clip);
+                }
+            } else {
+                self.refresh_arrangement_schedule();
+            }
         }
     }
 }

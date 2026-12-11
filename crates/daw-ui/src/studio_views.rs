@@ -1015,6 +1015,13 @@ impl Studio {
                     if ui.small_button(eg_legend("+ GROUP")).help("ADD GROUP", "add an empty group bus.").clicked() {
                         action = Some("group");
                     }
+                    if self.playing && self.playback_view == View::Session
+                        && ui.small_button("back to arrangement")
+                            .help("back to arrangement", "return playback to the timeline without stopping the transport.")
+                            .clicked()
+                    {
+                        action = Some("back_to_arrangement");
+                    }
                     ui.separator();
                     let end = self.max_project_seconds().max(10.0) as f32;
                     let frame = self.seek_preview_frame.unwrap_or(self.playhead_frame);
@@ -1066,6 +1073,7 @@ impl Studio {
                 });
             });
         match action {
+            Some("back_to_arrangement") => self.back_to_arrangement(),
             Some("play") => self.start_playback(),
             Some("pause") => self.pause_playback(),
             Some("stop") => self.stop_playback(),
@@ -3249,7 +3257,7 @@ mod track_lane_context_tests {
                 take: Clip {
                     id: 20 + take, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(4 * PPQ),
                     kind: ClipKind::Audio(AudioClip::new(path)),
-                    scale_override: None, take_id: None, groove: None, color: None,
+                    scale_override: None, envelopes: Vec::new(), take_id: None, groove: None, color: None,
                 },
                 partial: false,
             });

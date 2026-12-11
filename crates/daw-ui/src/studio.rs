@@ -481,6 +481,7 @@ pub struct Studio {
     /// Focused Session cell `(track id, scene id)` for keyboard launching.
     session_slot: Option<(u64, u64)>,
     session_record_bars: Option<u8>,
+    show_clip_envelopes: bool,
     session_record_target: Option<SessionRecordTarget>,
     session_record_ticket: u32,
     session_uncompiled_clips: HashSet<u64>,
@@ -776,6 +777,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -803,6 +805,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(bass_notes)),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -834,6 +837,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(chord_notes)),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1059,6 +1063,7 @@ impl Studio {
             session_active: HashMap::new(),
             session_slot: None,
             session_record_bars: None,
+            show_clip_envelopes: false,
             session_record_target: None,
             session_record_ticket: 0,
             session_uncompiled_clips: HashSet::new(),
@@ -1325,6 +1330,7 @@ impl Studio {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1411,6 +1417,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(16 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1928,6 +1935,7 @@ impl Studio {
                                     &self.project.tempo_map,
                                 )
                                 .with_launch(launch, row, scene)
+                                .with_envelopes(self.session_clip_envelopes(track, clip))
                             })
                             .collect();
                         let session_lane = Self::session_lane(
@@ -2418,7 +2426,11 @@ impl Studio {
                             ),
                         };
                         let (launch, row, scene) = self.session_launch_of(clip, scene);
-                        voices.push(voice.with_launch(launch, row, scene));
+                        voices.push(
+                            voice
+                                .with_launch(launch, row, scene)
+                                .with_envelopes(self.session_clip_envelopes(track, clip)),
+                        );
                     }
                     let id = Self::track_audio_node(track.id)?;
                     let mut spec = NodeSpec::audio(id, Source::Silence);
@@ -3709,9 +3721,17 @@ impl Studio {
                     // CHANNEL names its track with the picker's own legend.
                     if self.detail == Detail::Channel {
                     } else if let Some((track, _)) = self.selected_clip_pair() {
+                        let editable = self.view == View::Session || track.frozen.is_none();
                         ui.label(&track.name).help("CLIP TRACK", "the track that holds the clip being edited.");
-                        if self.detail == Detail::Clip
-                            && (self.view == View::Session || track.frozen.is_none())
+                        if self.detail == Detail::Clip && self.view == View::Session &&
+                            ui.selectable_label(self.show_clip_envelopes, "envelopes")
+                                .help("envelopes", "edit the selected slot's looping automation.")
+                                .clicked()
+                        {
+                            self.show_clip_envelopes = !self.show_clip_envelopes;
+                        }
+                        if self.detail == Detail::Clip && editable
+                            && !(self.view == View::Session && self.show_clip_envelopes)
                         {
                             self.step_view_switch(ui);
                         }
@@ -3735,6 +3755,9 @@ impl Studio {
                     track.id, track.name.clone(), clip.clone(), track.frozen.is_some()
                 ));
                 match selection {
+                    Some((track_id, _, clip, _)) if self.view == View::Session && self.show_clip_envelopes => {
+                        self.session_envelope_editor(ui, track_id, &clip);
+                    }
                     Some((_, _, clip, frozen)) if self.view == View::Arrangement
                         && (frozen || (matches!(clip.kind, ClipKind::Midi(_))
                             && self.selected_arrangement_clips().any(|(track, clip)| {
@@ -4471,6 +4494,7 @@ include!("studio_sampler.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
+include!("studio_clip_envelopes.rs");
 include!("studio_automation_gestures.rs");
 include!("studio_plugin_params.rs");
 include!("studio_plugin_editors.rs");

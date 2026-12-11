@@ -191,6 +191,11 @@ pub enum EngineCommand {
         param: u32,
         value: f32,
     },
+    ReleasePluginParam {
+        node: u32,
+        insert: u64,
+        param: u32,
+    },
     /// Ramp a plug-in parameter linearly to `target` over duration_frames.
     RampPluginParam {
         node: u32,
@@ -1321,6 +1326,13 @@ impl RenderEngine {
                 param,
                 value,
             } => self.graph.plugin_param(node, insert, param, value, 0),
+            EngineCommand::ReleasePluginParam {
+                node,
+                insert,
+                param,
+            } => {
+                self.graph.release_plugin_parameter(node, insert, param);
+            }
             EngineCommand::RampPluginParam {
                 node,
                 insert,
@@ -1707,6 +1719,13 @@ impl RenderEngine {
         {
             len = len.min(next.saturating_sub(self.project_frame));
         }
+        if self.playing {
+            len = len.min(
+                self.graph
+                    .session_curve_boundary()
+                    .saturating_sub(self.project_frame),
+            );
+        }
         self.graph.limit_latency_span(len.max(1) as usize)
     }
 
@@ -1837,6 +1856,14 @@ impl RenderEngine {
             self.graph.set_gain(metronome, 0.0);
         }
         self.run_sequencer();
+        if self.playing
+            && let Some(actions) = self.graph.take_session_curve_actions(self.project_frame)
+        {
+            for &action in &actions {
+                self.apply_arrangement_action(action);
+            }
+            self.graph.put_session_curve_actions(actions);
+        }
         let len = self.block_len(limit);
         if len == 1 {
             self.block[0] = self.next_stereo_frame();
