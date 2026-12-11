@@ -60,7 +60,7 @@ P2: consider a live multi-sampler/SoundFont parameter path so their A/B never re
 ## 6. Git state and deliverables
 
 - Branch and HEAD: `launch/320-device-presets`; feature base `591877099c87a28e42af8288d73d532a04fb97db`, merged with `origin/main` `d35041b`; tested head `41d8fdd9e8ee2a7afe92c32e58e02b67c0342bd5` before the report commit.
-- Committed: pending. Pushed: pending.
+- Committed: yes (`6d89ad7`, merge `e2f185c`, fix `20ed07c`, tests/evidence `41d8fdd`, docs `6129198`). Pushed: yes, `origin/launch/320-device-presets`. PR [#118](https://github.com/TheGoldiestGoldy/Rusty/pull/118) is open and mergeable; hosted checks and independent review are pending. Installed: no.
 - Changed/untracked files: see `git status` in the live handoff.
 - New artifacts/screenshots: recorded in the live handoff.
 - Secret/privacy checks: diff review; no keys, credentials or user media added.
