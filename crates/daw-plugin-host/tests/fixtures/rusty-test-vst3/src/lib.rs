@@ -195,7 +195,7 @@ impl IComponentTrait for GainProcessor {
     unsafe fn getBusCount(&self, mediaType: MediaType, dir: BusDirection) -> i32 {
         match mediaType as BusDirections {
             MediaTypes_::kAudio => match dir as BusDirections {
-                BusDirections_::kInput => i32::from(!self.instrument),
+                BusDirections_::kInput => i32::from(!self.instrument) * 2,
                 BusDirections_::kOutput => 1,
                 _ => 0,
             },
@@ -225,6 +225,19 @@ impl IComponentTrait for GainProcessor {
                         copy_wstring("Input", &mut bus.name);
                         bus.busType = BusTypes_::kMain as BusType;
                         bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+
+                        kResultOk
+                    }
+                    1 if !self.instrument => {
+                        let bus = &mut *bus;
+
+                        bus.mediaType = MediaTypes_::kAudio as MediaType;
+                        bus.direction = BusDirections_::kInput as BusDirection;
+                        bus.channelCount = 2;
+                        copy_wstring("Sidechain In", &mut bus.name);
+                        bus.busType = BusTypes_::kAux as BusType;
+                        // Aux buses start inactive; the host activates this one.
+                        bus.flags = 0;
 
                         kResultOk
                     }
@@ -321,11 +334,15 @@ impl IAudioProcessorTrait for GainProcessor {
         outputs: *mut SpeakerArrangement,
         num_outs: i32,
     ) -> tresult {
-        if num_ins != i32::from(!self.instrument) || num_outs != 1 {
+        let expected_ins = i32::from(!self.instrument);
+        if num_ins < expected_ins || num_ins > expected_ins * 2 || num_outs != 1 {
             return kResultFalse;
         }
 
-        if (!self.instrument && *inputs != SpeakerArr::kStereo) || *outputs != SpeakerArr::kStereo {
+        let arrangements = slice::from_raw_parts(inputs, num_ins as usize);
+        if arrangements.iter().any(|arr| *arr != SpeakerArr::kStereo)
+            || *outputs != SpeakerArr::kStereo
+        {
             return kResultFalse;
         }
 
@@ -449,7 +466,7 @@ impl IAudioProcessorTrait for GainProcessor {
             return kResultOk;
         }
 
-        if process_data.numInputs != 1 || process_data.numOutputs != 1 {
+        if !(1..=2).contains(&process_data.numInputs) || process_data.numOutputs != 1 {
             return kResultOk;
         }
 
@@ -471,6 +488,16 @@ impl IAudioProcessorTrait for GainProcessor {
             output_buses[0].numChannels as usize,
         );
 
+        // Bus 1 is the activated sidechain/aux input. Its samples are summed
+        // separately so a test can distinguish key from main audio.
+        let key_channels = if input_buses.len() == 2 && input_buses[1].numChannels >= 2 {
+            Some(slice::from_raw_parts(
+                input_buses[1].__field0.channelBuffers32,
+                input_buses[1].numChannels as usize,
+            ))
+        } else {
+            None
+        };
         let input_l = slice::from_raw_parts(input_channels[0], num_samples);
         let input_r = slice::from_raw_parts(input_channels[1], num_samples);
         let output_l = slice::from_raw_parts_mut(output_channels[0], num_samples);
@@ -514,6 +541,18 @@ impl IAudioProcessorTrait for GainProcessor {
                 let [left, right] = if delayed { old } else { input };
                 output_l[i] = left;
                 output_r[i] = right;
+            }
+            return kResultOk;
+        }
+
+        if let Some(key) = key_channels {
+            let key_l = slice::from_raw_parts(key[0], num_samples);
+            let key_r = slice::from_raw_parts(key[1], num_samples);
+            for i in 0..num_samples {
+                let left = input_l[i] + 2.0 * key_l[i];
+                let right = input_r[i] + 2.0 * key_r[i];
+                output_l[i] = if left.is_finite() { left } else { 0.0 };
+                output_r[i] = if right.is_finite() { right } else { 0.0 };
             }
             return kResultOk;
         }

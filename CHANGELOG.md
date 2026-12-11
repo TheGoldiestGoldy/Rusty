@@ -1,5 +1,11 @@
 # Changelog
 
+## 11 December 2026: External plug-in sidechains (brief 280)
+
+- Effect inserts now have a KEY selector that routes another track's post-effects signal into the plug-in's second CLAP input port or VST3 aux input bus, with the same cycle checks as native COMP keys.
+- Primary audio and key stay separate through shared memory and pipe transport and in offline export; key frames use their own tag and never enter the main input slot.
+- The current project schema stays at 9: the new insert field is optional and older projects load unchanged.
+
 ## 9 December 2026: MIDI effects (brief 170)
 
 - Add ARP, CHORD, SCALE, NOTE LEN, RANDOM, VELOCITY and PITCH from the Library's MIDI category tile, and play them in order before the instrument in the Channel for Arrangement, live MIDI, Session and WAV export.

@@ -1,0 +1,89 @@
+# Rusty Agent Report: 2026-12-11 / Launch 280 external plug-in sidechains
+
+> **Status:** Implemented and locally verified; independent review, merge and install pending.
+> **Workspace:** `~/Projects/Rustie-wt/280-sidechain-external-plugins`
+> **Agent and date:** OpenCode / Hy4 flash, 11 December 2026 (Lisbon)
+
+## 1. What I implemented
+
+Brief 280 is original brief 08 item 6: the existing KEY selector and acyclic
+routing now terminate on a real second CLAP input port and a VST3 aux input bus.
+Primary audio and key remain separately tagged through IPC and export.
+
+| Area | Exact files | Change | Status |
+| --- | --- | --- | --- |
+| Model | `crates/daw-core/src/model.rs`, test fixtures | Optional `ClapLiveInsert.sidechain`; schema stays 9, old projects load unchanged. Current fixture/key list regenerated. | Working |
+| UI | `crates/daw-ui/src/studio_sidechain.rs`, `studio_channel.rs`, `studio.rs` | KEY row on effect insert cards; plugin slots 8..16 in `KeyInputs`; routes to the node holding the insert's rack; structural edit triggers rebuild. | Working |
+| Engine | `crates/daw-engine/src/{effects.rs,graph.rs,live_plugin.rs,live_shm.rs,plugin_editor.rs}` | 16 key slots, allocation-free `process_with_key`, tagged sidechain field on `LiveAudioBlock`, SHM v3 layout with per-block flag, pipe opcode `0x10`. | Working |
+| Workers | `crates/daw-plugin-host/src/{clap_stream.rs,vst3_stream.rs}` | CLAP queries `clap.audio-ports` and uses stereo input port 1; VST3 activates stereo aux bus 1 before processing. Plugins without a stereo aux stay usable with a silent key. | Working |
+| Fixtures/tests | `tests/fixtures/rusty-test-clap/src/lib.rs`, `tests/fixtures/rusty-test-vst3/src/lib.rs`, `tests/sidechain_transport.rs`, `tests/rt_no_alloc.rs`, `daw-engine/src/live_shm.rs`, `studio_sidechain.rs`, `studio_export.rs` | Distinguishable CLAP sidechain class and VST3 aux bus; pipe/SHM/aux tests, feedback and graph-swap tests, export alignment test, RT allocation guard, SHM layout guard. | Working |
+
+## 2. Current state and real screenshots
+
+No GUI capture or hardware listening was performed; this is engine, IPC and
+worker work. Observable evidence is the focused test output below, including
+measured PCM values from both fixtures on both transports and from playback
+and export of the same keyed project.
+
+## 3. Verification
+
+| Check | Exact command or procedure | Observed result |
+| --- | --- | --- |
+| Rust format | `cargo +1.97.0 fmt --all -- --check` | Passed |
+| Strict Clippy | `rusty-cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| Workspace tests | `rusty-cargo +1.97.0 test --workspace --locked` | 1065 passed, 0 failed, 35 ignored across 25 suites; test functions 1097 → 1105 |
+| Realtime guards | `rusty-cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 55 passed, 0 failed |
+| Transport fixtures | `rusty-cargo +1.97.0 test -p daw-plugin-host --test sidechain_transport --locked` | 3 passed: CLAP pipe, CLAP shared memory, VST3 aux bus; each output `main + 2*key` = 1.25 from main 0.25 and key 0.5 |
+| UI key routes | `rusty-cargo +1.97.0 test -p daw-ui sidechain --locked` | 4 passed: acyclic routes, feedback rejection, worker adoption across swap plus reload from saved project, native ghost-key regression |
+| Playback/export parity | `rusty-cargo +1.97.0 test -p daw-ui keyed_external_insert --locked` | Passed: pulses stay on source frames in export and shift by the fixed 256-frame shared bridge delay in paced playback; main 0.125 and key 0.5 on both paths |
+| Project fixtures | `rusty-cargo +1.97.0 test -p daw-core --test project_fixtures --locked` | 17 passed, 1 ignored |
+| Licensing/notices | No `Cargo.lock` change | Not required |
+
+Storage: 26.20 GB before launch; 26.64 GB at checkpoint; final check recorded
+in the numbered brief. Controlled target `~/.cache/rusty-build/target` via
+`rusty-cargo`, serialization via its build lock. Another lane shared that
+target and once overwrote a `daw-core`/worker artifact; sources were touched
+and all final gates were rerun on this candidate.
+
+## 4. Known issues and limitations
+
+- Only exactly stereo second ports/buses are wired. Mono or larger aux buses
+  receive silence rather than a downmix.
+- Key PDC aligns to the rack node input, not to an individual insert after
+  earlier latency-producing units in the same rack.
+- Compatibility is proven with the in-tree CLAP/VST3 fixtures only. No
+  hardware listening, no broad plug-in certification, no physical latency
+  measurement.
+- SHM version 3 changes geometry; app and worker must be installed from the
+  same revision.
+- Key LED and host-side key gain/HPF/listen remain native-COMP-only; external
+  keys go to the plug-in unchanged.
+
+## 5. What remains: next priorities
+
+- P0: Independent review of the tested commit for bus sizes, latency and
+  worker isolation; CI checks; then merge and install from clean merged main.
+- P1: Johnny's hands-on pass with a real sidechain-capable CLAP/VST3 plug-in
+  (listening and audible ducking are not claimed here).
+- P2: Mono/multichannel aux handling and per-insert key delay inside a mixed
+  rack.
+
+## 6. Git state and deliverables
+
+- Branch `launch/280-sidechain-external-plugins`, starting SHA
+  `fd0a5fce53bd75f78cb8f89a6bd7ee3876a7bda6`; tested SHA recorded in the
+  numbered brief.
+- Committed and pushed state: recorded in the numbered brief at exit.
+- New file: `crates/daw-plugin-host/tests/sidechain_transport.rs`; new report:
+  this file.
+- Secrets: none added.
+
+## 7. Next-agent handoff
+
+Read the numbered brief `280-route-sidechains-to-external-plug-ins.md` first;
+it holds the tested SHA, PR, review, merge and install state. The shared
+`~/.cache/rusty-build/target` is used by other lanes, so verify that `daw-core`
+and the worker binary were rebuilt from the tested SHA before trusting a test
+result. Reproduce the key path with
+`cargo test -p daw-plugin-host --test sidechain_transport` and the app-path
+parity with `cargo test -p daw-ui keyed_external_insert`.

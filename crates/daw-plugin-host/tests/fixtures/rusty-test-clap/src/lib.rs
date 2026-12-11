@@ -23,6 +23,7 @@ use clap_sys::{
         clap_event_param_value, clap_input_events, clap_output_events,
     },
     ext::{
+        audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports},
         gui::{
             CLAP_EXT_GUI, CLAP_WINDOW_API_X11, clap_gui_resize_hints, clap_plugin_gui, clap_window,
         },
@@ -46,6 +47,7 @@ use std::ptr::null;
 
 pub const PLUGIN_ID: &str = "org.rusty.test.dc-param";
 pub const LATENCY_ID: &str = "org.rusty.test.dynamic-latency";
+pub const SIDECHAIN_ID: &str = "org.rusty.test.sidechain";
 pub const LEVEL: u32 = 7;
 pub const FOLLOWER: u32 = 8;
 pub const HIDDEN: u32 = 20;
@@ -72,6 +74,57 @@ static DESCRIPTOR: SyncPtr<clap_plugin_descriptor> = SyncPtr(clap_plugin_descrip
     description: c"Outputs its Level parameter as DC.".as_ptr(),
     features: FEATURES.0.as_ptr(),
 });
+
+static SIDECHAIN_FEATURES: SyncPtr<[*const c_char; 2]> =
+    SyncPtr([c"audio-effect".as_ptr(), null()]);
+
+static SIDECHAIN_DESCRIPTOR: SyncPtr<clap_plugin_descriptor> = SyncPtr(clap_plugin_descriptor {
+    id: c"org.rusty.test.sidechain".as_ptr(),
+    name: c"Rusty Sidechain".as_ptr(),
+    description: c"Outputs main input plus twice the second input.".as_ptr(),
+    features: SIDECHAIN_FEATURES.0.as_ptr(),
+    ..DESCRIPTOR.0
+});
+
+static AUDIO_PORTS_EXT: clap_plugin_audio_ports = clap_plugin_audio_ports {
+    count: Some(audio_port_count),
+    get: Some(audio_port_info),
+};
+
+unsafe extern "C" fn audio_port_count(_: *const clap_plugin, is_input: bool) -> u32 {
+    u32::from(is_input) * 2 + 1
+}
+
+unsafe extern "C" fn audio_port_info(
+    _: *const clap_plugin,
+    index: u32,
+    is_input: bool,
+    info: *mut clap_audio_port_info,
+) -> bool {
+    if index >= unsafe { audio_port_count(std::ptr::null(), is_input) } {
+        return false;
+    }
+    // SAFETY: the host supplies a writable, correctly sized info record.
+    let info = unsafe { &mut *info };
+    info.id = index;
+    info.flags = if index == 0 {
+        clap_sys::ext::audio_ports::CLAP_AUDIO_PORT_IS_MAIN
+    } else {
+        0
+    };
+    info.channel_count = 2;
+    info.port_type = clap_sys::ext::audio_ports::CLAP_PORT_STEREO.as_ptr();
+    info.in_place_pair = clap_sys::id::CLAP_INVALID_ID;
+    let name = if is_input {
+        if index == 0 { c"Main In" } else { c"Key In" }
+    } else {
+        c"Out"
+    };
+    for (slot, byte) in name.to_bytes_with_nul().iter().enumerate() {
+        info.name[slot] = *byte as c_char;
+    }
+    true
+}
 
 static LATENCY_FEATURES: SyncPtr<[*const c_char; 2]> = SyncPtr([c"audio-effect".as_ptr(), null()]);
 
@@ -189,6 +242,8 @@ struct Plugin {
     host: *const clap_host,
     flush_pending: bool,
     tail: u32,
+    /// True for the sidechain test class: output is main + 2 x key.
+    sidechain: bool,
 }
 
 unsafe fn this<'a>(plugin: *const clap_plugin) -> &'a mut Plugin {
@@ -305,6 +360,37 @@ unsafe extern "C" fn process(
     let process = unsafe { &*process };
     if let Some(delay) = &mut plugin.delay {
         unsafe { delay.process(process) };
+        return CLAP_PROCESS_CONTINUE;
+    }
+    if plugin.sidechain {
+        // Two separately tagged inputs: main and key. The output is a
+        // distinguishable sum so a test can prove which port carried which
+        // signal (and that feedback was rejected before it got here).
+        // SAFETY: the host supplies the announced input buffers and one output.
+        unsafe {
+            let inputs = std::slice::from_raw_parts(
+                process.audio_inputs,
+                process.audio_inputs_count as usize,
+            );
+            let output = &*process.audio_outputs;
+            for frame in 0..process.frames_count as usize {
+                for channel in 0..2 {
+                    let main = if inputs.is_empty() || inputs[0].data32.is_null() {
+                        0.0
+                    } else {
+                        *(*inputs[0].data32.add(channel)).add(frame)
+                    };
+                    let key = if inputs.len() < 2 || inputs[1].data32.is_null() {
+                        0.0
+                    } else {
+                        *(*inputs[1].data32.add(channel)).add(frame)
+                    };
+                    let value = main + 2.0 * key;
+                    *(*output.data32.add(channel)).add(frame) =
+                        if value.is_finite() { value } else { 0.0 };
+                }
+            }
+        }
         return CLAP_PROCESS_CONTINUE;
     }
     if plugin.transport_and_callbacks {
@@ -780,13 +866,15 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
         (&TAIL_EXT as *const clap_sys::ext::tail::clap_plugin_tail).cast()
     } else if id == CLAP_EXT_LATENCY && unsafe { (*plugin).desc } == &LATENCY_DESCRIPTOR.0 {
         &LATENCY_EXT as *const _ as *const c_void
+    } else if id == CLAP_EXT_AUDIO_PORTS && unsafe { (*plugin).desc } == &SIDECHAIN_DESCRIPTOR.0 {
+        &AUDIO_PORTS_EXT as *const _ as *const c_void
     } else {
         null()
     }
 }
 
 unsafe extern "C" fn factory_count(_: *const clap_plugin_factory) -> u32 {
-    2
+    3
 }
 
 unsafe extern "C" fn factory_descriptor(
@@ -796,6 +884,7 @@ unsafe extern "C" fn factory_descriptor(
     match index {
         0 => &DESCRIPTOR.0,
         1 => &LATENCY_DESCRIPTOR.0,
+        2 => &SIDECHAIN_DESCRIPTOR.0,
         _ => null(),
     }
 }
@@ -806,8 +895,9 @@ unsafe extern "C" fn factory_create(
     id: *const c_char,
 ) -> *const clap_plugin {
     // SAFETY: the host passes a NUL-terminated id.
-    let (descriptor, delay) = match unsafe { CStr::from_ptr(id) } {
-        id if id == ID => (&DESCRIPTOR.0, None),
+    let (descriptor, delay, sidechain) = match unsafe { CStr::from_ptr(id) } {
+        id if id == ID => (&DESCRIPTOR.0, None, false),
+        id if id.to_bytes() == SIDECHAIN_ID.as_bytes() => (&SIDECHAIN_DESCRIPTOR.0, None, true),
         id if id.to_bytes() == LATENCY_ID.as_bytes() => (
             &LATENCY_DESCRIPTOR.0,
             Some(DynamicDelay {
@@ -818,6 +908,7 @@ unsafe extern "C" fn factory_create(
                 requested: 0,
                 active: 0,
             }),
+            false,
         ),
         _ => return null(),
     };
@@ -843,6 +934,7 @@ unsafe extern "C" fn factory_create(
         host,
         flush_pending: false,
         tail: 0,
+        sidechain,
     }));
     // SAFETY: `plugin` was just allocated; `raw` is its first field's address.
     unsafe {

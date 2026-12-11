@@ -157,6 +157,7 @@ fn full_project() -> Project {
                 .unwrap(),
         ),
         last_touched: Some(42),
+        sidechain: None,
     });
     synth.device_chain = Some(daw_core::TrackDeviceChain {
         instrument: Some(7001),
@@ -246,6 +247,8 @@ fn full_project() -> Project {
         enabled: true,
         state: None,
         last_touched: Some(3),
+        // Brief 280: an external insert can persist its own key source.
+        sidechain: Some(daw_core::SidechainConfig::new(1)),
     });
     let mut decay = AutomationLane::new(AutomationTarget::PluginParam {
         insert_uid: 7101,
@@ -282,6 +285,7 @@ fn full_project() -> Project {
         enabled: false,
         state: None,
         last_touched: None,
+        sidechain: None,
     });
     keys.device_chain = Some(daw_core::TrackDeviceChain {
         instrument: None,

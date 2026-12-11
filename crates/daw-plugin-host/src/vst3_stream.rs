@@ -21,7 +21,8 @@ use vst3_host::plugin::{
 use crate::worker_link::{AudioLink, MainJob};
 use daw_engine::live_shm::*;
 use daw_engine::plugin_editor::{
-    EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, encode_notices,
+    EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, OPCODE_SIDECHAIN, STATUS_CONTROL,
+    STATUS_NOTICES, encode_notices,
 };
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -29,7 +30,10 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use vst3_host::{Vst3Host, audio::AudioBuffers};
+use vst3_host::{
+    Vst3Host,
+    audio::{AudioBuffers, BusDirection, MediaType},
+};
 
 const BLOCK: usize = 128;
 const BYTES: usize = BLOCK * 2 * 4;
@@ -252,6 +256,19 @@ fn run_stream(
         .map_err(|e| format!("Construct VST3 host: {e}"))?;
     let mut plugin = load_live_plugin(&mut host, plugin_path, class_id)?;
     restore_state(&mut plugin, state_path)?;
+    // Aux input buses usually start inactive. Activate bus 1 while the
+    // component is still inactive so the key reaches a real sidechain bus.
+    // Plug-ins without one keep working with the main input alone.
+    let sidechain_inputs = !instrument
+        && plugin.audio_bus_layout().is_ok_and(|layout| {
+            layout
+                .inputs
+                .get(1)
+                .is_some_and(|bus| bus.channel_count == 2)
+        })
+        && plugin
+            .set_bus_active(MediaType::Audio, BusDirection::Input, 1, true)
+            .is_ok();
     plugin
         .start_processing()
         .map_err(|e| format!("Start live VST3: {e}"))?;
@@ -291,7 +308,7 @@ fn run_stream(
                                 &mut restart,
                                 &mut link,
                                 params,
-                                (rate, instrument),
+                                (rate, instrument, sidechain_inputs),
                                 shm,
                             )
                         }));
@@ -382,16 +399,24 @@ fn audio_loop(
     restart: &mut RestartAudio<'_>,
     link: &mut AudioLink,
     mut params: Vst3Params,
-    format: (u32, bool),
+    format: (u32, bool, bool),
     mut shm: Option<ChildShm>,
 ) -> Result<(), String> {
-    let (rate, instrument) = format;
+    let (rate, instrument, sidechain_inputs) = format;
     let _ = daw_engine::realtime::request_realtime_for_tid(
         daw_engine::realtime::current_kernel_tid(),
         daw_engine::realtime::DEFAULT_RT_PRIORITY,
     );
-    let mut buffers = AudioBuffers::new(if instrument { 0 } else { 2 }, 2, BLOCK, f64::from(rate));
+    let inputs = if instrument {
+        0
+    } else if sidechain_inputs {
+        4
+    } else {
+        2
+    };
+    let mut buffers = AudioBuffers::new(inputs, 2, BLOCK, f64::from(rate));
     let mut audio = [0u8; BYTES];
+    let mut key_audio = [0u8; BYTES];
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
     let mut held = [[0_u8; 128]; 16];
     let mut sustained = [false; 16];
@@ -428,6 +453,10 @@ fn audio_loop(
                         audio[i * 8..i * 8 + 4].copy_from_slice(&frame.left.to_le_bytes());
                         audio[i * 8 + 4..i * 8 + 8].copy_from_slice(&frame.right.to_le_bytes());
                     }
+                    for (i, frame) in job.input_sidechain_frames().iter().enumerate() {
+                        key_audio[i * 8..i * 8 + 4].copy_from_slice(&frame.left.to_le_bytes());
+                        key_audio[i * 8 + 4..i * 8 + 8].copy_from_slice(&frame.right.to_le_bytes());
+                    }
                     notes = job.midi_packet();
                     let packet = job.param_packet();
                     params.events.clear();
@@ -459,6 +488,11 @@ fn audio_loop(
             let transport = if opcode[0] & OPCODE_CONTROL == 0 {
                 let transport = PluginTransport::read_from(&mut input)?;
                 if !read_block(&mut input, &mut audio, "audio")? {
+                    break;
+                }
+                if opcode[0] & OPCODE_SIDECHAIN != 0
+                    && !read_block(&mut input, &mut key_audio, "sidechain")?
+                {
                     break;
                 }
                 if instrument {
@@ -518,10 +552,17 @@ fn audio_loop(
                 }
             } else {
                 for (channel, samples) in buffers.inputs.iter_mut().enumerate() {
+                    // Flat channel order is active buses in VST3 bus order:
+                    // main L/R first, then the activated aux/sidechain L/R.
+                    let (source, index) = if channel < 2 {
+                        (&audio, channel)
+                    } else {
+                        (&key_audio, channel - 2)
+                    };
                     for (i, dest) in samples.iter_mut().enumerate().take(BLOCK) {
-                        let start = (i * 2 + channel) * 4;
+                        let start = (i * 2 + index) * 4;
                         let sample = f32::from_le_bytes(
-                            audio[start..start + 4].try_into().expect("float sample"),
+                            source[start..start + 4].try_into().expect("float sample"),
                         );
                         *dest = if sample.is_finite() { sample } else { 0.0 };
                     }

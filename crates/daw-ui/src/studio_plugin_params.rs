@@ -532,8 +532,9 @@ mod plugin_param_tests {
             enabled: true,
             state: None,
             last_touched: None,
+            sidechain: None,
         }
-    }
+}
 
     /// Run `frames` frames of a one-node graph around `effect`.
     fn render(effect: LivePluginEffect, frames: usize, mut at: impl FnMut(usize, &mut daw_engine::AudioGraph)) -> Vec<f32> {
@@ -785,7 +786,8 @@ mod real_plugin_param_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        };
+                    sidechain: None,
+};
         let (effect, control, runtime) =
             prepare_offline_plugin(&insert, 48_000, instrument).unwrap();
         let (count, target) = control

@@ -1693,6 +1693,32 @@ fn saturated_live_plugin_midi_bridge_is_allocation_free() {
 }
 
 #[test]
+fn live_plugin_sidechain_input_is_allocation_free() {
+    use daw_engine::live_plugin::{LIVE_BLOCK, live_plugin_pair};
+
+    let (mut bridge, _worker) = live_plugin_pair();
+    // A keyed insert writes a second, fixed-size stereo buffer per sample;
+    // the ring still carries one Copy block per 128 frames.
+    bridge.set_sidechain_slot(daw_engine::effects::BUILTIN_KEY_SLOTS);
+    assert_no_alloc(|| {
+        for _ in 0..128 {
+            for _ in 0..LIVE_BLOCK {
+                bridge.process_with_key(
+                    StereoFrame {
+                        left: 0.25,
+                        right: 0.25,
+                    },
+                    StereoFrame {
+                        left: 0.5,
+                        right: 0.5,
+                    },
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn saturated_live_plugin_parameter_events_are_allocation_free() {
     use daw_engine::live_plugin::{LIVE_BLOCK, live_plugin_pair};
 

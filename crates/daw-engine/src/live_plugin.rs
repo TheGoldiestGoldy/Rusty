@@ -379,6 +379,11 @@ pub struct LiveAudioBlock {
     pub transport: PluginTransport,
     pub timing: Option<PluginTiming>,
     pub frames: [StereoFrame; LIVE_BLOCK],
+    /// Separate second input: the key signal, never summed into `frames`.
+    pub sidechain: [StereoFrame; LIVE_BLOCK],
+    /// Tags the sidechain region as meaningful for this block. The region
+    /// always exists in the wire layout; the flag is the primary/key tag.
+    pub has_sidechain: bool,
     pub midi_count: u8,
     pub midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
     /// Sample-stamped parameter changes for this block, in offset order.
@@ -393,6 +398,8 @@ impl LiveAudioBlock {
             transport: PluginTransport::default(),
             timing: None,
             frames: [StereoFrame::ZERO; LIVE_BLOCK],
+            sidechain: [StereoFrame::ZERO; LIVE_BLOCK],
+            has_sidechain: false,
             midi_count: 0,
             midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
             param_count: 0,
@@ -882,6 +889,11 @@ pub struct LivePluginEffect {
     to_worker: Producer<LiveAudioBlock>,
     from_worker: Consumer<LiveAudioBlock>,
     pending_input: [StereoFrame; LIVE_BLOCK],
+    /// Key samples for the plug-in's second input port / aux bus. Fixed array
+    /// so the audio callback stays allocation-free.
+    pending_sidechain: [StereoFrame; LIVE_BLOCK],
+    /// Key slot in `KeyInputs`; `usize::MAX` when this insert is unkeyed.
+    sidechain_slot: usize,
     pending_midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
     pending_midi_count: u8,
     param_input: Consumer<LiveParamChange>,
@@ -1015,6 +1027,33 @@ impl LivePluginEffect {
 
     pub fn key(&self) -> u64 {
         self.key
+    }
+
+    /// Bind this insert to a key route slot. Called on the control thread
+    /// while compiling the graph; the audio thread only reads it.
+    pub fn set_sidechain_slot(&mut self, slot: usize) {
+        self.sidechain_slot = slot;
+    }
+
+    /// Whether a graph key route feeds this insert's second input.
+    #[inline]
+    pub fn has_sidechain(&self) -> bool {
+        self.sidechain_slot != usize::MAX
+    }
+
+    #[inline]
+    pub fn sidechain_slot(&self) -> usize {
+        self.sidechain_slot
+    }
+
+    /// One sample with a separate key input. The key never enters the
+    /// primary input buffer; both travel in the same 128-frame IPC block.
+    #[inline]
+    pub fn process_with_key(&mut self, input: StereoFrame, key: StereoFrame) -> StereoFrame {
+        if self.has_sidechain() {
+            self.pending_sidechain[self.position as usize % LIVE_BLOCK] = key;
+        }
+        self.process(input)
     }
 
     /// Stamp the stable running-worker identity used for live-swap adoption.
@@ -1351,6 +1390,8 @@ impl LivePluginEffect {
                 transport: self.transport,
                 timing: None,
                 frames: self.pending_input,
+                sidechain: self.pending_sidechain,
+                has_sidechain: self.has_sidechain(),
                 midi_count: self.pending_midi_count,
                 midi: self.pending_midi,
                 param_count: self.pending_param_count,
@@ -1423,6 +1464,7 @@ impl LivePluginEffect {
             .sequence_base
             .saturating_add(self.position / LIVE_BLOCK as u64 + LIVE_QUEUE_BLOCKS as u64 + 2);
         self.pending_input.fill(StereoFrame::ZERO);
+        self.pending_sidechain.fill(StereoFrame::ZERO);
         self.pending_midi_count = 0;
         // A seek chases automation afresh; old segments end here.
         for ramp in &mut self.ramps {
@@ -1508,6 +1550,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         to_worker: input_tx,
         from_worker: output_rx,
         pending_input: [StereoFrame::ZERO; LIVE_BLOCK],
+        pending_sidechain: [StereoFrame::ZERO; LIVE_BLOCK],
+        sidechain_slot: usize::MAX,
         pending_midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
         pending_midi_count: 0,
         param_input: param_rx,

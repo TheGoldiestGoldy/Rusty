@@ -244,6 +244,19 @@ impl Studio {
             runtime.track == track_id && runtime.slot == index && runtime.failure.get().is_some()
         });
         let can_run = self.plugin_manager.blocked_reason(&saved.bundle).is_none();
+        let key_slot = plugin_key_slot(
+            self.project
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .expect("plugin card has a track"),
+            index,
+        );
+        let key_choices: Vec<KeyChoice> = key_slot.map_or_else(Vec::new, |slot| {
+            sidechain_choices(&self.project, track_id, slot)
+        });
+        let mut sidechain = saved.sidechain.clone();
+        let mut key_changed = false;
         let mut action = None;
         eg_panel_frame().show(ui, |ui| {
             ui.set_max_width(420.0);
@@ -315,8 +328,28 @@ impl Studio {
                 });
             });
             self.plugin_editor_row(ui, track_id, index, saved.enabled);
+            if !midi && key_slot.is_some() {
+                key_changed |= Studio::draw_plugin_key_row(
+                    ui,
+                    &key_choices,
+                    track_id,
+                    index,
+                    &mut sidechain,
+                );
+            }
             self.plugin_param_section(ui, track_id, index, saved.enabled);
         });
+        if key_changed {
+            if let Some(insert) = self
+                .project
+                .track_mut(track_id)
+                .and_then(|t| t.live_inserts.get_mut(index))
+            {
+                insert.sidechain = sidechain;
+            }
+            self.dirty = true;
+            self.restart_for_edit();
+        }
         match action {
             Some("editor") => self.toggle_plugin_editor(track_id, index),
             Some("reload") => self.reload_plugin_bundle(&saved.bundle),
@@ -366,7 +399,8 @@ mod channel_tests {
                 enabled: true,
                 state: None,
                 last_touched: None,
-            });
+                            sidechain: None,
+});
         }
         track
     }

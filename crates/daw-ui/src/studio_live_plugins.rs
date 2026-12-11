@@ -87,7 +87,7 @@ use daw_engine::live_plugin::{
 };
 use daw_engine::plugin_editor::{
     EditorFailure, EditorState, MAX_TITLE_BYTES, OPCODE_COMMAND, OPCODE_CONTROL,
-    STATUS_AUDIO_SUBSTITUTED, STATUS_CONTROL,
+    OPCODE_SIDECHAIN, STATUS_AUDIO_SUBSTITUTED, STATUS_CONTROL,
     STATUS_NOTICES, notice, read_notices,
 };
 use daw_engine::plugin_params::{
@@ -595,8 +595,10 @@ fn prepare_live_plugin_with_transport(
                 return;
             }
             const AUDIO_BYTES: usize = LIVE_BLOCK * 2 * 4;
+            // An optional second audio block carries the key. Its presence is
+            // tagged by OPCODE_SIDECHAIN, so unkeyed packets keep the old shape.
             let mut encoded = [0_u8; 1
-                + AUDIO_BYTES
+                + AUDIO_BYTES * 2
                 + LIVE_MIDI_PACKET_BYTES
                 + LIVE_PARAM_PACKET_BYTES
                 + 3
@@ -818,13 +820,22 @@ fn prepare_live_plugin_with_transport(
                 encoded[0] = u8::from(want_state)
                     | if block.param_count > 0 { OPCODE_PARAMS } else { 0 }
                     | if refresh { OPCODE_REFRESH } else { 0 }
+                    | if block.has_sidechain { OPCODE_SIDECHAIN } else { 0 }
                     | if command.is_some() { OPCODE_COMMAND } else { 0 };
                 for (i, frame) in block.frames.iter().enumerate() {
                     let at = 1 + i * 8;
                     encoded[at..at + 4].copy_from_slice(&frame.left.to_le_bytes());
                     encoded[at + 4..at + 8].copy_from_slice(&frame.right.to_le_bytes());
                 }
-                let mut send_size = 1 + AUDIO_BYTES;
+                if block.has_sidechain {
+                    for (i, frame) in block.sidechain.iter().enumerate() {
+                        let at = 1 + AUDIO_BYTES + i * 8;
+                        encoded[at..at + 4].copy_from_slice(&frame.left.to_le_bytes());
+                        encoded[at + 4..at + 8].copy_from_slice(&frame.right.to_le_bytes());
+                    }
+                }
+                let mut send_size = 1 + AUDIO_BYTES
+                    + if block.has_sidechain { AUDIO_BYTES } else { 0 };
                 if instrument {
                     let notes_at = send_size;
                     encoded[notes_at] = block.midi_count;
@@ -1091,7 +1102,8 @@ mod live_clap_tests {
             let config = ClapLiveInsert {
                 uid: u64::from(id), bundle: path.clone(), class_id: class.clone(),
                 enabled: true, state: None, last_touched: None,
-            };
+                            sidechain: None,
+};
             let (mut effect, _, runtime) = prepare_live_plugin_with_transport(&config, 48000, false, false, force_pipe).unwrap();
             effect.set_bridge_delay_blocks(delay);
             let mut spec = NodeSpec::audio(id, Source::Tone { frequency_hz: 440.0, phase: 0.0 });
@@ -1151,7 +1163,8 @@ mod live_clap_tests {
             enabled: true,
             state: None,
             last_touched: None,
-        };
+                    sidechain: None,
+};
         assert!(prepare_live_clap(&config, 44_100).is_err());
     }
 
@@ -1168,7 +1181,8 @@ mod live_clap_tests {
                     .unwrap(),
             ),
             last_touched: None,
-        };
+                    sidechain: None,
+};
         let mismatch = decode_state_for_insert(&insert, FORMAT_CLAP).unwrap_err();
         assert_eq!(mismatch, "Saved state belongs to a different plug-in");
         assert!(!mismatch.contains("foreign.class"));
@@ -1204,7 +1218,8 @@ mod live_clap_tests {
                 enabled: true,
                 state: None,
                 last_touched: None,
-            },
+                            sidechain: None,
+},
             false,
         );
     }
@@ -1225,7 +1240,8 @@ mod live_clap_tests {
                 enabled: true,
                 state: None,
                 last_touched: None,
-            },
+                            sidechain: None,
+},
             true,
         );
     }
@@ -1246,7 +1262,8 @@ mod live_clap_tests {
                 enabled: true,
                 state: None,
                 last_touched: None,
-            },
+                            sidechain: None,
+},
             true,
         );
     }
@@ -1262,7 +1279,8 @@ pub(crate) fn probe_live_clap(path: &Path, class_id: &str, rate: u32) -> Result<
         enabled: true,
         state: None,
         last_touched: None,
-    };
+            sidechain: None,
+};
     let (effect, control, runtime) = prepare_live_clap(&binding, rate)?;
     let missed = effect.missed_counter();
     let reported_latency = control.latency_samples() as usize;
@@ -1313,7 +1331,8 @@ pub(crate) fn probe_live_clap_instrument(path: &Path, class_id: &str, rate: u32)
         enabled: true,
         state: None,
         last_touched: None,
-    };
+            sidechain: None,
+};
     let (instrument, control, runtime) = prepare_live_instrument(&binding, rate)?;
     let misses = instrument.missed_counter();
     let reported_latency = control.latency_samples() as usize;

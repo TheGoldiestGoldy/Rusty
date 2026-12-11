@@ -19,8 +19,13 @@ use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect, PluginTransport};
 use crate::params::{AutomatedGain, AutomatedLinear, EffectParams};
 
-/// Most built-in inserts a rack holds; also the number of key slots.
-pub const KEY_SLOTS: usize = 8;
+/// Built-in inserts a rack holds. Their effect-list positions are key slots
+/// 0..8; external plug-in inserts use slots 8..16 (see [`PLUGIN_KEY_SLOTS`]).
+pub const BUILTIN_KEY_SLOTS: usize = 8;
+/// External inserts that can be keyed independently in one rack.
+pub const PLUGIN_KEY_SLOTS: usize = 8;
+/// Total key slots carried per graph node: one bit per slot in `KeyInputs`.
+pub const KEY_SLOTS: usize = BUILTIN_KEY_SLOTS + PLUGIN_KEY_SLOTS;
 
 /// Parameters with a graph-local automation path. Used by the lane picker
 /// and schedule compiler so unsupported parameters stay inert on load.
@@ -49,13 +54,13 @@ fn glide_frames(seconds: f32, rate: u32) -> u32 {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct KeyInputs {
     pub frames: [StereoFrame; KEY_SLOTS],
-    pub connected: u8,
+    pub connected: u16,
 }
 
 impl KeyInputs {
     #[inline]
     pub fn is_connected(&self, slot: usize) -> bool {
-        slot < KEY_SLOTS && self.connected & (1 << slot) != 0
+        slot < KEY_SLOTS && self.connected & (1u16 << slot) != 0
     }
 }
 
@@ -122,7 +127,7 @@ impl EffectRack {
     ) -> Self {
         let units = specs
             .iter()
-            .take(KEY_SLOTS)
+            .take(BUILTIN_KEY_SLOTS)
             .enumerate()
             .filter(|(_, spec)| spec.enabled)
             .map(|(slot, spec)| {
@@ -315,6 +320,9 @@ impl EffectRack {
                 unit.advance_curves();
                 match &mut unit.unit {
                     EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
+                    EffectUnit::Live(plugin) if plugin.has_sidechain() => {
+                        plugin.process_with_key(frame, keys.frames[plugin.sidechain_slot()])
+                    }
                     other => other.process(frame, position),
                 }
             })
@@ -604,6 +612,9 @@ impl EffectRack {
             if key == 0 {
                 continue;
             }
+            // The adopted worker is reused, but its key route belongs to this
+            // rack's insert position, which may have moved during the edit.
+            let sidechain_slot = effect.sidechain_slot();
             let Some(source) =
                 other
                     .units
@@ -618,6 +629,7 @@ impl EffectRack {
                 continue;
             };
             std::mem::swap(effect, source);
+            effect.set_sidechain_slot(sidechain_slot);
             matched += 1;
         }
         matched
