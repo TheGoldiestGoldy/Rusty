@@ -41,3 +41,10 @@ Re-run gates: fmt, clippy -D warnings, workspace tests (1280 passed, 39 ignored)
 
 ## Second review follow-up (head b653332 reviewed: no blockers)
 Fixed the reviewer's medium finding: every save of a template-born project that still references its instance folder now collects media (`wants_media_copy`), so a later plain Save can no longer write `.instances` paths into the `.rusty`. In-memory paths are deliberately not repointed (playback and undo keep working). New test `a_template_project_stays_self_contained_through_repeated_saves` performs two real saves and fails when the fix is removed. Re-run gates: fmt, clippy, workspace 1281 passed/0 failed/39 ignored, rt_no_alloc 57, scripts, licence, diff check. Still open: `.instances` folders are never swept; stale-lock offer repeats until recovered; this commit is not re-reviewed.
+
+## Coordinator review round (REQUEST-CHANGES on b653332) — fixes
+Merged origin/main 7f292b0 (library/menus redesign); template, recovery and history entries kept in the lowercase redesigned menu and windows use `eg_window`.
+- Blocking 1: Settings no longer scans templates per frame (once per opening; `template_scans` counter test over 30 frames).
+- Blocking 2: instance copies removed when the project is replaced and on clean exit (when unsaved, or when the saved file loads and never names the folder); start-up sweep of dead-pid instances with exact-name/real-dir/no-link rules. Deviation from the request: removal happens on replace/exit, not immediately after the save, because the open project still points at the copies and the saved file is already independent (test reads the saved file).
+- Small: rotation protects the file just written and orders by max(name stamp, mtime) (skew test); Discard action added; non-ASCII template error; known limits documented in `docs/PROJECT_RECOVERY_AND_TEMPLATES.md`.
+Tests: 21 backup tests; three mutations (no protection, per-frame scan, sweep ignoring liveness) each failed tests, then reverted.

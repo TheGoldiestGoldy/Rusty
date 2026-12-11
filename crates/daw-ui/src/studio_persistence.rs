@@ -191,28 +191,46 @@ fn newest_valid_autosave(entries: &[AutosaveEntry]) -> Option<&AutosaveEntry> {
     entries.iter().find(|entry| entry.preview.is_some())
 }
 
+/// When an autosave counts as written for ordering: the later of its file
+/// name stamp and its modification time, so a clock that ran ahead cannot make
+/// a fresh file look old (or an old file look fresh).
+fn autosave_order_key(entry: &AutosaveEntry) -> u64 {
+    let modified = std::fs::metadata(&entry.path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |age| age.as_secs());
+    entry.written.max(modified)
+}
+
 /// Delete old autosaves, oldest first, but only files that still load as a
 /// project: our own completed writes. A damaged or foreign file is evidence
 /// and is kept; it never hides a valid candidate from Recover.
-fn rotate_autosaves(dir: &Path, keep: usize) {
-    let candidates = list_autosave_files(dir);
+/// `protect` (the file just written) is never deleted and takes the first of
+/// the `keep` places.
+fn rotate_autosaves_protecting(dir: &Path, keep: usize, protect: Option<&Path>) {
+    let mut candidates = list_autosave_files(dir);
+    candidates.sort_by_key(|entry| std::cmp::Reverse(autosave_order_key(entry)));
     let mut kept = 0usize;
+    if let Some(protect) = protect
+        && candidates.iter().any(|entry| entry.path == protect)
+    {
+        kept += 1;
+    }
     for entry in candidates {
-        let valid = read_autosave_preview(&entry.path).is_some();
-        if valid {
-            kept += 1;
-            if kept <= keep {
-                continue;
-            }
+        if protect == Some(entry.path.as_path()) {
+            continue;
         }
-        if valid {
+        if read_autosave_preview(&entry.path).is_none() {
+            continue;
+        }
+        kept += 1;
+        if kept > keep {
             let _ = std::fs::remove_file(&entry.path);
         }
     }
 }
 
-/// Write a fresh timestamped autosave into `dir` and rotate. Runs on the
-/// autosave thread.
 fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut path = dir.join(format!("autosave-{now}.rusty"));
@@ -222,7 +240,7 @@ fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<Pat
         path = dir.join(format!("autosave-{bump}.rusty"));
     }
     atomic_save_project(&path, bytes)?;
-    rotate_autosaves(dir, keep);
+    rotate_autosaves_protecting(dir, keep, Some(&path));
     Ok(path)
 }
 
@@ -310,6 +328,58 @@ fn free_name_in(dir: &Path, file_name: &str) -> String {
         bump += 1;
     }
     candidate
+}
+
+/// True when the project file at `saved` loads and its text never names `dir`.
+fn saved_file_is_independent_of(saved: &Path, dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(saved) else { return false };
+    if daw_core::load_project_bytes(&bytes).is_err() {
+        return false;
+    }
+    let needle = dir.to_string_lossy();
+    !String::from_utf8_lossy(&bytes).contains(needle.as_ref())
+}
+
+/// `<slug>-<pid>-<nanoseconds>` with a plain slug: the only names a window
+/// creates under `.instances`. Returns the owning pid.
+fn instance_owner_pid(name: &str) -> Option<u32> {
+    let (rest, nanos) = name.rsplit_once('-')?;
+    let (slug, pid) = rest.rsplit_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let plain = !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !plain || !digits(pid) || !digits(nanos) {
+        return None;
+    }
+    pid.parse().ok().filter(|pid| *pid > 0)
+}
+
+/// Remove template instance folders left by windows that are gone (a crash, a
+/// kill, quitting without a clean exit). Only real directories with the exact
+/// instance name whose owning process no longer exists are touched; links, other
+/// names and a running window's folder are left alone. Returns the count.
+fn sweep_stale_template_instances(templates_root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(templates_root.join(".instances")) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(instance_owner_pid) else {
+            continue;
+        };
+        // DirEntry::file_type does not follow links.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || Path::new(&format!("/proc/{pid}")).exists()
+        {
+            continue;
+        }
+        if std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Which template dialog is open.
@@ -553,6 +623,7 @@ impl Studio {
     }
 
     fn refresh_templates(&mut self) {
+        self.template_scans += 1;
         self.templates = self
             .templates_root
             .as_deref()
@@ -589,7 +660,11 @@ impl Studio {
             .ok_or("Templates need the user data folder")?;
         let slug = template_slug(name);
         if slug.is_empty() {
-            return Err("Give the template a name with at least one letter or digit.".into());
+            return Err(if name.chars().any(char::is_alphanumeric) {
+                "Template names use the letters A-Z, digits, - and _ for now; other alphabets are not supported yet. Add at least one of those characters.".into()
+            } else {
+                "Give the template a name with at least one letter or digit.".into()
+            });
         }
         let dir = root.join(&slug);
         if dir.exists() {
@@ -729,14 +804,19 @@ impl Studio {
         Ok(())
     }
 
-    /// Forget the media copies made for an instantiated template. They are
-    /// deleted only while the project has never been saved: once a file on
-    /// disk exists (and in-memory references may outlive a collected save) the
-    /// folder is left in place rather than risk the project's audio.
+    /// Delete the media copies made for an instantiated template once nothing
+    /// can need them: the project was never saved, or its saved file exists
+    /// and does not mention the folder (every save of such a project collects
+    /// its media, so a healthy saved file never does). When that cannot be
+    /// shown the folder is kept and a later start-up sweep removes it after
+    /// this process is gone.
     fn discard_template_instance(&mut self) {
-        if let Some(dir) = self.template_instance.take()
-            && self.project_path.is_none()
-        {
+        let Some(dir) = self.template_instance.take() else { return };
+        let safe = match &self.project_path {
+            None => true,
+            Some(saved) => saved_file_is_independent_of(saved, &dir),
+        };
+        if safe {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -1247,6 +1327,13 @@ impl Studio {
                             {
                                 action = Some((index, "read_only"));
                             }
+                            if !session.live
+                                && ui.button("discard")
+                                    .help("DISCARD", "forget this closed session so it is not offered again. its autosaves stay on disk and file > recover still lists them.")
+                                    .clicked()
+                            {
+                                action = Some((index, "discard"));
+                            }
                             if ui.button("dismiss").clicked() {
                                 action = Some((index, "dismiss"));
                             }
@@ -1262,6 +1349,7 @@ impl Studio {
                 "recover" => self.recover_session(&session),
                 "save_as" => self.recover_session_and_save_as(&session),
                 "read_only" => self.open_session_read_only(&session),
+                "discard" => self.release_stale_lock(&session),
                 // Dismissing hides the offer for this run and never touches
                 // the autosave or the lock, so the work stays recoverable.
                 _ => {}

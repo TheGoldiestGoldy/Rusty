@@ -114,6 +114,9 @@ struct AppSettings {
     /// Template folder name used for a fresh launch; empty = the built-in
     /// starter project. Additive preference file: no project schema change.
     default_template: String,
+    /// The template list was scanned since Settings last opened. Never a
+    /// per-frame scan: the folder is read once per opening.
+    templates_loaded: bool,
     /// Plug-in folders the user added, scanned after the standard ones.
     plugin_folders: Vec<PathBuf>,
     /// Window edge the Library panel is pinned to.
@@ -142,6 +145,7 @@ impl Default for AppSettings {
             media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
             autosave_keep: AUTOSAVE_KEEP_DEFAULT,
             default_template: String::new(),
+            templates_loaded: false,
             plugin_folders: Vec::new(),
             library_side: LibrarySide::default(),
             automation_record_mode: AutomationRecordMode::default(),
@@ -443,6 +447,8 @@ impl Studio {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings.open {
+            // The next time the window opens it rescans the template folder once.
+            self.settings.templates_loaded = false;
             return;
         }
         let mut open = true;
@@ -867,7 +873,10 @@ impl Studio {
         ui.add_space(8.0);
         eg_group_row(ui, "default template", None);
         ui.add_space(4.0);
-        self.refresh_templates();
+        if !self.settings.templates_loaded {
+            self.refresh_templates();
+            self.settings.templates_loaded = true;
+        }
         let choices: Vec<(String, String)> = std::iter::once((String::new(), "starter".to_string()))
             .chain(self.templates.iter().map(|t| (t.slug.clone(), t.name.clone())))
             .collect();

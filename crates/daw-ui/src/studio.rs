@@ -210,6 +210,8 @@ pub struct Studio {
     templates_root: Option<PathBuf>,
     /// Known templates, refreshed when a dialog or Settings needs them.
     templates: Vec<TemplateEntry>,
+    /// How many times the template folder was scanned (tests assert it).
+    template_scans: usize,
     /// Stale session locks found at startup, with their best autosave.
     pending_sessions: Vec<StaleSession>,
     show_sessions: bool,
@@ -852,6 +854,7 @@ impl Studio {
             state_root: default_state_root(),
             templates_root: default_templates_root(),
             templates: Vec::new(),
+            template_scans: 0,
             pending_sessions: Vec::new(),
             show_sessions: false,
             current_lock_dir: None,

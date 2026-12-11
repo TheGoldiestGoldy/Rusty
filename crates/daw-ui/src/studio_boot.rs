@@ -882,6 +882,9 @@ impl Boot {
         // Crash recovery: look for sessions that did not close cleanly before
         // this window publishes its own lock, then honour the default template.
         studio.refresh_sessions();
+        if let Some(root) = studio.templates_root.clone() {
+            sweep_stale_template_instances(&root);
+        }
         studio.open_default_template_if_set();
         studio.write_own_lock();
         studio
@@ -1192,7 +1195,9 @@ impl eframe::App for RustyApp {
         if let AppPhase::Running(studio) = &mut self.phase {
             studio.midi_close_outputs();
             studio.wait_for_save();
-            // A clean exit releases this window's lock; a crash leaves it.
+            // A clean exit releases this window's lock and its template media
+            // copies; a crash leaves both for the next start to sweep.
+            studio.discard_template_instance();
             studio.release_own_lock();
         }
         if let Some(size) = self.last_size {
