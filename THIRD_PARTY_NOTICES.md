@@ -28,6 +28,10 @@ python3 scripts/generate-third-party-notices.py
 
 The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.md`.
 
+## Time stretch and pitch shift: Signalsmith Stretch (MIT)
+
+`crates/daw-stretch` vendors the header-only **Signalsmith Stretch** by Geraint Luff / Signalsmith Audio Ltd (https://github.com/Signalsmith-Audio/signalsmith-stretch, commit `88061fd`) and its **Signalsmith Linear** FFT headers (https://github.com/Signalsmith-Audio/linear, commit `7bb1c8f`), both MIT. The headers are unmodified; the licence texts travel with them in `crates/daw-stretch/vendor/`, and the commit and SHA-256 record is `crates/daw-stretch/vendor/VENDORED.md`. The crate is not yet linked into a shipped binary (brief 240 slice 1); it will use the system C++ runtime (libstdc++) when it is.
+
 ## Built-in instruments: mda plug-ins (MIT)
 
 Four built-in instruments are Rust ports of the mda plug-ins by **Paul Kellett**, from the JUCE edition maintained by **Matthijs Hollemans** (https://github.com/hollance/mda-plugins-juce, commit `5527024`, February 2026). Many thanks to both for releasing them under the MIT licence.
