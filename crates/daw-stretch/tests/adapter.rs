@@ -216,15 +216,15 @@ fn measured_hz(samples: &[f32], rate: u32, skip: usize) -> f64 {
 }
 
 /// Pitch accuracy record for the owner decision (brief 240 qualification).
-/// The bar is 5 cents; the qualification measured up to 6.9 cents at -12 st
-/// (48 and 96 kHz). This test does NOT claim the bar is met: it pins the known
-/// state so a regression fails and an improvement is noticed. Tighten
-/// `KNOWN_WORST_CENTS` (and, if the owner decides, assert the bar) when the
-/// decision is made.
+/// The bar is 5 cents. The qualification harness measured up to 6.9 cents at
+/// -12 st; this zero-crossing estimator measures +6.56 cents at -12 st (48 and
+/// 96 kHz) and +5.46 cents at -7 st (44.1 kHz). This test does NOT claim the
+/// bar is met: it pins the known state so a regression fails. Tighten
+/// `KNOWN_WORST_CENTS` (or assert the bar) when the owner decides.
 #[test]
 fn pitch_accuracy_is_recorded_against_the_five_cent_bar() {
     const BAR_CENTS: f64 = 5.0;
-    const KNOWN_WORST_CENTS: f64 = 8.0;
+    const KNOWN_WORST_CENTS: f64 = 7.0;
     let mut worst = 0.0f64;
     let mut over_bar = Vec::new();
     for rate in [44_100u32, 48_000, 96_000] {

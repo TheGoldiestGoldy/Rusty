@@ -226,8 +226,12 @@ impl GridStretcher {
             .iter()
             .all(|c| c.iter().all(|v| v.is_finite()));
         if !finite {
-            // The algorithm state is poisoned: restart it silently rather than
-            // let NaN reach the mix. The caller sees `resets()` increase.
+            // The algorithm state is poisoned: restart it cold. This is not a
+            // seamless restart: the pre-roll is not re-read (that needs the
+            // source off the audio thread), so output has a short transient
+            // for about one latency window. `resets()` counts it so the caller
+            // can schedule a proper off-callback `start` at the current
+            // `source_position()`.
             self.stretcher.reset();
             self.stretcher.set_transpose_semitones(self.semitones);
             for channel in &mut self.quantum_out {
