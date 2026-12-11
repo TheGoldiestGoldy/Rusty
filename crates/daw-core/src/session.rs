@@ -225,6 +225,33 @@ mod tests {
     }
 
     #[test]
+    fn session_slot_comp_references_repair_on_load() {
+        let mut project = with_take(2, None);
+        project.session = Some(Session {
+            scenes: vec![1],
+            ..Session::default()
+        });
+        project.tracks[0].session_slots.insert(
+            1,
+            Clip {
+                id: 9100,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ),
+                kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
+                scale_override: None,
+                take_id: Some(4242),
+                groove: None,
+                color: None,
+            },
+        );
+        assert!(project.prepare_session().is_ok());
+        let repaired = &project.tracks[0].session_slots[&1];
+        assert_eq!(repaired.take_id, None);
+        assert_eq!(repaired.id, 9100);
+        assert!(matches!(repaired.kind, ClipKind::Audio(_)));
+    }
+
+    #[test]
     fn take_lanes_are_bounded_per_track() {
         let mut at_limit = with_take(MAX_TAKE_LANES_PER_TRACK, None);
         assert!(at_limit.prepare_session().is_ok());

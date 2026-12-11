@@ -7,6 +7,14 @@
 - The master strip shows live momentary, short-term and integrated EBU R128 loudness plus 4x true peak and a latched clip. Integrated loudness resets on Play from stop. The realtime analysers are preallocated and allocation-free.
 - Track colour (five Ember/Grid palette entries) is saved per track and used by clips, the mixer strip, the Arrangement lane and the Session column. Exclusive/additive solo and solo-safe returns keep their existing rules, now covered for nested groups.
 
+## 11 December 2026: Device presets and A/B compare (brief 320)
+
+- Every native effect, native instrument, MIDI effect and plug-in card has a preset LCD with previous/next, SAVE, SAVE AS and a favourite star. The Library gains a Presets category and `~/.local/share/rusty/presets/` user folder.
+- `.rustypreset` documents carry a versioned device kind, name, author, tags and stable parameters. Native instruments store their full payload; plug-ins store the normalized parameter snapshot plus validated worker state. Writes are atomic, factory files are immutable, and broken or wrong-type files are skipped without touching a device.
+- A|B and A→B compare complete device settings live. Native effects, native synths, MIDI effects and plug-ins switch through the existing live parameter/automation path without recompiling; SoundFont and multi-sampler payload changes still rebuild. Only the active side is saved.
+- Project schema 11 adds the optional `Project.ab_sides` list. Schema 10 belongs to brief 210 take lanes. Older projects load every device on side A and write no entry until A/B is used.
+
+
 ## 11 December 2026: Project media collection and relink (brief 220)
 
 - Save As now uses a `<Name>/<Name>.rusty` project folder with a `media/` directory and offers “Copy media into project”. Collect All and Save copies external audio, frozen renders and sampler/drum-rack/SFZ files, deduplicates identical content by full xxh3-128, verifies every byte and keeps the original files untouched.

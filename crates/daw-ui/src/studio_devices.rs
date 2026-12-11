@@ -491,6 +491,7 @@ impl Studio {
         let mut operation: Option<(usize, Option<usize>)> = None;
         let mut native_lane = None;
         let mut gesture_reports: Vec<(u64, u16, f32)> = Vec::new();
+        let mut preset_action = None;
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
@@ -501,6 +502,18 @@ impl Studio {
             .map(|slot| sidechain_choices(&self.project, id, slot))
             .collect();
         let editing = self.recorder.is_none() && self.midi_take.is_none();
+        // Preset strip state per card, read before the chain is borrowed.
+        let effect_uids: Vec<u64> = self.effect_chain(id)?.iter().map(|effect| effect.uid).collect();
+        self.ensure_presets_loaded();
+        let mut preset_infos: HashMap<usize, PresetStripInfo> = HashMap::new();
+        for (index, uid) in effect_uids.iter().enumerate() {
+            if let Some(info) = self.preset_info(
+                PresetTarget::Effect { track: id, uid: *uid },
+                editing,
+            ) {
+                preset_infos.insert(index, info);
+            }
+        }
         if !editing {
             ui.weak("Finish the take to edit this chain.");
         }
@@ -581,6 +594,11 @@ impl Studio {
                             operation = Some((index, None));
                         }
                     });
+                    if let Some(info) = preset_infos.get(&index)
+                        && let Some(action) = preset_strip_ui(ui, info)
+                    {
+                        preset_action = Some(action);
+                    }
                     let lane_actions: &[(daw_core::EffectParam, &str)] = match effect.kind {
                         BuiltinEffectKind::Filter => &[(daw_core::EffectParam::Cutoff, "Show cutoff automation"), (daw_core::EffectParam::Resonance, "Show resonance automation")],
                         BuiltinEffectKind::Bitcrusher => &[(daw_core::EffectParam::Wet, "Show wet automation")],
@@ -734,6 +752,19 @@ impl Studio {
                 }
             }
                 }));
+        }
+        if let Some(action) = preset_action {
+            self.apply_preset_action(action);
+        }
+        if changed {
+            // A knob or structural edit no longer matches the loaded preset.
+            let uids: Vec<u64> = self
+                .effect_chain(id)
+                .map(|effects| effects.iter().map(|effect| effect.uid).collect())
+                .unwrap_or_default();
+            for uid in uids {
+                self.presets.current.remove(&(id, uid));
+            }
         }
         if let Some((index, swap_with)) = operation {
             let refs = self.effect_chain_mut(id).map(|chain| {
