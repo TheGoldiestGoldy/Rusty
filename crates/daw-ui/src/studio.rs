@@ -212,8 +212,8 @@ pub struct Studio {
     show_missing_media: bool,
     /// A recursive search for one missing file, on a worker thread.
     media_search_job: Option<MediaSearchJob>,
-    /// Verified candidates offered after a search (missing index, path).
-    media_search_results: Vec<(usize, PathBuf)>,
+    /// Verified candidates offered after a search (missing path, candidate).
+    media_search_results: Vec<(PathBuf, PathBuf)>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
     /// Master output meters (left / right), fed by the engine's per-channel

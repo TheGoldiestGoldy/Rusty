@@ -101,6 +101,26 @@ pub(crate) fn expected_asset(
         .cloned()
 }
 
+/// Rebase a manifest read from another project folder so its relative paths
+/// can be matched against the live project's absolute references. Used when
+/// Save As carries missing-media identity into a new folder.
+pub(crate) fn manifest_with_absolute_paths(
+    manifest: &MediaManifest,
+    project_file: &Path,
+) -> MediaManifest {
+    let mut manifest = manifest.clone();
+    let Some(directory) = project_file.parent() else {
+        return manifest;
+    };
+    for asset in &mut manifest.assets {
+        if asset.path.is_relative() {
+            let joined = directory.join(&asset.path);
+            asset.path = lexical_normalize(&joined).unwrap_or(joined);
+        }
+    }
+    manifest
+}
+
 /// Replace every exact reference to `old` with `new`. Used by relink after the
 /// candidate has been verified against the recorded full hash.
 pub(crate) fn replace_project_reference(project: &mut Project, old: &Path, new: &Path) -> bool {
@@ -699,6 +719,8 @@ pub(crate) fn collect_into_project(
         if !source.exists() {
             // A file that is already missing keeps the identity recorded by
             // the last save so a later relink can still verify a candidate.
+            // Without a record, keep collecting the rest: the reference stays
+            // absolute and the project remains saveable.
             if let Some(previous_asset) = expected_asset(previous, &project_file, &source) {
                 if !previous_asset.path.is_absolute() {
                     result
@@ -706,8 +728,8 @@ pub(crate) fn collect_into_project(
                         .insert(source.clone(), previous_asset.path.clone());
                 }
                 result.manifest.assets.push(previous_asset);
-                continue;
             }
+            continue;
         }
         let source_fingerprint = fingerprint(&source)?;
         let local = relative_if_inside(project_dir, &source)?;
@@ -1211,15 +1233,16 @@ mod tests {
         assert_eq!(fs::read(&project_file).unwrap(), b"old project");
         let media = project.join("media");
         assert!(fs::read_dir(&media).unwrap().next().is_none());
-        assert!(
-            collect_into_project(
-                &project_file,
-                &[temp.0.join("missing.wav")],
-                &MediaManifest::default(),
-                || false
-            )
-            .is_err()
-        );
+        // An unrecorded missing file is skipped, not a reason to fail a save.
+        let skipped = collect_into_project(
+            &project_file,
+            &[temp.0.join("missing.wav")],
+            &MediaManifest::default(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(skipped.copied_files, 0);
+        assert!(skipped.manifest.assets.is_empty());
         assert!(fs::read_dir(&media).unwrap().next().is_none());
     }
 
@@ -1408,6 +1431,33 @@ mod tests {
         fs::write(&same_size_but_changed, b"the recorded fake").unwrap();
         assert!(verify_candidate(&same_size_but_changed, &expected).is_err());
         assert!(resolve_project_path(&project, Path::new("../outside.wav")).is_err());
+    }
+
+    #[test]
+    fn collect_skips_an_unrecorded_missing_source_and_keeps_saving() {
+        let temp = TempDir::new();
+        let project = temp.0.join("Song");
+        fs::create_dir(&project).unwrap();
+        let project_file = project.join("Song.rusty");
+        fs::write(&project_file, b"project").unwrap();
+        let missing = temp.0.join("gone.wav");
+        let present = temp.0.join("present.wav");
+        fs::write(&present, b"present audio").unwrap();
+        let result = collect_into_project(
+            &project_file,
+            &[missing.clone(), present.clone()],
+            &MediaManifest::default(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(result.copied_files, 1);
+        assert_eq!(result.manifest.assets.len(), 1);
+        assert_eq!(
+            result.manifest.assets[0].path,
+            PathBuf::from("media/present.wav")
+        );
+        assert!(!result.rewritten_sources.contains_key(&missing));
+        assert!(result.rewritten_sources.contains_key(&present));
     }
 
     #[test]

@@ -94,7 +94,7 @@ Paths with a parent-directory component are rejected, and a symlink that resolve
 
 If a referenced file is missing on open, the project still opens and stays editable. The MISSING MEDIA window lists each file and offers **Search folder…** (recursive size + quick + full checksum search), **Locate…** (verify one chosen file) and **Skip**. Skipped clips show a red MISSING body and play silence; their references and any saved plug-in state remain untouched, so a later save does not drop them. Relink only accepts a candidate whose size, quick hash and full hash all match the manifest; there is no name-only or size-only relink.
 
-Limits: one `manifest.json` belongs to the folder, so keep one project per folder when relying on relink. A project saved before this format has no identity until its next save; a file that is already missing before that first save must be skipped and reimported. Autosaves remain in the application data folder for recovery continuity; `backups/` is created for future project-local backup use.
+Limits: one `manifest.json` belongs to the folder, so keep one project per folder when relying on relink. A project saved before this format has no identity until its next save; a file that is already missing before that first save must be skipped and reimported, and collection still saves the project without that record. A `manifest.json` written by another tool or a damaged Rusty manifest is never overwritten: the project still saves, and the status line warns that media identity was not updated. Autosaves remain in the application data folder for recovery continuity; `backups/` is created for future project-local backup use.
 
 ## Ableton .als considerations (FUTURE)
 

@@ -3,18 +3,20 @@
 // never sees these files; all work happens on the control thread or a worker.
 
 /// One recursive checksum search. The cancel flag stops a long scan promptly.
+/// The searched file is identified by path, never by list position, so a Skip
+/// or Locate on another row cannot redirect the finished search.
 struct MediaSearchJob {
-    missing: usize,
+    missing: PathBuf,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     rx: std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>,
 }
 
 enum MissingAction {
-    Search(usize),
+    Search(PathBuf),
     CancelSearch,
-    Locate(usize),
-    Skip(usize),
-    Relink(usize, PathBuf),
+    Locate(PathBuf),
+    Skip(PathBuf),
+    Relink(PathBuf, PathBuf),
 }
 
 impl Studio {
@@ -34,14 +36,14 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "The project stays editable. Search a folder by size and checksum, locate one file, or skip to keep the clip silent.",
+                        "the project stays editable. search a folder by size and checksum, or skip to keep the clip silent.",
                     )
                     .font(eg_mono(10.0))
                     .color(EG_ASH),
                 );
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                    for (index, missing) in self.missing_media.iter().enumerate() {
+                    for missing in &self.missing_media {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(missing.path.display().to_string())
@@ -49,38 +51,38 @@ impl Studio {
                                     .color(EG_ASH),
                             );
                             if ui
-                                .button("Search folder…")
+                                .button("search folder…")
                                 .help(
                                     "SEARCH MEDIA",
                                     "Scan a folder recursively for a file with the recorded size and checksums.",
                                 )
                                 .clicked()
                             {
-                                action = Some(MissingAction::Search(index));
+                                action = Some(MissingAction::Search(missing.path.clone()));
                             }
                             if ui
                                 .add_enabled(
                                     missing.expected.is_some(),
-                                    egui::Button::new("Locate…"),
+                                    egui::Button::new("locate…"),
                                 )
                                 .on_hover_text(if missing.expected.is_some() {
                                     "Choose one file and verify it against the recorded checksum."
                                 } else {
-                                    "No checksum was recorded; reimport this file instead."
+                                    "no checksum recorded. reimport this file."
                                 })
                                 .clicked()
                             {
-                                action = Some(MissingAction::Locate(index));
+                                action = Some(MissingAction::Locate(missing.path.clone()));
                             }
                             if ui
-                                .button("Skip")
+                                .button("skip")
                                 .help(
                                     "SKIP MEDIA",
                                     "Keep the reference. The clip shows MISSING and plays silence.",
                                 )
                                 .clicked()
                             {
-                                action = Some(MissingAction::Skip(index));
+                                action = Some(MissingAction::Skip(missing.path.clone()));
                             }
                         });
                         ui.label(
@@ -94,18 +96,18 @@ impl Studio {
                 if let Some(job) = &self.media_search_job {
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.spinner();
                         ui.label(
                             egui::RichText::new(format!(
                                 "SEARCHING FOR {}",
-                                self.missing_media
-                                    .get(job.missing)
-                                    .map_or("MEDIA", |missing| missing.path.file_name().and_then(|name| name.to_str()).unwrap_or("MEDIA"))
+                                job.missing
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("MEDIA")
                             ))
                             .font(eg_mono(10.0))
                             .color(EG_ASH),
                         );
-                        if ui.button("Cancel search").clicked() {
+                        if ui.button("stop search").clicked() {
                             action = Some(MissingAction::CancelSearch);
                         }
                     });
@@ -113,14 +115,14 @@ impl Studio {
                 if !self.media_search_results.is_empty() {
                     ui.separator();
                     ui.label(
-                        egui::RichText::new("VERIFIED MATCHES")
+                        egui::RichText::new("matches")
                             .font(eg_mono(10.0))
                             .color(EG_EMBER),
                     );
                     let results = self.media_search_results.clone();
-                    for (index, path) in results {
+                    for (missing, path) in results {
                         if ui.button(path.display().to_string()).clicked() {
-                            action = Some(MissingAction::Relink(index, path));
+                            action = Some(MissingAction::Relink(missing, path));
                         }
                     }
                 }
@@ -132,7 +134,7 @@ impl Studio {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "No checksums were recorded for these files. Skip them and reimport the audio.",
+                            "no checksums recorded. skip and reimport these files.",
                         )
                         .font(eg_mono(9.0))
                         .color(EG_SMOKE),
@@ -140,19 +142,19 @@ impl Studio {
                 }
             });
         match action {
-            Some(MissingAction::Search(index)) => self.search_missing_media(index),
+            Some(MissingAction::Search(missing)) => self.search_missing_media(missing),
             Some(MissingAction::CancelSearch) => {
                 self.cancel_media_search();
                 self.status = "Media search cancelled".into();
             }
-            Some(MissingAction::Locate(index)) => {
+            Some(MissingAction::Locate(missing)) => {
                 if let Some(path) = Self::pick_path(false, true) {
-                    self.relink_missing_media(index, path);
+                    self.relink_missing_media(&missing, path);
                 }
             }
-            Some(MissingAction::Skip(index)) => self.skip_missing_media(index),
-            Some(MissingAction::Relink(index, path)) => {
-                self.relink_missing_media(index, path)
+            Some(MissingAction::Skip(missing)) => self.skip_missing_media(&missing),
+            Some(MissingAction::Relink(missing, path)) => {
+                self.relink_missing_media(&missing, path)
             }
             None => {}
         }
@@ -162,13 +164,15 @@ impl Studio {
         }
     }
 
-    fn search_missing_media(&mut self, index: usize) {
-        let Some(missing) = self.missing_media.get(index) else {
-            return;
-        };
-        let Some(expected) = missing.expected.clone() else {
+    fn search_missing_media(&mut self, missing: PathBuf) {
+        let Some(expected) = self
+            .missing_media
+            .iter()
+            .find(|entry| entry.path == missing)
+            .and_then(|entry| entry.expected.clone())
+        else {
             self.error = Some(
-                "No checksum is recorded for this file. Skip it and reimport the audio.".into(),
+                "no checksum recorded. skip and reimport this file.".into(),
             );
             return;
         };
@@ -193,7 +197,7 @@ impl Studio {
             })
             .ok();
         self.media_search_job = Some(MediaSearchJob {
-            missing: index,
+            missing,
             cancel,
             rx,
         });
@@ -206,21 +210,29 @@ impl Studio {
         };
         match job.rx.try_recv() {
             Ok(Ok(matches)) => {
-                let index = job.missing;
+                let missing = job.missing.clone();
                 self.media_search_job = None;
+                if !self
+                    .missing_media
+                    .iter()
+                    .any(|entry| entry.path == missing)
+                {
+                    self.status = "the missing list changed. search discarded.".into();
+                    return;
+                }
                 match matches.as_slice() {
                     [] => {
                         self.error = Some(
-                            "No checksum-verified match was found in that folder.".into(),
+                            "no verified match in that folder.".into(),
                         );
                     }
-                    [path] => self.relink_missing_media(index, path.clone()),
+                    [path] => self.relink_missing_media(&missing, path.clone()),
                     _ => {
                         self.media_search_results = matches
                             .into_iter()
-                            .map(|path| (index, path))
+                            .map(|path| (missing.clone(), path))
                             .collect();
-                        self.status = "Several verified matches; choose one".into();
+                        self.status = "several matches. choose one.".into();
                     }
                 }
             }
@@ -233,7 +245,7 @@ impl Studio {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.media_search_job = None;
-                self.error = Some("The media search stopped unexpectedly.".into());
+                self.error = Some("the media search stopped unexpectedly.".into());
             }
         }
     }
@@ -245,13 +257,17 @@ impl Studio {
         }
     }
 
-    fn skip_missing_media(&mut self, index: usize) {
-        if index >= self.missing_media.len() {
+    fn skip_missing_media(&mut self, missing: &Path) {
+        let Some(index) = self
+            .missing_media
+            .iter()
+            .position(|entry| entry.path == missing)
+        else {
             return;
-        }
+        };
         let missing = self.missing_media.remove(index);
         self.media_search_results.clear();
-        self.status = format!("Skipped {}", missing.path.display());
+        self.status = format!("skipped {}", missing.path.display());
         if self.missing_media.is_empty() {
             self.show_missing_media = false;
             self.cancel_media_search();
@@ -259,13 +275,18 @@ impl Studio {
         }
     }
 
-    fn relink_missing_media(&mut self, index: usize, candidate: PathBuf) {
-        let Some(missing) = self.missing_media.get(index).cloned() else {
+    fn relink_missing_media(&mut self, missing: &Path, candidate: PathBuf) {
+        let Some(index) = self
+            .missing_media
+            .iter()
+            .position(|entry| entry.path == missing)
+        else {
             return;
         };
+        let missing = self.missing_media[index].clone();
         let Some(expected) = missing.expected.as_ref() else {
             self.error = Some(
-                "No checksum is recorded for this file. Skip it and reimport the audio.".into(),
+                "no checksum recorded. skip and reimport this file.".into(),
             );
             return;
         };
