@@ -420,6 +420,16 @@ impl EffectRack {
         }
     }
 
+    pub(crate) fn mark_session_plugin_automation(&self, insert: u64) {
+        for unit in &self.units {
+            if let EffectUnit::Live(plugin) = &unit.unit
+                && plugin.key() == insert
+            {
+                plugin.mark_session_automation();
+            }
+        }
+    }
+
     pub(crate) fn automate_native_effect(
         &mut self,
         device: u64,
@@ -488,30 +498,14 @@ impl EffectRack {
     pub(crate) fn clear_native_effect_automation(&mut self) {
         for unit in &mut self.units {
             unit.curves.clear();
-            match &mut unit.unit {
-                EffectUnit::Eq3(eq) => {
-                    for gain in &mut eq.gains {
-                        gain.clear(eq.glide);
-                    }
-                }
-                EffectUnit::Eq8(eq) => {
-                    for db in &mut eq.db {
-                        db.clear(eq.glide);
-                    }
-                    eq.moving = true;
-                    eq.countdown = 0;
-                }
-                EffectUnit::Filter(filter) => filter.clear_automation(),
-                EffectUnit::Bitcrusher(crusher) => crusher.clear_automation(),
-                EffectUnit::Chorus(chorus) => chorus.clear_automation(),
-                EffectUnit::Reverb(reverb) => reverb.clear_automation(),
-                EffectUnit::Compressor(comp) => comp.clear_automation(),
-                EffectUnit::Delay(delay) => delay.clear_automation(),
-                EffectUnit::Saturator(sat) => sat.clear_automation(),
-                EffectUnit::Limiter(lim) => lim.clear_automation(),
-                EffectUnit::Utility(utility) => utility.clear_automation(),
-                _ => {}
-            }
+            unit.unit.clear_native_automation();
+        }
+    }
+
+    pub(crate) fn release_session_effect(&mut self, device: u64) {
+        if let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == device) {
+            unit.curves.clear();
+            unit.unit.clear_native_automation();
         }
     }
 
@@ -661,6 +655,33 @@ enum EffectUnit {
 }
 
 impl EffectUnit {
+    fn clear_native_automation(&mut self) {
+        match self {
+            Self::Eq3(eq) => {
+                for gain in &mut eq.gains {
+                    gain.clear(eq.glide);
+                }
+            }
+            Self::Eq8(eq) => {
+                for db in &mut eq.db {
+                    db.clear(eq.glide);
+                }
+                eq.moving = true;
+                eq.countdown = 0;
+            }
+            Self::Filter(filter) => filter.clear_automation(),
+            Self::Bitcrusher(crusher) => crusher.clear_automation(),
+            Self::Chorus(chorus) => chorus.clear_automation(),
+            Self::Reverb(reverb) => reverb.clear_automation(),
+            Self::Compressor(comp) => comp.clear_automation(),
+            Self::Delay(delay) => delay.clear_automation(),
+            Self::Saturator(sat) => sat.clear_automation(),
+            Self::Limiter(lim) => lim.clear_automation(),
+            Self::Utility(utility) => utility.clear_automation(),
+            _ => {}
+        }
+    }
+
     fn automate_native_parameter(
         &mut self,
         info: daw_core::params::DeviceParamInfo,
@@ -1833,6 +1854,25 @@ impl Compressor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releasing_a_session_filter_reveals_the_current_manual_bank() {
+        let effect = BuiltinEffect::new(BuiltinEffectKind::Filter);
+        let info = daw_core::params::effect_param_info(effect.kind, P::Resonance as u16).unwrap();
+        let bank = Arc::new(EffectParams::from_effect(&effect));
+        let mut rack =
+            EffectRack::prepare_shared(std::slice::from_ref(&effect), 48_000, |_, _| bank.clone());
+        rack.automate_native_effect(effect.uid, info.index, 0.9, 0);
+        assert!((automation_value(&rack, info.index) - info.denormalize(0.9)).abs() < 0.0001);
+        let manual = info.denormalize(0.2);
+        bank.set(usize::from(info.index), manual);
+        rack.begin_block();
+        rack.release_session_effect(effect.uid);
+        for _ in 0..1_024 {
+            rack.process(StereoFrame::ZERO);
+        }
+        assert!((automation_value(&rack, info.index) - manual).abs() < 0.0001);
+    }
     fn spec(kind: BuiltinEffectKind) -> BuiltinEffect {
         BuiltinEffect::new(kind)
     }

@@ -1970,6 +1970,7 @@ impl Studio {
                         spec.gain = self.project.source_gain(track);
                         spec.session = session_lane;
                         spec.pan = track.pan;
+                        spec.session_fader_audible = self.project.track_audible(track);
                         spec.effects = effect_rack(
                             &mut self.effect_params,
                             enable_live,
@@ -2191,6 +2192,7 @@ impl Studio {
                         let mut bus = NodeSpec::returns(node_id);
                         bus.gain = self.project.source_gain(track);
                         bus.pan = track.pan;
+                        bus.session_fader_audible = self.project.track_audible(track);
                         if mixed_rack {
                             bus.effects = effect_rack(
                                 &mut self.effect_params,
@@ -2434,6 +2436,7 @@ impl Studio {
                     }
                     let id = Self::track_audio_node(track.id)?;
                     let mut spec = NodeSpec::audio(id, Source::Silence);
+                    spec.session_fader_audible = self.project.track_audible(track);
                     if post_fader_bus.is_none() {
                         spec.gain = self.project.source_gain(track);
                         spec.pan = track.pan;
@@ -2547,6 +2550,7 @@ impl Studio {
                         gain,
                         pre_fader,
                         automation_audible: None,
+                        session_audible: None,
                     });
                     if pre_fader {
                         builder.route_pre_fader(source, destination, gain);
@@ -2610,6 +2614,7 @@ impl Studio {
                     gain,
                     pre_fader: false,
                     automation_audible: None,
+                    session_audible: None,
                 });
             }
             builder.route(from, to, gain);
@@ -2619,6 +2624,15 @@ impl Studio {
         let mut graph = builder
             .build()
             .map_err(|err| format!("cannot compile audio graph: {err:?}"))?;
+        if session {
+            for route in &mut live_routes {
+                if route.send.is_some() && route.pre_fader {
+                    let audible = route.send_audible(&self.project);
+                    graph.set_session_send_audible(route.from, route.to, audible);
+                    route.session_audible = Some(audible);
+                }
+            }
+        }
         if self.view == View::Arrangement {
             for route in &mut live_routes {
                 if route.send_lane(&self.project).is_some() {
@@ -3131,6 +3145,9 @@ impl Studio {
                     (node, monitor_gain, monitor_pan)
                 });
             for node in ids {
+                if session {
+                    commands.push(EngineCommand::SetSessionFaderAudible { node, audible });
+                }
                 if !audible || !preserve_automation || automated_gain.is_none() {
                     commands.push(EngineCommand::RampGain {
                         node,
@@ -3282,7 +3299,7 @@ impl Studio {
                 };
                 // Values moved before this capture are in the blob it returns.
                 control.take_params_dirty();
-                match control.capture_state(Duration::from_millis(1_200)) {
+                match capture_project_insert_state(insert, rate, control) {
                     Ok(bytes) if bytes.is_empty() => {
                         // A plugin without opaque state is valid; keep the
                         // persisted identity but do not claim a state blob.

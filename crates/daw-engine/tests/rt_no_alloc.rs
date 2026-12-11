@@ -3492,7 +3492,6 @@ fn linked_and_independent_session_envelopes_use_the_render_clock_without_allocat
             .with_envelopes(vec![SessionEnvelope::new(
                 1,
                 daw_engine::AutomationParam::Gain,
-                1.0,
                 ClipEnvelope {
                     lane,
                     loop_ticks: length,
@@ -3527,4 +3526,132 @@ fn linked_and_independent_session_envelopes_use_the_render_clock_without_allocat
         assert_no_alloc(|| engine.process_interleaved(&mut tail, 2));
         assert_eq!(engine.graph().gain_of(1), Some(1.0));
     }
+}
+
+#[test]
+fn session_mixer_envelope_keeps_mutes_and_manual_values_independent() {
+    use daw_core::{
+        AutomationLane, AutomationTarget, Clip, ClipEnvelope, ClipKind, MidiClip, MusicalTime, PPQ,
+        TempoMap,
+    };
+    use daw_engine::session::{
+        SessionClock, SessionEnvelope, SessionLane, SessionLaunch, SessionVoice, TrackLaunch,
+    };
+    use std::sync::Arc;
+
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), 1_000).unwrap());
+    let clip = Clip {
+        id: 8,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Midi(MidiClip::default()),
+        scale_override: None,
+        groove: None,
+        color: None,
+        envelopes: Vec::new(),
+        take_id: None,
+    };
+    let envelope = |target, value, param| {
+        let mut lane = AutomationLane::new(target);
+        lane.set_point(MusicalTime::ZERO, value);
+        SessionEnvelope::new(
+            1,
+            param,
+            ClipEnvelope {
+                lane,
+                loop_ticks: None,
+            },
+        )
+    };
+    let voice = SessionVoice::new(&clip)
+        .with_audio(Source::LoopedSamples {
+            frames: vec![
+                StereoFrame {
+                    left: 0.5,
+                    right: 0.5
+                };
+                500
+            ]
+            .into(),
+            start_frame: 0,
+            loop_frames: 500,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            play: daw_engine::ClipPlayback::NORMAL,
+        })
+        .with_envelopes(vec![
+            envelope(
+                AutomationTarget::Volume,
+                0.4,
+                daw_engine::AutomationParam::Gain,
+            ),
+            envelope(
+                AutomationTarget::Send { return_id: 2 },
+                0.5,
+                daw_engine::AutomationParam::Send { to: 2 },
+            ),
+        ]);
+    let mut source = NodeSpec::audio(1, Source::Silence);
+    source.session = Some(SessionLane::new(clock, 0, vec![voice], Some((8, 0))));
+    let mut builder = GraphBuilder::new(1_000);
+    builder
+        .add_node(source)
+        .add_node(NodeSpec::returns(2))
+        .add_node(NodeSpec::master(9))
+        .route(1, 9, 1.0)
+        .route_pre_fader(1, 2, 0.25)
+        .route(2, 9, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    let mut output = [0.0; 257 * 2];
+    control.immediate(EngineCommand::Play).unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    assert!((output[512] - 0.45).abs() < 0.00001);
+    control
+        .immediate(EngineCommand::SetGain { node: 1, gain: 0.6 })
+        .unwrap();
+    control
+        .immediate(EngineCommand::SetRouteGain {
+            from: 1,
+            to: 2,
+            gain: 0.1,
+        })
+        .unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    assert!(
+        (output[512] - 0.45).abs() < 0.00001,
+        "manual values wait under active envelopes"
+    );
+    for audible in [false, true] {
+        control
+            .immediate(EngineCommand::SetSessionFaderAudible { node: 1, audible })
+            .unwrap();
+        control
+            .immediate(EngineCommand::SetSessionSendAudible {
+                from: 1,
+                to: 2,
+                audible,
+            })
+            .unwrap();
+        assert_no_alloc(|| {
+            for _ in 0..3 {
+                engine.process_interleaved(&mut output, 2);
+            }
+        });
+        let expected = if audible { 0.45 } else { 0.0 };
+        assert!(
+            output
+                .iter()
+                .all(|sample| (*sample - expected).abs() < 0.00001)
+        );
+    }
+    let mut stop = SessionLaunch::new(0);
+    stop.tracks[0] = TrackLaunch::Stop;
+    control.launch_session(stop).unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    assert!(
+        (output[0] - 0.35 * 127.0 / 128.0).abs() < 0.00001,
+        "stop exposes the latest manual 0.6 + 0.1, during the track tail"
+    );
 }

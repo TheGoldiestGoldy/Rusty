@@ -959,6 +959,10 @@ pub struct NodeSpec {
     pub kind: NodeKind,
     pub gain: f32,
     pub pan: f32,
+    /// Mute/solo still gate a clip envelope driving this channel's fader.
+    pub session_fader_audible: bool,
+    session_gain: Option<crate::session::SessionFaderValue>,
+    session_pan: Option<crate::session::SessionFaderValue>,
     pub latency_samples: usize,
     pub source: Source,
     pub effects: EffectRack,
@@ -1067,6 +1071,9 @@ impl NodeSpec {
             kind: NodeKind::AudioTrack,
             gain: 1.0,
             pan: 0.0,
+            session_fader_audible: true,
+            session_gain: None,
+            session_pan: None,
             latency_samples: 0,
             source,
             effects: EffectRack::default(),
@@ -1074,6 +1081,18 @@ impl NodeSpec {
             session: None,
             state_key: 0,
         }
+    }
+
+    fn fader_at(&self, frame: u64, gain: f32, pan: f32) -> (f32, f32) {
+        let gain = self.session_gain.map_or(gain, |envelope| {
+            if self.session_fader_audible {
+                envelope.at(frame)
+            } else {
+                0.0
+            }
+        });
+        let pan = self.session_pan.map_or(pan, |envelope| envelope.at(frame));
+        (gain, pan)
     }
     /// Deliver one MIDI message to this node's instrument and live plug-ins.
     pub(crate) fn live_midi(&mut self, channel: u8, message: LiveMidiMessage, sample_rate: u32) {
@@ -1155,44 +1174,20 @@ impl NodeSpec {
 
     pub fn midi(id: u32) -> Self {
         Self {
-            id,
             kind: NodeKind::MidiTrack,
-            gain: 1.0,
-            pan: 0.0,
-            latency_samples: 0,
-            source: Source::midi_sine(),
-            effects: EffectRack::default(),
-            midi_fx: None,
-            session: None,
-            state_key: 0,
+            ..Self::audio(id, Source::midi_sine())
         }
     }
     pub fn returns(id: u32) -> Self {
         Self {
-            id,
             kind: NodeKind::Return,
-            gain: 1.0,
-            pan: 0.0,
-            latency_samples: 0,
-            source: Source::Silence,
-            effects: EffectRack::default(),
-            midi_fx: None,
-            session: None,
-            state_key: 0,
+            ..Self::audio(id, Source::Silence)
         }
     }
     pub fn master(id: u32) -> Self {
         Self {
-            id,
             kind: NodeKind::Master,
-            gain: 1.0,
-            pan: 0.0,
-            latency_samples: 0,
-            source: Source::Silence,
-            effects: EffectRack::default(),
-            midi_fx: None,
-            session: None,
-            state_key: 0,
+            ..Self::audio(id, Source::Silence)
         }
     }
 }
@@ -1358,6 +1353,8 @@ struct Edge {
     ramp_remaining: u32,
     curve: Option<AutomationSpan>,
     gated: bool,
+    session_send_audible: bool,
+    session_send: Option<crate::session::SessionFaderValue>,
     tap: RouteTap,
     delay: DelayLine,
 }
@@ -1399,6 +1396,17 @@ impl Edge {
         }
         if self.gated { 0.0 } else { gain }
     }
+
+    fn gain_at(&mut self, frame: u64) -> f32 {
+        let manual = self.next_gain();
+        self.session_send.map_or(manual, |envelope| {
+            if self.session_send_audible {
+                envelope.at(frame)
+            } else {
+                0.0
+            }
+        })
+    }
 }
 
 pub struct AudioGraph {
@@ -1408,7 +1416,7 @@ pub struct AudioGraph {
     media_underruns: Option<Arc<AtomicU64>>,
     nodes: Vec<NodeSpec>,
     session_curve_nodes: Vec<usize>,
-    session_curve_actions: Vec<crate::arrangement_schedule::ArrangementAction>,
+    session_curve_actions: Vec<crate::session::SessionEnvelopeAction>,
     edges: Vec<Edge>,
     outgoing: Vec<Vec<usize>>,
     /// Sidechain taps per source node: `(destination index, key slot,
@@ -1546,7 +1554,7 @@ impl AudioGraph {
     pub(crate) fn take_session_curve_actions(
         &mut self,
         frame: u64,
-    ) -> Option<Vec<crate::arrangement_schedule::ArrangementAction>> {
+    ) -> Option<Vec<crate::session::SessionEnvelopeAction>> {
         if frame < self.session_curve_boundary() {
             return None;
         }
@@ -1577,10 +1585,54 @@ impl AudioGraph {
 
     pub(crate) fn put_session_curve_actions(
         &mut self,
-        mut actions: Vec<crate::arrangement_schedule::ArrangementAction>,
+        mut actions: Vec<crate::session::SessionEnvelopeAction>,
     ) {
         actions.clear();
         self.session_curve_actions = actions;
+    }
+
+    pub(crate) fn set_session_fader(
+        &mut self,
+        id: u32,
+        pan: bool,
+        value: Option<crate::session::SessionFaderValue>,
+    ) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            if pan {
+                node.session_pan = value;
+            } else {
+                node.session_gain = value;
+            }
+        }
+    }
+
+    pub(crate) fn set_session_fader_audible(&mut self, id: u32, audible: bool) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.session_fader_audible = audible;
+        }
+    }
+
+    pub(crate) fn set_session_send(
+        &mut self,
+        from: u32,
+        to: u32,
+        envelope: Option<crate::session::SessionFaderValue>,
+    ) {
+        self.edit_route(from, to, |edge| edge.session_send = envelope);
+    }
+
+    pub fn set_session_send_audible(&mut self, from: u32, to: u32, audible: bool) {
+        self.edit_route(from, to, |edge| edge.session_send_audible = audible);
+    }
+
+    pub(crate) fn release_session_mixer(&mut self) {
+        for node in &mut self.nodes {
+            node.session_gain = None;
+            node.session_pan = None;
+        }
+        for edge in &mut self.edges {
+            edge.session_send = None;
+        }
     }
 
     /// Keep a continuous mix clock through plug-in latency decreases. This
@@ -2128,6 +2180,12 @@ impl AudioGraph {
         }
     }
 
+    pub(crate) fn mark_session_plugin_automation(&self, node: u32, insert: u64) {
+        if let Some(node) = self.nodes.iter().find(|candidate| candidate.id == node) {
+            node.effects.mark_session_plugin_automation(insert);
+        }
+    }
+
     pub(crate) fn automate_native_effect(
         &mut self,
         id: u32,
@@ -2162,6 +2220,21 @@ impl AudioGraph {
             }
             if let Source::SoundFont { instrument } = &mut node.source {
                 instrument.curve_native_parameter(device, param, span);
+            }
+        }
+    }
+
+    pub(crate) fn release_session_native_parameter(&mut self, id: u32, device: u64, param: u16) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            // The Session graph clears owners before chasing any remaining
+            // curves. Other targets on this insert are reinstalled at the
+            // same sample, even when two clips target the master effect.
+            node.effects.release_session_effect(device);
+            if let Some(chain) = &mut node.midi_fx {
+                chain.release_param(device, param);
+            }
+            if let Source::SoundFont { instrument } = &mut node.source {
+                instrument.release_native_parameter(device, param);
             }
         }
     }
@@ -2811,8 +2884,9 @@ impl AudioGraph {
             }
             // The same tap feeds pre-fader sends.
             let pre_fader = result;
-            result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
-            result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
+            let (gain, pan) = node.fader_at(project_frame, node.gain, node.pan);
+            result.left *= gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
+            result.right *= gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
             self.scratch[index] = result;
             self.node_energy[index] += f64::from(result.left) * f64::from(result.left)
                 + f64::from(result.right) * f64::from(result.right);
@@ -2831,7 +2905,7 @@ impl AudioGraph {
                     RouteTap::PostFx => pre_fader,
                     RouteTap::PostMixer => result,
                 };
-                let gain = edge.next_gain();
+                let gain = edge.gain_at(project_frame);
                 let signal = edge.delay.process(input.scaled(gain));
                 self.scratch[edge.destination].add(signal);
             }
@@ -2935,7 +3009,7 @@ impl BlockJob {
                         }
                         RouteTap::PostMixer => *self.node_out.add(edge.source * MAX_BLOCK + i),
                     };
-                    let gain = edge.next_gain();
+                    let gain = edge.gain_at(project_frame);
                     result.add(edge.delay.process_at(input.scaled(gain), i));
                 }
                 let (gate, lane_audio) = if let Some(session) = &mut node.session {
@@ -2994,6 +3068,7 @@ impl BlockJob {
                 } else {
                     node.pan
                 };
+                let (gain, pan) = node.fader_at(project_frame, gain, pan);
                 result.left *= gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
                 result.right *= gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
                 *self.node_out.add(base + i) = result;
@@ -3378,6 +3453,8 @@ impl GraphBuilder {
                 ramp_remaining: 0,
                 curve: None,
                 gated: false,
+                session_send_audible: true,
+                session_send: None,
                 tap,
                 delay: DelayLine::new(compensation),
             });

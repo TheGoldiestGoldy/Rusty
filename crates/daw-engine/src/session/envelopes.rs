@@ -4,6 +4,36 @@ use crate::arrangement_schedule::{ArrangementAction, AutomationParam, Automation
 use crate::engine::EngineCommand;
 use daw_core::{AutomationSegment, ClipEnvelope};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SessionFaderValue {
+    Fixed(f32),
+    Curve { span: AutomationSpan, start: u64 },
+}
+
+impl SessionFaderValue {
+    pub(crate) fn at(self, frame: u64) -> f32 {
+        match self {
+            Self::Fixed(value) => value,
+            Self::Curve { span, start } => span.value_at(frame.saturating_sub(start)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SessionEnvelopeAction {
+    Fader {
+        node: u32,
+        pan: bool,
+        value: Option<SessionFaderValue>,
+    },
+    Send {
+        from: u32,
+        to: u32,
+        value: Option<SessionFaderValue>,
+    },
+    Arrangement(ArrangementAction),
+}
+
 /// An authored clip-local curve and one resolved graph endpoint. Clip editing
 /// and graph construction run on the control thread. The engine submits the
 /// same copyable automation actions used by the Arrangement sequencer.
@@ -11,31 +41,53 @@ use daw_core::{AutomationSegment, ClipEnvelope};
 pub struct SessionEnvelope {
     node: u32,
     param: AutomationParam,
-    manual: f32,
     envelope: ClipEnvelope,
 }
 
 impl SessionEnvelope {
-    pub fn new(node: u32, param: AutomationParam, manual: f32, mut envelope: ClipEnvelope) -> Self {
+    pub fn new(node: u32, param: AutomationParam, mut envelope: ClipEnvelope) -> Self {
         envelope.lane.sort();
         Self {
             node,
             param,
-            manual,
             envelope,
         }
     }
 
-    pub(super) fn reset(&self) -> ArrangementAction {
+    fn mixer(&self, value: Option<SessionFaderValue>) -> Option<SessionEnvelopeAction> {
         match self.param {
+            AutomationParam::Gain | AutomationParam::Pan => Some(SessionEnvelopeAction::Fader {
+                node: self.node,
+                pan: self.param == AutomationParam::Pan,
+                value,
+            }),
+            AutomationParam::Send { to } => Some(SessionEnvelopeAction::Send {
+                from: self.node,
+                to,
+                value,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn reset(&self) -> SessionEnvelopeAction {
+        if let Some(action) = self.mixer(None) {
+            return action;
+        }
+        let command = match self.param {
             AutomationParam::Plugin { insert, param } => EngineCommand::ReleasePluginParam {
                 node: self.node,
                 insert,
                 param,
             },
-            _ => self.param.set_command(self.node, self.manual),
-        }
-        .into()
+            AutomationParam::NativeEffect { device, param } => EngineCommand::ReleaseNativeEffect {
+                node: self.node,
+                device,
+                param,
+            },
+            _ => unreachable!("mixer targets have their own overlay"),
+        };
+        SessionEnvelopeAction::Arrangement(command.into())
     }
 
     /// Chase the in-progress segment and report the first sample where its
@@ -47,7 +99,7 @@ impl SessionEnvelope {
         linked_anchor: i64,
         launch_anchor: i64,
         clip_ticks: i64,
-        mut use_action: impl FnMut(ArrangementAction),
+        mut use_action: impl FnMut(SessionEnvelopeAction),
     ) -> u64 {
         let lane = &self.envelope.lane;
         let points = &lane.points;
@@ -88,16 +140,33 @@ impl SessionEnvelope {
                     after_frame - start,
                     frame.saturating_sub(start),
                 );
-                use_action(self.param.set_command(self.node, span.value_at(0)).into());
-                use_action(ArrangementAction::Curve {
-                    node: self.node,
-                    param: self.param,
-                    span,
-                });
+                if let Some(action) =
+                    self.mixer(Some(SessionFaderValue::Curve { span, start: frame }))
+                {
+                    use_action(action);
+                } else {
+                    use_action(SessionEnvelopeAction::Arrangement(
+                        self.param.set_command(self.node, span.value_at(0)).into(),
+                    ));
+                    use_action(SessionEnvelopeAction::Arrangement(
+                        ArrangementAction::Curve {
+                            node: self.node,
+                            param: self.param,
+                            span,
+                        },
+                    ));
+                }
                 return cut;
             }
         }
-        use_action(self.param.set_command(self.node, value).into());
+        use_action(
+            self.mixer(Some(SessionFaderValue::Fixed(value)))
+                .unwrap_or_else(|| {
+                    SessionEnvelopeAction::Arrangement(
+                        self.param.set_command(self.node, value).into(),
+                    )
+                }),
+        );
         cut
     }
 
@@ -105,7 +174,6 @@ impl SessionEnvelope {
         use std::hash::Hash;
         self.node.hash(hash);
         self.param.hash(hash);
-        self.manual.to_bits().hash(hash);
         self.envelope.loop_ticks.hash(hash);
         self.envelope.lane.enabled.hash(hash);
         for point in &self.envelope.lane.points {

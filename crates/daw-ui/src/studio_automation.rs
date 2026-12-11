@@ -1251,6 +1251,9 @@ impl Studio {
             AutomationEdit::Add { track, lane, tick, value, hold } => {
                 // Inserting a point can shift every index after it.
                 self.automation_selected.clear();
+                let tick = self.selected_envelope(track, lane).map_or(tick, |(clip, envelope)| {
+                    tick.min(envelope.length(clip.duration.ticks()) - 1)
+                });
                 if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     let index = l.set_point(MusicalTime::from_ticks(tick), value);
                     if hold {
@@ -1260,6 +1263,9 @@ impl Studio {
                 !hold
             }
             AutomationEdit::Move { track, lane, point, tick, value } => {
+                let length = self.selected_envelope(track, lane)
+                    .map_or(i64::MAX, |(clip, envelope)| envelope.length(clip.duration.ticks()) - 1);
+                let tick = tick.min(length);
                 // Dragging a selected point moves the whole selection; the
                 // grabbed point follows the pointer exactly.
                 let selection: Vec<usize> = self.automation_selected.iter()
@@ -1280,7 +1286,7 @@ impl Studio {
                                 let lo = index.checked_sub(1).and_then(|i| l.points.get(i))
                                     .map_or(0, |p| p.time.ticks() + 1);
                                 let hi = l.points.get(index + 1)
-                                    .map_or(i64::MAX, |p| p.time.ticks() - 1);
+                                    .map_or(length, |p| (p.time.ticks() - 1).min(length));
                                 let Some(other) = l.points.get_mut(index) else { continue };
                                 other.time = MusicalTime::from_ticks(
                                     other.time.ticks().saturating_add(tick_delta).clamp(lo, hi.max(lo)),
@@ -1436,6 +1442,8 @@ impl Studio {
                     self.status = "copy automation points first".into();
                     return;
                 };
+                let length = self.selected_envelope(track, lane)
+                    .map_or(i64::MAX, |(clip, envelope)| envelope.length(clip.duration.ticks()));
                 let Some(l) = self.automation_edit_lane_mut(track, lane) else {
                     return;
                 };
@@ -1445,7 +1453,11 @@ impl Studio {
                 }
                 let anchor = clipboard.points.first().map_or(0, |point| point.0);
                 for &(at, value, segment) in &clipboard.points {
-                    let time = MusicalTime::from_ticks((tick + at - anchor).max(0));
+                    let time = tick.saturating_add(at.saturating_sub(anchor)).max(0);
+                    if time >= length {
+                        continue;
+                    }
+                    let time = MusicalTime::from_ticks(time);
                     if let Some(existing) = l.points.iter_mut().find(|point| point.time == time) {
                         existing.value = l.target.clamp(value);
                         existing.segment = segment;

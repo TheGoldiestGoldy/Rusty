@@ -29,8 +29,8 @@ impl Studio {
                     return None;
                 }
                 let target = envelope.lane.target;
-                let (node, param, manual) = self.session_envelope_target(track, target)?;
-                Some(SessionEnvelope::new(node, param, manual, envelope.clone()))
+                let (node, param, _) = self.session_envelope_target(track, target)?;
+                Some(SessionEnvelope::new(node, param, envelope.clone()))
             })
             .collect()
     }
@@ -52,11 +52,9 @@ impl Studio {
             _ => None,
         };
         match target {
-            AutomationTarget::Volume if self.project.track_audible(track) => Some((
-                session_node()?,
-                AutomationParam::Gain,
-                self.project.source_gain(track),
-            )),
+            AutomationTarget::Volume => {
+                Some((session_node()?, AutomationParam::Gain, track.volume))
+            }
             AutomationTarget::Pan => Some((session_node()?, AutomationParam::Pan, track.pan)),
             AutomationTarget::Send { return_id } => {
                 let from = session_node()?;
@@ -152,7 +150,6 @@ impl Studio {
                         .map_or(0.0, |param| param.value as f32),
                 ))
             }
-            _ => None,
         }
     }
 
@@ -170,6 +167,31 @@ impl Studio {
                 .values_mut()
                 .find(|clip| clip.id == owner)
         })
+    }
+
+    fn selected_envelope(&self, owner: u64, index: usize) -> Option<(&Clip, &ClipEnvelope)> {
+        if self.view != View::Session || !self.show_clip_envelopes || self.detail != Detail::Clip {
+            return None;
+        }
+        let (_, clip) = self.selected_clip_pair()?;
+        (clip.id == owner).then_some((clip, clip.envelopes.get(index)?))
+    }
+
+    fn session_envelope_phase(&self, clip: &Clip, envelope: &ClipEnvelope) -> i64 {
+        let Some(meter) = self.session_meters.get(&clip.id) else {
+            return 0;
+        };
+        let Some((_, cycle_anchor)) = meter.overdub_state() else {
+            return 0;
+        };
+        let anchor = if envelope.loop_ticks.is_none() {
+            cycle_anchor
+        } else {
+            self.tick_at_frame(meter.state().2)
+        };
+        self.tick_at_frame(self.playhead_frame)
+            .saturating_sub(anchor)
+            .rem_euclid(envelope.length(clip.duration.ticks()))
     }
 
     fn session_envelope_editor(&mut self, ui: &mut egui::Ui, track_id: u64, clip: &Clip) {
@@ -227,8 +249,6 @@ impl Studio {
         let mut edits = Vec::new();
         let mut lengths = Vec::new();
         let owner = clip.id;
-        let meter = self.session_meters.get(&owner).cloned();
-        let at_tick = self.tick_at_frame(self.playhead_frame);
         egui::ScrollArea::vertical()
             .id_salt(("clip-envelopes", owner))
             .show(ui, |ui| {
@@ -281,18 +301,7 @@ impl Studio {
                             (id == owner && lane == index).then_some(point)
                         })
                         .collect::<Vec<_>>();
-                    let phase = meter
-                        .as_ref()
-                        .and_then(|meter| {
-                            let (_, cycle_anchor) = meter.overdub_state()?;
-                            let anchor = if linked {
-                                cycle_anchor
-                            } else {
-                                self.tick_at_frame(meter.state().2)
-                            };
-                            Some(at_tick.saturating_sub(anchor).rem_euclid(length))
-                        })
-                        .unwrap_or(0);
+                    let phase = self.session_envelope_phase(clip, envelope);
                     let painter = ui.painter_at(rect);
                     if let Some(edit) = automation_lane_ui(
                         ui,
@@ -400,10 +409,22 @@ mod session_clip_envelope_tests {
             value: 0.9,
             hold: false,
         });
+        studio.session_active.insert(1, copy);
+        studio.playhead_frame = 48_000;
+        let _graph = studio.compiled_graph_with_live(false).unwrap();
+        studio.playhead_frame += 12_000;
+        studio
+            .automation_selected
+            .extend([(copy, 0, 0), (copy, 0, 1)]);
+        studio.copy_selected_automation_points();
+        studio.paste_automation_points();
         let track = &studio.project.tracks[0];
         assert_eq!(track.session_slots[&1].envelopes[0].lane.points.len(), 1);
         assert!(track.automation.is_empty());
-        assert_eq!(track.session_slots[&2].envelopes[0].lane.points.len(), 2);
+        let points = &track.session_slots[&2].envelopes[0].lane.points;
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[1].time.ticks(), PPQ / 2);
+        assert_eq!(points[1].value, -0.5);
         let saved = daw_core::project_to_json(&studio.project, false).unwrap();
         let reopened = daw_core::load_project_bytes(&saved).unwrap();
         assert_eq!(

@@ -24,6 +24,7 @@ struct LiveRoute {
     gain: f32,
     pre_fader: bool,
     automation_audible: Option<bool>,
+    session_audible: Option<bool>,
 }
 
 impl LiveRoute {
@@ -138,6 +139,13 @@ impl Studio {
             });
         }
         for route in &mut self.live_routes {
+            if self.playing && self.playback_view == View::Session && route.send.is_some() && route.pre_fader {
+                let audible = route.send_audible(&self.project);
+                if route.session_audible != Some(audible) {
+                    commands.push(EngineCommand::SetSessionSendAudible { from: route.from, to: route.to, audible });
+                    route.session_audible = Some(audible);
+                }
+            }
             if self.playing && self.playback_view == View::Arrangement
                 && self.schedule.curves().iter().any(|curve| {
                     curve.node == route.from && curve.param == AutomationParam::Send { to: route.to }

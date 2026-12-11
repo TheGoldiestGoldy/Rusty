@@ -357,6 +357,42 @@ fn prepare_offline_plugin(
     prepare_live_plugin(insert, rate, instrument, true)
 }
 
+/// Session automation can temporarily control the same worker as the audio
+/// insert. Serialize its latest manual values in an isolated offline worker
+/// initialized with the existing opaque state. A live modulation value can
+/// never become the manual baseline through a project save.
+fn capture_project_insert_state(
+    insert: &ClapLiveInsert,
+    rate: u32,
+    live: &LivePluginControl,
+) -> Result<Vec<u8>, String> {
+    let timeout = Duration::from_millis(1_200);
+    if !live.has_session_automation() {
+        let state = live.capture_state(timeout)?;
+        // A clip may have launched while the state request was in flight.
+        if !live.has_session_automation() {
+            return Ok(state);
+        }
+    }
+
+    let values = live.manual_parameter_values()?;
+    let (mut effect, control, _runtime) = prepare_offline_plugin(insert, rate, false)?;
+    for batch in values.chunks(daw_engine::plugin_params::LIVE_PARAM_CAPACITY) {
+        for &(id, value) in batch {
+            effect.param(id, value);
+        }
+        for _ in 0..LIVE_BLOCK {
+            effect.process(daw_engine::StereoFrame::ZERO);
+        }
+    }
+    // The bridge drains the submitted frame batches before it writes the
+    // state request. Flush one block even if this insert exposes no knobs.
+    for _ in 0..LIVE_BLOCK {
+        effect.process(daw_engine::StereoFrame::ZERO);
+    }
+    control.capture_state(timeout)
+}
+
 /// Validate the *identity* as well as the encoding before handing untrusted
 /// native state to a third-party worker. Old state without a UID is accepted
 /// for backwards compatibility; current saves always include their class ID.
@@ -1344,16 +1380,43 @@ mod live_clap_tests {
             return;
         };
         // Session one: move the gain knob to 2.0 and save through the control path.
-        let first = filestate_insert(&bundle);
+        let mut first = filestate_insert(&bundle);
+        first.uid = 42;
         let (effect, control, runtime) = prepare_offline_plugin(&first, 48_000, false).unwrap();
         assert!(control.set_param(2, 0.5));
-        // The graph stays alive: project save captures state from a running worker.
-        let mut graph = tone_graph_through(effect);
-        for frame in 0..4_096_u64 {
-            graph.render_frame(frame);
-        }
-        let bytes = control.capture_state(Duration::from_millis(1_500)).unwrap();
-        drop(graph);
+        use daw_engine::session::{SessionClock, SessionEnvelope, SessionLane, SessionLaunch, SessionVoice, TrackLaunch};
+        let mut node = NodeSpec::audio(9, Source::Tone { frequency_hz: 440.0, phase: 0.0 });
+        node.effects.add_live(effect);
+        let clip = Clip {
+            id: 8, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::default()), scale_override: None,
+            envelopes: Vec::new(), groove: None, color: None, take_id: None,
+        };
+        let mut lane = AutomationLane::new(AutomationTarget::PluginParam { insert_uid: 42, param_id: 2 });
+        lane.set_point(MusicalTime::ZERO, 0.0);
+        let voice = SessionVoice::new(&clip).with_envelopes(vec![SessionEnvelope::new(
+            9, AutomationParam::Plugin { insert: 42, param: 2 },
+            daw_core::ClipEnvelope { lane, loop_ticks: None },
+        )]);
+        let clock = Arc::new(SessionClock::new(&daw_core::TempoMap::default(), 48_000).unwrap());
+        node.session = Some(SessionLane::new(clock, 0, vec![voice], None));
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(node).add_node(NodeSpec::master(MASTER_ID)).route(9, MASTER_ID, 1.0);
+        // The Session clip drives the authoritative worker's gain to zero.
+        // Project state must still capture manually selected gain 2.0.
+        let (mut driver, mut engine) = daw_engine::create_engine(builder.build().unwrap());
+        driver.immediate(EngineCommand::Play).unwrap();
+        let mut scratch = vec![0.0; 8_192];
+        engine.process_interleaved(&mut scratch, 2);
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(8);
+        driver.launch_session(launch).unwrap();
+        engine.process_interleaved(&mut scratch, 2);
+        assert!(control.has_session_automation());
+        assert!(scratch[4_096..].iter().all(|sample| sample.abs() < 0.0001));
+        let bytes = capture_project_insert_state(&first, 48_000, &control).unwrap();
+        drop(engine);
+        drop(driver);
         assert!(bytes.starts_with(b"RLV3"), "state is URI keyed");
         let blob = daw_core::plugin_state::PluginStateBlob::from_bytes(
             daw_core::plugin_state::FORMAT_LV2,

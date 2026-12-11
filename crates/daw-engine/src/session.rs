@@ -18,8 +18,8 @@ use std::sync::{
 mod streamed;
 use streamed::StreamedLoop;
 mod envelopes;
-use crate::arrangement_schedule::ArrangementAction;
 pub use envelopes::SessionEnvelope;
+pub(crate) use envelopes::{SessionEnvelopeAction, SessionFaderValue};
 
 /// Lane actions per launch, one per track position (the project's track limit).
 pub const SESSION_TRACKS: usize = daw_core::session::MAX_TRACKS;
@@ -1141,7 +1141,11 @@ impl SessionLane {
             .min(tick_frame(self.repeat_next))
     }
 
-    pub(crate) fn restore_envelopes(&mut self, frame: u64, actions: &mut Vec<ArrangementAction>) {
+    pub(crate) fn restore_envelopes(
+        &mut self,
+        frame: u64,
+        actions: &mut Vec<SessionEnvelopeAction>,
+    ) {
         self.prepared_frame = Some(frame);
         if self.curve_owner != self.active {
             if let Some(previous) = self.curve_owner {
@@ -1156,7 +1160,7 @@ impl SessionLane {
         }
     }
 
-    pub(crate) fn chase_envelopes(&mut self, frame: u64, actions: &mut Vec<ArrangementAction>) {
+    pub(crate) fn chase_envelopes(&mut self, frame: u64, actions: &mut Vec<SessionEnvelopeAction>) {
         self.curve_next = u64::MAX;
         if let Some(voice) = self.active.map(|index| &self.voices[index]) {
             for curve in &voice.envelopes {

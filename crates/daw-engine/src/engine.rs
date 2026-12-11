@@ -98,6 +98,15 @@ pub enum EngineCommand {
         node: u32,
         pan: f32,
     },
+    SetSessionFaderAudible {
+        node: u32,
+        audible: bool,
+    },
+    SetSessionSendAudible {
+        from: u32,
+        to: u32,
+        audible: bool,
+    },
     SetRouteGain {
         from: u32,
         to: u32,
@@ -121,6 +130,11 @@ pub enum EngineCommand {
         param: u16,
         value: f32,
         frames: u32,
+    },
+    ReleaseNativeEffect {
+        node: u32,
+        device: u64,
+        param: u16,
     },
     NoteOn {
         node: u32,
@@ -1287,6 +1301,7 @@ impl RenderEngine {
                 self.playing = false;
                 self.graph.clear_native_effect_automation();
                 self.graph.retain_plugin_automation(None);
+                self.graph.release_session_mixer();
                 self.graph.reset();
                 if let Some(old) = &mut self.fading {
                     old.release_midi_fx_notes();
@@ -1312,6 +1327,12 @@ impl RenderEngine {
             EngineCommand::SetPan { node, pan } => {
                 self.cancel_ramp(node, RampParam::Pan);
                 self.graph.set_pan(node, pan);
+            }
+            EngineCommand::SetSessionFaderAudible { node, audible } => {
+                self.graph.set_session_fader_audible(node, audible);
+            }
+            EngineCommand::SetSessionSendAudible { from, to, audible } => {
+                self.graph.set_session_send_audible(from, to, audible);
             }
             EngineCommand::RampPan {
                 node,
@@ -1379,6 +1400,14 @@ impl RenderEngine {
             } => {
                 self.graph
                     .automate_native_effect(node, device, param, value, frames);
+            }
+            EngineCommand::ReleaseNativeEffect {
+                node,
+                device,
+                param,
+            } => {
+                self.graph
+                    .release_session_native_parameter(node, device, param);
             }
             EngineCommand::NoteOn {
                 node,
@@ -1860,7 +1889,31 @@ impl RenderEngine {
             && let Some(actions) = self.graph.take_session_curve_actions(self.project_frame)
         {
             for &action in &actions {
-                self.apply_arrangement_action(action);
+                use crate::session::SessionEnvelopeAction;
+                match action {
+                    SessionEnvelopeAction::Fader { node, pan, value } => {
+                        self.graph.set_session_fader(node, pan, value)
+                    }
+                    SessionEnvelopeAction::Send { from, to, value } => {
+                        self.graph.set_session_send(from, to, value)
+                    }
+                    SessionEnvelopeAction::Arrangement(action) => {
+                        if let ArrangementAction::Command(EngineCommand::SetPluginParam {
+                            node,
+                            insert,
+                            ..
+                        })
+                        | ArrangementAction::Curve {
+                            node,
+                            param: AutomationParam::Plugin { insert, .. },
+                            ..
+                        } = action
+                        {
+                            self.graph.mark_session_plugin_automation(node, insert);
+                        }
+                        self.apply_arrangement_action(action);
+                    }
+                }
             }
             self.graph.put_session_curve_actions(actions);
         }
