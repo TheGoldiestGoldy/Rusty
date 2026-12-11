@@ -13,6 +13,7 @@ pub mod instruments;
 pub mod lnf1_params;
 pub mod meter;
 pub mod midi_file;
+pub mod midi_map;
 pub mod migrate;
 pub mod model;
 pub mod multisampler;

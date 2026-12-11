@@ -869,12 +869,14 @@ dependencies = [
 name = "daw-plugin-host"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "clack-extensions",
  "clack-host",
  "clap-sys",
  "daw-engine",
  "hound",
  "libc",
+ "rtrb 0.4.1",
  "rusty-test-clap",
  "serde",
  "serde_json",

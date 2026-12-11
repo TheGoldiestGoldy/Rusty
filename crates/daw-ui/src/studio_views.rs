@@ -737,6 +737,21 @@ impl Studio {
                     if tap_key.clicked() && !recording && self.tap_tempo(tap_now) {
                         action = Some("refresh");
                     }
+                    // MIDI learn and computer keyboard, beside TAP. Hidden in
+                    // the narrowest bar so the scope keeps its place.
+                    if ui.available_width() >= 1200.0 {
+                    if eg_key(ui, "midi_map", Vec2::new(metrics.click_key, 40.0), "MIDI", self.midi_mappings_panel, EgKeyStyle::Toggle)
+                        .help("MIDI LEARN", "Map a hardware control to a parameter or transport action. Key: Ctrl+M.").clicked() {
+                        self.midi_mappings_panel = !self.midi_mappings_panel;
+                    }
+                    if eg_key(ui, "computer_keys", Vec2::new(metrics.click_key, 40.0), "KEYS", self.computer_keyboard, EgKeyStyle::Toggle)
+                        .help("COMPUTER KEYS", "Play the selected MIDI track from the A-K row. Z/X octave, C/V velocity. Key: K.").clicked() {
+                        self.computer_keyboard = !self.computer_keyboard;
+                        if !self.computer_keyboard {
+                            self.computer_keyboard_release_all();
+                        }
+                    }
+                    }
                     // Time signature: BEATS/BAR over BEAT VALUE.
                     if self.time_signature_block(ui, &metrics, recording) {
                         action = Some("refresh");

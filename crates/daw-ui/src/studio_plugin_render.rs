@@ -69,6 +69,11 @@ impl Studio {
             return;
         }
         let is_vst2 = plugin.extension().is_some_and(|e| e == "so");
+        let is_lv2 = plugin.extension().is_some_and(|e| e == "lv2");
+        if is_lv2 {
+            self.error = Some("LV2 offline export arrives with brief 300".into());
+            return;
+        }
         if !plugin.exists() || !(is_vst3 || is_vst2 || is_clap) {
             self.error = Some("Selected native CLAP/VST2/VST3 plugin no longer exists".into());
             return;
@@ -274,7 +279,7 @@ impl Studio {
             "Choose a bundle to inspect its classes and assign a track insert, or render a selected clip to WAV."
         ).size(10.0).color(STUDIO_DIM));
         let plugins = self.plugin_paths.iter().filter(|p|
-            p.extension().is_some_and(|e| e == "vst3" || e == "so" || e == "clap"));
+            p.extension().is_some_and(|e| e == "vst3" || e == "so" || e == "clap" || e == "lv2"));
         if plugins.clone().next().is_none() {
             ui.colored_label(SUNSET, "No loadable bundles indexed. Use Rescan.");
         }
@@ -297,8 +302,9 @@ impl Studio {
         let format = self.plugin_selected.as_ref().and_then(|p| p.extension()?.to_str());
         let is_clap = format == Some("clap");
         let is_vst3 = format == Some("vst3");
+        let is_lv2 = format == Some("lv2");
         let previous_class = self.selected_class_id.clone();
-        if is_clap || is_vst3 {
+        if is_clap || is_vst3 || is_lv2 {
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(self.plugin_scan_job.is_none(), egui::Button::new("Inspect classes"))
                     .help("INSPECT", "Read the plug-in's classes in a safe process.").clicked() {
@@ -310,7 +316,7 @@ impl Studio {
                 }
                 if !self.plugin_classes.is_empty() {
                     let selected = self.plugin_classes.iter().find(|c| Some(&c.id) == self.selected_class_id.as_ref());
-                    if is_clap {
+                    if is_clap || is_lv2 {
                         egui::ComboBox::from_id_salt("rustie_clap_class")
                             .selected_text(selected.map_or("Select class", |c| &c.name))
                             .show_ui(ui, |ui| {
@@ -335,10 +341,12 @@ impl Studio {
         }
         let bundle_exists = self.plugin_selected.as_ref().is_some_and(|p| p.exists());
         let can_render = bundle_exists && (!is_clap || self.selected_class_id.is_some())
+            && !is_lv2
             && self.plugin_job.is_none() && self.selected_clip_pair().is_some();
         ui.horizontal(|ui| {
             if ui.add_enabled(can_render,
                 egui::Button::new("Render selected clip to WAV").small())
+                .on_disabled_hover_text(if is_lv2 { "LV2 offline export arrives with brief 300." } else { "Select a clip and a class first." })
                 .help("RENDER", "Render instrument MIDI or process audio in an isolated worker. Creates a separate WAV track.")
                 .clicked() {
                 self.plugin_render_start();
@@ -377,7 +385,7 @@ impl Studio {
         let mut live_action: Option<&'static str> = None;
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(can_change && track_id.is_some() &&
-                bundle_exists && class_fits && !same_insert && (is_vst3 || is_clap),
+                bundle_exists && class_fits && !same_insert && (is_vst3 || is_clap || is_lv2),
                 egui::Button::new(if same_insert { "Assigned to track" }
                     else if midi_track && selected_class.is_some_and(|class| class.supports_track(true)) {
                         "Assign instrument"

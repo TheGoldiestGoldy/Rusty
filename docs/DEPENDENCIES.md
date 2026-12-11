@@ -336,6 +336,8 @@ System libraries are resolved dynamically from the Linux distribution and are no
 | PulseAudio libpulse | LGPL-2.1-or-later | System dynamic library reached through cpal and pulseaudio-rs | https://www.freedesktop.org/wiki/Software/PulseAudio/ |
 | JACK libjack | LGPL-2.1-or-later | System dynamic client library reached through cpal/jack-sys | https://jackaudio.org/ |
 | LAME MP3 encoder (libmp3lame) | LGPL-2.0-or-later | Optional system dynamic library loaded for MP3 export | https://lame.sourceforge.io/ |
+| Lilv (liblilv-0) | ISC (individual Serd/Sord files also BSD-3-Clause) | System dynamic library linked by daw-plugin-host for LV2 discovery and hosting (launch 290) | https://github.com/lv2/lilv |
+| LV2 headers and specification bundles | ISC | Build/runtime data for the LV2 worker and in-tree test plug-ins; not linked into the UI | https://github.com/lv2/lv2 |
 | X11 client libraries (Xlib, Xcursor, Xi, Xinerama, Xrandr) | MIT/X11 family | System dynamic libraries reached through eframe/winit/glutin | https://www.x.org/ |
 | Wayland client libraries | MIT | System dynamic libraries reached through eframe/winit/glutin | https://wayland.freedesktop.org/ |
 | libxkbcommon | MIT/X11 family | System dynamic library reached through winit | https://xkbcommon.org/ |
