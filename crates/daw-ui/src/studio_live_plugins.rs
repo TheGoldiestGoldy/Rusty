@@ -375,6 +375,9 @@ fn capture_project_insert_state(
     }
 
     let values = live.manual_parameter_values()?;
+    if values.is_empty() {
+        return Ok(opaque);
+    }
     let mut snapshot = insert.clone();
     snapshot.class_id = class_id.to_owned();
     snapshot.state = if opaque.is_empty() {
@@ -384,7 +387,19 @@ fn capture_project_insert_state(
             format, class_id.to_owned(), rate, &opaque,
         )?)
     };
-    let (mut effect, control, _runtime) = prepare_offline_plugin(&snapshot, rate, false)?;
+    let (mut effect, control, runtime) = prepare_offline_plugin(&snapshot, rate, false)?;
+    capture_after_parameter_replay(&mut effect, &control, runtime.bridge_delay_blocks, &values, timeout)
+}
+
+fn capture_after_parameter_replay(
+    effect: &mut LivePluginEffect,
+    control: &LivePluginControl,
+    delay_blocks: usize,
+    values: &[(u32, f64)],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let missed = effect.missed_counter();
+    let before = missed.load(Ordering::Relaxed);
     for batch in values.chunks(daw_engine::plugin_params::LIVE_PARAM_CAPACITY) {
         for &(id, value) in batch {
             effect.param(id, value);
@@ -393,10 +408,14 @@ fn capture_project_insert_state(
             effect.process(daw_engine::StereoFrame::ZERO);
         }
     }
-    // The bridge drains the submitted frame batches before it writes the
-    // state request. Flush one block even if this insert exposes no knobs.
-    for _ in 0..LIVE_BLOCK {
+    // Read through the first output sample of the last submitted block.
+    // Offline `process` waits for this sequenced worker reply. An empty
+    // pipe receive may otherwise dispatch Save ahead of the final batch.
+    for _ in 0..delay_blocks.saturating_sub(1) * LIVE_BLOCK + 1 {
         effect.process(daw_engine::StereoFrame::ZERO);
+    }
+    if missed.load(Ordering::Relaxed) != before {
+        return Err("plug-in worker did not acknowledge the saved parameter values".into());
     }
     control.capture_state(timeout)
 }
@@ -1377,6 +1396,46 @@ mod live_clap_tests {
             last_touched: None,
             sidechain: None,
         }
+    }
+
+    #[test]
+    fn parameter_replay_waits_for_the_last_processed_block_before_save() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        let control = effect.control();
+        let bridge_control = control.clone();
+        let delay = daw_engine::live_plugin::LIVE_DELAY / LIVE_BLOCK;
+        effect.enable_offline_wait();
+        effect.set_bridge_delay_blocks(delay);
+        let values = (0..=daw_engine::plugin_params::LIVE_PARAM_CAPACITY as u32)
+            .map(|id| (id, 0.25))
+            .collect::<Vec<_>>();
+        let last = values.last().unwrap().0;
+        let bridge = std::thread::spawn(move || {
+            let mut last_value = None;
+            while !worker.stopped() {
+                if let Some(block) = worker.recv() {
+                    if let Some(param) = block.param_events().iter().find(|param| param.id == last) {
+                        // Force the final audio reply to lag behind submission.
+                        std::thread::sleep(Duration::from_millis(25));
+                        if let Some(request) = bridge_control.take_state_request() {
+                            bridge_control.deliver_state(request, Err("state overtook the final parameter block".into()));
+                        }
+                        last_value = Some(param.value);
+                    }
+                    assert!(worker.send(block));
+                }
+                if let Some(request) = bridge_control.take_state_request() {
+                    let state = last_value.map(|value| value.to_le_bytes().to_vec())
+                        .ok_or_else(|| "state overtook parameter replay".to_owned());
+                    bridge_control.deliver_state(request, state);
+                }
+                std::thread::yield_now();
+            }
+        });
+        let result = capture_after_parameter_replay(&mut effect, &control, delay, &values, Duration::from_secs(1));
+        drop(effect);
+        bridge.join().unwrap();
+        assert_eq!(result.unwrap(), 0.25_f64.to_le_bytes());
     }
 
     /// Acceptance (brief 300): state saved through the production control path
