@@ -88,7 +88,7 @@ impl Project {
             }
             // A comp segment must name a take on its own track. Otherwise
             // the segment's origin is lost on save and reopen.
-            if track.clips.iter().any(|clip| {
+            if track.all_clips().any(|clip| {
                 clip.take_id
                     .is_some_and(|id| !track.take_lanes.iter().any(|lane| lane.id == id))
             }) {
@@ -221,6 +221,26 @@ mod tests {
         other.take_lanes = with_take(2, None).tracks[0].take_lanes.clone();
         elsewhere.tracks.push(other);
         assert!(elsewhere.prepare_session().is_err());
+    }
+
+    #[test]
+    fn session_slot_comp_references_are_checked_too() {
+        let mut project = with_take(2, None);
+        let slot = Clip {
+            id: 9100,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
+            scale_override: None,
+            take_id: Some(4242),
+            groove: None,
+            color: None,
+        };
+        project.tracks[0].session_slots.insert(0, slot);
+        assert_eq!(
+            project.prepare_session(),
+            Err("comp segment names a take that is not on its track")
+        );
     }
 
     #[test]
