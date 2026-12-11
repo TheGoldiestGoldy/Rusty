@@ -43,6 +43,23 @@ mda Piano, ePiano, JX10 and DX10 ports and sample tables
   Source: https://github.com/hollance/mda-plugins-juce/tree/5527024
   Notice: crates/daw-engine/assets/mda/LICENSE.txt [10cf743b1d64]
 
+Signalsmith Stretch (time-stretch and pitch-shift algorithm, header-only C++)
+  Licence: MIT
+  Linkage: Vendored headers compiled into crates/daw-stretch (brief 240 slice 1; linked into a shipped binary once the engine uses it)
+  Source: https://github.com/Signalsmith-Audio/signalsmith-stretch/tree/88061fd4eda56a2353c5d65c74aa3f4ccf76f9da
+  Notice: crates/daw-stretch/vendor/LICENSE-signalsmith-stretch.txt [7154ecf162d9]
+
+Signalsmith Linear (FFT and STFT headers used by Signalsmith Stretch)
+  Licence: MIT
+  Linkage: Vendored headers compiled into crates/daw-stretch (brief 240 slice 1)
+  Source: https://github.com/Signalsmith-Audio/linear/tree/7bb1c8f36794d6980080ce817c91f8da8fe56a66
+  Notice: crates/daw-stretch/vendor/LICENSE-signalsmith-linear.txt [072b5e9eb5b2]
+
+GNU C++ standard library (libstdc++)
+  Licence: GPL-3.0-or-later WITH GCC-exception-3.1
+  Linkage: System dynamic runtime needed by the C++ stretch shim once it is linked into a shipped binary
+  Source: https://gcc.gnu.org/
+
 ALSA libasound
   Licence: LGPL-2.1-or-later
   Linkage: System dynamic library reached through cpal/alsa-sys and midir
@@ -1889,7 +1906,7 @@ zvariant_utils 4.2.0
   LICENSE: [23f18e03dc49]
 
 
-PART 4. LICENCE AND NOTICE TEXTS (191 unique)
+PART 4. LICENCE AND NOTICE TEXTS (193 unique)
 ----------------------------------------
 
 ========================================================================
@@ -9335,6 +9352,58 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+========================================================================
+[072b5e9eb5b2] first used by: Signalsmith Linear (FFT and STFT headers used by Signalsmith Stretch)
+========================================================================
+
+MIT License
+
+Copyright (c) 2025 Signalsmith Audio
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================================================
+[7154ecf162d9] first used by: Signalsmith Stretch (time-stretch and pitch-shift algorithm, header-only C++)
+========================================================================
+
+MIT License
+
+Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ========================================================================
 [42a35170233e] first used by: simd-adler32 LICENSE.md

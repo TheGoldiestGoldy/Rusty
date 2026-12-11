@@ -48,6 +48,26 @@ NON_CARGO_COMPONENTS = [
         "notice": "crates/daw-engine/assets/mda/LICENSE.txt",
     },
     {
+        "component": "Signalsmith Stretch (time-stretch and pitch-shift algorithm, header-only C++)",
+        "licence": "MIT",
+        "linkage": "Vendored headers compiled into crates/daw-stretch (brief 240 slice 1; linked into a shipped binary once the engine uses it)",
+        "source": "https://github.com/Signalsmith-Audio/signalsmith-stretch/tree/88061fd4eda56a2353c5d65c74aa3f4ccf76f9da",
+        "notice": "crates/daw-stretch/vendor/LICENSE-signalsmith-stretch.txt",
+    },
+    {
+        "component": "Signalsmith Linear (FFT and STFT headers used by Signalsmith Stretch)",
+        "licence": "MIT",
+        "linkage": "Vendored headers compiled into crates/daw-stretch (brief 240 slice 1)",
+        "source": "https://github.com/Signalsmith-Audio/linear/tree/7bb1c8f36794d6980080ce817c91f8da8fe56a66",
+        "notice": "crates/daw-stretch/vendor/LICENSE-signalsmith-linear.txt",
+    },
+    {
+        "component": "GNU C++ standard library (libstdc++)",
+        "licence": "GPL-3.0-or-later WITH GCC-exception-3.1",
+        "linkage": "System dynamic runtime needed by the C++ stretch shim once it is linked into a shipped binary",
+        "source": "https://gcc.gnu.org/",
+    },
+    {
         "component": "ALSA libasound",
         "licence": "LGPL-2.1-or-later",
         "linkage": "System dynamic library reached through cpal/alsa-sys and midir",
