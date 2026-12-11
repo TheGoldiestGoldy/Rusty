@@ -1764,6 +1764,54 @@ mod tests {
     }
 
     #[test]
+    fn clip_controller_envelope_restarts_with_each_loop() {
+        use daw_core::{MidiClip, MidiNote};
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let mut midi = MidiClip::new(vec![MidiNote {
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ / 4),
+            velocity: 100,
+            muted: false,
+        }]);
+        // A filter envelope across the whole one-bar clip.
+        midi.controller_mut(ControllerTarget::Cc(74)).set_point(0, 0.0, true);
+        midi.controller_mut(ControllerTarget::Cc(74))
+            .set_point(4 * PPQ, 1.0, true);
+        let clip = Clip {
+            id: 5,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(midi),
+            scale_override: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let voices = vec![SessionVoice::new(&clip).with_launch(ClipLaunch::default(), 0, 1)];
+        let mut lane = SessionLane::new(clock, 0, voices, None);
+        launch(&mut lane, 0, 0, TrackLaunch::Clip(5));
+        // One bar at 120 BPM is 96000 frames: the pass ends and restarts there.
+        run_all(&mut lane, 0, 96_001);
+        assert_eq!(lane.cycle_tick, 4 * PPQ, "the second pass started");
+        // The pass ended past tick 4*PPQ; the new one has already sent the
+        // value at tick 0 and waits for the first densified step at 1/4 beat.
+        let next = lane.voices[0].events[lane.next_event].tick;
+        assert_eq!(
+            next,
+            PPQ / 4,
+            "the envelope restarts from the clip top on every loop"
+        );
+        assert!(
+            lane.voices[0]
+                .events
+                .iter()
+                .any(|event| matches!(event.message, VoiceMessage::Midi(LiveMidiMessage::ControlChange(74, _)))),
+            "the clip carries its controller envelope"
+        );
+    }
+
+    #[test]
     fn follow_jump_to_scene_switches_to_that_rows_clip() {
         let follow = FollowAction {
             after: FollowAfter::Bars(1),
