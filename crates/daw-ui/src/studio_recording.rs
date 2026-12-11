@@ -1517,28 +1517,37 @@ impl Studio {
     }
 
     fn start_recording(&mut self) {
+        self.start_audio_take(None);
+    }
+
+    fn start_audio_take(&mut self, slot: Option<SessionRecordTarget>) {
         if self.recorder.is_some() { return; }
         if self.settings.calibration_job.is_some() {
             self.error = Some("finish the latency measurement before recording".into());
             return;
         }
-        if self.clip_count() >= MAX_CLIPS {
+        if slot.is_none() && self.clip_count() >= MAX_CLIPS {
             self.error = Some(format!("free an arrangement clip slot before recording (limit {MAX_CLIPS})"));
             return;
         }
-        if let Some(track) = self.project.tracks.iter().find(|track| Some(track.id) == self.selected_track)
+        let selected = slot.map(|target| target.track).or(self.selected_track);
+        if let Some(track) = self.project.tracks.iter().find(|track| Some(track.id) == selected)
             && let Some(tap) = track.input_tap
         {
-            self.start_track_take(track.id, tap);
+            if let Some(slot) = slot {
+                self.start_session_track_take(slot, tap);
+            } else {
+                self.start_track_take(track.id, tap);
+            }
             return;
         }
-        let target = self.selected_track.filter(|&id| self.project.tracks.iter()
+        let target = selected.filter(|&id| self.project.tracks.iter()
             .any(|track| track.id == id && track.kind == TrackKind::Audio));
-        if !self.arrangement_tracks_unfrozen(target) {
+        if slot.is_none() && !self.arrangement_tracks_unfrozen(target) {
             return;
         }
         self.capture_devices_now();
-        let (source, channels) = match self.track_capture_settings(self.selected_track) {
+        let (source, channels) = match self.track_capture_settings(selected) {
             Ok((source, channels)) => (source.clone(), channels),
             Err(error) => {
                 self.error = Some(error);
@@ -1574,13 +1583,15 @@ impl Studio {
                 .entry(track_id)
                 .or_insert_with(|| Arc::new(RecordingMonitor::new())),
         );
-        self.view = View::Arrangement;
+        if slot.is_none() {
+            self.view = View::Arrangement;
+        }
         let started_transport = !self.playing;
         self.prepare_recording_rate();
-        let timing = self.audio_recording_plan();
+        let mut timing = if slot.is_none() { self.audio_recording_plan() } else { None };
         // Start the song clock before arming capture so the WAV never includes
         // samples taken before Play.
-        if started_transport && timing.is_none() {
+        if started_transport && timing.is_none() && slot.is_none() {
             self.start_playback();
             if !self.playing {
                 self.error = Some("cannot start the transport for audio recording".into());
@@ -1599,7 +1610,19 @@ impl Studio {
         });
         match recording {
             Ok(parts) => {
-                if let Some(plan) = timing {
+                if let Some(target) = slot {
+                    let plan = self.session_record_plan(target);
+                    let input = TimedHardwareInput { clock: &parts.clock, source: &source, channels };
+                    if !self.begin_session_take(plan, None, Some(input)) {
+                        drop(parts.stream);
+                        parts.stopped.store(true, Ordering::Release);
+                        let _ = parts.writer.join();
+                        let _ = fs::remove_file(partial_path(&path));
+                        return;
+                    }
+                    self.session_record_target = slot;
+                    timing = Some(plan);
+                } else if let Some(plan) = timing {
                     let previous = self.playhead_frame;
                     self.playhead_frame = plan.play_from;
                     let input = TimedHardwareInput { clock: &parts.clock, source: &source, channels };
@@ -1613,7 +1636,7 @@ impl Studio {
                         return;
                     }
                 }
-                if let Some(track) = self.project.track_mut(track_id) {
+                if slot.is_none() && let Some(track) = self.project.track_mut(track_id) {
                     // Resolve Auto once a take actually opens. Future takes on
                     // this track then refuse an accidental silent substitution.
                     track.record_input = Some(input_name.clone());
@@ -1705,6 +1728,7 @@ impl Studio {
 
     fn finish_recording(&mut self) {
         let Some(mut recording) = self.recorder.take() else { return };
+        let slot = self.session_record_target.take();
         self.error = None;
         // Drop the capture stream *before* stopping the worker, guaranteeing
         // no more writes into the queue after the reader drains it.
@@ -1761,6 +1785,29 @@ impl Studio {
                 if let Err(error) = publication {
                     self.error = Some(error);
                     self.status = "recording not added to the project".into();
+                    return;
+                }
+                if let Some(slot) = slot {
+                    let plan = recording.timing.expect("Session takes always use a plan");
+                    if start_frame != plan.start {
+                        self.status = format!("wav take saved at {}", path.display());
+                        self.error = Some("the track tap missed the slot's start. import the saved wav to use it.".into());
+                        return;
+                    }
+                    if let Err(error) = self.prepare_recorded_take(&path, take) {
+                        self.status = format!("wav take saved at {}", path.display());
+                        self.error = Some(format!("could not prepare the saved take: {error}"));
+                        return;
+                    }
+                    let duration = self.session_take_duration(slot, plan, frames);
+                    if self.insert_session_recording(slot, ClipKind::Audio(AudioClip::new(path.clone())), duration) {
+                        self.status = format!("recorded audio into the slot • {dropped} dropped input frames");
+                    } else {
+                        self.status = format!("wav take saved at {}", path.display());
+                    }
+                    if interrupted || dropped > 0 {
+                        self.error = Some("audio capture was interrupted. review the saved take.".into());
+                    }
                     return;
                 }
                 if source_trim >= frames {
@@ -1973,13 +2020,18 @@ impl Studio {
             self.error = Some("finish the latency measurement before recording".into());
             return;
         }
+        if self.waiting_for_record_start() && self.session_record_target.is_some() {
+            self.cancel_session_take();
+            return;
+        }
         if self.waiting_for_record_start() {
             self.pause_playback();
             return;
         }
         if self.midi_take.is_some() {
+            let slot_take = self.session_record_target.is_some();
             self.finish_midi_take();
-            if self.playing { self.restart_for_edit(); }
+            if self.playing && !slot_take { self.restart_for_edit(); }
         } else if self.recorder.is_some() {
             self.finish_recording();
         } else {
