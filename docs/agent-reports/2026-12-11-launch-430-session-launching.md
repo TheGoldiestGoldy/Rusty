@@ -34,7 +34,10 @@ Branch `launch/430-session-launching`, worktree
 - Repeat retriggers on its rate step (cutting the pass short), legato starts
   the new clip at the previous clip's play position (notes before that
   position are skipped, resident audio keeps its offset), and follow actions
-  evaluate at the loop boundary from the saved seed with a bounded step set.
+  fire on their bar line (or after one pass for Linked) from the saved seed
+  with a bounded step set. The boundary tick is computed once per launch, so
+  the per-frame test is a single comparison and a pass longer than the follow
+  interval still switches mid-pass on the bar line.
 - All follow/legato/repeat work is arithmetic on prepared data and stays
   allocation-free (release `rt_no_alloc` test).
 
