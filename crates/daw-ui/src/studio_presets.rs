@@ -912,7 +912,7 @@ impl Studio {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             close = true;
         }
-        egui::Window::new("save preset")
+        eg_window("save preset")
             .id(egui::Id::new("save_device_preset"))
             .collapsible(false)
             .resizable(false)

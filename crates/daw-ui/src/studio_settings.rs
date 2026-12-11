@@ -425,7 +425,7 @@ impl Studio {
         }
         let mut open = true;
         let raise = self.settings.focus_search;
-        let window = egui::Window::new("SETTINGS")
+        let window = eg_window("settings")
             .id(egui::Id::new("settings_window"))
             .default_size(Vec2::new(720.0, 480.0))
             .resizable(true)

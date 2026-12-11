@@ -312,7 +312,7 @@ impl Studio {
         let name = track.name.clone();
         let mut confirmed = false;
         let mut cancelled = false;
-        egui::Window::new("confirm track removal")
+        eg_window("confirm track removal")
             .id(egui::Id::new("slate_delete_track"))
             .collapsible(false).resizable(false)
             .show(ctx, |ui| {
@@ -394,7 +394,7 @@ impl Studio {
         let id = *id;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new("rename track")
+        eg_window("rename track")
             .id(egui::Id::new("slate_track_rename"))
             .collapsible(false)
             .resizable(false)

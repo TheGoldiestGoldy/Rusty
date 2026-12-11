@@ -27,7 +27,7 @@ impl Studio {
         }
         let mut open = true;
         let mut action = None;
-        egui::Window::new("MISSING MEDIA")
+        eg_window("missing media")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)

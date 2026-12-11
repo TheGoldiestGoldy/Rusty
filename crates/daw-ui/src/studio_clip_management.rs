@@ -1183,7 +1183,7 @@ impl Studio {
         let Some((track,clip))=self.clip_delete else {return};
         let mut confirm=false;
         let mut cancel=false;
-        egui::Window::new("delete clip?")
+        eg_window("delete clip?")
             .id(egui::Id::new("delete_clip_dialog"))
             .collapsible(false).resizable(false)
             .show(ctx,|ui| {

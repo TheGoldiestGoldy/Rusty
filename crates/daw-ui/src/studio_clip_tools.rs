@@ -480,7 +480,7 @@ impl Studio {
         let Some(mut dialog) = self.slice_dialog.clone() else { return };
         let mut run = false;
         let mut close = false;
-        egui::Window::new("slice to drum rack")
+        eg_window("slice to drum rack")
             .id(egui::Id::new("slice_to_drum_rack"))
             .collapsible(false).resizable(false)
             .show(ctx, |ui| {

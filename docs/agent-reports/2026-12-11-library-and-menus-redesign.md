@@ -64,6 +64,15 @@ The owner asked for the Library and menus to be reimagined, then for the remaini
 | "every box the same size, components fit or use their box" (Channel) | The default-voice card and the drop socket share `EG_CARD_SIZE` (360 x 64). The card's copy is cut to one line. |
 | Library header and empty-state arrows | The three header keys (‹ › ↻) are equal 24 x 20 `eg_key`s with fitted glyphs. The SoundFont empty note uses the row glyph's column and size, a shorter line and a 20 px key. |
 
+### Pass 4: the other windows
+
+- New `eg_window(title)` in `ember_grid.rs`. All 19 floating windows (settings, devices & plug-ins, export arrangement, exporting, export complete, plug-in manager, plug-in tools, insert plug-in, choose plug-in class, midi mappings, missing media, recover autosave, delete clip, rename track, confirm track removal, rename marker, save preset, slice to drum rack, credits & licences) go through it. Each gets the black ground and smoke outline from the theme, an uppercase display title like ARRANGEMENT and SESSION, no collapse arrow and one default position. Window ids now come from the lowercase title.
+- In-window section titles (hardware midi, track midi input, midi out, project and global mappings, audio recording) use the same hairline group row as the Library instead of egui headings or a bare dim label.
+- Plug-in manager status words are lowercase (`enabled`, `disabled`, `blocked`).
+- Real captures: `windows-export-manager-insert.png` (export arrangement, plug-in manager, insert plug-in) and `windows-rename-remove.png` (rename track, confirm track removal). Settings was captured in pass 3.
+- **Not captured:** midi mappings (my keystroke did not open it), plug-in tools, choose plug-in class, missing media, recover autosave, delete clip, rename marker, save preset, slice to drum rack, credits, exporting and export complete. They share the same helper and theme, so they should match, but I have not seen them.
+- Verification: fmt, clippy `-D warnings` and daw-ui tests (520) pass. The full workspace passed on rerun at 1251 passed, 0 failed. One full run again had the 7 LV2 fixture failures in `daw-plugin-host`, which this branch does not touch; `cargo test -p daw-plugin-host` passes on its own, so I treat it as interference in the shared build folder, not a regression.
+
 ### Files
 
 Every `crates/daw-ui/src/studio*.rs` file whose copy changed (66 files), plus `ember_grid.rs` and `theme.rs`. No engine, project format, drag payload or audio-thread code changed.

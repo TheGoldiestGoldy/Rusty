@@ -577,7 +577,7 @@ impl Studio {
             MidiTarget::Transport(action) => action.label(),
             MidiTarget::Param(target) => target.label().to_owned(),
         });
-        egui::Window::new("MIDI MAPPINGS")
+        eg_window("midi mappings")
             .open(&mut open)
             .default_width(720.0)
             .show(ctx, |ui| {
@@ -603,7 +603,7 @@ impl Studio {
                     }
                 });
                 ui.separator();
-                ui.heading("project mappings");
+                eg_group_row(ui, "project mappings", None);
                 if rows.is_empty() {
                     ui.weak("no project mappings yet.");
                 }
@@ -657,7 +657,7 @@ impl Studio {
                     });
                     ui.separator();
                 }
-                ui.heading("global transport mappings");
+                eg_group_row(ui, "global transport mappings", None);
                 ui.small("saved in the app so transport pads work with every project.");
                 for (index, describe) in &global_rows {
                     ui.horizontal(|ui| {

@@ -191,7 +191,7 @@ impl Studio {
         let mut reload = None;
         let mut reset = false;
         let editable = self.plugin_graph_editable();
-        egui::Window::new("plug-in manager")
+        eg_window("plug-in manager")
             .id(egui::Id::new("plugin_manager_window"))
             .default_width(630.0)
             .open(&mut open)
@@ -217,11 +217,11 @@ impl Studio {
                         let name = bundle.file_stem().unwrap_or_default().to_string_lossy();
                         let format = plugin_format(bundle).unwrap_or("unknown format");
                         let label = if self.plugin_manager.blocked.contains_key(key) {
-                            format!("{name} · {format} · Blocked")
+                            format!("{name} · {format} · blocked")
                         } else if self.plugin_manager.disabled.contains(key) {
-                            format!("{name} · {format} · Disabled")
+                            format!("{name} · {format} · disabled")
                         } else {
-                            format!("{name} · {format} · Enabled")
+                            format!("{name} · {format} · enabled")
                         };
                         if ui.selectable_label(self.plugin_manager.selected.as_ref() == Some(key), label)
                             .help("BUNDLE", bundle.display().to_string()).clicked()

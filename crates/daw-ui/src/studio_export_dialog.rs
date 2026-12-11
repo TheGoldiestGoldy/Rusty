@@ -140,7 +140,7 @@ impl Studio {
 
     fn arrangement_export_window(&mut self, ctx: &egui::Context) {
         if let Some(job) = &self.export_job {
-            egui::Window::new("exporting")
+            eg_window("exporting")
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -165,7 +165,7 @@ impl Studio {
         }
         if let Some(summary) = &self.export_summary {
             let mut open = true;
-            egui::Window::new("export complete")
+            eg_window("export complete")
                 .open(&mut open)
                 .show(ctx, |ui| {
                     ui.label("measured from the exported files");
@@ -205,7 +205,7 @@ impl Studio {
         };
         let mut open = true;
         let mut export = false;
-        egui::Window::new("export arrangement").open(&mut open).collapsible(false).show(ctx, |ui| {
+        eg_window("export arrangement").open(&mut open).collapsible(false).show(ctx, |ui| {
             egui::ComboBox::from_id_salt("export-format").selected_text(options.format.label()).show_ui(ui, |ui| {
                 for format in ExportFormat::ALL {
                     if ui.selectable_value(&mut options.format, format, format.label()).changed() {

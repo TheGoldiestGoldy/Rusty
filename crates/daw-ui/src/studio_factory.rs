@@ -1306,7 +1306,7 @@ impl Studio {
         }
         let mut open = true;
         let library = self.factory.library.clone();
-        egui::Window::new("credits & licences")
+        eg_window("credits & licences")
             .open(&mut open)
             .default_size(Vec2::new(620.0, 520.0))
             .vscroll(true)

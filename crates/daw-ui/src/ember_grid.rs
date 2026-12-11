@@ -956,6 +956,18 @@ fn eg_disclosure_row(ui: &mut egui::Ui, id: egui::Id, label: &str, count: usize,
 
 /// An empty socket in a chain: a dashed outline the size of a device card
 /// and one line. It brightens while a Library row is being dragged.
+/// Every floating window: black ground and smoke outline (from the theme),
+/// and the title as an uppercase display legend like ARRANGEMENT or SESSION.
+/// The id comes from the title as written, so callers keep lowercase copy.
+fn eg_window(title: &str) -> egui::Window<'static> {
+    egui::Window::new(egui::RichText::new(title.to_uppercase()))
+        .id(egui::Id::new(("eg_window", title.to_owned())))
+        // No collapse arrow on any window, and a first position clear of the
+        // logo and transport; a window remembers where it was moved to.
+        .collapsible(false)
+        .default_pos(Pos2::new(380.0, 140.0))
+}
+
 /// A settings line: `name …… value`, the name dim on the left and the
 /// value right-aligned in mono. Long values are cut, never wrapped; the full
 /// text is in the hover.

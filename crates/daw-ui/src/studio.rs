@@ -4220,7 +4220,7 @@ impl eframe::App for Studio {
         });
         if self.show_devices {
             let mut open = true;
-            egui::Window::new("devices & plug-ins")
+            eg_window("devices & plug-ins")
                 .id(egui::Id::new("studio_devices_window"))
                 .default_width(720.0)
                 .default_height(450.0)

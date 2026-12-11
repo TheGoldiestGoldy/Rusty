@@ -2812,7 +2812,7 @@ impl Studio {
         let id = *id;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new("rename marker")
+        eg_window("rename marker")
             .id(egui::Id::new("slate_marker_rename"))
             .collapsible(false)
             .resizable(false)

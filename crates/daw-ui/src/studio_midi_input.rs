@@ -835,7 +835,7 @@ impl Studio {
     /// the clock slice and appears there when clock input ships.
     fn midi_device_editor(&mut self, ui: &mut egui::Ui, in_settings: bool) {
         ui.separator();
-        ui.heading("hardware midi");
+        eg_group_row(ui, "hardware midi", None);
         ui.weak("enable track for notes to the selected track and remote for midi learn. ports reconnect when plugged back in.");
         let ports = Self::midi_input_ports();
         let mut change: Option<(String, bool, bool, bool)> = None;
@@ -887,7 +887,7 @@ impl Studio {
             ui.weak("select a midi track to set its input port and channel.");
             return;
         };
-        ui.heading("track midi input");
+        eg_group_row(ui, "track midi input", None);
         let ports = Self::midi_input_ports();
         let current = self.project.tracks.iter()
             .find(|track| track.id == track_id)
@@ -940,7 +940,7 @@ impl Studio {
         }) else {
             return;
         };
-        ui.heading("midi out · external instrument");
+        eg_group_row(ui, "midi out · external instrument", None);
         let outputs = Self::midi_output_ports();
         let current = self.project.tracks.iter()
             .find(|track| track.id == track_id)

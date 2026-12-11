@@ -409,7 +409,7 @@ impl Studio {
         let mut open = true;
         let mut chosen = None;
         let now = unix_now();
-        egui::Window::new("RECOVER AUTOSAVE").open(&mut open).collapsible(false)
+        eg_window("recover autosave").open(&mut open).collapsible(false)
             .resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                 ui.label(egui::RichText::new("newest first. opening one keeps it unsaved, so use save as to keep it.")
                     .font(eg_mono(10.0)).color(EG_ASH));

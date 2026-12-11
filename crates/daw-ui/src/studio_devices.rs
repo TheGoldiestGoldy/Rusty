@@ -204,11 +204,7 @@ impl Studio {
     /// input device. Also shown in Settings > DEVICES.
     fn draw_hardware_inputs(&mut self, ui: &mut egui::Ui, in_settings: bool) {
         let recording_active = self.recorder.is_some();
-        ui.label(
-            egui::RichText::new("AUDIO RECORDING")
-                .size(11.0)
-                .color(STUDIO_DIM),
-        );
+        eg_group_row(ui, "audio recording", None);
 
         let audio_tracks = self
             .project

@@ -342,7 +342,7 @@ impl Studio {
     fn plugin_windows_ui(&mut self, ctx: &egui::Context) {
         if self.plugin_windows.tools {
             let mut open = true;
-            egui::Window::new("plug-in tools")
+            eg_window("plug-in tools")
                 .id(egui::Id::new("plugin_tools_window"))
                 .default_width(460.0)
                 .open(&mut open)
@@ -355,7 +355,7 @@ impl Studio {
         if self.plugin_windows.picker {
             let mut open = true;
             let mut chosen = None;
-            egui::Window::new("insert plug-in")
+            eg_window("insert plug-in")
                 .id(egui::Id::new("plugin_picker_window"))
                 .default_width(360.0)
                 .default_height(380.0)
@@ -404,7 +404,7 @@ impl Studio {
             let mut open = true;
             let mut chosen = None;
             let track = self.project.tracks.iter().find(|track| track.id == target.track_id);
-            egui::Window::new("choose plug-in class")
+            eg_window("choose plug-in class")
                 .id(egui::Id::new("plugin_class_window"))
                 .collapsible(false)
                 .resizable(false)
