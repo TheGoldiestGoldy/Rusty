@@ -46,6 +46,9 @@ struct SaveResult {
     assets_bytes: u64,
     collected: bool,
     manifest_warning: Option<String>,
+    /// Sources that existed but could not be read consistently. The save kept
+    /// their recorded identity and reported them like a missing file.
+    skipped_media: Vec<String>,
 }
 
 /// A pending autosave. Its revision may belong to a project that has since closed.
@@ -221,24 +224,45 @@ impl Studio {
                         }
                     }
                     let sources = crate::project_media::referenced_paths(&project);
-                    let (manifest, rewrites, copied_files, copied_bytes) = if collect_media {
-                        let collected = crate::project_media::collect_into_project(
-                            &target,
-                            &sources,
-                            &previous,
-                            || false,
-                        )?;
-                        (
-                            collected.manifest,
-                            collected.rewritten_sources,
-                            collected.copied_files,
-                            collected.copied_bytes,
-                        )
-                    } else {
-                        let (manifest, rewrites) =
-                            crate::project_media::manifest_for_project(&target, &sources, &previous)?;
-                        (manifest, rewrites, 0, 0)
-                    };
+                    let (manifest, rewrites, copied_files, copied_bytes, skipped_media) =
+                        if collect_media {
+                            let collected = crate::project_media::collect_into_project(
+                                &target,
+                                &sources,
+                                &previous,
+                                || false,
+                            )?;
+                            (
+                                collected.manifest,
+                                collected.rewritten_sources,
+                                collected.copied_files,
+                                collected.copied_bytes,
+                                collected
+                                    .skipped
+                                    .into_iter()
+                                    .map(|skipped| {
+                                        format!("{}: {}", skipped.path.display(), skipped.reason)
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            let (manifest, rewrites, skipped) =
+                                crate::project_media::manifest_for_project(
+                                    &target, &sources, &previous,
+                                )?;
+                            (
+                                manifest,
+                                rewrites,
+                                0,
+                                0,
+                                skipped
+                                    .into_iter()
+                                    .map(|skipped| {
+                                        format!("{}: {}", skipped.path.display(), skipped.reason)
+                                    })
+                                    .collect(),
+                            )
+                        };
                     let assets_count = manifest.assets.len();
                     let assets_bytes = manifest
                         .assets
@@ -269,6 +293,7 @@ impl Studio {
                         assets_bytes,
                         collected: collect_media,
                         manifest_warning,
+                        skipped_media,
                     })
                 });
             let _ = tx.send(result);
@@ -297,10 +322,21 @@ impl Studio {
                     format!("saved {} ({} kb, {} ms)", job.path.display(),
                         result.project_bytes.div_ceil(1024), job.started.elapsed().as_millis())
                 };
+                let mut save_warnings = Vec::new();
                 if let Some(warning) = &result.manifest_warning {
-                    self.error = Some(format!(
+                    save_warnings.push(format!(
                         "project saved, but its media manifest was left untouched: {warning}"
                     ));
+                }
+                if !result.skipped_media.is_empty() {
+                    save_warnings.push(format!(
+                        "project saved; {} media file(s) could not be read and kept their last identity: {}",
+                        result.skipped_media.len(),
+                        result.skipped_media.join("; ")
+                    ));
+                }
+                if !save_warnings.is_empty() {
+                    self.error = Some(save_warnings.join(" "));
                 }
                 // Edits made while the thread wrote stay unsaved.
                 if self.history.revision() == job.revision { self.dirty = false; }

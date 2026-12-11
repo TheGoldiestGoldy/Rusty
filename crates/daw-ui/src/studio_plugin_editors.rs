@@ -54,9 +54,10 @@ impl Studio {
         let Some(insert) = self.project.tracks.iter().find(|track| track.id == track_id)
             .and_then(|track| track.live_inserts.get(index)) else { return; };
         if insert.bundle.extension().is_some_and(|ext| ext == "lv2") {
-            // Native LV2 UIs are brief 300. The generic parameter card stays
-            // available without pretending a window is opening.
-            self.status = "lv2 plug-in editors arrive with brief 300; use the parameter card".into();
+            // Rusty does not host LV2 plug-in windows (ui:X11UI needs a UI
+            // library the app does not ship). The generic parameter card is the
+            // editor; say so instead of pretending a window is opening.
+            self.status = "this lv2 plug-in has no rusty window; use its parameter card".into();
             return;
         }
         let Some(uid) = Some(insert.uid) else { return; };
@@ -254,6 +255,34 @@ impl Studio {
 #[cfg(test)]
 mod plugin_editor_tests {
     use super::*;
+
+    #[test]
+    fn an_lv2_insert_opens_the_parameter_card_not_a_window() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("lv2 editor", Tempo::default());
+        studio.project.tracks.clear();
+        studio.project.tracks.push(Track::new(1, "Compressed", TrackKind::Audio));
+        studio.project.tracks[0].live_inserts = vec![ClapLiveInsert {
+            uid: 0,
+            bundle: PathBuf::from("/usr/lib/lv2/example.lv2"),
+            class_id: "urn:example".into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        }];
+        studio.open_plugin_editor(1, 0);
+        assert!(studio.plugin_editors.is_empty(), "no window wish was queued");
+        assert!(
+            studio.status.contains("parameter card"),
+            "status: {}",
+            studio.status
+        );
+        assert!(!studio.status.contains("brief 300"));
+        // Toggling again stays a no-op instead of recording an editor.
+        studio.toggle_plugin_editor(1, 0);
+        assert!(studio.plugin_editors.is_empty());
+    }
 
     #[test]
     fn a_stopped_engine_still_reaches_the_worker_through_control_packets() {

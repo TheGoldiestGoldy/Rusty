@@ -354,10 +354,6 @@ fn prepare_offline_plugin(
     rate: u32,
     instrument: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
-    if insert.bundle.extension().is_some_and(|ext| ext == "lv2") {
-        // Brief 300 owns LV2 state paths, editors and export parity.
-        return Err("lv2 offline export arrives with brief 300".into());
-    }
     prepare_live_plugin(insert, rate, instrument, true)
 }
 
@@ -1079,6 +1075,8 @@ pub(crate) fn probe_live_lv2_timeout(path: &Path, uri: &str, rate: u32) -> Resul
 #[cfg(test)]
 mod live_clap_tests {
     use super::*;
+    use std::path::Path;
+    use std::process::Command;
 
     fn run_real_offline_plugin(insert: ClapLiveInsert, instrument: bool) {
         let (effect, control, runtime) =
@@ -1251,20 +1249,229 @@ mod live_clap_tests {
         assert!(prepare_live_clap(&config, 44_100).is_err());
     }
 
+    /// Compile the in-tree LV2 fixture bundle with the system compiler. `None`
+    /// (with a printed reason) when the tools or the worker binary are absent.
+    fn lv2_fixture() -> Option<(PathBuf, PathBuf)> {
+        let exe = std::env::current_exe().ok()?;
+        let worker = exe
+            .ancestors()
+            .skip(1)
+            .take(6)
+            .map(|dir| dir.join("daw-plugin-host"))
+            .find(|candidate| candidate.is_file());
+        let Some(worker) = worker else {
+            eprintln!("skipped: run `cargo test --workspace` to build the plug-in worker");
+            return None;
+        };
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../daw-plugin-host/tests/fixtures/05-lv2");
+        let flags = Command::new("pkg-config")
+            .args(["--cflags-only-I", "lv2"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())?;
+        let flags = String::from_utf8_lossy(&flags.stdout).into_owned();
+        let root = std::env::temp_dir().join(format!("rusty-lv2-ui-{}", std::process::id()));
+        let bundle = root.join("rusty-test.lv2");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&bundle).unwrap();
+        for name in ["fixture.ttl", "manifest.ttl"] {
+            fs::copy(source.join("rusty-test.lv2").join(name), bundle.join(name)).unwrap();
+        }
+        for (src, out) in [
+            ("fixture.c", "rusty-test.so"),
+            ("stereo.c", "rusty-stereo.so"),
+            ("filestate.c", "rusty-filestate.so"),
+        ] {
+            let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+                .args(["-std=c11", "-O2", "-fPIC", "-shared", "-fvisibility=hidden"])
+                .args(flags.split_whitespace())
+                .arg(source.join(src))
+                .arg("-o")
+                .arg(bundle.join(out))
+                .status()
+                .ok()?;
+            assert!(status.success(), "fixture {src} failed to compile");
+        }
+        // SAFETY: every test that sets these variables sets identical values.
+        unsafe {
+            std::env::set_var("RUSTY_PLUGIN_WORKER", &worker);
+            std::env::set_var("LV2_PATH", &root);
+        }
+        Some((worker, bundle))
+    }
+
+    fn tone_graph_through(effect: LivePluginEffect) -> daw_engine::AudioGraph {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut spec = NodeSpec::audio(
+            9,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        );
+        spec.effects.add_live(effect);
+        builder
+            .add_node(spec)
+            .add_node(NodeSpec::master(MASTER_ID))
+            .route(9, MASTER_ID, 1.0);
+        builder.build().unwrap()
+    }
+
+    fn render_tone_through(effect: LivePluginEffect, frames: usize) -> Vec<f32> {
+        let mut graph = tone_graph_through(effect);
+        (0..frames).map(|frame| graph.render_frame(frame as u64).left).collect()
+    }
+
+    fn filestate_insert(bundle: &Path) -> ClapLiveInsert {
+        ClapLiveInsert {
+            uid: 0,
+            bundle: bundle.to_path_buf(),
+            class_id: "urn:rusty:test:lv2:filestate".into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        }
+    }
+
+    /// Acceptance (brief 300): state saved through the production control path
+    /// survives a cold reopen, and normal playback and offline export render
+    /// the same samples through the real isolated worker.
     #[test]
-    fn lv2_offline_export_is_deferred_to_brief_300() {
+    fn lv2_file_state_reopens_cold_and_export_matches_playback() {
+        let Some((_worker, bundle)) = lv2_fixture() else {
+            return;
+        };
+        // Session one: move the gain knob to 2.0 and save through the control path.
+        let first = filestate_insert(&bundle);
+        let (effect, control, runtime) = prepare_offline_plugin(&first, 48_000, false).unwrap();
+        assert!(control.set_param(2, 0.5));
+        // The graph stays alive: project save captures state from a running worker.
+        let mut graph = tone_graph_through(effect);
+        for frame in 0..4_096_u64 {
+            graph.render_frame(frame);
+        }
+        let bytes = control.capture_state(Duration::from_millis(1_500)).unwrap();
+        drop(graph);
+        assert!(bytes.starts_with(b"RLV3"), "state is URI keyed");
+        let blob = daw_core::plugin_state::PluginStateBlob::from_bytes(
+            daw_core::plugin_state::FORMAT_LV2,
+            runtime.class_id.clone(),
+            48_000,
+            &bytes,
+        )
+        .unwrap();
+        runtime.bridge.join().unwrap();
+
+        // Session two: a new worker process restores it; the knob default is 1.0.
+        let mut reopened = filestate_insert(&bundle);
+        reopened.state = Some(blob);
+        let (mut live, live_control, live_runtime) =
+            prepare_live_plugin(&reopened, 48_000, false, false).unwrap();
+        // The normal entry keeps its deadline path; give the synthetic render
+        // the bounded wait the other bridge tests use.
+        live.enable_offline_wait();
+        let (export, _, export_runtime) = prepare_offline_plugin(&reopened, 48_000, false).unwrap();
+        let delay = live_runtime.bridge_delay_blocks * LIVE_BLOCK;
+        let frames = delay + 8 * LIVE_BLOCK;
+        let playback = render_tone_through(live, frames);
+        let exported = render_tone_through(export, frames);
+        drop(live_control);
+        let export_delay = export_runtime.bridge_delay_blocks * LIVE_BLOCK;
+        live_runtime.bridge.join().unwrap();
+        export_runtime.bridge.join().unwrap();
+
+        // Reference tone without any plug-in.
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::audio(
+                9,
+                Source::Tone {
+                    frequency_hz: 440.0,
+                    phase: 0.0,
+                },
+            ))
+            .add_node(NodeSpec::master(MASTER_ID))
+            .route(9, MASTER_ID, 1.0);
+        let mut graph = builder.build().unwrap();
+        let tone: Vec<f32> = (0..frames).map(|f| graph.render_frame(f as u64).left).collect();
+        assert_eq!(playback.len(), exported.len());
+        for n in 0..frames - delay.max(export_delay) {
+            assert!(
+                (playback[n + delay] - 2.0 * tone[n]).abs() < 1e-5,
+                "restored gain did not apply at {n}: {} vs {}",
+                playback[n + delay],
+                2.0 * tone[n]
+            );
+            assert!(
+                (exported[n + export_delay] - 2.0 * tone[n]).abs() < 1e-5,
+                "export differs from the restored gain at {n}"
+            );
+        }
+        let peak = |samples: &[f32]| samples.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        let checked = frames - delay.max(export_delay);
+        assert!(peak(&tone[..checked]) > 0.01, "reference tone is silent");
+        assert!(
+            (peak(&playback) - 2.0 * peak(&tone[..checked])).abs() < 1e-4,
+            "restored gain missing from playback peak"
+        );
+        assert!((peak(&exported) - peak(&playback)).abs() < 1e-6);
+    }
+
+    /// Opt-in, installed plug-ins: the export path and normal playback must
+    /// give the same samples for a real LV2 effect, with no fallback block.
+    fn assert_real_lv2_export_matches_playback(bundle: &str, uri: &str) {
+        let bundle = PathBuf::from(bundle);
         let insert = ClapLiveInsert {
-            uid: 1,
-            bundle: PathBuf::from("/tmp/test.lv2"),
-            class_id: "urn:test".into(),
+            uid: 0,
+            bundle: bundle.clone(),
+            class_id: uri.into(),
             enabled: true,
             state: None,
             last_touched: None,
             sidechain: None,
         };
-        assert_eq!(
-            prepare_offline_plugin(&insert, 48_000, false).err().unwrap(),
-            "lv2 offline export arrives with brief 300"
+        let (mut live, _live_control, live_runtime) =
+            prepare_live_plugin(&insert, 48_000, false, false).unwrap();
+        live.enable_offline_wait();
+        let live_missed = live.missed_counter();
+        let (export, _export_control, export_runtime) =
+            prepare_offline_plugin(&insert, 48_000, false).unwrap();
+        let export_missed = export.missed_counter();
+        let delay = live_runtime.bridge_delay_blocks * LIVE_BLOCK;
+        let export_delay = export_runtime.bridge_delay_blocks * LIVE_BLOCK;
+        let frames = delay.max(export_delay) + 48_000;
+        let playback = render_tone_through(live, frames);
+        let exported = render_tone_through(export, frames);
+        live_runtime.bridge.join().unwrap();
+        export_runtime.bridge.join().unwrap();
+        assert_eq!(live_missed.load(Ordering::Relaxed), 0, "playback fell back");
+        assert_eq!(export_missed.load(Ordering::Relaxed), 0, "export fell back");
+        let peak = playback.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+        assert!(peak > 0.001, "{uri} produced peak {peak}");
+        let worst = (0..frames - delay.max(export_delay))
+            .map(|n| (playback[n + delay] - exported[n + export_delay]).abs())
+            .fold(0.0_f32, f32::max);
+        eprintln!("{uri}: peak {peak:.5}, worst playback-vs-export difference {worst:e}");
+        assert!(worst < 1e-5, "export differs from playback by {worst}");
+    }
+
+    #[test]
+    #[ignore = "requires installed lsp-plugins LV2 and the built daw-plugin-host (RUSTY_PLUGIN_WORKER)"]
+    fn real_lsp_lv2_compressor_export_matches_playback() {
+        assert_real_lv2_export_matches_playback(
+            "/usr/lib/lv2/lsp-plugins.lv2",
+            "http://lsp-plug.in/plugins/lv2/compressor_stereo",
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed x42-plugins LV2 and the built daw-plugin-host (RUSTY_PLUGIN_WORKER)"]
+    fn real_x42_dpl_lv2_limiter_export_matches_playback() {
+        assert_real_lv2_export_matches_playback(
+            "/usr/lib/lv2/dpl.lv2",
+            "http://gareus.org/oss/lv2/dpl#stereo",
         );
     }
 

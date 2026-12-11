@@ -219,6 +219,12 @@ fn instrument_structure_changes(
     before: &daw_core::BuiltinInstrument,
     after: &daw_core::BuiltinInstrument,
 ) -> bool {
+    // Loading the same payload (an A/B side or a preset identical to the
+    // current sound) cannot change the graph, even for a SoundFont whose
+    // bank/preset normally has no live parameter path.
+    if before == after {
+        return false;
+    }
     if before.bank != after.bank {
         return true;
     }
@@ -1336,6 +1342,54 @@ mod preset_ui_tests {
     }
 
     #[test]
+    fn undo_of_a_knob_only_ab_switch_takes_the_live_path() {
+        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Eq3);
+        let target = PresetTarget::Effect { track, uid };
+        studio.compiled_graph().expect("graph compiles");
+        let set_first = |studio: &mut Studio, value: f32| {
+            let effect = studio
+                .effect_chain_mut(track)
+                .unwrap()
+                .iter_mut()
+                .find(|effect| effect.uid == uid)
+                .unwrap();
+            effect.set_param_value(0, value);
+        };
+        set_first(&mut studio, 6.0);
+        studio.switch_ab(target, daw_core::AbSide::B);
+        set_first(&mut studio, -9.0);
+        // Start history on side B, then switch back to A. The switch changes
+        // knob values and the persisted active side, but no graph structure.
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.switch_ab(target, daw_core::AbSide::A);
+        assert_eq!(effect_values(&studio, track, uid)[0], 6.0);
+        assert_eq!(studio.project.ab_side(track, uid), daw_core::AbSide::A);
+        let before_switch = studio.project.clone();
+        let selection = EditorSelection::default();
+        studio.history.observe(&mut studio.project, selection, false);
+        let compiles = studio.graph_compiles;
+        studio.history_step(false);
+        assert_eq!(effect_values(&studio, track, uid)[0], -9.0);
+        assert_eq!(studio.project.ab_side(track, uid), daw_core::AbSide::B);
+        assert_eq!(
+            studio.graph_compiles, compiles,
+            "undo of a knob-only A/B switch must not rebuild the graph"
+        );
+        assert!(
+            studio.only_effect_params_differ(&before_switch),
+            "A/B bookkeeping is not graph structure"
+        );
+        assert_eq!(
+            studio
+                .effect_params
+                .get(&(track, uid))
+                .map(|bank| bank.get(0)),
+            Some(-9.0),
+            "undo pushed the restored value to the live bank"
+        );
+    }
+
+    #[test]
     fn ab_side_survives_a_project_reopen() {
         let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Delay);
         let target = PresetTarget::Effect { track, uid };
@@ -1366,6 +1420,25 @@ mod preset_ui_tests {
             values[0]
         );
         assert!(!studio.fx_rebuild_pending, "MIDI A/B needs no rebuild");
+    }
+
+    #[test]
+    fn an_unchanged_soundfont_ab_switch_does_not_force_a_rebuild() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.clear();
+        let mut track = Track::new(3, "Strings", TrackKind::Midi);
+        track.instrument = Some(BuiltinInstrument::new("Orchestra.sf2", "Strings"));
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(3);
+        let target = PresetTarget::Instrument { track: 3 };
+        studio.soundfont_rebuild_pending = false;
+        studio.switch_ab(target, daw_core::AbSide::B);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.preset_ab_side(target), Some(daw_core::AbSide::B));
+        assert!(
+            !studio.soundfont_rebuild_pending,
+            "an unchanged SoundFont payload must not force restart_for_edit"
+        );
     }
 
     #[test]

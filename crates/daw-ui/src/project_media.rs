@@ -65,6 +65,17 @@ pub(crate) struct CollectionResult {
     pub(crate) rewritten_sources: HashMap<PathBuf, PathBuf>,
     pub(crate) copied_files: usize,
     pub(crate) copied_bytes: u64,
+    /// Referenced files that exist but could not be read without changing
+    /// under the reader. They keep any recorded identity and the rest of the
+    /// save continues, like an already-missing file.
+    pub(crate) skipped: Vec<SkippedSource>,
+}
+
+/// One media reference skipped because it could not be hashed consistently.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SkippedSource {
+    pub(crate) path: PathBuf,
+    pub(crate) reason: String,
 }
 
 /// A referenced file that could not be opened, with the identity recorded by
@@ -465,13 +476,16 @@ pub(crate) fn write_manifest_atomic(
     atomic_replace_owned(&path, parent, &bytes, "manifest")
 }
 
+/// Refreshed manifest, source rewrites and any sources skipped this save.
+pub(crate) type ManifestRefresh = (MediaManifest, HashMap<PathBuf, PathBuf>, Vec<SkippedSource>);
+
 /// Refresh hashes for every available reference while keeping prior records
 /// for currently missing files so a later relink can still verify them.
 pub(crate) fn manifest_for_project(
     project_file: &Path,
     sources: &[PathBuf],
     previous: &MediaManifest,
-) -> Result<(MediaManifest, HashMap<PathBuf, PathBuf>), String> {
+) -> Result<ManifestRefresh, String> {
     let project_file = absolute_path(project_file)?;
     let project_dir = project_file
         .parent()
@@ -480,6 +494,7 @@ pub(crate) fn manifest_for_project(
     // do not accumulate, while a still-missing file keeps its identity.
     let mut manifest = MediaManifest::default();
     let mut rewrites = HashMap::new();
+    let mut skipped = Vec::new();
     let mut unique_sources = sources.to_vec();
     unique_sources.sort();
     unique_sources.dedup();
@@ -503,7 +518,23 @@ pub(crate) fn manifest_for_project(
             }
             continue;
         }
-        let source_fingerprint = fingerprint(&absolute)?;
+        let source_fingerprint = match fingerprint(&absolute) {
+            Ok(fingerprint) => fingerprint,
+            Err(reason) => {
+                keep_previous_identity(
+                    previous,
+                    &project_file,
+                    &absolute,
+                    &mut manifest,
+                    &mut rewrites,
+                );
+                skipped.push(SkippedSource {
+                    path: absolute,
+                    reason,
+                });
+                continue;
+            }
+        };
         let local = relative_if_inside(project_dir, &absolute)?;
         let collected = previous
             .assets
@@ -535,7 +566,25 @@ pub(crate) fn manifest_for_project(
     }
     manifest.assets.sort_by(|a, b| a.path.cmp(&b.path));
     manifest.assets.dedup_by(|a, b| a.path == b.path);
-    Ok((manifest, rewrites))
+    Ok((manifest, rewrites, skipped))
+}
+
+/// A source that cannot be hashed right now keeps the identity recorded by
+/// the last save, exactly like an already-missing file. The save continues and
+/// the caller reports it through the normal save-warning channel.
+fn keep_previous_identity(
+    previous: &MediaManifest,
+    project_file: &Path,
+    source: &Path,
+    manifest: &mut MediaManifest,
+    rewrites: &mut HashMap<PathBuf, PathBuf>,
+) {
+    if let Some(asset) = expected_asset(previous, project_file, source) {
+        if !asset.path.is_absolute() {
+            rewrites.insert(source.to_path_buf(), asset.path.clone());
+        }
+        manifest.assets.push(asset);
+    }
 }
 
 pub(crate) fn resolve_project_path(project_dir: &Path, stored: &Path) -> Result<PathBuf, String> {
@@ -689,6 +738,7 @@ pub(crate) fn collect_into_project(
         rewritten_sources: HashMap::new(),
         copied_files: 0,
         copied_bytes: 0,
+        skipped: Vec::new(),
     };
     let mut by_digest = HashMap::<String, PathBuf>::new();
     for entry in &previous.assets {
@@ -741,7 +791,25 @@ pub(crate) fn collect_into_project(
             }
             continue;
         }
-        let source_fingerprint = fingerprint(&source)?;
+        let source_fingerprint = match fingerprint(&source) {
+            Ok(fingerprint) => fingerprint,
+            Err(reason) => {
+                // One busy or unreadable source must not fail the whole save.
+                // Keep its recorded identity for relink and collect the rest.
+                keep_previous_identity(
+                    previous,
+                    &project_file,
+                    &source,
+                    &mut result.manifest,
+                    &mut result.rewritten_sources,
+                );
+                result.skipped.push(SkippedSource {
+                    path: source,
+                    reason,
+                });
+                continue;
+            }
+        };
         let local = relative_if_inside(project_dir, &source)?;
         let target_relative = if let Some(local) = local {
             local
@@ -850,6 +918,11 @@ fn find_existing_digest(
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        // A crashed collect can leave an owned staging file behind. Its bytes
+        // are not durable media, so it must never become a manifest reference.
+        if entry.file_name().to_string_lossy().starts_with(".rusty-") {
+            continue;
+        }
         if !entry.file_type().is_ok_and(|kind| kind.is_file())
             || entry
                 .metadata()
@@ -871,6 +944,46 @@ fn find_existing_digest(
         }
     }
     Ok(None)
+}
+
+/// Remove abandoned collection/manifest temporaries from the project's own
+/// `media/` folder. Only owned `.rusty-*.tmp` regular files inside that one
+/// directory are touched; user files, other folders and symlinks are left
+/// alone. Best effort: a failed removal is retried on the next launch.
+pub(crate) fn sweep_orphaned_temporaries(project_file: &Path) -> usize {
+    let Some(media_dir) = project_file.parent().map(|dir| dir.join("media")) else {
+        return 0;
+    };
+    let Ok(metadata) = fs::symlink_metadata(&media_dir) else {
+        return 0;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(&media_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".rusty-") || !name.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_file() || kind.is_symlink() {
+            continue;
+        }
+        if fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        let _ = sync_directory(&media_dir);
+    }
+    removed
 }
 
 fn copy_unique_verified(
@@ -1509,6 +1622,98 @@ mod tests {
         );
         assert!(!result.rewritten_sources.contains_key(&missing));
         assert!(result.rewritten_sources.contains_key(&present));
+    }
+
+    #[test]
+    fn orphaned_collect_temporaries_are_never_adopted_and_are_swept() {
+        let temp = TempDir::new();
+        let project = temp.0.join("Song");
+        fs::create_dir(&project).unwrap();
+        let project_file = project.join("Song.rusty");
+        fs::write(&project_file, b"project").unwrap();
+        let source = temp.0.join("take.wav");
+        fs::write(&source, b"durable take").unwrap();
+        let media = project.join("media");
+        fs::create_dir(&media).unwrap();
+        let orphan = media.join(".rusty-collect-999-0.tmp");
+        fs::write(&orphan, b"durable take").unwrap();
+        fs::write(media.join("notes.txt"), b"user file").unwrap();
+
+        let result = collect_into_project(
+            &project_file,
+            std::slice::from_ref(&source),
+            &MediaManifest::default(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(result.copied_files, 1, "the orphan is not a durable asset");
+        assert_eq!(
+            result.rewritten_sources[&source],
+            PathBuf::from("media/take.wav")
+        );
+        assert_eq!(result.manifest.assets.len(), 1);
+        assert_eq!(
+            result.manifest.assets[0].path,
+            PathBuf::from("media/take.wav"),
+            "an owned staging file never becomes a manifest reference"
+        );
+
+        assert_eq!(sweep_orphaned_temporaries(&project_file), 1);
+        assert!(!orphan.exists());
+        assert_eq!(fs::read(media.join("take.wav")).unwrap(), b"durable take");
+        assert_eq!(
+            fs::read(media.join("notes.txt")).unwrap(),
+            b"user file",
+            "the sweep only removes owned temporaries"
+        );
+    }
+
+    #[test]
+    fn unreadable_source_is_skipped_and_reported_while_the_save_completes() {
+        let temp = TempDir::new();
+        let project = temp.0.join("Song");
+        fs::create_dir(&project).unwrap();
+        let project_file = project.join("Song.rusty");
+        fs::write(&project_file, b"project").unwrap();
+        // A directory at the reference path exists but cannot be hashed as a
+        // media file: the same error path as a file changing under the reader.
+        let unreadable = temp.0.join("busy.wav");
+        fs::create_dir(&unreadable).unwrap();
+        let other = temp.0.join("other.wav");
+        fs::write(&other, b"other audio").unwrap();
+
+        let result = collect_into_project(
+            &project_file,
+            &[unreadable.clone(), other.clone()],
+            &MediaManifest::default(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(result.copied_files, 1);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].path, unreadable);
+        assert!(!result.skipped[0].reason.is_empty());
+        assert_eq!(result.manifest.assets.len(), 1);
+        assert_eq!(
+            result.manifest.assets[0].path,
+            PathBuf::from("media/other.wav")
+        );
+        assert!(!result.rewritten_sources.contains_key(&unreadable));
+        assert!(
+            result.rewritten_sources.contains_key(&other),
+            "the rest of the save still collects"
+        );
+        assert_eq!(
+            fs::read(project.join("media/other.wav")).unwrap(),
+            b"other audio"
+        );
+
+        // The no-collect Save path skips and reports the same source.
+        let (manifest, rewrites, skipped) =
+            manifest_for_project(&project_file, &[unreadable], &MediaManifest::default()).unwrap();
+        assert!(manifest.assets.is_empty());
+        assert!(rewrites.is_empty());
+        assert_eq!(skipped.len(), 1);
     }
 
     #[test]
