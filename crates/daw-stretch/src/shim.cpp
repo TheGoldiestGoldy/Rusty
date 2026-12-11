@@ -5,16 +5,26 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
+#include <memory>
 #include <new>
+#include <utility>
 #include "signalsmith-stretch.h"
 
 using Stretch = signalsmith::stretch::SignalsmithStretch<float>;
 
 struct ss_handle {
-    Stretch stretch;
+    std::unique_ptr<Stretch> stretch;
     int channels;
-    explicit ss_handle(long seed) : stretch(seed), channels(0) {}
+    int sample_rate;
+    int preset;
+    unsigned int seed;
+    explicit ss_handle(long seed_) : stretch(new Stretch((long)seed_)), channels(0), sample_rate(0), preset(0), seed((unsigned int)seed_) {}
 };
+
+static void configure(Stretch &s, int channels, int sample_rate, int preset) {
+    if (preset == 0) s.presetDefault(channels, (float)sample_rate, true);
+    else s.presetCheaper(channels, (float)sample_rate, true);
+}
 
 extern "C" {
 
@@ -22,35 +32,54 @@ extern "C" {
 //         1 = cheaper (split computation). Returns null on bad arguments or OOM.
 ss_handle *ss_create(int channels, int sample_rate, int preset, unsigned int seed) {
     if (channels < 1 || channels > 2 || sample_rate < 8000 || sample_rate > 384000) return nullptr;
+    ss_handle *h = nullptr;
     try {
-        auto *h = new ss_handle((long)seed);
+        h = new ss_handle((long)seed);
         h->channels = channels;
-        if (preset == 0) h->stretch.presetDefault(channels, (float)sample_rate, true);
-        else if (preset == 1) h->stretch.presetCheaper(channels, (float)sample_rate, true);
-        else { delete h; return nullptr; }
+        h->sample_rate = sample_rate;
+        h->preset = preset;
+        if (preset != 0 && preset != 1) { delete h; return nullptr; }
+        configure(*h->stretch, channels, sample_rate, preset);
         return h;
     } catch (...) {
+        // An allocation failure after the handle exists must not leak it.
+        delete h;
         return nullptr;
     }
 }
 
 void ss_destroy(ss_handle *h) { delete h; }
-void ss_reset(ss_handle *h) { h->stretch.reset(); }
-int ss_input_latency(const ss_handle *h) { return h->stretch.inputLatency(); }
-int ss_output_latency(const ss_handle *h) { return h->stretch.outputLatency(); }
-int ss_block_samples(const ss_handle *h) { return h->stretch.blockSamples(); }
-int ss_interval_samples(const ss_handle *h) { return h->stretch.intervalSamples(); }
-void ss_set_transpose_semitones(ss_handle *h, float semitones) { h->stretch.setTransposeSemitones(semitones); }
+
+// Rebuilds the algorithm exactly as ss_create did, with the original seed, so a
+// restart reproduces a fresh instance's bits (reset() alone keeps the random
+// number stream position). Allocates: never call from the audio thread.
+// Returns 1 on success, 0 if allocation failed (the old state is kept).
+int ss_restart(ss_handle *h) {
+    try {
+        std::unique_ptr<Stretch> fresh(new Stretch((long)h->seed));
+        configure(*fresh, h->channels, h->sample_rate, h->preset);
+        h->stretch = std::move(fresh);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+void ss_reset(ss_handle *h) noexcept { h->stretch->reset(); }
+int ss_input_latency(const ss_handle *h) { return h->stretch->inputLatency(); }
+int ss_output_latency(const ss_handle *h) { return h->stretch->outputLatency(); }
+int ss_block_samples(const ss_handle *h) { return h->stretch->blockSamples(); }
+int ss_interval_samples(const ss_handle *h) { return h->stretch->intervalSamples(); }
+void ss_set_transpose_semitones(ss_handle *h, float semitones) { h->stretch->setTransposeSemitones(semitones); }
 
 // `preroll` is `channels` pointers to `frames` samples each.
-void ss_seek(ss_handle *h, const float *const *preroll, int frames, double playback_rate) {
-    h->stretch.seek(preroll, frames, playback_rate);
+void ss_seek(ss_handle *h, const float *const *preroll, int frames, double playback_rate) noexcept {
+    h->stretch->seek(preroll, frames, playback_rate);
 }
 
 // `input` is `channels` pointers to `in_frames` samples, `output` `channels`
 // pointers to `out_frames` samples; the length ratio is the stretch.
-void ss_process(ss_handle *h, const float *const *input, int in_frames, float *const *output, int out_frames) {
-    h->stretch.process(input, in_frames, output, out_frames);
+void ss_process(ss_handle *h, const float *const *input, int in_frames, float *const *output, int out_frames) noexcept {
+    h->stretch->process(input, in_frames, output, out_frames);
 }
 
 }  // extern "C"
