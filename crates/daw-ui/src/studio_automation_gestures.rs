@@ -185,7 +185,7 @@ impl Studio {
         self.dirty = true;
         self.refresh_arrangement_schedule();
         self.status = format!(
-            "Recording {} automation · {}",
+            "recording {} automation · {}",
             self.automation_lane_label(track, target).to_lowercase(),
             if latch_holding { "latch" } else { "touch" }
         );
@@ -249,7 +249,7 @@ impl Studio {
             self.dirty = true;
             self.refresh_arrangement_schedule();
             self.status = format!(
-                "{} automation bypassed by touch · RE-ENABLE restores it",
+                "{} automation bypassed by touch · re-enable restores it",
                 self.automation_lane_label(track, target)
             );
         }
@@ -332,7 +332,7 @@ impl Studio {
         }
         self.dirty = true;
         self.refresh_arrangement_schedule();
-        self.status = format!("Recorded {label} automation · {points} points");
+        self.status = format!("recorded {label} automation · {points} points");
     }
 
     /// Transport stop or pause ends a latch write.
@@ -348,9 +348,9 @@ impl Studio {
         if !self.automation_armed {
             // Disarming is the explicit latch release.
             self.finish_automation_writes();
-            self.status = "Automation disarmed".into();
+            self.status = "automation disarmed".into();
         } else {
-            self.status = "Automation armed · knob moves write into their lanes".into();
+            self.status = "automation armed · knob moves write into their lanes".into();
         }
     }
 
@@ -408,7 +408,7 @@ impl Studio {
         }
         self.dirty = true;
         self.refresh_arrangement_schedule();
-        self.status = format!("Re-enabled {restored} automation lane(s)");
+        self.status = format!("re-enabled {restored} automation lane(s)");
     }
 }
 

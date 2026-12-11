@@ -27,11 +27,11 @@ impl ExportFormat {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Wav16 => "WAV 16-bit",
-            Self::Wav24 => "WAV 24-bit",
-            Self::WavFloat => "WAV 32-bit float",
-            Self::Flac16 => "FLAC 16-bit",
-            Self::Flac24 => "FLAC 24-bit",
+            Self::Wav16 => "wav 16-bit",
+            Self::Wav24 => "wav 24-bit",
+            Self::WavFloat => "wav 32-bit float",
+            Self::Flac16 => "flac 16-bit",
+            Self::Flac24 => "flac 24-bit",
             Self::Mp3Cbr => "MP3 CBR",
             Self::Mp3V0 => "MP3 V0",
             Self::Midi => "MIDI",
@@ -75,7 +75,7 @@ fn export_wav_spec(rate: u32, bits: Option<u16>) -> hound::WavSpec {
 
 fn export_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
-        Err("Export cancelled".into())
+        Err("export cancelled".into())
     } else {
         Ok(())
     }
@@ -136,7 +136,7 @@ fn write_export_pcm(
                 &mut chunks,
             )?;
         }
-        ExportFormat::Midi => return Err("MIDI does not use the audio encoder".into()),
+        ExportFormat::Midi => return Err("midi does not use the audio encoder".into()),
     }
     let mut loudness = daw_engine::LoudnessMeter::new(rate);
     let mut peak = daw_engine::TruePeakMeter::new(rate);
@@ -216,7 +216,7 @@ fn export_wav_chunks(
                 .map(|_| {
                     samples
                         .next()
-                        .ok_or("Short PCM input".to_owned())?
+                        .ok_or("short pcm input".to_owned())?
                         .map_err(export_error)
                 })
                 .collect(),
@@ -246,7 +246,7 @@ fn resample_export_wav(
         .saturating_mul(u64::from(to))
         .div_ceil(u64::from(from));
     if expected > MAX_WAV_FRAMES {
-        return Err("Resampled PCM exceeds the WAV staging limit".into());
+        return Err("resampled pcm exceeds the wav staging limit".into());
     }
     let mut skip = resampler.output_delay();
     let mut read = 0;
@@ -259,7 +259,7 @@ fn resample_export_wav(
                     read += 1;
                     reader
                         .next()
-                        .ok_or("Short PCM input")?
+                        .ok_or("short pcm input")?
                         .map_err(export_error)?
                 } else {
                     0.0

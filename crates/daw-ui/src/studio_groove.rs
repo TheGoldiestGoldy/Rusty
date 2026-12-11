@@ -101,7 +101,7 @@ impl Studio {
             .width(if current.is_none() { 132.0 } else { 92.0 })
             .show_ui(ui, |ui| {
                 if ui.selectable_label(current.is_none(), project_label)
-                    .on_hover_text("Follow the project swing saved with this song.").clicked() {
+                    .on_hover_text("follow the project swing saved with this song.").clicked() {
                     pick = Some(None);
                 }
                 for template in GrooveTemplate::ALL {
@@ -113,7 +113,7 @@ impl Studio {
                 }
             })
             .response
-            .on_hover_text("Groove template for this clip. PROJECT follows the song's project swing; any other choice overrides it.");
+            .on_hover_text("groove template for this clip. project follows the song's project swing; any other choice overrides it.");
         let mut changed = None;
         let mut commit_now = false;
         if let Some(choice) = pick && choice != current.map(|g| g.template) {
@@ -125,7 +125,7 @@ impl Studio {
             let mut amount = groove.amount_percent.clamp(0.0, 100.0) / 100.0;
             let response = eg_knob(ui, &mut amount, 28.0, false)
                 .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                .on_hover_text("Groove amount for this clip: drag up for more. Double-click resets to the default.");
+                .on_hover_text("groove amount for this clip: drag up for more. double-click resets to the default.");
             let mut next = groove;
             if response.changed() {
                 next.amount_percent = (amount * 100.0).round();
@@ -148,11 +148,11 @@ impl Studio {
                 _ => format!("{:.0}%", next.amount_percent),
             };
             ui.label(egui::RichText::new(readout).font(eg_mono(10.5)).color(EG_EMBER))
-                .on_hover_text("How strongly this clip's groove template is applied.");
+                .on_hover_text("how strongly this clip's groove template is applied.");
             if groove.template == GrooveTemplate::Humanize
                 && eg_key(ui, "groove_seed", Vec2::new(64.0, 24.0), &format!("SEED {}", groove.seed % 1000),
                     false, EgKeyStyle::Toggle)
-                    .on_hover_text("Roll a new humanize seed. The same seed always plays the same timing.")
+                    .on_hover_text("roll a new humanize seed. the same seed always plays the same timing.")
                     .clicked() {
                 changed = Some(Some(ClipGroove { seed: groove.seed.wrapping_add(1), ..groove }));
             }
@@ -160,9 +160,9 @@ impl Studio {
             let swing = self.project.groove.swing();
             ui.label(egui::RichText::new(format!("SWING {swing:.0}% {}", self.project.groove.grid.label()))
                 .font(eg_mono(10.5)).color(EG_ASH))
-                .on_hover_text("This song has a project swing, saved with it. Clips set to PROJECT play with it.");
+                .on_hover_text("this song has a project swing, saved with it. clips set to project play with it.");
             if eg_key(ui, "project_swing_reset", Vec2::new(58.0, 24.0), "RESET", false, EgKeyStyle::Toggle)
-                .help("RESET SWING", "Set the project swing back to straight. Ctrl+Z undoes it.")
+                .help("RESET SWING", "set the project swing back to straight. ctrl+z undoes it.")
                 .clicked() {
                 self.reset_project_swing();
             }
@@ -172,7 +172,7 @@ impl Studio {
         ui.add_enabled_ui(can_commit, |ui| {
             if eg_key(ui, "groove_commit", Vec2::new(112.0, 24.0), "COMMIT GROOVE", false,
                 EgKeyStyle::Toggle)
-                .on_hover_text("Write the groove into the notes and set this clip to STRAIGHT so it is not applied twice. Swung drum pads keep their own swing. Ctrl+Z undoes it.")
+                .on_hover_text("write the groove into the notes and set this clip to straight so it is not applied twice. swung drum pads keep their own swing. ctrl+z undoes it.")
                 .clicked() {
                 commit_now = true;
             }

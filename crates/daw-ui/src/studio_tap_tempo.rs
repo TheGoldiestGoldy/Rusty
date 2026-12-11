@@ -51,7 +51,7 @@ impl Studio {
     /// TAP key: set the project tempo from the tap burst.
     fn tap_tempo(&mut self, now: Instant) -> bool {
         let Some(bpm) = self.tap.tap(now) else {
-            self.status = "TAP • keep tapping on the beat".into();
+            self.status = "tap • keep tapping on the beat".into();
             return false;
         };
         let current = self.project.tempo_map.tempo_at(MusicalTime::ZERO).map_or(120.0, |t| t.bpm());

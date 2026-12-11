@@ -89,13 +89,13 @@ impl Studio {
             })
         else {
             ui.centered_and_justified(|ui| {
-                ui.weak("Select a track to see its channel.");
+                ui.weak("select a track to see its channel.");
             });
             return;
         };
         if self.view == View::Arrangement && self.project.tracks.iter().any(|track| track.id == track_id && track.frozen.is_some()) {
-            ui.label("Frozen Arrangement devices");
-            if ui.button("Unfreeze").help("UNFREEZE", "Restore the original devices for Arrangement playback.").clicked()
+            ui.label("frozen arrangement devices");
+            if ui.button("unfreeze").help("UNFREEZE", "restore the original devices for arrangement playback.").clicked()
                 && let Err(error) = self.change_frozen_track(track_id, false)
             {
                 self.error = Some(error);
@@ -144,7 +144,7 @@ impl Studio {
                         if native_active {
                             self.channel_instrument_card(ui, track_id, has_instrument);
                         } else {
-                            egui::CollapsingHeader::new("Native fallback instrument")
+                            egui::CollapsingHeader::new("native fallback instrument")
                                 .id_salt(("channel_native_fallback", track_id)).show(ui, |ui| {
                                     self.channel_instrument_card(ui, track_id, has_instrument);
                                 });
@@ -164,7 +164,7 @@ impl Studio {
             }
             if devices == 0 {
                 ui.add_space(6.0);
-                ui.weak("Drop an effect or instrument from the Library");
+                eg_drop_slot(ui, "drop an effect or synth here");
             }
         });
         if let Some((before, item)) = drop {
@@ -191,7 +191,7 @@ impl Studio {
                     .iter()
                     .any(|track| track.id == track_id && track.armed);
                 ui.label(
-                    egui::RichText::new(if armed { "● ARMED · MONITORING" } else { "arm ● to hear it" })
+                    egui::RichText::new(if armed { "ARMED · MONITORING" } else { "arm the track to hear it" })
                         .font(eg_mono(9.0))
                         .color(if armed { RECORDING_RED } else { EG_ASH }),
                 );
@@ -227,16 +227,35 @@ impl Studio {
                 .auto_shrink([false, false])
                 .show(ui, |ui| self.instrument_device_editor(ui));
         } else {
+            // The fallback voice is a plain sine, so the card draws one: a
+            // static picture of what plays, not an animation.
             eg_panel_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("SINE").font(eg_display(13.0)).color(EG_BONE));
-                    ui.label(
-                        egui::RichText::new("DEFAULT INSTRUMENT")
-                            .font(eg_mono(9.0))
-                            .color(EG_ASH),
-                    );
+                // Same box as the drop socket below it: the frame adds its
+                // 8 px margin and 1 px stroke on each side.
+                let inner = EG_CARD_SIZE - Vec2::splat(2.0 * (EG_GRID + 1.0));
+                ui.set_width(inner.x.min(ui.available_width()));
+                ui.set_height(inner.y);
+                ui.horizontal_centered(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 28.0), Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0_f32, EG_LINE));
+                    let points = (0..=48)
+                        .map(|step| {
+                            let t = step as f32 / 48.0;
+                            Pos2::new(rect.left() + t * rect.width(), rect.center().y - (t * std::f32::consts::TAU * 2.0).sin() * 9.0)
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, EG_BONE.gamma_multiply(0.85))));
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("SINE").font(eg_display(13.0)).color(EG_BONE));
+                            ui.label(egui::RichText::new("default voice").font(eg_mono(9.0)).color(EG_ASH));
+                        });
+                        ui.add(egui::Label::new(egui::RichText::new("drag a synth here from the library to swap it.")
+                            .font(eg_ui(11.0)).color(EG_ASH)).truncate());
+                    });
                 });
-                ui.weak("Pick an instrument in the Library to replace it.");
             });
         }
     }
@@ -286,7 +305,7 @@ impl Studio {
                     saved.enabled,
                     EgKeyStyle::Toggle,
                 )
-                .help("POWER", "Bypass or enable the plug-in. Its settings are kept.")
+                .help("POWER", "bypass or enable the plug-in. its settings are kept.")
                 .clicked()
                 {
                     action = Some("toggle");
@@ -304,7 +323,7 @@ impl Studio {
                     .help(
                         "LIVE PLUG-IN",
                         format!(
-                            "{}. Double-click to open or close its window.",
+                            "{}. double-click to open or close its window.",
                             if saved.class_id.is_empty() {
                                 saved.bundle.display().to_string()
                             } else {
@@ -321,8 +340,8 @@ impl Studio {
                         .color(EG_ASH),
                 );
                 if ui
-                    .button("Remove")
-                    .help("REMOVE", "Remove the plug-in from this track.")
+                    .button("remove")
+                    .help("REMOVE", "remove the plug-in from this track.")
                     .clicked()
                 {
                     action = Some("remove");
@@ -336,15 +355,15 @@ impl Studio {
             }
             ui.horizontal_wrapped(|ui| {
                 self.live_insert_status(ui, track_id, index, &saved, midi);
-                if failed && can_run && ui.button("Reload")
-                    .help("RELOAD", "Restart this isolated worker with its last saved state.").clicked()
+                if failed && can_run && ui.button("reload")
+                    .help("RELOAD", "restart this isolated worker with its last saved state.").clicked()
                 {
                     action = Some("reload");
                 }
                 ui.small(if saved.state.is_some() {
-                    "Saved state in project"
+                    "saved state in project"
                 } else {
-                    "No saved state"
+                    "no saved state"
                 });
             });
             self.plugin_editor_row(ui, track_id, index, saved.enabled);
@@ -393,7 +412,7 @@ impl Studio {
                     track.remove_live_insert(index);
                     self.live_plugin_errors.retain(|(track, _), _| *track != track_id);
                     self.dirty = true;
-                    self.status = "Plug-in removed".into();
+                    self.status = "plug-in removed".into();
                     self.restart_for_edit();
                 }
             }

@@ -141,18 +141,18 @@ impl Studio {
             return;
         }
         if self.recorder.is_some() {
-            self.error = Some("Finish the take before changing the buffer size".into());
+            self.error = Some("finish the take before changing the buffer size".into());
             return;
         }
         self.input_probes.clear();
         self.buffer_frames = frames;
         if let Err(error) = save_buffer_frames(&audio_buffer_path(), frames) {
-            self.error = Some(format!("Could not save the buffer size: {error}"));
+            self.error = Some(format!("could not save the buffer size: {error}"));
         }
         // Only the stream restarts; the project and graph stay as they are.
         self.drop_all_drivers();
         self.restart_for_edit();
-        self.status = format!("Buffer {frames} frames ({:.1} ms)",
+        self.status = format!("buffer {frames} frames ({:.1} ms)",
             buffer_latency_ms(frames, self.sample_rate));
     }
 
@@ -207,7 +207,7 @@ impl Studio {
         }
         let value = id.as_ref().map(ToString::to_string).unwrap_or_default();
         if let Err(error) = self.settings.save("alsa-output", &value) {
-            self.error = Some(format!("Could not save the selected output: {error}"));
+            self.error = Some(format!("could not save the selected output: {error}"));
             return;
         }
         self.settings.alsa_output = id;
@@ -231,14 +231,13 @@ impl Studio {
         self.input_probes.clear();
         self.drop_all_drivers();
         self.output_warm_attempted = false;
-        self.status = "Using JACK default connections".into();
+        self.status = "using jack default connections".into();
     }
 
     fn audio_route_controls(&mut self, ui: &mut egui::Ui) {
-        ui.label(format!("Selected driver · {}", backend_key(self.backend)));
         if self.backend == Backend::Alsa {
             let selected = self.settings.alsa_output.as_ref();
-            let label = selected.map_or_else(|| "Auto (ALSA default first)".into(), |id| {
+            let label = selected.map_or_else(|| "auto (alsa default first)".into(), |id| {
                 self.audio_health.outputs.iter().find(|choice| choice.id == *id)
                     .map_or_else(|| format!("{id} (unavailable)"), |choice| choice.label.clone())
             });
@@ -246,7 +245,7 @@ impl Studio {
             let editable = self.recorder.is_none() && self.midi_take.is_none() && self.settings.calibration_job.is_none();
             ui.add_enabled_ui(editable, |ui| {
                 egui::ComboBox::from_id_salt("alsa_output_route").selected_text(label).show_ui(ui, |ui| {
-                    if ui.selectable_label(selected.is_none(), "Auto (ALSA default first)").clicked() {
+                    if ui.selectable_label(selected.is_none(), "auto (alsa default first)").clicked() {
                         picked = Some(None);
                     }
                     for choice in &self.audio_health.outputs {
@@ -256,7 +255,7 @@ impl Studio {
                             picked = Some(Some(choice.id.clone()));
                         }
                     }
-                }).response.help("ALSA OUTPUT", "Choose a remembered PCM identity or let Rusty use the system default.");
+                }).response.help("ALSA OUTPUT", "choose a remembered pcm identity or let rusty use the system default.");
             });
             if let Some(choice) = picked { self.set_alsa_output(choice); }
         }
@@ -264,8 +263,8 @@ impl Studio {
             && (self.audio_health.lost_device.is_some() || self.audio_health.jack_output_to_restore.is_some()
                 || self.audio_health.missing_jack_capture.is_some() || !self.audio_health.jack_capture_to_restore.is_empty())
             && ui.add_enabled(!self.playing && self.recorder.is_none() && self.midi_take.is_none()
-                && self.settings.calibration_job.is_none(), egui::Button::new("Use JACK default connections"))
-                .help("JACK DEFAULT CONNECTIONS", "Discard the saved connections and open the server's default ports.")
+                && self.settings.calibration_job.is_none(), egui::Button::new("use jack default connections"))
+                .help("JACK DEFAULT CONNECTIONS", "discard the saved connections and open the server's default ports.")
                 .clicked()
         {
             self.use_jack_default_connections();
@@ -274,18 +273,23 @@ impl Studio {
             let info = driver.info();
             let route = info.jack_route.as_ref().map(daw_engine::driver::JackRoute::peer_label);
             let actual = match route.as_deref() {
-                Some("") => "Awaiting manual JACK connections",
+                Some("") => "awaiting manual jack connections",
                 Some(peers) => peers,
                 None => &info.device_id,
             };
-            ui.label(format!("Actual output · {} · {} · {actual}", info.backend, info.device));
+            // One plain line: the device people recognise. The driver is on
+            // the keys above; the system id is only for the curious.
+            let device = info.device.trim();
+            let shown = if route.is_some() || device.is_empty() { actual } else { device };
+            eg_value_row(ui, "output", shown).on_hover_text(format!(
+                "{} · {} · {actual}", info.backend, info.device));
         }
     }
 
     fn audio_buffer_picker(&self, ui: &mut egui::Ui, id: &str, frames: &mut u32) -> egui::Response {
         let rate = self.sample_rate;
         let jack = self.backend == Backend::Jack;
-        let label = if jack { "Server controlled".into() } else {
+        let label = if jack { "server controlled".into() } else {
             format!("{frames} · {:.1} ms", buffer_latency_ms(*frames, rate))
         };
         ui.add_enabled_ui(!jack, |ui| {
@@ -295,7 +299,7 @@ impl Studio {
                         format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
                 }
             }).response
-        }).inner.help("BUFFER SIZE", "Smaller buffers lower delay but need more CPU. JACK and PipeWire-JACK use the server's period.")
+        }).inner.help("BUFFER SIZE", "smaller buffers lower delay but need more cpu. jack and pipewire-jack use the server's period.")
     }
 
     /// Read the stream's health counters once per frame.
@@ -316,7 +320,7 @@ impl Studio {
         if dropped > self.audio_health.logged_dropped {
             eprintln!("[{}] audio command queue full: {} dropped, {dropped} total",
                 unix_now(), dropped - self.audio_health.logged_dropped);
-            self.status = format!("Audio engine queue full: {dropped} commands dropped");
+            self.status = format!("audio engine queue full: {dropped} commands dropped");
             self.audio_health.logged_dropped = dropped;
         }
         let xruns = health.backend_xruns.load(Ordering::Relaxed);
@@ -337,8 +341,8 @@ impl Studio {
             eprintln!("audio engine stopped: a panic was caught in the render callback");
             self.stop_after_stream_failure();
             self.audio_health.engine_failed = true;
-            self.error = Some("Audio engine stopped: internal error. Your project is safe; press RESTART AUDIO.".into());
-            self.status = "Audio engine stopped".into();
+            self.error = Some("audio engine stopped: internal error. your project is safe; press restart audio.".into());
+            self.status = "audio engine stopped".into();
         } else if health.device_lost.load(Ordering::Acquire) {
             eprintln!("Rusty playback output disconnected: {} ({})", info.device, info.device_id);
             let id: Option<cpal::DeviceId> = info.device_id.parse().ok();
@@ -357,11 +361,11 @@ impl Studio {
             }
             self.audio_health.lost_device = Some(lost.clone());
             self.audio_health.probed_at = None; // probe right away
-            self.error = Some(format!("Playback output \"{}\" disconnected. Playback stopped. {outcome}", lost.label));
+            self.error = Some(format!("playback output \"{}\" disconnected. playback stopped. {outcome}", lost.label));
             self.status = if lost.id.as_ref().is_some_and(|id| id.host() == cpal::HostId::Alsa && id.id() == "default") {
-                "Choose an ALSA output in Settings to resume".into()
+                "choose an alsa output in settings to resume".into()
             } else {
-                "Waiting for the playback output".into()
+                "waiting for the playback output".into()
             };
             ctx.request_repaint_after(DEVICE_PROBE_INTERVAL);
         }
@@ -407,7 +411,7 @@ impl Studio {
         self.error = None;
         self.drop_all_drivers();
         self.restart_for_edit();
-        self.status = "Audio restarted".into();
+        self.status = "audio restarted".into();
     }
 
     /// Start a probe when one is due and pick up finished ones.
@@ -515,13 +519,13 @@ impl Studio {
             && self.audio_health.missing_jack_capture.as_ref().is_some_and(|current| current.same_stream(&returned))
         {
             self.audio_health.missing_jack_capture = None;
-            self.status = "JACK capture ports are back. Press Record to start a new take.".into();
+            self.status = "jack capture ports are back. press record to start a new take.".into();
         }
         let Some(lost) = self.audio_health.lost_device.as_ref() else { return };
         if probe.returned_output.is_some() && probe.returned_output == lost.id {
             let label = lost.label.clone();
             self.audio_health.lost_device = None;
-            self.status = format!("\"{label}\" is back. Press Play.");
+            self.status = format!("\"{label}\" is back. press play.");
             // Reopen the MIDI monitoring stream right away.
             if !self.midi_connections.is_empty() {
                 self.start_monitor_driver();
@@ -532,8 +536,8 @@ impl Studio {
     /// Status-bar part: XRUN counter (click to reset) and the restart button.
     fn audio_health_footer(&mut self, ui: &mut egui::Ui) {
         if self.audio_health.engine_failed {
-            if ui.button("RESTART AUDIO")
-                .help("RESTART AUDIO", "The audio engine hit an internal error and went silent. This reopens the audio device; your project is unchanged.")
+            if ui.button(eg_legend("RESTART AUDIO"))
+                .help("RESTART AUDIO", "the audio engine hit an internal error and went silent. this reopens the audio device; your project is unchanged.")
                 .clicked()
             {
                 self.restart_audio();
@@ -548,7 +552,7 @@ impl Studio {
         let color = if xruns == 0 { STUDIO_DIM } else { Color32::from_rgb(255, 149, 141) };
         if ui.add(egui::Label::new(egui::RichText::new(format!("XRUN {xruns} · GAPS {gaps}")).small().color(color))
             .sense(Sense::click()))
-            .help("XRUNS", "XRUN counts playback backend reports. GAPS counts inferred missed callback periods. Click to reset both.")
+            .help("XRUNS", "xrun counts playback backend reports. gaps counts inferred missed callback periods. click to reset both.")
             .clicked()
         {
             telemetry.health.reset_xruns();
@@ -556,19 +560,19 @@ impl Studio {
         }
         if self.recorder.is_some() {
             ui.label(egui::RichText::new(format!("INPUT XRUN {input_xruns}")).small().color(STUDIO_DIM))
-                .help("INPUT XRUNS", "Capture backend reports for this take, where available.");
+                .help("INPUT XRUNS", "capture backend reports for this take, where available.");
         }
         let disk = telemetry.stream_underruns.load(Ordering::Relaxed);
         if self.media_loader.streaming_enabled() {
             ui.label(egui::RichText::new(format!("DISK {disk}")).small()
                 .color(if disk == 0 { STUDIO_DIM } else { EG_AMBER }))
-                .help("DISK UNDERRUNS", "Times a streamed clip ran out of read-ahead audio. The counter belongs to this project's media reader.");
+                .help("DISK UNDERRUNS", "times a streamed clip ran out of read-ahead audio. the counter belongs to this project's media reader.");
         }
         let dropped = dropped_commands(&telemetry);
         if dropped > 0 {
             ui.add(egui::Label::new(egui::RichText::new(format!("DROPPED {dropped}")).small()
                 .color(Color32::from_rgb(255, 149, 141))))
-                .help("DROPPED", "Commands the audio engine could not take because its queue was full, such as a flood of live MIDI or fader moves. Arrangement notes and automation never use this queue. It should stay hidden; if it shows up, note what you were doing.");
+                .help("DROPPED", "commands the audio engine could not take because its queue was full, such as a flood of live midi or fader moves. arrangement notes and automation never use this queue. it should stay hidden; if it shows up, note what you were doing.");
         }
     }
 }

@@ -27,7 +27,7 @@ impl Studio {
         }
         let mut open = true;
         let mut action = None;
-        egui::Window::new("MISSING MEDIA")
+        eg_window("missing media")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -54,7 +54,7 @@ impl Studio {
                                 .button("search folder…")
                                 .help(
                                     "SEARCH MEDIA",
-                                    "Scan a folder recursively for a file with the recorded size and checksums.",
+                                    "scan a folder recursively for a file with the recorded size and checksums.",
                                 )
                                 .clicked()
                             {
@@ -66,7 +66,7 @@ impl Studio {
                                     egui::Button::new("locate…"),
                                 )
                                 .on_hover_text(if missing.expected.is_some() {
-                                    "Choose one file and verify it against the recorded checksum."
+                                    "choose one file and verify it against the recorded checksum."
                                 } else {
                                     "no checksum recorded. reimport this file."
                                 })
@@ -78,7 +78,7 @@ impl Studio {
                                 .button("skip")
                                 .help(
                                     "SKIP MEDIA",
-                                    "Keep the reference. The clip shows MISSING and plays silence.",
+                                    "keep the reference. the clip shows missing and plays silence.",
                                 )
                                 .clicked()
                             {
@@ -145,7 +145,7 @@ impl Studio {
             Some(MissingAction::Search(missing)) => self.search_missing_media(missing),
             Some(MissingAction::CancelSearch) => {
                 self.cancel_media_search();
-                self.status = "Media search cancelled".into();
+                self.status = "media search cancelled".into();
             }
             Some(MissingAction::Locate(missing)) => {
                 if let Some(path) = Self::pick_path(false, true) {
@@ -176,7 +176,7 @@ impl Studio {
             );
             return;
         };
-        let Some(root) = pick_folder("Search for missing media") else {
+        let Some(root) = pick_folder("search for missing media") else {
             return;
         };
         self.cancel_media_search();
@@ -193,7 +193,7 @@ impl Studio {
                 let _ = tx.send(result);
             })
             .map_err(|error| {
-                self.error = Some(format!("Start media search: {error}"));
+                self.error = Some(format!("start media search: {error}"));
             })
             .ok();
         self.media_search_job = Some(MediaSearchJob {
@@ -201,7 +201,7 @@ impl Studio {
             cancel,
             rx,
         });
-        self.status = format!("Searching {}…", root.display());
+        self.status = format!("searching {}…", root.display());
     }
 
     fn poll_media_search(&mut self, ctx: &egui::Context) {
@@ -303,14 +303,14 @@ impl Studio {
             &missing.path,
             &candidate,
         ) {
-            self.error = Some("The project no longer references this file.".into());
+            self.error = Some("the project no longer references this file.".into());
             return;
         }
         self.missing_media.remove(index);
         self.media_search_results.clear();
         self.dirty = true;
         self.fx_rebuild_pending = true;
-        self.status = format!("Relinked {}", candidate.display());
+        self.status = format!("relinked {}", candidate.display());
         if self.missing_media.is_empty() {
             self.show_missing_media = false;
             self.cancel_media_search();

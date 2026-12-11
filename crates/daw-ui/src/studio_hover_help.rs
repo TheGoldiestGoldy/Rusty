@@ -15,7 +15,7 @@
 const HOVER_HELP_MIN_W: f32 = 168.0;
 const HOVER_HELP_MAX_W: f32 = 320.0;
 const HOVER_HELP_H: f32 = 40.0;
-const HOVER_HELP_HINT: &str = "Point at anything for help.";
+const HOVER_HELP_HINT: &str = "point at anything for help.";
 /// Delay before a floating tooltip appears in BOTH mode, like egui's own.
 const HOVER_HELP_TOOLTIP_DELAY: f64 = 0.5;
 
@@ -43,9 +43,9 @@ impl HoverHelpMode {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Readout => "Readout",
-            Self::Tooltips => "Tooltips",
-            Self::Both => "Readout and tooltips",
+            Self::Readout => "readout",
+            Self::Tooltips => "tooltips",
+            Self::Both => "readout and tooltips",
         }
     }
 
@@ -413,14 +413,14 @@ impl Studio {
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, HOVER_HELP_H), Sense::click());
         self.hover_help.slot = Some((ui.layer_id(), rect));
         let response = response.help("HOVER HELP",
-            "Explains what the pointer is over. Right-click: mode.");
+            "explains what the pointer is over. right-click: mode.");
         response.context_menu(|ui| {
             self.hover_help_mode_menu(ui);
         });
     }
 
     fn hover_help_mode_menu(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("HOVER HELP").font(eg_mono(9.5)).color(EG_ASH));
+        ui.label(egui::RichText::new("hover help").font(eg_mono(9.5)).color(EG_ASH));
         for mode in HoverHelpMode::ALL {
             if ui.radio(self.hover_help.mode == mode, mode.label()).clicked() {
                 self.hover_help.set_mode(mode);
@@ -682,11 +682,11 @@ mod hover_help_tests {
             frame(&mut studio, Some(meter.center()));
         }
         assert_eq!(studio.hover_help.current,
-            Some(text("OUTPUT PEAK", "Master output peak, left and right: silent.")));
+            Some(text("OUTPUT PEAK", "master output peak, left and right: silent.")));
         assert_eq!(master_peak_help(0.5, 0.25),
-            "Master output peak, left and right: L -6.0 dBFS, R -12.0 dBFS.");
+            "master output peak, left and right: l -6.0 dBFS, r -12.0 dBFS.");
         assert_eq!(master_peak_help(0.5, 0.0),
-            "Master output peak, left and right: L -6.0 dBFS, R silent.");
+            "master output peak, left and right: l -6.0 dBFS, r silent.");
         // Without a driver both meters stay idle and the scope is flat.
         assert!(studio.master_meters_idle());
         assert!(studio.scope_samples.is_empty());

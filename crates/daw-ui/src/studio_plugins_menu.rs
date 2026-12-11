@@ -122,10 +122,10 @@ fn plugin_format(path: &Path) -> Option<&'static str> {
 impl Studio {
     /// The top-bar Plug-ins menu, next to File, Edit and View.
     fn plugins_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Plug-ins", |ui| {
+        ui.menu_button("plug-ins", |ui| {
             if ui
-                .button("Rescan plug-ins")
-                .help("RESCAN", "Look again for installed CLAP, VST3, VST2 and LV2 plug-ins.")
+                .button("rescan")
+                .help("RESCAN", "look again for installed clap, vst3, vst2 and lv2 plug-ins.")
                 .clicked()
             {
                 self.refresh_library();
@@ -134,23 +134,23 @@ impl Studio {
             if ui
                 .add_enabled(
                     self.selected_track.is_some(),
-                    egui::Button::new("Insert plug-in on selected track…"),
+                    egui::Button::new("insert on track…"),
                 )
                 .help(
                     "INSERT PLUG-IN",
-                    "Search your plug-ins and put one on the selected track. Same as clicking it in the Library.",
+                    "search your plug-ins and put one on the selected track. same as clicking it in the library.",
                 )
-                .on_disabled_hover_text("Select a track first.")
+                .on_disabled_hover_text("select a track first.")
                 .clicked()
             {
                 self.plugin_windows.picker = true;
                 ui.close();
             }
             if ui
-                .button("Render selected clip through a plug-in…")
+                .button("render clip through…")
                 .help(
                     "RENDER",
-                    "Process the selected clip offline in an isolated worker and keep the result as a new audio track.",
+                    "process the selected clip offline in an isolated worker and keep the result as a new audio track.",
                 )
                 .clicked()
             {
@@ -160,13 +160,13 @@ impl Studio {
             if ui
                 .add_enabled(
                     self.selected_track.is_some(),
-                    egui::Button::new("Show plug-in windows"),
+                    egui::Button::new("show windows"),
                 )
                 .help(
                     "PLUG-IN WINDOWS",
-                    "Open the plug-in's own window for every plug-in on the selected track.",
+                    "open the plug-in's own window for every plug-in on the selected track.",
                 )
-                .on_disabled_hover_text("Select a track first.")
+                .on_disabled_hover_text("select a track first.")
                 .clicked()
             {
                 self.show_track_plugin_windows();
@@ -174,15 +174,15 @@ impl Studio {
             }
             ui.separator();
             if ui
-                .button("Plug-in folders and scan report…")
-                .help("SCAN REPORT", "Opens Settings > PLUG-INS: where Rusty looks for plug-ins, your own folders, and what it found.")
+                .button("folders and scan report…")
+                .help("SCAN REPORT", "opens settings > PLUG-INS: where rusty looks for plug-ins, your own folders, and what it found.")
                 .clicked()
             {
                 self.open_settings(SettingsSection::Plugins);
                 ui.close();
             }
-            if ui.button("Manager…")
-                .help("PLUG-IN MANAGER", "Inspect bundles, see worker failures and change bundle availability.")
+            if ui.button("manager…")
+                .help("PLUG-IN MANAGER", "inspect bundles, see worker failures and change bundle availability.")
                 .clicked()
             {
                 self.plugin_manager.open = true;
@@ -190,7 +190,7 @@ impl Studio {
             }
         })
         .response
-        .help("PLUG-INS", "Rescan, insert a plug-in, show plug-in windows, render through a plug-in, manage bundles, view scan report.");
+        .help("PLUG-INS", "rescan, insert a plug-in, show plug-in windows, render through a plug-in, manage bundles, view scan report.");
     }
 
     /// Start inserting `path` on the selected track. Inspection runs in the
@@ -201,12 +201,12 @@ impl Studio {
 
     fn request_plugin_insert_before(&mut self, path: PathBuf, before: Option<TrackEffectRef>) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before changing plug-ins".into();
+            self.status = "finish the take before changing plug-ins".into();
             return;
         }
         if self.master_selected() {
             self.status =
-                "The master takes built-in effects. Put plug-ins on a return or group.".into();
+                "the master takes built-in effects. put plug-ins on a return or group.".into();
             return;
         }
         let Some(track_id) = self.selected_track.filter(|id| {
@@ -218,11 +218,11 @@ impl Studio {
                     )
             })
         }) else {
-            self.status = "Select a track to put the plug-in on".into();
+            self.status = "select a track to put the plug-in on".into();
             return;
         };
         if let Some(reason) = self.plugin_manager.blocked_reason(&path) {
-            self.status = format!("Plug-in unavailable: {reason}. Open Plug-ins > Manager to recover.");
+            self.status = format!("plug-in unavailable: {reason}. open plug-ins > manager to recover.");
             return;
         }
         match plugin_format(&path) {
@@ -231,11 +231,11 @@ impl Studio {
                 // VST2 bundles only render offline: open that tool for it.
                 self.select_plugin_bundle(path);
                 self.plugin_windows.tools = true;
-                self.status = "VST2 plug-ins render clips offline: choose a clip and Render".into();
+                self.status = "vst2 plug-ins render clips offline: choose a clip and render".into();
                 return;
             }
             _ => {
-                self.status = "This plug-in format cannot be loaded".into();
+                self.status = "this plug-in format cannot be loaded".into();
                 return;
             }
         }
@@ -249,7 +249,7 @@ impl Studio {
             self.finish_pending_plugin_insert();
         } else {
             self.plugin_selected = Some(path);
-            self.status = "Inspecting plug-in…".into();
+            self.status = "inspecting plug-in…".into();
             self.inspect_plugin_bundle();
         }
     }
@@ -262,31 +262,31 @@ impl Studio {
         let Some(bundle) = self.plugin_selected.clone() else { return };
         let fits: Vec<_> = self.plugin_classes.iter().filter(|class| target.fits(track, class)).cloned().collect();
         match fits.as_slice() {
-            [] => self.status = "This plug-in has no compatible class for this chain position".into(),
+            [] => self.status = "this plug-in has no compatible class for this chain position".into(),
             [class] => self.insert_plugin_class(target, bundle, class),
             _ => {
                 self.plugin_windows.class_choice = Some(target);
-                self.status = "Choose which part of the plug-in to insert".into();
+                self.status = "choose which part of the plug-in to insert".into();
             }
         }
     }
 
     fn insert_plugin_class(&mut self, target: PluginInsertTarget, bundle: PathBuf, class: &PluginClass) {
         if !self.plugin_graph_editable() {
-            self.status = "Finish the take before changing plug-ins".into();
+            self.status = "finish the take before changing plug-ins".into();
             return;
         }
         if let Some(reason) = self.plugin_manager.blocked_reason(&bundle) {
-            self.status = format!("Plug-in unavailable: {reason}. Open Plug-ins > Manager to recover.");
+            self.status = format!("plug-in unavailable: {reason}. open plug-ins > manager to recover.");
             return;
         }
         let Some(track) = self.project.tracks.iter().find(|track| track.id == target.track_id) else { return };
         if self.view == View::Arrangement && track.frozen.is_some() {
-            self.status = "Unfreeze the track before changing Arrangement devices".into();
+            self.status = "unfreeze the track before changing arrangement devices".into();
             return;
         }
         if !target.fits(track, class) {
-            self.status = "The target plug-in chain changed during inspection".into();
+            self.status = "the target plug-in chain changed during inspection".into();
             return;
         }
         let instrument = track.kind == TrackKind::Midi && class.supports_track(true)
@@ -298,7 +298,7 @@ impl Studio {
         if let Some(before) = target.before
             && !chain.as_ref().is_some_and(|chain| chain.effects.contains(&before))
         {
-            self.status = "The target card moved out of this chain during inspection".into();
+            self.status = "the target card moved out of this chain during inspection".into();
             return;
         }
         self.capture_live_plugin_states(Some(target.track_id));
@@ -342,7 +342,7 @@ impl Studio {
     fn plugin_windows_ui(&mut self, ctx: &egui::Context) {
         if self.plugin_windows.tools {
             let mut open = true;
-            egui::Window::new("Plug-in tools")
+            eg_window("plug-in tools")
                 .id(egui::Id::new("plugin_tools_window"))
                 .default_width(460.0)
                 .open(&mut open)
@@ -355,7 +355,7 @@ impl Studio {
         if self.plugin_windows.picker {
             let mut open = true;
             let mut chosen = None;
-            egui::Window::new("Insert plug-in")
+            eg_window("insert plug-in")
                 .id(egui::Id::new("plugin_picker_window"))
                 .default_width(360.0)
                 .default_height(380.0)
@@ -365,10 +365,10 @@ impl Studio {
                         .selected_track
                         .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
                         .map_or("no track selected".to_owned(), |track| track.name.clone());
-                    ui.label(format!("On: {target}"));
+                    ui.label(format!("on: {target}"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.plugin_windows.picker_query)
-                            .hint_text("Search plug-ins")
+                            .hint_text("search plug-ins")
                             .desired_width(f32::INFINITY),
                     )
                     .request_focus();
@@ -404,13 +404,13 @@ impl Studio {
             let mut open = true;
             let mut chosen = None;
             let track = self.project.tracks.iter().find(|track| track.id == target.track_id);
-            egui::Window::new("Choose plug-in class")
+            eg_window("choose plug-in class")
                 .id(egui::Id::new("plugin_class_window"))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label("This plug-in has several parts. Which one goes on the track?");
+                    ui.label("this plug-in has several parts. which one goes on the track?");
                     for class in self.plugin_classes.iter().filter(|class| track.is_some_and(|track| target.fits(track, class))) {
                         let detail = [class.vendor.as_str(), class.category.as_str()]
                             .into_iter()

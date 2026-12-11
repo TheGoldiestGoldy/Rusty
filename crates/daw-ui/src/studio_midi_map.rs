@@ -80,7 +80,7 @@ impl Studio {
             text.push_str(&setting.line(port));
         }
         if let Err(error) = write_pref(self.settings.config_dir.as_deref(), MIDI_PORTS_FILE, &text) {
-            self.error = Some(format!("Save MIDI port settings: {error}"));
+            self.error = Some(format!("save midi port settings: {error}"));
         }
     }
 
@@ -91,7 +91,7 @@ impl Studio {
         if let Err(error) =
             write_pref(self.settings.config_dir.as_deref(), MIDI_GLOBAL_MAPPINGS_FILE, &text)
         {
-            self.error = Some(format!("Save global MIDI mappings: {error}"));
+            self.error = Some(format!("save global midi mappings: {error}"));
         }
     }
 
@@ -149,7 +149,7 @@ impl Studio {
                     .ports()
                     .into_iter()
                     .find(|candidate| output.port_name(candidate).ok().as_deref() == Some(port))
-                    .ok_or_else(|| format!("MIDI output port not found: {port}"))?;
+                    .ok_or_else(|| format!("midi output port not found: {port}"))?;
                 output
                     .connect(&port, "Rusty external instrument")
                     .map_err(|error| error.to_string())
@@ -159,7 +159,7 @@ impl Studio {
                     self.midi_outputs.insert(port.to_owned(), connection);
                 }
                 Err(error) => {
-                    self.error = Some(format!("MIDI output: {error}"));
+                    self.error = Some(format!("midi output: {error}"));
                     return false;
                 }
             }
@@ -387,7 +387,7 @@ impl Studio {
         // learned control cannot trigger its old destination.
         if let Some(arm) = self.midi_learn.take() {
             self.midi_learn_capture(arm, port, control, channel);
-            self.status = format!("MIDI learned {} on {port}", control.label());
+            self.status = format!("midi learned {} on {port}", control.label());
             return;
         }
         let project = self.project.midi_mappings.clone();
@@ -577,20 +577,20 @@ impl Studio {
             MidiTarget::Transport(action) => action.label(),
             MidiTarget::Param(target) => target.label().to_owned(),
         });
-        egui::Window::new("MIDI MAPPINGS")
+        eg_window("midi mappings")
             .open(&mut open)
             .default_width(720.0)
             .show(ctx, |ui| {
-                ui.small("Ctrl+M shows this panel. Arm a target, then move a control on a port with REMOTE enabled.")
-                    .help("MIDI LEARN", "Mappings use the same normalized parameter space as automation. Pickup waits for a hardware move to cross the current value.");
+                ui.small("ctrl+m shows this panel. arm a target, then move a control on a port with remote enabled.")
+                    .help("MIDI LEARN", "mappings use the same normalized parameter space as automation. pickup waits for a hardware move to cross the current value.");
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("+ MAP MIXER").help("MAP", "Arm the selected track's volume for the next hardware control.").clicked() {
+                    if ui.button(eg_legend("+ MAP MIXER")).help("MAP", "arm the selected track's volume for the next hardware control.").clicked() {
                         arm_mixer = true;
                     }
-                    if ui.button("+ MAP DEVICE").help("MAP", "Arm the selected track's first device parameter.").clicked() {
+                    if ui.button(eg_legend("+ MAP DEVICE")).help("MAP", "arm the selected track's first device parameter.").clicked() {
                         arm_device = true;
                     }
-                    ui.menu_button("+ TRANSPORT", |ui| {
+                    ui.menu_button(eg_legend("+ TRANSPORT"), |ui| {
                         for action in TransportAction::TRANSPORT {
                             if ui.button(action.label()).clicked() {
                                 arm_transport = Some(action);
@@ -598,21 +598,21 @@ impl Studio {
                             }
                         }
                     });
-                    if ui.button("GENERIC 8+8").help("TEMPLATE", "Map 8 knobs to the selected track's device, 8 faders to its mixer and transport pads.").clicked() {
+                    if ui.button(eg_legend("GENERIC 8+8")).help("TEMPLATE", "map 8 knobs to the selected track's device, 8 faders to its mixer and transport pads.").clicked() {
                         apply_template = true;
                     }
                 });
                 ui.separator();
-                ui.heading("Project mappings");
+                eg_group_row(ui, "project mappings", None);
                 if rows.is_empty() {
-                    ui.weak("No project mappings yet.");
+                    ui.weak("no project mappings yet.");
                 }
                 for (index, describe, mode, takeover, param) in &rows {
                     ui.horizontal(|ui| {
                         ui.monospace(describe);
                     });
                     ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Learn source").help("LEARN", "Replace this mapping's hardware control.").clicked() {
+                        if ui.small_button("learn source").help("LEARN", "replace this mapping's hardware control.").clicked() {
                             learn_row = Some(*index);
                         }
                         let mut next_mode = *mode;
@@ -645,40 +645,40 @@ impl Studio {
                             ui.monospace(target.label());
                             for choice in [AutomationTarget::Volume, AutomationTarget::Pan] {
                                 if target != &choice
-                                    && ui.small_button(choice.label()).help("RETARGET", "Point this mapping at another mixer parameter.").clicked()
+                                    && ui.small_button(choice.label()).help("RETARGET", "point this mapping at another mixer parameter.").clicked()
                                 {
                                     retarget = Some((*index, choice));
                                 }
                             }
                         }
-                        if ui.small_button("Delete").help("DELETE", "Remove this mapping.").clicked() {
+                        if ui.small_button("delete").help("DELETE", "remove this mapping.").clicked() {
                             remove_row = Some(*index);
                         }
                     });
                     ui.separator();
                 }
-                ui.heading("Global transport mappings");
-                ui.small("Saved in the app so transport pads work with every project.");
+                eg_group_row(ui, "global transport mappings", None);
+                ui.small("saved in the app so transport pads work with every project.");
                 for (index, describe) in &global_rows {
                     ui.horizontal(|ui| {
                         ui.monospace(describe);
-                        if ui.small_button("Delete").help("DELETE", "Remove this app-level mapping.").clicked() {
+                        if ui.small_button("delete").help("DELETE", "remove this app-level mapping.").clicked() {
                             remove_global = Some(*index);
                         }
                     });
                 }
-                if ui.button("Arm global transport pad").help("LEARN", "Map the next control to Play in every project.").clicked() {
+                if ui.button("arm global transport pad").help("LEARN", "map the next control to play in every project.").clicked() {
                     arm_global = true;
                 }
                 ui.separator();
                 if let Some(label) = &armed_label {
-                    ui.colored_label(EG_EMBER, format!("WAITING FOR CONTROL · {label} · move it on a REMOTE port"));
+                    ui.colored_label(EG_EMBER, format!("waiting for control · {label} · move it on a remote port"));
                 }
                 if let Some(arm) = self.midi_learn.clone()
                     && let MidiTarget::Param(_) = arm.target
                 {
                     ui.horizontal_wrapped(|ui| {
-                        ui.small("Target:");
+                        ui.small("target:");
                         for target in [
                             AutomationTarget::Volume,
                             AutomationTarget::Pan,
@@ -693,7 +693,7 @@ impl Studio {
                             }
                         }
                         if let Some(target) = selected.and_then(|id| self.midi_first_device_target(id))
-                            && ui.small_button(target.label()).help("DEVICE", "First device parameter of the selected track.").clicked()
+                            && ui.small_button(target.label()).help("DEVICE", "first device parameter of the selected track.").clicked()
                         {
                             self.midi_learn = Some(MidiLearnArm {
                                 target: MidiTarget::Param(target),
@@ -711,7 +711,7 @@ impl Studio {
                 edit: None,
                 global: false,
             });
-            self.status = "Move a control on a REMOTE port to map the selected track's volume".into();
+            self.status = "move a control on a remote port to map the selected track's volume".into();
         }
         if arm_device {
             if let Some(target) = selected.and_then(|id| self.midi_first_device_target(id)) {
@@ -720,9 +720,9 @@ impl Studio {
                     edit: None,
                     global: false,
                 });
-                self.status = "Move a control on a REMOTE port to map the device parameter".into();
+                self.status = "move a control on a remote port to map the device parameter".into();
             } else {
-                self.error = Some("The selected track has no mappable device".into());
+                self.error = Some("the selected track has no mappable device".into());
             }
         }
         if let Some(action) = arm_transport {
@@ -731,7 +731,7 @@ impl Studio {
                 edit: None,
                 global: false,
             });
-            self.status = format!("Move a control to map {}", action.label());
+            self.status = format!("move a control to map {}", action.label());
         }
         if arm_global {
             self.midi_learn = Some(MidiLearnArm {
@@ -739,7 +739,7 @@ impl Studio {
                 edit: None,
                 global: true,
             });
-            self.status = "Move a control to map global Play".into();
+            self.status = "move a control to map global play".into();
         }
         if apply_template {
             self.apply_generic_midi_template();
@@ -752,7 +752,7 @@ impl Studio {
                 edit: Some(index),
                 global: false,
             });
-            self.status = "Move a control on a REMOTE port to replace the learned source".into();
+            self.status = "move a control on a remote port to replace the learned source".into();
         }
         if let Some((index, mode)) = edit_mode
             && let Some(mapping) = self.project.midi_mappings.get_mut(index)
@@ -809,7 +809,7 @@ impl Studio {
 
     fn apply_generic_midi_template(&mut self) {
         let Some(track_id) = self.selected_track else {
-            self.error = Some("Select a MIDI track before applying the controller template".into());
+            self.error = Some("select a midi track before applying the controller template".into());
             return;
         };
         let port = self
@@ -847,9 +847,9 @@ impl Studio {
         self.dirty = true;
         self.midi_mapping_states.clear();
         self.status = if port.is_empty() {
-            "Generic controller mapped to any port; enable a REMOTE input for live use".into()
+            "generic controller mapped to any port; enable a remote input for live use".into()
         } else {
-            format!("Generic controller mapped on {port}")
+            format!("generic controller mapped on {port}")
         };
     }
 

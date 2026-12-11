@@ -35,12 +35,12 @@ fn channel_clipboard_menu(
     action: &mut Option<TrackAction>,
 ) {
     let copy_help = if kind == TrackKind::Group {
-        "Copy this channel with its clips, instrument, effects, plug-in settings, mixer settings, sends and automation. Groups copy as an empty bus."
+        "copy this channel with its clips, instrument, effects, plug-in settings, mixer settings, sends and automation. groups copy as an empty bus."
     } else {
-        "Copy this channel with its clips, instrument, effects, plug-in settings, mixer settings, sends and automation."
+        "copy this channel with its clips, instrument, effects, plug-in settings, mixer settings, sends and automation."
     };
     if ui
-        .add(egui::Button::new("Copy channel").shortcut_text("Ctrl+C"))
+        .add(egui::Button::new("copy channel").shortcut_text("ctrl+c"))
         .help("COPY CHANNEL", copy_help)
         .clicked()
     {
@@ -48,8 +48,8 @@ fn channel_clipboard_menu(
         ui.close();
     }
     if ui
-        .add(egui::Button::new("Duplicate channel").shortcut_text("Ctrl+D"))
-        .help("DUPLICATE CHANNEL", "Add an independent copy of this channel right below it.")
+        .add(egui::Button::new("duplicate channel").shortcut_text("ctrl+d"))
+        .help("DUPLICATE CHANNEL", "add an independent copy of this channel right below it.")
         .clicked()
     {
         *action = Some(TrackAction::DuplicateChannel(track_id));
@@ -57,17 +57,17 @@ fn channel_clipboard_menu(
     }
     let paste = ui.add_enabled(
         can_paste,
-        egui::Button::new("Paste channel").shortcut_text("Ctrl+V"),
+        egui::Button::new("paste channel").shortcut_text("ctrl+v"),
     );
     let paste = if can_paste {
         paste.help(
             "PASTE CHANNEL",
-            "Add the copied channel as a new channel below this one. Nothing is overwritten.",
+            "add the copied channel as a new channel below this one. nothing is overwritten.",
         )
     } else {
         paste
-            .help("PASTE CHANNEL", "Copy a channel first.")
-            .on_disabled_hover_text("Copy a channel first.")
+            .help("PASTE CHANNEL", "copy a channel first.")
+            .on_disabled_hover_text("copy a channel first.")
     };
     if paste.clicked() {
         *action = Some(TrackAction::PasteChannel(track_id));
@@ -173,7 +173,7 @@ impl Studio {
     fn copy_channel(&mut self, id: u64) {
         self.edit_focus = EditFocus::Channel;
         let Some(track) = self.channel_snapshot(id) else { return };
-        self.status = format!("Copied channel {}. Ctrl+V pastes it as a new channel.", track.name);
+        self.status = format!("copied channel {}. ctrl+v pastes it as a new channel.", track.name);
         self.channel_clipboard = Some(ChannelClipboard { track });
     }
 
@@ -193,7 +193,7 @@ impl Studio {
         self.selected_clip = None;
         self.arrangement_selection.clear();
         self.piano_selected = None;
-        self.status = format!("Duplicated channel as {name}");
+        self.status = format!("duplicated channel as {name}");
     }
 
     /// Add the copied channel as a new channel after `after` (else at the
@@ -201,7 +201,7 @@ impl Studio {
     fn paste_channel(&mut self, after: Option<u64>) {
         self.edit_focus = EditFocus::Channel;
         let Some(source) = self.channel_clipboard.as_ref().map(|clip| clip.track.clone()) else {
-            self.status = "Copy a channel first.".into();
+            self.status = "copy a channel first.".into();
             return;
         };
         if !self.can_add_channel(&source) {
@@ -211,29 +211,29 @@ impl Studio {
         let name = copy.name.clone();
         let index = self.channel_insert_index(after, &copy);
         self.insert_channel(index, copy);
-        self.status = format!("Pasted channel {name}");
+        self.status = format!("pasted channel {name}");
     }
 
     fn can_add_channel(&mut self, source: &Track) -> bool {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before adding channels".into();
+            self.status = "finish the take before adding channels".into();
             return false;
         }
         if self.project.tracks.len() >= MAX_TRACKS {
-            self.status = "Track limit reached".into();
+            self.status = "track limit reached".into();
             return false;
         }
         if source.kind == TrackKind::Return && self.project.next_return_name().is_none() {
-            self.status = format!("A project has at most {} returns", daw_core::MAX_RETURNS);
+            self.status = format!("a project has at most {} returns", daw_core::MAX_RETURNS);
             return false;
         }
         if self.clip_count().saturating_add(source.clips.len()) > MAX_CLIPS {
-            self.error = Some(format!("Maximum {MAX_CLIPS} clips"));
+            self.error = Some(format!("maximum {MAX_CLIPS} clips"));
             return false;
         }
         let session_clips: usize = self.project.tracks.iter().map(|t| t.session_slots.len()).sum();
         if session_clips.saturating_add(source.session_slots.len()) > MAX_SESSION_SLOTS {
-            self.error = Some(format!("Maximum {MAX_SESSION_SLOTS} Session clips"));
+            self.error = Some(format!("maximum {MAX_SESSION_SLOTS} session clips"));
             return false;
         }
         let ids = 1usize
@@ -241,7 +241,7 @@ impl Studio {
             .saturating_add(source.session_slots.len())
             .saturating_add(source.take_lanes.len().saturating_mul(2));
         if self.next_id.checked_add(ids as u64).is_none() {
-            self.error = Some("No track IDs available".into());
+            self.error = Some("no track ids available".into());
             return false;
         }
         true
@@ -556,7 +556,7 @@ mod channel_clipboard_tests {
         studio.next_id = u64::MAX - 4;
         studio.duplicate_channel(source_id);
         assert_eq!(studio.project.tracks.len(), before);
-        assert_eq!(studio.error.as_deref(), Some("No track IDs available"));
+        assert_eq!(studio.error.as_deref(), Some("no track ids available"));
     }
 
     #[test]
@@ -690,7 +690,7 @@ mod channel_clipboard_tests {
         }
         studio.duplicate_channel(source_id);
         assert_eq!(studio.project.tracks.len(), MAX_TRACKS);
-        assert_eq!(studio.status, "Track limit reached");
+        assert_eq!(studio.status, "track limit reached");
     }
 
     #[test]
@@ -792,7 +792,7 @@ mod channel_clipboard_tests {
     fn channel_menu_lists_copy_duplicate_paste_before_rename() {
         let source = include_str!("studio_track_management.rs");
         let menu = source.find("channel_clipboard_menu(ui, track_id").unwrap();
-        let rename = source.find("Rename track…").unwrap();
+        let rename = source.find("rename track…").unwrap();
         assert!(menu < rename);
     }
 }

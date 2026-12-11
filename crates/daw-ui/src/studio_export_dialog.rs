@@ -110,7 +110,7 @@ fn export_media_name(name: &str, max_bytes: usize) -> String {
     }
     let safe = safe.trim_matches([' ', '.']);
     if safe.is_empty() {
-        "Untitled".into()
+        "untitled".into()
     } else {
         safe.to_owned()
     }
@@ -123,7 +123,7 @@ impl Studio {
             || self.recorder.is_some()
             || self.midi_take.is_some()
         {
-            self.error = Some("Finish recording or the current render first".into());
+            self.error = Some("finish recording or the current render first".into());
             return;
         }
         self.export_summary = None;
@@ -140,7 +140,7 @@ impl Studio {
 
     fn arrangement_export_window(&mut self, ctx: &egui::Context) {
         if let Some(job) = &self.export_job {
-            egui::Window::new("Exporting")
+            eg_window("exporting")
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -152,10 +152,10 @@ impl Studio {
                             .text(format!("{} / {}", position + 1, steps)),
                     );
                     if ui
-                        .button("Cancel")
+                        .button("cancel")
                         .help(
                             "CANCEL EXPORT",
-                            "Stop rendering and discard the staged files.",
+                            "stop rendering and discard the staged files.",
                         )
                         .clicked()
                     {
@@ -165,19 +165,19 @@ impl Studio {
         }
         if let Some(summary) = &self.export_summary {
             let mut open = true;
-            egui::Window::new("Export complete")
+            eg_window("export complete")
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label("Measured from the exported files");
+                    ui.label("measured from the exported files");
                     egui::ScrollArea::vertical()
                         .max_height(280.0)
                         .show(ui, |ui| {
                             egui::Grid::new("export-measurements")
                                 .striped(true)
                                 .show(ui, |ui| {
-                                    ui.strong("File");
-                                    ui.strong("True peak");
-                                    ui.strong("Loudness");
+                                    ui.strong("file");
+                                    ui.strong("true peak");
+                                    ui.strong("loudness");
                                     ui.end_row();
                                     for (name, measure) in summary {
                                         ui.label(name);
@@ -205,7 +205,7 @@ impl Studio {
         };
         let mut open = true;
         let mut export = false;
-        egui::Window::new("Export Arrangement").open(&mut open).collapsible(false).show(ctx, |ui| {
+        eg_window("export arrangement").open(&mut open).collapsible(false).show(ctx, |ui| {
             egui::ComboBox::from_id_salt("export-format").selected_text(options.format.label()).show_ui(ui, |ui| {
                 for format in ExportFormat::ALL {
                     if ui.selectable_value(&mut options.format, format, format.label()).changed() {
@@ -215,30 +215,30 @@ impl Studio {
                         }
                     }
                 }
-            }).response.help("EXPORT FORMAT", "Choose PCM, lossless compressed audio, MP3 or standard MIDI.");
+            }).response.help("EXPORT FORMAT", "choose pcm, lossless compressed audio, mp3 or standard midi.");
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut options.content, ExportContent::Mix, if options.format == ExportFormat::Midi { "All MIDI tracks" } else { "Mixdown" }).help("MIXDOWN", "Export one file from the master output.");
+                ui.selectable_value(&mut options.content, ExportContent::Mix, if options.format == ExportFormat::Midi { "all midi tracks" } else { "mixdown" }).help("MIXDOWN", "export one file from the master output.");
                 if options.format != ExportFormat::Midi {
-                    ui.selectable_value(&mut options.content, ExportContent::Stems, "Stems").help("STEMS", "Export one file per checked channel.");
+                    ui.selectable_value(&mut options.content, ExportContent::Stems, "stems").help("STEMS", "export one file per checked channel.");
                 }
-                ui.selectable_value(&mut options.content, ExportContent::Selected, if options.format == ExportFormat::Midi { "Selected clip" } else { "Selected tracks" }).help("SELECTION", "Use the current Arrangement selection.");
+                ui.selectable_value(&mut options.content, ExportContent::Selected, if options.format == ExportFormat::Midi { "selected clip" } else { "selected tracks" }).help("SELECTION", "use the current arrangement selection.");
             });
             if options.format != ExportFormat::Midi {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut options.range, ExportRange::Song, "Whole song").help("WHOLE SONG", "Start at the beginning and render all Arrangement clips.");
-                    ui.selectable_value(&mut options.range, ExportRange::Loop, "Loop bracket").help("LOOP BRACKET", "Render between the Arrangement loop markers.");
-                    ui.selectable_value(&mut options.range, ExportRange::Selection, "Selected clip range").help("SELECTED CLIP RANGE", "Render from the earliest selected clip start to the latest selected clip end.");
+                    ui.selectable_value(&mut options.range, ExportRange::Song, "whole song").help("WHOLE SONG", "start at the beginning and render all arrangement clips.");
+                    ui.selectable_value(&mut options.range, ExportRange::Loop, "loop bracket").help("LOOP BRACKET", "render between the arrangement loop markers.");
+                    ui.selectable_value(&mut options.range, ExportRange::Selection, "selected clip range").help("SELECTED CLIP RANGE", "render from the earliest selected clip start to the latest selected clip end.");
                 });
                 if options.content != ExportContent::Mix {
-                    ui.checkbox(&mut options.with_master, "Include master chain").help("MASTER CHAIN",
-                        "Process each file separately through the master fader and effects.");
+                    ui.checkbox(&mut options.with_master, "include master chain").help("MASTER CHAIN",
+                        "process each file separately through the master fader and effects.");
                 }
                 if options.content == ExportContent::Stems {
                     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                         for track in &self.project.tracks {
                             let mut enabled = options.tracks.contains(&track.id);
                             if ui.checkbox(&mut enabled, &track.name)
-                                .help("CHANNEL STEM", "Include this channel. A group stem already contains its children.")
+                                .help("CHANNEL STEM", "include this channel. a group stem already contains its children.")
                                 .changed() {
                                 if enabled { options.tracks.insert(track.id); }
                                 else { options.tracks.remove(&track.id); }
@@ -247,18 +247,18 @@ impl Studio {
                     });
                 }
                 ui.add_enabled(options.range == ExportRange::Song,
-                    egui::Checkbox::new(&mut options.until_silence, "Render tail until silence (max 10 s)"))
-                    .help("RENDER TAIL", "Keep audio after the whole song up to ten seconds. Stems share the longest tail.");
+                    egui::Checkbox::new(&mut options.until_silence, "render tail until silence (max 10 s)"))
+                    .help("RENDER TAIL", "keep audio after the whole song up to ten seconds. stems share the longest tail.");
                 ui.horizontal(|ui| {
-                    ui.label("Sample rate");
+                    ui.label("sample rate");
                     egui::ComboBox::from_id_salt("export-rate")
-                        .selected_text(options.rate.map_or_else(|| "Project".into(), |rate| format!("{rate} Hz")))
+                        .selected_text(options.rate.map_or_else(|| "project".into(), |rate| format!("{rate} Hz")))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut options.rate, None, "Project");
+                            ui.selectable_value(&mut options.rate, None, "project");
                             for rate in [44_100, 48_000, 96_000] {
                                 ui.selectable_value(&mut options.rate, Some(rate), format!("{rate} Hz"));
                             }
-                        }).response.help("SAMPLE RATE", "Choose the project sample rate or resample the exported audio.");
+                        }).response.help("SAMPLE RATE", "choose the project sample rate or resample the exported audio.");
                 });
                 if options.format == ExportFormat::Mp3Cbr {
                     egui::ComboBox::from_id_salt("export-mp3-bitrate")
@@ -267,28 +267,28 @@ impl Studio {
                             for bitrate in [128, 160, 192, 224, 256, 320] {
                                 ui.selectable_value(&mut options.mp3_bitrate, bitrate, format!("{bitrate} kbps"));
                             }
-                        }).response.help("MP3 BITRATE", "Choose a constant MP3 bitrate.");
+                        }).response.help("MP3 BITRATE", "choose a constant mp3 bitrate.");
 
                 }
                 if options.format.bits().is_some() {
                     ui.horizontal(|ui| {
-                        ui.label("Dither");
-                        ui.selectable_value(&mut options.dither, DitherMode::Truncation, "Off").help("DITHER OFF", "Quantize without adding noise.");
-                        ui.selectable_value(&mut options.dither, DitherMode::Tpdf, "TPDF").help("TPDF", "Add low-level noise to decorrelate quantization distortion.");
-                        ui.selectable_value(&mut options.dither, DitherMode::TpdfShaped, "Noise shaped").help("NOISE SHAPED", "Move more of the quantization noise toward higher frequencies.");
+                        ui.label("dither");
+                        ui.selectable_value(&mut options.dither, DitherMode::Truncation, "off").help("DITHER OFF", "quantize without adding noise.");
+                        ui.selectable_value(&mut options.dither, DitherMode::Tpdf, eg_legend("TPDF")).help("TPDF", "add low-level noise to decorrelate quantization distortion.");
+                        ui.selectable_value(&mut options.dither, DitherMode::TpdfShaped, "noise shaped").help("NOISE SHAPED", "move more of the quantization noise toward higher frequencies.");
                     });
                 }
                 ui.horizontal(|ui| {
-                    ui.label("Normalize");
-                    ui.selectable_value(&mut options.normalize, ExportNormalize::Off, "Off").help("NORMALIZE OFF", "Keep the rendered level.");
-                    ui.selectable_value(&mut options.normalize, ExportNormalize::Peak, "−0.1 dBTP").help("TRUE PEAK", "Set an estimated true peak of −0.1 dBTP.");
-                    ui.selectable_value(&mut options.normalize, ExportNormalize::Loudness, "LUFS").help("LOUDNESS", "Match an integrated loudness target within the true-peak ceiling.");
+                    ui.label("normalize");
+                    ui.selectable_value(&mut options.normalize, ExportNormalize::Off, "off").help("NORMALIZE OFF", "keep the rendered level.");
+                    ui.selectable_value(&mut options.normalize, ExportNormalize::Peak, "−0.1 dBTP").help("TRUE PEAK", "set an estimated true peak of −0.1 dbtp.");
+                    ui.selectable_value(&mut options.normalize, ExportNormalize::Loudness, eg_legend("LUFS")).help("LOUDNESS", "match an integrated loudness target within the true-peak ceiling.");
                     if options.normalize == ExportNormalize::Loudness {
-                        ui.add(egui::DragValue::new(&mut options.target_lufs).range(-70.0..=0.0).speed(0.1).suffix(" LUFS")).help("LOUDNESS TARGET", "Set the target integrated loudness.");
+                        ui.add(egui::DragValue::new(&mut options.target_lufs).range(-70.0..=0.0).speed(0.1).suffix(" LUFS")).help("LOUDNESS TARGET", "set the target integrated loudness.");
                     }
                 });
             }
-            export = ui.button(if options.format == ExportFormat::Midi { "Save MIDI…" } else { "Choose folder and export…" }).help("START EXPORT", "Choose where to save the exported files.").clicked();
+            export = ui.button(if options.format == ExportFormat::Midi { "save midi…" } else { "choose folder and export…" }).help("START EXPORT", "choose where to save the exported files.").clicked();
         });
         if export && options.format == ExportFormat::Midi {
             self.export_midi_file(options.content != ExportContent::Selected);
@@ -336,7 +336,7 @@ impl Studio {
             || self.recorder.is_some()
             || self.midi_take.is_some()
         {
-            return Err("Finish recording or the current render first".into());
+            return Err("finish recording or the current render first".into());
         }
         options.until_silence &= options.range == ExportRange::Song;
         let (start, end) = match options.range {
@@ -358,7 +358,7 @@ impl Studio {
                     .project
                     .arrangement_loop
                     .filter(|bracket| bracket.is_valid())
-                    .ok_or("Set an Arrangement loop bracket")?;
+                    .ok_or("set an arrangement loop bracket")?;
                 (
                     self.tick_to_frame(bracket.start.ticks()),
                     self.tick_to_frame(bracket.end.ticks()),
@@ -367,18 +367,18 @@ impl Studio {
             ExportRange::Selection => {
                 let bounds = self
                     .arrangement_export_selection()
-                    .ok_or("Select Arrangement clips for the export range")?;
+                    .ok_or("select arrangement clips for the export range")?;
                 (self.tick_to_frame(bounds.0), self.tick_to_frame(bounds.1))
             }
         };
         if start >= end {
-            return Err("Nothing to export in the chosen range".into());
+            return Err("nothing to export in the chosen range".into());
         }
         let rate = options.rate.unwrap_or(self.sample_rate);
         if matches!(options.format, ExportFormat::Mp3V0 | ExportFormat::Mp3Cbr)
             && ![32_000, 44_100, 48_000].contains(&rate)
         {
-            return Err("Choose 44.1 kHz or 48 kHz for MP3 export".into());
+            return Err("choose 44.1 kHz or 48 kHz for mp3 export".into());
         }
         let title = export_media_name(&self.project.name, 112);
         let extension = options.format.extension();
@@ -420,12 +420,12 @@ impl Studio {
             }
         }
         if outputs.is_empty() {
-            return Err("Select one or more channels to export".into());
+            return Err("select one or more channels to export".into());
         }
         let folder = Command::new("zenity")
             .args(["--file-selection", "--directory", "--title=Export folder"])
             .output()
-            .map_err(|error| format!("Open folder chooser: {error}"))?;
+            .map_err(|error| format!("open folder chooser: {error}"))?;
         if !folder.status.success() {
             return Ok(false);
         }
@@ -435,7 +435,7 @@ impl Studio {
             .iter()
             .any(|output| destination.join(&output.name).exists())
         {
-            return Err("An output file already exists. Choose a different folder.".into());
+            return Err("an output file already exists. choose a different folder.".into());
         }
         self.error = None;
         self.capture_live_plugin_states(None);
@@ -486,7 +486,7 @@ impl Studio {
                     return;
                 }
                 Err(export_mpsc::TryRecvError::Disconnected) => {
-                    Err("Export worker disconnected".into())
+                    Err("export worker disconnected".into())
                 }
             }
         } else {
@@ -506,7 +506,7 @@ impl Studio {
         };
         match result {
             Ok(()) => {
-                self.status = format!("Exported {} file(s)", job.outputs.len());
+                self.status = format!("exported {} file(s)", job.outputs.len());
                 self.export_summary = Some(
                     job.outputs
                         .iter()
@@ -517,9 +517,9 @@ impl Studio {
             }
             Err(error) => {
                 self.status = if job.cancel.load(Ordering::Relaxed) {
-                    "Export cancelled".into()
+                    "export cancelled".into()
                 } else {
-                    "Export failed".into()
+                    "export failed".into()
                 };
                 self.error = Some(error);
             }
@@ -528,7 +528,7 @@ impl Studio {
 
     fn launch_export_output(&mut self, job: &mut ArrangementExportJob) -> Result<(), String> {
         if self.sample_rate != job.rate || self.project_path != job.project_path {
-            return Err("The project path or sample rate changed during export".into());
+            return Err("the project path or sample rate changed during export".into());
         }
         let options = job.options.clone();
         let tail_mode = options.until_silence;
@@ -551,7 +551,7 @@ impl Studio {
                 .iter()
                 .copied()
                 .max()
-                .ok_or("Missing staged audio")?;
+                .ok_or("missing staged audio")?;
             std::thread::spawn(move || {
                 let result = write_export_pcm(
                     &pcm,
@@ -589,7 +589,7 @@ impl Studio {
         let frames = nominal.saturating_add(tail);
         if frames > MAX_WAV_FRAMES {
             discard_plugin_export(compiled);
-            return Err("Render exceeds the WAV staging size limit".into());
+            return Err("render exceeds the wav staging size limit".into());
         }
         let progress = Arc::clone(&job.progress);
         let unclamped = output.channel.is_some() || options.normalize != ExportNormalize::Off;
@@ -656,7 +656,7 @@ fn publish_export_outputs(job: &ArrangementExportJob) -> Result<(), String> {
             for path in published {
                 let _ = fs::remove_file(path);
             }
-            return Err(format!("Publish {}: {error}", output.name));
+            return Err(format!("publish {}: {error}", output.name));
         }
         published.push(destination);
     }
@@ -674,7 +674,7 @@ mod export_job_tests {
         fs::create_dir(&directory).unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
-        studio.project = Project::new("Export job", Tempo::default());
+        studio.project = Project::new("export job", Tempo::default());
         let wav = directory.join("fixture.wav");
         write_export_wav(
             &wav,
@@ -726,13 +726,13 @@ mod export_job_tests {
             cancel.store(cancelled, Ordering::Relaxed);
             let limit = Instant::now() + Duration::from_secs(8);
             while studio.export_job.is_some() {
-                assert!(Instant::now() < limit, "Export timed out");
+                assert!(Instant::now() < limit, "export timed out");
                 studio.poll_arrangement_export();
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(!stage.exists());
             if cancelled {
-                assert_eq!(studio.status, "Export cancelled");
+                assert_eq!(studio.status, "export cancelled");
                 assert!(!directory.join("stem-1.wav").exists());
                 assert!(!directory.join("stem-2.wav").exists());
             } else {
