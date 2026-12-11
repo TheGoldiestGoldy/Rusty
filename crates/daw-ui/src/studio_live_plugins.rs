@@ -1025,6 +1025,7 @@ pub(crate) fn probe_live_lv2_timeout(path: &Path, uri: &str, rate: u32) -> Resul
         enabled: true,
         state: None,
         last_touched: None,
+        sidechain: None,
     };
     let (effect, control, _runtime) = prepare_live_clap(&binding, rate)?;
     let missed = effect.missed_counter();
@@ -1259,6 +1260,7 @@ mod live_clap_tests {
             enabled: true,
             state: None,
             last_touched: None,
+            sidechain: None,
         };
         assert_eq!(
             prepare_offline_plugin(&insert, 48_000, false).err().unwrap(),
