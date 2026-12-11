@@ -150,7 +150,9 @@ impl Studio {
         for track in &self.project.tracks {
             if !session && let Some(frozen) = &track.frozen {
                 let path = self.frozen_media_path(frozen);
-                let media = &self.media[&path];
+                let Some(media) = self.media.get(&path) else {
+                    continue;
+                };
                 clips.entry(media.asset.id()).or_default().push(LiveMediaClip::Arrangement {
                     id: track.id,
                     placement: Self::frozen_placement(media.frames()),

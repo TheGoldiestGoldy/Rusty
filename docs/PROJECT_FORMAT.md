@@ -23,7 +23,7 @@ Project
          or Midi { notes[]: pitch, start, duration, velocity, muted }
 ```
 
-**Caveats:** Audio files are linked to external paths; bytes/caches are not embedded. A saved project cannot be assumed portable across machines. The `warped` model flag does **not** mean there is an implemented warp renderer. Do not hand-edit arbitrary files unless you validate expected fields. Older project files relied on serde defaults for `muted` and `solo`.
+**Caveats:** Audio files stay linked by path; bytes are not embedded in the `.rusty` JSON. A project is portable after **File → Collect All and Save**, which copies referenced files into its `media/` folder and records their identity in `manifest.json` beside the project. The `warped` model flag does **not** mean there is an implemented warp renderer. Do not hand-edit arbitrary files unless you validate expected fields. Older project files relied on serde defaults for `muted` and `solo`.
 
 ## Schema versions and migrations
 
@@ -69,12 +69,32 @@ Fixtures in `crates/daw-core/tests/fixtures/projects/`: `v1-current` (every save
 - The main save is pretty JSON (readable diffs, about 23 ms and 10.6 MB for an 80-track, 50,000-note test project in a release build). Autosaves are compact JSON (about 6 ms and 3.6 MB for the same project).
 - Autosaves go to `~/.local/share/rustie/autosaves/<name>-<hash>/autosave-<unix seconds>.rusty`, at most once a minute while there are unsaved edits, and the newest 5 are kept. File → Recover lists them with their age. Failed autosaves leave the project revision eligible for a later retry.
 
-### Portable project proposal (NOT IMPLEMENTED)
+### Project folders, media manifest and relinking
 
-- An envelope with `format_id`, `app_version`, `project`, `asset_manifest` around the versioned document.
-- Relative media paths with checksums, optional copy-on-save to an assets directory and missing-file relinking.
-- Stable object UUIDs or clearly documented allocator with migration handling, clip/track/device references.
-- Explicit plugin state manifests and persistence only after plugin host safety is established.
+A project saved through **Save As** (or a new project) uses a folder layout:
+
+```text
+<Name>/
+  <Name>.rusty      the versioned JSON document
+  manifest.json     media identity for this project folder
+  media/            collected recordings, bounces and imported audio
+  backups/          reserved for project-local backup files
+```
+
+Saving in place keeps an existing flat layout and its references. **File → Collect All and Save** copies every referenced file that lives outside the project folder into `media/`, rewrites those references to portable relative paths, and reports the asset count and copied bytes. A Save As asks whether to copy media; choosing **Keep external links** leaves references absolute. Collection never deletes or rewrites a source file, deduplicates identical content, and verifies each copied file before the project file is replaced.
+
+`manifest.json` (version 1) is a project-local, deduplicated asset list. Each entry records:
+
+- `path`: relative to the project folder when the file is inside it, absolute otherwise.
+- `size_bytes`: exact byte length.
+- `quick_xxh3`: 16 hex digits, xxh3-64 over the little-endian byte size, the first 1 MiB and, for longer files, the last 1 MiB. Used to find candidates quickly.
+- `full_xxh3_128`: 32 hex digits, xxh3-128 over every byte. Required before a relink is accepted.
+
+Paths with a parent-directory component are rejected, and a symlink that resolves outside the project folder is rejected before any decoder opens the file. The manifest is written through a temporary file and rename; the project file remains the commit point and is replaced after all media copies and the manifest are synced.
+
+If a referenced file is missing on open, the project still opens and stays editable. The MISSING MEDIA window lists each file and offers **Search folder…** (recursive size + quick + full checksum search), **Locate…** (verify one chosen file) and **Skip**. Skipped clips show a red MISSING body and play silence; their references and any saved plug-in state remain untouched, so a later save does not drop them. Relink only accepts a candidate whose size, quick hash and full hash all match the manifest; there is no name-only or size-only relink.
+
+Limits: one `manifest.json` belongs to the folder, so keep one project per folder when relying on relink. A project saved before this format has no identity until its next save; a file that is already missing before that first save must be skipped and reimported. Autosaves remain in the application data folder for recovery continuity; `backups/` is created for future project-local backup use.
 
 ## Ableton .als considerations (FUTURE)
 

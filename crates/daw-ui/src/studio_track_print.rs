@@ -930,7 +930,12 @@ mod track_print_tests {
         let boot = load_project_for_boot(project_path, 48_000, true, &BootCounter::default())
             .unwrap();
         assert_eq!(boot.missing.len(), 1);
-        assert!(boot.missing[0].contains("frozen.wav"));
+        assert!(
+            boot.missing[0]
+                .path
+                .to_string_lossy()
+                .contains("frozen.wav")
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 

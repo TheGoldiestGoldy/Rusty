@@ -565,18 +565,20 @@ impl Studio {
                                     Pos2::new(slot.left() + 6.0 + (slot.width() - 12.0) * progress, y)],
                                     2.0, EG_EMBER);
                             }
-                            if let ClipKind::Audio(audio) = &clip.kind
-                                && let Some(media) = self.media.get(&audio.source)
-                            {
-                                let left = slot.left() + 6.0;
-                                let right = slot.right() - 47.0;
-                                let frames = tempo_map.sample_frame_at(clip.duration, sample_rate).unwrap_or(1).max(1);
-                                let frames_per_pixel = frames as f64 / f64::from((right - left).max(1.0));
-                                let baseline = slot.top() + 43.0;
-                                for (x, amp) in clip_waveform_columns(media, audio, left..right, left, frames_per_pixel, frames) {
-                                    let height = (amp * audio.gain).min(1.0) * 5.0;
-                                    painter.line_segment([Pos2::new(x, baseline - height), Pos2::new(x, baseline + height)],
-                                        Stroke::new(1.0_f32, tone));
+                            if let ClipKind::Audio(audio) = &clip.kind {
+                                if let Some(media) = self.media.get(&audio.source) {
+                                    let left = slot.left() + 6.0;
+                                    let right = slot.right() - 47.0;
+                                    let frames = tempo_map.sample_frame_at(clip.duration, sample_rate).unwrap_or(1).max(1);
+                                    let frames_per_pixel = frames as f64 / f64::from((right - left).max(1.0));
+                                    let baseline = slot.top() + 43.0;
+                                    for (x, amp) in clip_waveform_columns(media, audio, left..right, left, frames_per_pixel, frames) {
+                                        let height = (amp * audio.gain).min(1.0) * 5.0;
+                                        painter.line_segment([Pos2::new(x, baseline - height), Pos2::new(x, baseline + height)],
+                                            Stroke::new(1.0_f32, tone));
+                                    }
+                                } else {
+                                    missing_media_body(&painter, slot, slot.top() + 16.0);
                                 }
                             }
                             let clip_response = ui.interact(slot,

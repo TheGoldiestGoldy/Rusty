@@ -12,10 +12,14 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use daw_core::{ClipKind, Project, drum_rack::SampleRef, preview::Sha256};
+use daw_core::{ClipKind, Project, drum_rack::SampleRef};
 use serde_json::Value;
+use xxhash_rust::xxh3::Xxh3;
 
 const MANIFEST_VERSION: u32 = 1;
+/// Quick identity is xxh3-64 over the little-endian byte size, the first
+/// 1 MiB and, for longer files, the last 1 MiB. Full identity is xxh3-128
+/// over every byte and is the only value accepted for relink.
 const QUICK_HASH_WINDOW: u64 = 1024 * 1024;
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -32,10 +36,10 @@ pub(crate) struct MediaAsset {
     /// for an external reference that has not been collected.
     pub(crate) path: PathBuf,
     pub(crate) size_bytes: u64,
-    /// SHA-256 over size + first and last 1 MiB. Used only for discovery.
-    pub(crate) quick_sha256: String,
-    /// SHA-256 over every source byte. Required before relink/publication.
-    pub(crate) sha256: String,
+    /// xxh3-64 over the size and the first and last 1 MiB. Used for discovery.
+    pub(crate) quick_xxh3: String,
+    /// xxh3-128 over every source byte. Required before relink/publication.
+    pub(crate) full_xxh3_128: String,
 }
 
 impl Default for MediaManifest {
@@ -50,8 +54,8 @@ impl Default for MediaManifest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Fingerprint {
     pub(crate) size_bytes: u64,
-    pub(crate) quick_sha256: String,
-    pub(crate) sha256: String,
+    pub(crate) quick_xxh3: String,
+    pub(crate) full_xxh3_128: String,
 }
 
 #[derive(Debug)]
@@ -61,6 +65,81 @@ pub(crate) struct CollectionResult {
     pub(crate) rewritten_sources: HashMap<PathBuf, PathBuf>,
     pub(crate) copied_files: usize,
     pub(crate) copied_bytes: u64,
+}
+
+/// A referenced file that could not be opened, with the identity recorded by
+/// the last save. Relinking is only allowed when the candidate matches the
+/// recorded size, quick hash and full hash.
+#[derive(Clone, Debug)]
+pub(crate) struct MissingMedia {
+    pub(crate) path: PathBuf,
+    pub(crate) reason: String,
+    pub(crate) expected: Option<MediaAsset>,
+}
+
+/// The manifest record for one absolute project reference, if the last save
+/// recorded it.
+pub(crate) fn expected_asset(
+    manifest: &MediaManifest,
+    project_file: &Path,
+    path: &Path,
+) -> Option<MediaAsset> {
+    let directory = project_file.parent()?;
+    let path = lexical_normalize(path).ok()?;
+    manifest
+        .assets
+        .iter()
+        .rev()
+        .find(|asset| {
+            let candidate = if asset.path.is_absolute() {
+                asset.path.clone()
+            } else {
+                directory.join(&asset.path)
+            };
+            lexical_normalize(&candidate).is_ok_and(|candidate| candidate == path)
+        })
+        .cloned()
+}
+
+/// Replace every exact reference to `old` with `new`. Used by relink after the
+/// candidate has been verified against the recorded full hash.
+pub(crate) fn replace_project_reference(project: &mut Project, old: &Path, new: &Path) -> bool {
+    let Ok(old) = lexical_normalize(old) else {
+        return false;
+    };
+    let mut changed = false;
+    let _ = visit_project_paths(project, &mut |path| {
+        if !path.is_absolute() {
+            return Ok(());
+        }
+        if lexical_normalize(path).is_ok_and(|candidate| candidate == old) {
+            *path = new.to_path_buf();
+            changed = true;
+        }
+        Ok(())
+    });
+    changed
+}
+
+/// Verify one candidate against a saved record before relink. The full digest
+/// is required; a size or quick-hash match alone is not proof.
+pub(crate) fn verify_candidate(path: &Path, expected: &MediaAsset) -> Result<(), String> {
+    let actual = fingerprint(path)?;
+    if actual.size_bytes != expected.size_bytes {
+        return Err(format!(
+            "{} has {} bytes; the project recorded {}",
+            path.display(),
+            actual.size_bytes,
+            expected.size_bytes
+        ));
+    }
+    if actual.quick_xxh3 != expected.quick_xxh3 || actual.full_xxh3_128 != expected.full_xxh3_128 {
+        return Err(format!(
+            "{} does not match the recorded checksum",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// File-backed references that belong to a project. Factory content and
@@ -259,7 +338,7 @@ pub(crate) fn read_manifest(project_file: &Path) -> Result<MediaManifest, String
         if fields.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "path" | "size_bytes" | "quick_sha256" | "sha256"
+                "path" | "size_bytes" | "quick_xxh3" | "full_xxh3_128"
             )
         }) {
             return Err(format!(
@@ -282,20 +361,20 @@ pub(crate) fn read_manifest(project_file: &Path) -> Result<MediaManifest, String
                     path.display()
                 )
             })?;
-        let quick_sha256 = fields
-            .get("quick_sha256")
+        let quick_xxh3 = fields
+            .get("quick_xxh3")
             .and_then(Value::as_str)
-            .filter(|value| is_sha256(value))
+            .filter(|value| is_hex_len(value, 16))
             .ok_or_else(|| {
                 format!(
                     "Invalid Rusty media manifest {}: invalid quick hash",
                     path.display()
                 )
             })?;
-        let sha256 = fields
-            .get("sha256")
+        let full_xxh3_128 = fields
+            .get("full_xxh3_128")
             .and_then(Value::as_str)
-            .filter(|value| is_sha256(value))
+            .filter(|value| is_hex_len(value, 32))
             .ok_or_else(|| {
                 format!(
                     "Invalid Rusty media manifest {}: invalid checksum",
@@ -305,8 +384,8 @@ pub(crate) fn read_manifest(project_file: &Path) -> Result<MediaManifest, String
         assets.push(MediaAsset {
             path: PathBuf::from(path_value),
             size_bytes,
-            quick_sha256: quick_sha256.to_owned(),
-            sha256: sha256.to_owned(),
+            quick_xxh3: quick_xxh3.to_owned(),
+            full_xxh3_128: full_xxh3_128.to_owned(),
         });
     }
     let manifest = MediaManifest { version, assets };
@@ -343,8 +422,8 @@ pub(crate) fn write_manifest_atomic(
             Ok(serde_json::json!({
                 "path": path,
                 "size_bytes": asset.size_bytes,
-                "quick_sha256": asset.quick_sha256,
-                "sha256": asset.sha256,
+                "quick_xxh3": asset.quick_xxh3,
+                "full_xxh3_128": asset.full_xxh3_128,
             }))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -390,39 +469,35 @@ pub(crate) fn manifest_for_project(
             }
             continue;
         }
-        match fingerprint(&absolute) {
-            Ok(source_fingerprint) => {
-                let local = relative_if_inside(project_dir, &absolute)?;
-                let collected = previous
-                    .assets
-                    .iter()
-                    .find(|asset| {
-                        asset.sha256 == source_fingerprint.sha256
-                            && asset.size_bytes == source_fingerprint.size_bytes
-                            && !asset.path.is_absolute()
-                    })
-                    .filter(|asset| {
-                        resolve_project_path(project_dir, &asset.path)
-                            .ok()
-                            .and_then(|path| fingerprint(&path).ok())
-                            .is_some_and(|actual| actual.sha256 == source_fingerprint.sha256)
-                    });
-                let manifest_path = local
-                    .or_else(|| collected.map(|asset| asset.path.clone()))
-                    .unwrap_or_else(|| absolute.clone());
-                if !manifest_path.is_absolute() {
-                    rewrites.insert(absolute, manifest_path.clone());
-                }
-                manifest.assets.retain(|asset| asset.path != manifest_path);
-                manifest.assets.push(MediaAsset {
-                    path: manifest_path,
-                    size_bytes: source_fingerprint.size_bytes,
-                    quick_sha256: source_fingerprint.quick_sha256,
-                    sha256: source_fingerprint.sha256,
-                });
-            }
-            Err(error) => return Err(error),
+        let source_fingerprint = fingerprint(&absolute)?;
+        let local = relative_if_inside(project_dir, &absolute)?;
+        let collected = previous
+            .assets
+            .iter()
+            .find(|asset| {
+                asset.full_xxh3_128 == source_fingerprint.full_xxh3_128
+                    && asset.size_bytes == source_fingerprint.size_bytes
+                    && !asset.path.is_absolute()
+            })
+            .filter(|asset| {
+                resolve_project_path(project_dir, &asset.path)
+                    .ok()
+                    .and_then(|path| fingerprint(&path).ok())
+                    .is_some_and(|actual| actual.full_xxh3_128 == source_fingerprint.full_xxh3_128)
+            });
+        let manifest_path = local
+            .or_else(|| collected.map(|asset| asset.path.clone()))
+            .unwrap_or_else(|| absolute.clone());
+        if !manifest_path.is_absolute() {
+            rewrites.insert(absolute, manifest_path.clone());
         }
+        manifest.assets.retain(|asset| asset.path != manifest_path);
+        manifest.assets.push(MediaAsset {
+            path: manifest_path,
+            size_bytes: source_fingerprint.size_bytes,
+            quick_xxh3: source_fingerprint.quick_xxh3,
+            full_xxh3_128: source_fingerprint.full_xxh3_128,
+        });
     }
     manifest.assets.sort_by(|a, b| a.path.cmp(&b.path));
     manifest.assets.dedup_by(|a, b| a.path == b.path);
@@ -496,7 +571,7 @@ pub(crate) fn fingerprint(path: &Path) -> Result<Fingerprint, String> {
 
     let size_bytes = initial.len();
     let window = QUICK_HASH_WINDOW.min(size_bytes);
-    let mut quick = Sha256::new();
+    let mut quick = Xxh3::new();
     quick.update(&size_bytes.to_le_bytes());
     file.seek(SeekFrom::Start(0))
         .map_err(|error| format!("Seek {}: {error}", path.display()))?;
@@ -515,7 +590,7 @@ pub(crate) fn fingerprint(path: &Path) -> Result<Fingerprint, String> {
 
     file.seek(SeekFrom::Start(0))
         .map_err(|error| format!("Seek {}: {error}", path.display()))?;
-    let mut full = Sha256::new();
+    let mut full = Xxh3::new();
     let mut buffer = vec![0; COPY_BUFFER_SIZE];
     loop {
         let read = file
@@ -536,12 +611,12 @@ pub(crate) fn fingerprint(path: &Path) -> Result<Fingerprint, String> {
     }
     Ok(Fingerprint {
         size_bytes,
-        quick_sha256: hex(&quick.finish()),
-        sha256: hex(&full.finish()),
+        quick_xxh3: format!("{:016x}", quick.digest()),
+        full_xxh3_128: format!("{:032x}", full.digest128()),
     })
 }
 
-/// Copy every referenced asset into `media/`, deduplicate by full SHA-256,
+/// Copy every referenced asset into `media/`, deduplicate by full xxh3-128,
 /// then return the proposed manifest and source rewrites. Manifest and project
 /// publication are deliberately left to the caller; the project file is saved
 /// last so a failure never redirects it to an incomplete copy.
@@ -598,10 +673,10 @@ pub(crate) fn collect_into_project(
             continue;
         };
         if actual.size_bytes == entry.size_bytes
-            && actual.quick_sha256 == entry.quick_sha256
-            && actual.sha256 == entry.sha256
+            && actual.quick_xxh3 == entry.quick_xxh3
+            && actual.full_xxh3_128 == entry.full_xxh3_128
         {
-            by_digest.insert(entry.sha256.clone(), entry.path.clone());
+            by_digest.insert(entry.full_xxh3_128.clone(), entry.path.clone());
         }
     }
     let mut unique_sources = sources.to_vec();
@@ -617,11 +692,24 @@ pub(crate) fn collect_into_project(
         } else {
             project_dir.join(source)
         };
+        if !source.exists() {
+            // A file that is already missing keeps the identity recorded by
+            // the last save so a later relink can still verify a candidate.
+            if let Some(previous_asset) = expected_asset(previous, &project_file, &source) {
+                if !previous_asset.path.is_absolute() {
+                    result
+                        .rewritten_sources
+                        .insert(source.clone(), previous_asset.path.clone());
+                }
+                result.manifest.assets.push(previous_asset);
+                continue;
+            }
+        }
         let source_fingerprint = fingerprint(&source)?;
         let local = relative_if_inside(project_dir, &source)?;
         let target_relative = if let Some(local) = local {
             local
-        } else if let Some(existing) = by_digest.get(&source_fingerprint.sha256) {
+        } else if let Some(existing) = by_digest.get(&source_fingerprint.full_xxh3_128) {
             existing.clone()
         } else if let Some(existing) = find_existing_digest(&media_dir, &source_fingerprint)? {
             existing
@@ -634,20 +722,26 @@ pub(crate) fn collect_into_project(
                 .saturating_add(source_fingerprint.size_bytes);
             target
         };
-        by_digest.insert(source_fingerprint.sha256.clone(), target_relative.clone());
+        by_digest.insert(
+            source_fingerprint.full_xxh3_128.clone(),
+            target_relative.clone(),
+        );
         result
             .rewritten_sources
             .insert(source.clone(), target_relative.clone());
         result.manifest.assets.push(MediaAsset {
             path: target_relative,
             size_bytes: source_fingerprint.size_bytes,
-            quick_sha256: source_fingerprint.quick_sha256,
-            sha256: source_fingerprint.sha256,
+            quick_xxh3: source_fingerprint.quick_xxh3,
+            full_xxh3_128: source_fingerprint.full_xxh3_128,
         });
     }
 
     result.manifest.assets.sort_by(|a, b| a.path.cmp(&b.path));
-    result.manifest.assets.dedup_by(|a, b| a.sha256 == b.sha256);
+    result
+        .manifest
+        .assets
+        .dedup_by(|a, b| a.full_xxh3_128 == b.full_xxh3_128);
     sync_directory(&media_dir)?;
     Ok(result)
 }
@@ -694,8 +788,8 @@ pub(crate) fn find_matches(
                 continue;
             }
             if let Ok(actual) = fingerprint(&path)
-                && actual.quick_sha256 == expected.quick_sha256
-                && actual.sha256 == expected.sha256
+                && actual.quick_xxh3 == expected.quick_xxh3
+                && actual.full_xxh3_128 == expected.full_xxh3_128
             {
                 matches.push(path);
             }
@@ -728,7 +822,7 @@ fn find_existing_digest(
             continue;
         }
         if let Ok(actual) = fingerprint(&path)
-            && actual.sha256 == expected.sha256
+            && actual.full_xxh3_128 == expected.full_xxh3_128
         {
             let project_dir = media_dir
                 .parent()
@@ -989,20 +1083,9 @@ fn sync_directory(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Sync directory {}: {error}", path.display()))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(DIGITS[usize::from(byte >> 4)] as char);
-        output.push(DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    output
+fn is_hex_len(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
-
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 
 fn split_name(name: &std::ffi::OsStr) -> (&std::ffi::OsStr, &std::ffi::OsStr) {
     let path = Path::new(name);
@@ -1049,13 +1132,13 @@ mod tests {
         bytes[0] ^= 1;
         fs::write(&path, &bytes).unwrap();
         let first_changed = fingerprint(&path).unwrap();
-        assert_ne!(original.quick_sha256, first_changed.quick_sha256);
+        assert_ne!(original.quick_xxh3, first_changed.quick_xxh3);
         bytes[0] ^= 1;
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&path, &bytes).unwrap();
         let last_changed = fingerprint(&path).unwrap();
-        assert_ne!(original.quick_sha256, last_changed.quick_sha256);
-        assert_ne!(original.sha256, last_changed.sha256);
+        assert_ne!(original.quick_xxh3, last_changed.quick_xxh3);
+        assert_ne!(original.full_xxh3_128, last_changed.full_xxh3_128);
     }
 
     #[test]
@@ -1070,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn collection_deduplicates_content_and_keeps_external_sources_intact() {
+    fn collect_preserves_source_and_deduplicates_verified_bytes() {
         let temp = TempDir::new();
         let project = temp.0.join("Song");
         fs::create_dir(&project).unwrap();
@@ -1097,8 +1180,8 @@ mod tests {
         assert_eq!(fs::read(&source_a).unwrap(), original);
         let copied = project.join(&result.rewritten_sources[&source_a]);
         assert_eq!(
-            fingerprint(&copied).unwrap().sha256,
-            result.manifest.assets[0].sha256
+            fingerprint(&copied).unwrap().full_xxh3_128,
+            result.manifest.assets[0].full_xxh3_128
         );
         assert_eq!(fs::read(&project_file).unwrap(), b"old project");
     }
@@ -1115,7 +1198,7 @@ mod tests {
         assert!(
             collect_into_project(
                 &project_file,
-                &[source.clone()],
+                std::slice::from_ref(&source),
                 &MediaManifest::default(),
                 || true
             )
@@ -1151,13 +1234,273 @@ mod tests {
         let expected = MediaAsset {
             path: PathBuf::from("media/original.wav"),
             size_bytes: fingerprint.size_bytes,
-            quick_sha256: fingerprint.quick_sha256,
-            sha256: fingerprint.sha256,
+            quick_xxh3: fingerprint.quick_xxh3,
+            full_xxh3_128: fingerprint.full_xxh3_128,
         };
         assert_eq!(
             find_matches(&root, &expected, || false).unwrap(),
             vec![candidate]
         );
+    }
+
+    #[test]
+    fn collect_reopen_resolves_all_media_kinds_after_moving_the_project() {
+        let temp = TempDir::new();
+        let project_dir = temp.0.join("Song");
+        fs::create_dir(&project_dir).unwrap();
+        let project_file = project_dir.join("Song.rusty");
+        let external = temp.0.join("Samples");
+        fs::create_dir(&external).unwrap();
+        let files = [
+            (external.join("take.wav"), b"audio take".as_slice()),
+            (external.join("freeze.wav"), b"frozen render".as_slice()),
+            (external.join("kick.wav"), b"kick".as_slice()),
+            (external.join("texture.wav"), b"texture".as_slice()),
+            (external.join("piano.sfz"), b"<sfz>".as_slice()),
+        ];
+        for (path, bytes) in &files {
+            fs::write(path, bytes).unwrap();
+        }
+
+        let mut project = Project::new("Song", daw_core::time::Tempo::from_bpm(120.0).unwrap());
+        let mut track = daw_core::model::Track::new(1, "Audio", daw_core::model::TrackKind::Audio);
+        track.clips.push(daw_core::model::Clip {
+            id: 2,
+            start: daw_core::time::MusicalTime::ZERO,
+            duration: daw_core::time::MusicalTime::from_ticks(daw_core::time::PPQ),
+            kind: ClipKind::Audio(daw_core::model::AudioClip::new(files[0].0.clone())),
+            scale_override: None,
+            groove: None,
+            color: None,
+        });
+        track.frozen = Some(daw_core::model::FrozenRender {
+            path: files[1].0.clone(),
+            frames: 480,
+        });
+        let mut rack = daw_core::drum_rack::DrumRackState::default();
+        rack.pads[0].sample = Some(SampleRef::File {
+            path: files[2].0.clone(),
+        });
+        let sampler = daw_core::sampler::SamplerState {
+            sample: Some(SampleRef::File {
+                path: files[3].0.clone(),
+            }),
+            ..Default::default()
+        };
+        let multi = daw_core::multisampler::MultiSamplerState {
+            sfz: Some(SampleRef::File {
+                path: files[4].0.clone(),
+            }),
+            ..Default::default()
+        };
+        track.instrument = Some(daw_core::instruments::BuiltinInstrument {
+            drum_rack: Some(rack),
+            sampler: Some(sampler),
+            multisampler: Some(multi),
+            ..daw_core::instruments::BuiltinInstrument::new(
+                daw_core::drum_rack::DRUM_RACK_BANK,
+                "Kit",
+            )
+        });
+        project.tracks.push(track);
+        let mut keys = daw_core::model::Track::new(3, "Keys", daw_core::model::TrackKind::Midi);
+        keys.instrument = Some(daw_core::instruments::BuiltinInstrument::new(
+            "Piano.sf2",
+            "Grand",
+        ));
+        keys.live_inserts.push(daw_core::model::ClapLiveInsert {
+            uid: 9,
+            bundle: PathBuf::from("/plugins/Test.clap"),
+            class_id: "test.class".into(),
+            enabled: true,
+            state: Some(
+                daw_core::plugin_state::PluginStateBlob::from_bytes(
+                    "clap",
+                    "test.class",
+                    48_000,
+                    b"opaque state",
+                )
+                .unwrap(),
+            ),
+            last_touched: None,
+            sidechain: None,
+        });
+        project.tracks.push(keys);
+        fs::write(&project_file, serde_json::to_vec(&project).unwrap()).unwrap();
+
+        let referenced = referenced_paths(&project);
+        assert_eq!(referenced.len(), 5);
+        let collected = collect_into_project(
+            &project_file,
+            &referenced,
+            &MediaManifest::default(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(collected.manifest.assets.len(), 5);
+        rewrite_project_references(&mut project, &project_file, &collected.rewritten_sources)
+            .unwrap();
+        fs::write(&project_file, serde_json::to_vec(&project).unwrap()).unwrap();
+
+        // Cold reopen after the whole project folder moves.
+        let moved = temp.0.join("Moved Song");
+        fs::rename(&project_dir, &moved).unwrap();
+        let moved_file = moved.join("Song.rusty");
+        let mut reopened: Project =
+            serde_json::from_slice(&fs::read(&moved_file).unwrap()).unwrap();
+        resolve_project_references(&mut reopened, &moved_file).unwrap();
+        let resolved = referenced_paths(&reopened);
+        assert_eq!(resolved.len(), 5);
+        let root = fs::canonicalize(&moved).unwrap();
+        for (_, original) in &files {
+            let matching = resolved
+                .iter()
+                .find(|path| fs::read(path).is_ok_and(|bytes| bytes == *original))
+                .unwrap_or_else(|| panic!("no resolved copy for {original:?}"));
+            assert!(
+                matching.starts_with(&root),
+                "{} escaped {}",
+                matching.display(),
+                root.display()
+            );
+        }
+        // Plugin state and SoundFont references stay untouched and portable.
+        let keys = reopened
+            .tracks
+            .iter()
+            .find(|track| track.name == "Keys")
+            .unwrap();
+        assert_eq!(keys.instrument.as_ref().unwrap().bank, "Piano.sf2");
+        assert_eq!(
+            keys.live_inserts[0]
+                .state
+                .as_ref()
+                .unwrap()
+                .decode("clap")
+                .unwrap(),
+            b"opaque state"
+        );
+    }
+
+    #[test]
+    fn relink_rejects_mismatched_hash_and_path_escape() {
+        let temp = TempDir::new();
+        let project = temp.0.join("Song");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(project.join("media")).unwrap();
+        let project_file = project.join("Song.rusty");
+        fs::write(&project_file, b"project").unwrap();
+        let original = project.join("media/take.wav");
+        fs::write(&original, b"the recorded take").unwrap();
+        let fingerprint = fingerprint(&original).unwrap();
+        let expected = MediaAsset {
+            path: PathBuf::from("media/take.wav"),
+            size_bytes: fingerprint.size_bytes,
+            quick_xxh3: fingerprint.quick_xxh3,
+            full_xxh3_128: fingerprint.full_xxh3_128,
+        };
+        assert!(verify_candidate(&original, &expected).is_ok());
+        let same_size_but_changed = temp.0.join("renamed.wav");
+        fs::write(&same_size_but_changed, b"the recorded fake").unwrap();
+        assert!(verify_candidate(&same_size_but_changed, &expected).is_err());
+        assert!(resolve_project_path(&project, Path::new("../outside.wav")).is_err());
+    }
+
+    #[test]
+    fn collection_never_overwrites_an_unrelated_destination_file() {
+        let temp = TempDir::new();
+        let project = temp.0.join("Song");
+        fs::create_dir_all(project.join("media")).unwrap();
+        let project_file = project.join("Song.rusty");
+        fs::write(&project_file, b"project").unwrap();
+        fs::write(project.join("media/take.wav"), b"unrelated file").unwrap();
+        let source = temp.0.join("take.wav");
+        fs::write(&source, b"new take").unwrap();
+        let result = collect_into_project(
+            &project_file,
+            std::slice::from_ref(&source),
+            &MediaManifest::default(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(project.join("media/take.wav")).unwrap(),
+            b"unrelated file"
+        );
+        let collected = project.join(&result.rewritten_sources[&source]);
+        assert_ne!(collected, project.join("media/take.wav"));
+        assert_eq!(fs::read(collected).unwrap(), b"new take");
+    }
+
+    #[test]
+    fn invalid_existing_manifest_is_never_overwritten() {
+        let temp = TempDir::new();
+        let project = temp.0.join("Song");
+        fs::create_dir(&project).unwrap();
+        let project_file = project.join("Song.rusty");
+        fs::write(&project_file, b"project").unwrap();
+        let manifest = project.join("manifest.json");
+        fs::write(&manifest, b"not a rust manifest").unwrap();
+        assert!(write_manifest_atomic(&project_file, &MediaManifest::default()).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), b"not a rust manifest");
+        assert_eq!(fs::read(&project_file).unwrap(), b"project");
+    }
+
+    #[test]
+    fn manifest_round_trips_quick_and_full_checksums() {
+        let temp = TempDir::new();
+        let project = temp.0.join("Song");
+        fs::create_dir(&project).unwrap();
+        let project_file = project.join("Song.rusty");
+        fs::write(&project_file, b"project").unwrap();
+        let source = temp.0.join("take.wav");
+        fs::write(&source, b"manifest identity").unwrap();
+        let collected =
+            collect_into_project(&project_file, &[source], &MediaManifest::default(), || {
+                false
+            })
+            .unwrap();
+        write_manifest_atomic(&project_file, &collected.manifest).unwrap();
+        let loaded = read_manifest(&project_file).unwrap();
+        assert_eq!(loaded, collected.manifest);
+        let json: Value =
+            serde_json::from_slice(&fs::read(manifest_path(&project_file).unwrap()).unwrap())
+                .unwrap();
+        let asset = &json["assets"][0];
+        assert_eq!(asset["quick_xxh3"].as_str().unwrap().len(), 16);
+        assert_eq!(asset["full_xxh3_128"].as_str().unwrap().len(), 32);
+        assert!(asset.get("path").is_some());
+        assert!(asset.get("size_bytes").is_some());
+    }
+
+    #[test]
+    fn recollecting_keeps_identity_for_a_file_that_is_still_missing() {
+        let temp = TempDir::new();
+        let project = temp.0.join("Song");
+        fs::create_dir(&project).unwrap();
+        let project_file = project.join("Song.rusty");
+        fs::write(&project_file, b"project").unwrap();
+        let source = temp.0.join("take.wav");
+        fs::write(&source, b"identity kept").unwrap();
+        let first = collect_into_project(
+            &project_file,
+            std::slice::from_ref(&source),
+            &MediaManifest::default(),
+            || false,
+        )
+        .unwrap();
+        let collected_path = project.join(&first.manifest.assets[0].path);
+        fs::remove_file(&collected_path).unwrap();
+        let second = collect_into_project(
+            &project_file,
+            &[first.manifest.assets[0].path.clone()],
+            &first.manifest,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(second.manifest, first.manifest);
+        assert_eq!(second.copied_files, 0);
+        assert_eq!(second.rewritten_sources.len(), 1);
     }
 
     #[test]
