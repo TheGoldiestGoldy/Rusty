@@ -224,17 +224,15 @@ impl Studio {
         take.timing = Some(plan);
         if let Some(clip) = slot.overdub {
             if self.playing && self.playback_view == View::Session {
-                let Some((meter, revision, anchor)) =
-                    self.session_meters.get(&clip).and_then(|meter| {
-                        let (revision, anchor) = meter.overdub_state()?;
-                        Some((Arc::clone(meter), revision, anchor))
-                    })
-                else {
+                let Some((meter, anchor)) = self.session_meters.get(&clip).and_then(|meter| {
+                    let (_, anchor) = meter.watch_overdub()?;
+                    Some((Arc::clone(meter), anchor))
+                }) else {
                     self.error = Some("launch the midi clip before overdubbing it".into());
                     return;
                 };
                 take.session_loop_offset = take.start_tick.saturating_sub(anchor);
-                take.session_overdub = Some((meter, revision));
+                take.session_overdub = Some(meter);
             } else {
                 self.session_active.insert(slot.track, clip);
             }
@@ -245,12 +243,13 @@ impl Studio {
             if let Some(clip) = slot.overdub
                 && take.session_overdub.is_none()
             {
-                if let Some((meter, revision)) = self
+                if let Some(meter) = self
                     .session_meters
                     .get(&clip)
-                    .and_then(|meter| Some((Arc::clone(meter), meter.overdub_state()?.0)))
+                    .filter(|meter| meter.watch_overdub().is_some())
+                    .cloned()
                 {
-                    take.session_overdub = Some((meter, revision));
+                    take.session_overdub = Some(meter);
                 } else {
                     self.cancel_session_take();
                     self.error = Some("the clip is not playing. overdub cancelled.".into());
@@ -745,6 +744,45 @@ mod session_recording_tests {
     }
 
     #[test]
+    fn session_record_panic_closes_only_notes_held_by_that_port() {
+        let mut studio = slot_studio(TrackKind::Midi);
+        let node = Studio::track_midi_node(1).unwrap();
+        studio.midi_take = Some(MidiTake::new(
+            1,
+            0,
+            48_000,
+            studio.project.tempo_map.clone(),
+        ));
+        studio.session_record_target = Some(destination(None));
+        studio.playhead_frame = 24_000;
+        studio.apply_routed_midi(RoutedMidi {
+            port: "included".into(),
+            event: MidiInputEvent::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 100,
+            },
+            time_ns: 0,
+            node: Some(node),
+            delivered: true,
+        });
+        for (port, frame) in [("excluded", 30_000), ("included", 36_000)] {
+            studio.playhead_frame = frame;
+            studio.apply_routed_midi(RoutedMidi {
+                port: port.into(),
+                event: MidiInputEvent::AllNotesOff { channel: 0 },
+                time_ns: 0,
+                node: None,
+                delivered: true,
+            });
+        }
+        let (_, midi, _) = studio.midi_take.take().unwrap().finish(48_000);
+        assert_eq!(midi.notes.len(), 1);
+        assert_eq!(midi.notes[0].start.ticks(), PPQ);
+        assert_eq!(midi.notes[0].duration.ticks(), PPQ / 2);
+    }
+
+    #[test]
     fn session_record_overdub_keeps_natural_wrap_and_rejects_realized_relaunch() {
         let mut studio = slot_studio(TrackKind::Midi);
         studio.session_append_midi(1, 1);
@@ -765,7 +803,8 @@ mod session_recording_tests {
         let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
         take.note_on(0, 61, 99, 300);
         take.note_off(0, 61, 1_300);
-        take.session_overdub = Some((meter.clone(), activation));
+        assert!(meter.watch_overdub().is_some());
+        take.session_overdub = Some(meter.clone());
         studio.midi_take = Some(take);
         studio.session_record_target = Some(SessionRecordTarget {
             overdub: Some(clip),
@@ -786,6 +825,61 @@ mod session_recording_tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("relaunch"))
         );
+    }
+
+    #[test]
+    fn session_record_follow_again_at_the_exclusive_end_keeps_the_take() {
+        let mut studio = slot_studio(TrackKind::Midi);
+        studio.session_append_midi(1, 1);
+        let clip = studio.project.tracks[0].session_slots.get_mut(&1).unwrap();
+        clip.duration = MusicalTime::from_ticks(PPQ / 8);
+        let id = clip.id;
+        studio
+            .project
+            .session
+            .as_mut()
+            .unwrap()
+            .launch_mut(id)
+            .follow = Some(FollowAction {
+            after: FollowAfter::Linked,
+            chance: 100,
+            a: FollowStep::Again,
+            b: FollowStep::Stop,
+        });
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let (mut control, mut engine) = daw_engine::create_engine(graph);
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(id);
+        control.launch_session(launch).unwrap();
+        control.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut [0.0; 2], 2);
+
+        let meter = Arc::clone(&studio.session_meters[&id]);
+        assert!(meter.watch_overdub().is_some());
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.timing = Some(studio.plan_at(0, Some(3_000)));
+        take.session_overdub = Some(Arc::clone(&meter));
+        take.note_on(0, 61, 99, 300);
+        take.note_off(0, 61, 1_300);
+        studio.midi_take = Some(take);
+        studio.session_record_target = Some(SessionRecordTarget {
+            overdub: Some(id),
+            ..destination(None)
+        });
+
+        // Two realizations happen before the UI polls. The first is exactly
+        // at the take's exclusive end and both are outside the take.
+        engine.process_interleaved(&mut [0.0; 2 * 6_257], 2);
+        assert_eq!(meter.first_overdub_change(), Some(3_000));
+        studio.playhead_frame = engine.project_frame();
+        studio.poll_session_recording();
+        assert!(studio.midi_take.is_some());
+        studio.finish_midi_take();
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].session_slots[&1].kind else {
+            panic!("expected MIDI")
+        };
+        assert_eq!(midi.notes.len(), 1);
+        assert_eq!(midi.notes[0].pitch, 61);
     }
 
     #[test]

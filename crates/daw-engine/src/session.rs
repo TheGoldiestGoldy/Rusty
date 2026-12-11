@@ -119,6 +119,8 @@ pub struct SlotMeter {
     origin: AtomicU64,
     cycle_anchor: AtomicI64,
     activation: AtomicU64,
+    watched_activation: AtomicU64,
+    first_watched_change: AtomicU64,
     cycle_start: AtomicU64,
     cycle_end: AtomicU64,
 }
@@ -130,6 +132,28 @@ impl SlotMeter {
         let anchor = self.cycle_anchor.load(Ordering::Acquire);
         (revision % 2 == 0 && self.state().0 && self.activation.load(Ordering::Acquire) == revision)
             .then_some((revision, anchor))
+    }
+
+    /// Watch the first realized phase change even when several transitions
+    /// occur before the control thread next observes this slot.
+    pub fn watch_overdub(&self) -> Option<(u64, i64)> {
+        let (revision, anchor) = self.overdub_state()?;
+        self.first_watched_change.store(u64::MAX, Ordering::Relaxed);
+        self.watched_activation.store(revision.wrapping_add(1), Ordering::Release);
+        let (current, _) = self.overdub_state()?;
+        (current == revision).then_some((revision, anchor))
+    }
+
+    pub fn first_overdub_change(&self) -> Option<u64> {
+        let frame = self.first_watched_change.load(Ordering::Acquire);
+        (frame != u64::MAX).then_some(frame)
+    }
+
+    fn begin_activation_change(&self, frame: u64) {
+        let revision = self.activation.fetch_add(1, Ordering::AcqRel);
+        if self.watched_activation.load(Ordering::Acquire) == revision.wrapping_add(1) {
+            self.first_watched_change.store(frame, Ordering::Release);
+        }
     }
 
     pub fn progress(&self, frame: u64) -> f32 {
@@ -731,7 +755,7 @@ impl SessionLane {
         let previous = self.active;
         let changed = [previous, target.filter(|&index| Some(index) != previous)];
         for index in changed.into_iter().flatten() {
-            self.voices[index].meter.activation.fetch_add(1, Ordering::AcqRel);
+            self.voices[index].meter.begin_activation_change(frame);
         }
         let legato_anchor = previous.map(|_| self.cycle_tick);
         if let Some(old) = previous {
@@ -1027,7 +1051,7 @@ impl SessionLane {
                     self.cycle_tick.saturating_add(self.voices[index].duration)
                 };
                 if repeated {
-                    self.voices[index].meter.activation.fetch_add(1, Ordering::AcqRel);
+                    self.voices[index].meter.begin_activation_change(frame);
                     self.release(index, frame, rate, source, effects, midi_fx);
                 }
                 self.cycle_tick = anchor;

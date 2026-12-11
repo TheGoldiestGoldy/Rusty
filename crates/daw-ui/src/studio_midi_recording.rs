@@ -10,8 +10,9 @@ struct MidiTake {
     overdub_clip: Option<u64>,
     timing: Option<RecordingPlan>,
     session_loop_offset: i64,
-    session_overdub: Option<(Arc<daw_engine::session::SlotMeter>, u64)>,
+    session_overdub: Option<Arc<daw_engine::session::SlotMeter>>,
     held: HashMap<(u8, u8), (u64, u8)>,
+    session_held_ports: HashMap<(u8, u8), Arc<str>>,
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
     controllers: std::collections::BTreeMap<ControllerTarget, ControllerLane>,
@@ -24,7 +25,7 @@ impl MidiTake {
             track_id, start_tick, sample_rate, tempo_map, overdub_clip: None, timing: None,
             session_loop_offset: 0,
             session_overdub: None,
-            held: HashMap::new(), notes: Vec::new(),
+            held: HashMap::new(), session_held_ports: HashMap::new(), notes: Vec::new(),
             controllers: Default::default(),
         }
     }
@@ -56,9 +57,8 @@ impl MidiTake {
     }
 
     fn session_overdub_valid(&self) -> bool {
-        self.session_overdub.as_ref().is_none_or(|(meter, captured)| {
-            meter.overdub_state().is_some_and(|(current, _)| current == *captured)
-        })
+        self.session_overdub.as_ref().and_then(|meter| meter.first_overdub_change())
+            .is_none_or(|frame| self.timing.and_then(|plan| plan.end).is_some_and(|end| frame >= end))
     }
 
     fn note_on(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64) {
@@ -68,6 +68,7 @@ impl MidiTake {
     }
 
     fn note_off(&mut self, channel: u8, pitch: u8, frame: u64) {
+        self.session_held_ports.remove(&(channel, pitch));
         let Some((start, velocity)) = self.held.remove(&(channel, pitch)) else {
             return;
         };
@@ -78,6 +79,17 @@ impl MidiTake {
             start: MusicalTime::from_ticks(start_tick),
             duration: MusicalTime::from_ticks(end_tick.saturating_sub(start_tick).max(1)),
         });
+    }
+
+    fn note_on_from_port(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64, port: Arc<str>) {
+        self.note_on(channel, pitch, velocity, frame);
+        if self.held.get(&(channel, pitch)) == Some(&(frame, velocity)) {
+            self.session_held_ports.insert((channel, pitch), port);
+        }
+    }
+
+    fn holds_port_note(&self, port: &str, channel: u8, pitch: u8) -> bool {
+        self.session_held_ports.get(&(channel, pitch)).is_some_and(|held| held.as_ref() == port)
     }
 
     fn finish(mut self, frame: u64) -> (u64, MidiClip, i64) {

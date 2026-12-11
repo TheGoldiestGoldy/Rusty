@@ -716,8 +716,10 @@ impl Studio {
     /// sustain, retries for undelivered messages, hardware MIDI output and
     /// the recording, at the frame the message played.
     fn apply_routed_midi(&mut self, routed: RoutedMidi) {
+        let session_take = self.session_record_target.is_some();
         let slot_event = self.session_record_target.is_none_or(|slot| {
-            routed.delivered && Self::track_midi_node(slot.track).ok().is_some_and(|node| routed.node == Some(node))
+            routed.delivered && (matches!(routed.event, MidiInputEvent::AllNotesOff { .. })
+                || Self::track_midi_node(slot.track).ok().is_some_and(|node| routed.node == Some(node)))
         });
         let frame = if !slot_event {
             None
@@ -775,16 +777,30 @@ impl Studio {
         }
         match routed.event {
             MidiInputEvent::NoteOn { channel, note, velocity } => {
-                self.midi_held.remove(&(channel, note));
+                if !session_take {
+                    self.midi_held.remove(&(channel, note));
+                }
                 if let (Some(node), true) = (routed.node, routed.delivered) {
                     self.midi_held.insert((channel, note), node);
                     if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
-                        take.note_on(channel, note, velocity, frame);
+                        if session_take {
+                            take.note_on_from_port(channel, note, velocity, frame, Arc::clone(&routed.port));
+                        } else {
+                            take.note_on(channel, note, velocity, frame);
+                        }
                     }
                 }
             }
             MidiInputEvent::NoteOff { channel, note } => {
-                if self.midi_held.remove(&(channel, note)).is_some()
+                let released = if session_take {
+                    if routed.node.is_some_and(|node| self.midi_held.get(&(channel, note)) == Some(&node)) {
+                        self.midi_held.remove(&(channel, note));
+                    }
+                    self.midi_take.as_ref().is_some_and(|take| take.holds_port_note(&routed.port, channel, note))
+                } else {
+                    self.midi_held.remove(&(channel, note)).is_some()
+                };
+                if released
                     && let Some(take) = self.midi_take.as_mut()
                     && let Some(frame) = frame
                 {
@@ -792,6 +808,17 @@ impl Studio {
                 }
             }
             MidiInputEvent::AllNotesOff { channel } => {
+                if session_take {
+                    if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
+                        for note in 0..128 {
+                            if take.holds_port_note(&routed.port, channel, note) {
+                                take.note_off(channel, note, frame);
+                                self.midi_held.remove(&(channel, note));
+                            }
+                        }
+                    }
+                    return;
+                }
                 let keys = self.midi_held.keys().copied()
                     .filter(|(ch, _)| *ch == channel).collect::<Vec<_>>();
                 self.midi_sustain_node[usize::from(channel & 15)] = None;
