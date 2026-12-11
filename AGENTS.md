@@ -29,6 +29,14 @@ You are an engineering agent working on **Rusty**, a native Rust-based Linux dig
 Project on connected workstation: `~/Projects/rust-daw/`.
 Known public repository intended for handoff: `https://github.com/TheGoldiestGoldy/Rustie`. The local checkout was observed with uncommitted files and no Git remote configured in the prior session; do not assume all work is on GitHub.
 
+## Design standard: read before any user-visible change
+
+Every design decision in Rusty follows the **rusty-design skill** at [`.agents/skills/rusty-design/SKILL.md`](.agents/skills/rusty-design/SKILL.md). That covers device and plug-in faces, menus, browsers, settings, dialogs, meters, icons, motion, UI copy, the website and the visuals in docs. The skill applies to every harness and model. Read it before you draw or change anything the user sees. Fill in its spec card for every device face, and put its rubric score and a screenshot of the running app in your report.
+
+The skill adapts the owner's Teenage Engineering design book ([`references/te-design-book.md`](.agents/skills/rusty-design/references/te-design-book.md)) to egui and the Ember/Grid tokens. Each page has one job and at most four controls, each wired by colour to the part it moves. Drawings move only with real state, and each screen has one idle detail. Shapes stay simple with no gradients, shadows or blur, and copy is lowercase and plain. Idle screens cost almost nothing to draw. Device faces use the control colours cobalt, amber, bone and ember (the owner's decision of 11 December 2026). Where the skill differs from older design notes in this file, the skill wins. Owner instructions and audio-thread safety still come first.
+
+Skill-aware harnesses discover the skill in `.agents/skills/` (Codex and others) and `.claude/skills/` (Claude Code), and in the local library at `~/.agents/skills/rusty-design/`. Agents in any other harness open the file directly.
+
 ## Historical milestones and verification notes
 
 ### Rust workspace and audio engine
@@ -93,7 +101,7 @@ Known public repository intended for handoff: `https://github.com/TheGoldiestGol
 8. Improve effects, automation, warping, streaming/resampling and production-ready metering after the minimum recording/playback path is stable.
 
 **P2: visual polish matching the approved concept.**
-9. Maintain near-black/orange Midnight Ember. Improve original vector icons, waveform drawing, track meters, responsiveness, panel splits, keyboard shortcuts, hover/selected states and accessibility. Optional GPU blur/glow must be performant and must not compromise audio deadlines. Never copy Ableton logos, proprietary artwork, exact branding, bundled sounds, code or trade dress.
+9. Maintain near-black/orange Midnight Ember, now governed by the [rusty-design skill](.agents/skills/rusty-design/SKILL.md). Improve original vector icons, waveform drawing, track meters, responsiveness, panel splits, keyboard shortcuts, hover/selected states and accessibility. Do not add blur; glow follows the skill's rule (only on the one bright moving thing) and must not compromise audio deadlines. Never copy Ableton logos, proprietary artwork, exact branding, bundled sounds, code or trade dress.
 10. Do not claim the concept mockup is the actual app. When presenting visuals, provide **verified captures of the running compiled application**, with a working file/URL. Screenshots are evidence of appearance, not of correct audio or interactions.
 
 ## How to begin a session

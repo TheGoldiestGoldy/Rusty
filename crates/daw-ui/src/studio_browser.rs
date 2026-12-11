@@ -2,12 +2,13 @@
 // Original Slate Studio asset browser. No third-party plugin code is loaded here.
 // Search vendor subdirectories but treat a bundle as a single entry. Never descend
 // into symlinked directories. An explicitly linked bundle can still be selected.
-const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 8] = [
+const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 9] = [
     (BrowserSection::Factory, "factory", "show the factory sound library in the list below."),
     (BrowserSection::Instruments, "synths", "show instruments in the list below."),
     (BrowserSection::Effects, "fx", "show effects in the list below."),
     (BrowserSection::MidiFx, "midi fx", "show midi effects in the list below."),
     (BrowserSection::Plugins, "plug-ins", "show plugins in the list below."),
+    (BrowserSection::Presets, "presets", "show factory and user device presets."),
     (BrowserSection::Samples, "samples", "show samples in the list below."),
     (BrowserSection::Places, "places", "show places in the list below."),
     (BrowserSection::All, "all", "show all content in the list below."),
@@ -21,6 +22,7 @@ fn browser_section_glyph(section: BrowserSection) -> EgGlyph {
         BrowserSection::Effects => EgGlyph::Circle,
         BrowserSection::MidiFx => EgGlyph::Dots,
         BrowserSection::Plugins => EgGlyph::Plug,
+        BrowserSection::Presets => EgGlyph::Stack,
         BrowserSection::Samples => EgGlyph::Wave,
         BrowserSection::Places => EgGlyph::Folder,
         BrowserSection::All => EgGlyph::Grid,
@@ -103,6 +105,7 @@ impl Studio {
 
     fn studio_browser(&mut self, ctx: &egui::Context) {
         if !self.browser_ready { self.refresh_library(); }
+        self.ensure_presets_loaded();
         let mut import: Option<PathBuf> = None;
         let mut add_folder = false;
         let mut preview_builtin: Option<(daw_engine::NativeKind, usize)> = None;
@@ -168,15 +171,16 @@ impl Studio {
                     Some(BUILTIN_EFFECTS.len()),
                     Some(MIDI_FX_DEVICES.len()),
                     Some(self.plugin_paths.len()),
+                    Some(self.presets.user.len() + daw_core::factory_effect_preset_count()),
                     Some(self.sample_paths.len()),
                     Some(self.sample_roots.len()),
                     None,
                 ];
-                // Eight category keys on a 4 x 2 grid: glyph, name, real count.
+                // Nine category keys on a 3 x 3 grid: glyph, name, real count.
                 // The selected key is lit like a hardware key; nothing else is.
                 let gap = 4.0;
-                let tile_w = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
-                for row in BROWSER_SECTIONS.chunks(4).zip(counts.chunks(4)) {
+                let tile_w = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
+                for row in BROWSER_SECTIONS.chunks(3).zip(counts.chunks(3)) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for ((value, short, help), count) in row.0.iter().zip(row.1) {
@@ -230,6 +234,7 @@ impl Studio {
                 let show_fx = matches!(section, BrowserSection::All | BrowserSection::Effects);
                 let show_midi_fx = matches!(section, BrowserSection::All | BrowserSection::MidiFx);
                 let show_plugins = matches!(section, BrowserSection::All | BrowserSection::Plugins);
+                let show_presets = matches!(section, BrowserSection::All | BrowserSection::Presets);
                 let show_samples = matches!(section, BrowserSection::All | BrowserSection::Samples);
                 let show_places = matches!(section, BrowserSection::All | BrowserSection::Places);
 
@@ -356,6 +361,10 @@ impl Studio {
                             }
                             ui.add_space(10.0);
                         }
+                        if show_presets {
+                            self.presets_browser(ui, &query);
+                            ui.add_space(10.0);
+                        }
                         if show_samples {
                             eg_group_row(ui, "samples", Some(self.sample_paths.len()));
                             for path in self.sample_paths.iter().filter(|p| p.display()
@@ -480,7 +489,7 @@ impl Studio {
                     refresh = true;
                 }
         }
-        if refresh { self.refresh_library(); }
+        if refresh { self.refresh_library(); self.refresh_presets(); }
         if rescan_soundfonts { self.rescan_soundfonts(); }
         let auditioning = audition_sample.is_some();
         if let Some(path) = audition_sample {
@@ -619,12 +628,16 @@ mod browser_geometry_tests {
 
     #[test]
     fn library_exposes_the_midi_fx_category_and_all_seven_devices() {
-        assert_eq!(BROWSER_SECTIONS.len(), 8, "eight Library category tiles");
+        assert_eq!(BROWSER_SECTIONS.len(), 9, "nine Library category tiles");
         assert!(
             matches!(BROWSER_SECTIONS[3].0, BrowserSection::MidiFx),
             "MIDI effects sit beside the other device categories"
         );
         assert_eq!(BROWSER_SECTIONS[3].1, "midi fx");
+        assert!(
+            matches!(BROWSER_SECTIONS[5].0, BrowserSection::Presets),
+            "device presets have their own Library category"
+        );
         assert_eq!(MIDI_FX_DEVICES.len(), 7);
 
         let ctx = eg_test_context();

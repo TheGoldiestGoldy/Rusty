@@ -603,6 +603,48 @@ mod export_tests {
     }
 
     #[test]
+    fn utility_gain_phase_width_and_dc_match_export_and_playback() {
+        let (mut studio, frames) = automated_studio();
+        let track = studio.project.track_mut(91).unwrap();
+        track.automation.clear();
+        let mut utility = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        utility.utility.gain_db = -6.0;
+        utility.utility.width = 0.4;
+        utility.utility.phase = daw_core::UtilityPhase::InvertLeft;
+        utility.utility.bass_mono_hz = 120.0;
+        utility.utility.dc_filter = true;
+        track.effects = vec![utility];
+        let file = std::env::temp_dir()
+            .join(format!("rustie-export-utility-{}.wav", std::process::id()));
+        let schedule = studio.compiled_arrangement_schedule();
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &schedule, frames, &file, 48_000).unwrap();
+        let exported: Vec<f32> = hound::WavReader::open(&file).unwrap()
+            .into_samples::<f32>().map(Result::unwrap).collect();
+        let _ = fs::remove_file(&file);
+
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut played = Vec::new();
+        let mut buffer = vec![0.0_f32; 441 * 2];
+        while played.len() < exported.len() {
+            engine.process_interleaved(&mut buffer, 2);
+            played.extend_from_slice(&buffer);
+        }
+        played.truncate(exported.len());
+        assert!(exported.iter().any(|sample| sample.abs() > 0.02), "audible");
+        assert_eq!(
+            exported.iter().zip(&played).position(|(a, b)| a != b),
+            None,
+            "UTILITY export and playback differ"
+        );
+    }
+
+    #[test]
     fn ramp_and_seven_eight_match_analytic_note_frames_in_playback_and_export() {
         let (mut studio, _) = automated_studio();
         studio.project.metronome_enabled = false;

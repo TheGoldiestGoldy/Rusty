@@ -123,6 +123,7 @@ enum BrowserSection {
     Effects,
     MidiFx,
     Plugins,
+    Presets,
     Samples,
     Places,
 }
@@ -206,6 +207,14 @@ pub struct Studio {
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
+    /// Files that failed to decode on open. Their references stay untouched
+    /// until the user relinks a checksum-verified candidate or skips them.
+    missing_media: Vec<crate::project_media::MissingMedia>,
+    show_missing_media: bool,
+    /// A recursive search for one missing file, on a worker thread.
+    media_search_job: Option<MediaSearchJob>,
+    /// Verified candidates offered after a search (missing path, candidate).
+    media_search_results: Vec<(PathBuf, PathBuf)>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
     /// Master output meters (left / right), fed by the engine's per-channel
@@ -214,6 +223,16 @@ pub struct Studio {
     master_meter_right: EgMeter,
     /// Per-track meters fed by engine node peaks.
     track_meters: HashMap<u64, EgMeter>,
+    /// Per-track RMS meters fed by the engine's node RMS.
+    track_rms_meters: HashMap<u64, EgMeter>,
+    /// Tracks whose meter has latched a clip since the LED was clicked.
+    track_clips: HashSet<u64>,
+    /// Show each mixer strip's input/inserts/output/sends sections.
+    mixer_sections_open: bool,
+    /// Master output has latched a clip (sample or true peak at 0 dBFS).
+    master_clip: bool,
+    /// Latest live master loudness and true peak from the engine.
+    master_loudness: daw_engine::MasterLoudness,
     meters_need_repaint: bool,
     /// Newest master scope samples read from the engine ring (reused).
     scope_buffer: Vec<f32>,
@@ -436,6 +455,12 @@ pub struct Studio {
     export_summary: Option<Vec<(String, ExportMeasurement)>>,
     export_job: Option<ArrangementExportJob>,
     session_active: HashMap<u64, u64>,
+    /// Focused Session cell `(track id, scene id)` for keyboard launching.
+    session_slot: Option<(u64, u64)>,
+    /// Track whose Gate-mode clip is playing while its launch key is held.
+    session_gate: Option<u64>,
+    /// Scene playing by launch and the frame it started, for scene follow.
+    session_scene: Option<(u64, u64)>,
     playback_view: View,
     session_meters: HashMap<u64, Arc<daw_engine::session::SlotMeter>>,
     project_path: Option<PathBuf>,
@@ -513,6 +538,9 @@ pub struct Studio {
     last_plugin_touch: HashMap<u64, (u64, u64, u32)>,
     /// TAP key burst (studio_tap_tempo.rs).
     tap: TapTempo,
+    /// Device presets, A/B comparison and the preset save dialog
+    /// (studio_presets.rs). The comparison slots are session state.
+    presets: PresetUi,
     dirty: bool,
 }
 
@@ -806,11 +834,20 @@ impl Studio {
             media_loader: Self::new_media_loader(settings.media_streaming),
             media_transport: None,
             media_other_rate: None,
+            missing_media: Vec::new(),
+            show_missing_media: false,
+            media_search_job: None,
+            media_search_results: Vec::new(),
             driver: None,
             parked_driver: None,
             master_meter_left: EgMeter::default(),
             master_meter_right: EgMeter::default(),
             track_meters: HashMap::new(),
+            track_rms_meters: HashMap::new(),
+            track_clips: HashSet::new(),
+            mixer_sections_open: true,
+            master_clip: false,
+            master_loudness: daw_engine::MasterLoudness::default(),
             meters_need_repaint: false,
             scope_buffer: vec![0.0; MASTER_SCOPE_SAMPLES],
             scope_samples: Vec::with_capacity(512),
@@ -982,6 +1019,9 @@ impl Studio {
             export_summary: None,
             export_job: None,
             session_active: HashMap::new(),
+            session_slot: None,
+            session_gate: None,
+            session_scene: None,
             playback_view: View::Arrangement,
             session_meters: HashMap::new(),
             project_path: None,
@@ -1028,6 +1068,7 @@ impl Studio {
             plugin_editors: HashMap::new(),
             last_plugin_touch: HashMap::new(),
             tap: TapTempo::default(),
+            presets: PresetUi::default(),
             dirty: false,
         };
         if studio.view == View::Session {
@@ -1373,10 +1414,33 @@ impl Studio {
         clock: &Arc<daw_engine::session::SessionClock>,
         lane: usize,
         voices: Vec<daw_engine::session::SessionVoice>,
+        seed: u64,
     ) -> daw_engine::session::SessionLane {
-        let lane = daw_engine::session::SessionLane::new(clock.clone(), lane, voices, active);
+        let lane = daw_engine::session::SessionLane::new(clock.clone(), lane, voices, active)
+            .with_follow_seed(seed);
         meters.extend(lane.meters());
         lane
+    }
+
+    /// A slot clip's saved launch behaviour, with its Session row and scene
+    /// id, so the lane can walk rows and jump to a scene.
+    fn session_launch_of(&self, clip: &Clip, scene: u64) -> (daw_core::ClipLaunch, u32, u64) {
+        let session = self.project.session.as_ref();
+        let launch = session
+            .and_then(|session| session.launch(clip.id))
+            .cloned()
+            .unwrap_or(daw_core::ClipLaunch {
+                clip: clip.id,
+                ..daw_core::ClipLaunch::default()
+            });
+        let row = session.map_or(0, |session| {
+            session
+                .scenes
+                .iter()
+                .position(|&id| id == scene)
+                .unwrap_or(0)
+        });
+        (launch, row as u32, scene)
     }
 
     fn group_node(id: u64) -> Result<u32, String> {
@@ -1545,7 +1609,10 @@ impl Studio {
         let stream_offline = plugin_mode == PluginGraphMode::Offline && !session;
         let mut resident_pcm = HashMap::new();
         for path in paths {
-            self.decode_cached(&path)?;
+            // Skip missing media: its clip stays referenced and silent.
+            let Ok(()) = self.decode_cached(&path) else {
+                continue;
+            };
             if !stream_live && !stream_offline {
                 let prepared = &self.media[&path];
                 if matches!(prepared.asset.as_ref(), AudioAsset::Streamed(_))
@@ -1594,9 +1661,11 @@ impl Studio {
             self.soundfont_handles.clear();
         }
         let clock = if session {
-            Some(Arc::new(daw_engine::session::SessionClock::new(
+            Some(Arc::new(daw_engine::session::SessionClock::with_meter(
                 &self.project.tempo_map,
                 self.sample_rate,
+                self.project.time_signature,
+                &self.project.meter_changes,
             )?))
         } else {
             None
@@ -1754,13 +1823,10 @@ impl Studio {
                 .unwrap_or(MASTER_ID);
             if !session && let Some(frozen) = &track.frozen {
                 let path = self.frozen_media_path(frozen);
-                let prepared = self.media.get(&path).ok_or_else(|| {
-                    format!(
-                        "cannot play frozen track '{}': {} is unavailable",
-                        track.name,
-                        path.display()
-                    )
-                })?;
+                let Some(prepared) = self.media.get(&path) else {
+                    // A missing frozen render keeps its reference and is silent.
+                    continue;
+                };
                 let node_id = match track.kind {
                     TrackKind::Audio => Self::track_audio_node(track.id)?,
                     TrackKind::Midi => Self::track_midi_node(track.id)?,
@@ -1809,15 +1875,17 @@ impl Studio {
                         let pads = track_pad_grooves(track);
                         let voices = track
                             .session_slots
-                            .values()
-                            .map(|clip| {
+                            .iter()
+                            .map(|(&scene, clip)| {
                                 let groove = self.clip_groove_plan(clip);
+                                let (launch, row, scene) = self.session_launch_of(clip, scene);
                                 daw_engine::session::SessionVoice::new_grooved(
                                     clip,
                                     groove.as_ref(),
                                     pads.as_ref(),
                                     &self.project.tempo_map,
                                 )
+                                .with_launch(launch, row, scene)
                             })
                             .collect();
                         let session_lane = Self::session_lane(
@@ -1828,6 +1896,7 @@ impl Studio {
                             clock,
                             lane,
                             voices,
+                            self.project.follow_seed(),
                         );
                         nodes.push((Self::session_midi_node(track.id)?, Some(session_lane)));
                     }
@@ -2204,10 +2273,8 @@ impl Studio {
                                 continue;
                             };
                             let Some(prepared) = self.media.get(&audio.source) else {
-                                return Err(format!(
-                                    "audio not cached: {}",
-                                    audio.source.display()
-                                ));
+                                // Missing media stays referenced and silent.
+                                continue;
                             };
                             let placement = self.arrangement_audio_placement(clip, audio)?;
                             let clip = match prepared.asset.as_ref() {
@@ -2272,12 +2339,13 @@ impl Studio {
                         continue;
                     }
                     let mut voices = Vec::with_capacity(track.session_slots.len());
-                    for clip in track.session_slots.values() {
+                    for (&scene, clip) in &track.session_slots {
                         let ClipKind::Audio(audio) = &clip.kind else {
                             continue;
                         };
                         let Some(prepared) = self.media.get(&audio.source) else {
-                            return Err(format!("audio not cached: {}", audio.source.display()));
+                            // Missing media stays referenced and silent.
+                            continue;
                         };
                         let placement = self.session_audio_placement(clip, audio);
                         let loop_frames = placement
@@ -2307,7 +2375,8 @@ impl Studio {
                                 },
                             ),
                         };
-                        voices.push(voice);
+                        let (launch, row, scene) = self.session_launch_of(clip, scene);
+                        voices.push(voice.with_launch(launch, row, scene));
                     }
                     let id = Self::track_audio_node(track.id)?;
                     let mut spec = NodeSpec::audio(id, Source::Silence);
@@ -2323,6 +2392,7 @@ impl Studio {
                         clock,
                         lane,
                         voices,
+                        self.project.follow_seed(),
                     ));
                     spec.effects = effect_rack(
                         &mut self.effect_params,
@@ -2861,6 +2931,7 @@ impl Studio {
         self.automation_write_frame();
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
+            self.scene_follow_upkeep();
         }
     }
 
@@ -3194,18 +3265,37 @@ impl Studio {
             self.error = Some(format!("{reason} save did not overwrite it."));
             return;
         }
-        let path = if save_as || self.project_path.is_none() {
+        let is_new_project = self.project_path.is_none();
+        let path = if save_as || is_new_project {
             Self::pick_path(true, false)
         } else {
             self.project_path.clone()
         };
-        let Some(path) = path else { return };
+        let Some(chosen_path) = path else { return };
+        let path = if save_as || is_new_project {
+            match project_folder_target(&chosen_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        } else {
+            chosen_path
+        };
         if !crate::is_native_project_path(&path) {
             self.error = Some("save rusty projects with the .rusty extension.".into());
             return;
         }
+        if (save_as || is_new_project)
+            && let Err(error) = self.ensure_safe_save_target(&path)
+        {
+            self.error = Some(error);
+            return;
+        }
         self.capture_live_plugin_states(None);
-        self.start_save(path);
+        let copy_media = (save_as || is_new_project) && ask_copy_media_into_project();
+        self.start_save_with_media(path, copy_media);
     }
 
     fn open_project(&mut self) {
@@ -3237,15 +3327,22 @@ impl Studio {
         };
         self.cancel_input_calibration();
         // Prepared peaks are necessary for visible waveforms before Play.
-        // Missing media is reported, not silently drawn as empty audio.
+        // Missing media keeps its reference and opens the relink window.
+        // A damaged manifest must never stop a project from opening.
+        let manifest = crate::project_media::read_manifest(&path).unwrap_or_default();
         let mut media = HashMap::new();
         let mut missing = Vec::new();
         for source in Self::project_audio_sources(&project) {
+            let expected = crate::project_media::expected_asset(&manifest, &path, &source);
             match Self::prepare_audio_file(&mut self.media_loader, &source, self.sample_rate) {
                 Ok(prepared) => {
                     media.insert(source, prepared);
                 }
-                Err(err) => missing.push(err),
+                Err(reason) => missing.push(crate::project_media::MissingMedia {
+                    path: source,
+                    reason,
+                    expected,
+                }),
             }
         }
         self.install_project(path, project, media, missing);
@@ -3308,6 +3405,7 @@ impl Studio {
                 }
             }
         }
+        crate::project_media::resolve_project_references(&mut project, path)?;
         project
             .prepare_session()
             .map_err(|error| format!("invalid session project: {error}"))?;
@@ -3350,7 +3448,7 @@ impl Studio {
         path: PathBuf,
         project: Project,
         media: HashMap<PathBuf, PreparedAudio>,
-        missing: Vec<String>,
+        missing: Vec<crate::project_media::MissingMedia>,
     ) {
         self.error = None;
         // A parked graph can keep the old workers alive until the next start.
@@ -3385,6 +3483,7 @@ impl Studio {
         self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
+        self.presets.reset_session_state();
         self.midi_fx_editor.reset();
         self.plugin_windows.pending_insert = None;
         self.plugin_windows.class_choice = None;
@@ -3422,13 +3521,17 @@ impl Studio {
             .first()
             .and_then(|t| t.playback_clips(self.view == View::Session).next())
             .map(|c| c.id);
-        if missing.is_empty() {
+        self.missing_media = missing;
+        self.show_missing_media = !self.missing_media.is_empty();
+        self.media_search_job = None;
+        self.media_search_results.clear();
+        if self.missing_media.is_empty() {
             self.status = "project opened • audio waveforms ready".into();
         } else {
             self.error = Some(format!(
                 "{} audio file(s) unavailable: {}",
-                missing.len(),
-                missing[0]
+                self.missing_media.len(),
+                self.missing_media[0].path.display()
             ));
             self.status = "project opened with missing audio".into();
         }
@@ -3910,6 +4013,7 @@ impl eframe::App for Studio {
         self.poll_save(ctx);
         self.poll_autosave(ctx);
         self.recover_window(ctx);
+        self.missing_media_window(ctx);
         self.poll_midi_events();
         self.computer_keyboard_input(ctx);
         self.midi_mappings_window(ctx);
@@ -4077,6 +4181,7 @@ impl eframe::App for Studio {
         self.draw_clip_delete_window(ctx);
         self.draw_slice_dialog(ctx);
         self.draw_piano_tool_dialog(ctx);
+        self.draw_preset_save_dialog(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             help_region(
                 ui,
@@ -4255,6 +4360,7 @@ include!("studio_live_params.rs");
 include!("studio_durability_tests.rs");
 include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
+include!("studio_missing_media.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");
 include!("studio_piano.rs");
@@ -4271,6 +4377,7 @@ include!("studio_midi_recording.rs");
 include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
+include!("studio_presets.rs");
 include!("studio_midi_fx_editor.rs");
 include!("studio_midi_fx_preview.rs");
 include!("studio_beat_fx.rs");

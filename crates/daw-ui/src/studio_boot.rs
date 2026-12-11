@@ -244,7 +244,7 @@ struct LoadedProject {
     path: PathBuf,
     project: Project,
     media: HashMap<PathBuf, PreparedAudio>,
-    missing: Vec<String>,
+    missing: Vec<crate::project_media::MissingMedia>,
     /// Why the file opened read-only (saved by a newer Rusty).
     read_only: Option<String>,
 }
@@ -901,17 +901,25 @@ fn load_project_for_boot(
         .unwrap_or_else(|| path.display().to_string());
     let (project, read_only) =
         Studio::read_project_file(&path).map_err(|error| format!("could not open {name}: {error}"))?;
+    // A damaged manifest must never stop a project from opening. Without a
+    // record the file can still be skipped, but relink needs a checksum.
+    let manifest = crate::project_media::read_manifest(&path).unwrap_or_default();
     let sources = Studio::project_audio_sources(&project);
     counter.total.store(sources.len(), Ordering::Relaxed);
     let mut media = HashMap::new();
     let mut missing = Vec::new();
     let mut loader = Studio::new_media_loader(streaming);
     for source in sources {
+        let expected = crate::project_media::expected_asset(&manifest, &path, &source);
         match Studio::prepare_audio_file(&mut loader, &source, rate) {
             Ok(prepared) => {
                 media.insert(source, prepared);
             }
-            Err(error) => missing.push(error),
+            Err(reason) => missing.push(crate::project_media::MissingMedia {
+                path: source,
+                reason,
+                expected,
+            }),
         }
         counter.done.fetch_add(1, Ordering::Relaxed);
     }

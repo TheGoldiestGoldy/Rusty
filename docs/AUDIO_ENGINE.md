@@ -464,3 +464,30 @@ minutes at 256 frames without plug-in block misses. The 128-frame CLAP trial
 missed after 10.75 seconds, ruling out 128 frames as a common default. The
 paced host measured one CLAP and two VST3 render-period overruns even at
 256 frames. Physical callback and hardware listening remain separate checks.
+
+## Realtime master metering and the UTILITY device (manual 270)
+
+The callback now publishes a per-node RMS beside the existing per-node peak,
+and latches a per-node and master clip flag that only
+`EngineCommand::ResetClipMeters` clears. The graph's pre-clamp master output
+feeds two preallocated analysers: `loudness::LiveLoudness` keeps the BS.1770 K-weighting,
+100 ms hops, 400 ms momentary blocks, 3 s short-term window and the
+absolute/relative-gated integrated pool (one 0.1 LU histogram, so a long
+session costs O(760) per 100 ms hop instead of walking every block);
+`loudness::LiveTruePeak` runs a 12-tap-per-phase windowed-sinc 4x
+interpolator. Both are constructed with the graph and never allocate in the
+callback. Integrated loudness resets when
+playback starts from stop; momentary and short-term keep reading the signal.
+The offline export path keeps its FFT-based analyser, so the live meter is a
+display and the export summary remains the final measurement. `rt_no_alloc`
+sweeps the full native device chain, including UTILITY and its live bank,
+while these meters are active.
+
+`BuiltinEffectKind::Utility` is a normal native insert with the shared
+lock-free parameter bank. Gain, balance, width, bass-mono cutoff and the
+mono/phase/swap/DC switches ride the same automation and glide paths as the
+other devices. The DSP is one-pole (24 dB/oct side high-pass for bass mono and
+a 10 Hz DC blocker); width uses the mid/side pair, phase and swap run before
+the final gain/balance. Settings live in `BuiltinEffect::utility` and are
+written only when they differ from the defaults, so older projects still
+load.

@@ -6,8 +6,9 @@ use crate::live_plugin::LiveMidiMessage;
 use crate::media::{MediaTransport, StreamedAsset};
 use crate::midi_fx::{MidiFxChain, MidiFxEventBuffer};
 use daw_core::{
-    Clip, ClipKind, ControllerTarget, GroovePlan, PitchGrooves, TempoMap, clip_controller_events,
-    groove_clip_notes, time::TempoTimeline,
+    Clip, ClipKind, ClipLaunch, ControllerTarget, FollowStep, GroovePlan, LaunchMode, PitchGrooves,
+    TempoMap, TimeSignature, clip_controller_events, groove_clip_notes, meter::MeterTimeline,
+    time::TempoTimeline,
 };
 use std::sync::{
     Arc,
@@ -31,6 +32,7 @@ pub enum TrackLaunch {
 
 #[derive(Clone, Copy)]
 pub struct SessionLaunch {
+    /// Session grid step in ticks; `0` launches on the block that carries it.
     pub grid_ticks: i64,
     pub tracks: [TrackLaunch; SESSION_TRACKS],
 }
@@ -38,53 +40,58 @@ pub struct SessionLaunch {
 impl SessionLaunch {
     pub fn new(grid_ticks: i64) -> Self {
         Self {
-            grid_ticks: grid_ticks.max(1),
+            grid_ticks: grid_ticks.max(0),
             tracks: [TrackLaunch::Keep; SESSION_TRACKS],
         }
     }
 }
 
 #[derive(Debug)]
-pub struct SessionClock(TempoTimeline);
+pub struct SessionClock {
+    timeline: TempoTimeline,
+    meter: MeterTimeline,
+}
 
 impl SessionClock {
     pub fn new(map: &TempoMap, rate: u32) -> Result<Self, &'static str> {
+        Self::with_meter(map, rate, TimeSignature::default(), &[])
+    }
+
+    /// The project clock with its meter changes, so a bar-length launch step
+    /// follows 7/8 or 3/4 at the launch position.
+    pub fn with_meter(
+        map: &TempoMap,
+        rate: u32,
+        initial: TimeSignature,
+        changes: &[(u32, TimeSignature)],
+    ) -> Result<Self, &'static str> {
         TempoTimeline::new(map, rate)
-            .map(Self)
+            .map(|timeline| Self {
+                timeline,
+                meter: MeterTimeline::new(initial, changes),
+            })
             .map_err(|_| "invalid Session clock")
     }
     pub fn frame(&self, tick: i64) -> u64 {
-        self.0.frame_at_tick(tick)
+        self.timeline.frame_at_tick(tick)
     }
     fn tick(&self, frame: f64) -> f64 {
-        self.0.position_at_frame(frame).0
+        self.timeline.position_at_frame(frame).0
     }
     fn next_grid(&self, frame: u64, step: i64) -> i64 {
-        // A fractional inverse gives a fast estimate, but only the forward
-        // conversion can decide which side of a rounded sample a tick is on.
-        let last = i64::MAX / step;
-        let estimate = ((self.tick(frame as f64 + 0.5) / step as f64).ceil() as i64).clamp(0, last);
-        let is_future = |index| self.frame(index * step) > frame;
-        let (mut low, mut high) = if is_future(estimate) {
-            if estimate == 0 || !is_future(estimate - 1) {
-                return estimate * step;
-            }
-            (0, estimate - 1)
-        } else {
-            if estimate < last && is_future(estimate + 1) {
-                return (estimate + 1) * step;
-            }
-            (estimate.saturating_add(1).min(last), last)
-        };
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if is_future(mid) {
-                high = mid;
-            } else {
-                low = mid + 1;
-            }
-        }
-        low * step
+        self.timeline.next_grid(frame, step)
+    }
+    /// Bar the tick falls in, for bar-counted follow actions.
+    fn bar_at_tick(&self, tick: i64) -> u64 {
+        self.meter.bar_at_tick(tick.max(0)).0
+    }
+    /// Bar length in ticks at the tick, for bar-length launch steps.
+    fn bar_ticks_at(&self, tick: i64) -> i64 {
+        daw_core::meter::bar_ticks(self.meter.bar_at_tick(tick.max(0)).2)
+    }
+    /// Tick where `bar` starts, for a follow action's boundary.
+    fn tick_at_bar(&self, bar: u64) -> Option<i64> {
+        self.meter.start_tick(bar)
     }
 }
 
@@ -159,6 +166,12 @@ pub struct SessionVoice {
     resets: Vec<LiveMidiMessage>,
     duration: i64,
     audio: Option<SessionAudio>,
+    /// Launch mode, quantize override, legato and follow action.
+    launch: ClipLaunch,
+    /// Scene row of this clip on its track, for Previous/Next/First/Last.
+    slot: u32,
+    /// Session scene id, for Jump to scene.
+    scene: u64,
 }
 
 #[derive(Debug)]
@@ -235,7 +248,25 @@ impl SessionVoice {
             resets,
             duration,
             audio: None,
+            launch: ClipLaunch {
+                clip: clip.id,
+                ..ClipLaunch::default()
+            },
+            slot: 0,
+            scene: 0,
         }
+    }
+
+    /// Attach the slot's launch behaviour and its Session identity: the row
+    /// orders Previous/Next/First/Last, the scene id serves Jump to scene.
+    pub fn with_launch(mut self, launch: ClipLaunch, slot: u32, scene: u64) -> Self {
+        self.launch = ClipLaunch {
+            clip: self.clip,
+            ..launch
+        };
+        self.slot = slot;
+        self.scene = scene;
+        self
     }
 
     /// Play this clip's audio through `source`, normally a
@@ -297,6 +328,14 @@ pub struct SessionLane {
     next_event: usize,
     next_frame: u64,
     block: u64,
+    /// Voice indices in Session row order: Previous/Next/First/Last.
+    rows: Vec<u16>,
+    /// Follow-action chance state; seeded per project on the control thread.
+    rng: u64,
+    /// Tick of the next Repeat-mode retrigger.
+    repeat_next: i64,
+    /// Tick where the playing clip's follow action fires (`i64::MAX` = none).
+    follow_at: i64,
 }
 
 /// Length of every Session gain ramp.
@@ -330,6 +369,11 @@ impl SessionLane {
                 .store(if on { origin } else { 0 }, Ordering::Relaxed);
         }
         let cycle_tick = clock.tick(origin as f64).round() as i64;
+        let mut rows: Vec<u16> = (0..voices.len() as u16).collect();
+        rows.sort_by_key(|&index| {
+            let voice = &voices[usize::from(index)];
+            (voice.slot, voice.clip)
+        });
         Self {
             clock,
             track,
@@ -344,7 +388,18 @@ impl SessionLane {
             next_event: 0,
             next_frame: u64::MAX,
             block: 0,
+            rows,
+            rng: 1,
+            repeat_next: i64::MAX,
+            follow_at: i64::MAX,
         }
+    }
+
+    /// Seed the follow-action chance with the project's saved seed. The track
+    /// index decorrelates tracks that share one project seed. Control thread.
+    pub fn with_follow_seed(mut self, seed: u64) -> Self {
+        self.rng = (seed ^ (self.track as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
+        self
     }
 
     /// Structural identity of this lane for state-preserving live swaps:
@@ -354,7 +409,7 @@ impl SessionLane {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.track.hash(&mut h);
-        self.clock.0.hash(&mut h);
+        self.clock.timeline.hash(&mut h);
         for voice in &self.voices {
             voice.clip.hash(&mut h);
             voice.duration.hash(&mut h);
@@ -367,6 +422,9 @@ impl SessionLane {
                 event.message.hash(&mut h);
             }
             voice.resets.hash(&mut h);
+            voice.slot.hash(&mut h);
+            voice.scene.hash(&mut h);
+            voice.launch.hash(&mut h);
             match &voice.audio {
                 Some(SessionAudio::Resident(Source::LoopedSamples {
                     frames,
@@ -416,6 +474,9 @@ impl SessionLane {
         self.next_event = old.next_event;
         self.next_frame = old.next_frame;
         self.block = old.block;
+        self.rng = old.rng;
+        self.repeat_next = old.repeat_next;
+        self.follow_at = old.follow_at;
         for (new, old) in self.voices.iter_mut().zip(&mut old.voices) {
             match (&mut new.audio, &mut old.audio) {
                 (
@@ -476,20 +537,48 @@ impl SessionLane {
         let Some(action) = launch.tracks.get(self.track) else {
             return;
         };
-        let target = match *action {
+        let mut target = match *action {
             TrackLaunch::Keep => return,
             TrackLaunch::Stop => Some(None),
             // An id this lane does not hold addresses no clip: stop.
             TrackLaunch::Clip(id) => Some(self.voices.binary_search_by_key(&id, |v| v.clip).ok()),
             TrackLaunch::Cancel => None,
         };
+        // A second press on the playing clip stops a Toggle. Trigger, Repeat
+        // and Gate relaunch it from the clip top; a Gate release arrives as a
+        // track stop from the UI.
+        if let Some(Some(index)) = target
+            && self.active == Some(index)
+            && self.voices[index].launch.mode == LaunchMode::Toggle
+        {
+            target = Some(None);
+        }
+        if target == Some(None) && self.active.is_none() {
+            // Nothing is playing on this lane: nothing to stop.
+            target = None;
+        }
+        // A clip launches on its own quantize override; a stop uses the
+        // Session grid.
+        let step = match target {
+            Some(Some(index)) => {
+                let tick = self.clock.tick(now as f64).round() as i64;
+                self.voices[index]
+                    .launch
+                    .quantize
+                    .ticks(launch.grid_ticks.max(0), self.clock.bar_ticks_at(tick))
+            }
+            _ => launch.grid_ticks.max(0),
+        };
         let previous = self.pending.and_then(|(_, _, target)| target);
-        self.pending = target
-            .filter(|&target| target != self.active)
-            .map(|target| {
-                let tick = self.clock.next_grid(now, launch.grid_ticks.max(1));
+        self.pending = target.map(|target| {
+            if step <= 0 {
+                // No wait: apply on the block that carries the launch.
+                (now, self.clock.tick(now as f64).round() as i64, target)
+            } else {
+                let tick = self.clock.next_grid(now, step);
                 (self.clock.frame(tick), tick, target)
-            });
+            }
+        });
         if let Some((at, tick, Some(index))) = self.pending
             && !self
                 .outgoing
@@ -528,21 +617,38 @@ impl SessionLane {
     }
 
     fn begin_cycle(&mut self, index: usize, frame: u64) {
+        self.begin_cycle_from(index, frame, 0);
+    }
+
+    /// Start a clip's pass at `frame`. `skip_ticks` starts the pass part way
+    /// in, at the play position the previously playing clip reached (legato):
+    /// its notes before that position are skipped and its loop anchor moves
+    /// into the past, so resident audio resumes at the same offset.
+    fn begin_cycle_from(&mut self, index: usize, frame: u64, skip_ticks: i64) {
         let voice = &mut self.voices[index];
         self.cycle_end = self
             .clock
             .frame(self.cycle_tick.saturating_add(voice.duration))
             .max(frame.saturating_add(1));
+        let offset_frames = if skip_ticks > 0 {
+            self.clock
+                .frame(self.cycle_tick.saturating_add(skip_ticks))
+                .saturating_sub(frame)
+        } else {
+            0
+        };
         match &mut voice.audio {
             Some(SessionAudio::Resident(Source::LoopedSamples {
                 start_frame,
                 loop_frames,
                 ..
             })) => {
-                *start_frame = frame;
-                *loop_frames = self.cycle_end - frame;
+                *start_frame = frame.saturating_sub(offset_frames);
+                *loop_frames = self.cycle_end.saturating_sub(*start_frame).max(1);
             }
             Some(SessionAudio::Streamed(source)) => {
+                // The streamed ring always starts at the cycle start; a legato
+                // offset applies to MIDI and resident audio.
                 source.begin_cycle(frame, self.cycle_end - frame);
             }
             _ => {}
@@ -552,8 +658,219 @@ impl SessionLane {
             .cycle_end
             .store(self.cycle_end, Ordering::Relaxed);
         voice.meter.cycle_start.store(frame, Ordering::Release);
-        self.next_event = 0;
+        self.next_event = if skip_ticks > 0 {
+            voice
+                .events
+                .partition_point(|event| event.tick < skip_ticks)
+        } else {
+            0
+        };
         self.update_next_event(index);
+    }
+
+    /// Next chance value of the lane's xorshift state. Allocation-free; the
+    /// seed is the project's saved follow seed, so a performance repeats.
+    fn next_random(&mut self) -> u64 {
+        let mut x = self.rng | 1;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    /// Start `target` at the launch point `at`/`tick`, releasing and
+    /// crossfading the clip that was playing. `legato_ok` is false for follow
+    /// actions, which always start at the clip top.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_target(
+        &mut self,
+        at: u64,
+        tick: i64,
+        target: Option<usize>,
+        legato_ok: bool,
+        frame: u64,
+        rate: u32,
+        source: &mut Source,
+        effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut Option<Box<MidiFxChain>>,
+    ) {
+        let previous = self.active;
+        let legato_anchor = previous.map(|_| self.cycle_tick);
+        if let Some(old) = previous {
+            self.release(old, frame, rate, source, effects, midi_fx);
+            if self.voices[old].audio.is_some() {
+                // A switch crossfades; a stop holds the clip while the
+                // track gate closes.
+                self.outgoing = Some((old, self.fade_in, target.is_some()));
+            }
+        }
+        self.active = target;
+        if let Some(new) = target {
+            if self.outgoing.is_some_and(|(index, _, _)| index == new) {
+                // Relaunching a clip that is still fading out: its loop
+                // anchor moves, so it cannot also play its tail.
+                self.outgoing = None;
+            }
+            let duration = self.voices[new].duration;
+            let skip = legato_anchor
+                .filter(|_| legato_ok && self.voices[new].launch.legato)
+                .map_or(0, |anchor| (tick - anchor).max(0))
+                .min(duration.saturating_sub(1));
+            self.cycle_tick = if skip > 0 { tick - skip } else { tick };
+            self.cycle_end = 0;
+            self.voices[new].meter.origin.store(at, Ordering::Relaxed);
+            // Fade in only against a clip that is still sounding; from
+            // silence the track gate makes the ramp.
+            self.fade_in = if self.outgoing.is_some() {
+                0
+            } else {
+                GATE_FRAMES
+            };
+            if let Some((_, _, falling)) = &mut self.outgoing {
+                *falling = true;
+            }
+            self.begin_cycle_from(new, frame, skip);
+            self.schedule_repeat(new);
+            self.schedule_follow(new);
+        } else {
+            self.repeat_next = i64::MAX;
+            self.follow_at = i64::MAX;
+        }
+        self.publish(previous);
+        self.publish(target);
+    }
+
+    /// Repeat mode restarts its clip on every rate step: the next retrigger
+    /// tick, counted from the clip's loop anchor.
+    fn schedule_repeat(&mut self, index: usize) {
+        self.repeat_next = if self.voices[index].launch.mode == LaunchMode::Repeat {
+            let step = self.voices[index]
+                .launch
+                .repeat
+                .ticks(self.clock.bar_ticks_at(self.cycle_tick))
+                .max(1);
+            self.cycle_tick.saturating_add(step)
+        } else {
+            i64::MAX
+        };
+    }
+
+    fn repeat_due(&self, frame: u64) -> bool {
+        self.repeat_next != i64::MAX && frame >= self.clock.frame(self.repeat_next)
+    }
+
+    /// Schedule the playing clip's follow boundary from its launch anchor:
+    /// `Linked` fires one clip length later, `N bars` at the bar line N bars
+    /// on. Computed once per launch; the per-frame test is a comparison.
+    fn schedule_follow(&mut self, index: usize) {
+        let Some(follow) = self.voices[index].launch.follow else {
+            self.follow_at = i64::MAX;
+            return;
+        };
+        self.follow_at = match follow.bars() {
+            None => self.cycle_tick.saturating_add(self.voices[index].duration),
+            Some(bars) => {
+                let bar = self
+                    .clock
+                    .bar_at_tick(self.cycle_tick)
+                    .saturating_add(u64::from(bars));
+                self.clock.tick_at_bar(bar).unwrap_or(i64::MAX)
+            }
+        };
+    }
+
+    /// True when the summary frame reaches the follow boundary.
+    fn follow_due(&self, frame: u64) -> bool {
+        self.follow_at != i64::MAX && frame >= self.clock.frame(self.follow_at)
+    }
+
+    /// Take the follow action at this loop boundary, which becomes the next
+    /// clip's anchor: `a` with the saved chance, otherwise `b`. Render
+    /// thread; no allocation.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_follow(
+        &mut self,
+        anchor_tick: i64,
+        frame: u64,
+        rate: u32,
+        source: &mut Source,
+        effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut Option<Box<MidiFxChain>>,
+    ) {
+        let Some(index) = self.active else {
+            return;
+        };
+        let Some(follow) = self.voices[index].launch.follow else {
+            return;
+        };
+        let step = if u16::from(follow.chance.min(100)) > (self.next_random() % 100) as u16 {
+            follow.a
+        } else {
+            follow.b
+        };
+        let target = match step {
+            FollowStep::Stop => None,
+            FollowStep::Again => Some(index),
+            FollowStep::Previous => self.row_neighbour(index, false),
+            FollowStep::Next => self.row_neighbour(index, true),
+            FollowStep::First => self.rows.first().map(|&row| usize::from(row)),
+            FollowStep::Last => self.rows.last().map(|&row| usize::from(row)),
+            FollowStep::Any => self.random_row(None),
+            FollowStep::Other => self.random_row(Some(index)),
+            FollowStep::JumpToScene(scene) => {
+                self.voices.iter().position(|voice| voice.scene == scene)
+            }
+        };
+        self.apply_target(
+            frame,
+            anchor_tick,
+            target,
+            false,
+            frame,
+            rate,
+            source,
+            effects,
+            midi_fx,
+        );
+    }
+
+    /// The clip in the previous or next Session row of this track, wrapping.
+    fn row_neighbour(&self, index: usize, forward: bool) -> Option<usize> {
+        let position = self
+            .rows
+            .iter()
+            .position(|&row| usize::from(row) == index)?;
+        let len = self.rows.len();
+        let next = if forward {
+            (position + 1) % len
+        } else {
+            (position + len - 1) % len
+        };
+        Some(usize::from(self.rows[next]))
+    }
+
+    /// A row chosen by the lane's chance state, optionally excluding one.
+    fn random_row(&mut self, exclude: Option<usize>) -> Option<usize> {
+        let candidates = self.rows.len()
+            - usize::from(
+                exclude.is_some_and(|index| self.rows.iter().any(|&row| usize::from(row) == index)),
+            );
+        if candidates == 0 {
+            return None;
+        }
+        let mut pick = (self.next_random() % candidates as u64) as usize;
+        for &row in &self.rows {
+            let index = usize::from(row);
+            if Some(index) == exclude {
+                continue;
+            }
+            if pick == 0 {
+                return Some(index);
+            }
+            pick -= 1;
+        }
+        None
     }
 
     fn emit_due(
@@ -640,50 +957,45 @@ impl SessionLane {
             && frame >= at
         {
             self.pending = None;
-            let previous = self.active;
-            if let Some(old) = previous {
-                self.release(old, frame, rate, source, effects, midi_fx);
-                if self.voices[old].audio.is_some() {
-                    // A switch crossfades; a stop holds the clip while the
-                    // track gate closes.
-                    self.outgoing = Some((old, self.fade_in, target.is_some()));
-                }
-            }
-            self.active = target;
-            if let Some(new) = target {
-                if self.outgoing.is_some_and(|(index, _, _)| index == new) {
-                    // Relaunching a clip that is still fading out: its loop
-                    // anchor moves, so it cannot also play its tail.
-                    self.outgoing = None;
-                }
-                self.cycle_tick = tick;
-                self.cycle_end = 0;
-                self.voices[new].meter.origin.store(at, Ordering::Relaxed);
-                // Fade in only against a clip that is still sounding; from
-                // silence the track gate makes the ramp.
-                self.fade_in = if self.outgoing.is_some() {
-                    0
-                } else {
-                    GATE_FRAMES
-                };
-                if let Some((_, _, falling)) = &mut self.outgoing {
-                    *falling = true;
-                }
-            }
-            self.publish(previous);
-            self.publish(target);
+            self.apply_target(
+                at, tick, target, true, frame, rate, source, effects, midi_fx,
+            );
         }
         let mut audio = StereoFrame::ZERO;
         if let Some(index) = self.active {
             if self.cycle_end == 0 {
                 self.begin_cycle(index, frame);
+                self.schedule_repeat(index);
             }
             self.emit_due(index, frame, rate, source, effects, midi_fx);
-            if frame >= self.cycle_end {
-                self.cycle_tick = self.cycle_tick.saturating_add(self.voices[index].duration);
+            // A follow action fires at its own boundary, which may fall part
+            // way through a pass longer than the follow interval.
+            if self.follow_due(frame) {
+                let at = self.follow_at;
+                self.apply_follow(at, frame, rate, source, effects, midi_fx);
+            }
+        }
+        if let Some(index) = self.active {
+            let wrapped = self.cycle_end != 0 && frame >= self.cycle_end;
+            let repeated = self.repeat_due(frame);
+            if wrapped || repeated {
+                // Repeat cuts the pass short at its rate step; a plain loop
+                // continues from its own anchor.
+                let anchor = if repeated {
+                    self.repeat_next
+                } else {
+                    self.cycle_tick.saturating_add(self.voices[index].duration)
+                };
+                if repeated {
+                    self.release(index, frame, rate, source, effects, midi_fx);
+                }
+                self.cycle_tick = anchor;
                 self.begin_cycle(index, frame);
+                self.schedule_repeat(index);
                 self.emit_due(index, frame, rate, source, effects, midi_fx);
             }
+        }
+        if let Some(index) = self.active {
             self.envelope = self.envelope.saturating_add(1).min(GATE_FRAMES);
             if let Some(looped) = &mut self.voices[index].audio {
                 self.fade_in = self.fade_in.saturating_add(1).min(GATE_FRAMES);
@@ -766,6 +1078,7 @@ mod tests {
     use super::*;
     use daw_core::PPQ;
     use daw_core::{CrossfadeCurve, MusicalTime, Tempo};
+    use daw_core::{FollowAction, FollowAfter, LaunchQuantize, RepeatRate};
 
     #[test]
     fn session_launch_uses_the_first_grid_line_that_rounds_to_a_future_frame() {
@@ -1107,5 +1420,473 @@ mod tests {
                 .iter()
                 .all(|(a, b)| !a.state().0 && b.state() == (true, false, 48_000))
         );
+    }
+
+    // --- Launch modes, quantize override, legato and follow actions --------
+
+    /// One pass of a lane's `advance`: (track gate, lane audio).
+    fn run(
+        lane: &mut SessionLane,
+        from: u64,
+        to: u64,
+        source: &mut Source,
+        effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut Option<Box<MidiFxChain>>,
+    ) -> Vec<(f32, f32)> {
+        (from..to)
+            .map(|frame| {
+                let (gate, audio) = lane.advance(frame, 48_000, source, effects, midi_fx);
+                (gate, audio.left)
+            })
+            .collect()
+    }
+
+    fn run_all(lane: &mut SessionLane, from: u64, to: u64) -> Vec<(f32, f32)> {
+        let mut source = Source::Silence;
+        let mut effects = crate::effects::EffectRack::default();
+        let mut midi_fx = None;
+        run(lane, from, to, &mut source, &mut effects, &mut midi_fx)
+    }
+
+    fn dc_clip_bars(id: u64, value: f32, bars: i64) -> SessionVoice {
+        let mut voice = dc_clip(id, value);
+        let clip = Clip {
+            id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(bars * 4 * PPQ),
+            kind: ClipKind::Audio(daw_core::AudioClip::new("dc".into())),
+            scale_override: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        // Rebuild with the wanted length, keeping the DC source.
+        voice.duration = clip.duration.ticks();
+        voice
+    }
+
+    fn launch(lane: &mut SessionLane, grid: i64, now: u64, action: TrackLaunch) {
+        let mut item = SessionLaunch::new(grid);
+        item.tracks[0] = action;
+        lane.queue(&item, now);
+    }
+
+    #[test]
+    fn per_clip_quantize_override_launches_at_its_own_boundary() {
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices = vec![
+            dc_clip(1, 0.25).with_launch(ClipLaunch::default(), 0, 1),
+            dc_clip(2, 0.5).with_launch(
+                ClipLaunch {
+                    quantize: LaunchQuantize::Sixteenth,
+                    ..ClipLaunch::default()
+                },
+                1,
+                2,
+            ),
+        ];
+        let mut lane = SessionLane::new(clock, 0, voices, Some((1, 0)));
+        run_all(&mut lane, 0, 100);
+        // The Session grid is a bar; this clip overrides it to a 1/16.
+        launch(&mut lane, PPQ * 4, 99, TrackLaunch::Clip(2));
+        let out = run_all(&mut lane, 100, 6_200);
+        assert_eq!(out[5_999 - 100].1, 0.25, "still the old clip at frame 5999");
+        assert_eq!(lane.active_clip(), Some(2));
+        assert_eq!(
+            out[6_000 - 100].1,
+            0.25 * 127.0 / 128.0 + 0.5 / 128.0,
+            "the override crossfades in at the 1/16 boundary, not the bar"
+        );
+        assert_eq!(out[6_127 - 100].1, 0.5);
+    }
+
+    #[test]
+    fn immediate_quantize_starts_on_the_block_that_carries_the_launch() {
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices = vec![
+            dc_clip(1, 0.25).with_launch(ClipLaunch::default(), 0, 1),
+            dc_clip(2, 0.5).with_launch(
+                ClipLaunch {
+                    quantize: LaunchQuantize::None,
+                    ..ClipLaunch::default()
+                },
+                1,
+                2,
+            ),
+        ];
+        let mut lane = SessionLane::new(clock, 0, voices, Some((1, 0)));
+        run_all(&mut lane, 0, 100);
+        launch(&mut lane, PPQ * 4, 99, TrackLaunch::Clip(2));
+        run_all(&mut lane, 100, 101);
+        assert_eq!(lane.active_clip(), Some(2), "no grid wait with None");
+    }
+
+    #[test]
+    fn toggle_second_press_stops_and_trigger_restarts_from_the_top() {
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices = vec![dc_clip(1, 0.5).with_launch(
+            ClipLaunch {
+                mode: LaunchMode::Toggle,
+                ..ClipLaunch::default()
+            },
+            0,
+            1,
+        )];
+        let meters = voices[0].meter();
+        let mut lane = SessionLane::new(clock, 0, voices, None);
+        launch(&mut lane, PPQ / 4, 0, TrackLaunch::Clip(1));
+        run_all(&mut lane, 0, 6_001);
+        assert_eq!(lane.active_clip(), Some(1));
+        assert!(meters.state().0);
+        // A second press on the playing clip stops it on the next 1/16.
+        launch(&mut lane, PPQ / 4, 6_001, TrackLaunch::Clip(1));
+        let out = run_all(&mut lane, 6_001, 12_200);
+        assert_eq!(out[11_999 - 6_001].0, 1.0, "gate holds until the grid");
+        assert_eq!(out[12_000 - 6_001].0, 127.0 / 128.0, "gate closes at 12000");
+        assert_eq!(lane.active_clip(), None);
+        assert!(!meters.state().0);
+
+        // Trigger: the same press restarts the clip from its top instead.
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices = vec![dc_clip(2, 0.5).with_launch(ClipLaunch::default(), 0, 1)];
+        let mut lane = SessionLane::new(clock, 0, voices, None);
+        launch(&mut lane, PPQ / 4, 0, TrackLaunch::Clip(2));
+        run_all(&mut lane, 0, 6_001);
+        assert_eq!(lane.active_clip(), Some(2));
+        let starts = |voice: &SessionVoice| voice.meter.cycle_start.load(Ordering::Relaxed);
+        assert_eq!(
+            starts(&lane.voices[0]),
+            6_000,
+            "first pass starts on the grid"
+        );
+        launch(&mut lane, PPQ / 4, 6_001, TrackLaunch::Clip(2));
+        run_all(&mut lane, 6_001, 12_001);
+        assert_eq!(lane.active_clip(), Some(2));
+        assert_eq!(
+            starts(&lane.voices[0]),
+            12_000,
+            "retriggered from the grid frame"
+        );
+    }
+
+    #[test]
+    fn gate_release_stops_the_clip_only_at_the_grid_line() {
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices = vec![dc_clip(1, 0.5).with_launch(
+            ClipLaunch {
+                mode: LaunchMode::Gate,
+                ..ClipLaunch::default()
+            },
+            0,
+            1,
+        )];
+        let meters = voices[0].meter();
+        let mut lane = SessionLane::new(clock, 0, voices, None);
+        // The UI holds the key: launch, then release as a track stop.
+        launch(&mut lane, PPQ / 4, 0, TrackLaunch::Clip(1));
+        let held = run_all(&mut lane, 0, 6_001);
+        assert!(held[..6_000].iter().all(|&(gate, _)| gate == 0.0));
+        assert!(
+            held[6_000..]
+                .iter()
+                .all(|&(gate, audio)| gate > 0.0 && audio > 0.0)
+        );
+        assert_eq!(lane.active_clip(), Some(1));
+        launch(&mut lane, PPQ / 4, 6_001, TrackLaunch::Stop);
+        let released = run_all(&mut lane, 6_001, 12_128);
+        assert_eq!(released[11_999 - 6_001].0, 1.0);
+        assert_eq!(released[12_000 - 6_001].0, 127.0 / 128.0);
+        assert!(
+            released[12_127 - 6_001..]
+                .iter()
+                .all(|&(gate, _)| gate == 0.0)
+        );
+        assert!(!meters.state().0);
+    }
+
+    #[test]
+    fn repeat_mode_retriggers_the_clip_on_its_rate_step() {
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices = vec![dc_clip_bars(1, 0.5, 4).with_launch(
+            ClipLaunch {
+                mode: LaunchMode::Repeat,
+                repeat: RepeatRate::Quarter,
+                ..ClipLaunch::default()
+            },
+            0,
+            1,
+        )];
+        let mut lane = SessionLane::new(clock, 0, voices, None);
+        launch(&mut lane, 0, 0, TrackLaunch::Clip(1));
+        let mut starts = Vec::new();
+        for frame in 0..(3 * 24_000 + 1) {
+            run_all(&mut lane, frame, frame + 1);
+            let start = lane.voices[0].meter.cycle_start.load(Ordering::Relaxed);
+            if start == frame && starts.last() != Some(&frame) {
+                starts.push(frame);
+            }
+        }
+        // 120 BPM at 48 kHz: a quarter note is 24000 frames.
+        assert_eq!(starts, vec![0, 24_000, 48_000, 72_000]);
+        assert_eq!(lane.active_clip(), Some(1));
+    }
+
+    #[test]
+    fn legato_starts_the_next_clip_at_the_previous_clips_phase() {
+        use daw_core::{MidiClip, MidiNote};
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let clip = |id: u64| Clip {
+            id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip::new(
+                (0..4)
+                    .map(|step| MidiNote {
+                        pitch: 60,
+                        start: MusicalTime::from_ticks(step * PPQ),
+                        duration: MusicalTime::from_ticks(PPQ / 8),
+                        velocity: 100,
+                        muted: false,
+                    })
+                    .collect(),
+            )),
+            scale_override: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let voices = vec![
+            SessionVoice::new(&clip(1)).with_launch(ClipLaunch::default(), 0, 1),
+            SessionVoice::new(&clip(2)).with_launch(
+                ClipLaunch {
+                    legato: true,
+                    quantize: LaunchQuantize::None,
+                    ..ClipLaunch::default()
+                },
+                1,
+                2,
+            ),
+        ];
+        let mut lane = SessionLane::new(clock, 0, voices, Some((1, 0)));
+        run_all(&mut lane, 0, 12_001);
+        // Frame 12000 is tick 480: half a quarter into clip 1.
+        launch(&mut lane, PPQ / 4, 12_000, TrackLaunch::Clip(2));
+        run_all(&mut lane, 12_001, 12_002);
+        assert_eq!(lane.active_clip(), Some(2));
+        assert_eq!(lane.cycle_tick, 0, "clip 2 keeps clip 1's loop anchor");
+        let next = lane.voices[1].events[lane.next_event].tick;
+        assert_eq!(next, PPQ, "the note before the legato position is skipped");
+    }
+
+    fn follow_lane(
+        seed: u64,
+        follow: FollowAction,
+        rows: u64,
+    ) -> (SessionLane, Vec<Arc<SlotMeter>>) {
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices: Vec<_> = (1..=rows)
+            .map(|id| {
+                dc_clip_bars(id, 0.125 * id as f32, 1).with_launch(
+                    ClipLaunch {
+                        follow: Some(follow),
+                        ..ClipLaunch::default()
+                    },
+                    id as u32 - 1,
+                    id,
+                )
+            })
+            .collect();
+        let meters: Vec<_> = voices.iter().map(SessionVoice::meter).collect();
+        let mut lane = SessionLane::new(clock, 0, voices, None).with_follow_seed(seed);
+        // Immediate: the first clip starts on the block that carries it.
+        launch(&mut lane, 0, 0, TrackLaunch::Clip(1));
+        (lane, meters)
+    }
+
+    /// The clip that is playing on each bar line, contiguously rendered.
+    fn follow_sequence(mut lane: SessionLane, bars: u64) -> Vec<Option<u64>> {
+        // One 4/4 bar at 120 BPM and 48 kHz is 96000 frames.
+        let bar = 96_000_u64;
+        let mut seen = Vec::new();
+        for bar_index in 0..=bars {
+            let from = bar_index * bar;
+            run_all(&mut lane, from, from + 1);
+            seen.push(lane.active_clip());
+            if bar_index < bars {
+                run_all(&mut lane, from + 1, from + bar + 1);
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn follow_next_walks_the_clip_rows_in_a_fixed_order() {
+        let follow = FollowAction {
+            after: FollowAfter::Bars(1),
+            chance: 100,
+            a: FollowStep::Next,
+            b: FollowStep::Stop,
+        };
+        let (lane, meters) = follow_lane(0x00C0_FFEE, follow, 4);
+        assert_eq!(
+            follow_sequence(lane, 4),
+            vec![Some(1), Some(2), Some(3), Some(4), Some(1)],
+            "Next walks the rows and wraps"
+        );
+        assert_eq!(meters.len(), 4);
+    }
+
+    #[test]
+    fn follow_chance_repeats_from_the_saved_project_seed() {
+        // 50% Next, otherwise Stop, after one bar: a run that depends on the
+        // seed and must repeat exactly for the same saved seed.
+        let follow = FollowAction {
+            after: FollowAfter::Bars(1),
+            chance: 50,
+            a: FollowStep::Next,
+            b: FollowStep::Stop,
+        };
+        let (lane, _) = follow_lane(0x5EED, follow, 4);
+        let first = follow_sequence(lane, 12);
+        let (lane, _) = follow_lane(0x5EED, follow, 4);
+        assert_eq!(follow_sequence(lane, 12), first, "same seed, same choices");
+        assert!(
+            first[1..].iter().any(Option::is_none),
+            "50% Stop leaves the lane empty at least once: {first:?}"
+        );
+        let (lane, _) = follow_lane(0x1234, follow, 4);
+        let other = follow_sequence(lane, 12);
+        assert_ne!(other, first, "a different saved seed picks differently");
+    }
+
+    #[test]
+    fn follow_again_and_linked_after_one_clip_length() {
+        let follow = FollowAction {
+            after: FollowAfter::Linked,
+            chance: 100,
+            a: FollowStep::Again,
+            b: FollowStep::Stop,
+        };
+        let (mut lane, meters) = follow_lane(9, follow, 1);
+        // One bar of 4/4 at 120 BPM is 96000 frames.
+        run_all(&mut lane, 0, 96_001);
+        assert_eq!(lane.active_clip(), Some(1));
+        assert_eq!(
+            lane.voices[0].meter.cycle_start.load(Ordering::Relaxed),
+            96_000,
+            "Again restarts the same clip at its loop boundary"
+        );
+        assert_eq!(meters.len(), 1);
+    }
+
+    #[test]
+    fn clip_controller_envelope_restarts_with_each_loop() {
+        use daw_core::{MidiClip, MidiNote};
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let mut midi = MidiClip::new(vec![MidiNote {
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ / 4),
+            velocity: 100,
+            muted: false,
+        }]);
+        // A filter envelope across the whole one-bar clip.
+        midi.controller_mut(ControllerTarget::Cc(74))
+            .set_point(0, 0.0, true);
+        midi.controller_mut(ControllerTarget::Cc(74))
+            .set_point(4 * PPQ, 1.0, true);
+        let clip = Clip {
+            id: 5,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(midi),
+            scale_override: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let voices = vec![SessionVoice::new(&clip).with_launch(ClipLaunch::default(), 0, 1)];
+        let mut lane = SessionLane::new(clock, 0, voices, None);
+        launch(&mut lane, 0, 0, TrackLaunch::Clip(5));
+        // One bar at 120 BPM is 96000 frames: the pass ends and restarts there.
+        run_all(&mut lane, 0, 96_001);
+        assert_eq!(lane.cycle_tick, 4 * PPQ, "the second pass started");
+        // The pass ended past tick 4*PPQ; the new one has already sent the
+        // value at tick 0 and waits for the first densified step at 1/4 beat.
+        let next = lane.voices[0].events[lane.next_event].tick;
+        assert_eq!(
+            next,
+            PPQ / 4,
+            "the envelope restarts from the clip top on every loop"
+        );
+        assert!(
+            lane.voices[0].events.iter().any(|event| matches!(
+                event.message,
+                VoiceMessage::Midi(LiveMidiMessage::ControlChange(74, _))
+            )),
+            "the clip carries its controller envelope"
+        );
+    }
+
+    #[test]
+    fn follow_after_n_bars_fires_mid_pass_on_the_bar_line() {
+        let follow = FollowAction {
+            after: FollowAfter::Bars(1),
+            chance: 100,
+            a: FollowStep::Next,
+            b: FollowStep::Stop,
+        };
+        // A four-bar clip: the follow still fires at the first bar line.
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices: Vec<_> = (1..=2)
+            .map(|id| {
+                dc_clip_bars(id, 0.125, 4).with_launch(
+                    ClipLaunch {
+                        follow: Some(follow),
+                        ..ClipLaunch::default()
+                    },
+                    id as u32 - 1,
+                    id,
+                )
+            })
+            .collect();
+        let mut lane = SessionLane::new(clock, 0, voices, None).with_follow_seed(11);
+        launch(&mut lane, 0, 0, TrackLaunch::Clip(1));
+        run_all(&mut lane, 0, 96_000);
+        assert_eq!(lane.active_clip(), Some(1), "still the first bar");
+        run_all(&mut lane, 96_000, 96_001);
+        assert_eq!(
+            lane.active_clip(),
+            Some(2),
+            "the follow action fires on the bar line inside the four-bar pass"
+        );
+    }
+
+    #[test]
+    fn follow_jump_to_scene_switches_to_that_rows_clip() {
+        let follow = FollowAction {
+            after: FollowAfter::Bars(1),
+            chance: 100,
+            a: FollowStep::JumpToScene(13),
+            b: FollowStep::Stop,
+        };
+        // Rows 1..3, scene ids 11..13: jump to scene 13.
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices: Vec<_> = (1..=3)
+            .map(|id| {
+                dc_clip_bars(id, 0.125, 1).with_launch(
+                    ClipLaunch {
+                        follow: Some(follow),
+                        ..ClipLaunch::default()
+                    },
+                    id as u32 - 1,
+                    10 + id,
+                )
+            })
+            .collect();
+        let mut lane = SessionLane::new(clock, 0, voices, None).with_follow_seed(3);
+        launch(&mut lane, 0, 0, TrackLaunch::Clip(1));
+        run_all(&mut lane, 0, 96_001);
+        assert_eq!(lane.active_clip(), Some(3), "scene 13 is clip 3");
     }
 }

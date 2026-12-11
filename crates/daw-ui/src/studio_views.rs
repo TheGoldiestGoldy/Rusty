@@ -483,6 +483,28 @@ struct RecordingTrackDisplay {
     peaks: Vec<f32>,
 }
 
+/// A missing source keeps its reference; the clip is visibly red and silent.
+fn missing_media_body(painter: &egui::Painter, clip_rect: Rect, top: f32) {
+    let body = Rect::from_min_max(
+        Pos2::new(clip_rect.left() + 1.0, top),
+        clip_rect.max - Vec2::splat(1.0),
+    );
+    if body.width() <= 0.0 || body.height() <= 0.0 {
+        return;
+    }
+    painter.rect_filled(body, 0.0, EG_REC.gamma_multiply(0.18));
+    eg_hatch(painter, body, 7.0, Color32::from_white_alpha(12));
+    painter
+        .with_clip_rect(body.intersect(painter.clip_rect()))
+        .text(
+            body.center(),
+            egui::Align2::CENTER_CENTER,
+            "MISSING",
+            eg_mono(9.5),
+            EG_REC,
+        );
+}
+
 fn paint_recording_waveform(painter: &egui::Painter, rect: Rect, take: &RecordingTrackDisplay, pixels_per_frame: f32) {
     let painter = painter.with_clip_rect(rect);
     let y = rect.center().y;
@@ -866,7 +888,10 @@ impl Studio {
                         if ui.button("save as…").help("SAVE AS", "save the project under a new name or folder.").clicked() {
                             action = Some("save_as"); ui.close();
                         }
-                        if ui.button("recover autosave…")
+                        if ui.button("collect all and save")
+                            .help("COLLECT MEDIA", "copy referenced media into this project's media folder and save portable references.")
+                            .clicked() { action = Some("collect_media"); ui.close(); }
+                        if ui.button("recover this project's autosave…")
                             .help("RECOVER", "open the latest autosave, then use save as.")
                             .clicked() { action = Some("recover"); ui.close(); }
                         if ui.button("export…")
@@ -1026,6 +1051,7 @@ impl Studio {
             Some("open") => self.open_project(),
             Some("save") => self.save_project(false),
             Some("save_as") => self.save_project(true),
+            Some("collect_media") => self.collect_all_and_save(),
             Some("recover") => self.recover_autosave(),
             Some("audio") => {
                 if let Some(path) = Self::pick_path(false, true) { self.import_audio(path); }
@@ -1625,7 +1651,7 @@ impl Studio {
                             }
                         }
                     }
-                    let color = if track.frozen.is_some() { EG_BONE } else { eg_track_color(track.kind, track_idx) };
+                    let color = if track.frozen.is_some() { EG_BONE } else { eg_track_color_of(track, track_idx) };
                     painter.rect_filled(
                         Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_h)),
                         0.0, if track.muted { EG_SMOKE } else { color });
@@ -1904,6 +1930,8 @@ impl Studio {
                                             Pos2::new(sample_x, middle_y + amp * usable_h),
                                         ], Stroke::new(1.25_f32, ink));
                                     }
+                                } else {
+                                    missing_media_body(&painter, clip_rect, band.bottom());
                                 }
                             }
                             ClipKind::Midi(midi) => {

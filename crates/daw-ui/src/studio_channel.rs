@@ -203,6 +203,20 @@ impl Studio {
     }
 
     fn channel_instrument_card(&mut self, ui: &mut egui::Ui, track_id: u64, has_instrument: bool) {
+        if self
+            .project
+            .tracks
+            .iter()
+            .any(|track| track.id == track_id && track.instrument.is_some())
+        {
+            let editing = self.recorder.is_none() && self.midi_take.is_none();
+            if let Some(info) = self.preset_info(PresetTarget::Instrument { track: track_id }, editing)
+                && let Some(action) = preset_strip_ui(ui, &info)
+            {
+                self.apply_preset_action(action);
+            }
+            ui.add_space(2.0);
+        }
         if self.native_device_of(track_id).is_some() || self.native_kind(track_id).is_some() {
             // PNO-1, EPN-1, SYN-1, FM-1, DRUM RACK, SAMPLER, LNF-1.
             self.native_device_panel(ui);
@@ -328,6 +342,12 @@ impl Studio {
                     action = Some("remove");
                 }
             });
+            let target = PresetTarget::Plugin { track: track_id, index };
+            if let Some(info) = self.preset_info(target, editing)
+                && let Some(preset_action) = preset_strip_ui(ui, &info)
+            {
+                self.apply_preset_action(preset_action);
+            }
             ui.horizontal_wrapped(|ui| {
                 self.live_insert_status(ui, track_id, index, &saved, midi);
                 if failed && can_run && ui.button("reload")

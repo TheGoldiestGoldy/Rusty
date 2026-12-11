@@ -35,7 +35,17 @@ struct SaveJob {
     path: PathBuf,
     revision: u64,
     started: Instant,
-    rx: autosave_mpsc::Receiver<Result<usize, String>>,
+    rx: autosave_mpsc::Receiver<Result<SaveResult, String>>,
+}
+
+struct SaveResult {
+    project_bytes: usize,
+    copied_files: usize,
+    copied_bytes: u64,
+    assets_count: usize,
+    assets_bytes: u64,
+    collected: bool,
+    manifest_warning: Option<String>,
 }
 
 /// A pending autosave. Its revision may belong to a project that has since closed.
@@ -143,9 +153,14 @@ impl Studio {
         base.join(format!("{name}-{:016x}", hasher.finish()))
     }
 
+    #[cfg(test)]
+    fn start_save(&mut self, path: PathBuf) {
+        self.start_save_with_media(path, false);
+    }
+
     /// Save on a background thread from a shared snapshot. The UI thread
     /// only brings the snapshot up to date (changed tracks are copied).
-    fn start_save(&mut self, path: PathBuf) {
+    fn start_save_with_media(&mut self, path: PathBuf, collect_media: bool) {
         if let (Some(reason), Some(original)) = (&self.read_only, &self.project_path)
             && (path == *original
                 || fs::canonicalize(original).is_ok_and(|original| {
@@ -155,7 +170,20 @@ impl Studio {
             self.error = Some(format!("{reason} save did not overwrite it."));
             return;
         }
-        let mut snapshot = self.history.snapshot(&mut self.project);
+        let snapshot = self.history.snapshot(&mut self.project);
+        // Save As may move to a folder without a manifest. Carry the current
+        // project's identity so a still-missing file keeps its checksum.
+        let carried = self
+            .project_path
+            .as_ref()
+            .filter(|current| *current != &path)
+            .and_then(|current| {
+                crate::project_media::read_manifest(current)
+                    .ok()
+                    .map(|manifest| {
+                        crate::project_media::manifest_with_absolute_paths(&manifest, current)
+                    })
+            });
         let (tx, rx) = autosave_mpsc::channel();
         let target = path.clone();
         std::thread::spawn(move || {
@@ -163,11 +191,86 @@ impl Studio {
                 .map_err(|error| format!("resolve save path: {error}"))
                 .and_then(|path| {
                     let directory = path.parent().expect("save path has a file name");
-                    snapshot.relativize_frozen_renders(directory);
-                    snapshot.to_json(true)
-                })
-                .map_err(|e| format!("serialize project: {e}"))
-                .and_then(|bytes| atomic_save_project(&target, &bytes).map(|()| bytes.len()));
+                    std::fs::create_dir_all(directory)
+                        .map_err(|error| format!("create project folder: {error}"))?;
+                    if path.file_stem() == directory.file_name() {
+                        // Project-folder layout: keep a place for local backups.
+                        let _ = std::fs::create_dir_all(directory.join("backups"));
+                    }
+                    let mut project = snapshot.to_project();
+                    // A foreign or damaged manifest must not block the project
+                    // save. Leave it untouched and save without publishing.
+                    let (mut previous, manifest_ok, manifest_warning) =
+                        match crate::project_media::read_manifest(&target) {
+                            Ok(manifest) => (manifest, true, None),
+                            Err(error) => (
+                                crate::project_media::MediaManifest::default(),
+                                false,
+                                Some(error),
+                            ),
+                        };
+                    if let Some(mut carried) = carried {
+                        for asset in carried.assets.drain(..) {
+                            if !previous
+                                .assets
+                                .iter()
+                                .any(|existing| existing.path == asset.path)
+                            {
+                                previous.assets.push(asset);
+                            }
+                        }
+                    }
+                    let sources = crate::project_media::referenced_paths(&project);
+                    let (manifest, rewrites, copied_files, copied_bytes) = if collect_media {
+                        let collected = crate::project_media::collect_into_project(
+                            &target,
+                            &sources,
+                            &previous,
+                            || false,
+                        )?;
+                        (
+                            collected.manifest,
+                            collected.rewritten_sources,
+                            collected.copied_files,
+                            collected.copied_bytes,
+                        )
+                    } else {
+                        let (manifest, rewrites) =
+                            crate::project_media::manifest_for_project(&target, &sources, &previous)?;
+                        (manifest, rewrites, 0, 0)
+                    };
+                    let assets_count = manifest.assets.len();
+                    let assets_bytes = manifest
+                        .assets
+                        .iter()
+                        .map(|asset| asset.size_bytes)
+                        .sum();
+                    crate::project_media::rewrite_project_references(
+                        &mut project,
+                        &target,
+                        &rewrites,
+                    )?;
+                    let mut portable_snapshot = ProjectSnapshot::new(&project);
+                    portable_snapshot.relativize_frozen_renders(directory);
+                    let bytes = portable_snapshot
+                        .to_json(true)
+                        .map_err(|error| format!("serialize project: {error}"))?;
+                    // The manifest is a safe superset of the old one; the
+                    // atomically replaced project remains the commit point.
+                    if manifest_ok {
+                        crate::project_media::write_manifest_atomic(&target, &manifest)?;
+                    }
+                    atomic_save_project(&target, &bytes)?;
+                    Ok(SaveResult {
+                        project_bytes: bytes.len(),
+                        copied_files,
+                        copied_bytes,
+                        assets_count,
+                        assets_bytes,
+                        collected: collect_media,
+                        manifest_warning,
+                    })
+                });
             let _ = tx.send(result);
         });
         self.status = format!("saving {}…", path.display());
@@ -175,13 +278,30 @@ impl Studio {
             started: Instant::now(), rx });
     }
 
-    fn finish_save(&mut self, job: SaveJob, result: Result<usize, String>) {
+    fn finish_save(&mut self, job: SaveJob, result: Result<SaveResult, String>) {
         match result {
-            Ok(bytes) => {
+            Ok(result) => {
                 if self.project_path.as_ref() != Some(&job.path) { self.read_only = None; }
                 self.project_path = Some(job.path.clone());
-                self.status = format!("saved {} ({} kb, {} ms)", job.path.display(),
-                    bytes.div_ceil(1024), job.started.elapsed().as_millis());
+                self.status = if result.collected {
+                    format!(
+                        "saved {} · collected {} asset(s), {} kb; copied {} file(s), {} kb ({} ms)",
+                        job.path.display(),
+                        result.assets_count,
+                        result.assets_bytes.div_ceil(1024),
+                        result.copied_files,
+                        result.copied_bytes.div_ceil(1024),
+                        job.started.elapsed().as_millis()
+                    )
+                } else {
+                    format!("saved {} ({} kb, {} ms)", job.path.display(),
+                        result.project_bytes.div_ceil(1024), job.started.elapsed().as_millis())
+                };
+                if let Some(warning) = &result.manifest_warning {
+                    self.error = Some(format!(
+                        "project saved, but its media manifest was left untouched: {warning}"
+                    ));
+                }
                 // Edits made while the thread wrote stay unsaved.
                 if self.history.revision() == job.revision { self.dirty = false; }
             }
@@ -309,6 +429,90 @@ impl Studio {
             self.recover_list = None;
         }
     }
+
+    fn collect_all_and_save(&mut self) {
+        if self.recorder.is_some() {
+            self.error = Some("finish the wav take before collecting project media.".into());
+            return;
+        }
+        if self.save_job.is_some() {
+            self.status = "still saving…".into();
+            return;
+        }
+        let target = if self.read_only.is_some() || self.project_path.is_none() {
+            let Some(chosen) = Self::pick_path(true, false) else { return };
+            match project_folder_target(&chosen) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        } else {
+            self.project_path.clone().expect("checked above")
+        };
+        if let Err(error) = self.ensure_safe_save_target(&target) {
+            self.error = Some(error);
+            return;
+        }
+        self.capture_live_plugin_states(None);
+        self.start_save_with_media(target, true);
+    }
+
+    fn ensure_safe_save_target(&self, path: &Path) -> Result<(), String> {
+        if !crate::is_native_project_path(path) {
+            return Err("save rusty projects with the .rusty extension.".into());
+        }
+        let same_current = self.project_path.as_ref().is_some_and(|current| {
+            current == path
+                || std::fs::canonicalize(current)
+                    .ok()
+                    .zip(std::fs::canonicalize(path).ok())
+                    .is_some_and(|(current, target)| current == target)
+        });
+        if path.exists() && !same_current {
+            return Err(format!(
+                "destination already contains a project: {}. choose a new project folder.",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn project_folder_target(chosen: &Path) -> Result<PathBuf, String> {
+    if !crate::is_native_project_path(chosen) {
+        return Err("save rusty projects with the .rusty extension.".into());
+    }
+    let parent = chosen
+        .parent()
+        .ok_or_else(|| "project path has no parent directory".to_owned())?;
+    let filename = chosen
+        .file_name()
+        .ok_or_else(|| "project path has no file name".to_owned())?;
+    let stem = chosen
+        .file_stem()
+        .ok_or_else(|| "project path has no project name".to_owned())?;
+    let already_in_project_folder = parent.file_name() == Some(stem);
+    let directory = if already_in_project_folder {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+    Ok(directory.join(filename))
+}
+
+fn ask_copy_media_into_project() -> bool {
+    std::process::Command::new("zenity")
+        .args([
+            "--question",
+            "--title=save rusty project",
+            "--text=copy referenced media into this project's media folder?",
+            "--ok-label=copy media",
+            "--cancel-label=keep external links",
+        ])
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]
@@ -411,5 +615,268 @@ mod persistence_tests {
         assert_eq!(std::fs::read_dir(&base).unwrap().count(),1);
         let _=std::fs::remove_file(dest);
         let _=std::fs::remove_dir(base);
+    }
+
+    #[test]
+    fn save_as_uses_a_project_folder_unless_already_inside_it() {
+        assert_eq!(
+            project_folder_target(Path::new("/music/Song.rusty")).unwrap(),
+            PathBuf::from("/music/Song/Song.rusty")
+        );
+        assert_eq!(
+            project_folder_target(Path::new("/music/Song/Song.rusty")).unwrap(),
+            PathBuf::from("/music/Song/Song.rusty")
+        );
+        assert!(project_folder_target(Path::new("/music/Song.slate.json")).is_err());
+    }
+
+    fn media_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-220-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_media_take(path: &Path, sample: f32) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut wav = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for _ in 0..512 {
+            wav.write_sample(sample).unwrap();
+            wav.write_sample(-sample).unwrap();
+        }
+        wav.finalize().unwrap();
+    }
+
+    fn media_track(id: u64, clip_id: u64, source: PathBuf) -> Track {
+        let mut track = Track::new(id, "Audio", TrackKind::Audio);
+        track.clips.push(Clip {
+            id: clip_id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(AudioClip::new(source)),
+            scale_override: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        track
+    }
+
+    #[test]
+    fn collect_all_and_save_copies_media_and_matches_export_after_reopen() {
+        let dir = media_test_dir("collect");
+        let source = dir.join("Samples/take.wav");
+        write_media_take(&source, 0.25);
+        let original = std::fs::read(&source).unwrap();
+        let project_dir = dir.join("Song");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_file = project_dir.join("Song.rusty");
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Song", daw_core::time::Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(media_track(1, 2, source.clone()));
+        studio.project_path = Some(project_file.clone());
+        studio.dirty = true;
+        studio.decode_cached(&source).unwrap();
+        let before = dir.join("before.wav");
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &before, 48_000)
+            .unwrap();
+
+        studio.start_save_with_media(project_file.clone(), true);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            original,
+            "collect changed the external source"
+        );
+        let collected = project_dir.join("media/take.wav");
+        assert_eq!(std::fs::read(&collected).unwrap(), original);
+        let saved = std::fs::read_to_string(&project_file).unwrap();
+        assert!(saved.contains("media/take.wav"), "{saved}");
+        assert!(
+            !saved.contains(&source.to_string_lossy().to_string()),
+            "{saved}"
+        );
+        let manifest = crate::project_media::read_manifest(&project_file).unwrap();
+        assert_eq!(manifest.assets.len(), 1);
+        assert!(!manifest.assets[0].path.is_absolute());
+
+        let mut reopened = Studio::with_sample_rate(48_000);
+        reopened.load_project_path(project_file.clone());
+        assert!(reopened.error.is_none(), "{:?}", reopened.error);
+        assert!(reopened.missing_media.is_empty());
+        let after = dir.join("after.wav");
+        let graph = reopened.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &after, 48_000)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&before).unwrap(),
+            std::fs::read(&after).unwrap(),
+            "export changed after collect and cold reopen"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_as_keeps_the_checksum_of_a_missing_file() {
+        let dir = media_test_dir("saveas");
+        let source = dir.join("external/take.wav");
+        write_media_take(&source, 0.2);
+        let old_dir = dir.join("Old");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_file = old_dir.join("Song.rusty");
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Song", daw_core::time::Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(media_track(1, 2, source.clone()));
+        studio.project_path = Some(old_file.clone());
+        studio.dirty = true;
+        studio.decode_cached(&source).unwrap();
+        studio.start_save_with_media(old_file.clone(), false);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let expected = crate::project_media::read_manifest(&old_file)
+            .unwrap()
+            .assets[0]
+            .clone();
+
+        std::fs::remove_file(&source).unwrap();
+        let new_dir = dir.join("New");
+        let new_file = new_dir.join("Song.rusty");
+        studio.start_save_with_media(new_file.clone(), false);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let carried = crate::project_media::read_manifest(&new_file).unwrap();
+        assert_eq!(carried.assets.len(), 1);
+        assert_eq!(carried.assets[0].path, source);
+        assert_eq!(carried.assets[0].quick_xxh3, expected.quick_xxh3);
+        assert_eq!(carried.assets[0].full_xxh3_128, expected.full_xxh3_128);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_foreign_manifest_does_not_block_the_project_save() {
+        let dir = media_test_dir("foreign");
+        let project_dir = dir.join("Song");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_file = project_dir.join("Song.rusty");
+        let foreign = project_dir.join("manifest.json");
+        std::fs::write(&foreign, b"another tool's manifest").unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Song", daw_core::time::Tempo::default());
+        studio.project_path = Some(project_file.clone());
+        studio.dirty = true;
+        studio.start_save_with_media(project_file.clone(), false);
+        studio.wait_for_save();
+        assert!(project_file.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"another tool's manifest");
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("media manifest was left untouched"),
+            "{:?}",
+            studio.error
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_external_media_relinks_by_hash_or_skips_silently() {
+        let dir = media_test_dir("relink");
+        let source = dir.join("external/take.wav");
+        write_media_take(&source, 0.3);
+        let project_dir = dir.join("Song");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_file = project_dir.join("Song.rusty");
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Song", daw_core::time::Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(media_track(1, 2, source.clone()));
+        studio.project_path = Some(project_file.clone());
+        studio.dirty = true;
+        studio.decode_cached(&source).unwrap();
+        let before = dir.join("before.wav");
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &before, 48_000)
+            .unwrap();
+        studio.start_save_with_media(project_file.clone(), false);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let manifest = crate::project_media::read_manifest(&project_file).unwrap();
+        assert_eq!(manifest.assets.len(), 1);
+        assert!(manifest.assets[0].path.is_absolute());
+
+        let renamed = dir.join("external/renamed.wav");
+        std::fs::rename(&source, &renamed).unwrap();
+        let mut reopened = Studio::with_sample_rate(48_000);
+        reopened.load_project_path(project_file.clone());
+        assert_eq!(reopened.missing_media.len(), 1);
+        assert!(reopened.missing_media[0].expected.is_some());
+
+        // Skip keeps the reference and renders silence instead of failing.
+        let skipped = dir.join("skipped.wav");
+        let graph = reopened.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &skipped, 48_000)
+            .unwrap();
+        let mut wav = hound::WavReader::open(&skipped).unwrap();
+        assert!(
+            wav.samples::<f32>()
+                .all(|sample| sample.unwrap().abs() < 1e-6)
+        );
+        assert!(matches!(
+            &reopened.project.tracks[0].clips[0].kind,
+            ClipKind::Audio(audio) if audio.source == source
+        ));
+
+        reopened.relink_missing_media(&source, renamed.clone());
+        assert!(reopened.error.is_none(), "{:?}", reopened.error);
+        assert!(reopened.missing_media.is_empty());
+        assert!(matches!(
+            &reopened.project.tracks[0].clips[0].kind,
+            ClipKind::Audio(audio) if audio.source == renamed
+        ));
+        // Saving after relink drops the stale path instead of accumulating it.
+        reopened.start_save_with_media(project_file.clone(), false);
+        reopened.wait_for_save();
+        let manifest = crate::project_media::read_manifest(&project_file).unwrap();
+        assert_eq!(manifest.assets.len(), 1);
+        assert_eq!(manifest.assets[0].path, renamed);
+        let after = dir.join("after.wav");
+        let graph = reopened.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &after, 48_000)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&before).unwrap(),
+            std::fs::read(&after).unwrap(),
+            "relinked project does not match the original export"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -138,7 +138,7 @@ pub const MIXER_VOLUME: u16 = 0;
 pub const MIXER_PAN: u16 = 1;
 
 /// Cells in an effect's parameter bank. Indices 0..8 are the EQ band gains.
-pub const EFFECT_PARAM_COUNT: usize = 47;
+pub const EFFECT_PARAM_COUNT: usize = 55;
 
 /// Fixed slots of a built-in effect's parameters (shared by every kind; a
 /// kind uses the slots [`effect_params`] lists for it).
@@ -197,6 +197,17 @@ pub enum EffectParam {
     ChorusFeedback = 44,
     ChorusVoices = 45,
     ChorusEnsemble = 46,
+    /// UTILITY.
+    UtilityGain = 47,
+    UtilityPan = 48,
+    UtilityWidth = 49,
+    UtilityMono = 50,
+    /// 0 is off; otherwise the bass-mono cutoff in Hz.
+    UtilityBassMono = 51,
+    /// Index into [`crate::UtilityPhase::ALL`].
+    UtilityPhase = 52,
+    UtilitySwap = 53,
+    UtilityDc = 54,
 }
 
 impl EffectParam {
@@ -285,6 +296,16 @@ pub fn effect_params(kind: BuiltinEffectKind) -> &'static [(u16, &'static str, f
             (40, "Bits", 1.0, 16.0),
             (41, "Downsample", 1.0, 50.0),
             (8, "Wet", 0.0, 1.0),
+        ],
+        BuiltinEffectKind::Utility => &[
+            (47, "Gain", -60.0, 24.0),
+            (48, "Pan", -1.0, 1.0),
+            (49, "Width", 0.0, 2.0),
+            (50, "Mono", 0.0, 1.0),
+            (51, "Bass mono", 0.0, 500.0),
+            (52, "Phase", 0.0, 3.0),
+            (53, "Swap L/R", 0.0, 1.0),
+            (54, "DC filter", 0.0, 1.0),
         ],
     }
 }
@@ -635,16 +656,16 @@ pub fn instrument_param_value(instrument: &crate::BuiltinInstrument, param: u16)
 
 const fn effect_param_unit(index: u16) -> ParamUnit {
     match index {
-        0..=7 | 11 | 15 | 16 | 29 | 34 | 36..=39 => ParamUnit::Decibels,
+        0..=7 | 11 | 15 | 16 | 29 | 34 | 36..=39 | 47 => ParamUnit::Decibels,
         8 | 10 | 21 | 28 | 32 | 43 | 44 => ParamUnit::Percent,
         9 => ParamUnit::Seconds,
         12 => ParamUnit::Ratio,
         13 | 14 | 20 | 42 => ParamUnit::Milliseconds,
-        17 | 23 | 24 | 27 | 31 => ParamUnit::Hertz,
-        18 | 22 | 26 | 46 => ParamUnit::Boolean,
-        19 | 25 | 30 | 33 | 35 => ParamUnit::Choice,
+        17 | 23 | 24 | 27 | 31 | 51 => ParamUnit::Hertz,
+        18 | 22 | 26 | 46 | 50 | 53 | 54 => ParamUnit::Boolean,
+        19 | 25 | 30 | 33 | 35 | 52 => ParamUnit::Choice,
         40 => ParamUnit::Bits,
-        41 => ParamUnit::Multiplier,
+        41 | 49 => ParamUnit::Multiplier,
         _ => ParamUnit::Unitless,
     }
 }
@@ -655,7 +676,7 @@ const fn effect_param_taper(index: u16) -> ParamTaper {
         // logarithmic frequency knob (`eg_hz_knob`). Key HPF deliberately
         // remains linear because its UI has a special 0 = OFF region.
         23 | 24 | 27 | 31 => ParamTaper::Logarithmic,
-        18 | 19 | 22 | 25 | 26 | 30 | 33 | 35 | 45 | 46 => ParamTaper::Stepped,
+        18 | 19 | 22 | 25 | 26 | 30 | 33 | 35 | 45 | 46 | 50 | 52 | 53 | 54 => ParamTaper::Stepped,
         _ => ParamTaper::Linear,
     }
 }
@@ -720,6 +741,16 @@ impl BuiltinEffect {
             values[EffectParam::ChorusVoices.index()] = f32::from(chorus.voices);
             values[EffectParam::ChorusEnsemble.index()] = flag(chorus.ensemble);
         }
+        let utility = &self.utility;
+        values[EffectParam::UtilityGain.index()] = utility.gain_db;
+        values[EffectParam::UtilityPan.index()] = utility.pan;
+        values[EffectParam::UtilityWidth.index()] = utility.width;
+        values[EffectParam::UtilityMono.index()] = flag(utility.mono);
+        values[EffectParam::UtilityBassMono.index()] = utility.bass_mono_hz;
+        values[EffectParam::UtilityPhase.index()] =
+            crate::choice_index(&crate::UtilityPhase::ALL, utility.phase);
+        values[EffectParam::UtilitySwap.index()] = flag(utility.swap);
+        values[EffectParam::UtilityDc.index()] = flag(utility.dc_filter);
         values
     }
 
@@ -820,6 +851,18 @@ impl BuiltinEffect {
             i if i == EffectParam::ChorusEnsemble.index() => {
                 self.beat.chorus.ensemble = value >= 0.5;
             }
+            i if i == EffectParam::UtilityGain.index() => self.utility.gain_db = value,
+            i if i == EffectParam::UtilityPan.index() => self.utility.pan = value,
+            i if i == EffectParam::UtilityWidth.index() => self.utility.width = value,
+            i if i == EffectParam::UtilityMono.index() => self.utility.mono = value >= 0.5,
+            i if i == EffectParam::UtilityBassMono.index() => {
+                self.utility.bass_mono_hz = value;
+            }
+            i if i == EffectParam::UtilityPhase.index() => {
+                self.utility.phase = crate::choice_at(&crate::UtilityPhase::ALL, value);
+            }
+            i if i == EffectParam::UtilitySwap.index() => self.utility.swap = value >= 0.5,
+            i if i == EffectParam::UtilityDc.index() => self.utility.dc_filter = value >= 0.5,
             _ => return false,
         }
         true
@@ -947,7 +990,7 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
 mod tests {
     use super::*;
 
-    const EFFECT_KINDS: [BuiltinEffectKind; 11] = [
+    const EFFECT_KINDS: [BuiltinEffectKind; 12] = [
         BuiltinEffectKind::Eq3,
         BuiltinEffectKind::Eq8,
         BuiltinEffectKind::VocalReverb,
@@ -959,6 +1002,7 @@ mod tests {
         BuiltinEffectKind::Limiter,
         BuiltinEffectKind::Bitcrusher,
         BuiltinEffectKind::Chorus,
+        BuiltinEffectKind::Utility,
     ];
 
     #[test]
@@ -1003,6 +1047,7 @@ mod tests {
                 BuiltinEffectKind::Limiter => &[39, 38, 14],
                 BuiltinEffectKind::Bitcrusher => &[40, 41, 8],
                 BuiltinEffectKind::Chorus => &[31, 30, 32, 42, 43, 44, 45, 46, 8],
+                BuiltinEffectKind::Utility => &[47, 48, 49, 50, 51, 52, 53, 54],
             };
             let actual: Vec<u16> = effect_param_infos(kind).map(|info| info.index).collect();
             assert_eq!(actual, expected, "{kind:?}");

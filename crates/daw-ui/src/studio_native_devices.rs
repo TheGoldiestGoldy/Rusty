@@ -115,6 +115,9 @@ impl Studio {
         if let Some(name) = preset {
             instrument.preset = name.to_string();
         }
+        self.presets
+            .current
+            .remove(&(track_id, daw_core::INSTRUMENT_DEVICE));
         self.native_handles
             .entry((track_id, instrument.uid))
             .or_insert_with(|| NativeParamStore::new(values))

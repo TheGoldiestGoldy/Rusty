@@ -660,6 +660,8 @@ enum EgGlyph {
     Crate,
     /// Everything: four cells.
     Grid,
+    /// Saved settings: two stacked cards.
+    Stack,
 }
 
 /// Draw one glyph centred in `rect` with 1 px strokes.
@@ -726,6 +728,10 @@ fn eg_glyph_icon(painter: &egui::Painter, rect: Rect, glyph: EgGlyph, ink: Color
                 stroke,
             ));
             painter.line_segment([at(0.0, 0.57), at(1.0, 0.57)], stroke);
+        }
+        EgGlyph::Stack => {
+            painter.rect_stroke(Rect::from_min_max(at(0.0, 0.3), at(0.76, 1.0)), 1.0, stroke, egui::StrokeKind::Inside);
+            painter.add(egui::Shape::line(vec![at(0.24, 0.3), at(0.24, 0.0), at(1.0, 0.0), at(1.0, 0.7), at(0.76, 0.7)], stroke));
         }
         EgGlyph::Grid => {
             for (x, y) in [(0.0, 0.0), (0.56, 0.0), (0.0, 0.56), (0.56, 0.56)] {
@@ -1012,6 +1018,14 @@ fn eg_track_color(kind: TrackKind, index: usize) -> Color32 {
         TrackKind::Group | TrackKind::Return => EG_ASH,
         _ => PALETTE[index % PALETTE.len()],
     }
+}
+
+/// A track's saved colour override, or the kind/position palette default.
+fn eg_track_color_of(track: &daw_core::Track, index: usize) -> Color32 {
+    track
+        .color
+        .map(eg_timeline_color)
+        .unwrap_or_else(|| eg_track_color(track.kind, index))
 }
 
 /// Panel surface: black with a hairline, no grey fill soup.
