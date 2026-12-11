@@ -428,7 +428,7 @@ impl Studio {
         // A parked stream alone does not need polling. While its routes are
         // visible, update them on the slower device-discovery interval.
         let monitoring = self.playing || self.recorder.is_some()
-            || self.any_audio_armed() || self.midi_connection.is_some();
+            || self.any_audio_armed() || !self.midi_connections.is_empty();
         let routes_visible = self.settings.open || self.show_devices;
         let (jack_output, jack_inputs) = if monitoring || routes_visible {
             let output = self.driver.as_ref().or_else(|| self.parked_driver.as_ref().map(|driver| &driver.driver))
@@ -523,7 +523,7 @@ impl Studio {
             self.audio_health.lost_device = None;
             self.status = format!("\"{label}\" is back. Press Play.");
             // Reopen the MIDI monitoring stream right away.
-            if self.midi_connection.is_some() {
+            if !self.midi_connections.is_empty() {
                 self.start_monitor_driver();
             }
         }

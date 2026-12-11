@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ALSA-backed live MIDI input. The input thread stamps each message on the
-// engine's live clock, routes it to the selected MIDI track and pushes it
-// straight into the engine (`LiveMidiRouter`), so it plays one audio buffer
-// after it arrived, never waiting for a UI frame. The UI mirrors the held
-// notes from the routed copies and records takes at the stamped frame.
+// ALSA-backed live MIDI input. Every enabled port gets its own input thread
+// connection; each message is stamped on the engine's live clock, routed to
+// the track(s) that accept its port and channel, and pushed straight into the
+// engine (`LiveMidiRouter`), so it plays one audio buffer after it arrived.
+// Remote-enabled ports also reach MIDI learn and mappings. The UI mirrors held
+// notes and records takes at the stamped frame.
 use daw_engine::midi_capture::{CapturePosition, CapturedMidi, MidiCaptureHistory};
 use daw_engine::{LiveMidiSender, TimedLiveMidi, live_clock_ns};
-use midir::{Ignore, MidiInput, MidiInputConnection};
+use midir::{Ignore, MidiInput};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,9 +26,11 @@ enum MidiInputEvent {
 const NO_MIDI_NODE: u32 = u32::MAX;
 
 /// What the input thread did with one message: the UI's copy, for held
-/// notes and recording.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// notes, hardware throw, mapping dispatch and recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RoutedMidi {
+    /// Stable name of the physical (or computer-keyboard) port.
+    port: Arc<str>,
     event: MidiInputEvent,
     /// Arrival time on the engine's live clock (`live_clock_ns`).
     time_ns: u64,
@@ -88,70 +91,121 @@ impl MidiCaptureInput {
     }
 }
 
-/// State the UI shares with the MIDI input thread.
+/// State the UI shares with every MIDI input thread.
 #[derive(Clone)]
 struct LiveMidiShared {
-    /// The selected MIDI track's node, or `NO_MIDI_NODE`.
-    target: Arc<AtomicU32>,
-    /// The running engine's sender; swapped when the stream changes.
+    /// Running engine's sender; swapped when the stream changes.
     sender: Arc<std::sync::Mutex<Option<LiveMidiSender>>>,
-    /// Set after the UI released every note: the router forgets its own.
-    reset: Arc<AtomicBool>,
+    /// Incremented after the UI released every note: each router remembers
+    /// the generation it last cleared, so every port resets.
+    reset: Arc<std::sync::atomic::AtomicU64>,
     capture: Arc<Mutex<MidiCaptureInput>>,
+    /// Default destination table, used by test routers and as the fallback
+    /// for a selected track on every channel.
+    targets: PortTargets,
 }
 
 impl Default for LiveMidiShared {
     fn default() -> Self {
         Self {
-            target: Arc::new(AtomicU32::new(NO_MIDI_NODE)),
             sender: Arc::default(),
             reset: Arc::default(),
             capture: Arc::default(),
+            targets: Arc::new(Mutex::new([(NO_MIDI_NODE, 0); 16])),
         }
     }
 }
 
-/// Routes hardware MIDI on the input thread, the way the UI used to: notes
-/// to the selected track, each NoteOff to the node that holds the note,
-/// sustain-off to the node that got sustain-on.
+/// Destination for each MIDI channel on one port: `(node, track)` or
+/// `(NO_MIDI_NODE, 0)`. The UI rebuilds it whenever the selection or track
+/// filter changes; the input thread only reads it.
+type PortTargets = Arc<Mutex<[(u32, u64); 16]>>;
+
+/// Routes one port's hardware MIDI on its input thread: notes to the track(s)
+/// that accept the port and channel, each NoteOff to the node that holds the
+/// note, sustain-off to the node that got sustain-on.
 struct LiveMidiRouter {
     shared: LiveMidiShared,
+    port: Arc<str>,
+    targets: PortTargets,
+    /// This port sends notes into tracks (Track flag).
+    track_enabled: Arc<AtomicBool>,
     /// Node holding each (channel, note), or `NO_MIDI_NODE`.
     held: Vec<u32>,
     sustain: [u32; 16],
+    /// Last `shared.reset` generation this router applied.
+    reset_seen: u64,
 }
 
 impl LiveMidiRouter {
+    /// A router over the shared default table (tests and the fallback path).
+    #[cfg(test)]
     fn new(shared: LiveMidiShared) -> Self {
-        Self { shared, held: vec![NO_MIDI_NODE; 16 * 128], sustain: [NO_MIDI_NODE; 16] }
+        let targets = Arc::clone(&shared.targets);
+        Self::with_port(shared, Arc::from(""), targets, Arc::new(AtomicBool::new(true)))
+    }
+
+    fn with_port(
+        shared: LiveMidiShared,
+        port: Arc<str>,
+        targets: PortTargets,
+        track_enabled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            shared,
+            port,
+            targets,
+            track_enabled,
+            held: vec![NO_MIDI_NODE; 16 * 128],
+            sustain: [NO_MIDI_NODE; 16],
+            reset_seen: 0,
+        }
+    }
+
+    fn target(&self, channel: u8) -> Option<(u32, u64)> {
+        if !self.track_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let target = self.targets.lock().ok()?[usize::from(channel & 15)];
+        (target.0 != NO_MIDI_NODE).then_some(target)
     }
 
     fn route(&mut self, event: MidiInputEvent, time_ns: u64) -> RoutedMidi {
-        if self.shared.reset.swap(false, Ordering::AcqRel) {
+        let generation = self.shared.reset.load(Ordering::Acquire);
+        if generation != self.reset_seen {
+            self.reset_seen = generation;
             self.held.fill(NO_MIDI_NODE);
             self.sustain.fill(NO_MIDI_NODE);
         }
         let sender = self.shared.sender.lock().ok().and_then(|slot| slot.clone());
-        let target = Some(self.shared.target.load(Ordering::Acquire))
-            .filter(|node| *node != NO_MIDI_NODE);
-        let routed = self.send(event, time_ns, sender.as_ref(), target);
-        if let Ok(mut capture) = self.shared.capture.lock() {
+        let routed = self.send(event, time_ns, sender.as_ref());
+        if self.track_enabled.load(Ordering::Acquire)
+            && let Ok(mut capture) = self.shared.capture.lock()
+        {
             capture.feed(event, time_ns, sender.as_ref());
         }
         routed
     }
 
     fn send(
-        &mut self, event: MidiInputEvent, time_ns: u64, sender: Option<&LiveMidiSender>,
-        target: Option<u32>,
+        &mut self,
+        event: MidiInputEvent,
+        time_ns: u64,
+        sender: Option<&LiveMidiSender>,
     ) -> RoutedMidi {
         let send = |node: u32, channel: u8, message: LiveMidiMessage| sender
             .is_some_and(|sender| sender.send(TimedLiveMidi { time_ns, node, channel, message }));
-        let routed = |node: Option<u32>, delivered: bool| RoutedMidi { event, time_ns, node, delivered };
+        let routed = |node: Option<u32>, delivered: bool| RoutedMidi {
+            port: Arc::clone(&self.port),
+            event,
+            time_ns,
+            node,
+            delivered,
+        };
         let slot = |channel: u8, note: u8| usize::from(channel & 15) * 128 + usize::from(note & 127);
         match event {
             MidiInputEvent::NoteOn { channel, note, velocity } => {
-                let Some(node) = target else { return routed(None, false) };
+                let Some((node, _)) = self.target(channel) else { return routed(None, false) };
                 let old = std::mem::replace(&mut self.held[slot(channel, note)], NO_MIDI_NODE);
                 if old != NO_MIDI_NODE {
                     send(old, channel, LiveMidiMessage::NoteOff(note));
@@ -192,21 +246,30 @@ impl LiveMidiRouter {
             }
             MidiInputEvent::Sustain { channel, value } => {
                 let index = usize::from(channel & 15);
-                let node = Some(self.sustain[index]).filter(|node| *node != NO_MIDI_NODE).or(target);
+                let node = Some(self.sustain[index])
+                    .filter(|node| *node != NO_MIDI_NODE)
+                    .or_else(|| self.target(channel).map(|(node, _)| node));
                 let Some(node) = node else { return routed(None, false) };
                 let delivered = send(node, channel, LiveMidiMessage::Sustain(value));
                 self.sustain[index] = if delivered && value >= 64 { node } else { NO_MIDI_NODE };
                 routed(Some(node), delivered)
             }
-            MidiInputEvent::PitchBend { channel, value } => target.map_or(routed(None, false),
-                |node| routed(Some(node), send(node, channel, LiveMidiMessage::PitchBend(value)))),
-            MidiInputEvent::ChannelPressure { channel, value } => target.map_or(routed(None, false),
-                |node| routed(Some(node), send(node, channel, LiveMidiMessage::ChannelPressure(value)))),
-            MidiInputEvent::ControlChange { channel, controller, value } => target.map_or(
-                routed(None, false), |node| routed(Some(node),
-                    send(node, channel, LiveMidiMessage::ControlChange(controller, value)))),
+            MidiInputEvent::PitchBend { channel, value } => self.target(channel).map_or(
+                routed(None, false),
+                |(node, _)| routed(Some(node), send(node, channel, LiveMidiMessage::PitchBend(value))),
+            ),
+            MidiInputEvent::ChannelPressure { channel, value } => self.target(channel).map_or(
+                routed(None, false),
+                |(node, _)| routed(Some(node), send(node, channel, LiveMidiMessage::ChannelPressure(value))),
+            ),
+            MidiInputEvent::ControlChange { channel, controller, value } => self.target(channel).map_or(
+                routed(None, false),
+                |(node, _)| routed(Some(node), send(node, channel, LiveMidiMessage::ControlChange(controller, value))),
+            ),
             // Not timing-critical: the UI sends it as an engine command.
-            MidiInputEvent::ProgramChange { .. } => routed(target, false),
+            MidiInputEvent::ProgramChange { channel, .. } => {
+                routed(self.target(channel).map(|(node, _)| node), false)
+            }
         }
     }
 }
@@ -246,14 +309,20 @@ fn decode_midi_message(bytes: &[u8]) -> Option<MidiInputEvent> {
 }
 
 impl Studio {
-    fn midi_ports() -> Vec<String> {
+    fn midi_input_ports() -> Vec<String> {
         MidiInput::new("Rusty MIDI port listing").ok().map_or_else(Vec::new, |input| {
             input.ports().iter().filter_map(|port| input.port_name(port).ok()).collect()
         })
     }
 
-    /// Point the MIDI input thread at the running engine and the selected
-    /// MIDI track. Cheap; runs every UI frame and whenever the stream changes.
+    fn midi_output_ports() -> Vec<String> {
+        midir::MidiOutput::new("Rusty MIDI output listing").ok().map_or_else(Vec::new, |output| {
+            output.ports().iter().filter_map(|port| output.port_name(port).ok()).collect()
+        })
+    }
+
+    /// Rebuild every open port's per-channel destination table and the
+    /// recording target list. Cheap; runs each UI frame.
     fn sync_live_midi(&mut self) {
         let sender = self.driver.as_ref().map(AudioDriver::live_midi_sender);
         if let Ok(mut slot) = self.midi_live.sender.lock() {
@@ -266,15 +335,51 @@ impl Studio {
                 *slot = sender;
             }
         }
-        let target = self.midi_selected_node();
-        self.midi_live.target.store(target.unwrap_or(NO_MIDI_NODE), Ordering::Release);
         let loop_range = self.playback_loop_frames();
+        let selected_track_id = self.midi_selected_track_id();
+        let selected = selected_track_id.and_then(|id| Self::track_midi_node(id).ok());
+        // Default table: the selected MIDI track on every channel. Real ports
+        // use their own table below so a port/channel filter stays isolated.
+        let mut default_table = [(NO_MIDI_NODE, 0u64); 16];
+        if let Some(track_id) = selected_track_id
+            && let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id)
+            && track.kind == TrackKind::Midi
+            && let Ok(node) = Self::track_midi_node(track_id)
+        {
+            default_table = [(node, track_id); 16];
+        }
+        if let Ok(mut slot) = self.midi_live.targets.lock() {
+            *slot = default_table;
+        }
+        for (port, targets) in &self.midi_port_targets {
+            let setting = self.midi_port_setting(port);
+            let mut table = [(NO_MIDI_NODE, 0u64); 16];
+            if setting.track
+                && let Some(track_id) = selected_track_id
+                && let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id)
+                && track.kind == TrackKind::Midi
+                && let Ok(node) = Self::track_midi_node(track_id)
+            {
+                for channel in 0..16u8 {
+                    if track
+                        .midi_input
+                        .as_ref()
+                        .is_none_or(|input| input.accepts(port, channel))
+                    {
+                        table[usize::from(channel)] = (node, track_id);
+                    }
+                }
+            }
+            if let Ok(mut slot) = targets.lock() {
+                *slot = table;
+            }
+        }
         if let Ok(mut capture) = self.midi_live.capture.lock() {
             let nodes = self.project.tracks.iter()
                 .filter(|track| track.kind == TrackKind::Midi)
                 .filter_map(|track| {
                     let node = Self::track_midi_node(track.id).ok()?;
-                    (track.armed || Some(node) == target).then_some(node)
+                    (track.armed || Some(node) == selected).then_some(node)
                 });
             if !nodes.clone().eq(capture.targets.iter().copied()) {
                 capture.targets = nodes.collect();
@@ -292,9 +397,10 @@ impl Studio {
     }
 
     fn midi_reset_routing(&mut self) {
-        self.midi_live.reset.store(true, Ordering::Release);
+        self.midi_live.reset.fetch_add(1, Ordering::Release);
         self.midi_held.clear();
         self.keyboard_held.clear();
+        self.computer_keyboard_held.clear();
         self.keyboard_mouse_note = None;
         self.midi_sustain_node.fill(None);
         self.midi_pending_panics.clear();
@@ -323,67 +429,124 @@ impl Studio {
     }
 
     fn midi_release_held_notes(&mut self) {
-        self.midi_live.reset.store(true, Ordering::Release);
+        self.midi_live.reset.fetch_add(1, Ordering::Release);
         self.midi_pending_panics.extend(self.midi_held.drain().map(|(_, node)| node));
         self.midi_pending_panics.extend(self.midi_sustain_node.iter_mut().filter_map(Option::take));
+        self.computer_keyboard_held.clear();
+        // An external instrument must not hang either: panic every channel of
+        // every open MIDI output. The next live note reopens it on demand.
+        self.midi_close_outputs();
         self.midi_retry_panics();
     }
 
-    fn midi_disconnect(&mut self) {
+    fn midi_disconnect_port(&mut self, port: &str, missing: bool) {
+        self.midi_connections.remove(port);
+        self.midi_receivers.retain(|(name, _)| name != port);
+        self.midi_port_targets.remove(port);
         self.finish_midi_take();
         self.midi_release_held_notes();
-        self.midi_connection = None;
-        self.midi_receiver = None;
-        self.midi_overflow = Arc::default();
-        self.midi_name = None;
-        if !self.playing {
+        if !self.playing && self.midi_connections.is_empty() {
             self.park_driver();
         }
-        self.status = "MIDI input disconnected".into();
+        self.status = if missing {
+            format!("MIDI input disconnected: {port}")
+        } else {
+            format!("MIDI input off: {port}")
+        };
     }
 
-    fn midi_connect(&mut self, port_name: &str) {
-        self.midi_disconnect();
-        self.sync_live_midi();
-        let result = (|| -> Result<_, String> {
+    /// Open one port for the flags currently set. The router reads the
+    /// per-port target table, so later track/selection changes need no
+    /// reconnect.
+    fn midi_connect_port(&mut self, port_name: &str) {
+        if self.midi_connections.contains_key(port_name) {
+            return;
+        }
+        let setting = self.midi_port_setting(port_name);
+        if !(setting.track || setting.remote) {
+            return;
+        }
+        let targets = self.midi_port_targets.entry(port_name.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new([(NO_MIDI_NODE, 0); 16])))
+            .clone();
+        let track_enabled = Arc::new(AtomicBool::new(setting.track));
+        let (sender, receiver) = mpsc::sync_channel::<RoutedMidi>(2048);
+        let mut router = LiveMidiRouter::with_port(
+            self.midi_live.clone(),
+            Arc::from(port_name),
+            Arc::clone(&targets),
+            Arc::clone(&track_enabled),
+        );
+        let result = (|| -> Result<MidiInputConnection<()>, String> {
             let mut input = MidiInput::new("Rusty input")
                 .map_err(|e| format!("Initialize MIDI: {e}"))?;
             input.ignore(Ignore::None);
             let port = input.ports().into_iter()
                 .find(|port| input.port_name(port).ok().as_deref() == Some(port_name))
                 .ok_or_else(|| format!("MIDI port no longer available: {port_name}"))?;
-            let (sender, receiver) = mpsc::sync_channel::<RoutedMidi>(1024);
             let overflow = Arc::clone(&self.midi_overflow);
-            let mut router = LiveMidiRouter::new(self.midi_live.clone());
-            let connection = input.connect(&port, "Rusty live keyboard", move |_at, bytes, _| {
+            input.connect(&port, "Rusty live keyboard", move |_at, bytes, _| {
                 // Stamp first: this is when the key reached the computer.
                 let time_ns = live_clock_ns();
                 if let Some(message) = decode_midi_message(bytes)
                     && sender.try_send(router.route(message, time_ns)).is_err() {
                         overflow.store(true, Ordering::Release);
                     }
-            }, ()).map_err(|e| format!("Connect MIDI: {e}"))?;
-            Ok((connection, receiver))
+            }, ()).map_err(|e| format!("Connect MIDI: {e}"))
         })();
         match result {
-            Ok((connection, receiver)) => {
-                self.midi_connection = Some(connection);
-                self.midi_receiver = Some(receiver);
-                self.midi_name = Some(port_name.to_owned());
+            Ok(connection) => {
+                self.midi_connections.insert(port_name.to_owned(), connection);
+                self.midi_receivers.push((port_name.to_owned(), receiver));
+                self.midi_port_track_flags.insert(port_name.to_owned(), track_enabled);
                 self.status = format!("MIDI input connected: {port_name}");
                 self.error = None;
                 if !self.playing {
                     self.start_midi_monitor();
                 }
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.midi_port_targets.remove(port_name);
+                self.error = Some(error);
+            }
+        }
+    }
+
+    /// Open newly enabled or reconnected ports and close ports that vanished.
+    /// Hotplug: runs at most once a second from the UI poll.
+    fn midi_sync_connections(&mut self) {
+        let now = Instant::now();
+        if self.midi_last_scan.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
+            return;
+        }
+        self.midi_last_scan = Some(now);
+        let available = Self::midi_input_ports();
+        for port in &available {
+            let setting = self.midi_port_setting(port);
+            if (setting.track || setting.remote) && !self.midi_connections.contains_key(port) {
+                self.midi_connect_port(port);
+            }
+        }
+        let vanished: Vec<String> = self.midi_connections.keys()
+            .filter(|port| !available.contains(port))
+            .cloned()
+            .collect();
+        for port in vanished {
+            self.midi_disconnect_port(&port, true);
+        }
+        // Keep each port's Track flag in step with the toggles.
+        let ports: Vec<String> = self.midi_port_track_flags.keys().cloned().collect();
+        for port in ports {
+            if let Some(flag) = self.midi_port_track_flags.get(&port) {
+                flag.store(self.midi_port_setting(&port).track, Ordering::Release);
+            }
         }
     }
 
     /// When stopped, keep the audio callback running for keyboard notes, but
     /// do NOT play audio clips or advance the transport timeline.
     fn start_midi_monitor(&mut self) {
-        if self.midi_connection.is_none() || self.playing {
+        if self.midi_connections.is_empty() || self.playing {
             return;
         }
         self.park_driver();
@@ -394,32 +557,46 @@ impl Studio {
     /// to be selected when the keyboard was connected. NoteOff remembers its
     /// original node so changing selection cannot leave voices hanging.
     fn midi_selected_node(&self) -> Option<u32> {
+        self.midi_selected_track_id()
+            .and_then(|id| Self::track_midi_node(id).ok())
+    }
+
+    /// The MIDI track that live notes should reach: the take's track while
+    /// recording, otherwise the selected track.
+    fn midi_selected_track_id(&self) -> Option<u64> {
         let id = self.midi_take.as_ref().map(|take| take.track_id)
             .or(self.selected_track)?;
         self.project.tracks.iter().any(|track| track.id == id
-            && track.kind == TrackKind::Midi).then(|| Self::track_midi_node(id).ok()).flatten()
+            && track.kind == TrackKind::Midi).then_some(id)
+    }
+
+    fn midi_track_for_node(&self, node: Option<u32>) -> Option<u64> {
+        let node = node?;
+        self.project.tracks.iter().find(|track| {
+            track.kind == TrackKind::Midi
+                && Self::track_midi_node(track.id).ok() == Some(node)
+        }).map(|track| track.id)
     }
 
     fn poll_midi_events(&mut self) {
+        self.midi_sync_connections();
         self.sync_live_midi();
         self.midi_retry_panics();
         let mut events = Vec::new();
-        if let Some(receiver) = self.midi_receiver.as_ref() {
+        for (port, receiver) in &self.midi_receivers {
             for _ in 0..256 {
                 match receiver.try_recv() {
                     Ok(event) => events.push(event),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        self.error = Some("MIDI port disconnected: reconnect in Devices".into());
+                        self.error = Some(format!("MIDI port disconnected: {port}. Reconnect in Devices."));
                         break;
                     }
                 }
             }
         }
         if self.midi_overflow.swap(false, Ordering::AcqRel) {
-            if let Some(receiver) = self.midi_receiver.as_ref() {
-                // Drop the damaged input batch. The callback keeps filling
-                // at most one bounded buffer while this bounded drain runs.
+            for (_, receiver) in &self.midi_receivers {
                 for _ in 0..1024 {
                     if receiver.try_recv().is_err() {
                         break;
@@ -432,13 +609,112 @@ impl Studio {
             return;
         }
         for routed in events {
+            let port = routed.port.clone();
+            let event = routed.event;
+            self.midi_remote_event(&port, event);
             self.apply_routed_midi(routed);
         }
     }
 
+    /// The computer keyboard as a virtual MIDI port (K). The A-K row plays
+    /// the selected MIDI track, Z/X shift the octave and C/V set velocity.
+    /// Notes travel the same router, recording and hardware-throw path as a
+    /// hardware port.
+    fn computer_keyboard_input(&mut self, ctx: &egui::Context) {
+        let typing = ctx.wants_keyboard_input();
+        if !self.computer_keyboard {
+            if !typing && ctx.input(|input| input.focused && input.key_pressed(egui::Key::K))
+                && !ctx.input(|input| input.modifiers.any())
+            {
+                self.computer_keyboard = true;
+                self.status = "Computer keyboard MIDI on: A-K plays, Z/X octave, C/V velocity".into();
+            }
+            return;
+        }
+        if typing {
+            self.computer_keyboard_release_all();
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Z) && !input.modifiers.command) {
+            self.keyboard_octave = (self.keyboard_octave - 1).clamp(-2, 3);
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::X) && !input.modifiers.command) {
+            self.keyboard_octave = (self.keyboard_octave + 1).clamp(-2, 3);
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::C) && !input.modifiers.command) {
+            self.computer_velocity = self.computer_velocity.saturating_sub(10).max(1);
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::V) && !input.modifiers.command) {
+            self.computer_velocity = self.computer_velocity.saturating_add(10).min(127);
+        }
+        const WHITE: [(egui::Key, u8); 8] = [
+            (egui::Key::A, 0),
+            (egui::Key::S, 2),
+            (egui::Key::D, 4),
+            (egui::Key::F, 5),
+            (egui::Key::G, 7),
+            (egui::Key::H, 9),
+            (egui::Key::J, 11),
+            (egui::Key::K, 12),
+        ];
+        const BLACK: [(egui::Key, u8); 5] = [
+            (egui::Key::W, 1),
+            (egui::Key::E, 3),
+            (egui::Key::T, 6),
+            (egui::Key::Y, 8),
+            (egui::Key::U, 10),
+        ];
+        let base = 60 + i32::from(self.keyboard_octave) * 12;
+        for (key, semitone) in WHITE.into_iter().chain(BLACK) {
+            let note = (base + i32::from(semitone)).clamp(0, 127) as u8;
+            let pressed = ctx.input(|input| input.key_pressed(key));
+            let down = ctx.input(|input| input.key_down(key));
+            let held = self.computer_keyboard_held.get(&key).copied();
+            if pressed && held.is_none() && down {
+                let velocity = self.computer_velocity;
+                if let Some(node) = self.midi_selected_node() {
+                    self.computer_keyboard_note(node, note, velocity, true);
+                    self.computer_keyboard_held.insert(key, (note, velocity, node));
+                }
+            } else if !down && let Some((held_note, _, node)) = held {
+                self.computer_keyboard_note(node, held_note, 0, false);
+                self.computer_keyboard_held.remove(&key);
+            }
+        }
+    }
+
+    fn computer_keyboard_note(&mut self, node: u32, note: u8, velocity: u8, on: bool) {
+        let time_ns = live_clock_ns();
+        let event = if on {
+            MidiInputEvent::NoteOn { channel: 0, note, velocity }
+        } else {
+            MidiInputEvent::NoteOff { channel: 0, note }
+        };
+        let message = if on {
+            LiveMidiMessage::NoteOn(note, velocity)
+        } else {
+            LiveMidiMessage::NoteOff(note)
+        };
+        let delivered = self.midi_send(node, 0, message);
+        self.apply_routed_midi(RoutedMidi {
+            port: "Computer keyboard".into(),
+            event,
+            time_ns,
+            node: Some(node),
+            delivered,
+        });
+    }
+
+    fn computer_keyboard_release_all(&mut self) {
+        let held = std::mem::take(&mut self.computer_keyboard_held);
+        for (_, (note, _, node)) in held {
+            self.computer_keyboard_note(node, note, 0, false);
+        }
+    }
+
     /// Mirror what the input thread did with one message: held notes,
-    /// sustain, retries for undelivered messages, and the recording, at the
-    /// frame the message played.
+    /// sustain, retries for undelivered messages, hardware MIDI output and
+    /// the recording, at the frame the message played.
     fn apply_routed_midi(&mut self, routed: RoutedMidi) {
         let frame = if let Some(plan) = self.midi_take.as_ref().and_then(|take| take.timing) {
             self.driver.as_ref().and_then(|driver| {
@@ -455,6 +731,42 @@ impl Studio {
         {
             // The engine queue was full: make sure nothing hangs on that node.
             self.midi_pending_panics.insert(node);
+        }
+        // Hardware throw: a live message to a track with a MIDI out route is
+        // sent to the external instrument. Remember the output that received a
+        // note so its release follows the same route even if the track
+        // selection or route changes before the key comes up.
+        match routed.event {
+            MidiInputEvent::NoteOn { channel, note, .. } => {
+                if let Some(track_id) = self.midi_track_for_node(routed.node)
+                    && let Some(route) = self.midi_track_out(track_id)
+                    && self.midi_send_hardware(&route, routed.event)
+                {
+                    self.midi_external_held.insert(
+                        (Arc::clone(&routed.port), channel, note),
+                        (route.port, route.channel.min(15)),
+                    );
+                }
+            }
+            MidiInputEvent::NoteOff { channel, note, .. } => {
+                if let Some((port, output_channel)) =
+                    self.midi_external_held.remove(&(Arc::clone(&routed.port), channel, note))
+                {
+                    self.midi_send_to(&port, output_channel, routed.event);
+                }
+            }
+            MidiInputEvent::AllNotesOff { .. } => {
+                // A controller panic must silence external instruments too.
+                self.midi_close_outputs();
+            }
+            _ if !matches!(routed.event, MidiInputEvent::ProgramChange { .. }) => {
+                if let Some(track_id) = self.midi_track_for_node(routed.node)
+                    && let Some(route) = self.midi_track_out(track_id)
+                {
+                    self.midi_send_hardware(&route, routed.event);
+                }
+            }
+            _ => {}
         }
         match routed.event {
             MidiInputEvent::NoteOn { channel, note, velocity } => {
@@ -519,48 +831,239 @@ impl Studio {
         }
     }
 
+    /// Per-port Track/Remote rows for Settings > DEVICES. Sync is stored for
+    /// the clock slice and appears there when clock input ships.
     fn midi_device_editor(&mut self, ui: &mut egui::Ui, in_settings: bool) {
         ui.separator();
-        ui.heading("Hardware MIDI keyboard");
-        ui.weak("Select a MIDI track: play notes while stopped, or press REC to capture an editable MIDI clip.");
-        let ports = Self::midi_ports();
-        let mut connect_to = None;
-        let (port, all_notes_off) = ui.horizontal_wrapped(|ui| {
-            let port = egui::ComboBox::from_id_salt("rustie_midi_input_port")
-                .selected_text(self.midi_name.as_deref().unwrap_or("Disconnected"))
+        ui.heading("Hardware MIDI");
+        ui.weak("Enable Track for notes to the selected track and Remote for MIDI learn. Ports reconnect when plugged back in.");
+        let ports = Self::midi_input_ports();
+        let mut change: Option<(String, bool, bool, bool)> = None;
+        for name in &ports {
+            let setting = self.midi_port_setting(name);
+            let connected = self.midi_connections.contains_key(name);
+            ui.horizontal(|ui| {
+                let label = if connected { format!("● {name}") } else { format!("○ {name}") };
+                ui.add_sized(Vec2::new(260.0, 18.0), egui::Label::new(egui::RichText::new(label).font(eg_mono(10.0))))
+                    .help("MIDI PORT", "Stable ALSA port name. Settings follow the name across reconnects.");
+                let mut track = setting.track;
+                let mut remote = setting.remote;
+                let sync = setting.sync;
+                if ui.checkbox(&mut track, "TRACK").help("TRACK", "Play this port's notes on the selected MIDI track, honouring its port and channel filter.").changed()
+                    || ui.checkbox(&mut remote, "REMOTE").help("REMOTE", "Send this port to MIDI learn and the saved mappings.").changed()
+                {
+                    change = Some((name.clone(), track, remote, sync));
+                }
+            });
+        }
+        if let Some((name, track, remote, sync)) = change {
+            self.midi_set_port_flag(&name, track, remote, sync);
+        }
+        if ports.is_empty() {
+            ui.weak("No ALSA MIDI input ports found. Plug a controller in and it appears within a second.");
+        }
+        if let Some(name) = self.midi_port_targets.keys().next() {
+            let held = if self.midi_held.is_empty() {
+                "no notes held".to_owned()
+            } else {
+                format!("{} notes held", self.midi_held.len())
+            };
+            ui.small(format!("{} listening · {held}", name));
+        }
+        if in_settings && ui.button("All notes off").help("ALL NOTES OFF", "Release every held MIDI note.").clicked() {
+            self.midi_release_held_notes();
+        }
+        ui.separator();
+        self.midi_track_input_editor(ui);
+        ui.separator();
+        self.midi_out_editor(ui);
+    }
+
+    /// Per-track MIDI input selector: All / a port / a channel.
+    fn midi_track_input_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(track_id) = self.selected_track.filter(|id| {
+            self.project.tracks.iter().any(|track| track.id == *id && track.kind == TrackKind::Midi)
+        }) else {
+            ui.weak("Select a MIDI track to set its input port and channel.");
+            return;
+        };
+        ui.heading("Track MIDI input");
+        let ports = Self::midi_input_ports();
+        let current = self.project.tracks.iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.midi_input.clone())
+            .unwrap_or_default();
+        let mut next = current.clone();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("rustie_track_midi_port")
+                .selected_text(current.port.as_deref().unwrap_or("All ports"))
                 .width(240.0)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(self.midi_name.is_none(), "Disconnected").clicked() {
-                        connect_to = Some(None);
+                    if ui.selectable_label(current.port.is_none(), "All ports").clicked() {
+                        next.port = None;
                     }
                     for name in &ports {
-                        if ui.selectable_label(self.midi_name.as_ref() == Some(name), name)
-                            .clicked() {
-                            connect_to = Some(Some(name.clone()));
+                        if ui.selectable_label(current.port.as_deref() == Some(name), name).clicked() {
+                            next.port = Some(name.clone());
                         }
                     }
-                }).response.help("MIDI INPUT", "Choose the MIDI keyboard input.");
-            let all_notes_off = ui.button("All notes off").help("ALL NOTES OFF", "Release every held MIDI note.");
-            if all_notes_off.clicked() {
-                self.midi_release_held_notes();
+                });
+            let channel_text = current.channel
+                .map_or_else(|| "All channels".to_owned(), |channel| format!("Channel {}", channel + 1));
+            egui::ComboBox::from_id_salt("rustie_track_midi_channel")
+                .selected_text(channel_text)
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(current.channel.is_none(), "All channels").clicked() {
+                        next.channel = None;
+                    }
+                    for channel in 0..16u8 {
+                        let label = format!("Channel {}", channel + 1);
+                        if ui.selectable_label(current.channel == Some(channel), label).clicked() {
+                            next.channel = Some(channel);
+                        }
+                    }
+                });
+        });
+        if next != current
+            && let Some(track) = self.project.track_mut(track_id)
+        {
+            track.midi_input = (next.port.is_some() || next.channel.is_some()).then_some(next);
+            self.dirty = true;
+        }
+    }
+
+    /// MIDI out and external instrument return for the selected MIDI track.
+    fn midi_out_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(track_id) = self.selected_track.filter(|id| {
+            self.project.tracks.iter().any(|track| track.id == *id && track.kind == TrackKind::Midi)
+        }) else {
+            return;
+        };
+        ui.heading("MIDI out · external instrument");
+        let outputs = Self::midi_output_ports();
+        let current = self.project.tracks.iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.midi_out.clone());
+        let mut next = current.clone().unwrap_or(MidiOutRoute {
+            port: String::new(),
+            channel: 0,
+            return_input: None,
+            return_offset_ms: 0.0,
+        });
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("rustie_midi_out_port")
+                .selected_text(if next.port.is_empty() { "No MIDI out" } else { &next.port })
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(next.port.is_empty(), "No MIDI out").clicked() {
+                        next.port.clear();
+                        changed = true;
+                    }
+                    for name in &outputs {
+                        if ui.selectable_label(next.port == *name, name).clicked() {
+                            next.port = name.clone();
+                            changed = true;
+                        }
+                    }
+                });
+            let mut channel = u32::from(next.channel) + 1;
+            if ui.add(egui::DragValue::new(&mut channel).range(1..=16).speed(0.1)
+                .custom_formatter(|value, _| format!("CH {value:.0}"))).changed()
+            {
+                next.channel = (channel.clamp(1, 16) - 1) as u8;
+                changed = true;
             }
-            (port.rect, all_notes_off.rect)
-        }).inner;
-        if in_settings {
-            self.settings_anchor(ui, "MIDI input", port);
-            self.settings_anchor(ui, "All notes off", all_notes_off);
-        }
-        if let Some(target) = connect_to {
-            match target {
-                Some(name) => self.midi_connect(&name),
-                None => self.midi_disconnect(),
+        });
+        if !next.port.is_empty() {
+            let sources = self.input_devices_snapshot();
+            let return_name = next.return_input.clone().unwrap_or_else(|| "No return input".to_owned());
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("rustie_external_return")
+                    .selected_text(&return_name)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(next.return_input.is_none(), "No return input").clicked() {
+                            next.return_input = None;
+                            changed = true;
+                        }
+                        if let Some(Ok(sources)) = sources.as_ref() {
+                            for source in sources {
+                                let id = source.saved_id().into_owned();
+                                if ui.selectable_label(next.return_input.as_deref() == Some(id.as_str()), &source.label).clicked() {
+                                    next.return_input = Some(id);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    });
+                let mut offset = next.return_offset_ms;
+                if ui.add(egui::DragValue::new(&mut offset).range(0.0..=500.0).speed(0.5).suffix(" ms")
+                    .custom_formatter(|value, _| format!("{value:.1} ms"))).changed()
+                {
+                    next.return_offset_ms = offset.clamp(0.0, 500.0);
+                    changed = true;
+                }
+            });
+            ui.small("Latency trims the external synth's audio return when it is recorded.");
+            if ui.button("Create external return track").help("RETURN", "Add the audio track that records the external instrument and applies this latency.").clicked() {
+                self.create_external_return_track(track_id, &next);
             }
         }
-        if ports.is_empty() { ui.weak("No ALSA MIDI input ports found"); }
-        if self.midi_connection.is_some() {
-            ui.small(format!("Connected • {} notes held • notes play one audio buffer after each key press",
-                self.midi_held.len()));
+        if changed {
+            let previous = current.clone().filter(|route| !route.port.is_empty());
+            if let Some(track) = self.project.track_mut(track_id) {
+                track.midi_out = (!next.port.is_empty()).then_some(next);
+                self.dirty = true;
+            }
+            if let Some(previous) = previous
+                && self.project.tracks.iter()
+                    .find(|track| track.id == track_id)
+                    .and_then(|track| track.midi_out.as_ref())
+                    .is_none_or(|route| {
+                        route.port != previous.port || route.channel != previous.channel
+                    })
+            {
+                self.midi_panic_output(&previous.port);
+            }
         }
+    }
+
+    /// Add or update the audio return track for an external instrument. It
+    /// records the chosen input and carries the latency offset as a manual
+    /// input calibration, so the existing recording path aligns the take.
+    fn create_external_return_track(&mut self, midi_track_id: u64, route: &MidiOutRoute) {
+        let Some(source) = route.return_input.clone() else {
+            self.error = Some("Choose the external instrument's return input first".into());
+            return;
+        };
+        let name = self.project.tracks.iter()
+            .find(|track| track.id == midi_track_id)
+            .map_or("External".to_owned(), |track| track.name.clone());
+        let return_name = format!("{name} return");
+        let existing = self.project.tracks.iter()
+            .find(|track| track.kind == TrackKind::Audio && track.name == return_name)
+            .map(|track| track.id);
+        let id = existing.unwrap_or_else(|| self.add_audio_track_named(&return_name));
+        if let Some(track) = self.project.track_mut(id) {
+            track.record_input = Some(source.clone());
+            track.record_input_id = Some(source.clone());
+            self.dirty = true;
+        }
+        self.apply_manual_input_offset(&source, route.return_offset_ms, id);
+        self.selected_track = Some(id);
+        self.status = format!("{return_name} records the external instrument with {:.1} ms offset", route.return_offset_ms);
+    }
+
+    fn add_audio_track_named(&mut self, name: &str) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.project
+            .tracks
+            .push(Track::new(id, name, TrackKind::Audio));
+        self.dirty = true;
+        id
     }
 }
 
@@ -616,34 +1119,91 @@ mod live_midi_router_tests {
         controller.live_midi_sender()
     }
 
+    fn table(entries: &[(u8, u32, u64)]) -> PortTargets {
+        let mut table = [(NO_MIDI_NODE, 0u64); 16];
+        for &(channel, node, track) in entries {
+            table[usize::from(channel)] = (node, track);
+        }
+        Arc::new(Mutex::new(table))
+    }
+
     #[test]
     fn notes_follow_the_selected_track_and_release_where_they_started() {
         let shared = LiveMidiShared::default();
-        let mut router = LiveMidiRouter::new(shared.clone());
+        let targets = table(&[]);
+        let enabled = Arc::new(AtomicBool::new(true));
+        let mut router = LiveMidiRouter::with_port(shared.clone(), "Keys".into(), Arc::clone(&targets), Arc::clone(&enabled));
         let on = MidiInputEvent::NoteOn { channel: 0, note: 60, velocity: 100 };
         let off = MidiInputEvent::NoteOff { channel: 0, note: 60 };
-        // No MIDI track selected: nothing is routed.
+        // No track selected: nothing is routed.
         assert_eq!(router.route(on, 1).node, None);
         // A track but no engine: routed, not delivered, not held.
-        shared.target.store(2, Ordering::Release);
+        targets.lock().unwrap()[0] = (2, 2);
         let routed = router.route(on, 2);
         assert_eq!((routed.node, routed.delivered), (Some(2), false));
         assert_eq!(router.route(off, 3).node, None);
         *shared.sender.lock().unwrap() = Some(engine_sender());
         let routed = router.route(on, 4);
-        assert_eq!((routed.node, routed.delivered, routed.time_ns), (Some(2), true, 4));
+        assert_eq!((routed.port.as_ref(), routed.node, routed.delivered, routed.time_ns), ("Keys", Some(2), true, 4));
         // Selecting another track keeps the held note's release on node 2.
-        shared.target.store(3, Ordering::Release);
+        targets.lock().unwrap()[0] = (3, 3);
         let routed = router.route(off, 5);
         assert_eq!((routed.node, routed.delivered), (Some(2), true));
         let sustain = MidiInputEvent::Sustain { channel: 0, value: 127 };
         assert_eq!(router.route(sustain, 6).node, Some(3));
-        shared.target.store(2, Ordering::Release);
+        targets.lock().unwrap()[0] = (2, 2);
         let release = MidiInputEvent::Sustain { channel: 0, value: 0 };
         assert_eq!(router.route(release, 7).node, Some(3), "sustain-off follows sustain-on");
         // A UI reset forgets held notes.
         router.route(on, 8);
-        shared.reset.store(true, Ordering::Release);
+        shared.reset.fetch_add(1, Ordering::Release);
         assert_eq!(router.route(off, 9).node, None);
+        // Disabling Track stops notes while Remote keeps its copy.
+        enabled.store(false, Ordering::Release);
+        assert_eq!(router.route(on, 10).node, None);
+    }
+
+    #[test]
+    fn channels_and_ports_isolate_their_routes() {
+        let shared = LiveMidiShared::default();
+        let targets = table(&[(0, 2, 2), (3, 3, 3)]);
+        let enabled = Arc::new(AtomicBool::new(true));
+        *shared.sender.lock().unwrap() = Some(engine_sender());
+        let mut router = LiveMidiRouter::with_port(shared, "Keys".into(), targets, enabled);
+        let on = |channel| MidiInputEvent::NoteOn { channel, note: 64, velocity: 90 };
+        // Channel 0 goes to node 2, channel 3 to node 3; other channels do not.
+        assert_eq!(router.route(on(0), 1).node, Some(2));
+        assert_eq!(router.route(on(3), 2).node, Some(3));
+        assert_eq!(router.route(on(2), 3).node, None);
+        assert_eq!(router.route(MidiInputEvent::NoteOff { channel: 0, note: 64 }, 4).node, Some(2));
+        assert_eq!(router.route(MidiInputEvent::NoteOff { channel: 3, note: 64 }, 5).node, Some(3));
+        // The port label travels with every message for mapping isolation.
+        assert_eq!(router.route(on(0), 6).port.as_ref(), "Keys");
+    }
+
+    #[test]
+    fn a_reset_generation_clears_every_open_port() {
+        let shared = LiveMidiShared::default();
+        *shared.sender.lock().unwrap() = Some(engine_sender());
+        let enabled = Arc::new(AtomicBool::new(true));
+        let mut first = LiveMidiRouter::with_port(
+            shared.clone(),
+            "First".into(),
+            table(&[(0, 2, 2)]),
+            Arc::clone(&enabled),
+        );
+        let mut second = LiveMidiRouter::with_port(
+            shared.clone(),
+            "Second".into(),
+            table(&[(0, 3, 3)]),
+            enabled,
+        );
+        let on = MidiInputEvent::NoteOn { channel: 0, note: 60, velocity: 100 };
+        let off = MidiInputEvent::NoteOff { channel: 0, note: 60 };
+        assert!(first.route(on, 1).delivered);
+        assert!(second.route(on, 2).delivered);
+        shared.reset.fetch_add(1, Ordering::Release);
+        assert_eq!(first.route(off, 3).node, None);
+        assert_eq!(second.route(off, 4).node, None);
     }
 }
