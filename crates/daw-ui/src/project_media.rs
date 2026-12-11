@@ -172,6 +172,11 @@ pub(crate) fn referenced_paths(project: &Project) -> Vec<PathBuf> {
                 paths.push(audio.source.clone());
             }
         }
+        for lane in &track.take_lanes {
+            if let ClipKind::Audio(audio) = &lane.take.kind {
+                paths.push(audio.source.clone());
+            }
+        }
         if let Some(frozen) = &track.frozen {
             paths.push(frozen.path.clone());
         }
@@ -261,6 +266,11 @@ fn visit_project_paths(
             .chain(track.session_slots.values_mut())
         {
             if let ClipKind::Audio(audio) = &mut clip.kind {
+                visit(&mut audio.source)?;
+            }
+        }
+        for lane in &mut track.take_lanes {
+            if let ClipKind::Audio(audio) = &mut lane.take.kind {
                 visit(&mut audio.source)?;
             }
         }
@@ -1179,6 +1189,46 @@ mod tests {
     }
 
     #[test]
+    fn take_lane_sources_are_collected_and_rewritten_like_clips() {
+        let temp = TempDir::new();
+        let project_dir = temp.0.join("Song");
+        fs::create_dir(&project_dir).unwrap();
+        let project_file = project_dir.join("Song.rusty");
+        let take_path = temp.0.join("take.wav");
+        fs::write(&take_path, b"loop take").unwrap();
+        let mut project = Project::new("Takes", daw_core::Tempo::default());
+        let mut track = daw_core::Track::new(1, "Guitar", daw_core::TrackKind::Audio);
+        track.take_lanes.push(daw_core::TakeLane {
+            id: 10,
+            take: daw_core::Clip {
+                id: 11,
+                start: daw_core::MusicalTime::ZERO,
+                duration: daw_core::MusicalTime::from_ticks(daw_core::PPQ),
+                kind: ClipKind::Audio(daw_core::AudioClip::new(take_path.clone())),
+                scale_override: None,
+                take_id: None,
+                groove: None,
+                color: None,
+            },
+            partial: false,
+        });
+        project.tracks.push(track);
+        assert_eq!(referenced_paths(&project), vec![take_path.clone()]);
+
+        let mut rewrites = HashMap::new();
+        rewrites.insert(take_path, PathBuf::from("media/take.wav"));
+        rewrite_project_references(&mut project, &project_file, &rewrites).unwrap();
+        let ClipKind::Audio(audio) = &project.tracks[0].take_lanes[0].take.kind else {
+            unreachable!()
+        };
+        assert_eq!(audio.source, PathBuf::from("media/take.wav"));
+        assert_eq!(
+            referenced_paths(&project),
+            vec![PathBuf::from("media/take.wav")]
+        );
+    }
+
+    #[test]
     fn collect_preserves_source_and_deduplicates_verified_bytes() {
         let temp = TempDir::new();
         let project = temp.0.join("Song");
@@ -1297,6 +1347,7 @@ mod tests {
             duration: daw_core::time::MusicalTime::from_ticks(daw_core::time::PPQ),
             kind: ClipKind::Audio(daw_core::model::AudioClip::new(files[0].0.clone())),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
