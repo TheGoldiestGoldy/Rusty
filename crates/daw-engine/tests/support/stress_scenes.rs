@@ -214,6 +214,8 @@ fn source(track: u32, assets: &Assets) -> (NodeSpec, bool) {
                 fade_in_frames: 64,
                 fade_out_frames: 64,
                 play: daw_engine::ClipPlayback::NORMAL,
+                crossfade_frames: 0,
+                crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
             };
             (NodeSpec::audio(id, Source::clip_lane(vec![clip])), false)
         }
@@ -494,6 +496,7 @@ pub fn session_graph(tracks: u32, assets: &Assets) -> AudioGraph {
                 kind: ClipKind::Midi(MidiClip::new(if midi { notes } else { Vec::new() })),
                 scale_override: None,
                 groove: None,
+                color: None,
             };
             let voice = SessionVoice::new(&clip);
             voices.push(if midi {

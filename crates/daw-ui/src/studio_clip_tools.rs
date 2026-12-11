@@ -449,6 +449,7 @@ impl Studio {
             kind: ClipKind::Midi(midi),
             scale_override: None,
             groove: None,
+            color: None,
         };
         let session = self.view == View::Session;
         if session {
@@ -610,6 +611,7 @@ mod clip_tool_tests {
             kind: ClipKind::Audio(AudioClip { source_offset_frames: 200, ..audio(true, 0.0) }),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
         // Split at tick 10: left plays the last 250 source frames, reversed.
@@ -638,6 +640,7 @@ mod clip_tool_tests {
             kind: ClipKind::Audio(audio(false, 12.0)),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
         let plan = plan_split(250, 10, 0, 40, frame_at).unwrap();

@@ -77,6 +77,7 @@ impl Studio {
                 kind: ClipKind::Midi(MidiClip::default()),
                 scale_override: self.project.global_scale,
                 groove: None,
+                color: None,
             },
         );
     }
@@ -126,9 +127,12 @@ impl Studio {
                 gain: 1.0,
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                crossfade_in_ms: None,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
             groove: None,
+            color: None,
         };
         if let Some(scene) = scene {
             self.insert_session_clip(track_id, scene, clip);
@@ -584,7 +588,12 @@ impl Studio {
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind: track.kind,
                                     parent: track.group_id, can_split: false,
                                     can_paste_channel: can_paste,
-                                    audio_reversed: audio_reversed(&clip.kind) }, &groups,
+                                    audio_reversed: audio_reversed(&clip.kind),
+                                    color: clip.color,
+                                    crossfade_curve: match &clip.kind {
+                                        ClipKind::Audio(audio) => Some(audio.crossfade_curve),
+                                        ClipKind::Midi(_) => None,
+                                    } }, &groups,
                                 &mut track_action, &mut clip_action));
                             if ui.put(Rect::from_min_size(Pos2::new(slot.right() - 39.0,
                                 slot.top() + 18.0), Vec2::new(32.0, 30.0)),

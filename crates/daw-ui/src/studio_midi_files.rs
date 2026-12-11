@@ -111,6 +111,7 @@ impl Studio {
                 kind: ClipKind::Midi(file_track.clip.clone()),
                 scale_override: None,
                 groove: None,
+                color: None,
             };
             let track_id = match target.filter(|_| n == 0) {
                 Some(id) => id,

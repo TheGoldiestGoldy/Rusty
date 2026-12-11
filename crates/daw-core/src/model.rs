@@ -51,7 +51,70 @@ pub struct Project {
     /// transparent unity-gain master with no inserts.
     #[serde(default)]
     pub master: MasterChannel,
+    /// Arrangement locators. Old projects have none. Kept in musical ticks so
+    /// they follow tempo changes; the UI sorts them when drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
     pub tracks: Vec<Track>,
+}
+
+/// A named Arrangement locator. The stable `id` survives renames and moves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: u64,
+    /// Musical position, so a marker stays with the bar it was placed on.
+    pub at: MusicalTime,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: TimelineColor,
+}
+
+/// The Midnight Ember timeline palette shared by markers and clip overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimelineColor {
+    #[default]
+    Ember,
+    Amber,
+    Sky,
+    Mint,
+    Rose,
+}
+
+impl TimelineColor {
+    pub const ALL: [Self; 5] = [Self::Ember, Self::Amber, Self::Sky, Self::Mint, Self::Rose];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ember => "Ember",
+            Self::Amber => "Amber",
+            Self::Sky => "Sky",
+            Self::Mint => "Mint",
+            Self::Rose => "Rose",
+        }
+    }
+
+    /// Next colour in the palette (used when adding markers without a picker).
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Ember => Self::Amber,
+            Self::Amber => Self::Sky,
+            Self::Sky => Self::Mint,
+            Self::Mint => Self::Rose,
+            Self::Rose => Self::Ember,
+        }
+    }
+}
+
+/// Crossfade gain law between two overlapping audio clips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrossfadeCurve {
+    /// Sine/cosine pair. Sums to unity for uncorrelated material; correlated
+    /// material sums to a documented boost of up to +3 dB at the midpoint.
+    #[default]
+    EqualPower,
+    /// Straight complementary ramps.
+    Linear,
 }
 
 fn is_zero_u8(value: &u8) -> bool {
@@ -129,6 +192,7 @@ impl Project {
             arrangement_loop: None,
             groove: crate::groove::GrooveSettings::default(),
             master: MasterChannel::default(),
+            markers: Vec::new(),
             tracks: Vec::new(),
         }
     }
@@ -558,6 +622,66 @@ impl Project {
             track.volume
         } else {
             0.0
+        }
+    }
+
+    /// Previous marker strictly before `tick`, for the `,` navigation key.
+    pub fn previous_marker_tick(&self, tick: i64) -> Option<i64> {
+        self.markers
+            .iter()
+            .map(|marker| marker.at.ticks())
+            .filter(|at| *at < tick)
+            .max()
+    }
+
+    /// Next marker strictly after `tick`, for the `.` navigation key.
+    pub fn next_marker_tick(&self, tick: i64) -> Option<i64> {
+        self.markers
+            .iter()
+            .map(|marker| marker.at.ticks())
+            .filter(|at| *at > tick)
+            .min()
+    }
+
+    /// The marker pair surrounding `tick`, used by "Loop between markers".
+    /// A rejected pair leaves the transport's loop untouched.
+    pub fn marker_loop_around(&self, tick: i64) -> Option<(i64, i64)> {
+        let mut before: Option<i64> = None;
+        let mut after: Option<i64> = None;
+        for marker in &self.markers {
+            let at = marker.at.ticks();
+            if at <= tick {
+                before = Some(before.map_or(at, |current: i64| current.max(at)));
+            } else {
+                after = Some(after.map_or(at, |current: i64| current.min(at)));
+            }
+        }
+        match (before, after) {
+            (Some(start), Some(end)) if end > start => Some((start, end)),
+            _ => None,
+        }
+    }
+
+    /// Delete markers in `[start, end)` and shift later markers left by the
+    /// deleted span, matching the insert/delete-time transaction.
+    pub fn shift_markers_for_insert(&mut self, at: i64, length: i64) {
+        for marker in &mut self.markers {
+            if marker.at.ticks() >= at {
+                marker.at = MusicalTime::from_ticks(marker.at.ticks().saturating_add(length));
+            }
+        }
+    }
+
+    pub fn shift_markers_for_delete(&mut self, start: i64, end: i64) {
+        let length = end.saturating_sub(start);
+        self.markers.retain(|marker| {
+            let at = marker.at.ticks();
+            at < start || at >= end
+        });
+        for marker in &mut self.markers {
+            if marker.at.ticks() >= end {
+                marker.at = MusicalTime::from_ticks(marker.at.ticks().saturating_sub(length));
+            }
         }
     }
 }
@@ -1611,6 +1735,9 @@ pub struct Clip {
     /// Per-clip groove; when present it wins over the project swing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groove: Option<crate::groove::ClipGroove>,
+    /// Per-clip colour override. `None` follows the track colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TimelineColor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1650,6 +1777,18 @@ pub struct AudioClip {
     /// Varispeed fine tune in cents, -50..=50.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub fine_cents: f32,
+    /// Crossfade against the previous overlapping clip on the same track.
+    /// `None` (old projects) keeps the plain overlap sum, `Some(0)` fades the
+    /// whole overlap and `Some(ms)` uses a shorter fade ending at the
+    /// overlap's end. The editor enables it when a user creates an overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossfade_in_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_equal_power")]
+    pub crossfade_curve: CrossfadeCurve,
+}
+
+fn is_equal_power(curve: &CrossfadeCurve) -> bool {
+    *curve == CrossfadeCurve::EqualPower
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1677,6 +1816,8 @@ impl AudioClip {
             reversed: false,
             pitch_semitones: 0.0,
             fine_cents: 0.0,
+            crossfade_in_ms: None,
+            crossfade_curve: CrossfadeCurve::EqualPower,
         }
     }
 
@@ -1781,7 +1922,12 @@ mod tests {
         assert_eq!(audio.gain, 1.0);
         assert_eq!(audio.fade_in_ms, 0);
         assert_eq!(audio.fade_out_ms, 0);
+        assert_eq!(
+            audio.crossfade_in_ms, None,
+            "legacy overlaps keep the plain sum"
+        );
         let serialized = serde_json::to_string(&audio).unwrap();
+        assert!(!serialized.contains("crossfade"));
         let restored: AudioClip = serde_json::from_str(&serialized).unwrap();
         assert_eq!(restored, audio);
     }
@@ -2223,6 +2369,7 @@ mod controller_persistence_tests {
             kind: ClipKind::Midi(midi),
             scale_override: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
         let text = serde_json::to_string(&project).unwrap();
@@ -2462,5 +2609,68 @@ mod live_clap_persistence_tests {
         assert!((at(0.0, 50.0) - 2.0_f64.powf(0.5 / 12.0)).abs() < 1e-12);
         assert!((at(100.0, 0.0) - 4.0).abs() < 1e-12, "clamped to +24");
         assert_eq!(at(f32::NAN, f32::INFINITY), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    fn marker(id: u64, tick: i64, name: &str) -> Marker {
+        Marker {
+            id,
+            at: MusicalTime::from_ticks(tick),
+            name: name.into(),
+            color: TimelineColor::Ember,
+        }
+    }
+
+    #[test]
+    fn markers_navigate_strictly_previous_and_next_and_loop_between() {
+        let mut project = Project::new("Markers", Tempo::default());
+        project.markers = vec![marker(2, 4 * 960, "Chorus"), marker(1, 960, "Verse")];
+        assert_eq!(project.previous_marker_tick(4 * 960), Some(960));
+        assert_eq!(project.previous_marker_tick(960), None, "strictly before");
+        assert_eq!(project.next_marker_tick(0), Some(960));
+        assert_eq!(project.next_marker_tick(960), Some(4 * 960));
+        assert_eq!(project.next_marker_tick(4 * 960), None);
+        assert_eq!(project.marker_loop_around(2 * 960), Some((960, 4 * 960)));
+        assert_eq!(project.marker_loop_around(0), None);
+        assert_eq!(project.marker_loop_around(9 * 960), None);
+    }
+
+    #[test]
+    fn marker_loop_shifts_and_deletes_with_time_edits() {
+        let mut project = Project::new("Marker shift", Tempo::default());
+        project.markers = vec![marker(1, 960, "A"), marker(2, 1920, "B")];
+        project.shift_markers_for_insert(2 * 960, 4 * 960);
+        assert_eq!(project.markers[0].at.ticks(), 960);
+        assert_eq!(project.markers[1].at.ticks(), 6 * 960);
+        project.markers.push(marker(3, 5 * 960, "Inside"));
+        project.shift_markers_for_delete(3 * 960, 6 * 960);
+        assert_eq!(
+            project.markers.len(),
+            2,
+            "the marker inside the cut is removed"
+        );
+        assert_eq!(project.markers[0].at.ticks(), 960);
+        assert_eq!(project.markers[1].at.ticks(), 3 * 960);
+    }
+
+    #[test]
+    fn old_projects_without_markers_or_colour_load_and_round_trip_unchanged() {
+        let mut project = Project::new("Old", Tempo::default());
+        project
+            .tracks
+            .push(Track::new(1, "Audio", TrackKind::Audio));
+        let mut text = serde_json::to_value(&project).unwrap();
+        text.as_object_mut().unwrap().remove("markers");
+        let loaded: Project = serde_json::from_value(text.clone()).unwrap();
+        assert!(loaded.markers.is_empty());
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            text,
+            "missing optional fields stay absent on save"
+        );
     }
 }

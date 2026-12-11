@@ -4,6 +4,9 @@
 
 const TRACK_HEADER_W: f32 = 226.0;
 const TIMELINE_TOP: f32 = 38.0;
+const MARKER_STRIP_H: f32 = 15.0;
+/// One drawn overlap fade: (clip id, x0, x1, handle x, top, bottom, ticks, ms).
+type CrossfadeDraw = (u64, f32, f32, f32, f32, f32, i64, Option<u32>);
 const TEMPO_LANE_HEIGHT: f32 = 70.0;
 const TRACK_ROW_H: f32 = 78.0;
 const AUDIO_TRACK_ROW_H: f32 = 98.0;
@@ -1184,6 +1187,19 @@ impl Studio {
             ui.add(egui::Slider::new(&mut self.zoom, ARRANGE_ZOOM.0..=ARRANGE_ZOOM.1)
                 .logarithmic(true).show_value(false).trailing_fill(true))
                 .help("ZOOM", "Timeline zoom. Ctrl+scroll also zooms; Ctrl+0 resets.");
+            ui.add_space(8.0);
+            if eg_key(ui, "arrangement-fit", Vec2::new(40.0, 18.0), "FIT", false,
+                EgKeyStyle::Toggle)
+                .help("ZOOM TO FIT (Z)", "Show the whole song. Shift+Z zooms to the selected clips.")
+                .clicked() {
+                self.zoom_to_fit_arrangement();
+            }
+            if eg_key(ui, "arrangement-follow", Vec2::new(62.0, 18.0), "FOLLOW",
+                self.follow_playhead, EgKeyStyle::Toggle)
+                .help("FOLLOW PLAYHEAD", "Scroll the timeline to keep the playhead visible.")
+                .clicked() {
+                self.follow_playhead = !self.follow_playhead;
+            }
         });
         ui.add_space(4.0);
         let recording = self.recorder.is_some() || self.midi_take.is_some();
@@ -1223,7 +1239,9 @@ impl Studio {
             .map(|&(index, _)| arrangement_row_total_height(&self.project.tracks[index]))
             .sum::<f32>();
         let show_tempo = ui.ctx().data(|data| data.get_temp::<bool>(egui::Id::new("show_arrangement_tempo"))).unwrap_or(false);
-        let timeline_height = TIMELINE_TOP + if show_tempo { TEMPO_LANE_HEIGHT } else { 0.0 };
+        let timeline_height = TIMELINE_TOP
+            + MARKER_STRIP_H
+            + if show_tempo { TEMPO_LANE_HEIGHT } else { 0.0 };
         let mut tempo_edit = None;
         let master_lane_height = self.project.master.automation.len() as f32 * AUTOMATION_LANE_H;
         let height = (timeline_height + track_height.max(TRACK_ROW_H) + master_lane_height + TRACK_ROW_H)
@@ -1279,7 +1297,7 @@ impl Studio {
             data.remove::<(u64, AutomationTarget)>(key);
             lane
         });
-        let selected_ids = &self.arrangement_selection;
+        let selected_ids = self.arrangement_selection.clone();
         let is_clip_selected = |id| {
             primary == Some(id)
                 || (selected_ids.last().copied() == primary && selected_ids.contains(&id))
@@ -1291,6 +1309,7 @@ impl Studio {
         let mut automation_edit = None;
         let mut automation_target = None;
         let automation_returns: Vec<_> = self.project.returns().map(|track| (track.id, track.name.clone())).collect();
+        self.arrangement_overview(ui, end_tick);
         let live_clap_controls = &self.live_clap_controls;
         let live_plugin_runtimes = &self.live_plugin_runtimes;
         let mut loop_edit = None;
@@ -1313,6 +1332,14 @@ impl Studio {
         let plain_click = self.arrangement_plain_press;
         let meters = self.track_meters.clone();
         let mut zoom_result: Option<(f32, f32)> = None;
+        let mut follow_scroll: Option<f32> = None;
+        let mut last_viewport: Option<(f32, f32)> = None;
+        let mut crossfade_commit = false;
+        let mut run_insert_time = false;
+        let mut run_delete_time = false;
+        let mut clear_time_selection = false;
+        let mut run_add_marker = false;
+        let mut run_loop_markers = false;
         let pending_scroll = self.pending_arrange_scroll.take();
 
         let surface = egui::ScrollArea::both();
@@ -1345,6 +1372,7 @@ impl Studio {
                         TRACK_HEADER_W, viewport.min.x, anchor_view_x)));
                 }
                 let viewport_clip = ui.clip_rect();
+                last_viewport = Some((viewport.min.x, viewport.width()));
                 let ruler_y = canvas.top() + viewport.min.y;
                 // Pin the ruler in the viewport, with the same horizontally
                 // scrolled origin as the lanes. Clip lane painting AND input below it.
@@ -1746,10 +1774,12 @@ impl Studio {
                         // along, an edge drag only changes the visible window.
                         let content_x = if trim_preview.is_some() { start_x }
                             else { start_x + preview_delta };
-                        // Ember/Grid clip: dark body tinted by the track colour,
-                        // a solid header band, black mono name, hairline edge.
+                        // Ember/Grid clip: dark body tinted by the track colour
+                        // (or the clip's own override), a solid header band,
+                        // black mono name, hairline edge.
+                        let clip_color = clip.color.map(eg_timeline_color).unwrap_or(color);
                         let tone = if track.muted { EG_SMOKE }
-                            else if is_selected { EG_EMBER } else { color };
+                            else if is_selected { EG_EMBER } else { clip_color };
                         let ink = if track.muted { EG_ASH } else { tone };
                         painter.rect_filled(clip_rect, 2.0, EG_GRAPHITE);
                         let band = Rect::from_min_size(clip_rect.min,
@@ -1920,7 +1950,12 @@ impl Studio {
                             clip_context_menu(
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind,
                                     parent, can_split: true, can_paste_channel: can_paste,
-                                    audio_reversed: audio_reversed(&clip.kind) }, &groups,
+                                    audio_reversed: audio_reversed(&clip.kind),
+                                    color: clip.color,
+                                    crossfade_curve: match &clip.kind {
+                                        ClipKind::Audio(audio) => Some(audio.crossfade_curve),
+                                        ClipKind::Midi(_) => None,
+                                    } }, &groups,
                                 &mut track_action, &mut clip_action);
                             grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                         });
@@ -1939,6 +1974,83 @@ impl Studio {
                     }
                 }
 
+                // Crossfades between overlapping audio clips on each track.
+                let mut crossfades: Vec<CrossfadeDraw> = Vec::new();
+                for &(track_idx, _) in &visible_tracks {
+                    let track = &self.project.tracks[track_idx];
+                    let Some((_, row_top, _)) = row_spans.iter()
+                        .find(|(id, _, _)| *id == track.id).copied() else { continue };
+                    let top = row_top + 9.0;
+                    let bottom = row_top + arrangement_track_height(track) - 9.0;
+                    let mut audio: Vec<_> = track.clips.iter().filter(|clip| {
+                        matches!(clip.kind, ClipKind::Audio(_))
+                    }).collect();
+                    audio.sort_by_key(|clip| clip.start.ticks());
+                    for pair in audio.windows(2) {
+                        let (first, second) = (pair[0], pair[1]);
+                        let first_end = first.start.ticks() + first.duration.ticks();
+                        let second_end = second.start.ticks() + second.duration.ticks();
+                        let overlap_end = first_end.min(second_end);
+                        let overlap = overlap_end - second.start.ticks();
+                        if overlap <= 0 {
+                            continue;
+                        }
+                        let ClipKind::Audio(audio) = &second.kind else { continue };
+                        let fade_ms = audio.crossfade_in_ms;
+                        let fade_ticks = match fade_ms {
+                            None | Some(0) => overlap,
+                            Some(ms) => ((f64::from(ms) / 1000.0
+                                * f64::from(self.sample_rate) / frames_per_tick).round() as i64)
+                                .clamp(1, overlap),
+                        };
+                        let lanes_x = canvas.left() + TRACK_HEADER_W;
+                        let x0 = lanes_x + second.start.ticks() as f32 / PPQ as f32 * self.zoom;
+                        let x1 = lanes_x + overlap_end as f32 / PPQ as f32 * self.zoom;
+                        let handle = x1 - fade_ticks as f32 / PPQ as f32 * self.zoom;
+                        crossfades.push((second.id, x0, x1, handle, top, bottom, overlap, fade_ms));
+                    }
+                }
+                for (clip_id, x0, x1, handle, top, bottom, overlap, fade_ms) in &crossfades {
+                    let enabled = fade_ms.is_some();
+                    let stroke = Stroke::new(1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 143, 82, if enabled { 150 } else { 55 }));
+                    painter.line_segment([Pos2::new(*x0, *top), Pos2::new(*x1, *bottom)], stroke);
+                    painter.line_segment([Pos2::new(*x0, *bottom), Pos2::new(*x1, *top)], stroke);
+                    painter.line_segment([Pos2::new(*handle, *top), Pos2::new(*handle, *bottom)],
+                        Stroke::new(1.5_f32, if enabled { EG_EMBER } else { EG_SMOKE }));
+                    painter.circle_filled(Pos2::new(*handle, (*top + *bottom) / 2.0), 3.5,
+                        if enabled { EG_EMBER } else { EG_SMOKE });
+                    let handle_rect = Rect::from_center_size(
+                        Pos2::new(*handle, (*top + *bottom) / 2.0), Vec2::new(14.0, 22.0));
+                    let response = ui.interact(handle_rect,
+                        egui::Id::new(("arrangement_crossfade", *clip_id)), Sense::drag())
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                        .help("CROSSFADE", "Drag to set or change the crossfade length. It ends at the overlap's end.");
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        self.crossfade_drag = Some(*clip_id);
+                    }
+                    if response.dragged_by(egui::PointerButton::Primary)
+                        && let Some(pos) = response.interact_pointer_pos() {
+                        let ticks = ((*x1 - pos.x) / self.zoom * PPQ as f32)
+                            .round().clamp(0.0, *overlap as f32) as i64;
+                        let ms = if ticks >= *overlap { Some(0) } else {
+                            Some((ticks as f64 * frames_per_tick
+                                / f64::from(self.sample_rate) * 1000.0)
+                                .round().max(1.0) as u32)
+                        };
+                        if let Some(clip) = self.project.tracks.iter_mut()
+                            .flat_map(|track| &mut track.clips)
+                            .find(|clip| clip.id == *clip_id)
+                            && let ClipKind::Audio(audio) = &mut clip.kind {
+                            audio.crossfade_in_ms = ms;
+                            self.dirty = true;
+                        }
+                    }
+                    if response.drag_stopped_by(egui::PointerButton::Primary) {
+                        self.crossfade_drag = None;
+                        crossfade_commit = true;
+                    }
+                }
                 // Track lanes sit under their clip rows, master lanes below all tracks.
                 let mut lane_y = canvas.top() + timeline_height;
                 let master_index = self.project.tracks.len();
@@ -1973,6 +2085,16 @@ impl Studio {
                             automation_edit = Some(edit);
                         }
                     }
+                }
+                // Time selection: a faint ember wash over the lanes it edits.
+                if let Some((start, end)) = self.time_selection.filter(|(a, b)| b > a) {
+                    let x0 = canvas.left() + TRACK_HEADER_W
+                        + start as f32 / PPQ as f32 * self.zoom;
+                    let x1 = canvas.left() + TRACK_HEADER_W
+                        + end as f32 / PPQ as f32 * self.zoom;
+                    painter.rect_filled(Rect::from_min_max(
+                        Pos2::new(x0, canvas.top() + timeline_height), Pos2::new(x1, canvas.bottom())),
+                        0.0, EG_EMBER.gamma_multiply(0.07));
                 }
                 // Loop region: a faint amber wash over the lanes (FX loop tint).
                 if let Some(range) = self.project.arrangement_loop.filter(|r| r.active()) {
@@ -2081,6 +2203,16 @@ impl Studio {
                     eg_playhead(&painter, play_x, canvas.top() + timeline_height,
                         canvas.bottom(), self.playing, reduce_motion);
                 }
+                if self.follow_playhead && self.playing {
+                    let play_content = TRACK_HEADER_W
+                        + play_tick as f32 / PPQ as f32 * self.zoom;
+                    let view_left = viewport.min.x + TRACK_HEADER_W;
+                    let view_right = viewport.min.x + viewport.width() - 48.0;
+                    if play_content < view_left || play_content > view_right {
+                        follow_scroll = Some(
+                            (play_content - TRACK_HEADER_W - viewport.width() * 0.15).max(0.0));
+                    }
+                }
 
                 canvas_response.context_menu(|ui| {
                     empty_track_context_menu(ui, &mut track_action);
@@ -2117,6 +2249,81 @@ impl Studio {
                         }
                     }
                 }
+                // Marker strip: one locator flag per marker under the ruler.
+                let marker_strip = Rect::from_min_size(
+                    Pos2::new(canvas.left(), ruler_y + TIMELINE_TOP),
+                    Vec2::new(canvas.width(), MARKER_STRIP_H));
+                ruler_painter.rect_filled(marker_strip, 0.0, EG_CARBON);
+                ruler_painter.rect_filled(Rect::from_min_size(marker_strip.min,
+                    Vec2::new(TRACK_HEADER_W, MARKER_STRIP_H)), 0.0, EG_VOID);
+                eg_label(&ruler_painter, marker_strip.min + Vec2::new(14.0, MARKER_STRIP_H / 2.0),
+                    egui::Align2::LEFT_CENTER, "MARKERS", EG_ASH);
+                ruler_painter.line_segment([marker_strip.left_bottom() - Vec2::new(0.0, 0.5),
+                    marker_strip.right_bottom() - Vec2::new(0.0, 0.5)],
+                    Stroke::new(1.0_f32, EG_LINE));
+                let marker_lane = Rect::from_min_size(
+                    Pos2::new(lanes_left, marker_strip.top()),
+                    Vec2::new((marker_strip.right() - lanes_left).max(1.0), MARKER_STRIP_H));
+                for marker in &self.project.markers {
+                    let x = lanes_left + marker.at.ticks() as f32 / PPQ as f32 * self.zoom;
+                    if x < marker_lane.left() - 60.0 || x > marker_lane.right() {
+                        continue;
+                    }
+                    let color = eg_timeline_color(marker.color);
+                    ruler_painter.line_segment([Pos2::new(x, marker_strip.top()),
+                        Pos2::new(x, marker_strip.bottom())], Stroke::new(1.0_f32, color));
+                    ruler_painter.rect_filled(Rect::from_min_size(
+                        Pos2::new(x, marker_strip.top() + 1.0), Vec2::new(7.0, MARKER_STRIP_H - 2.0)),
+                        0.0, color);
+                    let label = if marker.name.is_empty() { "Marker" } else { marker.name.as_str() };
+                    ruler_painter.with_clip_rect(marker_lane.intersect(ruler_painter.clip_rect())).text(
+                        Pos2::new(x + 10.0, marker_strip.center().y),
+                        egui::Align2::LEFT_CENTER, label, eg_mono(9.0), color);
+                }
+                let marker_response = ui.interact(marker_lane,
+                    egui::Id::new("arrangement_markers"), Sense::click_and_drag())
+                    .help("MARKERS", "Click a marker to jump. Double-click to rename. Right-click for more.");
+                if (marker_response.double_clicked() || marker_response.clicked())
+                    && let Some(pos) = marker_response.interact_pointer_pos() {
+                    let hit = self.project.markers.iter()
+                        .map(|marker| (marker.id,
+                            lanes_left + marker.at.ticks() as f32 / PPQ as f32 * self.zoom))
+                        .filter(|(_, x)| pos.x >= *x - 4.0 && pos.x <= *x + 10.0)
+                        .min_by(|a, b| (pos.x - a.1).abs().total_cmp(&(pos.x - b.1).abs()));
+                    if let Some((id, _)) = hit {
+                        if marker_response.double_clicked() {
+                            if let Some(marker) = self.project.markers.iter().find(|m| m.id == id) {
+                                self.marker_rename = Some((id, marker.name.clone()));
+                            }
+                        } else if let Some(tick) = self.project.markers.iter()
+                            .find(|m| m.id == id).map(|m| m.at.ticks()) {
+                            seek_to = Some(tempo_map.sample_frame_at(
+                                MusicalTime::from_ticks(tick), self.sample_rate).unwrap_or(0));
+                        }
+                    }
+                }
+                marker_response.context_menu(|ui| {
+                    if ui.button("Add marker at playhead").clicked() {
+                        run_add_marker = true;
+                        ui.close();
+                    }
+                    if ui.button("Loop between markers").clicked() {
+                        run_loop_markers = true;
+                        ui.close();
+                    }
+                });
+                if let Some((start, end)) = self.time_selection.filter(|(a, b)| b > a) {
+                    let x0 = lanes_left + start as f32 / PPQ as f32 * self.zoom;
+                    let x1 = lanes_left + end as f32 / PPQ as f32 * self.zoom;
+                    ruler_painter.rect_filled(Rect::from_min_max(
+                        Pos2::new(x0, ruler_y), Pos2::new(x1, marker_strip.bottom())),
+                        0.0, EG_EMBER.gamma_multiply(0.14));
+                    for x in [x0, x1] {
+                        ruler_painter.line_segment([Pos2::new(x, ruler_y),
+                            Pos2::new(x, marker_strip.bottom())],
+                            Stroke::new(1.0_f32, EG_EMBER));
+                    }
+                }
                 ruler_painter.rect_filled(Rect::from_min_size(ruler_band.min,
                     Vec2::new(TRACK_HEADER_W, TIMELINE_TOP)), 0.0, EG_VOID);
                 ruler_painter.line_segment([Pos2::new(lanes_left - 0.5, ruler_y),
@@ -2141,6 +2348,49 @@ impl Studio {
                         pos.x, canvas.left(), self.zoom, tempo_map, self.sample_rate,
                     ));
                 }
+                // Shift-drag the ruler selects a time range for insert/delete.
+                let shift_now = ui.input(|input| input.modifiers.shift);
+                if shift_now && (ruler_response.drag_started_by(egui::PointerButton::Primary)
+                    || ruler_response.dragged_by(egui::PointerButton::Primary))
+                    && let Some(pos) = ruler_response.interact_pointer_pos() {
+                    let frame = timeline_seek_frame(
+                        pos.x, canvas.left(), self.zoom, tempo_map, self.sample_rate);
+                    let tick = tempo_map.tick_at_frame(frame, self.sample_rate).unwrap_or(0);
+                    if ruler_response.drag_started_by(egui::PointerButton::Primary)
+                        || self.time_selection.is_none() {
+                        self.time_selection = Some((tick, tick));
+                    } else if let Some((anchor, _)) = self.time_selection {
+                        self.time_selection = Some((anchor.min(tick), anchor.max(tick)));
+                    }
+                }
+                ruler_response.context_menu(|ui| {
+                    let has_selection = self.time_selection.is_some_and(|(start, end)| end > start);
+                    if ui.add_enabled(has_selection, egui::Button::new("Insert silence"))
+                        .help("INSERT SILENCE", "Shift the selected range to the right across clips, automation, tempo and markers.")
+                        .clicked() {
+                        run_insert_time = true;
+                        ui.close();
+                    }
+                    if ui.add_enabled(has_selection, egui::Button::new("Delete time"))
+                        .help("DELETE TIME", "Remove the selected range from clips, automation, tempo and markers.")
+                        .clicked() {
+                        run_delete_time = true;
+                        ui.close();
+                    }
+                    if ui.add_enabled(has_selection, egui::Button::new("Clear time selection")).clicked() {
+                        clear_time_selection = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Add marker at playhead").clicked() {
+                        run_add_marker = true;
+                        ui.close();
+                    }
+                    if ui.button("Loop between markers").clicked() {
+                        run_loop_markers = true;
+                        ui.close();
+                    }
+                });
                 let beat_grid = if snap_now {
                     grid_now_ticks as f32 / PPQ as f32
                 } else { 0.25 / 8.0 };
@@ -2180,6 +2430,31 @@ impl Studio {
                         (grid_now, snap_now), !recording && self.read_only.is_none());
                 }
             });
+        if crossfade_commit {
+            self.restart_for_edit();
+        }
+        if let Some(viewport) = last_viewport {
+            self.arrangement_viewport = Some(viewport);
+        }
+        if let Some(scroll) = follow_scroll {
+            self.pending_arrange_scroll = Some(scroll);
+            ui.ctx().request_repaint();
+        }
+        if clear_time_selection {
+            self.time_selection = None;
+        }
+        if run_add_marker {
+            self.add_marker_at_playhead();
+        }
+        if run_loop_markers {
+            self.loop_between_markers();
+        }
+        if run_insert_time {
+            self.insert_time_selection();
+        }
+        if run_delete_time {
+            self.delete_time_selection();
+        }
         if let Some(edit) = tempo_edit {
             self.apply_tempo_lane_edit(edit);
         }
@@ -2303,6 +2578,212 @@ impl Studio {
         if let Some(frame) = seek_to { self.seek_to_frame(frame); ui.ctx().request_repaint(); }
         if let Some(action) = track_action { self.apply_track_action(action); }
         if let Some(action) = clip_action { self.apply_clip_action(action); }
+    }
+}
+
+impl Studio {
+    /// Rightmost musical tick the overview and "Zoom to fit" should show.
+    fn arrangement_end_tick(&self) -> i64 {
+        let mut end = 8 * 4 * PPQ;
+        for clip in self.project.tracks.iter().flat_map(|track| &track.clips) {
+            end = end.max(clip.start.ticks().saturating_add(clip.duration.ticks()));
+        }
+        for marker in &self.project.markers {
+            end = end.max(marker.at.ticks());
+        }
+        if let Some(range) = self.project.arrangement_loop {
+            end = end.max(range.end.ticks());
+        }
+        if let Some(range) = self.project.punch_range {
+            end = end.max(range.end.ticks());
+        }
+        if let Some((at, _)) = self.project.tempo_map.changes().next_back() {
+            end = end.max(at.ticks());
+        }
+        end.max(PPQ)
+    }
+
+    fn add_marker_at_playhead(&mut self) {
+        let tick = self.tick_at_frame(self.playhead_frame);
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let color = self
+            .project
+            .markers
+            .last()
+            .map_or(daw_core::TimelineColor::Ember, |marker| marker.color.next());
+        let name = format!("Marker {}", self.project.markers.len() + 1);
+        self.project.markers.push(daw_core::Marker {
+            id,
+            at: MusicalTime::from_ticks(tick),
+            name,
+            color,
+        });
+        self.dirty = true;
+        self.status = "Marker added. Double-click it to rename; , / . jump between markers.".into();
+    }
+
+    fn jump_to_marker_tick(&mut self, tick: i64) {
+        let frame = self.tick_to_frame(tick);
+        self.seek_to_frame(frame);
+    }
+
+    fn step_marker(&mut self, direction: i64) {
+        let tick = self.tick_at_frame(self.playhead_frame);
+        let target = if direction < 0 {
+            self.project.previous_marker_tick(tick)
+        } else {
+            self.project.next_marker_tick(tick)
+        };
+        match target {
+            Some(tick) => self.jump_to_marker_tick(tick),
+            None => {
+                self.status = if direction < 0 {
+                    "No marker before the playhead".into()
+                } else {
+                    "No marker after the playhead".into()
+                };
+            }
+        }
+    }
+
+    fn loop_between_markers(&mut self) {
+        let tick = self.tick_at_frame(self.playhead_frame);
+        let Some((start, end)) = self.project.marker_loop_around(tick) else {
+            // A rejected pair must not touch the current transport loop.
+            self.error = Some("Place the playhead between two markers to loop between them".into());
+            return;
+        };
+        self.set_arrangement_loop(
+            Some(daw_core::ArrangementLoop {
+                start: MusicalTime::from_ticks(start),
+                end: MusicalTime::from_ticks(end),
+                enabled: true,
+            }),
+            true,
+        );
+        self.status = "Looping between the surrounding markers".into();
+    }
+
+    fn draw_marker_rename_window(&mut self, ctx: &egui::Context) {
+        let Some((id, text)) = self.marker_rename.as_mut() else { return };
+        let id = *id;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Rename marker")
+            .id(egui::Id::new("slate_marker_rename"))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Marker name");
+                let field = ui.add(egui::TextEdit::singleline(text).desired_width(260.0));
+                if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    confirm = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Save name").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+            });
+        if cancel {
+            self.marker_rename = None;
+        } else if confirm {
+            let name = self
+                .marker_rename
+                .as_ref()
+                .map(|(_, name)| name.trim())
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() && let Some(marker) = self.project.markers.iter_mut().find(|m| m.id == id) {
+                marker.name = name;
+                self.dirty = true;
+            }
+            self.marker_rename = None;
+        }
+    }
+
+    /// Compact horizontal overview: the song extent, the loop bracket and the
+    /// visible window. Click or drag it to scroll the Arrangement.
+    fn arrangement_overview(&mut self, ui: &mut egui::Ui, end_tick: i64) {
+        let width = ui.available_width().max(120.0);
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(width, 12.0), Sense::click_and_drag());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let content_width = (TRACK_HEADER_W + end_tick as f32 / PPQ as f32 * self.zoom).max(1.0);
+        let (scroll, visible) = self.arrangement_viewport.unwrap_or((0.0, width));
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, EG_VOID);
+        let map = |x: f32| rect.left() + (x / content_width).clamp(0.0, 1.0) * rect.width();
+        painter.rect_filled(Rect::from_min_max(
+            Pos2::new(map(0.0), rect.center().y - 1.0),
+            Pos2::new(map(content_width), rect.center().y + 1.0)),
+            0.0, EG_SMOKE);
+        if let Some(range) = self.project.arrangement_loop.filter(|range| range.active()) {
+            let x0 = TRACK_HEADER_W + range.start.ticks() as f32 / PPQ as f32 * self.zoom;
+            let x1 = TRACK_HEADER_W + range.end.ticks() as f32 / PPQ as f32 * self.zoom;
+            painter.rect_filled(Rect::from_min_max(
+                Pos2::new(map(x0), rect.top() + 2.0), Pos2::new(map(x1), rect.bottom() - 2.0)),
+                0.0, EG_AMBER.gamma_multiply(0.25));
+        }
+        let viewport = Rect::from_min_max(
+            Pos2::new(map(scroll), rect.top() + 1.0),
+            Pos2::new(map(scroll + visible).max(map(scroll) + 2.0), rect.bottom() - 1.0));
+        painter.rect_filled(viewport, 1.0, EG_EMBER.gamma_multiply(0.3));
+        painter.rect_stroke(viewport, 1.0, Stroke::new(1.0_f32, EG_EMBER),
+            egui::StrokeKind::Inside);
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, EG_LINE),
+            egui::StrokeKind::Inside);
+        if (response.clicked() || response.dragged())
+            && let Some(pos) = response.interact_pointer_pos() {
+            let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            self.pending_arrange_scroll = Some(
+                (fraction * content_width - visible * 0.5).max(0.0));
+        }
+        response.on_hover_text("OVERVIEW · click or drag to scroll the song");
+    }
+
+    fn zoom_to_fit_arrangement(&mut self) {
+        let width = self
+            .arrangement_viewport
+            .map_or(900.0, |(_, width)| width)
+            .max(TRACK_HEADER_W + 40.0);
+        let beats = self.arrangement_end_tick() as f32 / PPQ as f32;
+        self.zoom = ((width - TRACK_HEADER_W - 12.0) / beats.max(1.0))
+            .clamp(ARRANGE_ZOOM.0, ARRANGE_ZOOM.1);
+        self.pending_arrange_scroll = Some(0.0);
+        self.status = "Zoomed to fit the song".into();
+    }
+
+    fn zoom_to_arrangement_selection(&mut self) {
+        let mut range: Option<(i64, i64)> = None;
+        for (_, clip) in self.selected_arrangement_clips() {
+            let start = clip.start.ticks();
+            let end = start.saturating_add(clip.duration.ticks());
+            range = Some(range.map_or((start, end), |(lo, hi)| (lo.min(start), hi.max(end))));
+        }
+        let Some((start, end)) = range else {
+            self.status = "Select clips to zoom to them".into();
+            return;
+        };
+        let width = self
+            .arrangement_viewport
+            .map_or(900.0, |(_, width)| width)
+            .max(TRACK_HEADER_W + 40.0);
+        let beats = (end.saturating_sub(start)) as f32 / PPQ as f32;
+        self.zoom = ((width - TRACK_HEADER_W - 24.0) / beats.max(0.25))
+            .clamp(ARRANGE_ZOOM.0, ARRANGE_ZOOM.1);
+        let start_px = start as f32 / PPQ as f32 * self.zoom;
+        self.pending_arrange_scroll = Some((start_px - 8.0).max(0.0));
+        self.status = "Zoomed to the selected clips".into();
     }
 }
 
@@ -3261,3 +3742,92 @@ const TIME_SIGNATURE_HELP: [(&str, [&str; 3]); 2] = [
         "Shorter beat: 1/4 to 1/8.",
     ]),
 ];
+
+#[cfg(test)]
+mod marker_navigation_tests {
+    use super::*;
+
+    fn studio_with_markers() -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.markers = vec![
+            daw_core::Marker {
+                id: 900,
+                at: MusicalTime::from_ticks(PPQ),
+                name: "Verse".into(),
+                color: daw_core::TimelineColor::Ember,
+            },
+            daw_core::Marker {
+                id: 901,
+                at: MusicalTime::from_ticks(3 * PPQ),
+                name: "Chorus".into(),
+                color: daw_core::TimelineColor::Sky,
+            },
+        ];
+        studio
+    }
+
+    #[test]
+    fn marker_keys_step_strictly_and_jump_the_playhead() {
+        let mut studio = studio_with_markers();
+        studio.playhead_frame = 0;
+        studio.step_marker(1);
+        assert_eq!(studio.tick_at_frame(studio.playhead_frame), PPQ);
+        studio.step_marker(1);
+        assert_eq!(studio.tick_at_frame(studio.playhead_frame), 3 * PPQ);
+        studio.step_marker(1);
+        assert_eq!(studio.tick_at_frame(studio.playhead_frame), 3 * PPQ,
+            "the transport stays at the last marker");
+        studio.step_marker(-1);
+        assert_eq!(studio.tick_at_frame(studio.playhead_frame), PPQ);
+    }
+
+    #[test]
+    fn add_marker_at_playhead_uses_the_next_palette_colour() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.playhead_frame = studio.tick_to_frame(2 * PPQ);
+        studio.add_marker_at_playhead();
+        assert_eq!(studio.project.markers.len(), 1);
+        let marker = &studio.project.markers[0];
+        assert_eq!(marker.at.ticks(), studio.tick_at_frame(studio.playhead_frame));
+        assert_eq!(marker.name, "Marker 1");
+        assert_eq!(marker.color, daw_core::TimelineColor::Ember);
+        studio.playhead_frame = studio.tick_to_frame(4 * PPQ);
+        studio.add_marker_at_playhead();
+        assert_eq!(studio.project.markers[1].color, daw_core::TimelineColor::Amber);
+    }
+
+    #[test]
+    fn loop_between_markers_rejects_without_touching_the_transport() {
+        let mut studio = studio_with_markers();
+        studio.project.arrangement_loop = None;
+        studio.playhead_frame = studio.tick_to_frame(2 * PPQ);
+        studio.loop_between_markers();
+        let range = studio.project.arrangement_loop.expect("loop set");
+        assert_eq!(range.start.ticks(), PPQ);
+        assert_eq!(range.end.ticks(), 3 * PPQ);
+        assert!(range.enabled);
+        // Before the first marker there is no pair: the loop stays as it was.
+        let before = studio.project.arrangement_loop;
+        studio.playhead_frame = 0;
+        studio.loop_between_markers();
+        assert_eq!(studio.project.arrangement_loop, before);
+        assert!(studio.error.as_deref().unwrap_or("").contains("two markers"));
+    }
+
+    #[test]
+    fn zoom_to_fit_and_selection_stay_inside_the_editor_range() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.arrangement_viewport = Some((0.0, 1_000.0));
+        studio.zoom = 56.0;
+        studio.zoom_to_fit_arrangement();
+        assert!((ARRANGE_ZOOM.0..=ARRANGE_ZOOM.1).contains(&studio.zoom));
+        assert_eq!(studio.pending_arrange_scroll, Some(0.0));
+        studio.arrangement_selection = vec![2];
+        studio.selected_clip = Some(2);
+        studio.zoom = 8.0;
+        studio.zoom_to_arrangement_selection();
+        assert!((ARRANGE_ZOOM.0..=ARRANGE_ZOOM.1).contains(&studio.zoom));
+        assert!(studio.zoom > 8.0, "the selection fills the width");
+        assert!(studio.pending_arrange_scroll.is_some());
+    }
+}

@@ -8,6 +8,8 @@ use crate::media::{
     VoiceReader,
 };
 
+use daw_core::CrossfadeCurve;
+
 use super::{ClipPlayback, LaneClip, StereoFrame, clip_source_position, envelope_gain};
 
 /// Timeline placement and source edits shared by resident and streamed clips.
@@ -19,6 +21,10 @@ pub struct LaneClipPlacement {
     pub gain: f32,
     pub fade_in_frames: u64,
     pub fade_out_frames: u64,
+    /// Incoming overlap fade against the previous clip on the lane, in frames.
+    /// Zero disables the fade; [`u64::MAX`] covers the whole overlap.
+    pub crossfade_frames: u64,
+    pub crossfade_curve: CrossfadeCurve,
     pub play: ClipPlayback,
 }
 
@@ -32,6 +38,8 @@ impl LaneClipPlacement {
             gain: self.gain,
             fade_in_frames: self.fade_in_frames,
             fade_out_frames: self.fade_out_frames,
+            crossfade_frames: self.crossfade_frames,
+            crossfade_curve: self.crossfade_curve,
             play: self.play,
         }
     }
