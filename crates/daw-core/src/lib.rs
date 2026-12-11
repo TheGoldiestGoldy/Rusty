@@ -92,6 +92,10 @@ pub use preset::{
 pub use preview::{PreviewItem, PreviewManifest, PreviewPhrase, PreviewRole};
 pub use sampler::SamplerState;
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
+pub use session::{
+    ClipLaunch, FollowAction, FollowAfter, FollowStep, LaunchGrid, LaunchMode, LaunchQuantize,
+    RepeatRate, SceneSetting, Session,
+};
 pub use snapshot::ProjectSnapshot;
 pub use time::{MusicalTime, PPQ, Tempo, TempoMap, TimeError, TimeSignature};
 pub use utility::{UtilityParams, UtilityPhase};

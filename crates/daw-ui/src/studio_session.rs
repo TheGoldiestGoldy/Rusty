@@ -1,10 +1,65 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use daw_core::session::{LaunchGrid, MAX_SCENES};
+use daw_core::{FollowAction, FollowAfter, FollowStep, LaunchMode, LaunchQuantize, RepeatRate};
 use daw_engine::session::{SessionLaunch, TrackLaunch};
 
+/// A thin arc around a control showing how far a playing clip has got
+/// through its loop. Drawn as one path so a repaint stays cheap.
+fn eg_progress_ring(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    progress: f32,
+    color: Color32,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= 0.0 {
+        return;
+    }
+    let start = -std::f32::consts::FRAC_PI_2;
+    let sweep = std::f32::consts::TAU * progress;
+    let segments = ((sweep / 0.16).ceil() as usize).clamp(2, 64);
+    let points: Vec<Pos2> = (0..=segments)
+        .map(|step| {
+            let angle = start + sweep * step as f32 / segments as f32;
+            center + radius * Vec2::new(angle.cos(), angle.sin())
+        })
+        .collect();
+    painter.add(egui::epaint::PathShape {
+        points,
+        closed: false,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new(2.0_f32, color),
+    });
+}
+
+/// A follow-step picker: the fixed menu plus every scene as "Scene N".
+fn follow_step_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    step: &mut FollowStep,
+    scenes: &[u64],
+) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id)
+        .width(76.0)
+        .selected_text(step.label())
+        .show_ui(ui, |ui| {
+            for choice in FollowStep::ALL {
+                changed |= ui.selectable_value(step, choice, choice.label()).changed();
+            }
+            for (row, &scene) in scenes.iter().enumerate() {
+                let choice = FollowStep::JumpToScene(scene);
+                changed |= ui
+                    .selectable_value(step, choice, format!("Scene {:02}", row + 1))
+                    .changed();
+            }
+        });
+    changed
+}
+
 impl Studio {
-    fn change_view(&mut self, next: View) {
-        if self.view == next {
+    fn change_view(&mut self, next: View) {        if self.view == next {
             return;
         }
         if self.recorder.is_some() {
@@ -165,10 +220,261 @@ impl Studio {
     }
 
     fn grid_ticks(&self) -> i64 {
-        match self.project.session.as_ref().unwrap().quantization {
-            LaunchGrid::Sixteenth => PPQ / 4,
-            LaunchGrid::Quarter => PPQ,
-            LaunchGrid::Bar => self.bar_ticks(),
+        self.project
+            .session
+            .as_ref()
+            .unwrap()
+            .quantization
+            .ticks(self.bar_ticks())
+    }
+
+    /// Scene ids in row order.
+    fn scene_ids(&self) -> Vec<u64> {
+        self.project
+            .session
+            .as_ref()
+            .map(|session| session.scenes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Apply the scene's saved tempo and meter at the point where the launch
+    /// starts. The Session clock belongs to the graph, so a changed map is
+    /// rebuilt and playback restarts from its top: the launch and the new
+    /// tempo then share frame 0.
+    fn scene_retempo(&mut self, scene: u64) -> bool {
+        let Some(setting) = self
+            .project
+            .session
+            .as_ref()
+            .and_then(|session| session.scene_setting(scene))
+        else {
+            return false;
+        };
+        if setting.tempo.is_none() && setting.time_signature.is_none() {
+            return false;
+        }
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "Finish the take before a scene tempo change".into();
+            return false;
+        }
+        if !self.project.apply_scene_at(scene, 0) {
+            return false;
+        }
+        self.dirty = true;
+        if self.playing {
+            self.restart_for_edit();
+        }
+        true
+    }
+
+    /// The saved follow step a scene takes at its boundary. The chance comes
+    /// from the project's saved seed and the launch frame, so a performance
+    /// repeats without a running RNG.
+    fn scene_follow_step(&self, follow: &FollowAction, scene: u64, origin: u64) -> FollowStep {
+        let mut x = self.project.follow_seed()
+            ^ origin.rotate_left(17)
+            ^ scene.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 0x0005_DEEC_E66D;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        if u16::from(follow.chance.min(100)) > (x % 100) as u16 {
+            follow.a
+        } else {
+            follow.b
+        }
+    }
+
+    /// Fire a launched scene's follow action at its boundary. Runs each UI
+    /// frame while Session plays; the launch itself is queued early enough
+    /// that the engine lands it on the boundary grid line.
+    fn scene_follow_upkeep(&mut self) {
+        let Some((scene, origin)) = self.session_scene else {
+            return;
+        };
+        let Some(follow) = self
+            .project
+            .session
+            .as_ref()
+            .and_then(|session| session.scene_setting(scene))
+            .and_then(|setting| setting.follow)
+        else {
+            return;
+        };
+        let bars = i64::from(follow.bars().unwrap_or(1));
+        let origin_tick = self
+            .project
+            .tempo_map
+            .tick_at_frame(origin, self.sample_rate)
+            .unwrap_or(0);
+        let boundary_tick = origin_tick.saturating_add(bars.saturating_mul(self.bar_ticks()));
+        let Ok(boundary) = self
+            .project
+            .tempo_map
+            .sample_frame_at(MusicalTime::from_ticks(boundary_tick), self.sample_rate)
+        else {
+            return;
+        };
+        let grid = self.grid_ticks();
+        let grid_frames = self
+            .project
+            .tempo_map
+            .sample_frame_at(MusicalTime::from_ticks(grid.max(1)), self.sample_rate)
+            .unwrap_or(1)
+            .max(1);
+        // Queue inside the last grid step so the engine picks this boundary.
+        let lead = if grid == 0 { 0 } else { grid_frames };
+        if self.playhead_frame.saturating_add(lead) < boundary {
+            return;
+        }
+        self.session_scene = None;
+        let scenes = self.scene_ids();
+        let row = scenes.iter().position(|&id| id == scene).unwrap_or(0);
+        let step = self.scene_follow_step(&follow, scene, origin);
+        let next = match step {
+            FollowStep::Stop => {
+                let mut launch = SessionLaunch::new(self.grid_ticks());
+                launch.tracks.fill(TrackLaunch::Stop);
+                self.submit_session_launch(launch);
+                return;
+            }
+            FollowStep::Again => Some(scene),
+            FollowStep::Previous => scenes
+                .get((row + scenes.len().saturating_sub(1)) % scenes.len().max(1))
+                .copied(),
+            FollowStep::Next => scenes.get((row + 1) % scenes.len().max(1)).copied(),
+            FollowStep::First => scenes.first().copied(),
+            FollowStep::Last => scenes.last().copied(),
+            FollowStep::Any | FollowStep::Other => {
+                let candidates = if step == FollowStep::Other {
+                    scenes.iter().copied().filter(|&id| id != scene).collect()
+                } else {
+                    scenes.clone()
+                };
+                let pick = (self.project.follow_seed() ^ origin) % candidates.len().max(1) as u64;
+                candidates.get(pick as usize).copied()
+            }
+            FollowStep::JumpToScene(id) => scenes.contains(&id).then_some(id),
+        };
+        if let Some(next) = next {
+            self.session_launch_scene(next);
+        }
+    }
+
+    /// Move the keyboard focus across the Session grid.
+    fn move_session_slot(&mut self, tracks: i64, scenes: i64) {
+        let scene_ids = self.scene_ids();
+        let track_ids: Vec<u64> = self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| matches!(track.kind, TrackKind::Midi | TrackKind::Audio))
+            .map(|track| track.id)
+            .collect();
+        if track_ids.is_empty() || scene_ids.is_empty() {
+            return;
+        }
+        let (track, scene) = self.session_slot.unwrap_or((track_ids[0], scene_ids[0]));
+        let track_row = track_ids.iter().position(|&id| id == track).unwrap_or(0) as i64;
+        let scene_row = scene_ids.iter().position(|&id| id == scene).unwrap_or(0) as i64;
+        let track_row = (track_row + tracks).clamp(0, track_ids.len() as i64 - 1);
+        let scene_row = (scene_row + scenes).clamp(0, scene_ids.len() as i64 - 1);
+        self.session_slot = Some((track_ids[track_row as usize], scene_ids[scene_row as usize]));
+        self.selected_track = Some(track_ids[track_row as usize]);
+    }
+
+    /// The clip in the focused slot, if the slot holds one.
+    fn session_slot_clip(&self) -> Option<(u64, u64, u64)> {
+        let (track_id, scene) = self.session_slot?;
+        let clip = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)?
+            .session_slots
+            .get(&scene)?;
+        Some((track_id, scene, clip.id))
+    }
+
+    /// Keyboard launching: arrows select a slot, Enter launches it (Gate mode
+    /// plays while the key is held), Shift+Enter launches the scene, and 1-9
+    /// launch scenes 1-9 while Session has focus.
+    fn session_keys(&mut self, ui: &egui::Ui) {
+        if ui.ctx().wants_keyboard_input() {
+            return;
+        }
+        let (
+            left,
+            right,
+            up,
+            down,
+            enter,
+            enter_down,
+            shift,
+            digits,
+        ) = ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::Enter),
+                input.key_down(egui::Key::Enter),
+                input.modifiers.shift,
+                [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                    egui::Key::Num7,
+                    egui::Key::Num8,
+                    egui::Key::Num9,
+                ]
+                .map(|key| input.key_pressed(key)),
+            )
+        });
+        if left {
+            self.move_session_slot(-1, 0);
+        }
+        if right {
+            self.move_session_slot(1, 0);
+        }
+        if up {
+            self.move_session_slot(0, -1);
+        }
+        if down {
+            self.move_session_slot(0, 1);
+        }
+        // Gate mode plays only while the launch key is held.
+        if let Some(track) = self.session_gate.take()
+            && !enter_down
+        {
+            self.session_stop_track(track);
+        }
+        if enter {
+            match (shift, self.session_slot, self.session_slot_clip()) {
+                (false, _, Some((track, _, clip_id))) => {
+                    let gate = self
+                        .project
+                        .session
+                        .as_ref()
+                        .and_then(|session| session.launch(clip_id))
+                        .is_some_and(|launch| launch.mode == LaunchMode::Gate);
+                    self.session_launch_clip(track, clip_id);
+                    if gate {
+                        self.session_gate = Some(track);
+                    }
+                }
+                (true, Some((_, scene)), _) => self.session_launch_scene(scene),
+                _ => {}
+            }
+        }
+        if let Some(index) = digits.iter().position(|&pressed| pressed)
+            && let Some(scene) = self.scene_ids().get(index).copied()
+        {
+            self.session_launch_scene(scene);
         }
     }
 
@@ -186,8 +492,13 @@ impl Studio {
     }
 
     fn session_targets(&mut self, targets: &[(u64, Option<u64>)]) {
+        self.session_targets_at(targets, self.grid_ticks());
+    }
+
+    /// Queue a set of lane targets on the given grid step (`0` = immediate).
+    fn session_targets_at(&mut self, targets: &[(u64, Option<u64>)], grid: i64) {
         if self.playing && self.playback_view == View::Session {
-            let mut launch = SessionLaunch::new(self.grid_ticks());
+            let mut launch = SessionLaunch::new(grid);
             for (lane, track) in self.project.tracks.iter().enumerate() {
                 if let Some((_, clip)) = targets.iter().find(|(id, _)| *id == track.id) {
                     launch.tracks[lane] = clip.map_or(TrackLaunch::Stop, TrackLaunch::Clip);
@@ -231,6 +542,7 @@ impl Studio {
     }
 
     fn session_launch_scene(&mut self, scene: u64) {
+        let retempo = self.scene_retempo(scene);
         let targets: Vec<_> = self
             .project
             .tracks
@@ -238,11 +550,42 @@ impl Studio {
             .filter(|t| matches!(t.kind, TrackKind::Midi | TrackKind::Audio))
             .map(|t| (t.id, t.session_slots.get(&scene).map(|c| c.id)))
             .collect();
-        self.session_targets(&targets);
+        // The scene is the performance's new anchor: scene follow counts from
+        // the frame it starts on.
+        self.session_scene = Some((scene, if retempo { 0 } else { self.playhead_frame }));
+        if let Some(&id) = self.scene_ids().iter().find(|&&id| id == scene) {
+            let row = self
+                .scene_ids()
+                .iter()
+                .position(|&scene| scene == id)
+                .unwrap_or(0);
+            self.session_slot = Some((
+                self.session_slot.map_or_else(
+                    || {
+                        self.project
+                            .tracks
+                            .iter()
+                            .find(|t| matches!(t.kind, TrackKind::Midi | TrackKind::Audio))
+                            .map_or(0, |t| t.id)
+                    },
+                    |(track, _)| track,
+                ),
+                id,
+            ));
+            self.status = format!("Scene {:02}", row + 1);
+        }
+        if retempo {
+            // The rebuild restarted playback at frame 0: launch on the same
+            // frame so the scene and its tempo share one boundary.
+            self.session_targets_at(&targets, 0);
+        } else {
+            self.session_targets(&targets);
+        }
     }
 
     fn session_stop_track(&mut self, track: u64) {
-        if self.playing && self.playback_view == View::Session {
+        // With no engine attached the UI's own map is the only truth.
+        if self.playing && self.playback_view == View::Session && self.driver.is_some() {
             self.session_targets(&[(track, None)]);
         } else {
             self.session_active.remove(&track);
@@ -285,6 +628,229 @@ impl Studio {
         self.apply_library_drop(Some(track_id), item);
     }
 
+    /// Launch behaviour of the focused clip and tempo/meter/follow of its
+    /// scene: the controls behind the slot indicators.
+    fn session_launch_controls(&mut self, ui: &mut egui::Ui) {
+        let Some((track_id, scene)) = self.session_slot else {
+            return;
+        };
+        let scenes = self.scene_ids();
+        let scene_row = scenes.iter().position(|&id| id == scene).unwrap_or(0);
+        let clip_id = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.session_slots.get(&scene))
+            .map(|clip| clip.id);
+        let saved = clip_id
+            .and_then(|clip| self.project.session.as_ref().and_then(|s| s.launch(clip)));
+        let mut mode = saved.map_or(LaunchMode::Trigger, |launch| launch.mode);
+        let mut repeat = saved.map_or(RepeatRate::Quarter, |launch| launch.repeat);
+        let mut quantize = saved.map_or(LaunchQuantize::Global, |launch| launch.quantize);
+        let mut legato = saved.is_some_and(|launch| launch.legato);
+        let mut follow_on = saved.is_some_and(|launch| launch.follow.is_some());
+        let follow = saved.and_then(|launch| launch.follow).unwrap_or_default();
+        let mut follow_bars = follow.bars().unwrap_or(4);
+        let mut follow_linked = follow.bars().is_none();
+        let mut chance = follow.chance;
+        let mut step_a = follow.a;
+        let mut step_b = follow.b;
+        let scene_saved = self
+            .project
+            .session
+            .as_ref()
+            .and_then(|session| session.scene_setting(scene));
+        let mut tempo = scene_saved.and_then(|setting| setting.tempo);
+        let mut meter = scene_saved.and_then(|setting| setting.time_signature);
+        let scene_follow = scene_saved.and_then(|setting| setting.follow);
+        let mut scene_follow_on = scene_follow.is_some();
+        let scene_follow_now = scene_follow.unwrap_or_default();
+        let mut scene_bars = scene_follow_now.bars().unwrap_or(4);
+        let mut scene_chance = scene_follow_now.chance;
+        let mut scene_a = scene_follow_now.a;
+        let mut scene_b = scene_follow_now.b;
+        let mut changed = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("LAUNCH · SCENE {:02}", scene_row + 1))
+                    .font(eg_mono(9.0))
+                    .color(EG_ASH),
+            )
+            .help(
+                "LAUNCH CONTROLS",
+                "The focused slot's launch mode, quantize and follow action, and its scene's tempo and meter.",
+            );
+            if clip_id.is_some() {
+                egui::ComboBox::from_id_salt("clip-launch-mode")
+                    .width(84.0)
+                    .selected_text(mode.label())
+                    .show_ui(ui, |ui| {
+                        for choice in LaunchMode::ALL {
+                            changed |= ui
+                                .selectable_value(&mut mode, choice, choice.label())
+                                .changed();
+                        }
+                    })
+                    .response
+                    .help("LAUNCH MODE", "Trigger starts and loops, Gate plays while held, Toggle stops on a second press, Repeat restarts on its rate.");
+                if mode == LaunchMode::Repeat {
+                    egui::ComboBox::from_id_salt("clip-launch-repeat")
+                        .width(64.0)
+                        .selected_text(repeat.label())
+                        .show_ui(ui, |ui| {
+                            for choice in RepeatRate::ALL {
+                                changed |=
+                                    ui.selectable_value(&mut repeat, choice, choice.label()).changed();
+                            }
+                        })
+                        .response
+                        .help("REPEAT RATE", "Restart interval of a Repeat clip.");
+                }
+                egui::ComboBox::from_id_salt("clip-launch-quantize")
+                    .width(72.0)
+                    .selected_text(quantize.label())
+                    .show_ui(ui, |ui| {
+                        for choice in LaunchQuantize::ALL {
+                            changed |= ui
+                                .selectable_value(&mut quantize, choice, choice.label())
+                                .changed();
+                        }
+                    })
+                    .response
+                    .help("QUANTIZE", "This clip's launch step overrides the Session grid.");
+                changed |= ui
+                    .checkbox(&mut legato, "LEGATO")
+                    .on_hover_text("Start at the play position of the clip that was playing.")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut follow_on, "FOLLOW")
+                    .on_hover_text("Take an action after a number of bars, or after one clip pass.")
+                    .changed();
+                if follow_on {
+                    changed |= ui
+                        .checkbox(&mut follow_linked, "LINKED")
+                        .on_hover_text("Act after one pass of this clip instead of after N bars.")
+                        .changed();
+                    if !follow_linked {
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut follow_bars).range(1..=1024).suffix(" bars"))
+                            .changed();
+                    }
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut chance).range(0..=100).suffix("% A"))
+                        .on_hover_text("Chance of action A; the rest takes B.")
+                        .changed();
+                    changed |= follow_step_combo(ui, "clip-follow-a", &mut step_a, &scenes);
+                    changed |= follow_step_combo(ui, "clip-follow-b", &mut step_b, &scenes);
+                }
+            }
+            ui.separator();
+            let tempo_label = tempo.map_or_else(|| "TEMPO".to_string(), |t| format!("{:.1}", t.bpm()));
+            let mut tempo_on = tempo.is_some();
+            changed |= ui
+                .checkbox(&mut tempo_on, tempo_label)
+                .on_hover_text("Apply this tempo when the scene is launched.")
+                .changed();
+            if tempo_on {
+                let mut bpm = tempo.map_or(120.0, |t| t.bpm());
+                if ui
+                    .add(egui::DragValue::new(&mut bpm).range(20.0..=999.0).suffix(" BPM"))
+                    .changed()
+                    || tempo.is_none()
+                {
+                    tempo = daw_core::Tempo::from_bpm(bpm).ok();
+                    changed = true;
+                }
+            } else if !tempo_on && tempo.is_some() {
+                tempo = None;
+            }
+            let meter_label = meter.map_or_else(|| "METER".to_string(), |m| format!("{}/{}", m.numerator, m.denominator));
+            let mut meter_on = meter.is_some();
+            changed |= ui
+                .checkbox(&mut meter_on, meter_label)
+                .on_hover_text("Apply this meter from the scene's launch bar.")
+                .changed();
+            if meter_on {
+                let current = meter.unwrap_or_default();
+                egui::ComboBox::from_id_salt("scene-meter")
+                    .width(52.0)
+                    .selected_text(format!("{}/{}", current.numerator, current.denominator))
+                    .show_ui(ui, |ui| {
+                        for (numerator, denominator) in [(4_u8, 4_u8), (3, 4), (2, 4), (5, 4), (6, 8), (7, 8), (12, 8)] {
+                            let signature = daw_core::TimeSignature { numerator, denominator };
+                            if ui.selectable_value(&mut meter, Some(signature), format!("{numerator}/{denominator}")).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+            } else if !meter_on && meter.is_some() {
+                meter = None;
+            }
+            changed |= ui
+                .checkbox(&mut scene_follow_on, "SCENE FOLLOW")
+                .on_hover_text("Take an action after this scene has played.")
+                .changed();
+            if scene_follow_on {
+                changed |= ui
+                    .add(egui::DragValue::new(&mut scene_bars).range(1..=1024).suffix(" bars"))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut scene_chance).range(0..=100).suffix("% A"))
+                    .changed();
+                changed |= follow_step_combo(ui, "scene-follow-a", &mut scene_a, &scenes);
+                changed |= follow_step_combo(ui, "scene-follow-b", &mut scene_b, &scenes);
+            }
+        });
+
+        if clip_id.is_some() && (mode != saved.map_or(LaunchMode::Trigger, |launch| launch.mode)
+            || repeat != saved.map_or(RepeatRate::Quarter, |launch| launch.repeat)
+            || quantize != saved.map_or(LaunchQuantize::Global, |launch| launch.quantize)
+            || legato != saved.is_some_and(|launch| launch.legato)
+            || follow_on != saved.is_some_and(|launch| launch.follow.is_some()))
+        {
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        if let Some(clip_id) = clip_id {
+            let layout = self.project.session.as_mut().unwrap();
+            let launch = layout.launch_mut(clip_id);
+            launch.mode = mode;
+            launch.repeat = repeat;
+            launch.quantize = quantize;
+            launch.legato = legato;
+            launch.follow = follow_on.then(|| FollowAction {
+                after: if follow_linked {
+                    FollowAfter::Linked
+                } else {
+                    FollowAfter::Bars(follow_bars.max(1))
+                },
+                chance: chance.min(100),
+                a: step_a,
+                b: step_b,
+            });
+            layout.prune_launch(clip_id);
+        }
+        {
+            let layout = self.project.session.as_mut().unwrap();
+            let setting = layout.scene_setting_mut(scene);
+            setting.tempo = tempo;
+            setting.time_signature = meter;
+            setting.follow = scene_follow_on.then(|| FollowAction {
+                after: FollowAfter::Bars(scene_bars.max(1)),
+                chance: scene_chance.min(100),
+                a: scene_a,
+                b: scene_b,
+            });
+            layout.prune_scene_setting(scene);
+        }
+        self.dirty = true;
+        self.restart_for_edit();
+    }
+
     fn studio_session(&mut self, ui: &mut egui::Ui) {
         let mut launch_scene = None;
         let mut launch_clip = None;
@@ -307,17 +873,19 @@ impl Studio {
         let can_paste = self.channel_clipboard.is_some();
         let mut header_click = None;
         let mut open_channel = None;
+        let mut focus_slot: Option<(u64, u64)> = None;
 
+        self.session_keys(ui);
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("LAUNCH GRID").font(eg_mono(9.0)).color(EG_ASH))
                 .help("LAUNCH GRID", "Launched clips wait for the next grid step.");
             let layout = self.project.session.as_mut().unwrap();
             let before = layout.quantization;
-            egui::ComboBox::from_id_salt("launch_grid").selected_text(format!("{:?}", before)).show_ui(ui, |ui| {
-                ui.selectable_value(&mut layout.quantization, LaunchGrid::Sixteenth, "Sixteenth");
-                ui.selectable_value(&mut layout.quantization, LaunchGrid::Quarter, "Quarter");
-                ui.selectable_value(&mut layout.quantization, LaunchGrid::Bar, "Bar");
-            }).response.help("LAUNCH GRID", "Launched clips wait for this step.");
+            egui::ComboBox::from_id_salt("launch_grid").selected_text(before.label()).show_ui(ui, |ui| {
+                for grid in LaunchGrid::ALL {
+                    ui.selectable_value(&mut layout.quantization, grid, grid.label());
+                }
+            }).response.help("LAUNCH GRID", "Launched clips wait for this step; a clip may override it.");
             self.dirty |= before != layout.quantization;
             if ui.add_enabled(layout.scenes.len() < MAX_SCENES, egui::Button::new("+ SCENE"))
                 .help("ADD SCENE", "Add a row of clip slots.").clicked() {
@@ -332,6 +900,7 @@ impl Studio {
             }
             if ui.button("STOP ALL").help("STOP ALL", "Stop every playing clip.").clicked() { stop_all = true; }
         });
+        self.session_launch_controls(ui);
         ui.add_space(4.0);
 
         let scene_w = 114.0;
@@ -355,6 +924,7 @@ impl Studio {
         let playing = self.playing && self.playback_view == View::Session;
         let selected_track = self.selected_track;
         let selected_clip = self.selected_clip;
+        let focused_slot = self.session_slot;
         let active = &self.session_active;
         let meters = &self.session_meters;
         let track_meters = self.track_meters.clone();
@@ -516,6 +1086,9 @@ impl Studio {
                             Vec2::new(track_w - 8.0, row_h - 8.0));
                         let lane_response = ui.interact(slot,
                             egui::Id::new(("session_lane", scene, track.id)), Sense::click());
+                        if lane_response.clicked() {
+                            focus_slot = Some((track.id, scene_id));
+                        }
                         let id = track.id;
                         help_at(ui, slot, "CLIP SLOT", "Drop audio or MIDI onto an empty slot, or drag a device onto the track. Right-click for track actions.");
                         lane_response.context_menu(|ui| track_context_menu(
@@ -543,6 +1116,33 @@ impl Studio {
                             if is_selected {
                                 eg_crop_marks(&painter, slot, EG_EMBER);
                             }
+                            if focused_slot == Some((track.id, scene_id)) {
+                                painter.rect_stroke(slot, 2.0,
+                                    Stroke::new(2.0_f32, EG_EMBER_HI),
+                                    egui::StrokeKind::Inside);
+                            }
+                            let launch = self
+                                .project
+                                .session
+                                .as_ref()
+                                .and_then(|session| session.launch(clip.id));
+                            let mut tag = String::new();
+                            if let Some(launch) = launch {
+                                if launch.mode != LaunchMode::Trigger {
+                                    tag.push_str(&launch.mode.label().to_uppercase());
+                                }
+                                if launch.legato {
+                                    tag.push_str(" LEG");
+                                }
+                                if launch.follow.is_some() {
+                                    tag.push_str(" F");
+                                }
+                            }
+                            if !tag.is_empty() {
+                                painter.text(Pos2::new(slot.right() - 4.0, slot.top() + 7.0),
+                                    egui::Align2::RIGHT_CENTER, tag.trim(), eg_mono(8.0),
+                                    EG_VOID);
+                            }
                             let title = match &clip.kind {
                                 ClipKind::Midi(_) => track.name.clone(),
                                 ClipKind::Audio(audio) => audio.source.file_stem()
@@ -569,6 +1169,10 @@ impl Studio {
                                 eg_glow_line(&painter, [Pos2::new(slot.left() + 6.0, y),
                                     Pos2::new(slot.left() + 6.0 + (slot.width() - 12.0) * progress, y)],
                                     2.0, EG_EMBER);
+                                let key = Rect::from_min_size(
+                                    Pos2::new(slot.right() - 39.0, slot.top() + 18.0),
+                                    Vec2::new(32.0, 30.0));
+                                eg_progress_ring(&painter, key.center(), 11.0, progress, tone);
                             }
                             if let ClipKind::Audio(audio) = &clip.kind {
                                 if let Some(media) = self.media.get(&audio.source) {
@@ -588,9 +1192,9 @@ impl Studio {
                             }
                             let clip_response = ui.interact(slot,
                                 egui::Id::new(("session_select", clip.id)), Sense::click())
-                                .help("CLIP", format!("{}. Click to edit, right-click for actions.", status));
+                                .help("CLIP", format!("{}. Click to edit and launch with the keyboard, right-click for actions.", status));
                             if clip_response.clicked() {
-                                select = Some((track.id, clip.id));
+                                select = Some((track.id, clip.id, scene_id));
                             }
                             let id = track.id;
                             clip_response.context_menu(|ui| clip_context_menu(
@@ -613,6 +1217,11 @@ impl Studio {
                                 launch_clip = Some((track.id, clip.id));
                             }
                         } else {
+                            if focused_slot == Some((track.id, scene_id)) {
+                                painter.rect_stroke(slot, 2.0,
+                                    Stroke::new(2.0_f32, EG_EMBER_HI),
+                                    egui::StrokeKind::Inside);
+                            }
                             painter.rect_stroke(slot, 2.0,
                                 Stroke::new(1.0_f32, EG_LINE), egui::StrokeKind::Inside);
                             {
@@ -657,11 +1266,16 @@ impl Studio {
                     master_rect.min + Vec2::new(11.0, 42.0), Vec2::new(scene_w - 28.0, 4.0)),
                     master_meter, 16, false);
             });
-        if let Some((track, clip)) = select {
+        if let Some((track, clip, scene)) = select {
             self.selected_track = Some(track);
             self.selected_clip = Some(clip);
+            self.session_slot = Some((track, scene));
             self.detail = Detail::Clip;
             self.edit_focus = EditFocus::Clips;
+        }
+        if let Some((track, scene)) = focus_slot {
+            self.session_slot = Some((track, scene));
+            self.selected_track = Some(track);
         }
         if let Some(id) = header_click {
             self.selected_track = Some(id);
@@ -798,6 +1412,275 @@ mod piano_tests {
         assert!(studio.status.contains("empty Session slot"));
         fs::remove_file(path).unwrap();
     }
+    /// A two-track Session set with a clip in every scene, for the keyboard
+    /// and indicator tests.
+    fn launch_set(scenes: Vec<u64>) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Session;
+        studio.project = Project::new("Keys", Tempo::default());
+        studio.project.session = Some(daw_core::session::Session {
+            scenes,
+            ..daw_core::session::Session::default()
+        });
+        for id in [7_u64, 8] {
+            let mut track = Track::new(id, "Keys", TrackKind::Midi);
+            for &scene in studio.project.session.as_ref().unwrap().scenes.clone().iter() {
+                track.session_slots.insert(
+                    scene,
+                    Clip {
+                        id: 1_000 + id * 10 + scene,
+                        start: MusicalTime::ZERO,
+                        duration: MusicalTime::from_ticks(4 * PPQ),
+                        kind: ClipKind::Midi(MidiClip::default()),
+                        scale_override: None,
+                        take_id: None,
+                        groove: None,
+                        color: None,
+                    },
+                );
+            }
+            studio.project.tracks.push(track);
+        }
+        studio.project.prepare_session().unwrap();
+        studio
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn session_keyboard_selects_slots_and_launches_clips_and_scenes() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = launch_set(vec![1, 2, 3]);
+        let plain = egui::Modifiers::default();
+        let shift = egui::Modifiers {
+            shift: true,
+            ..egui::Modifiers::default()
+        };
+        // RawInput carries the held modifiers; the key event carries its own.
+        let frame = |studio: &mut Studio, events: Vec<egui::Event>| {
+            let modifiers = events
+                .iter()
+                .find_map(|event| match event {
+                    egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| studio.studio_session(ui));
+                },
+            )
+        };
+        frame(&mut studio, vec![]);
+        assert_eq!(studio.session_slot, None, "no slot is focused at first");
+        // From nothing, Right starts at the first track and Up stays on scene 1.
+        frame(&mut studio, vec![key_event(egui::Key::ArrowUp, plain, true)]);
+        assert_eq!(studio.session_slot, Some((7, 1)));
+        frame(&mut studio, vec![key_event(egui::Key::ArrowRight, plain, true)]);
+        assert_eq!(studio.session_slot, Some((8, 1)), "Right moves across tracks");
+        frame(&mut studio, vec![key_event(egui::Key::ArrowDown, plain, true)]);
+        assert_eq!(studio.session_slot, Some((8, 2)), "Down moves down scenes");
+        // A gate-mode clip plays only while Enter is held.
+        {
+            let layout = studio.project.session.as_mut().unwrap();
+            let clip = studio.project.tracks[1].session_slots[&2].id;
+            layout.launch_mut(clip).mode = LaunchMode::Gate;
+        }
+        frame(&mut studio, vec![key_event(egui::Key::Enter, plain, true)]);
+        assert_eq!(studio.session_active.get(&8), Some(&1_082));
+        assert_eq!(studio.session_gate, Some(8), "Gate holds while the key is down");
+        frame(&mut studio, vec![key_event(egui::Key::Enter, plain, false)]);
+        assert_eq!(studio.session_gate, None, "release lets the gate go");
+        studio.stop_playback();
+        assert!(!studio.playing);
+        // Shift+Enter launches the whole scene.
+        frame(&mut studio, vec![key_event(egui::Key::Enter, shift, true)]);
+        assert_eq!(studio.session_scene.map(|(scene, _)| scene), Some(2));
+        assert_eq!(studio.session_active.get(&7), Some(&1_072));
+        assert_eq!(studio.session_active.get(&8), Some(&1_082));
+        // Number keys launch scenes 1-9 in Session focus.
+        frame(&mut studio, vec![key_event(egui::Key::Num3, plain, true)]);
+        assert_eq!(
+            studio.session_scene.map(|(scene, _)| scene),
+            Some(3),
+            "number keys launch scenes 1-9"
+        );
+    }
+
+    #[test]
+    fn session_slot_shows_launch_mode_and_follow_indicators() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = launch_set(vec![1, 2]);
+        let clip = studio.project.tracks[0].session_slots[&1].id;
+        studio.session_slot = Some((7, 1));
+        {
+            let layout = studio.project.session.as_mut().unwrap();
+            let launch = layout.launch_mut(clip);
+            launch.mode = LaunchMode::Gate;
+            launch.legato = true;
+            launch.follow = Some(FollowAction::default());
+        }
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.studio_session(ui));
+            },
+        );
+        let labels: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            labels.iter().any(|label| label.contains("GATE") && label.contains("F")),
+            "the slot shows its launch mode and follow action: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label.starts_with("LAUNCH · SCENE 01")),
+            "the control strip follows the focused slot"
+        );
+        // The strip carries the saved values, not just the labels.
+        assert_eq!(
+            studio
+                .project
+                .session
+                .as_ref()
+                .unwrap()
+                .launch(clip)
+                .map(|launch| launch.mode),
+            Some(LaunchMode::Gate)
+        );
+    }
+
+    #[test]
+    fn session_slot_draws_a_progress_ring_for_the_playing_clip() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = launch_set(vec![1, 2]);
+        let clip = studio.project.tracks[0].session_slots[&1].id;
+        studio.session_active.insert(7, clip);
+        studio.playhead_frame = 24_000;
+        studio.playing = true;
+        studio.playback_view = View::Session;
+        studio.compiled_graph_with_live(false).unwrap();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.studio_session(ui));
+            },
+        );
+        let ring = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::epaint::Shape::Path(path) => {
+                path.points.len() > 2
+                    && !path.closed
+                    && path.stroke.color == egui::epaint::ColorMode::Solid(EG_EMBER)
+                    && path.points.iter().all(|point| point.y < 200.0)
+            }
+            _ => false,
+        });
+        assert!(ring, "the playing slot draws its progress ring");
+    }
+
+    #[test]
+    fn scene_tempo_applies_at_its_launch_and_survives_reopen() {
+        let mut studio = launch_set(vec![1, 2, 3]);
+        studio
+            .project
+            .session
+            .as_mut()
+            .unwrap()
+            .scene_setting_mut(3)
+            .tempo = Tempo::from_bpm(140.0).ok();
+        studio.session_launch_scene(3);
+        assert_eq!(studio.session_scene.map(|(scene, _)| scene), Some(3));
+        assert_eq!(
+            studio
+                .project
+                .tempo_map
+                .bpm_at(MusicalTime::ZERO)
+                .unwrap(),
+            140.0,
+            "launching the scene applies its tempo at the launch frame"
+        );
+        // Saved and reopened, the scene keeps the tempo that launching sets.
+        let bytes = daw_core::project_to_json(&studio.project, true).unwrap();
+        let loaded = daw_core::load_project_bytes(&bytes).unwrap();
+        assert_eq!(
+            loaded
+                .project
+                .session
+                .as_ref()
+                .and_then(|session| session.scene_setting(3))
+                .and_then(|setting| setting.tempo),
+            Tempo::from_bpm(140.0).ok()
+        );
+        assert_eq!(loaded.project.tempo_map.bpm_at(MusicalTime::ZERO).unwrap(), 140.0);
+        // A scene without a tempo leaves the clock alone.
+        let before = studio.project.tempo_map.bpm_at(MusicalTime::ZERO).unwrap();
+        studio.session_launch_scene(1);
+        assert_eq!(studio.project.tempo_map.bpm_at(MusicalTime::ZERO).unwrap(), before);
+    }
+
+    #[test]
+    fn scene_follow_queues_the_next_scene_on_its_boundary() {
+        let mut studio = launch_set(vec![1, 2, 3]);
+        studio.playing = true;
+        studio.playback_view = View::Session;
+        studio.project.session.as_mut().unwrap().scene_setting_mut(1).follow =
+            Some(FollowAction {
+                after: FollowAfter::Bars(2),
+                chance: 100,
+                a: FollowStep::Next,
+                b: FollowStep::Stop,
+            });
+        studio.session_launch_scene(1);
+        assert_eq!(studio.session_scene.map(|(scene, _)| scene), Some(1));
+        // Two bars at 120 BPM is 192000 frames; the launch grid is one bar, so
+        // the request is queued inside the last bar before the boundary.
+        studio.playhead_frame = 90_000;
+        studio.scene_follow_upkeep();
+        assert_eq!(
+            studio.session_scene.map(|(scene, _)| scene),
+            Some(1),
+            "nothing is queued before the final grid step"
+        );
+        studio.playhead_frame = 96_000;
+        studio.scene_follow_upkeep();
+        assert_eq!(
+            studio.session_scene.map(|(scene, _)| scene),
+            Some(2),
+            "the follow action queues the next scene on its boundary"
+        );
+        // It fires once: the next upkeep belongs to scene 2.
+        studio.scene_follow_upkeep();
+        assert_eq!(studio.session_scene.map(|(scene, _)| scene), Some(2));
+    }
+
     #[test]
     fn quantization_rounds_to_nearest_positive_step() {
         assert_eq!(snap_piano_tick(270, 240), 240);
