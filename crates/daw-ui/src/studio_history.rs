@@ -33,6 +33,9 @@ struct HistorySnapshot {
     selection: EditorSelection,
     /// Approximate memory this entry holds that its neighbour does not.
     bytes: usize,
+    /// Short description of the edit that produced the state this entry
+    /// restores ("Move 3 notes", "Add DELAY").
+    label: String,
 }
 
 struct ProjectHistory {
@@ -66,6 +69,7 @@ impl ProjectHistory {
                     project: self.last.clone(),
                     selection: self.last_selection.clone(),
                     bytes: 0,
+                    label: String::new(),
                 });
             }
             self.last = next;
@@ -95,6 +99,7 @@ impl ProjectHistory {
         // A gesture that ends where it started leaves no entry.
         if self.last.same_as(&before.project) { return; }
         before.bytes = before.project.unshared_bytes(Some(&self.last));
+        before.label = before.project.change_label(&self.last);
         self.push_undo(before);
         self.redo.clear();
     }
@@ -120,6 +125,8 @@ impl ProjectHistory {
             bytes: self.last.unshared_bytes(Some(&target.project)),
             project: self.last.clone(),
             selection,
+            // The edit being undone/redone is the one this state returns to.
+            label: target.label.clone(),
         };
         if redo { self.push_undo(current); } else { self.redo.push(current); }
         target.project.restore_into(project, &self.last);
@@ -148,6 +155,28 @@ impl ProjectHistory {
     }
 
     fn revision(&self) -> u64 { self.revision }
+
+    /// Number of undoable steps: the index of the current state.
+    fn position(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Every history state in time order, with a label per step. The first
+    /// label is an empty "start" row; the last entry is the current state.
+    /// `position` says which row is current.
+    fn rows(&self) -> Vec<String> {
+        let mut rows = Vec::with_capacity(self.undo.len() + self.redo.len() + 1);
+        rows.push("Start".to_string());
+        for entry in &self.undo {
+            rows.push(entry.label.clone());
+        }
+        // The redo stack's last entry is the next redo, so reversing it gives
+        // time order (nearest future first).
+        for entry in self.redo.iter().rev() {
+            rows.push(entry.label.clone());
+        }
+        rows
+    }
 
     fn can_undo(&self) -> bool {
         !self.undo.is_empty() || self.pending.is_some()
@@ -224,6 +253,71 @@ impl Studio {
             self.push_mixer_routes();
         } else {
             self.restart_for_edit();
+        }
+    }
+
+    /// Jump to history row `target` (0 = the start) with ordinary undo/redo
+    /// steps. A history panel click is never a separate snapshot stack.
+    fn history_jump_to(&mut self, target: usize) {
+        let total = self.history.position() + self.history.redo.len();
+        if target > total {
+            return;
+        }
+        // A step first commits any pending gesture, which can cancel the
+        // first undo's effect on `position()`; only two stalls in a row mean
+        // the move is impossible.
+        let mut guard = 0;
+        let mut stalls = 0;
+        while self.history.position() != target && guard < 10_000 && stalls < 2 {
+            let before = self.history.position();
+            self.history_step(self.history.position() < target);
+            guard += 1;
+            stalls = if self.history.position() == before { stalls + 1 } else { 0 };
+        }
+        if self.history.position() == target {
+            self.status = format!("History: step {target} of {total}");
+        }
+    }
+
+    /// View → History: every recorded step with its label. Clicking a row
+    /// moves the project there with the same undo/redo the keyboard uses.
+    fn history_panel(&mut self, ctx: &egui::Context) {
+        if !self.history_panel_open {
+            return;
+        }
+        let rows = self.history.rows();
+        let position = self.history.position();
+        let mut open = true;
+        let mut chosen = None;
+        eg_window("history")
+            .open(&mut open)
+            .default_size(Vec2::new(300.0, 360.0))
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("click a step to jump there. it runs the same undo and redo as ctrl+z and ctrl+shift+z.")
+                    .font(eg_mono(10.0)).color(EG_ASH));
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    for (index, label) in rows.iter().enumerate() {
+                        let text = if index == 0 {
+                            "start".to_string()
+                        } else if index == position {
+                            format!("{index} · {label} · now")
+                        } else if index > position {
+                            format!("{index} · {label} · redo")
+                        } else {
+                            format!("{index} · {label}")
+                        };
+                        if ui.selectable_label(index == position, text).clicked() && index != position {
+                            chosen = Some(index);
+                        }
+                    }
+                });
+            });
+        if let Some(target) = chosen {
+            self.history_jump_to(target);
+        } else if !open {
+            self.history_panel_open = false;
         }
     }
 }
@@ -350,5 +444,91 @@ mod history_tests {
             .any(|t| t.all_clips().any(|c| c.id == *id)));
         assert_eq!(track, None);
         assert_eq!(clip, None);
+    }
+
+    #[test]
+    fn every_committed_step_gets_a_readable_label() {
+        let mut project = Project::new("Labelled", Tempo::from_bpm(120.0).unwrap());
+        let mut track = Track::new(1, "Lead", TrackKind::Midi);
+        track.clips.push(Clip {
+            id: 2,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![
+                MidiNote { pitch: 60, velocity: 100, muted: false,
+                    start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
+                MidiNote { pitch: 64, velocity: 100, muted: false,
+                    start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
+                MidiNote { pitch: 67, velocity: 100, muted: false,
+                    start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
+            ])),
+            scale_override: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        project.tracks.push(track);
+        let mut history = ProjectHistory::new(&project);
+        let none = EditorSelection::default();
+
+        // Three notes move: the label names the edit, not a generic change.
+        if let ClipKind::Midi(midi) = &mut project.tracks[0].clips[0].kind {
+            for note in &mut midi.notes[..3] {
+                note.start = MusicalTime::from_ticks(PPQ / 2);
+            }
+        }
+        history.observe(&mut project, none.clone(), false);
+        // A fader move.
+        project.tracks[0].volume = 0.4;
+        history.observe(&mut project, none.clone(), false);
+        // Rename the track.
+        project.tracks[0].name = "New name".into();
+        history.observe(&mut project, none.clone(), false);
+        // Add an effect.
+        project.tracks[0]
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Delay));
+        history.observe(&mut project, none.clone(), false);
+
+        let rows = history.rows();
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows[0], "Start");
+        assert_eq!(rows[1], "Move 3 notes");
+        assert_eq!(rows[2], "Move fader");
+        assert_eq!(rows[3], "Rename track");
+        assert!(rows[4].starts_with("Add "), "effect label: {}", rows[4]);
+        assert!(rows[4].contains("DELAY"), "effect label: {}", rows[4]);
+    }
+
+    #[test]
+    fn jumping_to_a_step_matches_that_many_undo_and_redo_commands() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Jump", Tempo::from_bpm(120.0).unwrap());
+        studio.project.tracks.push(Track::new(1, "A", TrackKind::Midi));
+        studio.history = ProjectHistory::new(&studio.project);
+        let none = EditorSelection::default();
+        let mut states = vec![studio.project.clone()];
+        for step in 0..5 {
+            studio.project.tracks[0].volume = (step + 1) as f32 / 10.0;
+            studio.history.observe(&mut studio.project, none.clone(), false);
+            states.push(studio.project.clone());
+        }
+        assert_eq!(studio.history.rows().len(), 6);
+
+        // Back to step 2 exactly as five keyboard undos would, then forward.
+        studio.history_jump_to(2);
+        assert_eq!(studio.project, states[2]);
+        assert_eq!(studio.history.position(), 2);
+        studio.history_jump_to(4);
+        assert_eq!(studio.project, states[4]);
+        assert_eq!(studio.history.position(), 4);
+        studio.history_jump_to(0);
+        assert_eq!(studio.project, states[0]);
+        assert_eq!(studio.history.position(), 0);
+        assert!(studio.history.can_redo());
+        // Row 5 restores the full edited state.
+        studio.history_jump_to(5);
+        assert_eq!(studio.project, states[5]);
+        assert!(!studio.history.can_redo());
     }
 }

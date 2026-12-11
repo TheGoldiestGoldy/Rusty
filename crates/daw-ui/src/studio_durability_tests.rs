@@ -226,15 +226,22 @@ mod durability_tests {
         let dir = temp_dir("autosave");
         let legacy = dir.join("autosave-1000.slate.json");
         fs::write(&legacy, b"{}").unwrap();
+        // Rotation only removes completed project files, so the fixtures are
+        // real project bytes.
+        let valid = daw_core::project_to_json(
+            &Project::new("Rotating", Tempo::from_bpm(120.0).unwrap()),
+            false,
+        )
+        .unwrap();
         for second in 0..8u64 {
-            write_autosave(&dir, b"{}", 1_000 + second, AUTOSAVE_KEEP_DEFAULT).unwrap();
+            write_autosave(&dir, &valid, 1_000 + second, AUTOSAVE_KEEP_DEFAULT).unwrap();
         }
         let list = list_autosaves(&dir);
         let names: Vec<_> = list.iter().map(|e| e.written).collect();
         assert_eq!(names, [1007, 1006, 1005, 1004, 1003]);
         assert_eq!(fs::read(&legacy).unwrap(), b"{}", "old files stay on disk");
         // Two autosaves in the same second never overwrite each other.
-        write_autosave(&dir, b"{}", 1007, AUTOSAVE_KEEP_DEFAULT).unwrap();
+        write_autosave(&dir, &valid, 1007, AUTOSAVE_KEEP_DEFAULT).unwrap();
         assert!(dir.join("autosave-1008.rusty").is_file());
         assert_eq!(age_label(1000, 1000 + 125), "2 min ago");
         fs::remove_dir_all(&dir).unwrap();

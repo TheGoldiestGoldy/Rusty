@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Launch 230: interrupted saves, stale session locks, backup rotation,
+// recover-newer selection, templates, the default template and history jumps.
+// Every test works in a disposable profile under the system temp folder; no
+// test reads or writes the real user profile.
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    fn profile(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rusty-230-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn project_named(name: &str, tracks: usize) -> Project {
+        let mut project = Project::new(name, Tempo::from_bpm(120.0).unwrap());
+        for id in 0..tracks as u64 {
+            project
+                .tracks
+                .push(Track::new(id + 1, format!("T{id}"), TrackKind::Midi));
+        }
+        project
+    }
+
+    fn bytes_of(project: &Project) -> Vec<u8> {
+        daw_core::project_to_json(project, false).unwrap()
+    }
+
+    fn audio_clip(id: u64, path: PathBuf) -> Clip {
+        Clip {
+            id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(daw_core::model::AudioClip::new(path)),
+            scale_override: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        }
+    }
+
+    fn studio_in(root: &Path) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.state_root = Some(root.join("state"));
+        studio.templates_root = Some(root.join("Templates"));
+        studio.settings.config_dir = Some(root.join("config"));
+        studio
+    }
+
+    // ---- interrupted save -------------------------------------------------
+
+    #[test]
+    fn an_interrupted_save_keeps_the_saved_file_and_offers_the_newest_complete_autosave() {
+        let dir = profile("interrupted");
+        let saved = dir.join("Song.rusty");
+        let saved_bytes = bytes_of(&project_named("Song", 1));
+        fs::write(&saved, &saved_bytes).unwrap();
+        // A crash mid-save leaves only the temp file the atomic writer owns.
+        let leftover = dir.join(".Song.rusty.99999.1.tmp");
+        fs::write(&leftover, b"{\"name\":\"half writ").unwrap();
+        // Autosaves: a complete newer one, then a newest that was cut short
+        // (for example by a full disk before the writer was atomic).
+        let autosaves = dir.join("autosaves");
+        let complete = write_autosave(&autosaves, &bytes_of(&project_named("Song", 3)), 5_000, 5).unwrap();
+        let truncated_bytes = bytes_of(&project_named("Song", 4));
+        let truncated = autosaves.join("autosave-6000.rusty");
+        fs::write(&truncated, &truncated_bytes[..truncated_bytes.len() / 2]).unwrap();
+
+        let list = list_autosaves(&autosaves);
+        assert_eq!(list[0].path, truncated, "newest file is the damaged one");
+        assert!(list[0].preview.is_none());
+        let newest = newest_valid_autosave(&list).expect("a complete autosave exists");
+        assert_eq!(newest.path, complete);
+        assert_eq!(newest.preview.as_ref().unwrap().tracks, 3);
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.recover_from(newest.path.clone());
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.project.tracks.len(), 3, "recovered contents");
+        assert!(studio.project_path.is_none(), "recovery never targets the autosave");
+
+        // Nothing the user or the crash left behind was touched.
+        assert_eq!(fs::read(&saved).unwrap(), saved_bytes);
+        assert_eq!(fs::read(&truncated).unwrap(), truncated_bytes[..truncated_bytes.len() / 2]);
+        assert!(leftover.is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_atomic_save_leaves_the_target_and_no_temp_file() {
+        let dir = profile("atomic");
+        let target = dir.join("Song.rusty");
+        fs::write(&target, b"original").unwrap();
+        // Renaming a file onto a directory fails after the temp is written.
+        let blocked = dir.join("blocked.rusty");
+        fs::create_dir(&blocked).unwrap();
+        assert!(atomic_save_project(&blocked, b"new").is_err());
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        atomic_save_project(&target, b"replacement").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"replacement");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ---- session lock -----------------------------------------------------
+
+    fn lock(pid: u32, start_time: u64, project: &str, path: Option<PathBuf>) -> SessionLock {
+        SessionLock { pid, start_time, project: project.into(), path, written: unix_now() }
+    }
+
+    fn write_lock_file(dir: &Path, lock: &SessionLock) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("session.lock"), serde_json::to_vec(&lock.to_json()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_stale_lock_is_recoverable_and_a_live_one_is_not() {
+        let root = profile("locks");
+        let own_start = process_start_time(std::process::id()).expect("/proc is available");
+        let parent = std::os::unix::process::parent_id();
+        let parent_start = process_start_time(parent).expect("parent runs");
+
+        // Stale: the PID exists (it is ours) but with a different start time,
+        // which is what a recycled PID looks like. Autosave holds 2 tracks.
+        let stale = root.join("stale-song");
+        write_lock_file(&stale, &lock(std::process::id(), own_start + 1, "Stale song", None));
+        write_autosave(&stale, &bytes_of(&project_named("Stale song", 2)), 7_000, 5).unwrap();
+        // Live: another running process with the matching start time.
+        let live = root.join("live-song");
+        write_lock_file(&live, &lock(parent, parent_start, "Live song", None));
+        write_autosave(&live, &bytes_of(&project_named("Live song", 1)), 7_000, 5).unwrap();
+        // Not locks: a folder without one and one with a garbage lock file.
+        fs::create_dir_all(root.join("no-lock")).unwrap();
+        fs::create_dir_all(root.join("garbage")).unwrap();
+        fs::write(root.join("garbage/session.lock"), b"not json").unwrap();
+
+        let sessions = scan_sessions(&root);
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        let stale_session = sessions.iter().find(|s| s.dir == stale).unwrap();
+        let live_session = sessions.iter().find(|s| s.dir == live).unwrap();
+        assert!(!stale_session.live && stale_session.can_recover());
+        assert!(live_session.live && !live_session.can_recover() && !live_session.can_save_as());
+
+        // Recovering the stale session restores its autosave and releases
+        // only its own stale lock; the autosave stays on disk.
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.recover_session(stale_session);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.project.name, "Stale song");
+        assert_eq!(studio.project.tracks.len(), 2);
+        assert!(!stale.join("session.lock").exists());
+        assert!(stale.join("autosave-7000.rusty").is_file());
+        // A live owner's lock is never removed on its behalf.
+        studio.release_stale_lock(live_session);
+        assert!(live.join("session.lock").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_window_writes_its_own_lock_and_a_clean_exit_releases_it() {
+        let root = profile("own-lock");
+        let mut studio = studio_in(&root);
+        studio.project.name = "Mine".into();
+        studio.write_own_lock();
+        let dir = studio.autosave_dir();
+        assert!(dir.join("session.lock").is_file());
+        // Our own live lock is not offered back to us at startup.
+        assert!(scan_sessions(&studio.autosaves_root()).is_empty());
+        // Renaming the project moves the lock instead of leaving a stale one.
+        studio.project.name = "Renamed".into();
+        studio.write_own_lock();
+        assert!(!dir.join("session.lock").exists());
+        assert!(studio.autosave_dir().join("session.lock").is_file());
+        studio.release_own_lock();
+        assert!(!studio.autosave_dir().join("session.lock").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_crash_leaves_a_lock_that_the_next_start_offers_for_recovery() {
+        let root = profile("crash-restart");
+        let mut crashed = studio_in(&root);
+        crashed.project = project_named("Crash song", 2);
+        crashed.write_own_lock();
+        let autosave = write_autosave(&crashed.autosave_dir(), &bytes_of(&crashed.project), unix_now(), 5).unwrap();
+        // The process dies: no release. Its recorded start time no longer
+        // matches any running process, as after a reboot or PID reuse.
+        let lock_path = crashed.autosave_dir().join("session.lock");
+        let mut recorded = read_session_lock(&crashed.autosave_dir()).unwrap();
+        recorded.start_time += 1;
+        fs::write(&lock_path, serde_json::to_vec(&recorded.to_json()).unwrap()).unwrap();
+
+        let mut next = studio_in(&root);
+        next.refresh_sessions();
+        assert!(next.show_sessions);
+        assert_eq!(next.pending_sessions.len(), 1);
+        assert_eq!(next.pending_sessions[0].newest.as_ref().unwrap().path, autosave);
+        let session = next.pending_sessions[0].clone();
+        next.recover_session(&session);
+        assert_eq!(next.project.tracks.len(), 2);
+        assert!(autosave.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // ---- rotation and recover-newer ----------------------------------------
+
+    #[test]
+    fn rotation_keeps_the_newest_complete_autosaves_and_every_damaged_file() {
+        let dir = profile("rotation");
+        let valid = bytes_of(&project_named("Rot", 1));
+        let damaged_old = dir.join("autosave-100.rusty");
+        fs::write(&damaged_old, b"{ broken").unwrap();
+        let foreign = dir.join("notes.txt");
+        fs::write(&foreign, b"mine").unwrap();
+        for second in 0..6u64 {
+            write_autosave(&dir, &valid, 1_000 + second, 3).unwrap();
+        }
+        // A damaged newest file neither counts toward keep nor pushes a
+        // complete one out.
+        let damaged_new = dir.join("autosave-9000.rusty");
+        fs::write(&damaged_new, b"{ broken").unwrap();
+        rotate_autosaves_protecting(&dir, 3, None);
+        let valid_written: Vec<u64> = list_autosaves(&dir)
+            .iter()
+            .filter(|e| e.preview.is_some())
+            .map(|e| e.written)
+            .collect();
+        assert_eq!(valid_written, [1005, 1004, 1003]);
+        assert!(damaged_old.is_file() && damaged_new.is_file() && foreign.is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recover_marks_autosaves_newer_than_the_saved_file() {
+        let entry = |written| AutosaveEntry { path: PathBuf::new(), written, bytes: 0, preview: None };
+        assert!(autosave_is_newer_than_saved(&entry(2_000), Some(1_000)));
+        assert!(!autosave_is_newer_than_saved(&entry(1_000), Some(1_000)));
+        assert!(!autosave_is_newer_than_saved(&entry(500), Some(1_000)));
+        assert!(!autosave_is_newer_than_saved(&entry(2_000), None), "never saved: nothing to compare");
+    }
+
+    // ---- templates -----------------------------------------------------------
+
+    #[test]
+    fn a_template_round_trips_with_its_own_media_and_its_own_ids() {
+        let root = profile("template");
+        let source = root.join("Samples");
+        fs::create_dir_all(&source).unwrap();
+        let sample = source.join("kick.wav");
+        fs::write(&sample, b"kick bytes").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("My Beat", 0);
+        let mut audio = Track::new(1, "Drums", TrackKind::Audio);
+        audio.clips.push(audio_clip(2, sample.clone()));
+        let mut bus = Track::new(3, "Bus", TrackKind::Group);
+        let mut member = Track::new(4, "Member", TrackKind::Audio);
+        member.group_id = Some(bus.id);
+        bus.volume = 0.8;
+        studio.project.tracks.extend([audio, bus, member]);
+        studio.history = ProjectHistory::new(&studio.project);
+
+        let template = studio.save_as_template("My Beat!").unwrap();
+        assert_eq!(template.slug, "My-Beat");
+        let dir = template.project.parent().unwrap().to_path_buf();
+        assert_eq!(fs::read(dir.join("media/kick.wav")).unwrap(), b"kick bytes");
+        assert_eq!(fs::read(&sample).unwrap(), b"kick bytes", "the original sample stays");
+        let template_bytes = fs::read(&template.project).unwrap();
+
+        // Saving the same name again is refused and changes nothing.
+        let error = studio.save_as_template("My Beat").unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(fs::read(&template.project).unwrap(), template_bytes);
+        assert!(studio.save_as_template("!!!").is_err(), "an unusable name");
+        assert_eq!(list_templates(studio.templates_root.as_ref().unwrap()).len(), 1);
+
+        // New from template, after the original sample is gone.
+        fs::remove_file(&sample).unwrap();
+        let before_max = studio.project.next_object_id().unwrap();
+        studio.project = project_named("Other", 1);
+        studio.instantiate_template(&template).unwrap();
+        assert!(studio.project_path.is_none() && studio.dirty);
+        assert_eq!(studio.project.tracks.len(), 3);
+        assert!(
+            studio.project.tracks.iter().all(|t| t.id >= before_max),
+            "every track id moved past the template's id space"
+        );
+        let group = studio.project.tracks.iter().find(|t| t.kind == TrackKind::Group).unwrap().id;
+        let member = studio.project.tracks.iter().find(|t| t.name == "Member").unwrap();
+        assert_eq!(member.group_id, Some(group), "references moved with their targets");
+        let ClipKind::Audio(clip) = &studio.project.tracks[0].clips[0].kind else { panic!() };
+        assert_eq!(fs::read(&clip.source).unwrap(), b"kick bytes");
+        assert!(clip.source.starts_with(studio.template_instance.as_ref().unwrap()));
+        assert_eq!(fs::read(&template.project).unwrap(), template_bytes, "template untouched");
+
+        // A second project from the same template is independent.
+        let first_instance = studio.template_instance.clone().unwrap();
+        studio.instantiate_template(&template).unwrap();
+        assert_ne!(studio.template_instance.as_ref().unwrap(), &first_instance);
+        assert!(!first_instance.exists(), "the replaced instance's copies are discarded");
+        assert_eq!(fs::read(dir.join("media/kick.wav")).unwrap(), b"kick bytes");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_template_refuses_to_save_when_its_media_is_missing_and_leaves_no_folder() {
+        let root = profile("template-missing");
+        let mut studio = studio_in(&root);
+        studio.project = project_named("Gone", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, root.join("missing.wav")));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let error = studio.save_as_template("Gone").unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert!(!studio.templates_root.as_ref().unwrap().join("Gone").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_default_template_opens_at_launch_and_never_over_a_command_line_project() {
+        let root = profile("default-template");
+        let mut studio = studio_in(&root);
+        studio.project = project_named("Starter kit", 2);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.save_as_template("Starter kit").unwrap();
+        studio.set_default_template("Starter-kit");
+        assert_eq!(
+            AppSettings::load(Some(root.join("config"))).default_template,
+            "Starter-kit"
+        );
+        // A bad stored value is ignored on load.
+        fs::write(root.join("config/default-template"), "../../escape\n").unwrap();
+        assert_eq!(AppSettings::load(Some(root.join("config"))).default_template, "");
+        studio.set_default_template("../escape");
+        assert_eq!(studio.settings.default_template, "Starter-kit");
+
+        // Fresh launch: starter project replaced by the template.
+        let mut launch = studio_in(&root);
+        launch.settings.default_template = "Starter-kit".into();
+        launch.project = project_named("Demo", 5);
+        launch.open_default_template_if_set();
+        assert_eq!(launch.project.tracks.len(), 2);
+        assert!(launch.project_path.is_none() && launch.dirty);
+        // A named project from the command line wins.
+        let mut cli = studio_in(&root);
+        cli.settings.default_template = "Starter-kit".into();
+        cli.project = project_named("Opened", 4);
+        cli.project_path = Some(root.join("Opened.rusty"));
+        cli.open_default_template_if_set();
+        assert_eq!(cli.project.tracks.len(), 4);
+        // A deleted template falls back to the starter and says nothing odd.
+        let mut missing = studio_in(&root);
+        missing.settings.default_template = "Deleted".into();
+        missing.project = project_named("Demo", 5);
+        missing.open_default_template_if_set();
+        assert_eq!(missing.project.tracks.len(), 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // ---- history -----------------------------------------------------------
+
+    #[test]
+    fn history_jumps_land_on_the_state_n_stepwise_undos_or_redos_reach() {
+        let mut jumped = Studio::with_sample_rate(48_000);
+        let mut stepped = Studio::with_sample_rate(48_000);
+        for studio in [&mut jumped, &mut stepped] {
+            studio.project = project_named("Hist", 1);
+            studio.history = ProjectHistory::new(&studio.project);
+            for step in 1..=6 {
+                studio.project.tracks[0].volume = step as f32 / 10.0;
+                if step % 2 == 0 {
+                    studio.project.tracks[0].name = format!("Name {step}");
+                }
+                studio.history.observe(&mut studio.project, EditorSelection::default(), false);
+            }
+        }
+        let rows = jumped.history.rows();
+        // Backward: jump to 2 == four stepwise undos.
+        jumped.history_jump_to(2);
+        for _ in 0..4 {
+            stepped.history_step(false);
+        }
+        assert_eq!(jumped.project, stepped.project);
+        assert_eq!(jumped.history.position(), stepped.history.position());
+        // Forward: jump to 5 == three stepwise redos.
+        jumped.history_jump_to(5);
+        for _ in 0..3 {
+            stepped.history_step(true);
+        }
+        assert_eq!(jumped.project, stepped.project);
+        // Jumping never relabels or reorders the list the user clicked in.
+        assert_eq!(jumped.history.rows(), rows);
+        // A new edit after a jump back drops the redo steps, as after Ctrl+Z.
+        jumped.history_jump_to(1);
+        jumped.project.tracks[0].pan = 0.5;
+        jumped.history.observe(&mut jumped.project, EditorSelection::default(), false);
+        assert_eq!(jumped.history.rows().len(), 3);
+        assert_eq!(jumped.history.rows()[2], "Pan track");
+    }
+
+    #[test]
+    fn a_foreign_lock_is_never_overwritten_or_deleted_by_this_window() {
+        let root = profile("foreign-lock");
+        let mut studio = studio_in(&root);
+        studio.project = project_named("Shared", 1);
+        let dir = studio.autosave_dir();
+        let own_start = process_start_time(std::process::id()).unwrap();
+        // A crashed session of the same project name left its lock behind.
+        let stale = lock(std::process::id(), own_start + 1, "Shared", None);
+        write_lock_file(&dir, &stale);
+        write_autosave(&dir, &bytes_of(&studio.project), 4_000, 5).unwrap();
+        studio.refresh_sessions();
+        assert_eq!(studio.pending_sessions.len(), 1);
+        // Startup claims and a clean exit leave the offer intact.
+        studio.write_own_lock();
+        studio.release_own_lock();
+        assert_eq!(read_session_lock(&dir).as_ref(), Some(&stale));
+        // Recovering removes exactly that lock, and the new lock survives it.
+        let session = studio.pending_sessions[0].clone();
+        studio.recover_session(&session);
+        assert!(lock_is_ours(&dir), "recovery leaves this window's own lock");
+        assert!(dir.join("autosave-4000.rusty").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_a_live_session_read_only_leaves_its_lock_alone() {
+        let root = profile("live-readonly");
+        let saved = root.join("Live.rusty");
+        fs::write(&saved, bytes_of(&project_named("Live", 1))).unwrap();
+        let mut studio = studio_in(&root);
+        let parent = std::os::unix::process::parent_id();
+        let owner = lock(parent, process_start_time(parent).unwrap(), "Live", Some(saved.clone()));
+        let mut probe = studio_in(&root);
+        probe.project.name = "Live".into();
+        probe.project_path = Some(saved.clone());
+        let dir = probe.autosave_dir();
+        write_lock_file(&dir, &owner);
+        let session = StaleSession { dir: dir.clone(), lock: owner.clone(), newest: None, live: true };
+        studio.open_session_read_only(&session);
+        assert!(studio.read_only.is_some(), "{:?}", studio.error);
+        assert_eq!(read_session_lock(&dir).as_ref(), Some(&owner));
+        studio.release_own_lock();
+        assert_eq!(read_session_lock(&dir).as_ref(), Some(&owner));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn template_media_is_kept_until_a_saved_file_is_shown_independent() {
+        let root = profile("instance-keep");
+        let sample = root.join("a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("T", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let template = studio.save_as_template("T").unwrap();
+        studio.instantiate_template(&template).unwrap();
+        let instance = studio.template_instance.clone().unwrap();
+        // No dialog is shown: the first save collects without asking.
+        assert!(studio.wants_media_copy(true));
+        assert!(
+            studio.wants_media_copy(false),
+            "later saves collect while the project references the instance"
+        );
+        // A project path with no readable file proves nothing: the copies stay.
+        studio.project_path = Some(root.join("Missing.rusty"));
+        studio.discard_template_instance();
+        assert!(instance.join("media/a.wav").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quitting_or_replacing_an_unsaved_template_project_leaves_no_copy() {
+        let root = profile("instance-unsaved");
+        let sample = root.join("a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("T", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let template = studio.save_as_template("T").unwrap();
+        for _ in 0..3 {
+            studio.instantiate_template(&template).unwrap();
+        }
+        studio.discard_template_instance();
+        let left: Vec<_> = fs::read_dir(root.join("Templates/.instances")).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_template_instances_are_swept_but_live_and_foreign_ones_are_not() {
+        let root = profile("instance-sweep");
+        let instances = root.join("Templates/.instances");
+        fs::create_dir_all(&instances).unwrap();
+        let mine = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        // A pid that cannot be running: above the kernel's pid limit.
+        let dead = instances.join("Kit-4294967295-12345");
+        let live_self = instances.join(format!("Kit-{mine}-1"));
+        let live_parent = instances.join(format!("Kit-{parent}-2"));
+        let foreign_name = instances.join("my-notes");
+        let not_plain = instances.join("a b-4294967295-3");
+        for dir in [&dead, &live_self, &live_parent, &foreign_name, &not_plain] {
+            fs::create_dir_all(dir.join("media")).unwrap();
+            fs::write(dir.join("media/x.wav"), b"x").unwrap();
+        }
+        // A dead-pid name that is a link or a file is never followed or removed.
+        let target = root.join("precious");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep"), b"k").unwrap();
+        let link = instances.join("Kit-4294967294-9");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = instances.join("Kit-4294967293-9");
+        fs::write(&file, b"f").unwrap();
+
+        assert_eq!(sweep_stale_template_instances(&root.join("Templates"), &[]), 1);
+        assert!(!dead.exists());
+        for kept in [&live_self, &live_parent, &foreign_name, &not_plain] {
+            assert!(kept.join("media/x.wav").is_file(), "{kept:?}");
+        }
+        assert!(target.join("keep").is_file());
+        assert!(fs::symlink_metadata(&link).is_ok() && file.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_template_project_stays_self_contained_through_repeated_saves() {
+        let root = profile("template-saves");
+        let sample = root.join("a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("T", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let template = studio.save_as_template("T").unwrap();
+        studio.instantiate_template(&template).unwrap();
+        let instance = studio.template_instance.clone().unwrap();
+        // The fixture is not decodable audio, so loading reported it.
+        studio.error = None;
+
+        // First save: collected without a dialog.
+        let project_file = root.join("Out/Out.rusty");
+        let collect = studio.wants_media_copy(true);
+        assert!(collect);
+        studio.start_save_with_media(project_file.clone(), collect);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let first = String::from_utf8(fs::read(&project_file).unwrap()).unwrap();
+        assert!(!first.contains(".instances"), "{first}");
+
+        // A later plain Save would otherwise rewrite the in-memory instance
+        // paths into the file; it must collect again instead.
+        studio.project.tracks[0].volume = 0.5;
+        studio.history.observe(&mut studio.project, EditorSelection::default(), false);
+        let collect = studio.wants_media_copy(false);
+        assert!(collect, "the open project still references the instance folder");
+        studio.start_save_with_media(project_file.clone(), collect);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let second = String::from_utf8(fs::read(&project_file).unwrap()).unwrap();
+        assert!(!second.contains(".instances"), "{second}");
+        let saved = daw_core::load_project_bytes(second.as_bytes()).unwrap();
+        let ClipKind::Audio(clip) = &saved.project.tracks[0].clips[0].kind else { panic!() };
+        assert!(clip.source.is_relative(), "{:?}", clip.source);
+        assert_eq!(fs::read(root.join("Out").join(&clip.source)).unwrap(), b"abc");
+        assert!(instance.join("media/a.wav").is_file(), "kept while the project is open");
+        // Leaving the project (or quitting) removes the copies: the saved
+        // file never pointed into them, so no audio is lost.
+        studio.discard_template_instance();
+        assert!(!instance.exists(), "the saved project leaves no instance copy");
+        assert_eq!(fs::read(root.join("Out").join(&clip.source)).unwrap(), b"abc");
+        let leftovers: Vec<_> = fs::read_dir(root.join("Templates/.instances")).unwrap().collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rotation_never_deletes_the_file_just_written_even_with_a_skewed_clock() {
+        let dir = profile("skew");
+        let valid = bytes_of(&project_named("Skew", 1));
+        // Five autosaves stamped far in the future (a clock that ran ahead).
+        for step in 0..5u64 {
+            write_autosave(&dir, &valid, 4_000_000_000 + step, 5).unwrap();
+        }
+        let fresh = write_autosave(&dir, &valid, 1_000, 5).unwrap();
+        assert!(fresh.is_file(), "the fresh autosave survives rotation");
+        let complete = list_autosaves(&dir).iter().filter(|e| e.preview.is_some()).count();
+        assert_eq!(complete, 5, "keep is still honoured");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discarding_a_dead_session_stops_the_offer_but_keeps_its_autosaves() {
+        let root = profile("discard");
+        let mut studio = studio_in(&root);
+        studio.project = project_named("Gone", 1);
+        let dir = studio.autosave_dir();
+        let own_start = process_start_time(std::process::id()).unwrap();
+        write_lock_file(&dir, &lock(std::process::id(), own_start + 1, "Gone", None));
+        write_autosave(&dir, &bytes_of(&studio.project), 3_000, 5).unwrap();
+        studio.refresh_sessions();
+        assert_eq!(studio.pending_sessions.len(), 1);
+        let session = studio.pending_sessions[0].clone();
+        studio.release_stale_lock(&session);
+        assert!(lock_is_ours(&dir), "this window now owns the folder");
+        assert!(dir.join("autosave-3000.rusty").is_file());
+        studio.release_own_lock();
+        assert!(scan_sessions(&studio.autosaves_root()).is_empty(), "no offer next launch");
+        // File > Recover still lists the autosave.
+        assert_eq!(list_autosaves(&dir).len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_ascii_template_names_get_a_clear_message() {
+        let root = profile("non-ascii");
+        let mut studio = studio_in(&root);
+        studio.project = project_named("Ünï", 0);
+        studio.history = ProjectHistory::new(&studio.project);
+        let error = studio.save_as_template("Бит").unwrap_err();
+        assert!(error.contains("A-Z"), "{error}");
+        let error = studio.save_as_template("!!!").unwrap_err();
+        assert!(error.contains("at least one letter or digit"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn drawing_the_settings_page_does_not_rescan_templates_every_frame() {
+        let root = profile("settings-scan");
+        let mut studio = studio_in(&root);
+        studio.settings.open = true;
+        studio.settings.section = SettingsSection::General;
+        let ctx = eg_test_context();
+        for _ in 0..30 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| studio.settings_window(ctx));
+        }
+        assert_eq!(studio.template_scans, 1, "one scan for 30 frames");
+        // Closing and reopening scans once more.
+        studio.settings.open = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| studio.settings_window(ctx));
+        studio.settings.open = true;
+        for _ in 0..5 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| studio.settings_window(ctx));
+        }
+        assert_eq!(studio.template_scans, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_sweep_keeps_media_a_pending_recovery_still_needs() {
+        let root = profile("sweep-recovery");
+        let sample = root.join("a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("R", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let template = studio.save_as_template("R").unwrap();
+        studio.instantiate_template(&template).unwrap();
+        let instance = studio.template_instance.clone().unwrap();
+        let unreferenced = root.join("Templates/.instances/Other-4294967295-1");
+        fs::create_dir_all(unreferenced.join("media")).unwrap();
+        // The window crashed: its autosave names the instance media.
+        let autosave = write_autosave(&studio.autosave_dir(), &bytes_of(&studio.project), 5_000, 5).unwrap();
+        // Rename the instance to a dead owner, as after the crash.
+        let dead = instance.with_file_name("R-4294967295-77");
+        fs::rename(&instance, &dead).unwrap();
+        let mut project = studio.project.clone();
+        crate::project_media::replace_project_reference(
+            &mut project,
+            &instance.join("media/a.wav"),
+            &dead.join("media/a.wav"),
+        );
+        let recovered = write_autosave(
+            &studio.autosave_dir(),
+            &bytes_of(&project),
+            5_001,
+            5,
+        )
+        .unwrap();
+        let keep = project_file_media(&recovered);
+        assert!(keep.iter().all(|p| p.starts_with(&dead)), "{keep:?}");
+        assert_eq!(sweep_stale_template_instances(&root.join("Templates"), &keep), 1);
+        assert!(dead.join("media/a.wav").is_file(), "needed by the recovery");
+        assert!(!unreferenced.exists(), "an unreferenced dead folder is swept");
+        // Recovering loads the project with its media present.
+        let mut next = studio_in(&root);
+        next.recover_from(recovered);
+        // The fixture is not decodable audio, so only "unavailable" may be said.
+        assert!(
+            next.error.as_deref().is_none_or(|e| e.contains("unavailable")),
+            "{:?}",
+            next.error
+        );
+        let ClipKind::Audio(clip) = &next.project.tracks[0].clips[0].kind else { panic!() };
+        assert_eq!(fs::read(&clip.source).unwrap(), b"abc", "the media is still there");
+        // Saving it collects instead of asking, so the sweep can never orphan it.
+        assert!(next.wants_media_copy(true));
+        assert!(next.wants_media_copy(false));
+        let _ = autosave;
+        // Once the autosave is no longer pending, the folder is swept.
+        assert_eq!(sweep_stale_template_instances(&root.join("Templates"), &[]), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_template_project_while_a_save_runs_defers_the_cleanup() {
+        let root = profile("defer");
+        let sample = root.join("a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("D", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let template = studio.save_as_template("D").unwrap();
+        studio.instantiate_template(&template).unwrap();
+        let instance = studio.template_instance.clone().unwrap();
+        // A save is running: install another project now.
+        let (_tx, rx) = autosave_mpsc::channel();
+        studio.save_job = Some(SaveJob {
+            path: root.join("D.rusty"),
+            revision: 0,
+            started: Instant::now(),
+            rx,
+        });
+        studio.discard_template_instance();
+        assert!(instance.join("media/a.wav").is_file(), "not deleted mid-save");
+        assert_eq!(studio.deferred_instance_cleanup.len(), 1);
+        studio.save_job = None;
+        studio.flush_deferred_instance_cleanup();
+        assert!(!instance.exists(), "removed once the save is over");
+        fs::remove_dir_all(root).unwrap();
+    }
+}

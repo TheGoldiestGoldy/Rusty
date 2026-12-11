@@ -879,6 +879,21 @@ impl Boot {
         }
         // The banks loaded during boot need no extra graph rebuild.
         studio.soundfont_rebuild_pending = false;
+        // Crash recovery: look for sessions that did not close cleanly before
+        // this window publishes its own lock, then honour the default template.
+        studio.refresh_sessions();
+        if let Some(root) = studio.templates_root.clone() {
+            // Keep any folder a recoverable autosave still names.
+            let keep: Vec<PathBuf> = studio
+                .pending_sessions
+                .iter()
+                .filter_map(|session| session.newest.as_ref())
+                .flat_map(|entry| project_file_media(&entry.path))
+                .collect();
+            sweep_stale_template_instances(&root, &keep);
+        }
+        studio.open_default_template_if_set();
+        studio.write_own_lock();
         studio
     }
 }
@@ -1187,6 +1202,11 @@ impl eframe::App for RustyApp {
         if let AppPhase::Running(studio) = &mut self.phase {
             studio.midi_close_outputs();
             studio.wait_for_save();
+            // A clean exit releases this window's lock and its template media
+            // copies; a crash leaves both for the next start to sweep.
+            studio.discard_template_instance();
+            studio.flush_deferred_instance_cleanup();
+            studio.release_own_lock();
         }
         if let Some(size) = self.last_size {
             let path = window_size_path();

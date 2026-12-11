@@ -182,6 +182,329 @@ impl ProjectSnapshot {
     pub fn track_count(&self) -> usize {
         self.tracks.len()
     }
+
+    /// A short human label for the edit that turned `self` into `after`
+    /// ("Move 3 notes", "Add DELAY"). It compares shared parts by pointer and
+    /// only inspects tracks that really changed, so it is cheap enough to run
+    /// once per committed history step. When nothing recognisable differs it
+    /// falls back to "Edit project".
+    pub fn change_label(&self, after: &Self) -> String {
+        if self.tracks.len() != after.tracks.len() {
+            let added = after.tracks.len() > self.tracks.len();
+            let changed = self.tracks.len().abs_diff(after.tracks.len());
+            return if changed == 1 {
+                if added { "Add track" } else { "Remove track" }.to_string()
+            } else if added {
+                format!("Add {changed} tracks")
+            } else {
+                format!("Remove {changed} tracks")
+            };
+        }
+        if !Arc::ptr_eq(&self.meta, &after.meta) && self.meta != after.meta {
+            return meta_change_label(&self.meta, &after.meta);
+        }
+        for (before, after) in self.tracks.iter().zip(&after.tracks) {
+            if Arc::ptr_eq(before, after) || **before == **after {
+                continue;
+            }
+            if before.id != after.id {
+                return "Reorder tracks".into();
+            }
+            return track_change_label(before, after);
+        }
+        "Edit project".into()
+    }
+}
+
+fn meta_change_label(before: &Project, after: &Project) -> String {
+    if before.name != after.name {
+        return "Rename project".into();
+    }
+    if before.tempo_map != after.tempo_map {
+        return "Change tempo".into();
+    }
+    if before.time_signature != after.time_signature || before.meter_changes != after.meter_changes
+    {
+        return "Change meter".into();
+    }
+    if before.markers != after.markers {
+        return "Edit markers".into();
+    }
+    if before.session != after.session {
+        return "Edit Session".into();
+    }
+    if before.groove != after.groove {
+        return "Change swing".into();
+    }
+    if before.master != after.master {
+        return "Edit master".into();
+    }
+    if before.arrangement_loop != after.arrangement_loop || before.punch_range != after.punch_range
+    {
+        return "Change loop".into();
+    }
+    if before.metronome_enabled != after.metronome_enabled
+        || before.metronome_volume != after.metronome_volume
+    {
+        return "Change metronome".into();
+    }
+    if before.global_scale != after.global_scale {
+        return "Change scale".into();
+    }
+    if before.midi_mappings != after.midi_mappings {
+        return "Change MIDI mapping".into();
+    }
+    if before.ab_sides != after.ab_sides {
+        return "Compare devices".into();
+    }
+    "Edit project".into()
+}
+
+fn track_change_label(before: &Track, after: &Track) -> String {
+    if before.name != after.name {
+        return "Rename track".into();
+    }
+    if before.kind != after.kind {
+        return "Change track type".into();
+    }
+    if before.volume != after.volume {
+        return "Move fader".into();
+    }
+    if before.pan != after.pan {
+        return "Pan track".into();
+    }
+    if before.muted != after.muted {
+        return if after.muted {
+            "Mute track"
+        } else {
+            "Unmute track"
+        }
+        .into();
+    }
+    if before.solo != after.solo {
+        return if after.solo {
+            "Solo track"
+        } else {
+            "Unsolo track"
+        }
+        .into();
+    }
+    if before.armed != after.armed {
+        return if after.armed {
+            "Arm track"
+        } else {
+            "Disarm track"
+        }
+        .into();
+    }
+    if before.color != after.color {
+        return "Colour track".into();
+    }
+    if before.group_id != after.group_id || before.sends != after.sends {
+        return "Route track".into();
+    }
+    let devices_changed = before.effects != after.effects
+        || before.midi_effects != after.midi_effects
+        || before.instrument != after.instrument
+        || before.device_chain != after.device_chain
+        || before.live_inserts != after.live_inserts;
+    if devices_changed {
+        if let Some(label) = added_effect_label(before, after) {
+            return label;
+        }
+        if let Some(label) = removed_effect_label(before, after) {
+            return label;
+        }
+        return "Edit devices".into();
+    }
+    if before.automation != after.automation {
+        return "Edit automation".into();
+    }
+    if before.clips != after.clips {
+        return clips_change_label(&before.clips, &after.clips);
+    }
+    if before.session_slots != after.session_slots {
+        let before: Vec<_> = before.session_slots.values().cloned().collect();
+        let after: Vec<_> = after.session_slots.values().cloned().collect();
+        return clips_change_label(&before, &after);
+    }
+    if before.take_lanes != after.take_lanes {
+        return "Edit takes".into();
+    }
+    if before.frozen != after.frozen {
+        return if after.frozen.is_some() {
+            "Freeze track"
+        } else {
+            "Unfreeze track"
+        }
+        .into();
+    }
+    if before.record_input != after.record_input
+        || before.record_input_id != after.record_input_id
+        || before.input_tap != after.input_tap
+    {
+        return "Change input".into();
+    }
+    if before.midi_input != after.midi_input || before.midi_out != after.midi_out {
+        return "Change MIDI routing".into();
+    }
+    "Edit track".into()
+}
+
+fn added_effect_label(before: &Track, after: &Track) -> Option<String> {
+    let kind = after
+        .effects
+        .iter()
+        .find(|effect| !before.effects.iter().any(|old| old.uid == effect.uid))?
+        .kind;
+    Some(format!("Add {}", kind.label().to_uppercase()))
+}
+
+fn removed_effect_label(before: &Track, after: &Track) -> Option<String> {
+    let kind = before
+        .effects
+        .iter()
+        .find(|effect| !after.effects.iter().any(|new| new.uid == effect.uid))?
+        .kind;
+    Some(format!("Remove {}", kind.label().to_uppercase()))
+}
+
+fn clips_change_label(before: &[crate::model::Clip], after: &[crate::model::Clip]) -> String {
+    use crate::model::ClipKind;
+    if before.len() != after.len() {
+        let added = after.len() > before.len();
+        let changed = before.len().abs_diff(after.len());
+        return if changed == 1 {
+            if added { "Add clip" } else { "Remove clip" }.to_string()
+        } else if added {
+            format!("Add {changed} clips")
+        } else {
+            format!("Remove {changed} clips")
+        };
+    }
+    for (before, after) in before.iter().zip(after) {
+        if before == after {
+            continue;
+        }
+        if before.id != after.id {
+            return "Replace clip".into();
+        }
+        if std::mem::discriminant(&before.kind) != std::mem::discriminant(&after.kind) {
+            return "Change clip type".into();
+        }
+        match (&before.kind, &after.kind) {
+            (ClipKind::Midi(before), ClipKind::Midi(after)) => {
+                if before.notes != after.notes {
+                    return notes_change_label(&before.notes, &after.notes);
+                }
+                if before.controllers != after.controllers {
+                    return "Edit clip automation".into();
+                }
+                if before.step_view != after.step_view {
+                    return "Change clip view".into();
+                }
+            }
+            (ClipKind::Audio(before), ClipKind::Audio(after)) => {
+                if before.source != after.source {
+                    return "Relink clip".into();
+                }
+                if before.gain != after.gain {
+                    return "Change clip gain".into();
+                }
+                if before.fade_in_ms != after.fade_in_ms || before.fade_out_ms != after.fade_out_ms
+                {
+                    return "Change fades".into();
+                }
+                if before.warped != after.warped
+                    || before.pitch_semitones != after.pitch_semitones
+                    || before.fine_cents != after.fine_cents
+                    || before.reversed != after.reversed
+                    || before.crossfade_in_ms != after.crossfade_in_ms
+                    || before.crossfade_curve != after.crossfade_curve
+                {
+                    return "Stretch clip".into();
+                }
+            }
+            _ => {}
+        }
+        if before.start != after.start {
+            return "Move clip".into();
+        }
+        if before.duration != after.duration {
+            return "Trim clip".into();
+        }
+        if before.groove != after.groove {
+            return "Change groove".into();
+        }
+        if before.color != after.color {
+            return "Colour clip".into();
+        }
+        if before.take_id != after.take_id {
+            return "Edit takes".into();
+        }
+        if before.scale_override != after.scale_override {
+            return "Change clip scale".into();
+        }
+        return "Edit clip".into();
+    }
+    "Edit project".into()
+}
+
+fn notes_change_label(
+    before: &[crate::model::MidiNote],
+    after: &[crate::model::MidiNote],
+) -> String {
+    if before.len() != after.len() {
+        let added = after.len() > before.len();
+        let changed = before.len().abs_diff(after.len());
+        return if changed == 1 {
+            if added { "Add note" } else { "Remove note" }.to_string()
+        } else if added {
+            format!("Add {changed} notes")
+        } else {
+            format!("Remove {changed} notes")
+        };
+    }
+    let changed: Vec<(&crate::model::MidiNote, &crate::model::MidiNote)> = before
+        .iter()
+        .zip(after)
+        .filter(|(before, after)| before != after)
+        .collect();
+    if changed.is_empty() {
+        return "Edit notes".into();
+    }
+    let mut moved = 0;
+    let mut resized = 0;
+    let mut velocity = 0;
+    let mut pitch = 0;
+    for (before, after) in &changed {
+        if before.start != after.start {
+            moved += 1;
+        } else if before.duration != after.duration {
+            resized += 1;
+        } else if before.velocity != after.velocity {
+            velocity += 1;
+        } else if before.pitch != after.pitch {
+            pitch += 1;
+        }
+    }
+    let count = changed.len();
+    if moved == count {
+        return format!("Move {count} note{}", if count == 1 { "" } else { "s" });
+    }
+    if resized == count {
+        return format!("Resize {count} note{}", if count == 1 { "" } else { "s" });
+    }
+    if velocity == count {
+        return "Set velocity".into();
+    }
+    if pitch == count {
+        return format!(
+            "Transpose {count} note{}",
+            if count == 1 { "" } else { "s" }
+        );
+    }
+    format!("Edit {count} note{}", if count == 1 { "" } else { "s" })
 }
 
 /// The project document: settings fields in key order, then `tracks`.

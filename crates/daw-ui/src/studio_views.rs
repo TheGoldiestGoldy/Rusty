@@ -901,8 +901,14 @@ impl Studio {
                             .help("COLLECT MEDIA", "copy referenced media into this project's media folder and save portable references.")
                             .clicked() { action = Some("collect_media"); ui.close(); }
                         if ui.button("recover this project's autosave…")
-                            .help("RECOVER", "open the latest autosave, then use save as.")
+                            .help("RECOVER", "open a valid autosave, then use save as.")
                             .clicked() { action = Some("recover"); ui.close(); }
+                        if ui.button("save as template…")
+                            .help("SAVE TEMPLATE", "save this project's setup, with copies of its media, as a reusable template.")
+                            .clicked() { action = Some("save_template"); ui.close(); }
+                        if ui.button("new from template…")
+                            .help("NEW FROM TEMPLATE", "start an unsaved project from a template.")
+                            .clicked() { action = Some("new_template"); ui.close(); }
                         if ui.button("export…")
                             .help("EXPORT", "render the arrangement mix, tracks, stems or midi.").clicked() {
                             action = Some("export"); ui.close();
@@ -967,6 +973,10 @@ impl Studio {
                             self.open_settings(SettingsSection::Devices);
                             ui.close();
                         }
+                        ui.separator();
+                        if ui.checkbox(&mut self.history_panel_open, "history")
+                            .help("HISTORY", "every recorded edit with a label. click a step to jump there.")
+                            .changed() { ui.close(); }
                         ui.separator();
                         self.hover_help_mode_menu(ui);
                     }).response.help("VIEW", "tempo lane, audio / midi devices and hover help.");
@@ -1065,6 +1075,8 @@ impl Studio {
             Some("save_as") => self.save_project(true),
             Some("collect_media") => self.collect_all_and_save(),
             Some("recover") => self.recover_autosave(),
+            Some("save_template") => self.open_template_save(),
+            Some("new_template") => self.open_template_new(),
             Some("audio") => {
                 if let Some(path) = Self::pick_path(false, true) { self.import_audio(path); }
             }
