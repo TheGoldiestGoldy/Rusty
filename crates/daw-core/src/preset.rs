@@ -1160,9 +1160,12 @@ impl PresetStore {
     }
 
     pub fn dir_for(&self, device_kind: &str) -> PathBuf {
-        let mut dir = self.root.clone();
-        for part in device_kind.split('/').filter(|part| !part.is_empty()) {
-            dir.push(preset_dir_component(part));
+        let mut parts = device_kind.splitn(2, '/');
+        let family = parts.next().unwrap_or("device");
+        let rest = parts.next().unwrap_or_default();
+        let mut dir = self.root.join(preset_dir_component(family));
+        if !rest.is_empty() {
+            dir.push(preset_dir_component(rest));
         }
         if dir == self.root {
             dir.push("device");
@@ -1347,8 +1350,19 @@ fn preset_dir_component(part: &str) -> String {
     if name.is_empty() {
         name.push_str("device");
     }
-    name.truncate(64);
-    name
+    truncate_utf8(&name, 96)
+}
+
+/// Keep `text` within `max_bytes` without splitting a UTF-8 character.
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Turn a display name into a safe file stem. Empty or all-punctuation names
@@ -1374,8 +1388,7 @@ pub fn preset_file_stem(name: &str) -> String {
     while stem.ends_with('.') {
         stem.pop();
     }
-    stem.truncate(96);
-    stem
+    truncate_utf8(&stem, 120)
 }
 
 /// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`. Implemented without a date
@@ -1666,6 +1679,45 @@ mod tests {
                 .ids
                 .contains("factory:native_effect/eq3:Flat")
         );
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn unicode_and_very_long_names_save_without_panicking() {
+        let store = store("unicode");
+        let long = format!("ド{}", "長".repeat(119));
+        let preset = effect_preset(&BuiltinEffect::new(BuiltinEffectKind::Eq3), long);
+        let path = store.save(&preset).unwrap();
+        assert!(path.exists());
+        let loaded = store.load(&path).unwrap();
+        assert_eq!(loaded.name.chars().count(), 120);
+        assert!(loaded.name.starts_with('ド'));
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn lv2_uri_class_ids_stay_inside_one_preset_folder() {
+        let store = store("lv2-uri");
+        let insert = ClapLiveInsert {
+            uid: 9,
+            bundle: PathBuf::from("thing.lv2"),
+            class_id: "http://example.com/plugin".into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        };
+        let preset = plugin_preset(&insert, &[], "Uri preset");
+        let path = store.save(&preset).unwrap();
+        assert_eq!(
+            path.parent()
+                .and_then(|parent| parent.strip_prefix(store.root()).ok())
+                .map(|relative| relative.to_string_lossy().to_string()),
+            Some("plugin/lv2_http___example.com_plugin".into())
+        );
+        let (found, errors) = store.list();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(found.len(), 1);
         let _ = fs::remove_dir_all(store.root());
     }
 
