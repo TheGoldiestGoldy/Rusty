@@ -467,6 +467,8 @@ pub struct Controller {
     queue: Producer<(u64, QueuedCommand)>,
     epoch: u64,
     sessions: Producer<crate::session::SessionLaunch>,
+    session_mix: Producer<SessionMixerUpdate>,
+    retired_session_mix: Consumer<SessionMixerUpdate>,
     /// Replacement graphs travel to the callback boxed, so the swap is a pointer move.
     graphs: Producer<Box<AudioGraph>>,
     /// Graphs the callback swapped out. Dropped here, never on the audio thread.
@@ -501,6 +503,11 @@ struct PendingTrackCapture {
     begin: Option<(u32, u64, Option<CountIn>)>,
 }
 
+struct SessionMixerUpdate {
+    epoch: u64,
+    commands: Vec<EngineCommand>,
+}
+
 #[derive(Clone, Copy)]
 struct PendingCommand {
     event: ScheduledCommand,
@@ -513,6 +520,25 @@ pub enum QueueError {
 }
 
 impl Controller {
+    /// Deliver all fader, mute and route changes together at one callback
+    /// boundary. A busy renderer rejects the whole update so the editor can
+    /// recalculate it from the latest mixer state.
+    pub fn update_session_mixer(&mut self, commands: Vec<EngineCommand>) -> Result<(), QueueError> {
+        // A node can have a gain, a pan, an audibility control, a direct
+        // output and a gain plus an audibility control per return.
+        const MAX_MIXER_COMMANDS: usize = crate::graph::MAX_NODES * (4 + 2 * daw_core::MAX_RETURNS);
+        if commands.len() > MAX_MIXER_COMMANDS {
+            return Err(QueueError::Full);
+        }
+        while self.retired_session_mix.pop().is_ok() {}
+        self.session_mix
+            .push(SessionMixerUpdate {
+                epoch: self.epoch,
+                commands,
+            })
+            .map_err(|_| QueueError::Full)
+    }
+
     pub fn start_track_capture(&mut self, capture: TrackCapture) -> Result<(), QueueError> {
         self.enqueue_track_capture(PendingTrackCapture {
             capture,
@@ -670,6 +696,7 @@ impl Controller {
         while let Ok(sequencer) = self.retired_sequencers.pop() {
             drop(sequencer);
         }
+        while self.retired_session_mix.pop().is_ok() {}
         while let Ok(graph) = self.retired.pop() {
             drop(graph);
             dropped += 1;
@@ -751,6 +778,8 @@ pub struct RenderEngine {
     commands: Consumer<(u64, QueuedCommand)>,
     epoch: u64,
     sessions: Consumer<crate::session::SessionLaunch>,
+    session_mix: Consumer<SessionMixerUpdate>,
+    retired_session_mix: Producer<SessionMixerUpdate>,
     graphs: Consumer<Box<AudioGraph>>,
     retired: Producer<Box<AudioGraph>>,
     sequencers: Consumer<Box<ArrangementSequencer>>,
@@ -819,6 +848,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let sample_rate = graph.sample_rate();
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);
+    let (session_mix_queue, session_mix) = RingBuffer::new(1);
+    let (retired_session_mix_queue, retired_session_mix) = RingBuffer::new(2);
     let (graph_queue, graphs) = RingBuffer::new(GRAPH_SWAP_CAPACITY);
     // Room for every in-flight replacement plus the current graph, so the
     // callback can always retire without dropping.
@@ -841,6 +872,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         live_midi: LiveMidiSender::new(live_midi_queue, Arc::clone(&telemetry)),
         queue,
         sessions: session_queue,
+        session_mix: session_mix_queue,
+        retired_session_mix,
         graphs: graph_queue,
         retired,
         sequencers: sequencer_queue,
@@ -854,6 +887,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         graph: Box::new(graph),
         commands,
         sessions,
+        session_mix,
+        retired_session_mix: retired_session_mix_queue,
         graphs,
         retired: retired_queue,
         sequencers,
@@ -1146,6 +1181,24 @@ impl RenderEngine {
                 }
             };
             self.insert_pending(event, arrangement);
+        }
+    }
+
+    fn apply_session_mixer_update(&mut self) {
+        if self.retired_session_mix.is_full() {
+            return;
+        }
+        let Ok(update) = self.session_mix.pop() else {
+            return;
+        };
+        if update.epoch == self.epoch {
+            for &command in &update.commands {
+                self.apply_command(command);
+            }
+        }
+        if let Err(rtrb::PushError::Full(update)) = self.retired_session_mix.push(update) {
+            // The producer reserved capacity before adopting the update.
+            std::mem::forget(update);
         }
     }
 
@@ -2035,6 +2088,7 @@ impl RenderEngine {
             return;
         }
         self.drain_inbox();
+        self.apply_session_mixer_update();
         self.update_track_capture();
         for _ in 0..16 {
             let Ok(launch) = self.sessions.pop() else {

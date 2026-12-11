@@ -484,6 +484,7 @@ pub struct Studio {
     show_clip_envelopes: bool,
     session_record_target: Option<SessionRecordTarget>,
     session_record_ticket: u32,
+    session_mixer_pending: bool,
     session_uncompiled_clips: HashSet<u64>,
     /// Track whose Gate-mode clip is playing while its launch key is held.
     session_gate: Option<u64>,
@@ -1066,6 +1067,7 @@ impl Studio {
             show_clip_envelopes: false,
             session_record_target: None,
             session_record_ticket: 0,
+            session_mixer_pending: false,
             session_uncompiled_clips: HashSet::new(),
             session_gate: None,
             session_scene: None,
@@ -3010,6 +3012,7 @@ impl Studio {
     fn playback_upkeep(&mut self) {
         self.automation_write_frame();
         if self.playing && self.playback_view == View::Session {
+            self.flush_session_mixer();
             self.sync_session_active();
             self.scene_follow_upkeep();
         }
@@ -3048,6 +3051,9 @@ impl Studio {
     }
 
     fn update_mixer_faders(&mut self) {
+        if self.defer_session_mixer_update() {
+            return;
+        }
         if self.driver.is_some() {
             let commands = self.mixer_fader_commands();
             if let Some(driver) = self.driver.as_mut() {
@@ -3299,7 +3305,8 @@ impl Studio {
                 };
                 // Values moved before this capture are in the blob it returns.
                 control.take_params_dirty();
-                match capture_project_insert_state(insert, rate, control) {
+                match capture_project_insert_state(insert, rate, control, format, &runtime.class_id)
+                {
                     Ok(bytes) if bytes.is_empty() => {
                         // A plugin without opaque state is valid; keep the
                         // persisted identity but do not claim a state blob.

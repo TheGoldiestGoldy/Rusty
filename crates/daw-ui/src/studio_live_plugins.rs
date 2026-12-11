@@ -359,24 +359,32 @@ fn prepare_offline_plugin(
 
 /// Session automation can temporarily control the same worker as the audio
 /// insert. Serialize its latest manual values in an isolated offline worker
-/// initialized with the existing opaque state. A live modulation value can
+/// initialized with the freshly captured opaque state. A live modulation value can
 /// never become the manual baseline through a project save.
 fn capture_project_insert_state(
     insert: &ClapLiveInsert,
     rate: u32,
     live: &LivePluginControl,
+    format: &str,
+    class_id: &str,
 ) -> Result<Vec<u8>, String> {
     let timeout = Duration::from_millis(1_200);
+    let opaque = live.capture_state(timeout)?;
     if !live.has_session_automation() {
-        let state = live.capture_state(timeout)?;
-        // A clip may have launched while the state request was in flight.
-        if !live.has_session_automation() {
-            return Ok(state);
-        }
+        return Ok(opaque);
     }
 
     let values = live.manual_parameter_values()?;
-    let (mut effect, control, _runtime) = prepare_offline_plugin(insert, rate, false)?;
+    let mut snapshot = insert.clone();
+    snapshot.class_id = class_id.to_owned();
+    snapshot.state = if opaque.is_empty() {
+        None
+    } else {
+        Some(daw_core::plugin_state::PluginStateBlob::from_bytes(
+            format, class_id.to_owned(), rate, &opaque,
+        )?)
+    };
+    let (mut effect, control, _runtime) = prepare_offline_plugin(&snapshot, rate, false)?;
     for batch in values.chunks(daw_engine::plugin_params::LIVE_PARAM_CAPACITY) {
         for &(id, value) in batch {
             effect.param(id, value);
@@ -1385,7 +1393,11 @@ mod live_clap_tests {
         let (effect, control, runtime) = prepare_offline_plugin(&first, 48_000, false).unwrap();
         assert!(control.set_param(2, 0.5));
         use daw_engine::session::{SessionClock, SessionEnvelope, SessionLane, SessionLaunch, SessionVoice, TrackLaunch};
-        let mut node = NodeSpec::audio(9, Source::Tone { frequency_hz: 440.0, phase: 0.0 });
+        let mut frames = vec![StereoFrame { left: 0.2, right: 0.2 }; 8_192];
+        // The fixture changes an opaque file-backed polarity flag only
+        // after the envelope has begun, independently of any control port.
+        frames[4_200] = StereoFrame { left: 0.95, right: 0.95 };
+        let mut node = NodeSpec::audio(9, Source::Samples { frames: frames.into(), start_frame: 0 });
         node.effects.add_live(effect);
         let clip = Clip {
             id: 8, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
@@ -1414,7 +1426,9 @@ mod live_clap_tests {
         engine.process_interleaved(&mut scratch, 2);
         assert!(control.has_session_automation());
         assert!(scratch[4_096..].iter().all(|sample| sample.abs() < 0.0001));
-        let bytes = capture_project_insert_state(&first, 48_000, &control).unwrap();
+        let bytes = capture_project_insert_state(
+            &first, 48_000, &control, daw_core::plugin_state::FORMAT_LV2, &runtime.class_id,
+        ).unwrap();
         drop(engine);
         drop(driver);
         assert!(bytes.starts_with(b"RLV3"), "state is URI keyed");
@@ -1462,13 +1476,13 @@ mod live_clap_tests {
         assert_eq!(playback.len(), exported.len());
         for n in 0..frames - delay.max(export_delay) {
             assert!(
-                (playback[n + delay] - 2.0 * tone[n]).abs() < 1e-5,
-                "restored gain did not apply at {n}: {} vs {}",
+                (playback[n + delay] + 2.0 * tone[n]).abs() < 1e-5,
+                "saved manual gain and live polarity did not both apply at {n}: {} vs {}",
                 playback[n + delay],
-                2.0 * tone[n]
+                -2.0 * tone[n]
             );
             assert!(
-                (exported[n + export_delay] - 2.0 * tone[n]).abs() < 1e-5,
+                (exported[n + export_delay] + 2.0 * tone[n]).abs() < 1e-5,
                 "export differs from the restored gain at {n}"
             );
         }

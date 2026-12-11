@@ -3624,16 +3624,15 @@ fn session_mixer_envelope_keeps_mutes_and_manual_values_independent() {
         "manual values wait under active envelopes"
     );
     for audible in [false, true] {
-        control
-            .immediate(EngineCommand::SetSessionFaderAudible { node: 1, audible })
-            .unwrap();
-        control
-            .immediate(EngineCommand::SetSessionSendAudible {
-                from: 1,
-                to: 2,
-                audible,
-            })
-            .unwrap();
+        let mut batch = vec![EngineCommand::SetPan { node: 9, pan: 0.0 }; 1024];
+        batch.push(EngineCommand::SetSessionFaderAudible { node: 1, audible });
+        batch.push(EngineCommand::SetSessionSendAudible {
+            from: 1,
+            to: 2,
+            audible,
+        });
+        control.update_session_mixer(batch).unwrap();
+        assert!(control.update_session_mixer(Vec::new()).is_err());
         assert_no_alloc(|| {
             for _ in 0..3 {
                 engine.process_interleaved(&mut output, 2);
