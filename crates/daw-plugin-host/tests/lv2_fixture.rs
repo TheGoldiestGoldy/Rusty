@@ -30,6 +30,7 @@ const UNSUPPORTED_URI: &str = "urn:rusty:test:lv2:unsupported";
 const CRASH_URI: &str = "urn:rusty:test:lv2:crash";
 const LOG_URI: &str = "urn:rusty:test:lv2:log";
 const WORKER_URI: &str = "urn:rusty:test:lv2:worker";
+const FILESTATE_URI: &str = "urn:rusty:test:lv2:filestate";
 
 struct Bundle {
     root: PathBuf,
@@ -158,6 +159,12 @@ fn bundle() -> &'static Bundle {
         compile(
             &source.join("stereo.c"),
             &lv2.join("rusty-test.lv2").join("rusty-stereo.so"),
+            &lv2_cflags,
+        )
+        .unwrap();
+        compile(
+            &source.join("filestate.c"),
+            &lv2.join("rusty-test.lv2").join("rusty-filestate.so"),
             &lv2_cflags,
         )
         .unwrap();
@@ -561,7 +568,7 @@ fn instrument_state_round_trips_into_a_fresh_worker() {
     );
     assert_eq!(reply.status & CONTROL, CONTROL);
     let state = reply.state.expect("state blob");
-    assert!(state.starts_with(b"RLV2"), "unexpected state blob");
+    assert!(state.starts_with(b"RLV3"), "unexpected state blob");
 
     let state_path = bundle().root.join("restored-state.bin");
     std::fs::write(&state_path, &state).unwrap();
@@ -695,4 +702,246 @@ fn worker_response_completes_on_the_next_run() {
         }
     }
     assert!(completed, "worker response never reached work_response");
+}
+
+/// Start a worker from saved state bytes, exactly as the application does for
+/// a cold project reopen (new process, new URID map, new scratch directory).
+fn start_from_state(mode: &str, uri: &str, state: &[u8], name: &str) -> Worker {
+    let state_path = bundle().root.join(name);
+    std::fs::write(&state_path, state).unwrap();
+    let (child, input, output, stderr) = spawn_worker(mode, uri, &[state_path.as_os_str()], &[]);
+    let mut worker = Worker {
+        child,
+        input: Some(input),
+        output,
+        stderr,
+        instrument: mode.ends_with("instrument"),
+    };
+    let mut ready = [0_u8; READY_BYTES];
+    read_exact(&mut worker.output, &mut ready, "restored readiness").unwrap();
+    assert_eq!(ready[0], b'R', "restored worker did not activate");
+    let _ = read_message(&mut worker.output, "restored parameter list").unwrap();
+    worker
+}
+
+fn request_state(worker: &mut Worker) -> Vec<u8> {
+    let reply = send(
+        worker,
+        CONTROL | STATE_REQUEST,
+        &[],
+        &[],
+        &[],
+        PluginTransport::default(),
+    );
+    reply.state.expect("state blob")
+}
+
+#[test]
+fn file_backed_state_survives_a_cold_reopen() {
+    let (mut worker, _list) = start("stream-lv2-effect", FILESTATE_URI, &[]);
+    let input = vec![(0.25, 0.5); BLOCK];
+    let params = [LiveParamEvent {
+        offset: 0,
+        id: 2,
+        value: 0.5,
+    }];
+    let reply = send(
+        &mut worker,
+        OPCODE_PARAMS,
+        &input,
+        &[],
+        &params,
+        transport(120.0, 0.0, 0, false),
+    );
+    assert!((reply.left[0] - 0.75).abs() < 1e-6, "{}", reply.left[0]);
+    let state = request_state(&mut worker);
+    drop(worker);
+
+    // The blob carries the project-local file, so the new process does not
+    // depend on any scratch directory from the first one.
+    let mut restored = start_from_state("stream-lv2-effect", FILESTATE_URI, &state, "file.bin");
+    let reply = send(
+        &mut restored,
+        0,
+        &input,
+        &[],
+        &[],
+        transport(120.0, 0.0, 0, false),
+    );
+    assert!(
+        (reply.left[0] - 0.75).abs() < 1e-6,
+        "file-backed gain did not return: {}",
+        reply.left[0]
+    );
+    // Saving again from the restored worker is stable.
+    let again = request_state(&mut restored);
+    assert_eq!(again, state, "second save differs from the first");
+}
+
+#[test]
+fn state_paths_cannot_escape_the_project_state_folder() {
+    let (mut worker, _list) = start("stream-lv2-effect", FILESTATE_URI, &[]);
+    let state = request_state(&mut worker);
+    // A blob that names a file outside the folder is refused, not extracted.
+    let mut forged = state.clone();
+    let needle = b"sub/gain.bin";
+    let at = forged
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+        .expect("saved file name in blob");
+    forged[at..at + 3].copy_from_slice(b"../");
+    let state_path = bundle().root.join("forged.bin");
+    std::fs::write(&state_path, &forged).unwrap();
+    let escape = bundle().root.join("sub");
+    let _ = std::fs::remove_dir_all(&escape);
+    let (mut child, input, _output, mut stderr) = spawn_worker(
+        "stream-lv2-effect",
+        FILESTATE_URI,
+        &[state_path.as_os_str()],
+        &[],
+    );
+    drop(input);
+    let status = child.wait().unwrap();
+    let mut text = String::new();
+    stderr.read_to_string(&mut text).ok();
+    assert!(!status.success(), "forged state was accepted: {text}");
+    assert!(!escape.exists(), "state file escaped its folder");
+}
+
+fn run_render(mode: &str, input: &Path, out: &Path, uri: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"))
+        .arg(mode)
+        .arg(&bundle().path)
+        .arg(input)
+        .arg(out)
+        .arg(uri)
+        .env("LV2_PATH", lv2_path())
+        .output()
+        .expect("run LV2 render")
+}
+
+fn read_wav(path: &Path) -> Vec<f32> {
+    hound::WavReader::open(path)
+        .unwrap()
+        .samples::<f32>()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn offline_effect_render_is_deterministic_and_matches_the_dsp() {
+    let dir = bundle().root.join("render-effect");
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(&input, spec).unwrap();
+    for n in 0..9_000_u32 {
+        let value = (n as f32 * 0.05).sin() * 0.5;
+        writer.write_sample(value).unwrap();
+        writer.write_sample(-value).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
+    for out in [&a, &b] {
+        let result = run_render("render-lv2-effect", &input, out, STEREO_URI);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    assert_eq!(
+        std::fs::read(&a).unwrap(),
+        std::fs::read(&b).unwrap(),
+        "two renders differ"
+    );
+    // Stereo gain defaults to 1.0, so the head of the file is the input.
+    let rendered = read_wav(&a);
+    let source = read_wav(&input);
+    assert_eq!(rendered.len(), (9_000 + 48_000) * 2);
+    for (index, expected) in source.iter().enumerate() {
+        assert!((rendered[index] - expected).abs() < 1e-6, "sample {index}");
+    }
+    assert!(rendered[source.len()..].iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn offline_instrument_render_places_notes_at_their_frames() {
+    let dir = bundle().root.join("render-midi");
+    std::fs::create_dir_all(&dir).unwrap();
+    let request = dir.join("events.json");
+    std::fs::write(
+        &request,
+        r#"{"length_frames":1024,"bpm":120.0,"events":[
+            {"frame":300,"note":60,"velocity":100,"on":true},
+            {"frame":600,"note":60,"velocity":0,"on":false}]}"#,
+    )
+    .unwrap();
+    let out = dir.join("out.wav");
+    let result = run_render("render-lv2-midi", &request, &out, INSTRUMENT_URI);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let samples = read_wav(&out);
+    let at = |frame: usize| samples[frame * 2];
+    assert_eq!(at(299), 0.0);
+    assert!((at(300) - 61.0 / 128.0).abs() < 1e-6, "{}", at(300));
+    assert!((at(599) - 61.0 / 128.0).abs() < 1e-6);
+    assert_eq!(at(600), 0.0);
+}
+
+#[test]
+fn offline_render_refuses_the_wrong_plugin_role() {
+    let dir = bundle().root.join("render-role");
+    std::fs::create_dir_all(&dir).unwrap();
+    let request = dir.join("events.json");
+    std::fs::write(&request, r#"{"length_frames":256,"bpm":120.0,"events":[]}"#).unwrap();
+    let result = run_render("render-lv2-midi", &request, &dir.join("o.wav"), GAIN_URI);
+    // Error text stays withheld by design; the role check still fails the run.
+    assert!(!result.status.success());
+}
+
+#[test]
+fn knob_positions_of_a_stateless_plugin_survive_a_cold_reopen() {
+    // The gain plug-in has no state:interface; the host saves its ports.
+    let (mut worker, _list) = start("stream-lv2-effect", GAIN_URI, &[]);
+    let input = vec![(0.25, 0.5); BLOCK];
+    let params = [LiveParamEvent {
+        offset: 0,
+        id: 2,
+        value: 0.5,
+    }];
+    let reply = send(
+        &mut worker,
+        OPCODE_PARAMS,
+        &input,
+        &[],
+        &params,
+        transport(120.0, 0.0, 0, false),
+    );
+    assert!((reply.left[0] - 0.75).abs() < 1e-6);
+    let state = request_state(&mut worker);
+    drop(worker);
+    let mut restored = start_from_state("stream-lv2-effect", GAIN_URI, &state, "knob.bin");
+    let reply = send(
+        &mut restored,
+        0,
+        &input,
+        &[],
+        &[],
+        transport(120.0, 0.0, 0, false),
+    );
+    assert!(
+        (reply.left[0] - 0.75).abs() < 1e-6,
+        "knob did not return: {}",
+        reply.left[0]
+    );
 }

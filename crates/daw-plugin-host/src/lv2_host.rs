@@ -5,6 +5,7 @@
 //! This module is compiled only into `daw-plugin-host`; the UI process never
 //! links Lilv or loads plug-in code. Discovery and processing both run inside
 //! the supervised child, so a crashing bundle can only fail its own worker.
+use crate::lv2_state::{self, PathFeatures, StateDir, StateEntry};
 use crate::lv2_sys as sys;
 use daw_engine::live_plugin::{LIVE_BLOCK, LiveMidiEvent, PluginTransport};
 use daw_engine::plugin_params::{PluginParamInfo, flags as param_flags};
@@ -84,7 +85,7 @@ fn bundle_file_uri(world: *mut sys::LilvWorld, path: &Path) -> Result<*mut sys::
 struct UridMapper {
     next: u32,
     to_id: HashMap<String, u32>,
-    to_uri: HashMap<u32, String>,
+    to_uri: HashMap<u32, CString>,
 }
 
 #[repr(C)]
@@ -113,8 +114,10 @@ unsafe extern "C" fn urid_map(handle: *mut c_void, uri: *const c_char) -> sys::L
     }
     state.next = state.next.wrapping_add(1).max(1);
     let id = state.next;
-    state.to_id.insert(uri.clone(), id);
-    state.to_uri.insert(id, uri);
+    if let Ok(c) = CString::new(uri.as_str()) {
+        state.to_uri.insert(id, c);
+    }
+    state.to_id.insert(uri, id);
     id
 }
 
@@ -132,8 +135,9 @@ unsafe extern "C" fn urid_unmap(handle: *mut c_void, urid: sys::LV2_URID) -> *co
     let Some(uri) = state.to_uri.get(&urid) else {
         return ptr::null();
     };
-    // The string lives in the map; it is only freed with the host instance.
-    uri.as_ptr().cast::<c_char>()
+    // The NUL-terminated string lives in the map; it is only freed with the
+    // host instance.
+    uri.as_ptr()
 }
 
 impl FeatureUridMap {
@@ -155,12 +159,29 @@ impl FeatureUridMap {
         boxed
     }
 
+    fn unmap_uri(&self, urid: u32) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        state
+            .to_uri
+            .get(&urid)
+            .map(|uri| uri.to_string_lossy().into_owned())
+    }
+
     fn map_uri(&self, uri: &str) -> sys::LV2_URID {
         let Ok(c) = CString::new(uri) else {
             return 0;
         };
         // SAFETY: handle points back at this live box; the URI is NUL-terminated.
         unsafe { urid_map(self.map.handle, c.as_ptr()) }
+    }
+}
+
+impl crate::lv2_state::UridTable for FeatureUridMap {
+    fn map(&self, uri: &str) -> u32 {
+        self.map_uri(uri)
+    }
+    fn unmap(&self, urid: u32) -> Option<String> {
+        self.unmap_uri(urid)
     }
 }
 
@@ -686,6 +707,8 @@ struct ControlOutput {
 #[derive(Clone)]
 pub struct ParamState {
     pub index: u32,
+    /// The port's LV2 symbol: the stable name saved in state.
+    symbol: String,
     pub info: PluginParamInfo,
     value: Box<f32>,
     last_reported: f32,
@@ -875,6 +898,9 @@ pub struct Lv2Instance {
     run: unsafe extern "C" fn(*mut c_void, u32),
     handle: *mut c_void,
     report_outputs: bool,
+    path_features: Box<PathFeatures>,
+    // Dropped last: removes the plug-in's state folder.
+    state_dir: StateDir,
 }
 
 #[derive(Clone, Copy)]
@@ -923,6 +949,21 @@ impl Lv2Instance {
             ));
         }
         let urid = FeatureUridMap::new();
+        // The state folder and any saved files come first, so a forged or
+        // truncated blob is refused before plug-in code is loaded.
+        let state_dir = StateDir::create()?;
+        let saved = match state_blob {
+            Some(bytes) => Some(lv2_state::decode(bytes, &*urid)?),
+            None => None,
+        };
+        if let Some(saved) = &saved {
+            state_dir.extract_files(&saved.files)?;
+        }
+        let path_features = PathFeatures::new(
+            state_dir.path(),
+            &urid.map as *const sys::LV2_URID_Map as *mut c_void,
+            &urid.unmap as *const sys::LV2_URID_Unmap as *mut c_void,
+        );
         let uris = AtomUris {
             sequence: urid.map_uri(sys::LV2_ATOM__SEQUENCE),
             object: urid.map_uri(sys::LV2_ATOM__OBJECT),
@@ -1163,6 +1204,7 @@ impl Lv2Instance {
                     }
                     control_inputs.push(ParamState {
                         index: port.index,
+                        symbol: port.symbol.clone(),
                         info: PluginParamInfo {
                             id: port.index,
                             name: port.name.clone(),
@@ -1205,23 +1247,26 @@ impl Lv2Instance {
             // before instantiation; optional ports may stay unconnected.
         }
         // Restore native state before activation, as LV2 requires.
-        if let (Some(bytes), Some(state)) = (state_blob, state) {
+        let (saved_ports, saved) = match saved {
+            Some(mut saved) => (std::mem::take(&mut saved.ports), Some(saved)),
+            None => (Vec::new(), None),
+        };
+        if let (Some(saved), Some(state)) = (saved, state) {
             // SAFETY: state points at the plug-in's LV2_State_Interface.
             let interface = unsafe { &*state };
             if let Some(restore) = interface.restore {
                 let mut store = StateStore {
-                    entries: decode_state(bytes)?,
+                    entries: saved.entries,
                 };
-                let no_features = [ptr::null::<sys::LV2_Feature>()];
-                // SAFETY: the instance, state blob and features are valid for
-                // the duration of the plug-in's restore callback.
+                // SAFETY: the instance, state data and path features are valid
+                // for the duration of the plug-in's restore callback.
                 let status = unsafe {
                     restore(
                         handle,
                         state_retrieve,
                         (&mut store) as *mut StateStore as *mut c_void,
                         sys::LV2_STATE_IS_POD | sys::LV2_STATE_IS_PORTABLE,
-                        no_features.as_ptr(),
+                        path_features.as_ptr(),
                     )
                 };
                 if status != sys::LV2_STATE_SUCCESS {
@@ -1232,6 +1277,16 @@ impl Lv2Instance {
                     }
                     return Err("LV2 plug-in refused its saved state".into());
                 }
+            }
+        }
+        // Knob positions are the host's to restore: set them after the
+        // plug-in's own state, before activation, by port symbol.
+        for (symbol, value) in saved_ports {
+            if let Some(param) = control_inputs.iter_mut().find(|p| p.symbol == symbol)
+                && value.is_finite()
+            {
+                *param.value = value.clamp(param.info.min as f32, param.info.max as f32);
+                param.last_reported = *param.value;
             }
         }
         // SAFETY: activation is valid after ports are connected.
@@ -1307,6 +1362,8 @@ impl Lv2Instance {
             run,
             handle,
             report_outputs: std::env::var_os("RUSTY_DEBUG_LV2_OUTPUTS").is_some(),
+            path_features,
+            state_dir,
         })
     }
 
@@ -1483,30 +1540,40 @@ impl Lv2Instance {
     }
 
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
-        let Some(state) = self.state else {
-            return Ok(Vec::new());
-        };
-        // SAFETY: state is the plug-in's live state interface.
-        let interface = unsafe { &*state };
-        let Some(save) = interface.save else {
-            return Ok(Vec::new());
-        };
         let mut store = StateStore::default();
-        let no_features = [ptr::null::<sys::LV2_Feature>()];
-        // SAFETY: the instance and the store are valid for the callback.
-        let status = unsafe {
-            save(
-                self.handle,
-                state_store,
-                (&mut store) as *mut StateStore as *mut c_void,
-                sys::LV2_STATE_IS_POD | sys::LV2_STATE_IS_PORTABLE,
-                no_features.as_ptr(),
-            )
-        };
-        if status != sys::LV2_STATE_SUCCESS {
-            return Err("LV2 plug-in refused to save state".into());
+        if let Some(state) = self.state {
+            // SAFETY: state is the plug-in's live state interface.
+            let interface = unsafe { &*state };
+            if let Some(save) = interface.save {
+                // SAFETY: the instance, the store and the path features are
+                // valid for the callback.
+                let status = unsafe {
+                    save(
+                        self.handle,
+                        state_store,
+                        (&mut store) as *mut StateStore as *mut c_void,
+                        sys::LV2_STATE_IS_POD | sys::LV2_STATE_IS_PORTABLE,
+                        self.path_features.as_ptr(),
+                    )
+                };
+                if status != sys::LV2_STATE_SUCCESS {
+                    return Err("LV2 plug-in refused to save state".into());
+                }
+            }
         }
-        encode_state(&store.entries)
+        let files = self
+            .state_dir
+            .collect_files(daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES)?;
+        let ports: Vec<(String, f32)> = self
+            .control_inputs
+            .iter()
+            .filter(|param| param.value.is_finite())
+            .map(|param| (param.symbol.clone(), *param.value))
+            .collect();
+        if store.entries.is_empty() && files.is_empty() && ports.is_empty() {
+            return Ok(Vec::new());
+        }
+        lv2_state::encode(&store.entries, &files, &ports, &*self._features._urid)
     }
 }
 
@@ -1538,16 +1605,8 @@ fn midi_bytes(message: LiveMidiEvent) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// State serialization (small, self-contained blob; brief 300 adds file paths
-// and the editor protocols).
+// State callbacks (the blob format and path features live in lv2_state.rs)
 // ---------------------------------------------------------------------------
-
-struct StateEntry {
-    key: u32,
-    type_: u32,
-    flags: u32,
-    value: Vec<u8>,
-}
 
 #[derive(Default)]
 struct StateStore {
@@ -1615,54 +1674,4 @@ unsafe extern "C" fn state_retrieve(
         unsafe { *flags = entry.flags };
     }
     entry.value.as_ptr().cast()
-}
-
-fn encode_state(entries: &[StateEntry]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"RLV2");
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for entry in entries {
-        out.extend_from_slice(&entry.key.to_le_bytes());
-        out.extend_from_slice(&entry.type_.to_le_bytes());
-        out.extend_from_slice(&entry.flags.to_le_bytes());
-        out.extend_from_slice(&(entry.value.len() as u32).to_le_bytes());
-        out.extend_from_slice(&entry.value);
-    }
-    if out.len() > daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES {
-        return Err("LV2 state exceeds the native state limit".into());
-    }
-    Ok(out)
-}
-
-fn decode_state(bytes: &[u8]) -> Result<Vec<StateEntry>, String> {
-    if bytes.len() < 8 || &bytes[..4] != b"RLV2" {
-        return Err("Invalid LV2 state blob".into());
-    }
-    let count = u32::from_le_bytes(bytes[4..8].try_into().expect("four")) as usize;
-    if count > 4096 {
-        return Err("Invalid LV2 state entry count".into());
-    }
-    let mut at = 8;
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        if at + 16 > bytes.len() {
-            return Err("Truncated LV2 state entry".into());
-        }
-        let key = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four"));
-        let type_ = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().expect("four"));
-        let flags = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().expect("four"));
-        let size = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().expect("four")) as usize;
-        at += 16;
-        if at + size > bytes.len() {
-            return Err("Truncated LV2 state value".into());
-        }
-        entries.push(StateEntry {
-            key,
-            type_,
-            flags,
-            value: bytes[at..at + size].to_vec(),
-        });
-        at += size;
-    }
-    Ok(entries)
 }

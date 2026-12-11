@@ -320,6 +320,32 @@ pub const LV2_STATE_SUCCESS: LV2_State_Status = 0;
 
 pub type LV2_State_Handle = *mut c_void;
 
+pub const LV2_STATE__MAP_PATH: &str = "http://lv2plug.in/ns/ext/state#mapPath";
+pub const LV2_STATE__MAKE_PATH: &str = "http://lv2plug.in/ns/ext/state#makePath";
+pub const LV2_STATE__FREE_PATH: &str = "http://lv2plug.in/ns/ext/state#freePath";
+pub const LV2_ATOM__URID: &str = "http://lv2plug.in/ns/ext/atom#URID";
+
+/// `LV2_State_Map_Path`: the returned strings are `malloc`ed; the plug-in
+/// releases them with `free_path` when that feature is offered, else `free`.
+#[repr(C)]
+pub struct LV2_State_Map_Path {
+    pub handle: *mut c_void,
+    pub abstract_path: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+    pub absolute_path: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+}
+
+#[repr(C)]
+pub struct LV2_State_Make_Path {
+    pub handle: *mut c_void,
+    pub path: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+}
+
+#[repr(C)]
+pub struct LV2_State_Free_Path {
+    pub handle: *mut c_void,
+    pub free_path: unsafe extern "C" fn(*mut c_void, *mut c_char),
+}
+
 pub type LV2_State_Store_Function = unsafe extern "C" fn(
     handle: LV2_State_Handle,
     key: u32,

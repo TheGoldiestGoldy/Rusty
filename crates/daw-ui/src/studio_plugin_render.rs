@@ -70,12 +70,12 @@ impl Studio {
         }
         let is_vst2 = plugin.extension().is_some_and(|e| e == "so");
         let is_lv2 = plugin.extension().is_some_and(|e| e == "lv2");
-        if is_lv2 {
-            self.error = Some("LV2 offline export arrives with brief 300".into());
+        if is_lv2 && self.selected_class_id.is_none() {
+            self.error = Some("Choose an LV2 plug-in from the scan list first".into());
             return;
         }
-        if !plugin.exists() || !(is_vst3 || is_vst2 || is_clap) {
-            self.error = Some("Selected native CLAP/VST2/VST3 plugin no longer exists".into());
+        if !plugin.exists() || !(is_vst3 || is_vst2 || is_clap || is_lv2) {
+            self.error = Some("Selected native CLAP/VST2/VST3/LV2 plugin no longer exists".into());
             return;
         }
         let Some((_, clip)) = self.selected_clip_pair().map(|(t, c)| (t.id, c.clone())) else {
@@ -121,7 +121,7 @@ impl Studio {
                     fade_out_ms: audio.fade_out_ms,
                     play: daw_engine::ClipPlayback::new(audio.reversed, audio.playback_rate()),
                 };
-                (if is_clap {"render-clap-effect"} else if is_vst3 { "render-effect" }
+                (if is_lv2 {"render-lv2-effect"} else if is_clap {"render-clap-effect"} else if is_vst3 { "render-effect" }
                     else { "render-vst2-effect" },
                     cache_dir.join(format!("clip-input-{now}-{}.wav",clip.id)),
                     Some(prepared))
@@ -159,7 +159,7 @@ impl Studio {
                     self.error = Some(format!("Write render request: {e}"));
                     return;
                 }
-                (if is_clap { "render-clap-midi" } else if is_vst3 { "render-midi" } else { "render-vst2-midi" },
+                (if is_lv2 { "render-lv2-midi" } else if is_clap { "render-clap-midi" } else if is_vst3 { "render-midi" } else { "render-vst2-midi" },
                     request.clone(), None)
             }
         };
@@ -189,7 +189,7 @@ impl Studio {
                     let mut command=std::process::Command::new("timeout");
                     command.arg("-k").arg("3s").arg("180s").arg(&worker).arg(kind).arg(&plugin)
                         .arg(&input).arg(&out);
-                    if is_clap
+                    if (is_clap || is_lv2)
                         && let Some(id)=selected_clap_class.as_deref() {command.arg(id);}
                     let result=command.output();
                     match result {
@@ -341,12 +341,12 @@ impl Studio {
         }
         let bundle_exists = self.plugin_selected.as_ref().is_some_and(|p| p.exists());
         let can_render = bundle_exists && (!is_clap || self.selected_class_id.is_some())
-            && !is_lv2
+            && (!is_lv2 || self.selected_class_id.is_some())
             && self.plugin_job.is_none() && self.selected_clip_pair().is_some();
         ui.horizontal(|ui| {
             if ui.add_enabled(can_render,
                 egui::Button::new("Render selected clip to WAV").small())
-                .on_disabled_hover_text(if is_lv2 { "LV2 offline export arrives with brief 300." } else { "Select a clip and a class first." })
+                .on_disabled_hover_text("Select a clip and a class first.")
                 .help("RENDER", "Render instrument MIDI or process audio in an isolated worker. Creates a separate WAV track.")
                 .clicked() {
                 self.plugin_render_start();
