@@ -207,6 +207,14 @@ pub struct Studio {
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
+    /// Files that failed to decode on open. Their references stay untouched
+    /// until the user relinks a checksum-verified candidate or skips them.
+    missing_media: Vec<crate::project_media::MissingMedia>,
+    show_missing_media: bool,
+    /// A recursive search for one missing file, on a worker thread.
+    media_search_job: Option<MediaSearchJob>,
+    /// Verified candidates offered after a search (missing path, candidate).
+    media_search_results: Vec<(PathBuf, PathBuf)>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
     /// Master output meters (left / right), fed by the engine's per-channel
@@ -810,6 +818,10 @@ impl Studio {
             media_loader: Self::new_media_loader(settings.media_streaming),
             media_transport: None,
             media_other_rate: None,
+            missing_media: Vec::new(),
+            show_missing_media: false,
+            media_search_job: None,
+            media_search_results: Vec::new(),
             driver: None,
             parked_driver: None,
             master_meter_left: EgMeter::default(),
@@ -1550,7 +1562,10 @@ impl Studio {
         let stream_offline = plugin_mode == PluginGraphMode::Offline && !session;
         let mut resident_pcm = HashMap::new();
         for path in paths {
-            self.decode_cached(&path)?;
+            // Skip missing media: its clip stays referenced and silent.
+            let Ok(()) = self.decode_cached(&path) else {
+                continue;
+            };
             if !stream_live && !stream_offline {
                 let prepared = &self.media[&path];
                 if matches!(prepared.asset.as_ref(), AudioAsset::Streamed(_))
@@ -1759,13 +1774,10 @@ impl Studio {
                 .unwrap_or(MASTER_ID);
             if !session && let Some(frozen) = &track.frozen {
                 let path = self.frozen_media_path(frozen);
-                let prepared = self.media.get(&path).ok_or_else(|| {
-                    format!(
-                        "Cannot play frozen track '{}': {} is unavailable",
-                        track.name,
-                        path.display()
-                    )
-                })?;
+                let Some(prepared) = self.media.get(&path) else {
+                    // A missing frozen render keeps its reference and is silent.
+                    continue;
+                };
                 let node_id = match track.kind {
                     TrackKind::Audio => Self::track_audio_node(track.id)?,
                     TrackKind::Midi => Self::track_midi_node(track.id)?,
@@ -2209,10 +2221,8 @@ impl Studio {
                                 continue;
                             };
                             let Some(prepared) = self.media.get(&audio.source) else {
-                                return Err(format!(
-                                    "Audio not cached: {}",
-                                    audio.source.display()
-                                ));
+                                // Missing media stays referenced and silent.
+                                continue;
                             };
                             let placement = self.arrangement_audio_placement(clip, audio)?;
                             let clip = match prepared.asset.as_ref() {
@@ -2282,7 +2292,8 @@ impl Studio {
                             continue;
                         };
                         let Some(prepared) = self.media.get(&audio.source) else {
-                            return Err(format!("Audio not cached: {}", audio.source.display()));
+                            // Missing media stays referenced and silent.
+                            continue;
                         };
                         let placement = self.session_audio_placement(clip, audio);
                         let loop_frames = placement
@@ -3199,18 +3210,37 @@ impl Studio {
             self.error = Some(format!("{reason} Save did not overwrite it."));
             return;
         }
-        let path = if save_as || self.project_path.is_none() {
+        let is_new_project = self.project_path.is_none();
+        let path = if save_as || is_new_project {
             Self::pick_path(true, false)
         } else {
             self.project_path.clone()
         };
-        let Some(path) = path else { return };
+        let Some(chosen_path) = path else { return };
+        let path = if save_as || is_new_project {
+            match project_folder_target(&chosen_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        } else {
+            chosen_path
+        };
         if !crate::is_native_project_path(&path) {
             self.error = Some("Save Rusty projects with the .rusty extension.".into());
             return;
         }
+        if (save_as || is_new_project)
+            && let Err(error) = self.ensure_safe_save_target(&path)
+        {
+            self.error = Some(error);
+            return;
+        }
         self.capture_live_plugin_states(None);
-        self.start_save(path);
+        let copy_media = (save_as || is_new_project) && ask_copy_media_into_project();
+        self.start_save_with_media(path, copy_media);
     }
 
     fn open_project(&mut self) {
@@ -3242,15 +3272,22 @@ impl Studio {
         };
         self.cancel_input_calibration();
         // Prepared peaks are necessary for visible waveforms before Play.
-        // Missing media is reported, not silently drawn as empty audio.
+        // Missing media keeps its reference and opens the relink window.
+        // A damaged manifest must never stop a project from opening.
+        let manifest = crate::project_media::read_manifest(&path).unwrap_or_default();
         let mut media = HashMap::new();
         let mut missing = Vec::new();
         for source in Self::project_audio_sources(&project) {
+            let expected = crate::project_media::expected_asset(&manifest, &path, &source);
             match Self::prepare_audio_file(&mut self.media_loader, &source, self.sample_rate) {
                 Ok(prepared) => {
                     media.insert(source, prepared);
                 }
-                Err(err) => missing.push(err),
+                Err(reason) => missing.push(crate::project_media::MissingMedia {
+                    path: source,
+                    reason,
+                    expected,
+                }),
             }
         }
         self.install_project(path, project, media, missing);
@@ -3313,6 +3350,7 @@ impl Studio {
                 }
             }
         }
+        crate::project_media::resolve_project_references(&mut project, path)?;
         project
             .prepare_session()
             .map_err(|error| format!("Invalid Session project: {error}"))?;
@@ -3355,7 +3393,7 @@ impl Studio {
         path: PathBuf,
         project: Project,
         media: HashMap<PathBuf, PreparedAudio>,
-        missing: Vec<String>,
+        missing: Vec<crate::project_media::MissingMedia>,
     ) {
         self.error = None;
         // A parked graph can keep the old workers alive until the next start.
@@ -3428,13 +3466,17 @@ impl Studio {
             .first()
             .and_then(|t| t.playback_clips(self.view == View::Session).next())
             .map(|c| c.id);
-        if missing.is_empty() {
+        self.missing_media = missing;
+        self.show_missing_media = !self.missing_media.is_empty();
+        self.media_search_job = None;
+        self.media_search_results.clear();
+        if self.missing_media.is_empty() {
             self.status = "Project opened • audio waveforms ready".into();
         } else {
             self.error = Some(format!(
                 "{} audio file(s) unavailable: {}",
-                missing.len(),
-                missing[0]
+                self.missing_media.len(),
+                self.missing_media[0].path.display()
             ));
             self.status = "Project opened with missing audio".into();
         }
@@ -3916,6 +3958,7 @@ impl eframe::App for Studio {
         self.poll_save(ctx);
         self.poll_autosave(ctx);
         self.recover_window(ctx);
+        self.missing_media_window(ctx);
         self.poll_midi_events();
         self.computer_keyboard_input(ctx);
         self.midi_mappings_window(ctx);
@@ -4262,6 +4305,7 @@ include!("studio_live_params.rs");
 include!("studio_durability_tests.rs");
 include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
+include!("studio_missing_media.rs");
 include!("studio_views.rs");
 include!("studio_browser.rs");
 include!("studio_piano.rs");

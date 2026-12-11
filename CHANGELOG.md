@@ -7,6 +7,12 @@
 - A|B and A→B compare complete device settings live. Native effects, native synths, MIDI effects and plug-ins switch through the existing live parameter/automation path without recompiling; SoundFont and multi-sampler payload changes still rebuild. Only the active side is saved.
 - Project schema 11 adds the optional `Project.ab_sides` list. Schema 10 belongs to brief 210 take lanes. Older projects load every device on side A and write no entry until A/B is used.
 
+## 11 December 2026: Project media collection and relink (brief 220)
+
+- Save As now uses a `<Name>/<Name>.rusty` project folder with a `media/` directory and offers “Copy media into project”. Collect All and Save copies external audio, frozen renders and sampler/drum-rack/SFZ files, deduplicates identical content by full xxh3-128, verifies every byte and keeps the original files untouched.
+- `manifest.json` records each asset's project-relative path, byte size, quick xxh3 and full xxh3-128. References inside the project save as relative paths; parent-directory and symlink escapes are rejected.
+- Opening a project with missing media lists the files in MISSING MEDIA. Search folder finds candidates by size and both checksums, Locate verifies one file, and Skip keeps the reference. Skipped clips show MISSING and play silence; the project still opens, edits, saves and relinks after a checksum match.
+
 ## 2026-12-10 — launch 290: LV2 audio, MIDI and parameters
 
 - The supervised `daw-plugin-host` now discovers LV2 bundles with Lilv and hosts their audio effects and MIDI instruments behind the existing isolated bridge. Atom MIDI, `time:Position` transport, URID/options/worker/log, control-port parameters and POD state are carried over the same block protocol as CLAP/VST3.
