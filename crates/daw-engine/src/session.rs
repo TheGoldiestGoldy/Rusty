@@ -1703,6 +1703,26 @@ mod tests {
         (lane, meters)
     }
 
+    /// One followed step after one bar, with the tested step as `a`.
+    fn follow_step(a: FollowStep) -> FollowAction {
+        FollowAction {
+            after: FollowAfter::Bars(1),
+            chance: 100,
+            a,
+            b: FollowStep::Stop,
+        }
+    }
+
+    /// A four-row lane whose first launch is `start`, overlaying the helper's
+    /// row-1 launch before the first block runs.
+    fn follow_lane_from(seed: u64, follow: FollowAction, start: u64) -> SessionLane {
+        let (mut lane, _) = follow_lane(seed, follow, 4);
+        if start != 1 {
+            launch(&mut lane, 0, 0, TrackLaunch::Clip(start));
+        }
+        lane
+    }
+
     /// The clip that is playing on each bar line, contiguously rendered.
     fn follow_sequence(mut lane: SessionLane, bars: u64) -> Vec<Option<u64>> {
         // One 4/4 bar at 120 BPM and 48 kHz is 96000 frames.
@@ -1734,6 +1754,80 @@ mod tests {
             "Next walks the rows and wraps"
         );
         assert_eq!(meters.len(), 4);
+    }
+
+    #[test]
+    fn follow_previous_first_last_any_and_other_follow_their_row_contract() {
+        assert_eq!(
+            follow_sequence(
+                follow_lane_from(0xF011, follow_step(FollowStep::Previous), 3),
+                1
+            ),
+            vec![Some(3), Some(2)],
+            "Previous: row 3 goes back to row 2"
+        );
+        assert_eq!(
+            follow_sequence(
+                follow_lane_from(0xF011, follow_step(FollowStep::Previous), 1),
+                1
+            ),
+            vec![Some(1), Some(4)],
+            "Previous at the first row wraps to the last row"
+        );
+        assert_eq!(
+            follow_sequence(
+                follow_lane_from(0xF011, follow_step(FollowStep::First), 3),
+                1
+            ),
+            vec![Some(3), Some(1)],
+            "First jumps to the first row of the grid"
+        );
+        assert_eq!(
+            follow_sequence(
+                follow_lane_from(0xF011, follow_step(FollowStep::Last), 2),
+                1
+            ),
+            vec![Some(2), Some(4)],
+            "Last jumps to the last row of the grid"
+        );
+
+        // Any picks from every row, so the clip that is already playing is a
+        // candidate; Other never leaves the current row where it is.
+        let (lane, _) = follow_lane(0xA11CE, follow_step(FollowStep::Any), 4);
+        let first = follow_sequence(lane, 8);
+        let (lane, _) = follow_lane(0xA11CE, follow_step(FollowStep::Any), 4);
+        assert_eq!(
+            follow_sequence(lane, 8),
+            first,
+            "Any repeats from the saved project seed"
+        );
+        let (lane, _) = follow_lane(0xB0B, follow_step(FollowStep::Other), 4);
+        let other = follow_sequence(lane, 16);
+        assert!(
+            other.windows(2).all(|pair| pair[0] != pair[1]),
+            "Other never picks the playing row: {other:?}"
+        );
+        assert!(
+            other.iter().flatten().all(|clip| (1..=4).contains(clip)),
+            "Other stays inside this track's rows: {other:?}"
+        );
+        let mut visited = other.iter().flatten().copied().collect::<Vec<_>>();
+        visited.sort_unstable();
+        visited.dedup();
+        assert!(
+            visited.len() >= 3,
+            "Other walks the other rows instead of sticking to one: {other:?}"
+        );
+        let mut repeats_current = false;
+        for seed in 1..=32 {
+            let (lane, _) = follow_lane(seed, follow_step(FollowStep::Any), 4);
+            let sequence = follow_sequence(lane, 8);
+            repeats_current |= sequence.windows(2).any(|pair| pair[0] == pair[1]);
+        }
+        assert!(
+            repeats_current,
+            "Any includes the playing row among its choices"
+        );
     }
 
     #[test]
