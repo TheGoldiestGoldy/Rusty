@@ -732,21 +732,48 @@ mod loudness_tests {
     #[test]
     fn live_integrated_applies_the_minus_70_absolute_gate() {
         let mut live = LiveLoudness::new(RATE);
-        // About -80 dBFS peak: audible to the momentary window, far below the
-        // BS.1770 absolute gate, so it must never enter the integrated pool.
-        for _ in 0..RATE * 2 {
-            let value = 1.0e-4_f32;
-            live.push_frame(value, value);
+        // A 1 kHz sine at 1e-4 amplitude is about -80 dBFS: audible to the
+        // momentary window, far below the BS.1770 absolute gate, so it must
+        // never enter the integrated pool.
+        let mut offset = 0_u64;
+        for _ in 0..40 {
+            let chunk = sine_chunk(RATE, 1.0e-4, 1_000.0, RATE as usize / 8, &mut offset, 0.0);
+            for pair in chunk.chunks_exact(2) {
+                live.push_frame(pair[0], pair[1]);
+            }
         }
         let snapshot = live.snapshot();
+        let momentary = snapshot.momentary.expect("momentary still sees the signal");
         assert!(
-            snapshot.momentary.is_some(),
-            "momentary still sees the signal"
+            (-90.0..-70.0).contains(&momentary),
+            "expected a sub-gate momentary reading, got {momentary:.1} LUFS"
         );
         assert!(
             snapshot.integrated.is_none(),
             "the -70 LUFS gate must keep sub-gate blocks out: {:?}",
             snapshot.integrated
+        );
+    }
+
+    #[test]
+    fn live_histogram_matches_the_offline_meter_on_a_varied_program() {
+        let mut live = LiveLoudness::new(RATE);
+        let mut offline = LoudnessMeter::new(RATE);
+        let mut offset = 0_u64;
+        for (amplitude, seconds) in [(0.1_f64, 2), (0.01, 2), (0.0, 1)] {
+            for _ in 0..seconds * 10 {
+                let chunk = sine_chunk(RATE, amplitude, 1_000.0, RATE as usize / 10, &mut offset, 0.0);
+                offline.push(&chunk);
+                for pair in chunk.chunks_exact(2) {
+                    live.push_frame(pair[0], pair[1]);
+                }
+            }
+        }
+        let expected = offline.integrated_lufs().expect("gated programme") as f32;
+        let measured = live.snapshot().integrated.expect("gated live programme");
+        assert!(
+            (measured - expected).abs() < 0.2,
+            "live histogram {measured:.3} vs offline {expected:.3}"
         );
     }
 

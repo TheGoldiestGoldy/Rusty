@@ -1033,13 +1033,10 @@ impl Utility {
             .set_manual(values[P::UtilityPan.index()].clamp(-1.0, 1.0), self.glide);
         self.width
             .set_manual(values[P::UtilityWidth.index()].clamp(0.0, 2.0), self.glide);
-        let bass = values[P::UtilityBassMono.index()];
-        let bass = if bass.is_finite() && bass > 1.0 {
-            bass.clamp(50.0, 500.0)
-        } else {
-            0.0
-        };
-        self.bass_hz.set_manual(bass, self.glide);
+        self.bass_hz.set_manual(
+            daw_core::utility::bass_cutoff_from_hz(values[P::UtilityBassMono.index()]),
+            self.glide,
+        );
         self.mono
             .set_manual(flag(values[P::UtilityMono.index()] >= 0.5), 0);
         self.phase
@@ -1059,7 +1056,8 @@ impl Utility {
         } else if param == P::UtilityWidth.index() as u16 {
             self.width.automate(value, frames);
         } else if param == P::UtilityBassMono.index() as u16 {
-            self.bass_hz.automate(value, frames);
+            self.bass_hz
+                .automate(daw_core::utility::bass_cutoff_from_hz(value), frames);
         } else if param == P::UtilityMono.index() as u16 {
             self.mono.automate(value, frames);
         } else if param == P::UtilityPhase.index() as u16 {
@@ -2838,11 +2836,69 @@ mod tests {
         );
 
         // A live graph swap keeps UTILITY state instead of resetting it.
-        let other = spec(BuiltinEffectKind::Utility);
-        let same = other.clone();
-        let other_rack = EffectRack::prepare(&[other], 48_000);
-        let mut rack = EffectRack::prepare(&[same], 48_000);
+        // Charge the DC blocker and bass-mono side filter, then copy and
+        // require the next frame to be bit-identical.
+        let mut effect = spec(BuiltinEffectKind::Utility);
+        effect.utility.dc_filter = true;
+        effect.utility.bass_mono_hz = 120.0;
+        let mut other_rack = EffectRack::prepare(&[effect.clone()], 48_000);
+        let mut rack = EffectRack::prepare(&[effect], 48_000);
+        for i in 0..2_000 {
+            let low = (std::f32::consts::TAU * 100.0 * i as f32 / 48_000.0).sin() * 0.2;
+            other_rack.process(StereoFrame {
+                left: 0.5 + low,
+                right: 0.5 - low,
+            });
+        }
         assert_eq!(rack.copy_state_from(&other_rack), 1);
+        let input = StereoFrame {
+            left: 0.5,
+            right: 0.5,
+        };
+        assert_eq!(rack.process(input), other_rack.process(input));
+    }
+
+    #[test]
+    fn utility_bass_mono_maps_the_same_value_for_manual_and_automation() {
+        let manual = spec(BuiltinEffectKind::Utility);
+        let mut manual = {
+            let mut effect = manual;
+            effect.utility.bass_mono_hz = 20.0;
+            effect
+        };
+        let manual_hz = manual.utility.clone().sanitized().bass_mono_hz;
+        assert_eq!(
+            manual_hz, 50.0,
+            "the manual value snaps to the 50-500 range"
+        );
+        let mut manual_rack = EffectRack::prepare(&[manual], 48_000);
+
+        let effect = spec(BuiltinEffectKind::Utility);
+        let mut automated_rack = EffectRack::prepare(&[effect.clone()], 48_000);
+        // 20 Hz in the 0..500 metadata range is 0.04 normalized; the engine
+        // must apply the same 50 Hz mapping as the manual path.
+        automated_rack.automate_native_effect(effect.uid, P::UtilityBassMono as u16, 0.04, 0);
+
+        let mut manual_side = 0.0_f32;
+        let mut automated_side = 0.0_f32;
+        for i in 0..9_600 {
+            let low = (std::f32::consts::TAU * 60.0 * i as f32 / 48_000.0).sin() * 0.2;
+            let input = StereoFrame {
+                left: low,
+                right: -low,
+            };
+            let a = manual_rack.process(input);
+            let b = automated_rack.process(input);
+            if i > 4_800 {
+                manual_side = manual_side.max((a.left - a.right).abs());
+                automated_side = automated_side.max((b.left - b.right).abs());
+            }
+        }
+        assert!(manual_side < 0.02, "manual bass side {manual_side}");
+        assert!(
+            (manual_side - automated_side).abs() < 0.002,
+            "manual {manual_side} and automated {automated_side} must agree"
+        );
     }
 
     #[test]

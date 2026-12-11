@@ -191,6 +191,11 @@ fn draw_utility(ui: &mut egui::Ui, effect: &mut BuiltinEffect, track_id: u64, in
             0.0..=500.0, d.bass_mono_hz,
             |hz| if hz <= 1.0 { "OFF".to_owned() } else { format!("{hz:.0} Hz") },
             "Folds everything below this frequency to mono. The bottom is off.");
+        let snapped = daw_core::utility::bass_cutoff_from_hz(params.bass_mono_hz);
+        if snapped != params.bass_mono_hz {
+            params.bass_mono_hz = snapped;
+            changed = true;
+        }
     });
     ui.horizontal(|ui| {
         changed |= eg_flag_key(ui, key("util-mono"), "MONO", &mut params.mono,

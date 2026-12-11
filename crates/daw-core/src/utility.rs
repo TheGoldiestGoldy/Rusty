@@ -91,11 +91,7 @@ impl UtilityParams {
         self.gain_db = clamp_finite(self.gain_db, -60.0, 24.0);
         self.pan = clamp_finite(self.pan, -1.0, 1.0);
         self.width = clamp_finite(self.width, 0.0, 2.0);
-        self.bass_mono_hz = if !self.bass_mono_hz.is_finite() || self.bass_mono_hz <= 1.0 {
-            0.0
-        } else {
-            self.bass_mono_hz.clamp(50.0, 500.0)
-        };
+        self.bass_mono_hz = bass_cutoff_from_hz(self.bass_mono_hz);
         self
     }
 
@@ -113,6 +109,16 @@ pub fn gain_amplitude_from_db(db: f32) -> f32 {
         0.0
     } else {
         10_f32.powf(db.clamp(-60.0, 24.0) / 20.0)
+    }
+}
+
+/// The one bass-mono mapping used by the UI, saved data, manual DSP and
+/// automation: 0 or below is off; everything else is 50-500 Hz.
+pub fn bass_cutoff_from_hz(hz: f32) -> f32 {
+    if !hz.is_finite() || hz <= 1.0 {
+        0.0
+    } else {
+        hz.clamp(50.0, 500.0)
     }
 }
 
