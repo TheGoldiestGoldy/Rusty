@@ -280,6 +280,21 @@ unsafe extern "C" fn respond_work(
 // ---------------------------------------------------------------------------
 
 unsafe extern "C" {
+    fn rusty_lv2_worker_work(
+        interface: *const c_void,
+        handle: *mut c_void,
+        respond: Option<unsafe extern "C" fn(*mut c_void, u32, *const c_void) -> i32>,
+        respond_handle: *mut c_void,
+        size: u32,
+        data: *const c_void,
+    ) -> i32;
+    fn rusty_lv2_worker_response(
+        interface: *const c_void,
+        handle: *mut c_void,
+        size: u32,
+        data: *const c_void,
+    ) -> i32;
+    fn rusty_lv2_worker_end_run(interface: *const c_void, handle: *mut c_void) -> i32;
     fn rusty_lv2_log_printf(
         handle: *mut c_void,
         type_: sys::LV2_URID,
@@ -789,21 +804,20 @@ struct WorkerThread {
 }
 
 impl WorkerThread {
-    fn drain_responses(
-        &mut self,
-        handle: *mut c_void,
-        interface: *const sys::LV2_Worker_Interface,
-    ) {
+    fn drain_responses(&mut self, handle: *mut c_void, interface: *const c_void) {
         // Bounded: a busy worker cannot make the audio loop spin forever.
         for _ in 0..16 {
             let Ok(message) = self.responses.pop() else {
                 break;
             };
-            // SAFETY: the interface and instance are alive for this call.
+            // SAFETY: the C shim validates the interface; the instance is alive.
             unsafe {
-                if let Some(response) = (*interface).work_response {
-                    response(handle, message.len, message.data.as_ptr().cast());
-                }
+                rusty_lv2_worker_response(
+                    interface,
+                    handle,
+                    message.len,
+                    message.data.as_ptr().cast(),
+                );
             }
         }
     }
@@ -857,7 +871,7 @@ pub struct Lv2Instance {
     uris: AtomUris,
     state: Option<*const sys::LV2_State_Interface>,
     worker: Option<WorkerThread>,
-    worker_interface: *const sys::LV2_Worker_Interface,
+    worker_interface: *const c_void,
     run: unsafe extern "C" fn(*mut c_void, u32),
     handle: *mut c_void,
     report_outputs: bool,
@@ -1099,7 +1113,7 @@ impl Lv2Instance {
             (*descriptor).extension_data.and_then(|extension| {
                 let uri = cstring(sys::LV2_WORKER__INTERFACE).ok()?;
                 let ptr = extension(uri.as_ptr());
-                (!ptr.is_null()).then_some(ptr.cast::<sys::LV2_Worker_Interface>())
+                (!ptr.is_null()).then_some(ptr.cast::<c_void>())
             })
         }
         .unwrap_or(ptr::null());
@@ -1247,17 +1261,15 @@ impl Lv2Instance {
                             Ok(message) => {
                                 // SAFETY: the LV2 worker contract permits one
                                 // non-real-time thread to call work() at a time.
-                                let interface_ref = unsafe { &*interface.0 };
-                                if let Some(work) = interface_ref.work {
-                                    unsafe {
-                                        work(
-                                            handle.0,
-                                            respond_work,
-                                            respond.0.cast(),
-                                            message.len,
-                                            message.data.as_ptr().cast(),
-                                        );
-                                    }
+                                unsafe {
+                                    rusty_lv2_worker_work(
+                                        interface.0.cast(),
+                                        handle.0,
+                                        Some(respond_work),
+                                        respond.0.cast(),
+                                        message.len,
+                                        message.data.as_ptr().cast(),
+                                    );
                                 }
                             }
                             Err(_) => std::thread::sleep(std::time::Duration::from_micros(250)),
@@ -1423,11 +1435,10 @@ impl Lv2Instance {
         unsafe { (self.run)(self.handle, LV2_BLOCK as u32) };
         if let Some(worker) = &self.worker {
             if !self.worker_interface.is_null() {
-                // SAFETY: the interface is live for the instance's lifetime.
+                // SAFETY: the C shim validates the interface and the instance
+                // is live for its lifetime.
                 unsafe {
-                    if let Some(end_run) = (*self.worker_interface).end_run {
-                        end_run(self.handle);
-                    }
+                    rusty_lv2_worker_end_run(self.worker_interface, self.handle);
                 }
             }
             let _ = worker;

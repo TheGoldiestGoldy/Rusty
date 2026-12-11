@@ -285,32 +285,10 @@ pub type LV2_Worker_Schedule_Function = unsafe extern "C" fn(
     data: *const c_void,
 ) -> LV2_Worker_Status;
 
-pub type LV2_Worker_Respond_Function = unsafe extern "C" fn(
-    handle: LV2_Worker_Respond_Handle,
-    size: u32,
-    data: *const c_void,
-) -> LV2_Worker_Status;
-
 #[repr(C)]
 pub struct LV2_Worker_Schedule {
     pub handle: LV2_Worker_Schedule_Handle,
     pub schedule_work: Option<LV2_Worker_Schedule_Function>,
-}
-
-#[repr(C)]
-pub struct LV2_Worker_Interface {
-    pub work: Option<
-        unsafe extern "C" fn(
-            LV2_Handle,
-            LV2_Worker_Respond_Function,
-            LV2_Worker_Respond_Handle,
-            u32,
-            *const c_void,
-        ) -> LV2_Worker_Status,
-    >,
-    pub work_response:
-        Option<unsafe extern "C" fn(LV2_Handle, u32, *const c_void) -> LV2_Worker_Status>,
-    pub end_run: Option<unsafe extern "C" fn(LV2_Handle) -> LV2_Worker_Status>,
 }
 
 // ---------------------------------------------------------------------------
