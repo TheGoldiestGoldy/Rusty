@@ -111,6 +111,12 @@ struct AppSettings {
     media_streaming: bool,
     media_budget_mb: usize,
     autosave_keep: usize,
+    /// Template folder name used for a fresh launch; empty = the built-in
+    /// starter project. Additive preference file: no project schema change.
+    default_template: String,
+    /// The template list was scanned since Settings last opened. Never a
+    /// per-frame scan: the folder is read once per opening.
+    templates_loaded: bool,
     /// Plug-in folders the user added, scanned after the standard ones.
     plugin_folders: Vec<PathBuf>,
     /// Window edge the Library panel is pinned to.
@@ -138,6 +144,8 @@ impl Default for AppSettings {
             media_streaming: true,
             media_budget_mb: DEFAULT_MEDIA_BUDGET_MB,
             autosave_keep: AUTOSAVE_KEEP_DEFAULT,
+            default_template: String::new(),
+            templates_loaded: false,
             plugin_folders: Vec::new(),
             library_side: LibrarySide::default(),
             automation_record_mode: AutomationRecordMode::default(),
@@ -200,6 +208,10 @@ impl AppSettings {
             .and_then(|text| text.trim().parse().ok())
             .filter(|keep| AUTOSAVE_KEEP_CHOICES.contains(keep))
             .unwrap_or(AUTOSAVE_KEEP_DEFAULT);
+        let default_template = read_pref(dir, "default-template")
+            .map(|text| text.trim().to_string())
+            .filter(|slug| !slug.is_empty() && *slug == template_slug(slug))
+            .unwrap_or_default();
         let plugin_folders = read_pref(dir, "plugin-folders")
             .map(|text| {
                 text.lines()
@@ -220,7 +232,7 @@ impl AppSettings {
         let input_calibrations = load_input_calibrations(dir);
         let alsa_output = read_pref(dir, "alsa-output").and_then(|text| text.trim().parse::<cpal::DeviceId>().ok())
             .filter(|id| id.host() == cpal::HostId::Alsa && !id.id().is_empty());
-        Self { config_dir, input_calibrations, alsa_output, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, plugin_folders, library_side, automation_record_mode, ..Self::default() }
+        Self { config_dir, input_calibrations, alsa_output, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, default_template, plugin_folders, library_side, automation_record_mode, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
@@ -350,6 +362,20 @@ impl Studio {
         }
     }
 
+    /// Choose which template a fresh launch opens ("" = starter project).
+    fn set_default_template(&mut self, slug: &str) {
+        if slug == self.settings.default_template {
+            return;
+        }
+        if !slug.is_empty() && slug != template_slug(slug) {
+            return;
+        }
+        self.settings.default_template = slug.to_string();
+        if let Err(error) = self.settings.save("default-template", &format!("{slug}\n")) {
+            self.error = Some(format!("Could not save the default template: {error}"));
+        }
+    }
+
     fn save_plugin_folders(&mut self) {
         let text: String = self
             .settings
@@ -421,6 +447,8 @@ impl Studio {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings.open {
+            // The next time the window opens it rescans the template folder once.
+            self.settings.templates_loaded = false;
             return;
         }
         let mut open = true;
@@ -842,6 +870,28 @@ impl Studio {
             }
         });
         self.settings_anchor(ui, "autosave keep", autosave.response.rect);
+        ui.add_space(8.0);
+        eg_group_row(ui, "default template", None);
+        ui.add_space(4.0);
+        if !self.settings.templates_loaded {
+            self.refresh_templates();
+            self.settings.templates_loaded = true;
+        }
+        let choices: Vec<(String, String)> = std::iter::once((String::new(), "starter".to_string()))
+            .chain(self.templates.iter().map(|t| (t.slug.clone(), t.name.clone())))
+            .collect();
+        let template_row = ui.horizontal_wrapped(|ui| {
+            for (slug, name) in &choices {
+                if eg_key(ui, ("settings-template", slug.as_str()), Vec2::new(110.0, 28.0), name,
+                    self.settings.default_template == *slug, EgKeyStyle::Toggle)
+                    .help("DEFAULT TEMPLATE", "The project a fresh launch opens. Starter is the built-in demo; a template starts from your saved setup. Command-line projects always win.")
+                    .clicked()
+                {
+                    self.set_default_template(slug);
+                }
+            }
+        });
+        self.settings_anchor(ui, "default template", template_row.response.rect);
     }
 }
 
@@ -1088,8 +1138,13 @@ mod settings_tests {
         assert_eq!(studio.settings.autosave_keep, 3);
         assert_eq!(AppSettings::load(Some(config.clone())).autosave_keep, 3);
         let dir = config.join("autosaves");
+        let valid = daw_core::project_to_json(
+            &Project::new("Keep", Tempo::from_bpm(120.0).unwrap()),
+            false,
+        )
+        .unwrap();
         for second in 0..6u64 {
-            write_autosave(&dir, b"{}", 2_000 + second, studio.settings.autosave_keep).unwrap();
+            write_autosave(&dir, &valid, 2_000 + second, studio.settings.autosave_keep).unwrap();
         }
         let written: Vec<u64> = list_autosaves(&dir).iter().map(|entry| entry.written).collect();
         assert_eq!(written, vec![2_005, 2_004, 2_003]);

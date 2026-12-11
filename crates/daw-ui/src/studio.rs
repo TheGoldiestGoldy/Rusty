@@ -201,6 +201,29 @@ pub struct Studio {
     recover_list: Option<Vec<AutosaveEntry>>,
     last_autosave: Instant,
     autosave_job: Option<AutosaveJob>,
+    /// View → History panel open.
+    history_panel_open: bool,
+    /// App state root (~/.local/share/rustie). None in unit tests so they
+    /// never read or write the real user profile.
+    state_root: Option<PathBuf>,
+    /// User template folder. None in unit tests.
+    templates_root: Option<PathBuf>,
+    /// Known templates, refreshed when a dialog or Settings needs them.
+    templates: Vec<TemplateEntry>,
+    /// How many times the template folder was scanned (tests assert it).
+    template_scans: usize,
+    /// Instance folders whose removal waits for a running save to finish.
+    deferred_instance_cleanup: Vec<PathBuf>,
+    /// Stale session locks found at startup, with their best autosave.
+    pending_sessions: Vec<StaleSession>,
+    show_sessions: bool,
+    /// Session lock this session owns, so a clean exit can remove it.
+    current_lock_dir: Option<PathBuf>,
+    /// File → Save as Template / New from Template dialog.
+    template_ui: Option<TemplateUi>,
+    /// Media copies made when a template was instantiated. A collected save
+    /// folds them into the new project folder.
+    template_instance: Option<PathBuf>,
     media: HashMap<PathBuf, PreparedAudio>,
     media_loader: MediaLoader,
     media_transport: Option<(u32, MediaTransport)>,
@@ -829,6 +852,17 @@ impl Studio {
             recover_list: None,
             last_autosave: Instant::now(),
             autosave_job: None,
+            history_panel_open: false,
+            state_root: default_state_root(),
+            templates_root: default_templates_root(),
+            templates: Vec::new(),
+            template_scans: 0,
+            deferred_instance_cleanup: Vec::new(),
+            pending_sessions: Vec::new(),
+            show_sessions: false,
+            current_lock_dir: None,
+            template_ui: None,
+            template_instance: None,
             project,
             media: HashMap::new(),
             media_loader: Self::new_media_loader(settings.media_streaming),
@@ -3294,7 +3328,7 @@ impl Studio {
             return;
         }
         self.capture_live_plugin_states(None);
-        let copy_media = (save_as || is_new_project) && ask_copy_media_into_project();
+        let copy_media = self.wants_media_copy(save_as || is_new_project);
         self.start_save_with_media(path, copy_media);
     }
 
@@ -3346,6 +3380,7 @@ impl Studio {
             }
         }
         self.install_project(path, project, media, missing);
+        self.write_own_lock();
         if let Some(reason) = read_only {
             self.error = Some(reason.clone());
             self.read_only = Some(reason);
@@ -3451,6 +3486,9 @@ impl Studio {
         missing: Vec<crate::project_media::MissingMedia>,
     ) {
         self.error = None;
+        // Media copies made for a template instance belong to the project
+        // being replaced, not to this one.
+        self.discard_template_instance();
         // A crash during an earlier collect leaves owned staging files in this
         // project's media folder; remove them as the project becomes current.
         let _ = crate::project_media::sweep_orphaned_temporaries(&path);
@@ -4016,6 +4054,9 @@ impl eframe::App for Studio {
         self.poll_save(ctx);
         self.poll_autosave(ctx);
         self.recover_window(ctx);
+        self.sessions_window(ctx);
+        self.template_window(ctx);
+        self.history_panel(ctx);
         self.missing_media_window(ctx);
         self.poll_midi_events();
         self.computer_keyboard_input(ctx);
@@ -4361,6 +4402,7 @@ include!("studio_history.rs");
 include!("studio_live_edit.rs");
 include!("studio_live_params.rs");
 include!("studio_durability_tests.rs");
+include!("studio_backup_tests.rs");
 include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
 include!("studio_missing_media.rs");
