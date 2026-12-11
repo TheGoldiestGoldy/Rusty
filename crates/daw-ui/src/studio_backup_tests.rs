@@ -467,11 +467,60 @@ mod backup_tests {
         let instance = studio.template_instance.clone().unwrap();
         // No dialog is shown: the first save collects without asking.
         assert!(studio.wants_media_copy(true));
-        assert!(!studio.wants_media_copy(false));
+        assert!(
+            studio.wants_media_copy(false),
+            "later saves collect while the project references the instance"
+        );
         // Saved (even without collection) then replaced: the copies stay.
         studio.project_path = Some(root.join("Saved.rusty"));
         studio.discard_template_instance();
         assert!(instance.join("media/a.wav").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_template_project_stays_self_contained_through_repeated_saves() {
+        let root = profile("template-saves");
+        let sample = root.join("a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        let mut studio = studio_in(&root);
+        studio.project = project_named("T", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        let template = studio.save_as_template("T").unwrap();
+        studio.instantiate_template(&template).unwrap();
+        let instance = studio.template_instance.clone().unwrap();
+        // The fixture is not decodable audio, so loading reported it.
+        studio.error = None;
+
+        // First save: collected without a dialog.
+        let project_file = root.join("Out/Out.rusty");
+        let collect = studio.wants_media_copy(true);
+        assert!(collect);
+        studio.start_save_with_media(project_file.clone(), collect);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let first = String::from_utf8(fs::read(&project_file).unwrap()).unwrap();
+        assert!(!first.contains(".instances"), "{first}");
+
+        // A later plain Save would otherwise rewrite the in-memory instance
+        // paths into the file; it must collect again instead.
+        studio.project.tracks[0].volume = 0.5;
+        studio.history.observe(&mut studio.project, EditorSelection::default(), false);
+        let collect = studio.wants_media_copy(false);
+        assert!(collect, "the open project still references the instance folder");
+        studio.start_save_with_media(project_file.clone(), collect);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let second = String::from_utf8(fs::read(&project_file).unwrap()).unwrap();
+        assert!(!second.contains(".instances"), "{second}");
+        let saved = daw_core::load_project_bytes(second.as_bytes()).unwrap();
+        let ClipKind::Audio(clip) = &saved.project.tracks[0].clips[0].kind else { panic!() };
+        assert!(clip.source.is_relative(), "{:?}", clip.source);
+        assert_eq!(fs::read(root.join("Out").join(&clip.source)).unwrap(), b"abc");
+        assert!(instance.join("media/a.wav").is_file(), "the instance is kept");
         fs::remove_dir_all(root).unwrap();
     }
 }

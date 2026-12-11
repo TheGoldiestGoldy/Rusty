@@ -38,3 +38,6 @@ Fixed in the next commit, each with a test:
 5. History jump no longer stalls when a gesture is pending (stops after two stalls in a row); a misleading comment corrected.
 Not changed: in-memory media paths after a collected save (review item 7, left pointing at the kept instance folder, which is no longer deleted); rotation re-parse cost; note-label heuristics.
 Re-run gates: fmt, clippy -D warnings, workspace tests (1280 passed, 39 ignored), rt_no_alloc, scripts, licence checks, diff check. This fix pass has not itself been re-reviewed.
+
+## Second review follow-up (head b653332 reviewed: no blockers)
+Fixed the reviewer's medium finding: every save of a template-born project that still references its instance folder now collects media (`wants_media_copy`), so a later plain Save can no longer write `.instances` paths into the `.rusty`. In-memory paths are deliberately not repointed (playback and undo keep working). New test `a_template_project_stays_self_contained_through_repeated_saves` performs two real saves and fails when the fix is removed. Re-run gates: fmt, clippy, workspace 1281 passed/0 failed/39 ignored, rt_no_alloc 57, scripts, licence, diff check. Still open: `.instances` folders are never swept; stale-lock offer repeats until recovered; this commit is not re-reviewed.

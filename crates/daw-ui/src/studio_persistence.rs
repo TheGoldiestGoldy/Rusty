@@ -534,12 +534,22 @@ impl Studio {
         self.write_own_lock();
     }
 
-    /// Whether a first save collects media into the project. A project made
-    /// from a template owns copies in the template's instance folder, so it
-    /// always collects them instead of asking: the saved file must never point
-    /// into a folder that is not part of the project.
+    /// Whether this save collects media into the project. A project made
+    /// from a template owns copies in the template's instance folder; the
+    /// in-memory project keeps pointing at them (so playback and undo keep
+    /// working), so every save that still references that folder collects, and
+    /// the first save always does, instead of asking. The saved file therefore
+    /// never points into a folder that is not part of the project.
     fn wants_media_copy(&self, first_save: bool) -> bool {
-        first_save && (self.template_instance.is_some() || ask_copy_media_into_project())
+        if let Some(instance) = &self.template_instance {
+            let referenced = crate::project_media::referenced_paths(&self.project)
+                .iter()
+                .any(|path| path.starts_with(instance));
+            if first_save || referenced {
+                return true;
+            }
+        }
+        first_save && ask_copy_media_into_project()
     }
 
     fn refresh_templates(&mut self) {
