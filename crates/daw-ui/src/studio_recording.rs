@@ -30,6 +30,8 @@ struct ActiveRecording {
     alignment: RecordingAlignment,
     progress_frames: u64,
     progress_at: std::time::Instant,
+    /// Loop recording: the writer's closed passes and the one being written.
+    passes: Option<Arc<LoopPasses>>,
 }
 
 /// Predicted capture/playback geometry for one take. All values are estimates
@@ -148,9 +150,52 @@ fn spawn_wav_writer(
     channels: u16,
     preview: Arc<CapturePreview>,
 ) -> Result<std::thread::JoinHandle<Result<FinalizedRecording, String>>, String> {
-    spawn_wav_writer_until(path, consumer, move || stopped.load(Ordering::Acquire), rate, channels, preview, None)
+    spawn_wav_writer_until(path, consumer, move || stopped.load(Ordering::Acquire), rate, channels, preview, None, None)
 }
 
+/// Loop recording (brief 210). The writer closes the current pass after
+/// `length` frames of the monotonic capture stream and continues in a new
+/// file it claims itself, so a pass is never overwritten or reused. Closed
+/// passes wait here, with the path they are published under, for the UI.
+struct LoopPasses {
+    length: u64,
+    base: PathBuf,
+    completed: Mutex<Vec<(PathBuf, FinalizedRecording)>>,
+    /// Final path of the pass being written (its `.partial` is on disk).
+    current: Mutex<PathBuf>,
+}
+
+impl LoopPasses {
+    fn new(length: u64, base: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            length: length.max(1),
+            current: Mutex::new(base.clone()),
+            base,
+            completed: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Claim the `.partial` file of pass `number` (1-based) without replacing
+    /// any file: an occupied name gets a numeric suffix.
+    fn claim(&self, number: usize) -> Result<(PathBuf, fs::File), String> {
+        let stem = self.base.file_stem().map_or_else(|| "Take".into(), |stem| stem.to_string_lossy().into_owned());
+        for suffix in 0..10_000 {
+            let name = if suffix == 0 { format!("{stem}-pass{number}.wav") } else { format!("{stem}-pass{number}-{suffix}.wav") };
+            let path = self.base.with_file_name(name);
+            if path.exists() {
+                continue;
+            }
+            match fs::OpenOptions::new().read(true).write(true).create_new(true).open(partial_path(&path)) {
+                Ok(file) => return Ok((path, file)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("Create loop pass {}: {error}", path.display())),
+            }
+        }
+        Err(format!("No free name for loop pass {number} beside {}", self.base.display()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_wav_writer_until(
     path: PathBuf,
     consumer: rtrb::Consumer<StereoFrame>,
@@ -159,6 +204,7 @@ fn spawn_wav_writer_until(
     channels: u16,
     preview: Arc<CapturePreview>,
     capture_clock: Option<Arc<CaptureClock>>,
+    passes: Option<Arc<LoopPasses>>,
 ) -> Result<std::thread::JoinHandle<Result<FinalizedRecording, String>>, String> {
     // Claim the partial path before starting capture. An existing partial
     // can belong to another writer or a take the owner wants to recover.
@@ -166,13 +212,50 @@ fn spawn_wav_writer_until(
         .map_err(|error| format!("Create recording {}: {error}", path.display()))?;
     std::thread::Builder::new().name("rustie-wav-recorder".into())
         .spawn(move || -> Result<FinalizedRecording, String> {
-            write_take(file, consumer, stopped, rate, channels, preview, capture_clock)
+            write_take(file, consumer, stopped, rate, channels, preview, capture_clock, passes)
         }).map_err(|e| {
             let _ = fs::remove_file(path);
             format!("Start WAV writer: {e}")
         })
 }
 
+/// One finalized-on-close WAV and its streaming index.
+struct PassFile {
+    wav: hound::WavWriter<std::io::BufWriter<fs::File>>,
+    index: RecordingIndex,
+    index_file: fs::File,
+    channels: u16,
+    frames: u64,
+}
+
+impl PassFile {
+    fn open(file: fs::File, rate: u32, channels: u16) -> Result<Self, String> {
+        let index_file = file.try_clone().map_err(|error| error.to_string())?;
+        let index = RecordingIndex::new(rate, channels).map_err(|error| error.to_string())?;
+        let spec = hound::WavSpec { channels, sample_rate: rate,
+            bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let wav = hound::WavWriter::new(std::io::BufWriter::new(file), spec)
+            .map_err(|e| format!("Create recording: {e}"))?;
+        Ok(Self { wav, index, index_file, channels, frames: 0 })
+    }
+
+    fn push(&mut self, frame: StereoFrame) -> Result<(), String> {
+        self.wav.write_sample(frame.left).map_err(|e| e.to_string())?;
+        if self.channels == 2 {
+            self.wav.write_sample(frame.right).map_err(|e| e.to_string())?;
+        }
+        self.index.push(frame);
+        self.frames += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<FinalizedRecording, String> {
+        self.wav.finalize().map_err(|e| e.to_string())?;
+        self.index.finish(self.index_file).map_err(|error| error.to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_take(
     file: fs::File,
     mut consumer: rtrb::Consumer<StereoFrame>,
@@ -181,16 +264,25 @@ fn write_take(
     channels: u16,
     preview: Arc<CapturePreview>,
     capture_clock: Option<Arc<CaptureClock>>,
+    passes: Option<Arc<LoopPasses>>,
 ) -> Result<FinalizedRecording, String> {
-    let index_file = file.try_clone().map_err(|error| error.to_string())?;
-    let mut index = RecordingIndex::new(rate, channels).map_err(|error| error.to_string())?;
-    let spec = hound::WavSpec { channels, sample_rate: rate,
-        bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
-    let mut wav = hound::WavWriter::new(std::io::BufWriter::new(file), spec)
-        .map_err(|e| format!("Create recording: {e}"))?;
+    let mut pass = PassFile::open(file, rate, channels)?;
+    let mut number = 1;
     let mut frames = 0_u64;
     let mut frames_per_bin = preview.0.lock().unwrap().frames_per_bin;
     let mut peak = 0.0_f32;
+    let write = |pass: &mut PassFile, number: &mut usize, frame: StereoFrame| -> Result<(), String> {
+        if let Some(passes) = &passes && pass.frames == passes.length {
+            // Close this pass at the loop wrap, then continue in a new file.
+            *number += 1;
+            let (path, file) = passes.claim(*number)?;
+            let next = PassFile::open(file, rate, channels)?;
+            let closed = std::mem::replace(pass, next).finish()?;
+            let previous = std::mem::replace(&mut *passes.current.lock().unwrap(), path);
+            passes.completed.lock().unwrap().push((previous, closed));
+        }
+        pass.push(frame)
+    };
     loop {
         // Read the stop flag before checking the ring. Once stop is
         // visible, all frames published by the retired input stream
@@ -201,21 +293,14 @@ fn write_take(
                 if frames == 0 && let Some(clock) = &capture_clock {
                     let padding = clock.timed_first_offset.load(Ordering::Acquire);
                     for _ in 0..padding {
-                        for _ in 0..channels {
-                            wav.write_sample(0.0_f32).map_err(|e| e.to_string())?;
-                        }
-                        index.push(StereoFrame::ZERO);
+                        write(&mut pass, &mut number, StereoFrame::ZERO)?;
                     }
                     frames = padding;
                     for _ in 0..padding / frames_per_bin {
                         frames_per_bin = preview.0.lock().unwrap().push(0.0);
                     }
                 }
-                wav.write_sample(frame.left).map_err(|e| e.to_string())?;
-                if channels == 2 {
-                    wav.write_sample(frame.right).map_err(|e| e.to_string())?;
-                }
-                index.push(frame);
+                write(&mut pass, &mut number, frame)?;
                 frames += 1;
                 peak = peak.max(frame.left.abs()).max(frame.right.abs());
                 if frames.is_multiple_of(frames_per_bin) {
@@ -227,8 +312,7 @@ fn write_take(
             Err(_) => std::thread::sleep(Duration::from_millis(2)),
         }
     }
-    wav.finalize().map_err(|e| e.to_string())?;
-    index.finish(index_file).map_err(|error| error.to_string())
+    pass.finish()
 }
 
 const CAPTURE_FRAGMENT_FRAMES: u32 = 512;
@@ -756,6 +840,7 @@ impl CaptureInput {
         path: &Path,
         rate: u32,
         channels: InputChannelMap,
+        passes: Option<Arc<LoopPasses>>,
     ) -> Result<CaptureSession, String> {
         let stopped = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(CapturePreview::new());
@@ -763,7 +848,7 @@ impl CaptureInput {
         let writer = spawn_wav_writer_until(
             partial_path(path), self.consumer, move || writer_stop.load(Ordering::Acquire), rate,
             channels.wav_channels(),
-            Arc::clone(&preview), Some(Arc::clone(&self.clock)),
+            Arc::clone(&preview), Some(Arc::clone(&self.clock)), passes,
         )?;
         Ok(CaptureSession {
             stream: self.stream,
@@ -1365,12 +1450,17 @@ impl Studio {
         let master = tap == AudioInputTap::Master;
         let node = if master { MASTER_ID } else { Self::tap_input_node(track_id)? };
         let (mut capture, consumer, status) = TrackCapture::new(node, master, self.sample_rate as usize * 2);
-        if let Some(plan) = timing { capture.set_range(plan.start, plan.end); }
+        if let Some(plan) = timing {
+            capture.set_range(plan.start, plan.end);
+            if let Some((start, end)) = plan.loop_pass { capture.set_loop(start, end); }
+        }
         let preview = Arc::new(CapturePreview::new());
+        let passes = timing.and_then(|plan| plan.loop_pass)
+            .map(|(start, end)| LoopPasses::new(end - start, path.clone()));
         let writer_status = Arc::clone(&status);
         let worker = spawn_wav_writer_until(
             partial_path(&path), consumer, move || writer_status.producer_stopped(),
-            self.sample_rate, 2, Arc::clone(&preview), None,
+            self.sample_rate, 2, Arc::clone(&preview), None, passes.clone(),
         )?;
         let recording = ActiveRecording {
             input_stream: None, tap: Some(status), timing, stop: Arc::new(AtomicBool::new(false)),
@@ -1378,7 +1468,7 @@ impl Studio {
             path, track_id, start_frame: self.playhead_frame, arm_frame: 0,
             armed_ns: 0, clock: Arc::new(CaptureClock::default()), output_delay_frames: 0, calibration: None,
             preview, alignment: RecordingAlignment::default(), progress_frames: 0,
-            progress_at: Instant::now(),
+            progress_at: Instant::now(), passes,
         };
         Ok((recording, capture))
     }
@@ -1393,7 +1483,7 @@ impl Studio {
         };
         let started_transport = !self.playing;
         self.prepare_recording_rate();
-        let timing = self.recording_plan();
+        let timing = self.audio_recording_plan();
         let path = match next_take_path(track_id) {
             Ok(path) => path,
             Err(error) => { self.error = Some(error); return; }
@@ -1487,7 +1577,7 @@ impl Studio {
         self.view = View::Arrangement;
         let started_transport = !self.playing;
         self.prepare_recording_rate();
-        let timing = self.recording_plan();
+        let timing = self.audio_recording_plan();
         // Start the song clock before arming capture so the WAV never includes
         // samples taken before Play.
         if started_transport && timing.is_none() {
@@ -1500,9 +1590,12 @@ impl Studio {
         let open_started = Instant::now();
         let input = input.filter(|_| probe_rate == Some(self.sample_rate))
             .map_or_else(|| self.open_track_capture(track_id, &source, channels, Arc::clone(&monitor)), Ok);
+        let passes = timing.and_then(|plan| plan.loop_pass)
+            .map(|(start, end)| LoopPasses::new(end - start, path.clone()));
+        let writer_passes = passes.clone();
         let recording = input.and_then(|mut input| {
             input.wait_ready()?;
-            input.prepare_take(&path, self.sample_rate, channels)
+            input.prepare_take(&path, self.sample_rate, channels, writer_passes)
         });
         match recording {
             Ok(parts) => {
@@ -1569,6 +1662,7 @@ impl Studio {
                     calibration,
                     preview: parts.preview, alignment,
                     progress_frames: 0, progress_at: std::time::Instant::now(),
+                    passes,
                 });
                 self.status = format!("Recording → {input_name} (click REC or Stop to finish)");
                 self.error = None;
@@ -1625,6 +1719,10 @@ impl Studio {
         let input_xruns = recording.clock.xruns.load(Ordering::Relaxed);
         if input_xruns != 0 {
             eprintln!("Rusty capture backend XRUNs: {input_xruns}");
+        }
+        if recording.passes.is_some() {
+            self.finish_loop_recording(&recording, result);
+            return;
         }
         let tapped = recording.tap.as_deref();
         let interrupted = tapped.is_some_and(TrackCaptureStatus::interrupted);
@@ -1702,6 +1800,7 @@ impl Studio {
                         duration: MusicalTime::from_ticks(ticks),
                         kind: ClipKind::Audio(audio),
                         scale_override: None,
+                        take_id: None,
                         groove: None,
                         color: None,
                     });
@@ -1949,6 +2048,7 @@ mod recorder_tests {
             id: 20, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Audio(AudioClip::new(source_path)),
             scale_override: None, groove: None,
+            take_id: None,
             color: None,
         });
         let mut slower = Track::new(3, "Slower silent return", TrackKind::Return);
@@ -2439,7 +2539,7 @@ mod recorder_tests {
             dropped: Arc::new(AtomicU64::new(0)), path: take.clone(), track_id: 1,
             start_frame: 0, arm_frame: 0, armed_ns: 0, clock: Arc::new(CaptureClock::default()), calibration: None,
             output_delay_frames: 0, preview, alignment: RecordingAlignment::default(),
-            progress_frames: 0, progress_at: Instant::now(),
+            progress_frames: 0, progress_at: Instant::now(), passes: None,
         });
         let pattern: [StereoFrame; 2048] = std::array::from_fn(|i| StereoFrame {
             left: (i as f32 + 1.0) / 8192.0,
@@ -2574,7 +2674,7 @@ mod recorder_tests {
         let output = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
         let writer = std::thread::spawn(move || {
             write_take(output, consumer, || stop.load(Ordering::Acquire), 48_000, 2,
-                Arc::new(CapturePreview::new()), None)
+                Arc::new(CapturePreview::new()), None, None)
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while !writer.is_finished() && std::time::Instant::now() < deadline {
@@ -2695,6 +2795,7 @@ mod recorder_tests {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
@@ -2854,7 +2955,7 @@ pub fn probe_live_capture() -> Result<(), String> {
         let channels = InputChannelMap::default().for_source(source.channels);
         let mut input = CaptureInput::open(source, channels, rate, CAPTURE_FRAGMENT_FRAMES, Arc::clone(&monitor))?;
         input.wait_ready()?;
-        let parts = input.prepare_take(&path, rate, channels)?;
+        let parts = input.prepare_take(&path, rate, channels, None)?;
         let armed_ns = arm_capture(&parts.clock);
         let open_ms=open_at.elapsed().as_millis();
         let started_at=std::time::Instant::now();

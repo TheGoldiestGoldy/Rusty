@@ -17,6 +17,9 @@ pub const MAX_ARRANGEMENT_CLIPS: usize = 4096;
 pub const MAX_SESSION_SLOTS: usize = 8192;
 /// Scenes per project: a UI bound; scenes cost nothing in the engine.
 pub const MAX_SCENES: usize = 1024;
+/// Loop-recorded take lanes per track. Each lane is one WAV file, so this
+/// bounds the files a single track can accumulate.
+pub const MAX_TAKE_LANES_PER_TRACK: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LaunchGrid {
@@ -53,6 +56,7 @@ impl Project {
                 };
                 std::iter::once(track.id)
                     .chain(track.all_clips().map(|clip| clip.id))
+                    .chain(track.take_ids())
                     .chain(input)
             })
             .max()
@@ -63,9 +67,33 @@ impl Project {
     /// Called before installing a deserialized project or decoding its assets.
     pub fn prepare_session(&mut self) -> Result<(), &'static str> {
         let mut ids = HashSet::new();
-        for track in &self.tracks {
-            if !ids.insert(track.id) || !track.all_clips().all(|c| ids.insert(c.id)) {
+        for track in &mut self.tracks {
+            if !ids.insert(track.id)
+                || !track.all_clips().all(|c| ids.insert(c.id))
+                || !track.take_ids().all(|id| ids.insert(id))
+            {
                 return Err("duplicate track or clip ID");
+            }
+            if !track.take_lanes.is_empty()
+                && (track.kind != TrackKind::Audio
+                    || track.take_lanes.iter().any(|lane| {
+                        !matches!(lane.take.kind, ClipKind::Audio(_))
+                            || lane.take.duration.ticks() <= 0
+                    }))
+            {
+                return Err("take lanes hold audio passes on an Audio track");
+            }
+            if track.take_lanes.len() > MAX_TAKE_LANES_PER_TRACK {
+                return Err("track exceeds the take lane limit");
+            }
+            // A take reference is optional, recoverable metadata. If its
+            // lane is not on this track, keep the audio but drop the stale
+            // origin instead of refusing to open the project.
+            let lane_ids: HashSet<u64> = track.take_lanes.iter().map(|lane| lane.id).collect();
+            for clip in track.all_clips_mut() {
+                if clip.take_id.is_some_and(|id| !lane_ids.contains(&id)) {
+                    clip.take_id = None;
+                }
             }
         }
         let count: usize = self.tracks.iter().map(|t| t.clips.len()).sum();
@@ -137,8 +165,75 @@ impl Project {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::{Clip, MidiClip, MusicalTime, PPQ, Tempo, Track};
+
+    fn with_take(take_lanes: usize, comp_take: Option<u64>) -> Project {
+        use crate::model::TakeLane;
+        let mut project = Project::new("Takes", Tempo::default());
+        let mut track = Track::new(7, "Guitar", TrackKind::Audio);
+        for n in 0..take_lanes as u64 {
+            track.take_lanes.push(TakeLane {
+                id: 1000 + n,
+                take: Clip {
+                    id: 2000 + n,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(PPQ),
+                    kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
+                    scale_override: None,
+                    take_id: None,
+                    groove: None,
+                    color: None,
+                },
+                partial: false,
+            });
+        }
+        if let Some(take) = comp_take {
+            track.clips.push(Clip {
+                id: 9000,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ),
+                kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
+                scale_override: None,
+                take_id: Some(take),
+                groove: None,
+                color: None,
+            });
+        }
+        project.tracks.push(track);
+        project
+    }
+
+    #[test]
+    fn orphan_comp_take_references_are_dropped_on_load() {
+        let mut project = with_take(2, Some(1001));
+        assert!(project.prepare_session().is_ok());
+        assert_eq!(project.tracks[0].clips[0].take_id, Some(1001));
+
+        let mut missing = with_take(2, Some(4242));
+        assert!(missing.prepare_session().is_ok());
+        assert_eq!(missing.tracks[0].clips[0].take_id, None);
+
+        // A take on another track does not satisfy the reference.
+        let mut elsewhere = with_take(0, Some(1001));
+        let mut other = Track::new(8, "Other", TrackKind::Audio);
+        other.take_lanes = with_take(2, None).tracks[0].take_lanes.clone();
+        elsewhere.tracks.push(other);
+        assert!(elsewhere.prepare_session().is_ok());
+        assert_eq!(elsewhere.tracks[0].clips[0].take_id, None);
+    }
+
+    #[test]
+    fn take_lanes_are_bounded_per_track() {
+        let mut at_limit = with_take(MAX_TAKE_LANES_PER_TRACK, None);
+        assert!(at_limit.prepare_session().is_ok());
+        let mut over = with_take(MAX_TAKE_LANES_PER_TRACK + 1, None);
+        assert_eq!(
+            over.prepare_session(),
+            Err("track exceeds the take lane limit")
+        );
+    }
 
     fn legacy() -> Project {
         let mut project = Project::new("Review", Tempo::default());
@@ -149,6 +244,7 @@ mod tests {
             duration: MusicalTime::from_ticks(2 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });

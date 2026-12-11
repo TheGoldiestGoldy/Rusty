@@ -1098,6 +1098,7 @@ mod editing_tests {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });

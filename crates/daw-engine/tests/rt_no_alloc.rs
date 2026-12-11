@@ -940,6 +940,7 @@ fn reversed_session_loop_renders_without_allocation() {
             ..daw_core::AudioClip::new("synthetic".into())
         }),
         scale_override: None,
+        take_id: None,
         groove: None,
         color: None,
     };
@@ -1506,6 +1507,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ / 4),
             scale_override: None,
+            take_id: None,
             groove: None,
             kind: ClipKind::Midi(MidiClip {
                 notes: vec![MidiNote {
@@ -1598,6 +1600,7 @@ fn one_hundred_twenty_eight_session_lanes_launch_every_sixteenth_for_ten_seconds
         start: MusicalTime::ZERO,
         duration: MusicalTime::from_ticks(PPQ / 2),
         scale_override: None,
+        take_id: None,
         groove: None,
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
             pitch,
@@ -1681,6 +1684,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
             crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
         }),
         scale_override: None,
+        take_id: None,
         groove: None,
         color: None,
     };
@@ -2127,6 +2131,7 @@ fn swung_session_midi_loops_without_allocating() {
         duration: MusicalTime::from_ticks(2 * PPQ),
         kind: ClipKind::Midi(MidiClip::new(notes)),
         scale_override: None,
+        take_id: None,
         groove: None,
         color: None,
     };
@@ -2186,6 +2191,7 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
         duration: MusicalTime::from_ticks(2 * PPQ),
         kind: ClipKind::Midi(midi),
         scale_override: None,
+        take_id: None,
         groove: None,
         color: None,
     };
@@ -2485,6 +2491,7 @@ fn streamed_session_launch_switch_stop_relaunch_and_graph_swap_do_not_allocate()
                     duration: MusicalTime::from_ticks(24),
                     kind: ClipKind::Audio(AudioClip::new(path.clone())),
                     scale_override: None,
+                    take_id: None,
                     groove: None,
                     color: None,
                 };

@@ -330,7 +330,7 @@ mod instrument_source_isolation_tests {
                 id: 713, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
                 kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
                     pitch, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ), velocity: 100, muted: false,
-                }])), scale_override: None, groove: None,
+                }])), scale_override: None, take_id: None, groove: None,
                 color: None,
             }];
             track.automation.clear();

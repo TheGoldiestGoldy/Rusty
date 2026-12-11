@@ -6,6 +6,10 @@ enum TrackAction {
     Print(u64, TrackPrint),
     Unfreeze(u64),
     Flatten(u64),
+    /// Render the take comp into one new clip; takes stay (brief 210).
+    FlattenComp(u64),
+    /// Show or hide the take lanes under a track.
+    ToggleTakeLanes(u64),
     AddMidi,
     AddAudio,
     ImportAudioToTrack(u64),
@@ -198,6 +202,15 @@ impl Studio {
             TrackAction::Unfreeze(id) | TrackAction::Flatten(id) => {
                 if let Err(error) = self.change_frozen_track(id, matches!(action, TrackAction::Flatten(_))) {
                     self.error = Some(error);
+                }
+            }
+            TrackAction::FlattenComp(id) => {
+                if let Err(error) = self.flatten_comp(id) { self.error = Some(error); }
+            }
+            TrackAction::ToggleTakeLanes(id) => {
+                if let Some(track) = self.project.track_mut(id) {
+                    track.take_lanes_collapsed = !track.take_lanes_collapsed;
+                    self.dirty = true;
                 }
             }
             TrackAction::AddMidi => self.add_midi_track(),
