@@ -467,6 +467,7 @@ mod history_tests {
             take_id: None,
             groove: None,
             color: None,
+            envelopes: Vec::new(),
         });
         project.tracks.push(track);
         let mut history = ProjectHistory::new(&project);

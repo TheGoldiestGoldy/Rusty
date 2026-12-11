@@ -1189,6 +1189,7 @@ mod tests {
                 take_id: Some(40),
                 groove: None,
                 color: None,
+                envelopes: Vec::new(),
             },
             partial: false,
         });
@@ -1201,6 +1202,7 @@ mod tests {
             take_id: Some(40),
             groove: None,
             color: None,
+            envelopes: Vec::new(),
         });
         let mut comp =
             crate::model::BuiltinEffect::new(crate::model::BuiltinEffectKind::Compressor);
