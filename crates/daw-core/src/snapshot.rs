@@ -139,9 +139,11 @@ impl ProjectSnapshot {
     /// Serialize with the current schema version. Safe to call on a
     /// background thread: the snapshot never changes.
     pub fn to_json(&self, pretty: bool) -> Result<Vec<u8>, String> {
-        for track in &self.tracks {
-            track.validate_racks().map_err(str::to_owned)?;
-        }
+        crate::device_rack::validate_project_racks(
+            self.tracks.iter().map(Arc::as_ref),
+            &self.meta.master,
+        )
+        .map_err(str::to_owned)?;
         // Only the small settings part goes through a JSON tree; tracks
         // stream straight into the output.
         let meta = serde_json::to_value(&*self.meta).map_err(|error| error.to_string())?;

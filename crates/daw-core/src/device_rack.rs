@@ -173,6 +173,63 @@ impl DeviceRack {
             })
     }
 
+    fn visit_native_ids(&self, visit: &mut impl FnMut(u64)) {
+        visit(self.uid);
+        for chain in &self.chains {
+            match &chain.instrument {
+                Some(RackInstrument::Native(device)) if device.uid != 0 => visit(device.uid),
+                Some(RackInstrument::Rack(rack)) => rack.visit_native_ids(visit),
+                _ => {}
+            }
+            for device in &chain.devices {
+                match device {
+                    RackDevice::Builtin(device) => visit(device.uid),
+                    RackDevice::Rack(rack) => rack.visit_native_ids(visit),
+                    RackDevice::Plugin(_) => {}
+                }
+            }
+        }
+    }
+
+    pub fn nested_racks(&self) -> impl Iterator<Item = &DeviceRack> {
+        self.chains.iter().flat_map(|chain| {
+            let instrument = match &chain.instrument {
+                Some(RackInstrument::Rack(rack)) => Some(rack.as_ref()),
+                _ => None,
+            };
+            instrument
+                .into_iter()
+                .chain(chain.devices.iter().filter_map(|device| match device {
+                    RackDevice::Rack(rack) => Some(rack.as_ref()),
+                    _ => None,
+                }))
+        })
+    }
+
+    /// Compose nested macro endpoints off the render thread.
+    pub fn macro_destinations(&self, param: u16) -> Vec<MacroMapping> {
+        let mut result = Vec::new();
+        if let Some(control) = self.macros.get(usize::from(param)) {
+            for mapping in &control.mappings {
+                if let MacroTarget::Native { uid, param } = mapping.target
+                    && param < SELECTOR_PARAM
+                    && let Some(nested) = self.nested_racks().find(|rack| rack.uid == uid)
+                {
+                    for destination in nested.macro_destinations(param) {
+                        result.push(MacroMapping {
+                            target: destination.target,
+                            min: destination.map(mapping.min),
+                            max: destination.map(mapping.max),
+                        });
+                    }
+                    continue;
+                }
+                result.push(*mapping);
+            }
+        }
+        result
+    }
+
     pub(crate) fn visit_ids(&self, visit: &mut impl FnMut(u64)) {
         visit(self.uid);
         for chain in &self.chains {
@@ -412,7 +469,9 @@ impl Track {
             });
         let mut placed = HashSet::new();
         if order.instrument_rack.is_some()
-            && (self.kind != TrackKind::Midi || order.instrument.is_some())
+            && (self.kind != TrackKind::Midi
+                || order.instrument.is_some()
+                || self.instrument.is_some())
         {
             return Err("instrument rack requires the sole MIDI instrument position");
         }
@@ -451,12 +510,48 @@ impl Track {
     }
 }
 
+pub(crate) fn validate_project_racks<'a>(
+    tracks: impl Iterator<Item = &'a Track> + Clone,
+    master: &crate::model::MasterChannel,
+) -> Result<(), &'static str> {
+    let mut rack_uids = HashSet::new();
+    for track in tracks.clone() {
+        track.validate_racks()?;
+        let mut unique = true;
+        for rack in &track.racks {
+            rack.visit_native_ids(&mut |uid| unique &= rack_uids.insert(uid));
+        }
+        if !unique {
+            return Err("native rack device IDs must be unique in the project");
+        }
+    }
+    if !rack_uids.is_empty()
+        && tracks
+            .flat_map(Track::native_device_uids)
+            .chain(master.effects.iter().map(|device| device.uid))
+            .any(|uid| rack_uids.contains(&uid))
+    {
+        return Err("a rack and a flat native device share a project ID");
+    }
+    Ok(())
+}
+
 impl Project {
     pub fn validate_racks(&self) -> Result<(), &'static str> {
-        for track in &self.tracks {
-            track.validate_racks()?;
-        }
-        Ok(())
+        validate_project_racks(self.tracks.iter(), &self.master)
+    }
+
+    fn validate_rack_edit(&self, candidate: &Track) -> Result<(), &'static str> {
+        validate_project_racks(
+            self.tracks.iter().map(|track| {
+                if track.id == candidate.id {
+                    candidate
+                } else {
+                    track
+                }
+            }),
+            &self.master,
+        )
     }
 
     /// Move a contiguous range in the effective device order into a unity branch.
@@ -546,7 +641,7 @@ impl Project {
             .splice(first..end, [TrackEffectRef::Rack(uid)]);
         candidate.device_chain = Some(ordered);
         candidate.racks.push(rack);
-        candidate.validate_racks()?;
+        self.validate_rack_edit(&candidate)?;
         *self.track_mut(track_id).expect("existing track") = candidate;
         Ok(uid)
     }
@@ -613,7 +708,7 @@ impl Project {
         });
         order.effects.splice(at..=at, effects);
         candidate.device_chain = Some(order);
-        candidate.validate_racks()?;
+        self.validate_rack_edit(&candidate)?;
         *self.track_mut(track_id).expect("existing track") = candidate;
         Ok(())
     }
@@ -661,7 +756,7 @@ impl Project {
         }
         candidate.device_chain = Some(order);
         candidate.racks.push(imported);
-        candidate.validate_racks()?;
+        self.validate_rack_edit(&candidate)?;
         *self.track_mut(track_id).expect("existing track") = candidate;
         Ok(uid)
     }
@@ -874,6 +969,35 @@ mod tests {
             }
         );
         assert_eq!(project.ab_side(1, 11), AbSide::B);
+    }
+
+    #[test]
+    fn rack_native_ids_are_global_and_instrument_positions_are_exclusive() {
+        let mut project = project();
+        let uid = project
+            .group_effects(1, &[TrackEffectRef::Builtin(10)])
+            .unwrap();
+        let mut other = Track::new(2, "Other track", TrackKind::Audio);
+        other.effects.push(effect(uid));
+        other.live_inserts.push(insert(11));
+        project.tracks.push(other);
+        assert!(project.validate_racks().is_err());
+        project.tracks[1].effects.clear();
+        // Existing external insert IDs stay track-local.
+        project.validate_racks().unwrap();
+
+        let mut rack = DeviceRack::new(40, 41, RackKind::Instrument);
+        rack.chains[0].instrument = Some(RackInstrument::Sine);
+        let mut track = Track::new(3, "Keys", TrackKind::Midi);
+        track.instrument = Some(BuiltinInstrument::new("SoundFont.sf2", "Grand"));
+        track.racks.push(rack);
+        track.device_chain = Some(crate::TrackDeviceChain {
+            instrument_rack: Some(40),
+            ..Default::default()
+        });
+        assert!(track.validate_racks().is_err());
+        track.instrument = None;
+        track.validate_racks().unwrap();
     }
 
     #[test]

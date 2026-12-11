@@ -3430,3 +3430,112 @@ fn live_session_take_begin_cancel_replacement_and_retirement_do_not_allocate() {
     assert_eq!(second_frames.slots(), 20);
     assert!(second_frames.pop().unwrap().left.abs() > 0.0001);
 }
+
+#[test]
+fn parallel_rack_macro_callback_matches_export_without_heap_calls() {
+    use daw_core::device_rack::{
+        DeviceRack, MacroMapping, MacroTarget, RackChain, RackDevice, RackKind,
+    };
+    use daw_core::{AutomationSegment, BuiltinEffect, BuiltinEffectKind, EffectParam};
+    use daw_engine::{
+        ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam,
+        effects::EffectRack,
+    };
+
+    let make_graph = || {
+        let signal = StereoFrame {
+            left: 0.125,
+            right: -0.25,
+        };
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::audio(
+            1,
+            Source::Samples {
+                frames: vec![signal; 1_024].into(),
+                start_frame: 0,
+            },
+        ));
+        let param = EffectParam::UtilityGain as u16;
+        let mut utility = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        utility.uid = 6;
+        let chain = |uid, name: &str, devices| RackChain {
+            uid,
+            name: name.into(),
+            volume: 0.5,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            selector_zone: None,
+            key_zone: None,
+            velocity_zone: None,
+            instrument: None,
+            devices,
+        };
+        let mut rack = DeviceRack {
+            uid: 3,
+            kind: RackKind::Audio,
+            selector: 0,
+            macros: Default::default(),
+            chains: vec![
+                chain(4, "Dry", Vec::new()),
+                chain(5, "Effect", vec![RackDevice::Builtin(Box::new(utility))]),
+            ],
+        };
+        rack.macros[0].mappings.push(MacroMapping {
+            target: MacroTarget::Native { uid: 6, param },
+            min: 0.8,
+            max: 0.4,
+        });
+        let expanded = builder
+            .add_audio_rack(1, 1, &rack, &mut |device, id| {
+                let RackDevice::Builtin(effect) = device else {
+                    unreachable!()
+                };
+                let mut node = NodeSpec::returns(id);
+                node.effects = EffectRack::prepare(std::slice::from_ref(effect), 48_000);
+                Ok(node)
+            })
+            .unwrap();
+        builder
+            .add_node(NodeSpec::master(2))
+            .route(expanded.output, 2, 1.0);
+        let mut graph = builder.build().unwrap();
+        let schedule = ArrangementSchedule::new(
+            Vec::new(),
+            vec![AutomationCurve {
+                node: 1,
+                param: AutomationParam::NativeEffect {
+                    device: rack.uid,
+                    param: 0,
+                },
+                points: vec![(0, 0.1), (270, 0.8), (600, 0.25), (767, 0.9)],
+                segments: vec![
+                    AutomationSegment::Hold,
+                    AutomationSegment::Curve {
+                        bend: 0.5.try_into().unwrap(),
+                    },
+                ],
+            }],
+        );
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        graph
+    };
+
+    let (mut controller, mut engine) = create_engine(make_graph());
+    controller.seek_arrangement(0, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut live = [0.0_f32; 2_048];
+    assert_no_alloc(|| {
+        for block in live.chunks_mut(146) {
+            engine.process_interleaved(block, 2);
+        }
+    });
+    let mut offline = Vec::new();
+    daw_engine::render_offline(make_graph(), 1_024, &[], |samples| {
+        offline.extend_from_slice(samples);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert_eq!(live.as_slice(), offline);
+    assert_ne!(live[0], live[600]);
+}

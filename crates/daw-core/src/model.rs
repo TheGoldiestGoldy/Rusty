@@ -1073,7 +1073,7 @@ pub struct TrackSend {
 }
 
 impl Track {
-    fn native_device_uids(&self) -> impl Iterator<Item = u64> + '_ {
+    pub(crate) fn native_device_uids(&self) -> impl Iterator<Item = u64> + '_ {
         self.effects
             .iter()
             .map(|effect| effect.uid)

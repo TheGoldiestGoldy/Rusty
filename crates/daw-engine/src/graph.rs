@@ -15,6 +15,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod device_rack;
+pub use device_rack::{PreparedRack, RackInsertNode};
 mod offline_clip;
 #[path = "graph_pdc.rs"]
 pub(crate) mod pdc;
@@ -1358,6 +1360,7 @@ struct Edge {
     ramp_remaining: u32,
     curve: Option<AutomationSpan>,
     gated: bool,
+    rack_selector: Option<device_rack::RackSelector>,
     tap: RouteTap,
     delay: DelayLine,
 }
@@ -1367,9 +1370,14 @@ impl Edge {
     /// call in the frame and block paths keeps them bit-identical.
     #[inline]
     fn next_gain(&mut self) -> f32 {
+        let gated = self.gated
+            || self
+                .rack_selector
+                .as_mut()
+                .is_some_and(|selector| !selector.selected());
         if let Some(span) = &mut self.curve {
             self.gain = span.next();
-            return if self.gated { 0.0 } else { self.gain };
+            return if gated { 0.0 } else { self.gain };
         }
         let gain = self.gain;
         if self.ramp_remaining != 0 {
@@ -1397,11 +1405,12 @@ impl Edge {
                 }
             };
         }
-        if self.gated { 0.0 } else { gain }
+        if gated { 0.0 } else { gain }
     }
 }
 
 pub struct AudioGraph {
+    rack_macros: Vec<device_rack::CompiledMacro>,
     has_blocking_media: bool,
     sample_rate: u32,
     plugin_transport: PluginTransportTimeline,
@@ -2081,6 +2090,9 @@ impl AudioGraph {
         value: f32,
         frames: u32,
     ) {
+        if self.set_rack_macro(id, device, param, value, frames) {
+            return;
+        }
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             node.effects
                 .automate_native_effect(device, param, value, frames);
@@ -2100,6 +2112,9 @@ impl AudioGraph {
         param: u16,
         span: AutomationSpan,
     ) {
+        if self.curve_rack_macro(id, device, param, span) {
+            return;
+        }
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             node.effects.curve_native_parameter(device, param, span);
             if let Some(chain) = &mut node.midi_fx {
@@ -2145,6 +2160,7 @@ impl AudioGraph {
                 instrument.clear_native_automation();
             }
         }
+        self.restore_rack_values();
     }
 
     pub fn control_change(&mut self, id: u32, channel: u8, controller: u8, value: u8) {
@@ -2953,6 +2969,8 @@ impl BlockJob {
 }
 
 pub struct GraphBuilder {
+    rack_macros: Vec<device_rack::CompiledMacro>,
+    rack_selectors: Vec<(u32, u32, device_rack::RackSelector)>,
     sample_rate: u32,
     plugin_transport: PluginTransportTimeline,
     nodes: Vec<NodeSpec>,
@@ -2965,6 +2983,8 @@ pub struct GraphBuilder {
 impl GraphBuilder {
     pub fn new(sample_rate: u32) -> Self {
         Self {
+            rack_macros: Vec::new(),
+            rack_selectors: Vec::new(),
             sample_rate,
             plugin_transport: PluginTransportTimeline::new(
                 sample_rate,
@@ -3295,6 +3315,11 @@ impl GraphBuilder {
             .collect();
         // Each destination is aligned to the slowest incoming path.
         let mut edges = Vec::with_capacity(routes.len());
+        let mut rack_selectors: std::collections::HashMap<_, _> = self
+            .rack_selectors
+            .into_iter()
+            .map(|(from, to, selector)| ((from, to), selector))
+            .collect();
         for (a, b, gain, tap) in routes {
             let destination_input_latency = arrival[b]
                 .checked_sub(self.nodes[b].latency_samples)
@@ -3316,6 +3341,7 @@ impl GraphBuilder {
                 ramp_remaining: 0,
                 curve: None,
                 gated: false,
+                rack_selector: rack_selectors.remove(&(self.nodes[a].id, self.nodes[b].id)),
                 tap,
                 delay: DelayLine::new(compensation),
             });
@@ -3480,7 +3506,8 @@ impl GraphBuilder {
                 })
                 .collect();
         }
-        Ok(AudioGraph {
+        let mut graph = AudioGraph {
+            rack_macros: self.rack_macros,
             has_blocking_media,
             media_underruns: None,
             sample_rate: self.sample_rate,
@@ -3531,7 +3558,9 @@ impl GraphBuilder {
             inherited: vec![false; count],
             lend_to: vec![NONE; count],
             src_frame: vec![StereoFrame::ZERO; count],
-        })
+        };
+        graph.restore_rack_values();
+        Ok(graph)
     }
 }
 
