@@ -66,7 +66,7 @@ P2 — extend checksum relink to sampler/drum-rack/SFZ device samples and decide
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `launch/220-collect-project-media` at `0caa1ccb9b7f`.
+- Branch: `launch/220-collect-project-media`. Source/tested SHA: `0caa1ccb9b7f`; documentation-only commits follow on the same branch, so read `git rev-parse HEAD` for the exact review head.
 - Committed: Yes. Pushed: Yes. PR: https://github.com/TheGoldiestGoldy/Rusty/pull/113
 - Changed files: listed in section 1; `studio_missing_media.rs` is new.
 - New artifacts: none beyond source and documentation.
