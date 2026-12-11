@@ -169,6 +169,9 @@ impl EffectRack {
                     BuiltinEffectKind::Bitcrusher => {
                         EffectUnit::Bitcrusher(Bitcrusher::new(&params.load(), sample_rate))
                     }
+                    BuiltinEffectKind::Utility => {
+                        EffectUnit::Utility(Box::new(Utility::new(spec, sample_rate)))
+                    }
                 };
                 RackUnit {
                     uid: spec.uid,
@@ -506,6 +509,7 @@ impl EffectRack {
                 EffectUnit::Delay(delay) => delay.clear_automation(),
                 EffectUnit::Saturator(sat) => sat.clear_automation(),
                 EffectUnit::Limiter(lim) => lim.clear_automation(),
+                EffectUnit::Utility(utility) => utility.clear_automation(),
                 _ => {}
             }
         }
@@ -652,6 +656,7 @@ enum EffectUnit {
     Limiter(Box<Limiter>),
     Bitcrusher(Bitcrusher),
     Chorus(Box<Chorus>),
+    Utility(Box<Utility>),
     Live(Box<LivePluginEffect>),
 }
 
@@ -674,6 +679,7 @@ impl EffectUnit {
             Self::Filter(filter) => filter.automate(param, normalized, value, frames),
             Self::Bitcrusher(crusher) => crusher.automate(param, value, frames),
             Self::Chorus(chorus) => chorus.automate(param, value, frames),
+            Self::Utility(utility) => utility.automate(param, value, frames),
             Self::Reverb(reverb) if param == P::Wet as u16 => reverb.automate_wet(value, frames),
             Self::Reverb(reverb) if param == P::Decay as u16 => {
                 reverb.automate_decay(value, frames)
@@ -700,6 +706,7 @@ impl EffectUnit {
             Self::Limiter(limiter) => limiter.process(frame),
             Self::Bitcrusher(crusher) => crusher.process(frame),
             Self::Chorus(chorus) => chorus.process(frame, position),
+            Self::Utility(utility) => utility.process(frame),
             Self::Live(plugin) => plugin.process(frame),
         }
     }
@@ -715,6 +722,7 @@ impl EffectUnit {
             Self::Limiter(limiter) => limiter.reset(),
             Self::Bitcrusher(crusher) => crusher.reset(),
             Self::Chorus(chorus) => chorus.reset(),
+            Self::Utility(utility) => utility.reset(),
             Self::Live(plugin) => plugin.reset(),
         }
     }
@@ -730,6 +738,7 @@ impl EffectUnit {
             Self::Limiter(limiter) => limiter.retarget(values),
             Self::Bitcrusher(crusher) => crusher.retarget(values),
             Self::Chorus(chorus) => chorus.retarget(values),
+            Self::Utility(utility) => utility.retarget(values),
             Self::Live(_) => {}
         }
     }
@@ -754,6 +763,7 @@ impl EffectUnit {
             Self::Limiter(_) => BuiltinEffectKind::Limiter,
             Self::Bitcrusher(_) => BuiltinEffectKind::Bitcrusher,
             Self::Chorus(_) => BuiltinEffectKind::Chorus,
+            Self::Utility(_) => BuiltinEffectKind::Utility,
             Self::Live(_) => return None,
         })
     }
@@ -770,6 +780,7 @@ impl EffectUnit {
             Self::Limiter(_) => Some(9),
             Self::Bitcrusher(_) => Some(10),
             Self::Chorus(_) => Some(11),
+            Self::Utility(_) => Some(12),
             Self::Live(_) => None,
         }
     }
@@ -801,6 +812,10 @@ impl EffectUnit {
             (Self::Limiter(a), Self::Limiter(b)) => a.copy_state_from(b),
             (Self::Chorus(a), Self::Chorus(b)) => a.copy_state_from(b),
             (Self::Bitcrusher(a), Self::Bitcrusher(b)) => {
+                a.copy_state_from(b);
+                true
+            }
+            (Self::Utility(a), Self::Utility(b)) => {
                 a.copy_state_from(b);
                 true
             }
@@ -953,6 +968,204 @@ impl Biquad {
         self.z1 = [0.0; 2];
         self.z2 = [0.0; 2];
     }
+}
+
+/// UTILITY: gain, balance, width, mono/bass-mono, phase, L/R swap and a
+/// DC filter. One-pole filters keep the cost and state small; every knob
+/// glides, and booleans snap at the block edge like the other devices.
+#[derive(Debug)]
+struct Utility {
+    gain: AutomatedGain,
+    pan: AutomatedLinear,
+    width: AutomatedLinear,
+    bass_hz: AutomatedLinear,
+    glide: u32,
+    rate: u32,
+    /// One-pole low-pass state for the DC blocker, per channel.
+    dc_lp: [f32; 2],
+    dc_a: f32,
+    /// Four cascaded one-pole high-pass states on the side signal (24 dB/oct
+    /// keeps bass out of the side path while the mid stays untouched).
+    bass_hp: [f32; 4],
+    bass_a: f32,
+    /// Frames until the bass cutoff coefficient is refreshed from its glide.
+    bass_countdown: u32,
+    /// Discrete switches glide as 0/1 (or 0..3 for phase) like the other
+    /// native devices, then snap to the nearest choice.
+    mono: AutomatedLinear,
+    phase: AutomatedLinear,
+    swap: AutomatedLinear,
+    dc: AutomatedLinear,
+}
+
+impl Utility {
+    fn new(spec: &BuiltinEffect, rate: u32) -> Self {
+        let params = spec.utility.clone().sanitized();
+        let rate = rate.max(1);
+        Self {
+            gain: AutomatedGain::new(params.gain_amplitude()),
+            pan: AutomatedLinear::new(params.pan),
+            width: AutomatedLinear::new(params.width),
+            bass_hz: AutomatedLinear::new(params.bass_mono_hz),
+            glide: glide_frames(GLIDE_S, rate),
+            rate,
+            dc_lp: [0.0; 2],
+            dc_a: one_pole(10.0, rate),
+            bass_hp: [0.0; 4],
+            bass_a: one_pole(params.bass_mono_hz, rate),
+            bass_countdown: 0,
+            mono: AutomatedLinear::new(flag(params.mono)),
+            phase: AutomatedLinear::new(daw_core::choice_index(
+                &daw_core::UtilityPhase::ALL,
+                params.phase,
+            )),
+            swap: AutomatedLinear::new(flag(params.swap)),
+            dc: AutomatedLinear::new(flag(params.dc_filter)),
+        }
+    }
+
+    fn retarget(&mut self, values: &Values) {
+        self.gain.set_manual(
+            daw_core::utility::gain_amplitude_from_db(values[P::UtilityGain.index()]),
+            self.glide,
+        );
+        self.pan
+            .set_manual(values[P::UtilityPan.index()].clamp(-1.0, 1.0), self.glide);
+        self.width
+            .set_manual(values[P::UtilityWidth.index()].clamp(0.0, 2.0), self.glide);
+        self.bass_hz.set_manual(
+            daw_core::utility::bass_cutoff_from_hz(values[P::UtilityBassMono.index()]),
+            self.glide,
+        );
+        self.mono
+            .set_manual(flag(values[P::UtilityMono.index()] >= 0.5), 0);
+        self.phase
+            .set_manual(values[P::UtilityPhase.index()].clamp(0.0, 3.0).round(), 0);
+        self.swap
+            .set_manual(flag(values[P::UtilitySwap.index()] >= 0.5), 0);
+        self.dc
+            .set_manual(flag(values[P::UtilityDc.index()] >= 0.5), 0);
+    }
+
+    fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        if param == P::UtilityGain.index() as u16 {
+            self.gain
+                .automate(daw_core::utility::gain_amplitude_from_db(value), frames);
+        } else if param == P::UtilityPan.index() as u16 {
+            self.pan.automate(value, frames);
+        } else if param == P::UtilityWidth.index() as u16 {
+            self.width.automate(value, frames);
+        } else if param == P::UtilityBassMono.index() as u16 {
+            self.bass_hz
+                .automate(daw_core::utility::bass_cutoff_from_hz(value), frames);
+        } else if param == P::UtilityMono.index() as u16 {
+            self.mono.automate(value, frames);
+        } else if param == P::UtilityPhase.index() as u16 {
+            self.phase.automate(value, frames);
+        } else if param == P::UtilitySwap.index() as u16 {
+            self.swap.automate(value, frames);
+        } else if param == P::UtilityDc.index() as u16 {
+            self.dc.automate(value, frames);
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let mut left = frame.left;
+        let mut right = frame.right;
+        if self.dc.next() >= 0.5 {
+            for (channel, sample) in [&mut left, &mut right].into_iter().enumerate() {
+                self.dc_lp[channel] += self.dc_a * (*sample - self.dc_lp[channel]);
+                *sample -= self.dc_lp[channel];
+            }
+        }
+        let mid = (left + right) * 0.5;
+        let mut side = (left - right) * 0.5;
+        let bass_hz = self.bass_hz.next();
+        if bass_hz > 1.0 {
+            if self.bass_countdown == 0 {
+                self.bass_a = one_pole(bass_hz, self.rate);
+                self.bass_countdown = COEFF_INTERVAL;
+            }
+            self.bass_countdown -= 1;
+            let a = self.bass_a;
+            for stage in 0..4 {
+                self.bass_hp[stage] += a * (side - self.bass_hp[stage]);
+                side -= self.bass_hp[stage];
+            }
+        }
+        let width = self.width.next();
+        if self.mono.next() >= 0.5 {
+            side = 0.0;
+        } else {
+            side *= width;
+        }
+        left = mid + side;
+        right = mid - side;
+        let phase = daw_core::choice_at(&daw_core::UtilityPhase::ALL, self.phase.next());
+        if phase.inverts_left() {
+            left = -left;
+        }
+        if phase.inverts_right() {
+            right = -right;
+        }
+        if self.swap.next() >= 0.5 {
+            core::mem::swap(&mut left, &mut right);
+        }
+        let gain = self.gain.next();
+        let pan = self.pan.next();
+        if pan > 0.0 {
+            left *= 1.0 - pan;
+        } else if pan < 0.0 {
+            right *= 1.0 + pan;
+        }
+        StereoFrame {
+            left: left * gain,
+            right: right * gain,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.dc_lp = [0.0; 2];
+        self.bass_hp = [0.0; 4];
+        self.bass_countdown = 0;
+    }
+
+    fn clear_automation(&mut self) {
+        self.gain.clear(self.glide);
+        self.pan.clear(self.glide);
+        self.width.clear(self.glide);
+        self.bass_hz.clear(self.glide);
+        self.mono.clear(0);
+        self.phase.clear(0);
+        self.swap.clear(0);
+        self.dc.clear(0);
+    }
+
+    fn copy_state_from(&mut self, other: &Self) {
+        self.dc_lp = other.dc_lp;
+        self.bass_hp = other.bass_hp;
+        self.bass_a = other.bass_a;
+        self.bass_countdown = other.bass_countdown;
+        self.mono.copy_manual_from(&other.mono);
+        self.phase.copy_manual_from(&other.phase);
+        self.swap.copy_manual_from(&other.swap);
+        self.dc.copy_manual_from(&other.dc);
+        self.gain.copy_manual_from(&other.gain);
+        self.pan.copy_manual_from(&other.pan);
+        self.width.copy_manual_from(&other.width);
+        self.bass_hz.copy_manual_from(&other.bass_hz);
+    }
+}
+
+#[inline]
+fn flag(value: bool) -> f32 {
+    if value { 1.0 } else { 0.0 }
+}
+
+#[inline]
+fn one_pole(hz: f32, rate: u32) -> f32 {
+    (1.0 - (-std::f32::consts::TAU * hz.max(0.0) / rate.max(1) as f32).exp()).clamp(0.0, 1.0)
 }
 
 pub const EQ8_HZ: [f32; 8] = [45.0, 90.0, 180.0, 350.0, 700.0, 1400.0, 3200.0, 9500.0];
@@ -2356,6 +2569,24 @@ mod tests {
             EffectUnit::Limiter(unit) => unit.automation_value(param),
             EffectUnit::Bitcrusher(unit) => unit.automation_value(param),
             EffectUnit::Chorus(unit) => unit.automation_value(param),
+            EffectUnit::Utility(unit) => match usize::from(param) {
+                i if i == P::UtilityGain.index() => {
+                    let amp = unit.gain.current();
+                    if amp <= 0.0 {
+                        -60.0
+                    } else {
+                        20.0 * amp.log10()
+                    }
+                }
+                i if i == P::UtilityPan.index() => unit.pan.current(),
+                i if i == P::UtilityWidth.index() => unit.width.current(),
+                i if i == P::UtilityBassMono.index() => unit.bass_hz.current(),
+                i if i == P::UtilityMono.index() => unit.mono.current(),
+                i if i == P::UtilityPhase.index() => unit.phase.current(),
+                i if i == P::UtilitySwap.index() => unit.swap.current(),
+                i if i == P::UtilityDc.index() => unit.dc.current(),
+                _ => panic!("unknown utility parameter"),
+            },
             EffectUnit::Live(_) => unreachable!(),
         }
     }
@@ -2375,6 +2606,7 @@ mod tests {
             Limiter,
             Bitcrusher,
             Chorus,
+            Utility,
         ];
         let mut count = 0;
         for kind in kinds {
@@ -2439,7 +2671,230 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 61);
+        assert_eq!(count, 69);
+    }
+
+    #[test]
+    fn utility_width_mono_phase_swap_gain_and_bass_mono_are_real() {
+        // Width 0 is the mono sum; width 2 restores the side at double.
+        let mut wide = spec(BuiltinEffectKind::Utility);
+        wide.utility.width = 0.0;
+        let mut rack = EffectRack::prepare(&[wide], 48_000);
+        let input = StereoFrame {
+            left: 0.4,
+            right: 0.1,
+        };
+        let mono = rack.process(input);
+        assert!((mono.left - 0.25).abs() < 1e-5 && (mono.right - 0.25).abs() < 1e-5);
+
+        let mut wide = spec(BuiltinEffectKind::Utility);
+        wide.utility.width = 2.0;
+        let mut rack = EffectRack::prepare(&[wide], 48_000);
+        let out = rack.process(input);
+        assert!((out.left - 0.55).abs() < 1e-5, "side x2: {out:?}");
+        assert!((out.right - -0.05).abs() < 1e-5, "side x2: {out:?}");
+
+        // MONO folds the whole channel; balance at -1 silences only the right.
+        let mut folded = spec(BuiltinEffectKind::Utility);
+        folded.utility.mono = true;
+        let mut rack = EffectRack::prepare(&[folded], 48_000);
+        let out = rack.process(input);
+        assert!((out.left - 0.25).abs() < 1e-5 && (out.right - 0.25).abs() < 1e-5);
+        let mut hard_left = spec(BuiltinEffectKind::Utility);
+        hard_left.utility.pan = -1.0;
+        let mut rack = EffectRack::prepare(&[hard_left], 48_000);
+        let out = rack.process(input);
+        assert!((out.left - 0.4).abs() < 1e-5 && out.right.abs() < 1e-5);
+
+        // Phase inversion cancels the untouched copy sample for sample.
+        let mut inverted = spec(BuiltinEffectKind::Utility);
+        inverted.utility.phase = daw_core::UtilityPhase::Both;
+        let mut inverted_rack = EffectRack::prepare(&[inverted], 48_000);
+        for i in 0..512 {
+            let x = (i as f32 * 0.07).sin() * 0.3;
+            let y = inverted_rack.process(StereoFrame { left: x, right: -x });
+            assert!((y.left + x).abs() < 1e-5 && (y.right - x).abs() < 1e-5);
+        }
+
+        // Swap exchanges the channels.
+        let mut swapped = spec(BuiltinEffectKind::Utility);
+        swapped.utility.swap = true;
+        let mut rack = EffectRack::prepare(&[swapped], 48_000);
+        let out = rack.process(input);
+        assert!((out.left - 0.1).abs() < 1e-5 && (out.right - 0.4).abs() < 1e-5);
+
+        // +6 dB doubles after the 20 ms glide.
+        let mut louder = spec(BuiltinEffectKind::Utility);
+        louder.utility.gain_db = 6.0;
+        let mut rack = EffectRack::prepare(&[louder], 48_000);
+        let mut out = StereoFrame::ZERO;
+        for _ in 0..4_000 {
+            out = rack.process(StereoFrame {
+                left: 0.1,
+                right: 0.1,
+            });
+        }
+        assert!((out.left - 0.199_526).abs() < 1e-3, "gain {out:?}");
+
+        // Bass mono: an out-of-phase 60 Hz tone becomes centred; a 2 kHz
+        // out-of-phase tone keeps its side. Both pass at unity when correlated.
+        let mut bass = spec(BuiltinEffectKind::Utility);
+        bass.utility.bass_mono_hz = 150.0;
+        let mut rack = EffectRack::prepare(&[bass], 48_000);
+        let mut low_side = 0.0_f32;
+        for i in 0..9_600 {
+            let low = (std::f32::consts::TAU * 60.0 * i as f32 / 48_000.0).sin() * 0.2;
+            let out = rack.process(StereoFrame {
+                left: low,
+                right: -low,
+            });
+            if i > 4_800 {
+                low_side = low_side.max((out.left - out.right).abs());
+                if i == 5_000 {
+                    eprintln!("debug low {low} out {out:?}");
+                }
+            }
+        }
+        assert!(low_side < 0.02, "bass stayed wide: {low_side}");
+
+        let mut high_side = 0.0_f32;
+        for i in 0..9_600 {
+            let high = (std::f32::consts::TAU * 2_000.0 * i as f32 / 48_000.0).sin() * 0.05;
+            let out = rack.process(StereoFrame {
+                left: high,
+                right: -high,
+            });
+            if i > 4_800 {
+                high_side = high_side.max((out.left - out.right).abs());
+            }
+        }
+        assert!(high_side > 0.08, "highs were folded: {high_side}");
+    }
+
+    #[test]
+    fn utility_dc_filter_removes_a_constant_offset() {
+        let mut filtered = spec(BuiltinEffectKind::Utility);
+        filtered.utility.dc_filter = true;
+        let mut rack = EffectRack::prepare(&[filtered], 48_000);
+        let mut out = StereoFrame::ZERO;
+        for _ in 0..48_000 {
+            out = rack.process(dc(0.5));
+        }
+        assert!(out.left.abs() < 1e-3, "DC left {out:?}");
+        assert!(out.right.abs() < 1e-3, "DC right {out:?}");
+
+        let passthrough = spec(BuiltinEffectKind::Utility);
+        let mut rack = EffectRack::prepare(&[passthrough], 48_000);
+        let out = rack.process(dc(0.5));
+        assert!((out.left - 0.5).abs() < 1e-5 && (out.right - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn utility_gain_and_width_reach_the_live_bank_without_a_rebuild() {
+        let effect = spec(BuiltinEffectKind::Utility);
+        let (mut rack, params) = shared(&effect);
+        params.set(P::UtilityGain.index(), 12.0);
+        params.set(P::UtilityWidth.index(), 0.0);
+        rack.begin_block();
+        let mut out = StereoFrame::ZERO;
+        for _ in 0..4_000 {
+            out = rack.process(StereoFrame {
+                left: 0.1,
+                right: 0.05,
+            });
+        }
+        // 12 dB is 3.98x; the mono sum is 0.075.
+        assert!((out.left - 0.298).abs() < 0.01, "bank gain {out:?}");
+        assert!((out.left - out.right).abs() < 1e-4, "bank width {out:?}");
+    }
+
+    #[test]
+    fn utility_automation_and_state_copy_keep_the_live_bank_path() {
+        let effect = spec(BuiltinEffectKind::Utility);
+        let (mut rack, params) = shared(&effect);
+        // Normalized 0 is hard left; the bank itself stays at the manual value.
+        rack.automate_native_effect(effect.uid, P::UtilityPan as u16, 0.0, 0);
+        let mut out = StereoFrame::ZERO;
+        for _ in 0..2_000 {
+            out = rack.process(StereoFrame {
+                left: 0.4,
+                right: 0.4,
+            });
+        }
+        assert!(out.right.abs() < 1e-4, "automated pan: {out:?}");
+        assert_eq!(params.get(P::UtilityPan.index()), 0.0);
+        rack.clear_native_effect_automation();
+        for _ in 0..2_000 {
+            out = rack.process(StereoFrame {
+                left: 0.4,
+                right: 0.4,
+            });
+        }
+        assert!(
+            (out.right - 0.4).abs() < 1e-3,
+            "manual pan restored: {out:?}"
+        );
+
+        // A live graph swap keeps UTILITY state instead of resetting it.
+        // Charge the DC blocker and bass-mono side filter, then copy and
+        // require the next frame to be bit-identical.
+        let mut effect = spec(BuiltinEffectKind::Utility);
+        effect.utility.dc_filter = true;
+        effect.utility.bass_mono_hz = 120.0;
+        let mut other_rack = EffectRack::prepare(&[effect.clone()], 48_000);
+        let mut rack = EffectRack::prepare(&[effect], 48_000);
+        for i in 0..2_000 {
+            let low = (std::f32::consts::TAU * 100.0 * i as f32 / 48_000.0).sin() * 0.2;
+            other_rack.process(StereoFrame {
+                left: 0.5 + low,
+                right: 0.5 - low,
+            });
+        }
+        assert_eq!(rack.copy_state_from(&other_rack), 1);
+        let input = StereoFrame {
+            left: 0.5,
+            right: 0.5,
+        };
+        assert_eq!(rack.process(input), other_rack.process(input));
+    }
+
+    #[test]
+    fn utility_bass_mono_maps_the_same_value_for_manual_and_automation() {
+        let mut manual = spec(BuiltinEffectKind::Utility);
+        manual.utility.bass_mono_hz = 20.0;
+        let manual_hz = manual.utility.clone().sanitized().bass_mono_hz;
+        assert_eq!(
+            manual_hz, 50.0,
+            "the manual value snaps to the 50-500 range"
+        );
+        let mut manual_rack = EffectRack::prepare(&[manual], 48_000);
+
+        let effect = spec(BuiltinEffectKind::Utility);
+        let mut automated_rack = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+        // 20 Hz in the 0..500 metadata range is 0.04 normalized; the engine
+        // must apply the same 50 Hz mapping as the manual path.
+        automated_rack.automate_native_effect(effect.uid, P::UtilityBassMono as u16, 0.04, 0);
+
+        let mut manual_side = 0.0_f32;
+        let mut automated_side = 0.0_f32;
+        for i in 0..9_600 {
+            let low = (std::f32::consts::TAU * 20.0 * i as f32 / 48_000.0).sin() * 0.2;
+            let input = StereoFrame {
+                left: low,
+                right: -low,
+            };
+            let a = manual_rack.process(input);
+            let b = automated_rack.process(input);
+            if i > 4_800 {
+                manual_side = manual_side.max((a.left - a.right).abs());
+                automated_side = automated_side.max((b.left - b.right).abs());
+            }
+        }
+        assert!(manual_side < 0.02, "manual bass side {manual_side}");
+        assert!(
+            (manual_side - automated_side).abs() < 0.002,
+            "manual {manual_side} and automated {automated_side} must agree"
+        );
     }
 
     #[test]

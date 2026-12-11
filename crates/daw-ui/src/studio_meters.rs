@@ -49,33 +49,102 @@ impl Studio {
         nodes
     }
 
-    /// Read the latest block peaks and advance every track meter's ballistics.
+    /// Read the latest block peaks and RMS and advance every track meter's
+    /// ballistics. A peak at 0 dBFS latches the strip's clip LED until the
+    /// user clicks it.
     fn update_track_meters(&mut self, dt: f32) {
-        let peaks: HashMap<u32, f32> = self
+        let (peaks, rms, clips): (HashMap<u32, f32>, HashMap<u32, f32>, HashMap<u32, f32>) = self
             .driver
             .as_ref()
-            .map(|driver| driver.telemetry().node_peaks.iter().collect())
+            .map(|driver| {
+                let telemetry = driver.telemetry();
+                (
+                    telemetry.node_peaks.iter().collect(),
+                    telemetry.node_rms.iter().collect(),
+                    telemetry.node_clips.iter().collect(),
+                )
+            })
             .unwrap_or_default();
+        self.refresh_master_loudness();
         let live = self.driver.is_some();
         let mut active = false;
         for track in &self.project.tracks {
+            let nodes = Self::track_meter_nodes(track, self.playback_view);
+            if live && nodes.iter().any(|node| clips.get(node).copied().unwrap_or(0.0) >= 0.5) {
+                self.track_clips.insert(track.id);
+            }
             let level = if live {
-                Self::track_meter_nodes(track, self.playback_view)
+                nodes
                     .iter()
                     .filter_map(|node| peaks.get(node))
                     .fold(0.0_f32, |loudest, peak| loudest.max(*peak))
             } else {
                 0.0
             };
+            if level >= 1.0 {
+                self.track_clips.insert(track.id);
+            }
             let meter = self.track_meters.entry(track.id).or_default();
+            meter.update(eg_meter_position(level), dt);
+            active |= !meter.is_idle();
+            let level = if live {
+                nodes
+                    .iter()
+                    .filter_map(|node| rms.get(node))
+                    .fold(0.0_f32, |loudest, peak| loudest.max(*peak))
+            } else {
+                0.0
+            };
+            let meter = self.track_rms_meters.entry(track.id).or_default();
             meter.update(eg_meter_position(level), dt);
             active |= !meter.is_idle();
         }
         let tracks = &self.project.tracks;
         self.track_meters
             .retain(|id, _| tracks.iter().any(|track| track.id == *id));
+        self.track_rms_meters
+            .retain(|id, _| tracks.iter().any(|track| track.id == *id));
+        self.track_clips
+            .retain(|id| tracks.iter().any(|track| track.id == *id));
         if active {
             self.meters_need_repaint = true;
+        }
+    }
+
+    /// Read the live master loudness/true peak and latch the master clip LED.
+    fn refresh_master_loudness(&mut self) {
+        let Some(driver) = self.driver.as_ref() else {
+            // A lost or parked driver must not leave the last LUFS/TP reading
+            // frozen on screen while the peak meters read silence.
+            self.master_loudness = daw_engine::MasterLoudness::default();
+            return;
+        };
+        let before = self.master_loudness;
+        let telemetry = driver.telemetry();
+        self.master_loudness = telemetry.master_loudness();
+        if self.master_loudness != before {
+            self.meters_need_repaint = true;
+        }
+        if telemetry.master_clip.load(Ordering::Relaxed) {
+            self.master_clip = true;
+        }
+    }
+
+    /// Clear the latched clip flags in the engine and in the two local sets.
+    fn reset_clip_meters(&mut self) {
+        let Some(driver) = self.driver.as_mut() else {
+            self.master_clip = false;
+            self.track_clips.clear();
+            return;
+        };
+        match driver.controller().immediate(EngineCommand::ResetClipMeters) {
+            Ok(()) => {
+                self.master_clip = false;
+                self.track_clips.clear();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not reset clip meters: {error:?}"));
+            }
         }
     }
 
@@ -122,6 +191,20 @@ impl Studio {
     #[cfg(test)]
     fn track_meter(&self, track_id: u64) -> EgMeter {
         self.track_meters.get(&track_id).copied().unwrap_or_default()
+    }
+
+    /// Format one live LUFS value for the master strip.
+    fn lufs_text(value: Option<f32>) -> String {
+        value.map_or_else(|| "—".to_owned(), |value| format!("{value:.1}"))
+    }
+
+    /// True-peak text for the master strip.
+    fn true_peak_text(peak: f32) -> String {
+        if peak > 0.0 {
+            format!("{:.1}", 20.0 * peak.log10())
+        } else {
+            "-INF".to_owned()
+        }
     }
 }
 

@@ -871,6 +871,10 @@ pub struct Track {
     pub session_slots: std::collections::BTreeMap<u64, Clip>,
     pub volume: f32,
     pub pan: f32,
+    /// Strip, clip and Session colour override. `None` follows the
+    /// kind-and-position palette so old projects look unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TimelineColor>,
     /// Optional routing to a group bus; old projects omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<u64>,
@@ -1681,6 +1685,7 @@ impl Track {
             session_slots: Default::default(),
             volume: 1.0,
             pan: 0.0,
+            color: None,
             group_id: None,
             muted: false,
             solo: false,
@@ -1727,6 +1732,9 @@ pub enum BuiltinEffectKind {
     /// Bit depth and sample-rate reducer.
     Bitcrusher,
     Chorus,
+    /// Channel utility: gain, balance, width, mono, bass mono, phase,
+    /// L/R swap and a DC filter.
+    Utility,
 }
 
 /// MIDI processors that run before a MIDI track's instrument.
@@ -1854,6 +1862,7 @@ impl BuiltinEffectKind {
             Self::Limiter => "LIMITER",
             Self::Bitcrusher => "BITCRUSH",
             Self::Chorus => "CHORUS",
+            Self::Utility => "UTILITY",
         }
     }
 }
@@ -1897,6 +1906,9 @@ pub struct BuiltinEffect {
     /// when changed; older files load the defaults.
     #[serde(default, skip_serializing_if = "crate::BeatFxParams::is_default")]
     pub beat: crate::BeatFxParams,
+    /// UTILITY device knobs. Written only when changed.
+    #[serde(default, skip_serializing_if = "crate::UtilityParams::is_default")]
+    pub utility: crate::UtilityParams,
 }
 
 /// External key for a compressor. The key is the source track's signal
@@ -2028,6 +2040,7 @@ impl BuiltinEffect {
             makeup_db: 0.0,
             sidechain: None,
             beat: crate::BeatFxParams::default(),
+            utility: crate::UtilityParams::default(),
         }
     }
 }
@@ -2435,6 +2448,44 @@ mod tests {
     }
 
     #[test]
+    fn nested_group_child_keeps_its_send_audible_when_a_track_or_return_is_soloed() {
+        let mut p = Project::new("Nested solo", Tempo::default());
+        let outer = Track::new(1, "Beat", TrackKind::Group);
+        let mut inner = Track::new(2, "Drums", TrackKind::Group);
+        inner.group_id = Some(1);
+        let mut kick = Track::new(3, "Kick", TrackKind::Midi);
+        kick.group_id = Some(2);
+        kick.sends.push(TrackSend::post_fader(5, 0.4));
+        let a = Track::new(5, "A Return", TrackKind::Return);
+        let b = Track::new(6, "B Return", TrackKind::Return);
+        p.tracks = vec![outer, inner, kick, a, b];
+
+        // The nested child's return path is solo-safe.
+        p.toggle_track_solo(3, false);
+        assert!(p.track_audible(&p.tracks[2]));
+        assert!(p.track_audible(&p.tracks[3]));
+        assert!(p.track_audible(&p.tracks[4]));
+        assert!(!p.direct_outputs_cut());
+        assert_eq!(p.send_gain(&p.tracks[2], &p.tracks[2].sends[0]), 0.4);
+
+        // Soloing the return cuts the direct group path but leaves the send.
+        p.toggle_track_solo(5, false);
+        assert!(p.direct_outputs_cut());
+        assert!(
+            p.track_audible(&p.tracks[0]),
+            "the group still feeds the send"
+        );
+        assert!(p.track_audible(&p.tracks[1]));
+        assert!(p.track_audible(&p.tracks[2]));
+        assert!(!p.track_audible(&p.tracks[4]), "the other return is silent");
+        assert_eq!(p.send_gain(&p.tracks[2], &p.tracks[2].sends[0]), 0.4);
+
+        // Muting an ancestor still wins over solo and over the safe return.
+        p.tracks[0].muted = true;
+        assert!(!p.track_audible(&p.tracks[2]));
+    }
+
+    #[test]
     fn returns_are_named_a_to_h_and_kept_below_the_tracks() {
         let mut p = Project::new("Returns", Tempo::default());
         assert_eq!(p.next_return_name().as_deref(), Some("A Return"));
@@ -2683,6 +2734,50 @@ mod new_effect_persistence_tests {
             serde_json::from_str::<BuiltinEffect>(&json).unwrap(),
             legacy
         );
+    }
+
+    #[test]
+    fn utility_settings_round_trip_and_defaults_stay_out_of_the_file() {
+        let mut utility = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        utility.utility.gain_db = -6.0;
+        utility.utility.width = 0.5;
+        utility.utility.bass_mono_hz = 120.0;
+        utility.utility.phase = crate::UtilityPhase::InvertLeft;
+        utility.utility.swap = true;
+        let json = serde_json::to_string(&utility).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BuiltinEffect>(&json).unwrap(),
+            utility
+        );
+
+        let untouched = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        assert!(
+            serde_json::to_value(&untouched)
+                .unwrap()
+                .get("utility")
+                .is_none(),
+            "defaults must not grow every effect store"
+        );
+        let old = r#"{"kind":"Utility"}"#;
+        let legacy: BuiltinEffect = serde_json::from_str(old).unwrap();
+        assert_eq!(legacy.utility, crate::UtilityParams::default());
+    }
+
+    #[test]
+    fn track_colour_round_trips_and_old_tracks_use_the_palette() {
+        let mut track = Track::new(1, "Colour", TrackKind::Audio);
+        track.color = Some(TimelineColor::Mint);
+        let json = serde_json::to_string(&track).unwrap();
+        let recovered: Track = serde_json::from_str(&json).unwrap();
+        assert_eq!(recovered.color, Some(TimelineColor::Mint));
+        track.color = None;
+        let json = serde_json::to_string(&track).unwrap();
+        assert!(!json.contains("\"color\""), "default colour stays out");
+        let old: Track = serde_json::from_str(
+            r#"{"id":1,"name":"Old","kind":"Audio","clips":[],"volume":1.0,"pan":0.0}"#,
+        )
+        .unwrap();
+        assert_eq!(old.color, None);
     }
 
     #[test]

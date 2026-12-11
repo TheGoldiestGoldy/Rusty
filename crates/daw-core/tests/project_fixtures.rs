@@ -13,8 +13,9 @@ use daw_core::{
     BuiltinEffectKind, BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind,
     ControllerLane, ControllerPoint, ControllerTarget, CrossfadeCurve, MidiClip, MidiEffect,
     MidiEffectKind, MidiNote, MusicalTime, PitchClass, Project, ProjectSnapshot,
-    RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo, TimeSignature, Track,
-    TrackKind, TrackSend, load_project_bytes, project_to_json,
+    RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo, TimeSignature,
+    TimelineColor, Track, TrackKind, TrackSend, UtilityParams, UtilityPhase, load_project_bytes,
+    project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -59,9 +60,22 @@ fn full_project() -> Project {
     project.groove.swing_percent = 60.0;
 
     let mut group = Track::new(1, "Drums bus", TrackKind::Group);
+    group.color = Some(TimelineColor::Mint);
     group
         .effects
         .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+    let mut utility = BuiltinEffect::new(BuiltinEffectKind::Utility);
+    utility.utility = UtilityParams {
+        gain_db: -6.0,
+        pan: 0.25,
+        width: 0.5,
+        mono: false,
+        bass_mono_hz: 120.0,
+        phase: UtilityPhase::InvertLeft,
+        swap: true,
+        dc_filter: true,
+    };
+    group.effects.push(utility);
     group.sends.push(TrackSend::post_fader(7, 0.25));
 
     let mut drums = Track::new(2, "Drums", TrackKind::Midi);
@@ -842,6 +856,38 @@ fn regenerate_current_fixture() {
         keys + "\n",
     )
     .unwrap();
+}
+
+/// Launch 270: track colour and UTILITY settings are additive and survive a
+/// save/load round trip at the current schema version.
+#[test]
+fn utility_and_track_colour_are_additive_and_round_trip() {
+    let mut project = Project::new("Additive colour", Tempo::default());
+    project
+        .tracks
+        .push(Track::new(1, "Audio", TrackKind::Audio));
+    let plain = String::from_utf8(project_to_json(&project, false).unwrap()).unwrap();
+    assert!(!plain.contains("\"color\""), "track colour must be omitted");
+    assert!(
+        !plain.contains("\"utility\""),
+        "UTILITY block must be omitted"
+    );
+
+    let mut effect = BuiltinEffect::new(BuiltinEffectKind::Utility);
+    effect.utility = UtilityParams {
+        gain_db: -3.0,
+        width: 0.5,
+        bass_mono_hz: 120.0,
+        phase: UtilityPhase::InvertRight,
+        ..Default::default()
+    };
+    let track = &mut project.tracks[0];
+    track.color = Some(TimelineColor::Rose);
+    track.effects.push(effect);
+    let saved = project_to_json(&project, true).unwrap();
+    let loaded = load_project_bytes(&saved).unwrap();
+    assert_eq!(loaded.project, project);
+    assert!(loaded.read_only.is_none());
 }
 
 /// Launch 09: reverse, repitch and pad regions are additive. A project that

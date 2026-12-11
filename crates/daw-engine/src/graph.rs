@@ -1426,6 +1426,13 @@ pub struct AudioGraph {
     scratch: Vec<StereoFrame>,
     /// Post-fader peak of each node since the last publish. Sized at build time.
     node_peaks: Vec<f32>,
+    /// Sum of squared post-fader samples per node since the last publish,
+    /// with the frame count, for an RMS meter without extra state on the UI.
+    node_energy: Vec<f64>,
+    node_frames: Vec<u32>,
+    /// Latched per-node clip flags. Set at 0 dBFS and cleared only by
+    /// [`AudioGraph::reset_clip_meters`], so a UI repaint cannot miss one.
+    node_clip_latched: Vec<bool>,
     /// Block rendering pulls: each node reads its inputs from the outputs of
     /// earlier nodes, so nodes of one level never write shared memory.
     /// `MAX_BLOCK` post-fader output frames per node.
@@ -1741,40 +1748,59 @@ impl AudioGraph {
         self.sequencer = Some(sequencer);
     }
 
-    /// Store each node's peak since the last call into `slots` as
-    /// `(node id << 32) | peak bits`, mark unused slots empty, and reset.
-    /// Realtime-safe: no allocation, relaxed atomics only.
+    /// Store each node's peak and RMS since the last call into `slots` and
+    /// `rms` as `(node id << 32) | value bits`, mark unused slots empty, and
+    /// reset. Realtime-safe: no allocation, relaxed atomics only.
     pub(crate) fn publish_node_peaks(
         &mut self,
         slots: &crate::engine::NodePeaks,
+        rms: &crate::engine::NodePeaks,
         reduction: &crate::engine::NodePeaks,
         key_levels: &crate::engine::NodePeaks,
     ) {
         let slots = slots.slots();
+        let rms = rms.slots();
         let reduction = reduction.slots();
         let key_levels = key_levels.slots();
         for (index, slot) in slots.iter().enumerate() {
-            let (value, gr, key) = match (self.nodes.get_mut(index), self.node_peaks.get_mut(index))
-            {
-                (Some(node), Some(peak)) => {
-                    let id = u64::from(node.id) << 32;
-                    let packed = id | u64::from(peak.to_bits());
-                    *peak = 0.0;
-                    let gr = node.effects.take_gain_reduction_db();
-                    let key = node.effects.take_key_level();
-                    (
-                        packed,
-                        id | u64::from(gr.to_bits()),
-                        id | u64::from(key.to_bits()),
-                    )
-                }
-                _ => (
-                    crate::engine::NodePeaks::EMPTY,
-                    crate::engine::NodePeaks::EMPTY,
-                    crate::engine::NodePeaks::EMPTY,
-                ),
-            };
+            let (value, rms_value, gr, key) =
+                match (self.nodes.get_mut(index), self.node_peaks.get_mut(index)) {
+                    (Some(node), Some(peak)) => {
+                        let id = u64::from(node.id) << 32;
+                        let packed = id | u64::from(peak.to_bits());
+                        *peak = 0.0;
+                        let frames = self.node_frames.get(index).copied().unwrap_or(0).max(1);
+                        // Root of the mean power across both channels: a
+                        // correlated stereo tone reads its own RMS, not twice
+                        // its power.
+                        let mean = self.node_energy.get(index).copied().unwrap_or(0.0)
+                            / (2.0 * f64::from(frames));
+                        if let Some(energy) = self.node_energy.get_mut(index) {
+                            *energy = 0.0;
+                        }
+                        if let Some(frames) = self.node_frames.get_mut(index) {
+                            *frames = 0;
+                        }
+                        let gr = node.effects.take_gain_reduction_db();
+                        let key = node.effects.take_key_level();
+                        (
+                            packed,
+                            id | u64::from((mean.max(0.0).sqrt() as f32).to_bits()),
+                            id | u64::from(gr.to_bits()),
+                            id | u64::from(key.to_bits()),
+                        )
+                    }
+                    _ => (
+                        crate::engine::NodePeaks::EMPTY,
+                        crate::engine::NodePeaks::EMPTY,
+                        crate::engine::NodePeaks::EMPTY,
+                        crate::engine::NodePeaks::EMPTY,
+                    ),
+                };
             slot.store(value, std::sync::atomic::Ordering::Relaxed);
+            if let Some(rms_slot) = rms.get(index) {
+                rms_slot.store(rms_value, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(gr_slot) = reduction.get(index) {
                 gr_slot.store(gr, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1782,6 +1808,30 @@ impl AudioGraph {
                 key_slot.store(key, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+
+    /// Publish each node's latched clip flag as `(node id << 32) | 1.0/0.0`.
+    pub(crate) fn publish_node_clips(&self, slots: &crate::engine::NodePeaks) {
+        for (index, slot) in slots.slots().iter().enumerate() {
+            let value = self
+                .nodes
+                .get(index)
+                .map_or(crate::engine::NodePeaks::EMPTY, |node| {
+                    let id = u64::from(node.id) << 32;
+                    let flag = if self.node_clip_latched.get(index).copied().unwrap_or(false) {
+                        1.0_f32
+                    } else {
+                        0.0
+                    };
+                    id | u64::from(flag.to_bits())
+                });
+            slot.store(value, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Clear every latched node clip flag.
+    pub(crate) fn reset_clip_meters(&mut self) {
+        self.node_clip_latched.fill(false);
     }
 
     /// Whether a sidechain key is routed from node `from` into node `to`.
@@ -2266,6 +2316,9 @@ impl AudioGraph {
             pre_fx_out: self.pre_fx_out.as_mut_ptr(),
             pre_fx_out_index: self.pre_fx_out_index.as_ptr(),
             node_peaks: self.node_peaks.as_mut_ptr(),
+            node_energy: self.node_energy.as_mut_ptr(),
+            node_frames: self.node_frames.as_mut_ptr(),
+            node_clip_latched: self.node_clip_latched.as_mut_ptr(),
             gain_curves: self.gain_curves.as_ptr(),
             pan_curves: self.pan_curves.as_ptr(),
             curve_flags: self.curve_flags.as_ptr(),
@@ -2699,9 +2752,15 @@ impl AudioGraph {
             result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
             result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
             self.scratch[index] = result;
+            self.node_energy[index] += f64::from(result.left) * f64::from(result.left)
+                + f64::from(result.right) * f64::from(result.right);
+            self.node_frames[index] += 1;
             let peak = result.left.abs().max(result.right.abs());
             if peak.is_finite() && peak > self.node_peaks[index] {
                 self.node_peaks[index] = peak;
+            }
+            if peak >= 1.0 {
+                self.node_clip_latched[index] = true;
             }
             for &edge_id in &self.outgoing[index] {
                 let edge = &mut self.edges[edge_id];
@@ -2749,6 +2808,9 @@ pub(crate) struct BlockJob {
     pre_fx_out: *mut StereoFrame,
     pre_fx_out_index: *const usize,
     node_peaks: *mut f32,
+    node_energy: *mut f64,
+    node_frames: *mut u32,
+    node_clip_latched: *mut bool,
     gain_curves: *const f32,
     pan_curves: *const f32,
     curve_flags: *const u8,
@@ -2787,6 +2849,7 @@ impl BlockJob {
             let own_pre_fx = *self.pre_fx_out_index.add(index);
             let base = index * MAX_BLOCK;
             let mut peak = *self.node_peaks.add(index);
+            let mut energy = 0.0_f64;
             let flags = *self.curve_flags.add(index);
             node.effects.begin_block_at(self.start);
             node.source.begin_block();
@@ -2872,12 +2935,19 @@ impl BlockJob {
                 result.left *= gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
                 result.right *= gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
                 *self.node_out.add(base + i) = result;
+                energy += f64::from(result.left) * f64::from(result.left)
+                    + f64::from(result.right) * f64::from(result.right);
                 let frame_peak = result.left.abs().max(result.right.abs());
                 if frame_peak.is_finite() && frame_peak > peak {
                     peak = frame_peak;
                 }
             }
             *self.node_peaks.add(index) = peak;
+            if peak >= 1.0 {
+                *self.node_clip_latched.add(index) = true;
+            }
+            *self.node_energy.add(index) += energy;
+            *self.node_frames.add(index) += self.len as u32;
         }
     }
 }
@@ -3437,6 +3507,9 @@ impl GraphBuilder {
             key_incoming,
             levels,
             node_peaks: vec![0.0; count],
+            node_energy: vec![0.0; count],
+            node_frames: vec![0; count],
+            node_clip_latched: vec![false; count],
             nodes: self.nodes,
             edges,
             outgoing,

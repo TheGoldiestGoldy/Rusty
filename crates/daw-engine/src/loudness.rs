@@ -7,8 +7,9 @@
 //! sample peak of the 4× oversampled signal, estimated with the same
 //! band-limited FFT resampling used for imported audio (rubato).
 //!
-//! Everything here runs on offline threads: export analysis, never a
-//! realtime callback.
+//! Everything here runs either on the offline export thread or, for
+//! [`LiveLoudness`] and [`LiveTruePeak`], inside the realtime callback with
+//! buffers allocated up front.
 
 use crate::graph::StereoFrame;
 use rubato::Resampler;
@@ -265,6 +266,272 @@ impl TruePeakMeter {
     }
 }
 
+/// One realtime loudness reading. `None` means the gate has no signal yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveLoudnessSnapshot {
+    pub momentary: Option<f32>,
+    pub short_term: Option<f32>,
+    pub integrated: Option<f32>,
+}
+
+/// Realtime EBU R128 meter fed one master frame at a time from the audio
+/// callback. It keeps the same K-weighting, 400 ms blocks and 75 % overlap
+/// as [`LoudnessMeter`], but every buffer is allocated up front, so the
+/// callback never allocates. Momentary and short-term values update every
+/// 100 ms hop; integrated is recomputed when a block closes.
+pub struct LiveLoudness {
+    shelf: [Biquad; 2],
+    high_pass: [Biquad; 2],
+    hop: usize,
+    hop_squares: [f64; 2],
+    filled: usize,
+    /// The last 30 hop energies (3 s), oldest at `hop_pos`. Boxed so the
+    /// engine value stays small on the stack.
+    hops: Box<[[f64; 2]; SHORT_HOPS]>,
+    hop_pos: usize,
+    hop_len: usize,
+    /// The last four hops since the current take started, for the integrated
+    /// 400 ms block. It is separate from `hops` so Play can reset the take
+    /// without wiping the still-live momentary and short-term windows.
+    reset_hops: [[f64; 2]; MOMENTARY_HOPS],
+    reset_pos: usize,
+    hops_since_reset: usize,
+    /// Absolute-gated block histogram, 0.1 LU bins from -70 to +6 LUFS, and
+    /// the exact power of the blocks in each bin. Updating is O(1) and the
+    /// gated readout is O(760), so a long session never walks the programme
+    /// history on the audio thread.
+    bins: Box<[u32]>,
+    powers: Box<[f64]>,
+    block_count: usize,
+    total_power: f64,
+    snapshot: LiveLoudnessSnapshot,
+}
+
+const SHORT_HOPS: usize = 30;
+const MOMENTARY_HOPS: usize = 4;
+const LUFS_FLOOR: f32 = -70.0;
+const LUFS_BIN: f32 = 0.1;
+const LUFS_BINS: usize = 760;
+
+impl LiveLoudness {
+    pub fn new(sample_rate: u32) -> Self {
+        let sample_rate = sample_rate.max(1);
+        let hop = (f64::from(sample_rate) * 0.1).round() as usize;
+        Self {
+            shelf: [
+                Biquad::high_shelf(sample_rate),
+                Biquad::high_shelf(sample_rate),
+            ],
+            high_pass: [
+                Biquad::rlb_high_pass(sample_rate),
+                Biquad::rlb_high_pass(sample_rate),
+            ],
+            hop: hop.max(1),
+            hop_squares: [0.0; 2],
+            filled: 0,
+            hops: Box::new([[0.0; 2]; SHORT_HOPS]),
+            hop_pos: 0,
+            hop_len: 0,
+            reset_hops: [[0.0; 2]; MOMENTARY_HOPS],
+            reset_pos: 0,
+            hops_since_reset: 0,
+            bins: Box::new([0; LUFS_BINS]),
+            powers: Box::new([0.0; LUFS_BINS]),
+            block_count: 0,
+            total_power: 0.0,
+            snapshot: LiveLoudnessSnapshot::default(),
+        }
+    }
+
+    /// Feed one master frame. Realtime-safe: no allocation, locks or I/O.
+    #[inline]
+    pub fn push_frame(&mut self, left: f32, right: f32) {
+        for (channel, sample) in [left, right].into_iter().enumerate() {
+            let weighted = self.shelf[channel].process(f64::from(sample));
+            let weighted = self.high_pass[channel].process(weighted);
+            self.hop_squares[channel] += weighted * weighted;
+        }
+        self.filled += 1;
+        if self.filled == self.hop {
+            let energy = self.hop_squares;
+            self.hops[self.hop_pos] = energy;
+            self.hop_pos = (self.hop_pos + 1) % SHORT_HOPS;
+            self.hop_len = (self.hop_len + 1).min(SHORT_HOPS);
+            self.hop_squares = [0.0; 2];
+            self.filled = 0;
+            self.reset_hops[self.reset_pos] = energy;
+            self.reset_pos = (self.reset_pos + 1) % MOMENTARY_HOPS;
+            self.hops_since_reset += 1;
+            self.close_hop();
+        }
+    }
+
+    fn close_hop(&mut self) {
+        if self.hop_len >= MOMENTARY_HOPS {
+            self.snapshot.momentary = self.window_loudness(MOMENTARY_HOPS);
+        }
+        if self.hops_since_reset >= MOMENTARY_HOPS {
+            let frames = (MOMENTARY_HOPS * self.hop) as f64;
+            let energy: f64 = self.reset_hops.iter().map(|hop| hop[0] + hop[1]).sum();
+            let block = loudness_of(energy / frames);
+            if let Some(block) = block {
+                self.add_block(block);
+            }
+        }
+        if self.hop_len == SHORT_HOPS {
+            self.snapshot.short_term = self.window_loudness(SHORT_HOPS);
+        }
+    }
+
+    fn add_block(&mut self, loudness: f32) {
+        // BS.1770 absolute gate: blocks below -70 LUFS never enter the pool.
+        if !loudness.is_finite() || loudness <= LUFS_FLOOR {
+            return;
+        }
+        let bin = (((loudness - LUFS_FLOOR) / LUFS_BIN).floor() as usize).min(LUFS_BINS - 1);
+        let power = 10_f64.powf((f64::from(loudness) + 0.691) / 10.0);
+        self.bins[bin] += 1;
+        self.powers[bin] += power;
+        self.block_count += 1;
+        self.total_power += power;
+        self.snapshot.integrated = self.gated_integrated();
+    }
+
+    fn window_loudness(&self, hops: usize) -> Option<f32> {
+        let mut sum = 0.0;
+        for step in 1..=hops {
+            let index = (self.hop_pos + SHORT_HOPS - step) % SHORT_HOPS;
+            sum += self.hops[index][0] + self.hops[index][1];
+        }
+        loudness_of(sum / (hops * self.hop) as f64)
+    }
+
+    fn gated_integrated(&self) -> Option<f32> {
+        if self.block_count == 0 || self.total_power <= 0.0 {
+            return None;
+        }
+        let mean = self.total_power / self.block_count as f64;
+        let relative = -0.691 + 10.0 * mean.log10() - 10.0;
+        let mut kept = 0_usize;
+        let mut kept_power = 0.0;
+        for (index, &count) in self.bins.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let center = f64::from(LUFS_FLOOR) + (index as f64 + 0.5) * f64::from(LUFS_BIN);
+            if center > relative {
+                kept += count as usize;
+                kept_power += self.powers[index];
+            }
+        }
+        let (count, sum) = if kept == 0 {
+            (self.block_count, self.total_power)
+        } else {
+            (kept, kept_power)
+        };
+        Some((-0.691 + 10.0 * (sum / count as f64).log10()) as f32)
+    }
+
+    pub fn snapshot(&self) -> LiveLoudnessSnapshot {
+        self.snapshot
+    }
+
+    /// Clear the integrated take (Play from stop). Momentary and short-term
+    /// keep their completed hops; the partial hop restarts so no pre-Play
+    /// audio can enter the first post-Play block.
+    pub fn reset_integration(&mut self) {
+        self.bins.fill(0);
+        self.powers.fill(0.0);
+        self.block_count = 0;
+        self.total_power = 0.0;
+        self.reset_hops = [[0.0; 2]; MOMENTARY_HOPS];
+        self.reset_pos = 0;
+        self.hops_since_reset = 0;
+        self.hop_squares = [0.0; 2];
+        self.filled = 0;
+        self.snapshot.integrated = None;
+    }
+}
+
+#[inline]
+fn loudness_of(mean_square: f64) -> Option<f32> {
+    (mean_square > 0.0).then(|| (-0.691 + 10.0 * mean_square.log10()) as f32)
+}
+
+/// Realtime 4x true-peak estimator: a 12-tap-per-phase windowed-sinc
+/// interpolator over the last samples. Cheap enough for the callback and
+/// accurate enough to show inter-sample overs on the master meter; the
+/// offline export keeps the FFT-based [`TruePeakMeter`] for the final
+/// number.
+pub struct LiveTruePeak {
+    /// Phase coefficients, `[phase][tap]`.
+    coefficients: [[f32; 12]; 4],
+    delay: [[f32; 12]; 2],
+    block_peak: f32,
+}
+
+impl LiveTruePeak {
+    pub fn new() -> Self {
+        let center = 5.5_f32;
+        let mut coefficients = [[0.0_f32; 12]; 4];
+        for (phase, row) in coefficients.iter_mut().enumerate() {
+            let fraction = phase as f32 / 4.0;
+            let mut sum = 0.0;
+            for (tap, coefficient) in row.iter_mut().enumerate() {
+                let distance = center - tap as f32 + fraction;
+                let sinc = if distance.abs() < 1e-6 {
+                    1.0
+                } else {
+                    (std::f32::consts::PI * distance).sin() / (std::f32::consts::PI * distance)
+                };
+                let window = 0.42
+                    + 0.5 * (std::f32::consts::PI * distance / 6.0).cos()
+                    + 0.08 * (2.0 * std::f32::consts::PI * distance / 6.0).cos();
+                *coefficient = sinc * window;
+                sum += *coefficient;
+            }
+            // Unity DC gain per phase keeps the sample-peak floor exact.
+            for coefficient in row.iter_mut() {
+                *coefficient /= sum;
+            }
+        }
+        Self {
+            coefficients,
+            delay: [[0.0; 12]; 2],
+            block_peak: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn push_frame(&mut self, left: f32, right: f32) {
+        self.delay[0].copy_within(0..11, 1);
+        self.delay[1].copy_within(0..11, 1);
+        self.delay[0][0] = left;
+        self.delay[1][0] = right;
+        self.block_peak = self.block_peak.max(left.abs()).max(right.abs());
+        for phase in &self.coefficients {
+            let mut l = 0.0_f32;
+            let mut r = 0.0_f32;
+            for (tap, coefficient) in phase.iter().enumerate() {
+                l += coefficient * self.delay[0][tap];
+                r += coefficient * self.delay[1][tap];
+            }
+            self.block_peak = self.block_peak.max(l.abs()).max(r.abs());
+        }
+    }
+
+    /// Peak of the block since the last call, including the sample peak.
+    pub fn take_block_peak(&mut self) -> f32 {
+        core::mem::take(&mut self.block_peak)
+    }
+}
+
+impl Default for LiveTruePeak {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod loudness_tests {
     use super::*;
@@ -415,5 +682,129 @@ mod loudness_tests {
             (sample_peak - 0.8 * std::f32::consts::FRAC_1_SQRT_2).abs() < 0.02,
             "samples should sit at ±0.707 of the crest, saw {sample_peak:.4}"
         );
+    }
+    #[test]
+    fn live_loudness_matches_the_offline_meter_and_resets_integration() {
+        let mut live = LiveLoudness::new(RATE);
+        let mut offline = LoudnessMeter::new(RATE);
+        let mut offset = 0_u64;
+        for _ in 0..40 {
+            let chunk = sine_chunk(RATE, 0.1, 1_000.0, RATE as usize / 8, &mut offset, 0.0);
+            offline.push(&chunk);
+            for pair in chunk.chunks_exact(2) {
+                live.push_frame(pair[0], pair[1]);
+                if (offset as usize).is_multiple_of(4_800) && offset >= 48_000 {
+                    let expected = offline.integrated_lufs().unwrap() as f32;
+                    let measured = live.snapshot().integrated.unwrap();
+                    assert!(
+                        (measured - expected).abs() < 0.05,
+                        "live {measured:.3} vs offline {expected:.3}"
+                    );
+                }
+            }
+        }
+        let snapshot = live.snapshot();
+        let offline_integrated = offline.integrated_lufs().unwrap() as f32;
+        assert!((snapshot.integrated.unwrap() - offline_integrated).abs() < 0.05);
+        let momentary = snapshot.momentary.unwrap();
+        let short = snapshot.short_term.unwrap();
+        assert!((momentary - -20.04).abs() < 0.2, "momentary {momentary}");
+        assert!((short - -20.04).abs() < 0.2, "short {short}");
+        assert!((offline_integrated - -20.04).abs() < 0.2);
+
+        // A stop/play reset clears the take but keeps reading the signal.
+        live.reset_integration();
+        assert!(live.snapshot().integrated.is_none());
+    }
+
+    #[test]
+    fn live_loudness_reports_none_for_silence() {
+        let mut live = LiveLoudness::new(RATE);
+        for _ in 0..RATE {
+            live.push_frame(0.0, 0.0);
+        }
+        let snapshot = live.snapshot();
+        assert!(snapshot.momentary.is_none());
+        assert!(snapshot.short_term.is_none());
+        assert!(snapshot.integrated.is_none());
+    }
+
+    #[test]
+    fn live_integrated_applies_the_minus_70_absolute_gate() {
+        let mut live = LiveLoudness::new(RATE);
+        // A 1 kHz sine at 1e-4 amplitude is about -80 dBFS: audible to the
+        // momentary window, far below the BS.1770 absolute gate, so it must
+        // never enter the integrated pool.
+        let mut offset = 0_u64;
+        for _ in 0..40 {
+            let chunk = sine_chunk(RATE, 1.0e-4, 1_000.0, RATE as usize / 8, &mut offset, 0.0);
+            for pair in chunk.chunks_exact(2) {
+                live.push_frame(pair[0], pair[1]);
+            }
+        }
+        let snapshot = live.snapshot();
+        let momentary = snapshot.momentary.expect("momentary still sees the signal");
+        assert!(
+            (-90.0..-70.0).contains(&momentary),
+            "expected a sub-gate momentary reading, got {momentary:.1} LUFS"
+        );
+        assert!(
+            snapshot.integrated.is_none(),
+            "the -70 LUFS gate must keep sub-gate blocks out: {:?}",
+            snapshot.integrated
+        );
+    }
+
+    #[test]
+    fn live_histogram_matches_the_offline_meter_on_a_varied_program() {
+        let mut live = LiveLoudness::new(RATE);
+        let mut offline = LoudnessMeter::new(RATE);
+        let mut offset = 0_u64;
+        for (amplitude, seconds) in [(0.1_f64, 2), (0.01, 2), (0.0, 1)] {
+            for _ in 0..seconds * 10 {
+                let chunk = sine_chunk(
+                    RATE,
+                    amplitude,
+                    1_000.0,
+                    RATE as usize / 10,
+                    &mut offset,
+                    0.0,
+                );
+                offline.push(&chunk);
+                for pair in chunk.chunks_exact(2) {
+                    live.push_frame(pair[0], pair[1]);
+                }
+            }
+        }
+        let expected = offline.integrated_lufs().expect("gated programme") as f32;
+        let measured = live.snapshot().integrated.expect("gated live programme");
+        assert!(
+            (measured - expected).abs() < 0.2,
+            "live histogram {measured:.3} vs offline {expected:.3}"
+        );
+    }
+
+    #[test]
+    fn live_true_peak_catches_inter_sample_peaks_and_takes_the_block_peak() {
+        let mut peak = LiveTruePeak::new();
+        let mut sample_peak = 0.0_f32;
+        for n in 0..RATE as usize / 2 {
+            let value = (std::f64::consts::TAU * 12_000.0 * n as f64 / f64::from(RATE)
+                + std::f64::consts::FRAC_PI_4)
+                .sin()
+                * 0.8;
+            sample_peak = sample_peak.max(value.abs() as f32);
+            peak.push_frame(value as f32, value as f32);
+        }
+        let measured = peak.take_block_peak();
+        assert!(
+            measured + 1e-4 >= sample_peak,
+            "true peak {measured:.4} below sample peak {sample_peak:.4}"
+        );
+        assert!(
+            measured > sample_peak + 0.05,
+            "inter-sample peak missed: true {measured:.4}, sample {sample_peak:.4}"
+        );
+        assert_eq!(peak.take_block_peak(), 0.0, "the block peak resets");
     }
 }

@@ -733,6 +733,14 @@ fn eg_track_color(kind: TrackKind, index: usize) -> Color32 {
     }
 }
 
+/// A track's saved colour override, or the kind/position palette default.
+fn eg_track_color_of(track: &daw_core::Track, index: usize) -> Color32 {
+    track
+        .color
+        .map(eg_timeline_color)
+        .unwrap_or_else(|| eg_track_color(track.kind, index))
+}
+
 /// Panel surface: black with a hairline, no grey fill soup.
 fn eg_panel_frame() -> egui::Frame {
     egui::Frame::new()

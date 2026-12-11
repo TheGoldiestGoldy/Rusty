@@ -1,11 +1,19 @@
 # Rusty changelog
 
+## 11 December 2026: Mixer utility, meters and track colour (brief 270)
+
+- Add the native UTILITY insert: gain, balance, stereo width, mono, bass mono, phase invert L/R/both, L/R swap and a DC filter. Every control is live and automatable, and defaults stay out of the project file.
+- Mixer strips now show peak and RMS bars, an engine-latched CLIP LED that resets when clicked, an inserts summary, a REC arm key and collapsible INPUT/OUTPUT/SENDS sections.
+- The master strip shows live momentary, short-term and integrated EBU R128 loudness plus 4x true peak and a latched clip. Integrated loudness resets on Play from stop. The realtime analysers are preallocated and allocation-free.
+- Track colour (five Ember/Grid palette entries) is saved per track and used by clips, the mixer strip, the Arrangement lane and the Session column. Exclusive/additive solo and solo-safe returns keep their existing rules, now covered for nested groups.
+
 ## 11 December 2026: Device presets and A/B compare (brief 320)
 
 - Every native effect, native instrument, MIDI effect and plug-in card has a preset LCD with previous/next, SAVE, SAVE AS and a favourite star. The Library gains a Presets category and `~/.local/share/rusty/presets/` user folder.
 - `.rustypreset` documents carry a versioned device kind, name, author, tags and stable parameters. Native instruments store their full payload; plug-ins store the normalized parameter snapshot plus validated worker state. Writes are atomic, factory files are immutable, and broken or wrong-type files are skipped without touching a device.
 - A|B and A→B compare complete device settings live. Native effects, native synths, MIDI effects and plug-ins switch through the existing live parameter/automation path without recompiling; SoundFont and multi-sampler payload changes still rebuild. Only the active side is saved.
 - Project schema 11 adds the optional `Project.ab_sides` list. Schema 10 belongs to brief 210 take lanes. Older projects load every device on side A and write no entry until A/B is used.
+
 
 ## 11 December 2026: Project media collection and relink (brief 220)
 

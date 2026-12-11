@@ -379,7 +379,7 @@ impl Studio {
                     let header = Rect::from_min_size(
                         Pos2::new(x + 3.0, rect.top() + 4.0),
                         Vec2::new(track_w - 6.0, header_h - 8.0));
-                    let color = eg_track_color(track.kind, track_idx);
+                    let color = eg_track_color_of(track, track_idx);
                     let is_selected_track = selected_track == Some(track.id);
                     painter.rect_filled(header, 3.0, EG_CARBON);
                     if is_selected_track {
@@ -531,7 +531,7 @@ impl Studio {
                             let is_selected = selected_clip == Some(clip.id);
                             let tone = if track.muted { EG_SMOKE }
                                 else if is_active { EG_EMBER }
-                                else { eg_track_color(track.kind, track_idx) };
+                                else { eg_track_color_of(track, track_idx) };
                             painter.rect_filled(slot, 2.0,
                                 if is_active { EG_EMBER_LO } else { EG_GRAPHITE });
                             painter.rect_filled(Rect::from_min_size(slot.min,

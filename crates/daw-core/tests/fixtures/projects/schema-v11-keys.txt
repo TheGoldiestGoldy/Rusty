@@ -115,6 +115,7 @@
 .tracks[].clips[].scale_override.root
 .tracks[].clips[].start
 .tracks[].clips[].take_id
+.tracks[].color
 .tracks[].device_chain
 .tracks[].device_chain.effects
 .tracks[].device_chain.effects[].builtin
@@ -137,6 +138,15 @@
 .tracks[].effects[].threshold_db
 .tracks[].effects[].tone
 .tracks[].effects[].uid
+.tracks[].effects[].utility
+.tracks[].effects[].utility.bass_mono_hz
+.tracks[].effects[].utility.dc_filter
+.tracks[].effects[].utility.gain_db
+.tracks[].effects[].utility.mono
+.tracks[].effects[].utility.pan
+.tracks[].effects[].utility.phase
+.tracks[].effects[].utility.swap
+.tracks[].effects[].utility.width
 .tracks[].effects[].wet
 .tracks[].group_id
 .tracks[].id

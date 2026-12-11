@@ -51,8 +51,8 @@ pub use drum_rack::{
     DrumPadParams, DrumRackHandle, DrumRackInstrument, DrumRackParams, DrumRackShared,
 };
 pub use engine::{
-    Controller, EngineCommand, EngineTelemetry, NodePeaks, QueueError, RenderEngine,
-    ScheduledCommand, ScopeRing, create_engine,
+    Controller, EngineCommand, EngineTelemetry, MasterLoudness, NodePeaks, QueueError,
+    RenderEngine, ScheduledCommand, ScopeRing, create_engine,
 };
 pub use graph::{
     AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, LaneClipPlacement,

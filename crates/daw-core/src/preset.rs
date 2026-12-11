@@ -337,6 +337,7 @@ pub fn effect_kind_slug(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Limiter => "limiter",
         BuiltinEffectKind::Bitcrusher => "bitcrusher",
         BuiltinEffectKind::Chorus => "chorus",
+        BuiltinEffectKind::Utility => "utility",
     }
 }
 
@@ -353,6 +354,7 @@ pub fn effect_kind_from_slug(slug: &str) -> Option<BuiltinEffectKind> {
         "limiter" => BuiltinEffectKind::Limiter,
         "bitcrusher" => BuiltinEffectKind::Bitcrusher,
         "chorus" => BuiltinEffectKind::Chorus,
+        "utility" => BuiltinEffectKind::Utility,
         _ => return None,
     })
 }
@@ -1062,6 +1064,28 @@ pub fn factory_effect_presets(kind: BuiltinEffectKind) -> &'static [FactoryPrese
                 ],
             },
         ],
+        BuiltinEffectKind::Utility => &[
+            FactoryPreset {
+                name: "Clean",
+                params: &[(47, 0.0), (48, 0.0), (49, 1.0), (51, 0.0)],
+            },
+            FactoryPreset {
+                name: "Bass Mono 120",
+                params: &[(47, 0.0), (48, 0.0), (49, 1.0), (51, 120.0)],
+            },
+            FactoryPreset {
+                name: "Bass Mono 250",
+                params: &[(47, 0.0), (48, 0.0), (49, 1.0), (51, 250.0)],
+            },
+            FactoryPreset {
+                name: "Wide",
+                params: &[(47, 0.0), (48, 0.0), (49, 1.4), (51, 0.0)],
+            },
+            FactoryPreset {
+                name: "Mono",
+                params: &[(47, 0.0), (48, 0.0), (49, 1.0), (50, 1.0), (51, 0.0)],
+            },
+        ],
     }
 }
 
@@ -1100,6 +1124,7 @@ pub fn factory_effect_preset_count() -> usize {
         BuiltinEffectKind::Limiter,
         BuiltinEffectKind::Bitcrusher,
         BuiltinEffectKind::Chorus,
+        BuiltinEffectKind::Utility,
     ]
     .into_iter()
     .map(|kind| factory_effect_presets(kind).len())
@@ -1531,6 +1556,7 @@ mod tests {
             BuiltinEffectKind::Limiter,
             BuiltinEffectKind::Bitcrusher,
             BuiltinEffectKind::Chorus,
+            BuiltinEffectKind::Utility,
         ];
         for kind in kinds {
             let mut effect = BuiltinEffect::new(kind);
@@ -1643,6 +1669,7 @@ mod tests {
             BuiltinEffectKind::Limiter,
             BuiltinEffectKind::Bitcrusher,
             BuiltinEffectKind::Chorus,
+            BuiltinEffectKind::Utility,
         ];
         for kind in kinds {
             let presets = factory_effect_presets(kind);

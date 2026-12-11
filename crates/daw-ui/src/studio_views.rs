@@ -1641,7 +1641,7 @@ impl Studio {
                             }
                         }
                     }
-                    let color = if track.frozen.is_some() { EG_BONE } else { eg_track_color(track.kind, track_idx) };
+                    let color = if track.frozen.is_some() { EG_BONE } else { eg_track_color_of(track, track_idx) };
                     painter.rect_filled(
                         Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_h)),
                         0.0, if track.muted { EG_SMOKE } else { color });
