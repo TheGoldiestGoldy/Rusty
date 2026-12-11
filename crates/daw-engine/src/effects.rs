@@ -2860,12 +2860,8 @@ mod tests {
 
     #[test]
     fn utility_bass_mono_maps_the_same_value_for_manual_and_automation() {
-        let manual = spec(BuiltinEffectKind::Utility);
-        let mut manual = {
-            let mut effect = manual;
-            effect.utility.bass_mono_hz = 20.0;
-            effect
-        };
+        let mut manual = spec(BuiltinEffectKind::Utility);
+        manual.utility.bass_mono_hz = 20.0;
         let manual_hz = manual.utility.clone().sanitized().bass_mono_hz;
         assert_eq!(
             manual_hz, 50.0,
@@ -2874,7 +2870,7 @@ mod tests {
         let mut manual_rack = EffectRack::prepare(&[manual], 48_000);
 
         let effect = spec(BuiltinEffectKind::Utility);
-        let mut automated_rack = EffectRack::prepare(&[effect.clone()], 48_000);
+        let mut automated_rack = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
         // 20 Hz in the 0..500 metadata range is 0.04 normalized; the engine
         // must apply the same 50 Hz mapping as the manual path.
         automated_rack.automate_native_effect(effect.uid, P::UtilityBassMono as u16, 0.04, 0);
@@ -2882,7 +2878,7 @@ mod tests {
         let mut manual_side = 0.0_f32;
         let mut automated_side = 0.0_f32;
         for i in 0..9_600 {
-            let low = (std::f32::consts::TAU * 60.0 * i as f32 / 48_000.0).sin() * 0.2;
+            let low = (std::f32::consts::TAU * 20.0 * i as f32 / 48_000.0).sin() * 0.2;
             let input = StereoFrame {
                 left: low,
                 right: -low,

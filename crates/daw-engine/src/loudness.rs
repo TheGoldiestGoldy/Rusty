@@ -762,7 +762,14 @@ mod loudness_tests {
         let mut offset = 0_u64;
         for (amplitude, seconds) in [(0.1_f64, 2), (0.01, 2), (0.0, 1)] {
             for _ in 0..seconds * 10 {
-                let chunk = sine_chunk(RATE, amplitude, 1_000.0, RATE as usize / 10, &mut offset, 0.0);
+                let chunk = sine_chunk(
+                    RATE,
+                    amplitude,
+                    1_000.0,
+                    RATE as usize / 10,
+                    &mut offset,
+                    0.0,
+                );
                 offline.push(&chunk);
                 for pair in chunk.chunks_exact(2) {
                     live.push_frame(pair[0], pair[1]);

@@ -24,7 +24,7 @@ No screenshot was produced in this session. The mixer changes are covered by hea
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo +1.97.0 fmt --all -- --check` | Passed |
-| Rust tests | `rusty-cargo +1.97.0 test --workspace --locked` | 1171 passed, 0 failed, 37 ignored (final review-fix head) |
+| Rust tests | `rusty-cargo +1.97.0 test --workspace --locked` | 1193 passed, 0 failed, 37 ignored (merged tree with main 75d7591) |
 | Clippy | `rusty-cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Release RT guard | `rusty-cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 56 passed, 0 failed |
 | Width/phase/gain | `effects::tests::utility_width_mono_phase_swap_gain_and_bass_mono_are_real` | Width 0 gives 0.25/0.25 from 0.4/0.1; width 200 % gives 0.55/-0.05; phase inversion cancels sample for sample; +6 dB lands at 0.1995 |
@@ -41,7 +41,7 @@ No screenshot was produced in this session. The mixer changes are covered by hea
 ## 4. Known issues and limitations
 
 - The live true peak is a 12-tap-per-phase estimate; the export summary keeps the FFT analyser. They can differ by a few tenths of a dB on synthetic inter-sample peaks.
-- Live integrated loudness keeps one hour of 100 ms blocks; older blocks are replaced on a longer session.
+- Live integrated loudness uses a bounded 0.1 LU histogram; the gated readout can differ from the export figure by a few hundredths of a LU. The live true peak is an estimate; export keeps the FFT analyser.
 - Utility bass mono is a 24 dB/oct minimum-phase side high-pass. It adds phase shift above the cutoff; it is not a linear-phase crossover.
 - No physical listening or visual owner check was performed. The master LUFS/true-peak figures are measured from rendered samples, not heard.
 - The new `BuiltinEffectKind::Utility` is the only pre-270 incompatibility: a project containing one cannot be deserialized by older builds. Optional `Track.color` and `utility` settings are ignored by older readers. Owner decision required before merge under the standing format rule.
@@ -89,3 +89,15 @@ A subagent reviewed `68a7d78` with an adversarial checklist. Required findings a
 - **R6 — live meters saw the clamped output.** Fixed: both analysers now read the graph's pre-clamp stereo master samples, matching the export analyser; the clip test asserts a pre-clamp true peak above 1.0.
 
 Also fixed from the optional list: width automation always advances and no longer stalls under mono; gain uses one shared dB-to-amplitude mapping in `daw-core`; saved/bank Utility values are clamped and bass-mono snaps to 50–500 Hz; the section/clip help text now matches the actual reset scope; `reset_clip_meters` reports a failed queue instead of falsely clearing the LEDs; and the device-card design deviation is recorded accurately.
+
+
+## 10. Independent review round 2
+
+The same reviewer verified all six round-1 fixes and required:
+
+- **N1 — bass-mono had three meanings.** Fixed with one `daw_core::utility::bass_cutoff_from_hz` used by saved data, the UI knob, manual DSP and automation (0 = off, otherwise 50-500 Hz). Added a manual-vs-automation parity test.
+- **N2 — main moved to 75d7591 and the PR conflicted.** Merged; only `CHANGELOG.md` conflicted (both entries kept). Re-checked the track-colour and meter paths after the merge; full gates were rerun on the merged tree.
+- **N3 — no exact-head CI for 837f245.** This final head is pushed for a fresh `check` run; merge waits for it.
+- **N4 — stale records.** This report, the PR body and the live handoff are updated to the merged head and the narrowed format claim.
+
+The reviewer's test-quality notes were also addressed: the state-copy test now charges the DC/bass filters and requires bit-identical continuation, the sub-gate test uses a real -80 dBFS sine, and a varied-program test compares the histogram with the offline gated meter.
