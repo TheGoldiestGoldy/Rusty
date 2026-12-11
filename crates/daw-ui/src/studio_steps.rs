@@ -245,11 +245,11 @@ impl Studio {
         let steps = self.clip_shows_steps(&clip);
         let size = Vec2::new(64.0, 22.0);
         if eg_key(ui, "editor-view-piano", size, "PIANO", !steps, EgKeyStyle::Toggle)
-            .help("PIANO ROLL", "Show this drum clip as a piano roll with pad names.").clicked() {
+            .help("PIANO ROLL", "show this drum clip as a piano roll with pad names.").clicked() {
             self.set_clip_step_view(clip.id, false);
         }
         if eg_key(ui, "editor-view-steps", size, "STEPS", steps, EgKeyStyle::Toggle)
-            .help("STEP SEQUENCER", "Show this drum clip as a step grid: one row per pad, one column per grid step.").clicked() {
+            .help("STEP SEQUENCER", "show this drum clip as a step grid: one row per pad, one column per grid step.").clicked() {
             self.set_clip_step_view(clip.id, true);
         }
     }
@@ -329,17 +329,17 @@ impl Studio {
             ui.label(egui::RichText::new("STEP SEQUENCER").font(eg_display(13.0)).color(EG_BONE));
             let count = notes.iter().filter(|n| visible_note_span(n, clip_ticks).is_some()).count();
             ui.label(egui::RichText::new(format!("{count:02} NOTES")).font(eg_mono(9.5)).color(EG_ASH))
-                .help("NOTES", "Number of notes in this clip.");
+                .help("NOTES", "number of notes in this clip.");
             ui.add_space(EG_GRID);
             ui.label(egui::RichText::new("STEP").font(eg_mono(9.0)).color(EG_ASH));
             ui.label(egui::RichText::new(step_grid_label(step_ticks)).font(eg_mono(11.0)).color(EG_EMBER))
-                .help("STEP SIZE", "One column per step of the top bar GRID (1/4 to 1/32). Bar-sized grids use 1/16.");
+                .help("STEP SIZE", "one column per step of the top bar grid (1/4 to 1/32). bar-sized grids use 1/16.");
             ui.add_space(EG_GRID);
             ui.label(egui::RichText::new("VIEW").font(eg_mono(9.0)).color(EG_ASH));
             for bars in 1..=4_u32 {
                 if eg_key(ui, ("step-page", bars), Vec2::new(22.0, 22.0), &bars.to_string(),
                     self.step_ui.page_bars == bars, EgKeyStyle::Toggle)
-                    .help("BARS IN VIEW", format!("Fit {bars} bar{} across the view. Scroll sideways for the rest of the clip.",
+                    .help("BARS IN VIEW", format!("fit {bars} bar{} across the view. scroll sideways for the rest of the clip.",
                         if bars == 1 { "" } else { "s" })).clicked() {
                     self.step_ui.page_bars = bars;
                 }
@@ -372,7 +372,7 @@ impl Studio {
                 let name_rect = Rect::from_min_size(Pos2::new(header.left(), y),
                     Vec2::new(STEP_HEADER_W - 26.0, row_h - 1.0));
                 let response = ui.interact(name_rect, egui::Id::new(("step_pad", track_id, row)), Sense::click_and_drag())
-                    .help("PAD", format!("Pad {} · {name} · note {note}. Click to hear it and to show its velocities.", row + 1));
+                    .help("PAD", format!("pad {} · {name} · note {note}. click to hear it and to show its velocities.", row + 1));
                 let selected = row == selected_row;
                 painter.rect_filled(name_rect, 0.0, if selected { EG_EMBER_LO } else { EG_CARBON });
                 painter.rect_filled(Rect::from_min_size(name_rect.min, Vec2::new(3.0, name_rect.height())),
@@ -389,7 +389,7 @@ impl Studio {
                 let mut key_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
                     Pos2::new(header.right() - 24.0, y + 1.0), Vec2::new(22.0, row_h - 2.0))));
                 if eg_key(&mut key_ui, ("step-mute", row), Vec2::new(22.0, (row_h - 3.0).max(10.0)), "M", *muted, EgKeyStyle::Toggle)
-                    .help("MUTE PAD", "Silence or restore this pad (the same mute as the drum rack's pad menu).").clicked() {
+                    .help("MUTE PAD", "silence or restore this pad (the same mute as the drum rack's pad menu).").clicked() {
                     mute_pad = Some(row);
                 }
             }
@@ -400,7 +400,7 @@ impl Studio {
             let selected_name: String = pads[selected_row].1.to_uppercase().chars().take(14).collect();
             painter.text(vel_rect.left_top() + Vec2::new(8.0, 26.0), egui::Align2::LEFT_CENTER,
                 selected_name, eg_mono(9.0), EG_EMBER);
-            help_at(ui, vel_rect, "VELOCITY", "Velocities of the selected pad's steps. Drag across the bars to set them.");
+            help_at(ui, vel_rect, "VELOCITY", "velocities of the selected pad's steps. drag across the bars to set them.");
 
             // ---- grid + velocity strip
             let scroll = egui::ScrollArea::horizontal()
@@ -418,7 +418,7 @@ impl Studio {
                 };
                 self.step_ui.geometry = geometry;
                 help_at(ui, Rect::from_min_size(rect.min, Vec2::new(width, rows as f32 * row_h)), "STEP GRID",
-                    "Click a step to add or remove a hit. Drag to paint. Shift-click accents (velocity 127). Dim steps are off the grid: click to delete them.");
+                    "click a step to add or remove a hit. drag to paint. shift-click accents (velocity 127). dim steps are off the grid: click to delete them.");
                 let visible = ui.clip_rect();
                 let first = ((visible.left() - rect.left()) / cell_w).floor().max(0.0) as usize;
                 let last = (((visible.right() - rect.left()) / cell_w).ceil() as usize).min(steps);

@@ -143,10 +143,10 @@ fn add_sidechain_routes(
 }
 
 const KEY_HPF_HELP: &str =
-    "Cuts lows from the key so only punches duck. Double-click: off.";
-const LISTEN_HELP: &str = "Hear the filtered key instead, to tune the HPF.";
-const KEY_SOURCE_HELP: &str = "Track that drives this COMP. NONE uses itself.";
-const KEY_GAIN_HELP: &str = "Key level into the detector. Double-click resets.";
+    "cuts lows from the key so only punches duck. double-click: off.";
+const LISTEN_HELP: &str = "hear the filtered key instead, to tune the hpf.";
+const KEY_SOURCE_HELP: &str = "track that drives this COMP. none uses itself.";
+const KEY_GAIN_HELP: &str = "key level into the detector. double-click resets.";
 
 /// One entry of a COMP's KEY selector.
 #[derive(Clone, Debug, PartialEq)]
@@ -224,13 +224,13 @@ impl Studio {
                         .font(eg_mono(9.0))
                         .color(EG_ASH);
                     ui.label(title)
-                        .help("SIDECHAIN KEY", "Which track's signal drives this compressor.");
+                        .help("SIDECHAIN KEY", "which track's signal drives this compressor.");
                     // Key LED: lit when key signal reaches the detector.
                     let lit = enabled && current.is_some() && key_level > 0.003;
                     let (led, led_response) =
                         ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
                     eg_led(ui.painter(), led.center(), lit, EG_EMBER);
-                    led_response.help("KEY LED", "Lights while key signal reaches the compressor.");
+                    led_response.help("KEY LED", "lights while key signal reaches the compressor.");
                 });
                 egui::ComboBox::from_id_salt(("comp-key", track_id, index))
                     .width(132.0)
@@ -241,8 +241,8 @@ impl Studio {
                     )
                     .show_ui(ui, |ui| {
                         if ui
-                            .selectable_label(current.is_none(), "NONE · SELF")
-                            .help("KEY", "Detect from this track's own signal.")
+                            .selectable_label(current.is_none(), eg_legend("NONE · SELF"))
+                            .help("KEY", "detect from this track's own signal.")
                             .clicked()
                         {
                             *sidechain = None;
@@ -257,9 +257,9 @@ impl Studio {
                                         choice.name.as_str(),
                                     ),
                                 )
-                                .help("KEY SOURCE", "Duck this track whenever that track plays.")
+                                .help("KEY SOURCE", "duck this track whenever that track plays.")
                                 .on_disabled_hover_text(
-                                    "Not available: this key would feed back into itself.",
+                                    "not available: this key would feed back into itself.",
                                 );
                             if response.clicked() {
                                 match sidechain.as_mut() {
@@ -360,7 +360,7 @@ impl Studio {
                     .font(eg_mono(9.0))
                     .color(EG_ASH),
             )
-            .help("SIDECHAIN KEY", "Feeds the plug-in's second audio input.");
+            .help("SIDECHAIN KEY", "feeds the plug-in's second audio input.");
             egui::ComboBox::from_id_salt(("plugin-key", track_id, index))
                 .width(132.0)
                 .selected_text(
@@ -370,8 +370,8 @@ impl Studio {
                 )
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(current.is_none(), "NONE · SELF")
-                        .help("KEY", "No key: the second input receives silence.")
+                        .selectable_label(current.is_none(), eg_legend("NONE · SELF"))
+                        .help("KEY", "no key: the second input receives silence.")
                         .clicked()
                     {
                         *sidechain = None;
@@ -388,10 +388,10 @@ impl Studio {
                             )
                             .help(
                                 "KEY SOURCE",
-                                "Send this track's post-effects signal to the plug-in's key input.",
+                                "send this track's post-effects signal to the plug-in's key input.",
                             )
                             .on_disabled_hover_text(
-                                "Not available: this key would feed back into itself.",
+                                "not available: this key would feed back into itself.",
                             );
                         if response.clicked() {
                             match sidechain.as_mut() {

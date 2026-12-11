@@ -38,14 +38,14 @@ fn plugin_export_span_with(
             }
             let Some((reported_latency, reported_tail)) = reported(track.id, index) else {
                 return Err(format!(
-                    "Offline export did not create plug-in {} on '{}'",
+                    "offline export did not create plug-in {} on '{}'",
                     index + 1,
                     track.name
                 ));
             };
             if reported_tail >= INFINITE_PLUGIN_TAIL {
                 return Err(format!(
-                    "Plug-in {} on '{}' reports an infinite tail; bypass or print it before export",
+                    "plug-in {} on '{}' reports an infinite tail; bypass or print it before export",
                     index + 1,
                     track.name
                 ));
@@ -55,10 +55,10 @@ fn plugin_export_span_with(
                     daw_engine::live_plugin::LIVE_DELAY as u64
                         + u64::from(reported_latency),
                 )
-                .ok_or("Plug-in latency sum overflow")?;
+                .ok_or("plug-in latency sum overflow")?;
             tail = tail
                 .checked_add(u64::from(reported_tail))
-                .ok_or("Plug-in tail sum overflow")?;
+                .ok_or("plug-in tail sum overflow")?;
         }
         chains.insert(track.id, (latency, tail));
     }
@@ -68,8 +68,8 @@ fn plugin_export_span_with(
         let mut path = chains.get(&track.id).copied().unwrap_or_default();
         for group in project.group_ancestors(track) {
             let group_path = chains.get(&group.id).copied().unwrap_or_default();
-            path.0 = path.0.checked_add(group_path.0).ok_or("Plug-in latency path overflow")?;
-            path.1 = path.1.checked_add(group_path.1).ok_or("Plug-in tail path overflow")?;
+            path.0 = path.0.checked_add(group_path.0).ok_or("plug-in latency path overflow")?;
+            path.1 = path.1.checked_add(group_path.1).ok_or("plug-in tail path overflow")?;
         }
         longest.0 = longest.0.max(path.0);
         longest.1 = longest.1.max(path.1);
@@ -152,19 +152,19 @@ fn render_mix_to_wav_compensated(
 ) -> Result<f32, String> {
     if output_frames > MAX_WAV_FRAMES {
         discard_plugin_export(PluginExportGraph { graph, runtimes, latency_frames, tail_frames: 0 });
-        return Err(format!("A WAV file holds at most {} minutes at {sample_rate} Hz", MAX_WAV_FRAMES / u64::from(sample_rate) / 60));
+        return Err(format!("a wav file holds at most {} minutes at {sample_rate} Hz", MAX_WAV_FRAMES / u64::from(sample_rate) / 60));
     }
     let spec = hound::WavSpec {
         channels: 2, sample_rate, bits_per_sample: 32, sample_format: hound::SampleFormat::Float,
     };
     let mut wav = hound::WavWriter::create(path, spec)
-        .map_err(|e| format!("Open mix export: {e}"))?;
+        .map_err(|e| format!("open mix export: {e}"))?;
     let compiled = PluginExportGraph { graph, runtimes, latency_frames, tail_frames: 0 };
     let peak = stream_export(compiled, schedule, 0, output_frames, false, |samples| {
         samples.iter().try_for_each(|&sample| wav.write_sample(sample))
-            .map_err(|e| format!("Write mix: {e}"))
+            .map_err(|e| format!("write mix: {e}"))
     })?;
-    wav.finalize().map_err(|e| format!("Finish mix WAV: {e}"))?;
+    wav.finalize().map_err(|e| format!("finish mix wav: {e}"))?;
     Ok(peak)
 }
 
@@ -178,15 +178,15 @@ fn stream_export(
 ) -> Result<f32, String> {
     let Some(skip_frames) = start_frame.checked_add(compiled.latency_frames) else {
         discard_plugin_export(compiled);
-        return Err("Export offset overflow".into());
+        return Err("export offset overflow".into());
     };
     let Some(render_frames) = skip_frames.checked_add(output_frames) else {
         discard_plugin_export(compiled);
-        return Err("Export render length overflow".into());
+        return Err("export render length overflow".into());
     };
     if output_frames == 0 {
         discard_plugin_export(compiled);
-        return Err("Nothing to export".into());
+        return Err("nothing to export".into());
     }
     compiled.graph.set_sequencer(ArrangementSequencer::new(schedule));
     let metronome_off = [EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }];
@@ -231,7 +231,7 @@ fn stream_export(
     render.map_err(|error| error.to_string())?;
     workers?;
     if written != output_frames {
-        return Err(format!("Export wrote {written} frames instead of {output_frames}"));
+        return Err(format!("export wrote {written} frames instead of {output_frames}"));
     }
     Ok(peak)
 }
@@ -249,7 +249,7 @@ impl Studio {
             .find(|instrument| instrument.native_device().is_none()
                 && !self.soundfonts.contains_key(&instrument.bank))
         {
-            return Err(format!("Arrangement export needs the assigned SoundFont bank: {}", instrument.bank));
+            return Err(format!("arrangement export needs the assigned soundfont bank: {}", instrument.bank));
         }
         // Keep playback's workers and state handles intact. The export graph
         // gets a completely separate set of fresh child processes.

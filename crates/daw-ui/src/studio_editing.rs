@@ -213,7 +213,7 @@ enum GridChoice {
 /// "Grid" submenu shared by every Arrangement right-click menu.
 fn grid_menu(ui: &mut egui::Ui, current: ArrangeGrid, snap: bool, choice: &mut Option<GridChoice>) {
     ui.separator();
-    ui.menu_button(format!("Grid · {}", if snap { current.label() } else { "off" }), |ui| {
+    ui.menu_button(format!("grid · {}", if snap { current.label() } else { "off" }), |ui| {
         for grid in ARRANGE_GRIDS {
             if ui.radio(snap && grid == current, grid.label()).clicked() {
                 *choice = Some(GridChoice::Spacing(grid));
@@ -221,7 +221,7 @@ fn grid_menu(ui: &mut egui::Ui, current: ArrangeGrid, snap: bool, choice: &mut O
             }
         }
         ui.separator();
-        if ui.radio(!snap, "Snap off").help("SNAP OFF", "Turn snapping off. Key Q toggles it.").clicked() {
+        if ui.radio(!snap, "snap off").help("SNAP OFF", "turn snapping off. key q toggles it.").clicked() {
             *choice = Some(GridChoice::SnapOff);
             ui.close();
         }
@@ -401,13 +401,13 @@ impl Studio {
     /// Finish a header drag: move the dragged tracks to `insert_before`.
     fn finish_track_move(&mut self, moving: &[u64], insert_before: usize) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Stop the current take before reordering tracks".into();
+            self.status = "stop the current take before reordering tracks".into();
             return;
         }
         if reorder_tracks(&mut self.project.tracks, moving, insert_before) {
             self.dirty = true;
-            self.status = if moving.len() == 1 { "Moved track".into() }
-                else { format!("Moved {} tracks", moving.len()) };
+            self.status = if moving.len() == 1 { "moved track".into() }
+                else { format!("moved {} tracks", moving.len()) };
             self.restart_for_edit();
         }
     }
@@ -460,12 +460,12 @@ impl Studio {
         };
         let delta = target - anchor;
         if delta == 0 {
-            self.status = "Clip is already at the start of the timeline".into();
+            self.status = "clip is already at the start of the timeline".into();
             return true;
         }
         self.move_arrangement_selection(delta);
         let beats = target as f64 / PPQ as f64;
-        self.status = format!("Moved clip to beat {:.2}", beats + 1.0);
+        self.status = format!("moved clip to beat {:.2}", beats + 1.0);
         true
     }
 
@@ -484,7 +484,7 @@ impl Studio {
             for clip in track.clips.iter().filter(|clip| ids.contains(&clip.id)) {
                 let Some(to) = adjacent_compatible_track(&self.project.tracks, index, direction)
                     else {
-                        self.status = "No track of the same kind in that direction".into();
+                        self.status = "no track of the same kind in that direction".into();
                         return true;
                     };
                 moves.push((clip.id, index, to));
@@ -525,11 +525,11 @@ impl Studio {
                 }
                 self.grid = grid;
                 self.snap = true;
-                self.status = format!("Grid {} • snap on", grid.label());
+                self.status = format!("grid {} • snap on", grid.label());
             }
             GridChoice::SnapOff => {
                 self.snap = false;
-                self.status = "Snap off • clips move freely".into();
+                self.status = "snap off • clips move freely".into();
             }
         }
     }
@@ -780,31 +780,31 @@ impl Studio {
     /// across clips, automation, tempo, markers and the loop/punch brackets.
     fn insert_time_selection(&mut self) -> bool {
         let Some((at, end)) = self.time_selection.filter(|(start, end)| end > start) else {
-            self.error = Some("Shift-drag a range on the ruler to insert silence".into());
+            self.error = Some("shift-drag a range on the ruler to insert silence".into());
             return false;
         };
         let length = end - at;
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.error = Some("Finish recording before editing time".into());
+            self.error = Some("finish recording before editing time".into());
             return false;
         }
         if at < 0 || length <= 0 {
-            self.error = Some("The selected range is invalid".into());
+            self.error = Some("the selected range is invalid".into());
             return false;
         }
         let frozen = self.project.tracks.iter().find(|track| track.frozen.is_some());
         if let Some(track) = frozen {
             self.error = Some(format!(
-                "Unfreeze '{}' before inserting time", track.name));
+                "unfreeze '{}' before inserting time", track.name));
             return false;
         }
         if at.checked_add(length).is_none() {
-            self.error = Some("The selected range is too long".into());
+            self.error = Some("the selected range is too long".into());
             return false;
         }
         let rate = self.sample_rate;
         if self.project.tempo_map.shift_for_insert(at, length).is_err() {
-            self.error = Some("The tempo map could not be shifted".into());
+            self.error = Some("the tempo map could not be shifted".into());
             return false;
         }
         self.project.shift_markers_for_insert(at, length);
@@ -853,7 +853,7 @@ impl Studio {
         }
         self.time_selection = None;
         self.dirty = true;
-        self.status = "Inserted silence; later clips, automation, tempo and markers moved".into();
+        self.status = "inserted silence; later clips, automation, tempo and markers moved".into();
         self.restart_for_edit();
         true
     }
@@ -862,27 +862,27 @@ impl Studio {
     /// cross a boundary are split and joined with their source unchanged.
     fn delete_time_selection(&mut self) -> bool {
         let Some((start, end)) = self.time_selection.filter(|(start, end)| end > start) else {
-            self.error = Some("Shift-drag a range on the ruler to delete time".into());
+            self.error = Some("shift-drag a range on the ruler to delete time".into());
             return false;
         };
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.error = Some("Finish recording before editing time".into());
+            self.error = Some("finish recording before editing time".into());
             return false;
         }
         if start < 0 || end <= start {
-            self.error = Some("The selected range is invalid".into());
+            self.error = Some("the selected range is invalid".into());
             return false;
         }
         let frozen = self.project.tracks.iter().find(|track| track.frozen.is_some());
         if let Some(track) = frozen {
             self.error = Some(format!(
-                "Unfreeze '{}' before deleting time", track.name));
+                "unfreeze '{}' before deleting time", track.name));
             return false;
         }
         let length = end - start;
         let rate = self.sample_rate;
         if self.project.tempo_map.shift_for_delete(start, end).is_err() {
-            self.error = Some("The tempo map could not be shifted".into());
+            self.error = Some("the tempo map could not be shifted".into());
             return false;
         }
         self.project.shift_markers_for_delete(start, end);
@@ -980,7 +980,7 @@ impl Studio {
         }
         self.time_selection = None;
         self.dirty = true;
-        self.status = "Deleted time; later clips, automation, tempo and markers moved".into();
+        self.status = "deleted time; later clips, automation, tempo and markers moved".into();
         self.restart_for_edit();
         true
     }
@@ -1239,7 +1239,7 @@ mod editing_tests {
         studio.apply_grid_choice(GridChoice::SnapOff);
         studio.step_arrange_grid(true);
         assert!(studio.snap);
-        assert_eq!(studio.status, "Grid 2 bars • snap on");
+        assert_eq!(studio.status, "grid 2 bars • snap on");
         // Readout labels and the preference words round-trip.
         let lcd: Vec<&str> = ARRANGE_GRIDS.iter().map(|grid| grid.lcd_label()).collect();
         assert_eq!(lcd, ["4BAR", "2BAR", "1BAR", "1/2", "1/4", "1/8", "1/16", "1/32"]);
@@ -1372,7 +1372,7 @@ mod editing_tests {
             assert!(studio.move_selected_clips_vertically(1));
             assert_eq!(studio.project, before);
             assert_eq!(studio.history.undo_len(), undo);
-            assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
+            assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
         }
     }
 
@@ -1630,6 +1630,6 @@ mod time_edit_tests {
         assert!(!studio.insert_time_selection());
         assert!(!studio.delete_time_selection());
         assert_eq!(studio.project, before);
-        assert!(studio.error.as_deref().unwrap_or("").contains("Unfreeze"));
+        assert!(studio.error.as_deref().unwrap_or("").contains("unfreeze"));
     }
 }

@@ -7,7 +7,7 @@ use std::sync::mpsc as autosave_mpsc;
 use std::time::Instant;
 
 fn atomic_save_project(path:&Path, bytes:&[u8])->Result<(),String> {
-    let Some(dir)=path.parent() else {return Err("Project path has no parent directory".into())};
+    let Some(dir)=path.parent() else {return Err("project path has no parent directory".into())};
     let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_err(|e|e.to_string())?.as_nanos();
     let filename=path.file_name().unwrap_or_default().to_string_lossy();
@@ -15,9 +15,9 @@ fn atomic_save_project(path:&Path, bytes:&[u8])->Result<(),String> {
     let result=(||->Result<(),String>{
         let mut file=std::fs::OpenOptions::new()
             .write(true).create_new(true).open(&tmp)
-            .map_err(|e|format!("Create save tempfile {}: {e}",tmp.display()))?;
-        file.write_all(bytes).map_err(|e|format!("Write save tempfile: {e}"))?;
-        file.sync_all().map_err(|e|format!("Sync save tempfile: {e}"))?;
+            .map_err(|e|format!("create save tempfile {}: {e}",tmp.display()))?;
+        file.write_all(bytes).map_err(|e|format!("write save tempfile: {e}"))?;
+        file.sync_all().map_err(|e|format!("sync save tempfile: {e}"))?;
         drop(file);
         std::fs::rename(&tmp,path).map_err(|e|format!("Commit project save: {e}"))?;
         Ok(())
@@ -751,7 +751,7 @@ impl Studio {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(28)
             .collect::<String>();
-        let name = if name.is_empty() { "Untitled" } else { &name };
+        let name = if name.is_empty() { "untitled" } else { &name };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.project_path
             .as_ref()
@@ -775,7 +775,7 @@ impl Studio {
                     fs::canonicalize(&path).is_ok_and(|destination| destination == original)
                 }))
         {
-            self.error = Some(format!("{reason} Save did not overwrite it."));
+            self.error = Some(format!("{reason} save did not overwrite it."));
             return;
         }
         let snapshot = self.history.snapshot(&mut self.project);
@@ -796,11 +796,11 @@ impl Studio {
         let target = path.clone();
         std::thread::spawn(move || {
             let result = std::path::absolute(&target)
-                .map_err(|error| format!("Resolve save path: {error}"))
+                .map_err(|error| format!("resolve save path: {error}"))
                 .and_then(|path| {
                     let directory = path.parent().expect("save path has a file name");
                     std::fs::create_dir_all(directory)
-                        .map_err(|error| format!("Create project folder: {error}"))?;
+                        .map_err(|error| format!("create project folder: {error}"))?;
                     if path.file_stem() == directory.file_name() {
                         // Project-folder layout: keep a place for local backups.
                         let _ = std::fs::create_dir_all(directory.join("backups"));
@@ -883,7 +883,7 @@ impl Studio {
                     portable_snapshot.relativize_frozen_renders(directory);
                     let bytes = portable_snapshot
                         .to_json(true)
-                        .map_err(|error| format!("Serialize project: {error}"))?;
+                        .map_err(|error| format!("serialize project: {error}"))?;
                     // The manifest is a safe superset of the old one; the
                     // atomically replaced project remains the commit point.
                     if manifest_ok {
@@ -903,7 +903,7 @@ impl Studio {
                 });
             let _ = tx.send(result);
         });
-        self.status = format!("Saving {}…", path.display());
+        self.status = format!("saving {}…", path.display());
         self.save_job = Some(SaveJob { path, revision: self.history.revision(),
             started: Instant::now(), rx });
     }
@@ -915,7 +915,7 @@ impl Studio {
                 self.project_path = Some(job.path.clone());
                 self.status = if result.collected {
                     format!(
-                        "Saved {} · collected {} asset(s), {} KB; copied {} file(s), {} KB ({} ms)",
+                        "saved {} · collected {} asset(s), {} kb; copied {} file(s), {} kb ({} ms)",
                         job.path.display(),
                         result.assets_count,
                         result.assets_bytes.div_ceil(1024),
@@ -924,18 +924,18 @@ impl Studio {
                         job.started.elapsed().as_millis()
                     )
                 } else {
-                    format!("Saved {} ({} KB, {} ms)", job.path.display(),
+                    format!("saved {} ({} kb, {} ms)", job.path.display(),
                         result.project_bytes.div_ceil(1024), job.started.elapsed().as_millis())
                 };
                 let mut save_warnings = Vec::new();
                 if let Some(warning) = &result.manifest_warning {
                     save_warnings.push(format!(
-                        "Project saved, but its media manifest was left untouched: {warning}"
+                        "project saved, but its media manifest was left untouched: {warning}"
                     ));
                 }
                 if !result.skipped_media.is_empty() {
                     save_warnings.push(format!(
-                        "Project saved; {} media file(s) could not be read and kept their last identity: {}",
+                        "project saved; {} media file(s) could not be read and kept their last identity: {}",
                         result.skipped_media.len(),
                         result.skipped_media.join("; ")
                     ));
@@ -950,7 +950,7 @@ impl Studio {
                 self.write_own_lock();
             }
             Err(error) => {
-                self.status = "Operation failed".into();
+                self.status = "operation failed".into();
                 self.error = Some(error);
             }
         }
@@ -966,7 +966,7 @@ impl Studio {
             Err(autosave_mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(30)),
             Err(autosave_mpsc::TryRecvError::Disconnected) => {
                 self.save_job = None;
-                self.error = Some("Save stopped unexpectedly; the previous file is unchanged".into());
+                self.error = Some("save stopped unexpectedly; the previous file is unchanged".into());
             }
         }
     }
@@ -975,7 +975,7 @@ impl Studio {
     fn wait_for_save(&mut self) {
         let Some(job) = self.save_job.take() else { return };
         let result = job.rx.recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|_| Err("Save did not finish".into()));
+            .unwrap_or_else(|_| Err("save did not finish".into()));
         self.finish_save(job, result);
     }
 
@@ -999,7 +999,7 @@ impl Studio {
                         self.autosaved_revision = revision;
                         self.write_own_lock();
                     }
-                    Err(err) => self.error = Some(format!("Autosave warning: {err}")),
+                    Err(err) => self.error = Some(format!("autosave warning: {err}")),
                 }
             }
         }
@@ -1037,7 +1037,7 @@ impl Studio {
     fn recover_autosave(&mut self){
         let list=list_autosaves(&self.autosave_dir());
         if list.is_empty(){
-            self.error=Some("No autosave found for the current project".into());return;
+            self.error=Some("no autosave found for the current project".into());return;
         }
         self.recover_list=Some(list);
     }
@@ -1048,7 +1048,7 @@ impl Studio {
             self.project_path=None; // Save As, don't overwrite recovery file accidentally.
             self.dirty=true;
             self.write_own_lock();
-            self.status=format!("Recovered {}; use Save As to keep it",path.display());
+            self.status=format!("recovered {}; use save as to keep it",path.display());
         }
     }
 
@@ -1058,9 +1058,9 @@ impl Studio {
         let mut chosen = None;
         let now = unix_now();
         let saved_at = self.project_saved_at();
-        egui::Window::new("RECOVER AUTOSAVE").open(&mut open).collapsible(false)
+        eg_window("recover autosave").open(&mut open).collapsible(false)
             .resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-                ui.label(egui::RichText::new("Newest first. Only files that load as a project can be opened; a damaged file stays on disk untouched.")
+                ui.label(egui::RichText::new("newest first. only files that load as a project can be opened; a damaged file stays on disk untouched.")
                     .font(eg_mono(10.0)).color(EG_ASH));
                 ui.add_space(6.0);
                 for (index, entry) in list.iter().enumerate() {
@@ -1178,7 +1178,7 @@ impl Studio {
         let mut open = true;
         let now = unix_now();
         let mut action = None;
-        egui::Window::new("RECOVER SESSION")
+        eg_window("recover session")
             .open(&mut open)
             .collapsible(false)
             .default_width(460.0)
@@ -1186,7 +1186,7 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Rusty found work that did not close cleanly. Recovering opens the newest autosave as an unsaved project, so Save As keeps it.",
+                        "rusty found work that did not close cleanly. recovering opens the newest autosave as an unsaved project, so save as keeps it.",
                     )
                     .font(eg_mono(10.0))
                     .color(EG_ASH),
@@ -1233,21 +1233,21 @@ impl Studio {
                         };
                         ui.horizontal(|ui| {
                             if session.can_recover()
-                                && ui.button("Recover autosave").clicked()
+                                && ui.button("recover autosave").clicked()
                             {
                                 action = Some((index, "recover"));
                             }
                             if session.can_save_as()
-                                && ui.button("Recover and Save As…").clicked()
+                                && ui.button("recover and save as…").clicked()
                             {
                                 action = Some((index, "save_as"));
                             }
                             if session.can_open_saved()
-                                && ui.button("Open saved file read-only").clicked()
+                                && ui.button("open saved file read-only").clicked()
                             {
                                 action = Some((index, "read_only"));
                             }
-                            if ui.button("Dismiss").clicked() {
+                            if ui.button("dismiss").clicked() {
                                 action = Some((index, "dismiss"));
                             }
                         });
@@ -1280,9 +1280,9 @@ impl Studio {
         let Some(mut ui_state) = self.template_ui.clone() else { return };
         let mut open = true;
         let mut close = false;
-        egui::Window::new(match ui_state.mode {
-            TemplateMode::Save => "SAVE AS TEMPLATE",
-            TemplateMode::New => "NEW FROM TEMPLATE",
+        eg_window(match ui_state.mode {
+            TemplateMode::Save => "save as template",
+            TemplateMode::New => "new from template",
         })
         .open(&mut open)
         .collapsible(false)
@@ -1293,7 +1293,7 @@ impl Studio {
             match ui_state.mode {
                 TemplateMode::Save => {
                     ui.label(
-                        egui::RichText::new("A template keeps this setup with copies of its media. Saving the same name twice is refused, never overwritten.")
+                        egui::RichText::new("a template keeps this setup with copies of its media. saving the same name twice is refused, never overwritten.")
                             .font(eg_mono(10.0))
                             .color(EG_ASH),
                     );
@@ -1303,9 +1303,9 @@ impl Studio {
                         ui.add(
                             egui::TextEdit::singleline(&mut ui_state.name)
                                 .desired_width(260.0)
-                                .hint_text("Template name"),
+                                .hint_text("template name"),
                         );
-                        if ui.add_enabled(!ui_state.name.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                        if ui.add_enabled(!ui_state.name.trim().is_empty(), egui::Button::new("save")).clicked() {
                             close = true;
                         }
                     });
@@ -1313,12 +1313,12 @@ impl Studio {
                 TemplateMode::New => {
                     if ui_state.entries.is_empty() {
                         ui.label(
-                            "No templates yet. Use File → Save as Template to make one from this project.",
+                            "no templates yet. use file > save as template to make one from this project.",
                         );
                     }
                     for (index, entry) in ui_state.entries.iter().enumerate() {
                         let text = if self.settings.default_template == entry.slug {
-                            format!("{}  ·  default", entry.name)
+                            format!("{}  ·  default", entry.name.to_lowercase())
                         } else {
                             entry.name.clone()
                         };
@@ -1395,11 +1395,11 @@ impl Studio {
 
     fn collect_all_and_save(&mut self) {
         if self.recorder.is_some() {
-            self.error = Some("Finish the WAV take before collecting project media.".into());
+            self.error = Some("finish the wav take before collecting project media.".into());
             return;
         }
         if self.save_job.is_some() {
-            self.status = "Still saving…".into();
+            self.status = "still saving…".into();
             return;
         }
         let target = if self.read_only.is_some() || self.project_path.is_none() {
@@ -1424,7 +1424,7 @@ impl Studio {
 
     fn ensure_safe_save_target(&self, path: &Path) -> Result<(), String> {
         if !crate::is_native_project_path(path) {
-            return Err("Save Rusty projects with the .rusty extension.".into());
+            return Err("save rusty projects with the .rusty extension.".into());
         }
         let same_current = self.project_path.as_ref().is_some_and(|current| {
             current == path
@@ -1435,7 +1435,7 @@ impl Studio {
         });
         if path.exists() && !same_current {
             return Err(format!(
-                "Destination already contains a project: {}. Choose a new project folder.",
+                "destination already contains a project: {}. choose a new project folder.",
                 path.display()
             ));
         }
@@ -1445,17 +1445,17 @@ impl Studio {
 
 fn project_folder_target(chosen: &Path) -> Result<PathBuf, String> {
     if !crate::is_native_project_path(chosen) {
-        return Err("Save Rusty projects with the .rusty extension.".into());
+        return Err("save rusty projects with the .rusty extension.".into());
     }
     let parent = chosen
         .parent()
-        .ok_or_else(|| "Project path has no parent directory".to_owned())?;
+        .ok_or_else(|| "project path has no parent directory".to_owned())?;
     let filename = chosen
         .file_name()
-        .ok_or_else(|| "Project path has no file name".to_owned())?;
+        .ok_or_else(|| "project path has no file name".to_owned())?;
     let stem = chosen
         .file_stem()
-        .ok_or_else(|| "Project path has no project name".to_owned())?;
+        .ok_or_else(|| "project path has no project name".to_owned())?;
     let already_in_project_folder = parent.file_name() == Some(stem);
     let directory = if already_in_project_folder {
         parent.to_path_buf()
@@ -1469,10 +1469,10 @@ fn ask_copy_media_into_project() -> bool {
     std::process::Command::new("zenity")
         .args([
             "--question",
-            "--title=Save Rusty project",
-            "--text=Copy referenced media into this project's media folder?",
-            "--ok-label=Copy media",
-            "--cancel-label=Keep external links",
+            "--title=save rusty project",
+            "--text=copy referenced media into this project's media folder?",
+            "--ok-label=copy media",
+            "--cancel-label=keep external links",
         ])
         .status()
         .is_ok_and(|status| status.success())

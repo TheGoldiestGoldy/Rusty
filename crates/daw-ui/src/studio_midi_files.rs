@@ -24,11 +24,11 @@ impl Studio {
     fn pick_midi_path(save: bool, default_name: &str) -> Option<PathBuf> {
         let filename = format!("--filename={default_name}");
         let mut args = vec!["--file-selection", "--title",
-            if save { "Export MIDI file" } else { "Import a MIDI file" }];
+            if save { "export midi file" } else { "import a midi file" }];
         if save {
             args.extend(["--save", "--confirm-overwrite", filename.as_str()]);
         }
-        args.push("--file-filter=MIDI files | *.mid *.midi *.MID");
+        args.push("--file-filter=midi files | *.mid *.midi *.mid");
         let output = Command::new("zenity").args(&args).output().ok()?;
         let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
         (output.status.success() && !name.is_empty()).then(|| PathBuf::from(name))
@@ -47,7 +47,7 @@ impl Studio {
     /// first empty slot, never replacing an existing clip.
     fn import_midi_file_to_scene(&mut self, path: &Path, target: Option<u64>, preferred_scene: Option<u64>) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before importing MIDI".into();
+            self.status = "finish the take before importing midi".into();
             return;
         }
         if !self.arrangement_tracks_editable(target) {
@@ -57,7 +57,7 @@ impl Studio {
             .and_then(|bytes| daw_core::import_midi(&bytes)) {
             Ok(imported) => imported,
             Err(err) => {
-                self.error = Some(format!("MIDI import failed: {err}"));
+                self.error = Some(format!("midi import failed: {err}"));
                 return;
             }
         };
@@ -70,7 +70,7 @@ impl Studio {
                 && self.project.tracks.iter().find(|track| track.id == id)
                     .is_some_and(|track| !track.session_slots.contains_key(&scene)));
             if !valid {
-                self.error = Some("Choose an empty Session slot before importing MIDI".into());
+                self.error = Some("choose an empty session slot before importing midi".into());
                 return;
             }
             scene
@@ -81,7 +81,7 @@ impl Studio {
         let room = self.visible_clip_limit().saturating_sub(self.visible_clip_count())
             .min(MAX_TRACKS.saturating_sub(self.project.tracks.len()) + usize::from(target.is_some()));
         if room == 0 {
-            self.error = Some(format!("Limit: at most {} clips and {MAX_TRACKS} tracks", self.visible_clip_limit()));
+            self.error = Some(format!("limit: at most {} clips and {MAX_TRACKS} tracks", self.visible_clip_limit()));
             return;
         }
         let bar = self.bar_ticks().max(1);
@@ -149,11 +149,11 @@ impl Studio {
         self.soundfont_rebuild_pending = true;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.status = if skipped > 0 {
-            format!("Imported {name}; {skipped} tracks skipped (clip limit)")
+            format!("imported {name}; {skipped} tracks skipped (clip limit)")
         } else if target.is_some() {
-            format!("Imported {name} onto the track")
+            format!("imported {name} onto the track")
         } else {
-            format!("Imported {name} at {:.1} BPM", imported.bpm)
+            format!("imported {name} at {:.1} bpm", imported.bpm)
         };
         self.restart_for_edit();
     }
@@ -205,16 +205,16 @@ impl Studio {
                 }
             }).filter(|t| !t.clips.is_empty()).collect();
             if export.is_empty() {
-                return Err("There are no MIDI clips in the Arrangement to export".into());
+                return Err("there are no midi clips in the arrangement to export".into());
             }
             let name = format!("{}.mid", self.project.name);
             Ok((daw_core::export_midi(bpm, signature, &export)?, name))
         } else {
             let Some((track, clip)) = self.selected_clip_pair() else {
-                return Err("Select a MIDI clip to export".into());
+                return Err("select a midi clip to export".into());
             };
             let ClipKind::Midi(midi) = &clip.kind else {
-                return Err("Select a MIDI clip to export".into());
+                return Err("select a midi clip to export".into());
             };
             let channel = self.export_channels(&[track])[0];
             let export = [daw_core::ExportMidiTrack {
@@ -234,8 +234,8 @@ impl Studio {
         let Some(mut path) = Self::pick_midi_path(true, &safe) else { return };
         if !is_midi_path(&path) { path.set_extension("mid"); }
         match fs::write(&path, bytes) {
-            Ok(()) => self.status = format!("MIDI exported: {}", path.display()),
-            Err(err) => self.error = Some(format!("MIDI export failed: {err}")),
+            Ok(()) => self.status = format!("midi exported: {}", path.display()),
+            Err(err) => self.error = Some(format!("midi export failed: {err}")),
         }
     }
 }
@@ -259,7 +259,7 @@ mod midi_file_ui_tests {
         let before = studio.project.clone();
         studio.import_midi_file_to_scene(&path, Some(track), Some(occupied));
         assert_eq!(studio.project, before);
-        assert!(studio.error.as_deref().unwrap().contains("empty Session slot"));
+        assert!(studio.error.as_deref().unwrap().contains("empty session slot"));
         studio.error = None;
         studio.import_midi_file_to_scene(&path, Some(track), Some(empty));
         let track = studio.project.tracks.iter().find(|t| t.id == track).unwrap();

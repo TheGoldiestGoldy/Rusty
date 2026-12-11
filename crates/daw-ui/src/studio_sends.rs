@@ -230,15 +230,15 @@ impl Studio {
     /// VOCAL REVERB fully wet, selected so its chain shows at once.
     fn add_return_track(&mut self) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before adding a return".into();
+            self.status = "finish the take before adding a return".into();
             return;
         }
         if self.project.tracks.len() >= MAX_TRACKS {
-            self.error = Some(format!("Maximum {MAX_TRACKS} tracks and groups"));
+            self.error = Some(format!("maximum {MAX_TRACKS} tracks and groups"));
             return;
         }
         let Some(name) = self.project.next_return_name() else {
-            self.status = format!("A project has at most {} returns", daw_core::MAX_RETURNS);
+            self.status = format!("a project has at most {} returns", daw_core::MAX_RETURNS);
             return;
         };
         let id = self.next_id;
@@ -253,7 +253,7 @@ impl Studio {
         self.selected_tracks = vec![id];
         self.master_focus = None;
         self.dirty = true;
-        self.status = format!("Added {name}. Turn a channel's send knob to feed it.");
+        self.status = format!("added {name}. turn a channel's send knob to feed it.");
         self.restart_for_edit();
     }
 
@@ -262,7 +262,7 @@ impl Studio {
         self.automation_selected.clear();
         self.master_focus = Some(self.selected_track);
         self.detail = Detail::Channel;
-        self.status = "Master: channel".into();
+        self.status = "master: channel".into();
     }
 
     fn master_selected(&self) -> bool {
@@ -302,7 +302,7 @@ impl Studio {
     /// A Library item dropped on the MASTER strip or the master's CHANNEL tab.
     fn apply_master_drop(&mut self, item: LibraryItem) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before changing devices".into();
+            self.status = "finish the take before changing devices".into();
             return;
         }
         match item {
@@ -312,9 +312,9 @@ impl Studio {
             }
             LibraryItem::Plugin(_) => {
                 self.status =
-                    "The master takes built-in effects. Put plug-ins on a return or group.".into();
+                    "the master takes built-in effects. put plug-ins on a return or group.".into();
             }
-            _ => self.status = "Drop effects onto the master".into(),
+            _ => self.status = "drop effects onto the master".into(),
         }
     }
 
@@ -342,7 +342,7 @@ impl Studio {
                     0.0..=1.5,
                     1.0,
                     |v| format!("{:.0}%", v * 100.0),
-                    "Master fader. 100% is unity gain. Double-click resets.",
+                    "master fader. 100% is unity gain. double-click resets.",
                 ) {
                     self.project.master.volume = volume;
                     self.dirty = true;
@@ -357,7 +357,7 @@ impl Studio {
         });
         if self.project.master.effects.is_empty() {
             ui.add_space(6.0);
-            ui.weak("Drop an effect from the Library, for example LIMITER");
+            ui.weak("drop an effect from the library, for example LIMITER");
         } else {
             ui.label(egui::RichText::new("↓").font(eg_mono(12.0)).color(EG_ASH));
             self.draw_effect_chain(ui);
@@ -417,18 +417,18 @@ fn mixer_send_knobs(
                         let readout = if level > 0.0 {
                             format!("{:.1} dB", send_db(level))
                         } else {
-                            "-INF (off)".to_string()
+                            "-inf (off)".to_string()
                         };
                         let response = response.help(
                             &format!("SEND {letter}"),
                             format!(
-                                "{readout}, {}. Feeds return {letter}. Drag to set, double-click turns it off, right-click for pre-fader.",
+                                "{readout}, {}. feeds return {letter}. drag to set, double-click turns it off, right-click for pre-fader.",
                                 if pre { "pre-fader" } else { "post-fader" }
                             ),
                         );
                         response.context_menu(|ui| {
-                            if ui.button("Show send automation")
-                                .help("SEND AUTOMATION", "Add this send's level lane in the Arrangement.")
+                            if ui.button("show send automation")
+                                .help("SEND AUTOMATION", "add this send's level lane in the arrangement.")
                                 .clicked()
                             {
                                 edit = Some(SendEdit::ShowAutomation(*return_id));
@@ -436,10 +436,10 @@ fn mixer_send_knobs(
                             }
                             let mut checked = pre;
                             if ui
-                                .checkbox(&mut checked, "Pre-fader")
+                                .checkbox(&mut checked, "pre-fader")
                                 .help(
                                     "PRE-FADER",
-                                    "Send the signal before this channel's fader, so the fader does not change the send. Mute and solo still apply.",
+                                    "send the signal before this channel's fader, so the fader does not change the send. mute and solo still apply.",
                                 )
                                 .clicked()
                             {

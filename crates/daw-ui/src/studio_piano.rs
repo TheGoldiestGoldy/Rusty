@@ -342,33 +342,33 @@ impl Studio {
     }
 
     fn piano_view_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("VIEW", |ui| {
-            ui.checkbox(&mut self.piano_note_names, "Note names").help(
+        ui.menu_button(eg_legend("VIEW"), |ui| {
+            ui.checkbox(&mut self.piano_note_names, "note names").help(
                 "NOTE NAMES",
-                "Show pitch names on note bodies where there is room.",
+                "show pitch names on note bodies where there is room.",
             );
-            ui.checkbox(&mut self.piano_velocity_colors, "Color by velocity")
+            ui.checkbox(&mut self.piano_velocity_colors, "color by velocity")
                 .help(
                     "VELOCITY COLOR",
-                    "Use brighter, warmer note colors for higher velocities.",
+                    "use brighter, warmer note colors for higher velocities.",
                 );
             ui.separator();
-            ui.checkbox(&mut self.piano_show_ghosts, "Ghost notes")
+            ui.checkbox(&mut self.piano_show_ghosts, "ghost notes")
                 .help(
                     "GHOST NOTES",
-                    "Show other MIDI clips in gray. Ghost notes cannot be selected or edited.",
+                    "show other midi clips in gray. ghost notes cannot be selected or edited.",
                 );
             if ui
-                .selectable_label(self.piano_ghost_tracks.is_none(), "Follow active track")
+                .selectable_label(self.piano_ghost_tracks.is_none(), "follow active track")
                 .help(
                     "ACTIVE TRACK",
-                    "Show other clips on the active clip's track.",
+                    "show other clips on the active clip's track.",
                 )
                 .clicked()
             {
                 self.piano_ghost_tracks = None;
             }
-            ui.menu_button("Choose tracks", |ui| {
+            ui.menu_button("choose tracks", |ui| {
                 let active = self.selected_clip.and_then(|clip| self.clip_track_id(clip));
                 let tracks: BTreeSet<_> = self
                     .piano_ghost_tracks
@@ -385,7 +385,7 @@ impl Studio {
                         .checkbox(&mut on, &track.name)
                         .help(
                             "GHOST TRACK",
-                            "Show this track's other MIDI clips in the background.",
+                            "show this track's other midi clips in the background.",
                         )
                         .changed()
                     {
@@ -404,13 +404,13 @@ impl Studio {
             .response
             .help(
                 "GHOST TRACKS",
-                "Choose which MIDI tracks provide ghost notes.",
+                "choose which midi tracks provide ghost notes.",
             );
         })
         .response
         .help(
             "PIANO VIEW",
-            "Choose note labels, velocity colors and visible ghost tracks.",
+            "choose note labels, velocity colors and visible ghost tracks.",
         );
     }
 
@@ -518,11 +518,11 @@ impl Studio {
             ui.label(egui::RichText::new("PIANO ROLL").font(eg_display(13.0)).color(EG_BONE));
             ui.label(egui::RichText::new(format!("{:02} NOTES", roll.notes.len()))
                 .font(eg_mono(9.5)).color(EG_ASH))
-                .help("NOTES", "Number of editable notes in the open clips.");
+                .help("NOTES", "number of editable notes in the open clips.");
             let chord = self.piano_chord(&roll, playhead, &groove);
             ui.label(egui::RichText::new(format!("CHORD {}", chord.as_deref().unwrap_or("—")))
                 .font(eg_mono(9.5)).color(if chord.is_some() { EG_EMBER } else { EG_ASH }))
-                .help("CHORD", "Names the note selection, or the notes sounding under the playhead.");
+                .help("CHORD", "names the note selection, or the notes sounding under the playhead.");
             if roll.clips.len() > 1 && let Some(active) = roll.clips.last() {
                 egui::ComboBox::from_id_salt("piano_active_clip")
                     .selected_text(egui::RichText::new(&active.label).color(active.color))
@@ -530,12 +530,12 @@ impl Studio {
                         for range in &roll.clips {
                             if ui.selectable_label(range.id == clip.id,
                                 egui::RichText::new(&range.label).color(range.color))
-                                .help("ACTIVE CLIP", "Target new notes, the scale, groove and controller lanes to this clip.")
+                                .help("ACTIVE CLIP", "target new notes, the scale, groove and controller lanes to this clip.")
                                 .clicked() {
                                 focus_clip = Some(range.id);
                             }
                         }
-                    }).response.help("ACTIVE CLIP", "Change the destination for new notes and clip-specific controls.");
+                    }).response.help("ACTIVE CLIP", "change the destination for new notes and clip-specific controls.");
             }
             ui.add_space(EG_GRID);
             ui.label(egui::RichText::new("SCALE").font(eg_mono(9.0)).color(EG_ASH));
@@ -547,7 +547,7 @@ impl Studio {
                             changed_scale = true;
                         }
                     }
-                }).response.help("ROOT", "Root note of the clip's scale.");
+                }).response.help("ROOT", "root note of the clip's scale.");
             egui::ComboBox::from_id_salt("piano_mode")
                 .selected_text(egui::RichText::new(format!("{mode:?}").to_uppercase()).font(eg_mono(11.0)))
                 .width(116.0).show_ui(ui, |ui| {
@@ -555,19 +555,19 @@ impl Studio {
                         if ui.selectable_value(&mut mode, value, format!("{value:?}"))
                             .changed() { changed_scale = true; }
                     }
-                }).response.help("SCALE", "Scale used for tinting, folding and the in-key guard.");
+                }).response.help("SCALE", "scale used for tinting, folding and the in-key guard.");
             ui.add_space(EG_GRID);
             let key = Vec2::new(78.0, 24.0);
             if eg_key(ui, "piano-highlight", key, "HIGHLIGHT", self.scale_highlight, EgKeyStyle::Toggle)
-                .help("SCALE TINT", "Tint the rows in the scale. The root row is ember.").clicked() {
+                .help("SCALE TINT", "tint the rows in the scale. the root row is ember.").clicked() {
                 self.scale_highlight = !self.scale_highlight;
             }
             if eg_key(ui, "piano-fold", Vec2::new(54.0, 24.0), "FOLD", self.fold, EgKeyStyle::Toggle)
-                .help("FOLD", "Show only the pitches in the scale.").clicked() {
+                .help("FOLD", "show only the pitches in the scale.").clicked() {
                 self.fold = !self.fold;
             }
             if eg_key(ui, "piano-in-key", Vec2::new(64.0, 24.0), "IN KEY", self.scale_lock, EgKeyStyle::Toggle)
-                .help("IN KEY", "Only allow new notes in the scale.").clicked() {
+                .help("IN KEY", "only allow new notes in the scale.").clicked() {
                 self.scale_lock = !self.scale_lock;
             }
             ui.add_space(EG_GRID);
@@ -578,7 +578,7 @@ impl Studio {
                      for grid in PIANO_GRIDS {
                         ui.selectable_value(&mut self.piano_grid, grid, grid.label());
                     }
-                }).response.help("GRID", "Draw on this grid or use it as the move increment.");
+                }).response.help("GRID", "draw on this grid or use it as the move increment.");
             ui.label(egui::RichText::new("LENGTH").font(eg_mono(9.0)).color(EG_ASH));
             egui::ComboBox::from_id_salt("piano_length")
                 .selected_text(egui::RichText::new(self.piano_note_length.label()).font(eg_mono(11.0)))
@@ -587,13 +587,13 @@ impl Studio {
                      for grid in PIANO_GRIDS {
                         ui.selectable_value(&mut self.piano_note_length, grid, grid.label());
                     }
-                }).response.help("NOTE LENGTH", "Length of new notes you draw.");
+                }).response.help("NOTE LENGTH", "length of new notes you draw.");
             ui.add_space(EG_GRID);
             action = self.piano_tools_menu(ui, clip.id);
             self.piano_view_menu(ui);
             if let Some(stamp) = self.piano_stamp
                 && ui.button(format!("STAMP · {} ×", stamp.kind.label()))
-                    .help("CHORD STAMP", "Click the grid to stamp this chord. Click here or press Esc to exit.").clicked() {
+                    .help("CHORD STAMP", "click the grid to stamp this chord. click here or press esc to exit.").clicked() {
                 self.piano_stamp = None;
             }
             ui.add_space(EG_GRID);
@@ -638,7 +638,7 @@ impl Studio {
                     false,
                     EgKeyStyle::Toggle,
                 )
-                .help("DUPLICATE NOTES", "Copy the selection after itself (D).")
+                .help("DUPLICATE NOTES", "copy the selection after itself (d).")
                 .clicked()
                 {
                     action = Some(PianoEdit::Duplicate);
@@ -651,7 +651,7 @@ impl Studio {
                     false,
                     EgKeyStyle::Toggle,
                 )
-                .help("DELETE NOTES", "Delete the selected notes.")
+                .help("DELETE NOTES", "delete the selected notes.")
                 .clicked()
                 {
                     action = Some(PianoEdit::Delete(self.piano_selection.clone()));
@@ -666,7 +666,7 @@ impl Studio {
                     )
                     .help(
                         "VELOCITY",
-                        "How hard the selected note is played, 1 to 127.",
+                        "how hard the selected note is played, 1 to 127.",
                     )
                     .changed()
                 {
@@ -688,7 +688,7 @@ impl Studio {
         if hidden > 0 {
             ui.label(
                 egui::RichText::new(format!(
-                    "{hidden} notes outside the current fold or MIDI range are hidden, not deleted."
+                    "{hidden} notes outside the current fold or midi range are hidden, not deleted."
                 ))
                 .font(eg_mono(9.5))
                 .color(EG_AMBER),
@@ -757,9 +757,9 @@ impl Studio {
                 painter.rect_filled(rect, 0.0, EG_VOID);
                 let visible = ui.clip_rect();
                 help_at(ui, Rect::from_min_max(rect.min + Vec2::new(PIANO_KEY_W, 0.0), rect.max), "NOTE GRID",
-                    "Click to draw a note. Right-click a note to delete it. Ctrl+scroll zooms.");
+                    "click to draw a note. right-click a note to delete it. ctrl+scroll zooms.");
                 help_at(ui, Rect::from_min_size(Pos2::new(visible.left(), rect.top()), Vec2::new(PIANO_KEY_W, rect.height())),
-                    "KEYS", "The pitch of each row. The root row is marked in ember.");
+                    "KEYS", "the pitch of each row. the root row is marked in ember.");
                 if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Detail, visible)
                     .or(key_zoom) {
                     let new_zoom = zoom_by(px_beat, request.factor, PIANO_ZOOM);
@@ -979,7 +979,7 @@ impl Studio {
                              }
                              if hovered || response.dragged() {
                                  response.help("NOTE", format!(
-                                     "{} · {} · velocity {}. Drag to move, drag the right edge to resize.",
+                                     "{} · {} · velocity {}. drag to move, drag the right edge to resize.",
                                      range.label, piano_note_name(note.pitch), note.velocity));
                              }
                          }
@@ -1053,7 +1053,7 @@ impl Studio {
                     Vec2::new(width, PIANO_RULER_H),
                 );
                 painter.rect_filled(pinned, 0.0, EG_CARBON);
-                 help_at(ui, pinned, "CLIP RULER", "Bars from the start of the earliest open clip.");
+                 help_at(ui, pinned, "CLIP RULER", "bars from the start of the earliest open clip.");
                 painter.line_segment([
                     Pos2::new(pinned.left(), pinned.bottom() - 0.5),
                     Pos2::new(pinned.right(), pinned.bottom() - 0.5),

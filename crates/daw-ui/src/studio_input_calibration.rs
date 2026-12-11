@@ -254,13 +254,13 @@ fn measure_probe_delay(
         let first = expected.saturating_add(min_lag).max(0) as usize;
         let last = expected.saturating_add(max_lag).max(0) as usize;
         let peak = probe_peak(samples, probe, first, last)
-            .ok_or("No clear loopback signal. Check the cable, input selection and level.")?;
+            .ok_or("no clear loopback signal. check the cable, input selection and level.")?;
         *offset = peak as i64 - expected;
     }
     offsets.sort_unstable();
     if offsets[2] - offsets[0] > i64::from(rate * 3 / 1000) || offsets[1] < -i64::from(rate / 1000)
     {
-        return Err("The loopback delays varied. Check the audio route and measure again.".into());
+        return Err("the loopback delays varied. check the audio route and measure again.".into());
     }
     Ok(offsets[1].max(0))
 }
@@ -275,7 +275,7 @@ fn measure_input_latency(
     let mut config = config.clone();
     if config.backend_preference == Backend::Jack {
         config.sample_rate = daw_engine::driver::jack_sample_rate()
-            .ok_or("The JACK server is unavailable. Restart JACK and try again.")?;
+            .ok_or("the jack server is unavailable. restart jack and try again.")?;
     }
     let rate = config.sample_rate;
     let probe = latency_probe(rate);
@@ -303,10 +303,10 @@ fn measure_input_latency(
     graph.route(1, MASTER_ID, 1.0);
     let graph = graph
         .build()
-        .map_err(|error| format!("Build test signal: {error:?}"))?;
+        .map_err(|error| format!("build test signal: {error:?}"))?;
     let mut driver = AudioDriver::start(graph, &config).map_err(|error| error.to_string())?;
     if let Some(previous) = &recovery.0 {
-        let actual = driver.info().jack_route.as_ref().ok_or("Cannot reopen the previous JACK playback route")?;
+        let actual = driver.info().jack_route.as_ref().ok_or("cannot reopen the previous jack playback route")?;
         actual.restore(previous, false)?;
     }
     if !driver
@@ -315,7 +315,7 @@ fn measure_input_latency(
         .eq_ignore_ascii_case(backend_key(config.backend_preference))
     {
         return Err(
-            "The requested output driver is unavailable. Restart audio and try again.".into(),
+            "the requested output driver is unavailable. restart audio and try again.".into(),
         );
     }
     let mut input = CaptureInput::open(
@@ -328,7 +328,7 @@ fn measure_input_latency(
     input.stream.restore_jack_route(recovery.1.as_ref())?;
     loop {
         if cancelled.load(Ordering::Acquire) {
-            return Err("Measurement cancelled".into());
+            return Err("measurement cancelled".into());
         }
         if input.poll_ready()? {
             break;
@@ -338,19 +338,19 @@ fn measure_input_latency(
     let telemetry = Arc::clone(driver.telemetry());
     let baseline_errors = telemetry.health.stream_errors.load(Ordering::Relaxed);
     let initial_key = calibration_key(source, channels, &driver, config.buffer_frames)
-        .ok_or("The audio backend did not identify this route.")?;
+        .ok_or("the audio backend did not identify this route.")?;
     let _ = arm_capture(&input.clock);
     driver
         .controller()
         .immediate(EngineCommand::Play)
-        .map_err(|_| "Cannot start the test signal")?;
+        .map_err(|_| "cannot start the test signal")?;
     let end_frame = u64::from(rate) * 29 / 10;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut samples = Vec::with_capacity(rate as usize * 4);
     let mut anchors = [None; 3];
     loop {
         if cancelled.load(Ordering::Acquire) {
-            return Err("Measurement cancelled".into());
+            return Err("measurement cancelled".into());
         }
         input.poll_ready()?;
         while !input.consumer.is_empty() && samples.len() < samples.capacity() {
@@ -370,7 +370,7 @@ fn measure_input_latency(
         }
         if Instant::now() >= deadline || samples.len() == samples.capacity() {
             return Err(
-                "The test signal did not finish. Check the input and output streams.".into(),
+                "the test signal did not finish. check the input and output streams.".into(),
             );
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -379,22 +379,22 @@ fn measure_input_latency(
         || input.dropped.load(Ordering::Relaxed) != 0
         || input.clock.xruns.load(Ordering::Relaxed) != 0
     {
-        return Err("The audio streams lost samples. Measure again.".into());
+        return Err("the audio streams lost samples. measure again.".into());
     }
     let first = input.clock.first_capture.load(Ordering::Acquire);
     if first == u64::MAX {
-        return Err("No input arrived during the test signal.".into());
+        return Err("no input arrived during the test signal.".into());
     }
     let capture_ns = input.clock.live_origin_ns.saturating_add(first);
     let mut expected = [0; 3];
     for ((frame, anchor), start) in expected.iter_mut().zip(anchors).zip(starts) {
-        let clock = anchor.ok_or("The output clock lost the test signal")?;
+        let clock = anchor.ok_or("the output clock lost the test signal")?;
         *frame = start as i64 - project_frame_at_capture(clock, capture_ns);
     }
     let key = calibration_key(source, channels, &driver, config.buffer_frames)
-        .ok_or("The audio backend did not identify this route.")?;
+        .ok_or("the audio backend did not identify this route.")?;
     if initial_key != key {
-        return Err("The audio route changed during the loopback. Measure it again.".into());
+        return Err("the audio route changed during the loopback. measure it again.".into());
     }
     let predicted_us = telemetry
         .predicted_playback_delay_us
@@ -439,7 +439,7 @@ impl Studio {
         key: String,
         entry: InputCalibration,
     ) -> Result<(), String> {
-        let rate = calibration_rate(&key).ok_or("The calibration route has no sample rate.")?;
+        let rate = calibration_rate(&key).ok_or("the calibration route has no sample rate.")?;
         let entry = entry.for_rate(rate);
         let mut entries = self.settings.input_calibrations.clone();
         if entry.offset().is_none() {
@@ -474,15 +474,15 @@ impl Studio {
                 driver.telemetry().health.last_buffer_frames.load(Ordering::Relaxed),
             )
         }) else {
-            self.error = Some("Start the audio engine before aligning an external return".into());
+            self.error = Some("start the audio engine before aligning an external return".into());
             return;
         };
         let Some(Ok(sources)) = self.input_devices_snapshot() else {
-            self.error = Some("Input devices are still being discovered".into());
+            self.error = Some("input devices are still being discovered".into());
             return;
         };
         let Some(source) = sources.iter().find(|source| source.saved_id() == source_id) else {
-            self.error = Some(format!("External return input not found: {source_id}"));
+            self.error = Some(format!("external return input not found: {source_id}"));
             return;
         };
         let channels = self.project.tracks.iter()
@@ -497,7 +497,7 @@ impl Studio {
             observed_buffer,
             buffer_frames,
         ) else {
-            self.error = Some("Cannot key this external return route".into());
+            self.error = Some("cannot key this external return route".into());
             return;
         };
         let frames = (f64::from(info.sample_rate) * f64::from(offset_ms) / 1000.0).round() as i64;
@@ -510,7 +510,7 @@ impl Studio {
             key,
             entry,
         ) {
-            self.error = Some(format!("Save external return offset: {error}"));
+            self.error = Some(format!("save external return offset: {error}"));
         }
     }
 
@@ -524,7 +524,7 @@ impl Studio {
             return;
         }
         if self.audio_health.lost_device.is_some() || self.audio_health.missing_jack_capture.is_some() {
-            self.settings.calibration_status = Some("Wait for the selected route to return before measuring".into());
+            self.settings.calibration_status = Some("wait for the selected route to return before measuring".into());
             return;
         }
         let recovery = (
@@ -568,7 +568,7 @@ impl Studio {
         let result = match job.result.try_recv() {
             Ok(outcome) => outcome,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err("Measurement ended unexpectedly".into())
+                Err("measurement ended unexpectedly".into())
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(50));
@@ -581,15 +581,15 @@ impl Studio {
         if self.error.as_deref().is_some_and(|message| {
             matches!(
                 message,
-                "Finish the latency measurement before playing"
-                    | "Finish the latency measurement before recording"
+                "finish the latency measurement before playing"
+                    | "finish the latency measurement before recording"
             )
         }) {
             self.error = None;
         }
         ctx.request_repaint();
         self.settings.calibration_status = Some(if stopped {
-            "Measurement cancelled".into()
+            "measurement cancelled".into()
         } else {
             match result.and_then(|(key, measured, reported)| {
                 let manual = self
@@ -606,7 +606,7 @@ impl Studio {
                     },
                 )
             }) {
-                Ok(()) => "Loopback measured".into(),
+                Ok(()) => "loopback measured".into(),
                 Err(error) => error,
             }
         });
@@ -621,11 +621,11 @@ impl Studio {
     fn settings_input_calibration(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "recording latency", None);
         if self.hardware_outputs.master.is_some() {
-            ui.label("Select Out 1–2 on Master to measure or apply an input offset.");
+            ui.label("select out 1–2 on master to measure or apply an input offset.");
             return;
         }
         if self.settings.calibration_job.is_some() {
-            ui.label("Measuring the loopback…");
+            ui.label("measuring the loopback…");
             if eg_key(
                 ui,
                 "cancel_latency_probe",
@@ -636,7 +636,7 @@ impl Studio {
             )
             .help(
                 "CANCEL",
-                "Stop the test signal and reopen the normal audio route.",
+                "stop the test signal and reopen the normal audio route.",
             )
             .clicked()
             {
@@ -654,7 +654,7 @@ impl Studio {
             .iter()
             .any(|track| self.selected_track == Some(track.id) && track.input_tap.is_some())
         {
-            Err("Select a track with a hardware recording input to calibrate it.".into())
+            Err("select a track with a hardware recording input to calibrate it.".into())
         } else {
             self.track_capture_settings(self.selected_track)
                 .map(|(source, channels)| (source.clone(), channels))
@@ -685,7 +685,7 @@ impl Studio {
                 };
                 if let (Some(measured), Some(reported)) = (entry.measured, entry.reported) {
                     ui.label(format!(
-                        "Loopback {} · Backend output estimate {}",
+                        "loopback {} · backend output estimate {}",
                         display(measured),
                         display(reported)
                     ));
@@ -697,7 +697,7 @@ impl Studio {
                 {
                     let confirm = ui.add_enabled_ui(editable, |ui| {
                         eg_key(ui, "confirm_default_calibration", Vec2::new(162.0, 28.0), "USE SAVED OFFSET", false, EgKeyStyle::Toggle)
-                            .help("USE SAVED OFFSET", "Confirm the same physical route is connected behind this ALSA or JACK default.")
+                            .help("USE SAVED OFFSET", "confirm the same physical route is connected behind this alsa or jack default.")
                             .clicked()
                     }).inner;
                     if confirm {
@@ -709,12 +709,12 @@ impl Studio {
                 ui.add_enabled_ui(editable, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let mut manual = entry.manual.is_some();
-                        let toggled = ui.checkbox(&mut manual, "Manual input offset")
-                            .help("MANUAL INPUT OFFSET", "Override the measured offset for this route. Positive values move input earlier.").changed();
+                        let toggled = ui.checkbox(&mut manual, "manual input offset")
+                            .help("MANUAL INPUT OFFSET", "override the measured offset for this route. positive values move input earlier.").changed();
                         let mut value = entry.offset().unwrap_or(0);
                         let limit = input_offset_limit(rate);
                         let edited = ui.add_enabled(manual, egui::DragValue::new(&mut value).range(-limit..=limit).suffix(" frames"))
-                            .help("OFFSET FRAMES", "Signed sample frames at the displayed rate.").changed();
+                            .help("OFFSET FRAMES", "signed sample frames at the displayed rate.").changed();
                         if toggled || edited {
                             entry.manual = manual.then_some(value);
                             if let Err(error) = self.write_input_calibration(key, entry) {
@@ -728,14 +728,14 @@ impl Studio {
             let idle =
                 !self.playing && self.recorder.is_none() && self.midi_take.is_none() && !armed;
             if armed {
-                ui.label("Disarm the audio tracks for the loopback test.");
+                ui.label("disarm the audio tracks for the loopback test.");
             } else {
-                ui.label("Connect a line output to the selected input at a safe level, then measure while stopped.");
+                ui.label("connect a line output to the selected input at a safe level, then measure while stopped.");
             }
             if ui.add_enabled_ui(idle, |ui| {
                 let button = eg_key(ui, "measure_input_latency", Vec2::new(156.0, 28.0), "MEASURE LATENCY", false, EgKeyStyle::Toggle)
-                    .help("MEASURE LATENCY", "Play short test pulses on an isolated audio path and measure their return.");
-                self.settings_anchor(ui, "Measure latency", button.rect);
+                    .help("MEASURE LATENCY", "play short test pulses on an isolated audio path and measure their return.");
+                self.settings_anchor(ui, "measure latency", button.rect);
                 button.clicked()
             }).inner {
                 self.settings.calibration_status = None;

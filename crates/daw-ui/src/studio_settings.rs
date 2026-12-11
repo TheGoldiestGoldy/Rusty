@@ -10,9 +10,9 @@ use studio_settings_search::{Destination, Entry, MANUAL_URL, SEARCH};
 /// Fixed rates offered in Settings > AUDIO (AUTO follows the sound server).
 const SETTINGS_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
 const AUDIO_DRIVER_CHOICES: [(Backend, &str, &str); 3] = [
-    (Backend::Alsa, "ALSA", "Talks to the sound card directly. Lowest delay, but the card must be free."),
-    (Backend::PulseAudio, "PULSEAUDIO", "Plays through the desktop sound server. Works alongside other apps."),
-    (Backend::Jack, "JACK", "Plays through standalone JACK or PipeWire-JACK. The server sets the rate and buffer."),
+    (Backend::Alsa, "ALSA", "talks to the sound card directly. lowest delay, but the card must be free."),
+    (Backend::PulseAudio, "PULSEAUDIO", "plays through the desktop sound server. works alongside other apps."),
+    (Backend::Jack, "JACK", "plays through standalone jack or pipewire-jack. the server sets the rate and buffer."),
 ];
 /// Autosave counts offered in Settings > GENERAL.
 const AUTOSAVE_KEEP_CHOICES: [usize; 4] = [3, 5, 10, 20];
@@ -47,18 +47,18 @@ impl LibrarySide {
 }
 
 const LIBRARY_SIDE_CHOICES: [(LibrarySide, &str, &str); 2] = [
-    (LibrarySide::Left, "LEFT", "Pin the Library to the left edge of the window, beside the track names."),
-    (LibrarySide::Right, "RIGHT", "Pin the Library to the right edge of the window."),
+    (LibrarySide::Left, "LEFT", "pin the library to the left edge of the window, beside the track names."),
+    (LibrarySide::Right, "RIGHT", "pin the library to the right edge of the window."),
 ];
 const HOVER_MODE_CHOICES: [(HoverHelpMode, &str, &str); 3] = [
-    (HoverHelpMode::Readout, "READOUT", "Explain what the pointer is over in the readout at the top."),
-    (HoverHelpMode::Tooltips, "TOOLTIPS", "Classic floating tooltips; the readout is hidden."),
-    (HoverHelpMode::Both, "BOTH", "The readout plus floating tooltips after a short rest."),
+    (HoverHelpMode::Readout, "READOUT", "explain what the pointer is over in the readout at the top."),
+    (HoverHelpMode::Tooltips, "TOOLTIPS", "classic floating tooltips; the readout is hidden."),
+    (HoverHelpMode::Both, "BOTH", "the readout plus floating tooltips after a short rest."),
 ];
 
 const AUTOMATION_RECORD_MODE_CHOICES: [(AutomationRecordMode, &str, &str); 2] = [
-    (AutomationRecordMode::Touch, "TOUCH", "Write while a knob is held; the curve reconnects on release."),
-    (AutomationRecordMode::Latch, "LATCH", "Keep writing the last knob value after release until the transport stops."),
+    (AutomationRecordMode::Touch, "TOUCH", "write while a knob is held; the curve reconnects on release."),
+    (AutomationRecordMode::Latch, "LATCH", "keep writing the last knob value after release until the transport stops."),
 ];
 
 /// The saved Library side. A missing, unreadable or unknown file means LEFT.
@@ -84,11 +84,11 @@ impl SettingsSection {
 
     fn help(self) -> &'static str {
         match self {
-            Self::Audio => "Driver, sample rate, buffer size and the live stream status.",
-            Self::Devices => "Recording input of the audio track and the MIDI keyboard.",
-            Self::Plugins => "Folders Rusty searches for plug-ins, your own folders and what the scan found.",
-            Self::Arrangement => "Where the Library menu sits: left or right of the arrangement.",
-            Self::General => "Hover help and how many autosaves to keep.",
+            Self::Audio => "driver, sample rate, buffer size and the live stream status.",
+            Self::Devices => "recording input of the audio track and the midi keyboard.",
+            Self::Plugins => "folders rusty searches for plug-ins, your own folders and what the scan found.",
+            Self::Arrangement => "where the library menu sits: left or right of the arrangement.",
+            Self::General => "hover help and how many autosaves to keep.",
         }
     }
 }
@@ -301,7 +301,7 @@ impl Studio {
             return;
         }
         if self.recorder.is_some() {
-            self.error = Some("Finish the take before changing the audio driver".into());
+            self.error = Some("finish the take before changing the audio driver".into());
             return;
         }
         self.capture_devices = None;
@@ -313,7 +313,7 @@ impl Studio {
         self.clear_device_recovery();
         self.backend = backend;
         if let Err(error) = self.settings.save("audio-backend", backend_key(backend)) {
-            self.error = Some(format!("Could not save the audio driver: {error}"));
+            self.error = Some(format!("could not save the audio driver: {error}"));
         }
         self.restart_stream();
     }
@@ -328,13 +328,13 @@ impl Studio {
             return;
         }
         if self.recorder.is_some() {
-            self.error = Some("Finish the take before changing the sample rate".into());
+            self.error = Some("finish the take before changing the sample rate".into());
             return;
         }
         self.settings.preferred_sample_rate = rate;
         let text = rate.map_or("auto".to_string(), |rate| rate.to_string());
         if let Err(error) = self.settings.save("sample-rate", &format!("{text}\n")) {
-            self.error = Some(format!("Could not save the sample rate: {error}"));
+            self.error = Some(format!("could not save the sample rate: {error}"));
         }
         self.drop_all_drivers();
         if self.follows_stream_rate() {
@@ -343,8 +343,8 @@ impl Studio {
         }
         self.restart_for_edit();
         self.status = match rate {
-            Some(rate) => format!("Sample rate {rate} Hz"),
-            None => "Sample rate follows the sound server".into(),
+            Some(rate) => format!("sample rate {rate} Hz"),
+            None => "sample rate follows the sound server".into(),
         };
     }
 
@@ -354,7 +354,7 @@ impl Studio {
         }
         self.settings.autosave_keep = keep;
         if let Err(error) = self.settings.save("autosave-keep", &format!("{keep}\n")) {
-            self.error = Some(format!("Could not save the autosave count: {error}"));
+            self.error = Some(format!("could not save the autosave count: {error}"));
         }
     }
 
@@ -380,7 +380,7 @@ impl Studio {
             .map(|folder| format!("{}\n", folder.display()))
             .collect();
         if let Err(error) = self.settings.save("plugin-folders", &text) {
-            self.error = Some(format!("Could not save the plug-in folders: {error}"));
+            self.error = Some(format!("could not save the plug-in folders: {error}"));
         }
     }
 
@@ -447,7 +447,7 @@ impl Studio {
         }
         let mut open = true;
         let raise = self.settings.focus_search;
-        let window = egui::Window::new("SETTINGS")
+        let window = eg_window("settings")
             .id(egui::Id::new("settings_window"))
             .default_size(Vec2::new(720.0, 480.0))
             .resizable(true)
@@ -514,8 +514,8 @@ impl Studio {
             egui::TextEdit::singleline(&mut self.settings.query)
                 .id(id)
                 .desired_width(ui.available_width())
-                .hint_text("Search settings, help, and shortcuts…"),
-        ).help("SETTINGS SEARCH", "Search by keyword. Press Enter to open the first matching setting.");
+                .hint_text("search settings, help, and shortcuts…"),
+        ).help("SETTINGS SEARCH", "search by keyword. press enter to open the first matching setting.");
         if ui.is_visible() && std::mem::take(&mut self.settings.focus_search) {
             field.request_focus();
         }
@@ -533,13 +533,13 @@ impl Studio {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.settings.results.is_empty() {
-                    ui.label("No matches.");
+                    ui.label("no matches.");
                 }
                 for (rank, &index) in self.settings.results.iter().enumerate() {
                     let entry = SEARCH.entries[index];
                     let (section, action) = match entry.destination {
-                        Destination::Setting(section, _) => (section.label(), Some("Jump to setting")),
-                        Destination::Manual => ("MANUAL", Some("Open manual")),
+                        Destination::Setting(section, _) => (section.label(), Some("jump to setting")),
+                        Destination::Manual => ("MANUAL", Some("open manual")),
                         Destination::Explanation => ("HOVER HELP", None),
                         Destination::Shortcut => ("SHORTCUT", None),
                     };
@@ -608,9 +608,9 @@ impl Studio {
                 }
             }
         });
-        self.settings_anchor(ui, "Driver", driver.response.rect);
+        self.settings_anchor(ui, "driver", driver.response.rect);
         if recording {
-            ui.label(egui::RichText::new("Finish the take to change audio settings.").font(eg_mono(9.5)).color(EG_AMBER));
+            ui.label(egui::RichText::new("finish the take to change audio settings.").font(eg_mono(9.5)).color(EG_AMBER));
         }
         if let Some(backend) = backend {
             self.set_backend(backend);
@@ -624,7 +624,7 @@ impl Studio {
         let row = ui.horizontal(|ui| {
             let current = self.settings.preferred_sample_rate;
             if eg_key(ui, "settings-rate-auto", Vec2::new(64.0, 28.0), "AUTO", current.is_none(), EgKeyStyle::Toggle)
-                .help("AUTO RATE", "Follow the sound server's rate, so nothing is resampled.")
+                .help("AUTO RATE", "follow the sound server's rate, so nothing is resampled.")
                 .clicked()
             {
                 rate_choice = Some(None);
@@ -633,9 +633,9 @@ impl Studio {
                 for rate in SETTINGS_SAMPLE_RATES {
                     let label = rate.to_string();
                     let help = if jack {
-                        "JACK sets the rate.".to_string()
+                        "jack sets the rate.".to_string()
                     } else {
-                        format!("Open the audio device at {rate} Hz. If the device or server runs at another rate, the status line says so.")
+                        format!("open the audio device at {rate} Hz. if the device or server runs at another rate, the status line says so.")
                     };
                     if eg_key(ui, ("settings-rate", rate), Vec2::new(64.0, 28.0), &label,
                         current == Some(rate), EgKeyStyle::Toggle)
@@ -648,9 +648,9 @@ impl Studio {
                 }
             });
         });
-        self.settings_anchor(ui, "Sample rate", row.response.rect);
+        self.settings_anchor(ui, "sample rate", row.response.rect);
         if jack {
-            help_at(ui, row.response.rect, "SAMPLE RATE", "JACK sets the rate.");
+            help_at(ui, row.response.rect, "SAMPLE RATE", "jack sets the rate.");
         }
         if let Some(rate) = rate_choice {
             self.set_preferred_sample_rate(rate);
@@ -663,14 +663,14 @@ impl Studio {
             let buffer = self.audio_buffer_picker(ui, "settings_buffer_frames", &mut frames);
             let restart = eg_key(ui, "settings-restart-audio", Vec2::new(132.0, 28.0), "RESTART AUDIO",
                 self.audio_health.engine_failed, EgKeyStyle::Toggle)
-                .help("RESTART AUDIO", "Close and reopen the audio device. Your project is unchanged.");
+                .help("RESTART AUDIO", "close and reopen the audio device. your project is unchanged.");
             if restart.clicked() {
                 self.restart_audio();
             }
             (buffer.rect, restart.rect)
         }).inner;
-        self.settings_anchor(ui, "Buffer size", buffer);
-        self.settings_anchor(ui, "Restart audio", restart);
+        self.settings_anchor(ui, "buffer size", buffer);
+        self.settings_anchor(ui, "restart audio", restart);
         self.set_buffer_frames(frames);
         ui.add_space(8.0);
         eg_group_row(ui, "status", None);
@@ -682,8 +682,8 @@ impl Studio {
         painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, line,
             eg_mono(10.0), if warning { EG_AMBER } else { EG_EMBER });
         eg_scanlines(&painter, rect);
-        response.help("STREAM STATUS", "Current playback driver, rate, buffer and delay. XRUN reports come from the backend. GAPS counts inferred missed callback periods.");
-        self.settings_anchor(ui, "Stream status", rect);
+        response.help("STREAM STATUS", "current playback driver, rate, buffer and delay. xrun reports come from the backend. gaps counts inferred missed callback periods.");
+        self.settings_anchor(ui, "stream status", rect);
         ui.add_space(8.0);
         self.settings_input_calibration(ui);
         ui.add_space(8.0);
@@ -697,8 +697,8 @@ impl Studio {
         ui.add_space(4.0);
         let open = eg_key(ui, "settings-open-devices", Vec2::new(176.0, 28.0), "OPEN DEVICE WINDOW",
             self.show_devices, EgKeyStyle::Toggle)
-            .help("DEVICE WINDOW", "Open the instrument editors: SoundFont rack, LNF-1 piano and the built-in instruments.");
-        self.settings_anchor(ui, "Open device window", open.rect);
+            .help("DEVICE WINDOW", "open the instrument editors: soundfont rack, LNF-1 piano and the built-in instruments.");
+        self.settings_anchor(ui, "open device window", open.rect);
         if open.clicked() {
             if self.device_tab == DeviceTab::Hardware {
                 self.device_tab = DeviceTab::Instrument;
@@ -715,32 +715,32 @@ impl Studio {
         let formats = counts.iter().map(|(format, count)| format!("{count} {format}")).collect::<Vec<_>>();
         let (scan, add) = ui.horizontal(|ui| {
             let scan = eg_key(ui, "settings-scan", Vec2::new(104.0, 28.0), "SCAN NOW", false, EgKeyStyle::Toggle)
-                .help("SCAN NOW", "Look again in every folder below for CLAP, VST3, VST2 and LV2 plug-ins.");
+                .help("SCAN NOW", "look again in every folder below for clap, vst3, vst2 and lv2 plug-ins.");
             if scan.clicked() {
                 self.refresh_library();
                 self.status = format!("{} plug-ins found", self.plugin_paths.len());
             }
             let add = eg_key(ui, "settings-add-folder", Vec2::new(120.0, 28.0), "ADD FOLDER…", false, EgKeyStyle::Toggle)
-                .help("ADD FOLDER", "Add a folder of your own to the plug-in scan. Rusty looks in it for every format.");
+                .help("ADD FOLDER", "add a folder of your own to the plug-in scan. rusty looks in it for every format.");
             if add.clicked()
-                && let Some(folder) = pick_folder("Choose a plug-in folder")
+                && let Some(folder) = pick_folder("choose a plug-in folder")
             {
                 self.add_plugin_folder(folder);
             }
             (scan.rect, add.rect)
         }).inner;
-        self.settings_anchor(ui, "Scan now", scan);
-        self.settings_anchor(ui, "Add folder", add);
+        self.settings_anchor(ui, "scan now", scan);
+        self.settings_anchor(ui, "add folder", add);
         ui.add_space(4.0);
         let report = ui.label(egui::RichText::new(format!("FOUND {} PLUG-INS{}{}", self.plugin_paths.len(),
             if formats.is_empty() { "" } else { ": " }, formats.join(", ")))
             .font(eg_mono(10.0)).color(EG_BONE))
-            .help("SCAN REPORT", "What the last scan found, by format. LV2 bundles are listed but cannot be loaded yet.");
-        self.settings_anchor(ui, "Scan report", report.rect);
-        ui.label(egui::RichText::new("LV2 bundles are listed but cannot be loaded yet.").font(eg_mono(9.5)).color(EG_ASH));
+            .help("SCAN REPORT", "what the last scan found, by format. lv2 bundles are listed but cannot be loaded yet.");
+        self.settings_anchor(ui, "scan report", report.rect);
+        ui.label(egui::RichText::new("lv2 bundles are listed but cannot be loaded yet.").font(eg_mono(9.5)).color(EG_ASH));
         ui.add_space(6.0);
         let folders = ui.scope(|ui| eg_group_row(ui, "folders searched", None));
-        self.settings_anchor(ui, "Folders searched", folders.response.rect);
+        self.settings_anchor(ui, "folders searched", folders.response.rect);
         let mut remove = None;
         let mut first_remove = None;
         for root in plugin_scan_roots(&self.settings.plugin_folders) {
@@ -753,11 +753,11 @@ impl Studio {
                     .help("FOLDER", if exists {
                         format!("{found} plug-ins found here.")
                     } else {
-                        "This folder does not exist on this computer.".to_string()
+                        "this folder does not exist on this computer.".to_string()
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if root.user {
-                        let button = ui.small_button("×").help("REMOVE FOLDER", "Stop scanning this folder. Nothing on disk is deleted.");
+                        let button = ui.small_button("×").help("REMOVE FOLDER", "stop scanning this folder. nothing on disk is deleted.");
                         first_remove.get_or_insert(button.rect);
                         if button.clicked() {
                             remove = Some(root.path.clone());
@@ -768,7 +768,7 @@ impl Studio {
                 });
             });
         }
-        self.settings_anchor(ui, "Remove folder", first_remove.unwrap_or(folders.response.rect));
+        self.settings_anchor(ui, "remove folder", first_remove.unwrap_or(folders.response.rect));
         if let Some(folder) = remove {
             self.remove_plugin_folder(&folder);
         }
@@ -782,7 +782,7 @@ impl Studio {
         }
         self.settings.library_side = side;
         if let Err(error) = self.settings.save("library-side", &format!("{}\n", side.key())) {
-            self.error = Some(format!("Could not save the Library location: {error}"));
+            self.error = Some(format!("could not save the library location: {error}"));
         }
     }
 
@@ -796,7 +796,7 @@ impl Studio {
                 AutomationRecordMode::Latch => "latch",
             };
             if let Err(error) = self.settings.save("automation-record-mode", &format!("{text}\n")) {
-                self.error = Some(format!("Could not save the automation record mode: {error}"));
+                self.error = Some(format!("could not save the automation record mode: {error}"));
             }
         }
         self.automation_record_mode = mode;
@@ -816,7 +816,7 @@ impl Studio {
                 }
             }
         });
-        self.settings_anchor(ui, "Library menu location", location.response.rect);
+        self.settings_anchor(ui, "library menu location", location.response.rect);
         ui.add_space(8.0);
         eg_group_row(ui, "automation record mode", None);
         ui.add_space(4.0);
@@ -831,7 +831,7 @@ impl Studio {
                 }
             }
         });
-        self.settings_anchor(ui, "Automation record mode", mode.response.rect);
+        self.settings_anchor(ui, "automation record mode", mode.response.rect);
     }
 
     fn settings_general(&mut self, ui: &mut egui::Ui) {
@@ -848,7 +848,7 @@ impl Studio {
                 }
             }
         });
-        self.settings_anchor(ui, "Hover help", hover.response.rect);
+        self.settings_anchor(ui, "hover help", hover.response.rect);
         ui.add_space(8.0);
         eg_group_row(ui, "autosave keep", None);
         ui.add_space(4.0);
@@ -856,19 +856,19 @@ impl Studio {
             for keep in AUTOSAVE_KEEP_CHOICES {
                 if eg_key(ui, ("settings-autosave", keep), Vec2::new(48.0, 28.0), &keep.to_string(),
                     self.settings.autosave_keep == keep, EgKeyStyle::Toggle)
-                    .help("AUTOSAVE KEEP", format!("Keep the newest {keep} autosaves of each project; older ones are deleted. File > Recover lists them."))
+                    .help("AUTOSAVE KEEP", format!("keep the newest {keep} autosaves of each project; older ones are deleted. file > recover lists them."))
                     .clicked()
                 {
                     self.set_autosave_keep(keep);
                 }
             }
         });
-        self.settings_anchor(ui, "Autosave keep", autosave.response.rect);
+        self.settings_anchor(ui, "autosave keep", autosave.response.rect);
         ui.add_space(8.0);
         eg_group_row(ui, "default template", None);
         ui.add_space(4.0);
         self.refresh_templates();
-        let choices: Vec<(String, String)> = std::iter::once((String::new(), "Starter".to_string()))
+        let choices: Vec<(String, String)> = std::iter::once((String::new(), "starter".to_string()))
             .chain(self.templates.iter().map(|t| (t.slug.clone(), t.name.clone())))
             .collect();
         let template_row = ui.horizontal_wrapped(|ui| {
@@ -882,7 +882,7 @@ impl Studio {
                 }
             }
         });
-        self.settings_anchor(ui, "Default template", template_row.response.rect);
+        self.settings_anchor(ui, "default template", template_row.response.rect);
     }
 }
 
@@ -925,7 +925,7 @@ mod settings_tests {
             assert_eq!(studio.settings.section, SettingsSection::Audio);
             assert!(studio.settings.query.is_empty());
             search_frame(&ctx, &mut studio, vec![]);
-            assert!(matches!(studio.settings.highlight, Some(("Buffer size", Some(_)))));
+            assert!(matches!(studio.settings.highlight, Some(("buffer size", Some(_)))));
         }
     }
 
@@ -938,7 +938,7 @@ mod settings_tests {
         search_frame(&ctx, &mut studio, vec![egui::Event::Text("autosave keep".into())]);
         let output = search_frame(&ctx, &mut studio, vec![]);
         let link = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) if text.galley.text() == "Jump to setting" => {
+            egui::epaint::Shape::Text(text) if text.galley.text() == "jump to setting" => {
                 Some(text.pos + text.galley.rect.center().to_vec2())
             }
             _ => None,
@@ -951,7 +951,7 @@ mod settings_tests {
         search_frame(&ctx, &mut studio, vec![button(false)]);
         assert_eq!(studio.settings.section, SettingsSection::General);
         search_frame(&ctx, &mut studio, vec![]);
-        assert!(matches!(studio.settings.highlight, Some(("Autosave keep", Some(_)))));
+        assert!(matches!(studio.settings.highlight, Some(("autosave keep", Some(_)))));
     }
 
     fn temp_config(name: &str) -> PathBuf {

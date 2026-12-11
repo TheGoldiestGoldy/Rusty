@@ -133,7 +133,7 @@ impl Studio {
 
     fn apply_library_drop_before(&mut self, target: Option<u64>, item: LibraryItem, before: Option<TrackEffectRef>) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before changing devices".into();
+            self.status = "finish the take before changing devices".into();
             return;
         }
         let track = target.and_then(|id| self.project.tracks.iter().find(|track| track.id == id));
@@ -141,7 +141,7 @@ impl Studio {
             return;
         }
         if self.view == View::Arrangement && track.is_some_and(|track| track.frozen.is_some()) {
-            self.error = Some("Unfreeze the track before changing Arrangement media or devices".into());
+            self.error = Some("unfreeze the track before changing arrangement media or devices".into());
             return;
         }
         let kind = track.map(|track| track.kind);
@@ -149,12 +149,12 @@ impl Studio {
             self.status = match item {
                 LibraryItem::Instrument(_) | LibraryItem::Native(_) | LibraryItem::Device(..)
                 | LibraryItem::FactoryInstrument(..) | LibraryItem::FactoryKit(..) => {
-                    "Instruments go on MIDI tracks".into()
+                    "instruments go on midi tracks".into()
                 }
-                LibraryItem::Sample(_) | LibraryItem::FactorySample(..) => "Audio files go on Audio tracks".into(),
-                LibraryItem::Midi(_) => "MIDI files go on MIDI tracks or empty space".into(),
-                LibraryItem::MidiEffect(_) => "MIDI effects go on MIDI tracks".into(),
-                _ => "Drop effects onto a track, the FX chain or a mixer strip".into(),
+                LibraryItem::Sample(_) | LibraryItem::FactorySample(..) => "audio files go on audio tracks".into(),
+                LibraryItem::Midi(_) => "midi files go on midi tracks or empty space".into(),
+                LibraryItem::MidiEffect(_) => "midi effects go on midi tracks".into(),
+                _ => "drop effects onto a track, the fx chain or a mixer strip".into(),
             };
             return;
         }
@@ -289,7 +289,7 @@ mod library_dnd_tests {
         let before = studio.project.clone();
         studio.apply_library_drop(Some(audio), LibraryItem::Instrument(PRESETS[0]));
         assert_eq!(studio.project, before);
-        assert!(studio.status.contains("MIDI"));
+        assert!(studio.status.contains("midi"));
     }
 
     /// Full pointer path: press on a Library row, drag over a drop zone and

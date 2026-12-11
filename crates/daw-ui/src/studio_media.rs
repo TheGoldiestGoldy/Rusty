@@ -110,7 +110,7 @@ impl Studio {
         let (_, transport) = self
             .media_transport
             .as_ref()
-            .ok_or("Audio media reader is unavailable")?;
+            .ok_or("audio media reader is unavailable")?;
         let loop_start = self
             .project
             .arrangement_loop
@@ -255,7 +255,7 @@ impl Studio {
                     Ok(replacement) => replacement,
                     Err(error) => {
                         demotion_error =
-                            Some(format!("Could not stream {}: {error}.", path.display()));
+                            Some(format!("could not stream {}: {error}.", path.display()));
                         continue;
                     }
                 };
@@ -290,7 +290,7 @@ impl Studio {
         }
         if memory.bytes() > budget {
             let budget_error = format!(
-                "Prepared audio needs {:.1} MB. Raise the media budget in Settings > AUDIO ({} MB).",
+                "prepared audio needs {:.1} MB. raise the media budget in settings > audio ({} MB).",
                 memory.bytes() as f64 / (1024.0 * 1024.0),
                 self.settings.media_budget_mb
             );
@@ -382,24 +382,24 @@ impl Studio {
         let streaming = ui.add_enabled_ui(!forced_resident && !recording, |ui| {
             eg_key(ui, "settings-streaming", Vec2::new(150.0, 28.0),
                 if active { "DISK STREAMING ON" } else { "DISK STREAMING OFF" }, active, EgKeyStyle::Toggle)
-                .help("DISK STREAMING", "Stream long files and demote resident media at the budget. Turning this off keeps decoded audio in RAM.")
+                .help("DISK STREAMING", "stream long files and demote resident media at the budget. turning this off keeps decoded audio in ram.")
         }).inner;
-        self.settings_anchor(ui, "Disk streaming", streaming.rect);
+        self.settings_anchor(ui, "disk streaming", streaming.rect);
         if streaming.clicked()
             && let Err(error) = self.set_media_streaming(!active)
         {
             self.error = Some(error);
         }
         if forced_resident {
-            ui.label("RUSTIE_STREAMING=0 forces resident audio.");
+            ui.label("rustie_streaming=0 forces resident audio.");
         }
         let mut budget = self.settings.media_budget_mb;
         let budget_response = ui.add_enabled_ui(self.media_loader.streaming_enabled() && !recording, |ui| {
             egui::ComboBox::from_id_salt("settings-media-budget").selected_text(format!("{budget} MB"))
                 .show_ui(ui, |ui| for mb in MEDIA_BUDGET_MB { ui.selectable_value(&mut budget, mb, format!("{mb} MB")); })
-                .response.help("MEDIA BUDGET", "Limit shared resident PCM and prepared heads at the next live graph compilation. Read-ahead rings are separate.")
+                .response.help("MEDIA BUDGET", "limit shared resident pcm and prepared heads at the next live graph compilation. read-ahead rings are separate.")
         }).inner;
-        self.settings_anchor(ui, "Media budget", budget_response.rect);
+        self.settings_anchor(ui, "media budget", budget_response.rect);
         if budget != self.settings.media_budget_mb {
             match self
                 .settings
@@ -410,22 +410,22 @@ impl Studio {
             }
         }
         let usage = self.media_retained_bytes().map_or_else(
-            |_| "Audio RAM unavailable".into(),
+            |_| "audio ram unavailable".into(),
             |bytes| {
                 let mb = bytes as f64 / (1024.0 * 1024.0);
                 if self.media_loader.streaming_enabled() {
                     format!(
-                        "Audio RAM {mb:.1} MB / {} MB",
+                        "audio ram {mb:.1} MB / {} MB",
                         self.settings.media_budget_mb
                     )
                 } else {
-                    format!("Audio RAM {mb:.1} MB")
+                    format!("audio ram {mb:.1} MB")
                 }
             },
         );
         let ram = ui.label(egui::RichText::new(usage).font(eg_mono(11.0)))
-            .help("AUDIO RAM", "Unique resident PCM and prepared streaming windows. Read-ahead rings, effects and offline renders are separate.");
-        self.settings_anchor(ui, "Audio RAM", ram.rect);
+            .help("AUDIO RAM", "unique resident pcm and prepared streaming windows. read-ahead rings, effects and offline renders are separate.");
+        self.settings_anchor(ui, "audio ram", ram.rect);
     }
 }
 

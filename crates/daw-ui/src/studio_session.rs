@@ -51,7 +51,7 @@ fn follow_step_combo(
             for (row, &scene) in scenes.iter().enumerate() {
                 let choice = FollowStep::JumpToScene(scene);
                 changed |= ui
-                    .selectable_value(step, choice, format!("Scene {:02}", row + 1))
+                    .selectable_value(step, choice, format!("scene {:02}", row + 1))
                     .changed();
             }
         });
@@ -63,7 +63,7 @@ impl Studio {
             return;
         }
         if self.recorder.is_some() {
-            self.error = Some("Finish the WAV take before switching views.".into());
+            self.error = Some("finish the wav take before switching views.".into());
             return;
         }
         self.view = next;
@@ -100,7 +100,7 @@ impl Studio {
             .sum::<usize>()
             >= MAX_SESSION_SLOTS
         {
-            self.error = Some(format!("Session clip limit reached ({MAX_SESSION_SLOTS})"));
+            self.error = Some(format!("session clip limit reached ({MAX_SESSION_SLOTS})"));
             return;
         }
         let Some(track) = self.project.track_mut(track_id) else {
@@ -144,7 +144,7 @@ impl Studio {
     fn session_append_audio(&mut self, track: u64, path: PathBuf) {
         let scene = if self.view == View::Session {
             let Some(scene) = self.first_empty_scene(track) else {
-                self.error = Some("Add an empty scene to import this clip".into());
+                self.error = Some("add an empty scene to import this clip".into());
                 return;
             };
             Some(scene)
@@ -159,7 +159,7 @@ impl Studio {
             return;
         }
         if self.visible_clip_count() >= self.visible_clip_limit() {
-            self.error = Some(format!("Clip limit reached ({})", self.visible_clip_limit()));
+            self.error = Some(format!("clip limit reached ({})", self.visible_clip_limit()));
             return;
         }
         let decoded = self.decode_cached(&path);
@@ -254,7 +254,7 @@ impl Studio {
             return false;
         }
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before a scene tempo change".into();
+            self.status = "finish the take before a scene tempo change".into();
             return false;
         }
         if !self.project.apply_scene_at(scene, 0) {
@@ -508,7 +508,7 @@ impl Studio {
             return;
         }
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.error = Some("Finish recording before switching playback to Session".into());
+            self.error = Some("finish recording before switching playback to session".into());
             return;
         }
         for &(track, clip) in targets {
@@ -531,7 +531,7 @@ impl Studio {
             && driver.controller().launch_session(launch).is_err()
         {
             self.error =
-                Some("Session queue full. Entire request rejected. Retry the launch.".into());
+                Some("session queue full. entire request rejected. retry the launch.".into());
         }
     }
 
@@ -572,7 +572,7 @@ impl Studio {
                 ),
                 id,
             ));
-            self.status = format!("Scene {:02}", row + 1);
+            self.status = format!("scene {:02}", row + 1);
         }
         if retempo {
             // The rebuild restarted playback at frame 0: launch on the same
@@ -596,7 +596,7 @@ impl Studio {
     /// Device drops continue to target the track, as on the header.
     fn apply_session_library_drop(&mut self, track_id: u64, scene: Option<u64>, item: LibraryItem) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before changing devices".into();
+            self.status = "finish the take before changing devices".into();
             return;
         }
         let kind = self.project.tracks.iter().find(|track| track.id == track_id).map(|track| track.kind);
@@ -608,7 +608,7 @@ impl Studio {
             if let Some(path) = sample {
                 if self.project.tracks.iter().find(|track| track.id == track_id)
                     .is_some_and(|track| track.session_slots.contains_key(&scene)) {
-                    self.status = "Drop audio on an empty Session slot".into();
+                    self.status = "drop audio on an empty session slot".into();
                     return;
                 }
                 self.import_audio_cell(track_id, Some(scene), path);
@@ -680,7 +680,7 @@ impl Studio {
             )
             .help(
                 "LAUNCH CONTROLS",
-                "The focused slot's launch mode, quantize and follow action, and its scene's tempo and meter.",
+                "the focused slot's launch mode, quantize and follow action, and its scene's tempo and meter.",
             );
             if clip_id.is_some() {
                 egui::ComboBox::from_id_salt("clip-launch-mode")
@@ -694,7 +694,7 @@ impl Studio {
                         }
                     })
                     .response
-                    .help("LAUNCH MODE", "Trigger starts and loops, Gate plays while held, Toggle stops on a second press, Repeat restarts on its rate.");
+                    .help("LAUNCH MODE", "trigger starts and loops, gate plays while held, toggle stops on a second press, repeat restarts on its rate.");
                 if mode == LaunchMode::Repeat {
                     egui::ComboBox::from_id_salt("clip-launch-repeat")
                         .width(64.0)
@@ -706,7 +706,7 @@ impl Studio {
                             }
                         })
                         .response
-                        .help("REPEAT RATE", "Restart interval of a Repeat clip.");
+                        .help("REPEAT RATE", "restart interval of a repeat clip.");
                 }
                 egui::ComboBox::from_id_salt("clip-launch-quantize")
                     .width(72.0)
@@ -719,19 +719,19 @@ impl Studio {
                         }
                     })
                     .response
-                    .help("QUANTIZE", "This clip's launch step overrides the Session grid.");
+                    .help("QUANTIZE", "this clip's launch step overrides the session grid.");
                 changed |= ui
-                    .checkbox(&mut legato, "LEGATO")
-                    .on_hover_text("Start at the play position of the clip that was playing.")
+                    .checkbox(&mut legato, eg_legend("LEGATO"))
+                    .on_hover_text("start at the play position of the clip that was playing.")
                     .changed();
                 changed |= ui
-                    .checkbox(&mut follow_on, "FOLLOW")
-                    .on_hover_text("Take an action after a number of bars, or after one clip pass.")
+                    .checkbox(&mut follow_on, eg_legend("FOLLOW"))
+                    .on_hover_text("take an action after a number of bars, or after one clip pass.")
                     .changed();
                 if follow_on {
                     changed |= ui
-                        .checkbox(&mut follow_linked, "LINKED")
-                        .on_hover_text("Act after one pass of this clip instead of after N bars.")
+                        .checkbox(&mut follow_linked, eg_legend("LINKED"))
+                        .on_hover_text("act after one pass of this clip instead of after n bars.")
                         .changed();
                     if !follow_linked {
                         changed |= ui
@@ -740,7 +740,7 @@ impl Studio {
                     }
                     changed |= ui
                         .add(egui::DragValue::new(&mut chance).range(0..=100).suffix("% A"))
-                        .on_hover_text("Chance of action A; the rest takes B.")
+                        .on_hover_text("chance of action a; the rest takes b.")
                         .changed();
                     changed |= follow_step_combo(ui, "clip-follow-a", &mut step_a, &scenes);
                     changed |= follow_step_combo(ui, "clip-follow-b", &mut step_b, &scenes);
@@ -751,7 +751,7 @@ impl Studio {
             let mut tempo_on = tempo.is_some();
             changed |= ui
                 .checkbox(&mut tempo_on, tempo_label)
-                .on_hover_text("Apply this tempo when the scene is launched.")
+                .on_hover_text("apply this tempo when the scene is launched.")
                 .changed();
             if tempo_on {
                 let mut bpm = tempo.map_or(120.0, |t| t.bpm());
@@ -770,7 +770,7 @@ impl Studio {
             let mut meter_on = meter.is_some();
             changed |= ui
                 .checkbox(&mut meter_on, meter_label)
-                .on_hover_text("Apply this meter from the scene's launch bar.")
+                .on_hover_text("apply this meter from the scene's launch bar.")
                 .changed();
             if meter_on {
                 let current = meter.unwrap_or_default();
@@ -789,8 +789,8 @@ impl Studio {
                 meter = None;
             }
             changed |= ui
-                .checkbox(&mut scene_follow_on, "SCENE FOLLOW")
-                .on_hover_text("Take an action after this scene has played.")
+                .checkbox(&mut scene_follow_on, eg_legend("SCENE FOLLOW"))
+                .on_hover_text("take an action after this scene has played.")
                 .changed();
             if scene_follow_on {
                 changed |= ui
@@ -878,27 +878,27 @@ impl Studio {
         self.session_keys(ui);
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("LAUNCH GRID").font(eg_mono(9.0)).color(EG_ASH))
-                .help("LAUNCH GRID", "Launched clips wait for the next grid step.");
+                .help("LAUNCH GRID", "launched clips wait for the next grid step.");
             let layout = self.project.session.as_mut().unwrap();
             let before = layout.quantization;
-            egui::ComboBox::from_id_salt("launch_grid").selected_text(before.label()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("launch_grid").selected_text(before.label().to_lowercase()).show_ui(ui, |ui| {
                 for grid in LaunchGrid::ALL {
-                    ui.selectable_value(&mut layout.quantization, grid, grid.label());
+                    ui.selectable_value(&mut layout.quantization, grid, grid.label().to_lowercase());
                 }
-            }).response.help("LAUNCH GRID", "Launched clips wait for this step; a clip may override it.");
+            }).response.help("LAUNCH GRID", "launched clips wait for this step; a clip may override it.");
             self.dirty |= before != layout.quantization;
-            if ui.add_enabled(layout.scenes.len() < MAX_SCENES, egui::Button::new("+ SCENE"))
-                .help("ADD SCENE", "Add a row of clip slots.").clicked() {
+            if ui.add_enabled(layout.scenes.len() < MAX_SCENES, egui::Button::new(eg_legend("+ SCENE")))
+                .help("ADD SCENE", "add a row of clip slots.").clicked() {
                 let id = (1..=u64::MAX).find(|id| !layout.scenes.contains(id)).unwrap();
                 layout.scenes.push(id);
                 self.dirty = true;
             }
-            if ui.button("CANCEL QUEUED").help("CANCEL QUEUED", "Cancel launches that are still waiting.").clicked() {
+            if ui.button(eg_legend("CANCEL QUEUED")).help("CANCEL QUEUED", "cancel launches that are still waiting.").clicked() {
                 let mut launch = SessionLaunch::new(1);
                 launch.tracks.fill(TrackLaunch::Cancel);
                 self.submit_session_launch(launch);
             }
-            if ui.button("STOP ALL").help("STOP ALL", "Stop every playing clip.").clicked() { stop_all = true; }
+            if ui.button(eg_legend("STOP ALL")).help("STOP ALL", "stop every playing clip.").clicked() { stop_all = true; }
         });
         self.session_launch_controls(ui);
         ui.add_space(4.0);
@@ -970,7 +970,7 @@ impl Studio {
                     let header_response = ui.interact(
                         Rect::from_min_size(header.min, Vec2::new(track_w - 10.0, 26.0)),
                         egui::Id::new(("session_track_header", track.id)), Sense::click())
-                        .help("TRACK", "Click selects, double-click opens its channel. Drag Library items here; right-click for track actions.");
+                        .help("TRACK", "click selects, double-click opens its channel. drag library items here; right-click for track actions.");
                     if header_response.clicked() { header_click = Some(track.id); }
                     if header_response.double_clicked() { open_channel = Some(track.id); }
                     let id = track.id;
@@ -999,7 +999,7 @@ impl Studio {
                         header.min + Vec2::new(track_w - 69.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-mute", track_id),
                             Vec2::new(24.0, 22.0), "M", track.muted, EgKeyStyle::Toggle))
-                        .help("MUTE", "Silence this track.").clicked() {
+                        .help("MUTE", "silence this track.").clicked() {
                         track.muted = !track.muted;
                         changed_tracks.push(track.id);
                     }
@@ -1007,7 +1007,7 @@ impl Studio {
                         header.min + Vec2::new(track_w - 42.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-solo", track_id),
                             Vec2::new(24.0, 22.0), "S", track.solo, EgKeyStyle::Toggle))
-                        .help("SOLO", "Solo this channel. Ctrl-click adds or removes it from the solo set.").clicked() {
+                        .help("SOLO", "solo this channel. ctrl-click adds or removes it from the solo set.").clicked() {
                         solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                         changed_tracks.push(track.id);
                     }
@@ -1016,7 +1016,7 @@ impl Studio {
                         Vec2::new(track_w - 65.0, 19.0)),
                         egui::Slider::new(&mut track.volume, 0.0..=1.5)
                             .show_value(false).trailing_fill(true))
-                        .help("VOLUME", format!("Track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
+                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
                         .changed() {
                         changed_tracks.push(track.id);
                         automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
@@ -1026,7 +1026,7 @@ impl Studio {
                         Vec2::new(29.0, 19.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-stop", track_id),
                             Vec2::new(29.0, 19.0), "■", false, EgKeyStyle::Primary))
-                        .help("STOP TRACK", "Stop the clip playing on this track.").clicked() {
+                        .help("STOP TRACK", "stop the clip playing on this track.").clicked() {
                         stop_track = Some(track.id);
                     }
                     if track.kind == TrackKind::Audio {
@@ -1068,7 +1068,7 @@ impl Studio {
                         Vec2::new(scene_w, row_h));
                     painter.rect_filled(scene_header, 0.0, EG_CARBON);
                     painter.line_segment([scene_header.left_bottom(), scene_header.right_bottom()],
-                        Stroke::new(1.0_f32, EG_LINE));
+                        Stroke::new(1.0_f32, EG_LINE2));
                     painter.text(scene_header.min + Vec2::new(12.0, 10.0),
                         egui::Align2::LEFT_TOP, format!("SCENE {:02}", scene + 1),
                         eg_mono(10.0), EG_BONE);
@@ -1077,7 +1077,7 @@ impl Studio {
                         Vec2::new(91.0, 27.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("scene-launch", scene_id),
                             Vec2::new(91.0, 27.0), "LAUNCH", false, EgKeyStyle::Toggle))
-                        .help("LAUNCH SCENE", "Launch every clip in this row together.")
+                        .help("LAUNCH SCENE", "launch every clip in this row together.")
                         .clicked() { launch_scene = Some(scene_id); }
 
                     for (track_idx, track) in self.project.tracks.iter().enumerate() {
@@ -1090,7 +1090,7 @@ impl Studio {
                             focus_slot = Some((track.id, scene_id));
                         }
                         let id = track.id;
-                        help_at(ui, slot, "CLIP SLOT", "Drop audio or MIDI onto an empty slot, or drag a device onto the track. Right-click for track actions.");
+                        help_at(ui, slot, "CLIP SLOT", "drop audio or midi onto an empty slot, or drag a device onto the track. right-click for track actions.");
                         lane_response.context_menu(|ui| track_context_menu(
                             ui, id, track.kind, track.group_id, &groups, can_paste, &mut track_action));
                         if !matches!(track.kind, TrackKind::Midi | TrackKind::Audio) {
@@ -1106,7 +1106,7 @@ impl Studio {
                                 else if is_active { EG_EMBER }
                                 else { eg_track_color_of(track, track_idx) };
                             painter.rect_filled(slot, 2.0,
-                                if is_active { EG_EMBER_LO } else { EG_GRAPHITE });
+                                if is_active { EG_EMBER_LO } else { EG_CARBON });
                             painter.rect_filled(Rect::from_min_size(slot.min,
                                 Vec2::new(slot.width(), 14.0)),
                                 egui::CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, tone);
@@ -1192,7 +1192,7 @@ impl Studio {
                             }
                             let clip_response = ui.interact(slot,
                                 egui::Id::new(("session_select", clip.id)), Sense::click())
-                                .help("CLIP", format!("{}. Click to edit and launch with the keyboard, right-click for actions.", status));
+                                .help("CLIP", format!("{}. click to edit and launch with the keyboard, right-click for actions.", status));
                             if clip_response.clicked() {
                                 select = Some((track.id, clip.id, scene_id));
                             }
@@ -1212,7 +1212,7 @@ impl Studio {
                                 slot.top() + 18.0), Vec2::new(32.0, 30.0)),
                                 |ui: &mut egui::Ui| eg_key(ui, ("clip-launch", clip.id),
                                     Vec2::new(32.0, 30.0), "▶", is_active, EgKeyStyle::Primary))
-                                .help("LAUNCH CLIP", "Start this clip on the next launch-grid step.")
+                                .help("LAUNCH CLIP", "start this clip on the next launch-grid step.")
                                 .clicked() {
                                 launch_clip = Some((track.id, clip.id));
                             }
@@ -1223,7 +1223,7 @@ impl Studio {
                                     egui::StrokeKind::Inside);
                             }
                             painter.rect_stroke(slot, 2.0,
-                                Stroke::new(1.0_f32, EG_LINE), egui::StrokeKind::Inside);
+                                Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
                             {
                                 let title = if track.kind == TrackKind::Midi {
                                     "+ NEW MIDI CLIP"
@@ -1233,10 +1233,10 @@ impl Studio {
                                 if ui.put(Rect::from_min_size(
                                     Pos2::new(slot.left() + 9.0, slot.top() + 12.0),
                                     Vec2::new(slot.width() - 18.0, 30.0)),
-                                    egui::Button::new(title).small())
+                                    egui::Button::new(eg_legend(title)).small())
                                     .help(if track.kind == TrackKind::Midi { "NEW CLIP" } else { "IMPORT" },
-                                        if track.kind == TrackKind::Midi { "Make an empty MIDI clip in this slot." }
-                                        else { "Import an audio file into this slot." }).clicked() {
+                                        if track.kind == TrackKind::Midi { "make an empty midi clip in this slot." }
+                                        else { "import an audio file into this slot." }).clicked() {
                                     if track.kind == TrackKind::Midi {
                                         append_midi = Some((track.id, scene_id));
                                     } else {
@@ -1401,7 +1401,7 @@ mod piano_tests {
         )).expect("occupied slot shows a refused-drop outline");
         let fill = hover.shapes.iter().rposition(|shape| matches!(&shape.shape,
             egui::epaint::Shape::Rect(rect) if rect.rect.contains(target_pos)
-                && rect.fill == EG_GRAPHITE
+                && rect.fill == EG_CARBON
         )).expect("occupied slot has an opaque fill");
         assert!(outline > fill, "drop outline must be painted over the occupied slot");
         frame(&mut studio, vec![Event::PointerButton {
@@ -1409,7 +1409,7 @@ mod piano_tests {
         }]);
         let track = studio.project.tracks.iter().find(|track| track.id == track_id).unwrap();
         assert_eq!(track.session_slots.get(&scene), Some(&original));
-        assert!(studio.status.contains("empty Session slot"));
+        assert!(studio.status.contains("empty session slot"));
         fs::remove_file(path).unwrap();
     }
     /// A two-track Session set with a clip in every scene, for the keyboard

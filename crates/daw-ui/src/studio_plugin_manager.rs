@@ -54,7 +54,7 @@ impl PluginManager {
         self.blocked.get(&key).map(String::as_str).or_else(|| {
             self.disabled
                 .contains(&key)
-                .then_some("Disabled in Plug-in Manager")
+                .then_some("disabled in plug-in manager")
         })
     }
 
@@ -66,9 +66,9 @@ impl PluginManager {
         *count = count.saturating_add(1);
         if !self.blocked.contains_key(&key) && (during_scan || *count >= PLUGIN_CRASH_LIMIT) {
             let reason = if during_scan {
-                format!("Blocked after an inspection worker failure. {reason}")
+                format!("blocked after an inspection worker failure. {reason}")
             } else {
-                format!("Blocked after {count} worker failures in this session. {reason}")
+                format!("blocked after {count} worker failures in this session. {reason}")
             };
             self.blocked.insert(key, reason);
             self.rebuild_pending = true;
@@ -98,7 +98,7 @@ impl Studio {
             .plugin_manager
             .save(self.settings.config_dir.as_deref())
         {
-            self.error = Some(format!("Save plug-in preferences: {error}"));
+            self.error = Some(format!("save plug-in preferences: {error}"));
         }
     }
 
@@ -115,7 +115,7 @@ impl Studio {
                 {
                     policy_changed = true;
                     self.status = format!(
-                        "{} blocked after repeated worker failures. Open Plug-ins > Manager to recover.",
+                        "{} blocked after repeated worker failures. open plug-ins > manager to recover.",
                         runtime
                             .bundle
                             .file_stem()
@@ -174,9 +174,9 @@ impl Studio {
                 || self.any_audio_armed()
                 || !self.plugin_editors.is_empty()
             {
-                "Reloading isolated plug-in worker…".into()
+                "reloading isolated plug-in worker…".into()
             } else {
-                "The plug-in will reload when playback starts".into()
+                "the plug-in will reload when playback starts".into()
             };
         }
     }
@@ -191,7 +191,7 @@ impl Studio {
         let mut reload = None;
         let mut reset = false;
         let editable = self.plugin_graph_editable();
-        egui::Window::new("Plug-in Manager")
+        eg_window("plug-in manager")
             .id(egui::Id::new("plugin_manager_window"))
             .default_width(630.0)
             .open(&mut open)
@@ -210,18 +210,18 @@ impl Studio {
                     bundles.entry(key.clone()).or_insert_with(|| key.clone());
                 }
                 if bundles.is_empty() {
-                    ui.weak("No plug-in bundles found. Use Plug-ins > Rescan plug-ins to search again.");
+                    ui.weak("no plug-in bundles found. use plug-ins > rescan plug-ins to search again.");
                 }
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                     for (key, bundle) in &bundles {
                         let name = bundle.file_stem().unwrap_or_default().to_string_lossy();
-                        let format = plugin_format(bundle).unwrap_or("Unknown format");
+                        let format = plugin_format(bundle).unwrap_or("unknown format");
                         let label = if self.plugin_manager.blocked.contains_key(key) {
-                            format!("{name} · {format} · Blocked")
+                            format!("{name} · {format} · blocked")
                         } else if self.plugin_manager.disabled.contains(key) {
-                            format!("{name} · {format} · Disabled")
+                            format!("{name} · {format} · disabled")
                         } else {
-                            format!("{name} · {format} · Enabled")
+                            format!("{name} · {format} · enabled")
                         };
                         if ui.selectable_label(self.plugin_manager.selected.as_ref() == Some(key), label)
                             .help("BUNDLE", bundle.display().to_string()).clicked()
@@ -241,12 +241,12 @@ impl Studio {
                         }
                     }
                     if let Some(error) = self.plugin_manager.scan_errors.get(selected) {
-                        ui.colored_label(SUNSET, format!("Scan error: {error}"));
+                        ui.colored_label(SUNSET, format!("scan error: {error}"));
                     }
                     if let Some(error) = self.plugin_manager.last_crashes.get(selected)
                         .or_else(|| self.plugin_manager.blocked.get(selected))
                     {
-                        ui.colored_label(SUNSET, format!("Last crash: {error}"));
+                        ui.colored_label(SUNSET, format!("last crash: {error}"));
                     }
                     if let Some(reason) = self.plugin_manager.blocked.get(selected) {
                         ui.colored_label(SUNSET, reason);
@@ -256,28 +256,28 @@ impl Studio {
                         let unblocked = self.plugin_manager.blocked_reason(selected).is_none();
                         let can_inspect = unblocked && self.plugin_scan_job.is_none()
                             && matches!(plugin_format(bundle), Some("CLAP" | "VST3"));
-                        if ui.add_enabled(can_inspect, egui::Button::new("Inspect"))
-                            .help("INSPECT", "Read the bundle’s metadata in the isolated worker.").clicked()
+                        if ui.add_enabled(can_inspect, egui::Button::new("inspect"))
+                            .help("INSPECT", "read the bundle’s metadata in the isolated worker.").clicked()
                         {
                             inspect = Some(bundle.clone());
                         }
-                        if ui.add_enabled(editable, egui::Button::new(if enabled { "Disable" } else { "Enable" }))
-                            .help("ENABLE", "Set whether Rusty can start this bundle across all projects.").clicked()
+                        if ui.add_enabled(editable, egui::Button::new(if enabled { "disable" } else { "enable" }))
+                            .help("ENABLE", "set whether rusty can start this bundle across all projects.").clicked()
                         {
                             set_enabled = Some((selected.clone(), !enabled));
                         }
                         let failed = self.live_plugin_runtimes.values().any(|runtime| {
                             runtime.failure.get().is_some() && PluginManager::key(&runtime.bundle) == *selected
                         });
-                        if ui.add_enabled(editable && unblocked && failed, egui::Button::new("Reload worker"))
-                            .help("RELOAD", "Restart a failed isolated worker with its last saved state.").clicked()
+                        if ui.add_enabled(editable && unblocked && failed, egui::Button::new("reload worker"))
+                            .help("RELOAD", "restart a failed isolated worker with its last saved state.").clicked()
                         {
                             reload = Some(selected.clone());
                         }
                     });
                 }
-                if ui.add_enabled(editable && !self.plugin_manager.blocked.is_empty(), egui::Button::new("Reset blocklist"))
-                    .help("RESET BLOCKLIST", "Allow bundles blocked by a worker failure to load again. Manually disabled bundles stay disabled.").clicked()
+                if ui.add_enabled(editable && !self.plugin_manager.blocked.is_empty(), egui::Button::new("reset blocklist"))
+                    .help("RESET BLOCKLIST", "allow bundles blocked by a worker failure to load again. manually disabled bundles stay disabled.").clicked()
                 {
                     reset = true;
                 }
@@ -299,7 +299,7 @@ impl Studio {
         if reset {
             self.plugin_manager.reset_blocklist();
             self.save_plugin_policy();
-            self.status = "Plug-in blocklist reset".into();
+            self.status = "plug-in blocklist reset".into();
         }
     }
 }

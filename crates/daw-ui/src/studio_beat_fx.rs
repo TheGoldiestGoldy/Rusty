@@ -176,21 +176,21 @@ fn draw_utility(ui: &mut egui::Ui, effect: &mut BuiltinEffect, track_id: u64, in
     ui.horizontal(|ui| {
         changed |= eg_device_knob(ui, key("util-gain"), "GAIN", &mut params.gain_db,
             -60.0..=24.0, d.gain_db, gain_text,
-            "Channel gain. The bottom is silence. Double-click resets.");
+            "channel gain. the bottom is silence. double-click resets.");
         changed |= eg_device_knob(ui, key("util-pan"), "PAN", &mut params.pan,
             -1.0..=1.0, d.pan,
             |pan| if pan.abs() < 0.02 { "C".to_owned() }
                 else if pan < 0.0 { format!("L{:.0}", -pan * 100.0) }
                 else { format!("R{:.0}", pan * 100.0) },
-            "Balance between left and right. Double-click centres.");
+            "balance between left and right. double-click centres.");
         changed |= eg_device_knob(ui, key("util-width"), "WIDTH", &mut params.width,
             0.0..=2.0, d.width,
             |width| format!("{:.0}%", width * 100.0),
-            "Stereo width: 0 % sums to mono, 100 % is unchanged, 200 % widens.");
+            "stereo width: 0 % sums to mono, 100 % is unchanged, 200 % widens.");
         changed |= eg_device_knob(ui, key("util-bass"), "BASS MONO", &mut params.bass_mono_hz,
             0.0..=500.0, d.bass_mono_hz,
             |hz| if hz <= 1.0 { "OFF".to_owned() } else { format!("{hz:.0} Hz") },
-            "Folds everything below this frequency to mono. The bottom is off.");
+            "folds everything below this frequency to mono. the bottom is off.");
         let snapped = daw_core::utility::bass_cutoff_from_hz(params.bass_mono_hz);
         if snapped != params.bass_mono_hz {
             params.bass_mono_hz = snapped;
@@ -199,17 +199,17 @@ fn draw_utility(ui: &mut egui::Ui, effect: &mut BuiltinEffect, track_id: u64, in
     });
     ui.horizontal(|ui| {
         changed |= eg_flag_key(ui, key("util-mono"), "MONO", &mut params.mono,
-            "MONO", "Fold the whole channel to mono.");
+            "MONO", "fold the whole channel to mono.");
         changed |= eg_flag_key(ui, key("util-swap"), "SWAP L/R", &mut params.swap,
-            "SWAP", "Exchange the left and right channels.");
+            "SWAP", "exchange the left and right channels.");
         changed |= eg_flag_key(ui, key("util-dc"), "DC FILTER", &mut params.dc_filter,
-            "DC FILTER", "Remove DC offset and sub-audio rumble.");
+            "DC FILTER", "remove dc offset and sub-audio rumble.");
     });
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("PHASE").font(eg_mono(9.0)).color(EG_ASH));
         changed |= eg_choice_keys(ui, key("util-phase"), &UtilityPhase::ALL,
             &mut params.phase, UtilityPhase::label, "PHASE",
-            "Invert the left, the right or both channels.");
+            "invert the left, the right or both channels.");
     });
     changed
 }
@@ -306,29 +306,29 @@ fn draw_beat_fx(
                 ui.add_space(4.0);
                 changed |= eg_choice_knob(ui, key("dly-sync"), "SYNC", &DelaySync::ALL,
                     &mut beat.delay_sync, d.delay_sync, DelaySync::label,
-                    "Echo time in notes at the song tempo, or FREE for milliseconds.");
+                    "echo time in notes at the song tempo, or free for milliseconds.");
                 ui.add_enabled_ui(beat.delay_sync == DelaySync::Free, |ui| {
                     changed |= eg_device_knob(ui, key("dly-ms"), "TIME", &mut beat.delay_ms,
                         1.0..=2000.0, d.delay_ms, |v| format!("{v:.0} ms"),
-                        "Echo time when SYNC is FREE. Double-click resets.");
+                        "echo time when sync is free. double-click resets.");
                 });
                 changed |= eg_device_knob(ui, key("dly-fb"), "FEEDBACK", &mut beat.feedback,
                     0.0..=0.95, d.feedback, percent,
-                    "How much of each echo repeats. Double-click resets.");
+                    "how much of each echo repeats. double-click resets.");
                 changed |= eg_device_knob(ui, key("dly-wet"), "WET", &mut effect.wet,
-                    0.0..=1.0, defaults.wet, percent, "Dry to echo blend. Double-click resets.");
+                    0.0..=1.0, defaults.wet, percent, "dry to echo blend. double-click resets.");
             });
             let beat = &mut effect.beat;
             ui.horizontal(|ui| {
                 changed |= eg_flag_key(ui, key("dly-pp"), "PING-PONG", &mut beat.ping_pong,
-                    "PING-PONG", "Bounce the echoes between left and right.");
+                    "PING-PONG", "bounce the echoes between left and right.");
                 ui.add_space(6.0);
                 changed |= eg_hz_knob(ui, key("dly-hp"), "HP", &mut beat.delay_hp_hz,
                     20.0, 2000.0, d.delay_hp_hz,
-                    "Thins each repeat: cuts lows in the feedback. Double-click resets.");
+                    "thins each repeat: cuts lows in the feedback. double-click resets.");
                 changed |= eg_hz_knob(ui, key("dly-lp"), "LP", &mut beat.delay_lp_hz,
                     500.0, 20_000.0, d.delay_lp_hz,
-                    "Darkens each repeat: cuts highs in the feedback. Double-click resets.");
+                    "darkens each repeat: cuts highs in the feedback. double-click resets.");
             });
         }
         BuiltinEffectKind::Filter => {
@@ -339,35 +339,35 @@ fn draw_beat_fx(
                 ui.vertical(|ui| {
                     changed |= eg_choice_keys(ui, key("flt-mode"), &FilterMode::ALL,
                         &mut beat.filter_mode, FilterMode::label, "MODE",
-                        "Low-pass, high-pass, band-pass or notch.");
+                        "low-pass, high-pass, band-pass or notch.");
                     ui.horizontal(|ui| {
                         changed |= eg_flag_key(ui, key("flt-24"), "24 DB", &mut beat.slope_24,
-                            "SLOPE", "On: steep 24 dB per octave. Off: gentle 12 dB.");
+                            "SLOPE", "on: steep 24 dB per octave. off: gentle 12 dB.");
                         changed |= eg_choice_keys(ui, key("flt-shape"), &LfoShape::ALL,
                             &mut beat.lfo_shape, LfoShape::label, "LFO SHAPE",
-                            "Waveform that moves the cutoff.");
+                            "waveform that moves the cutoff.");
                     });
                 });
             });
             ui.horizontal(|ui| {
                 changed |= eg_hz_knob(ui, key("flt-cut"), "CUTOFF", &mut beat.cutoff_hz,
-                    20.0, 20_000.0, d.cutoff_hz, "Filter frequency. Double-click resets.");
+                    20.0, 20_000.0, d.cutoff_hz, "filter frequency. double-click resets.");
                 changed |= eg_device_knob(ui, key("flt-res"), "RESO", &mut beat.resonance,
                     0.0..=1.0, d.resonance, percent,
-                    "Peak at the cutoff. Safe at maximum. Double-click resets.");
+                    "peak at the cutoff. safe at maximum. double-click resets.");
                 changed |= eg_device_knob(ui, key("flt-drive"), "DRIVE",
                     &mut beat.filter_drive_db, 0.0..=24.0, d.filter_drive_db,
-                    |v| format!("{v:.1} dB"), "Saturates the input before the filter. Double-click resets.");
+                    |v| format!("{v:.1} dB"), "saturates the input before the filter. double-click resets.");
                 changed |= eg_choice_knob(ui, key("flt-sync"), "LFO RATE", &LfoSync::ALL,
                     &mut beat.lfo_sync, d.lfo_sync, LfoSync::label,
-                    "LFO cycle in notes, locked to the song, or FREE for Hz.");
+                    "lfo cycle in notes, locked to the song, or free for Hz.");
                 ui.add_enabled_ui(beat.lfo_sync == LfoSync::Free, |ui| {
                     changed |= eg_hz_knob(ui, key("flt-hz"), "LFO HZ", &mut beat.lfo_hz,
-                        0.05, 20.0, d.lfo_hz, "LFO speed when LFO RATE is FREE. Double-click resets.");
+                        0.05, 20.0, d.lfo_hz, "lfo speed when lfo rate is free. double-click resets.");
                 });
                 changed |= eg_device_knob(ui, key("flt-depth"), "DEPTH", &mut beat.lfo_depth,
                     0.0..=1.0, d.lfo_depth, |v| format!("±{:.1} oct", v * 4.0),
-                    "How far the LFO sweeps the cutoff. Double-click resets.");
+                    "how far the lfo sweeps the cutoff. double-click resets.");
             });
         }
         BuiltinEffectKind::Saturator => {
@@ -377,20 +377,20 @@ fn draw_beat_fx(
                 ui.add_space(4.0);
                 changed |= eg_choice_keys(ui, key("sat-curve"), &SatCurve::ALL,
                     &mut beat.sat_curve, SatCurve::label, "CURVE",
-                    "Soft is warm, hard clips (oversampled), tape is gentle and uneven.");
+                    "soft is warm, hard clips (oversampled), tape is gentle and uneven.");
             });
             ui.horizontal(|ui| {
                 changed |= eg_device_knob(ui, key("sat-drive"), "DRIVE", &mut beat.sat_drive_db,
                     0.0..=36.0, d.sat_drive_db, |v| format!("{v:.1} dB"),
-                    "How hard the signal hits the curve. Double-click resets.");
+                    "how hard the signal hits the curve. double-click resets.");
                 changed |= eg_device_knob(ui, key("sat-tone"), "TONE", &mut beat.sat_tone_db,
                     -6.0..=6.0, d.sat_tone_db, |v| format!("{v:+.1} dB"),
-                    "Tilts darker or brighter. Double-click resets.");
+                    "tilts darker or brighter. double-click resets.");
                 changed |= eg_device_knob(ui, key("sat-out"), "OUTPUT", &mut beat.sat_output_db,
                     -24.0..=6.0, d.sat_output_db, |v| format!("{v:+.1} dB"),
-                    "Level after the curve. Double-click resets.");
+                    "level after the curve. double-click resets.");
                 changed |= eg_device_knob(ui, key("sat-wet"), "WET", &mut effect.wet,
-                    0.0..=1.0, defaults.wet, percent, "Dry to saturated blend. Double-click resets.");
+                    0.0..=1.0, defaults.wet, percent, "dry to saturated blend. double-click resets.");
             });
         }
         BuiltinEffectKind::Limiter => {
@@ -407,13 +407,13 @@ fn draw_beat_fx(
                 ui.add_space(6.0);
                 changed |= eg_device_knob(ui, key("lim-gain"), "GAIN", &mut beat.limiter_gain_db,
                     0.0..=24.0, d.limiter_gain_db, |v| format!("+{v:.1} dB"),
-                    "Pushes the level into the limiter. Double-click resets.");
+                    "pushes the level into the limiter. double-click resets.");
                 changed |= eg_device_knob(ui, key("lim-ceil"), "CEILING", &mut beat.ceiling_db,
                     -12.0..=0.0, d.ceiling_db, |v| format!("{v:.1} dB"),
-                    "The output never goes above this. Double-click resets.");
+                    "the output never goes above this. double-click resets.");
                 changed |= eg_device_knob(ui, key("lim-rel"), "RELEASE", &mut effect.release_ms,
                     10.0..=1000.0, defaults.release_ms, |v| format!("{v:.0} ms"),
-                    "How fast it lets go after a peak. Double-click resets.");
+                    "how fast it lets go after a peak. double-click resets.");
             });
         }
         BuiltinEffectKind::Chorus => {
@@ -428,7 +428,7 @@ fn draw_beat_fx(
                     &mut chorus.sync,
                     defaults_chorus.sync,
                     LfoSync::label,
-                    "Tempo-locked modulation period.",
+                    "tempo-locked modulation period.",
                 );
                 ui.add_enabled_ui(chorus.sync == LfoSync::Free, |ui| {
                     changed |= eg_hz_knob(
@@ -439,7 +439,7 @@ fn draw_beat_fx(
                         0.05,
                         20.0,
                         defaults_chorus.rate_hz,
-                        "Free modulation frequency.",
+                        "free modulation frequency.",
                     );
                 });
                 changed |= eg_device_knob(
@@ -450,7 +450,7 @@ fn draw_beat_fx(
                     0.0..=1.0,
                     defaults_chorus.depth,
                     percent,
-                    "How far the delay times move.",
+                    "how far the delay times move.",
                 );
                 changed |= eg_device_knob(
                     ui,
@@ -460,7 +460,7 @@ fn draw_beat_fx(
                     2.0..=30.0,
                     defaults_chorus.delay_ms,
                     |v| format!("{v:.1} ms"),
-                    "Center delay time.",
+                    "center delay time.",
                 );
                 changed |= eg_device_knob(
                     ui,
@@ -470,7 +470,7 @@ fn draw_beat_fx(
                     0.0..=1.0,
                     defaults_chorus.spread,
                     percent,
-                    "Phase offset between left and right.",
+                    "phase offset between left and right.",
                 );
                 changed |= eg_device_knob(
                     ui,
@@ -480,7 +480,7 @@ fn draw_beat_fx(
                     -0.75..=0.75,
                     defaults_chorus.feedback,
                     |v| format!("{:+.0}%", v * 100.0),
-                    "Amount fed back into each channel's delay.",
+                    "amount fed back into each channel's delay.",
                 );
                 changed |= eg_choice_knob(
                     ui,
@@ -494,7 +494,7 @@ fn draw_beat_fx(
                         3 => "3",
                         _ => "4",
                     },
-                    "Number of phase-staggered delay voices.",
+                    "number of phase-staggered delay voices.",
                 );
                 changed |= eg_choice_knob(
                     ui,
@@ -504,7 +504,7 @@ fn draw_beat_fx(
                     &mut chorus.ensemble,
                     defaults_chorus.ensemble,
                     |v| if v { "ON" } else { "OFF" },
-                    "Blend a second modulation harmonic into each voice.",
+                    "blend a second modulation harmonic into each voice.",
                 );
                 changed |= eg_device_knob(
                     ui,
@@ -514,7 +514,7 @@ fn draw_beat_fx(
                     0.0..=1.0,
                     defaults.wet,
                     percent,
-                    "Blend between original and delayed audio.",
+                    "blend between original and delayed audio.",
                 );
             });
         }
@@ -523,12 +523,12 @@ fn draw_beat_fx(
             ui.horizontal(|ui| {
                 changed |= eg_device_knob(ui, key("crush-bits"), "BITS", &mut beat.bits,
                     1.0..=16.0, d.bits, |v| format!("{v:.1}"),
-                    "Fewer bits is grittier. 16 is clean. Double-click resets.");
+                    "fewer bits is grittier. 16 is clean. double-click resets.");
                 changed |= eg_device_knob(ui, key("crush-ds"), "DOWNSAMPLE", &mut beat.downsample,
                     1.0..=50.0, d.downsample, |v| format!("{v:.1}x"),
-                    "Holds each sample this many times for aliasing grit. Double-click resets.");
+                    "holds each sample this many times for aliasing grit. double-click resets.");
                 changed |= eg_device_knob(ui, key("crush-wet"), "WET", &mut effect.wet,
-                    0.0..=1.0, defaults.wet, percent, "Dry to crushed blend. Double-click resets.");
+                    0.0..=1.0, defaults.wet, percent, "dry to crushed blend. double-click resets.");
             });
         }
         _ => {}

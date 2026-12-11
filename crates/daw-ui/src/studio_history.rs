@@ -226,7 +226,7 @@ impl Studio {
 
     fn history_step(&mut self, redo: bool) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.error = Some("Finish recording before Undo or Redo".into());
+            self.error = Some("finish recording before undo or redo".into());
             return;
         }
         let selection = self.editor_selection();
@@ -237,7 +237,7 @@ impl Studio {
         self.session_active.retain(|track,clip|
             self.project.tracks.iter().any(|t| t.id == *track && t.session_slots.values().any(|c|c.id == *clip)));
         self.dirty = true;
-        self.status = if redo {"Redid project edit".into()} else {"Undid project edit".into()};
+        self.status = if redo {"redid project edit".into()} else {"undid project edit".into()};
         // Automation point indices refer to the pre-undo lanes.
         self.automation_selected.clear();
         self.sync_native_handles();
@@ -289,12 +289,12 @@ impl Studio {
         let position = self.history.position();
         let mut open = true;
         let mut chosen = None;
-        egui::Window::new("HISTORY")
+        eg_window("history")
             .open(&mut open)
             .default_size(Vec2::new(300.0, 360.0))
             .resizable(true)
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("Click a step to jump there. It runs the same undo and redo as Ctrl+Z and Ctrl+Shift+Z.")
+                ui.label(egui::RichText::new("click a step to jump there. it runs the same undo and redo as ctrl+z and ctrl+shift+z.")
                     .font(eg_mono(10.0)).color(EG_ASH));
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {

@@ -29,32 +29,32 @@ fn midi_fx_banks(kind: MidiEffectKind) -> &'static [(&'static str, &'static [u16
     use MidiEffectKind::*;
     match kind {
         Arp => &[
-            ("Pattern", &[0, 1, 2, 3, 4, 6]),
-            ("Timing", &[10, 11, 12, 7, 8]),
-            ("Expression", &[5, 15, 9, 13, 14]),
+            ("pattern", &[0, 1, 2, 3, 4, 6]),
+            ("timing", &[10, 11, 12, 7, 8]),
+            ("expression", &[5, 15, 9, 13, 14]),
         ],
         Chord => &[
-            ("Voicing", &[0, 1, 2, 3, 4, 5]),
-            ("Velocities", &[8, 9, 10, 11, 12, 13]),
-            ("Options", &[6, 7]),
+            ("voicing", &[0, 1, 2, 3, 4, 5]),
+            ("velocities", &[8, 9, 10, 11, 12, 13]),
+            ("options", &[6, 7]),
         ],
-        Scale => &[("Scale", &[0, 1, 2, 3])],
-        NoteLength => &[("Timing", &[4, 0, 3, 1, 2])],
-        Random => &[("Variation", &[0, 1, 2, 3, 4])],
-        Velocity => &[("Dynamics", &[0, 1, 5, 2, 3, 4])],
-        Pitch => &[("Transpose", &[0, 1, 2])],
+        Scale => &[("scale", &[0, 1, 2, 3])],
+        NoteLength => &[("timing", &[4, 0, 3, 1, 2])],
+        Random => &[("variation", &[0, 1, 2, 3, 4])],
+        Velocity => &[("dynamics", &[0, 1, 5, 2, 3, 4])],
+        Pitch => &[("transpose", &[0, 1, 2])],
     }
 }
 
 fn midi_fx_title(kind: MidiEffectKind) -> &'static str {
     match kind {
-        MidiEffectKind::Arp => "Arpeggiator",
-        MidiEffectKind::Chord => "Chord",
-        MidiEffectKind::Scale => "Scale",
-        MidiEffectKind::NoteLength => "Note Length",
-        MidiEffectKind::Random => "Random",
-        MidiEffectKind::Velocity => "Velocity",
-        MidiEffectKind::Pitch => "Pitch",
+        MidiEffectKind::Arp => "arpeggiator",
+        MidiEffectKind::Chord => "chord",
+        MidiEffectKind::Scale => "scale",
+        MidiEffectKind::NoteLength => "note length",
+        MidiEffectKind::Random => "random",
+        MidiEffectKind::Velocity => "velocity",
+        MidiEffectKind::Pitch => "pitch",
     }
 }
 
@@ -131,11 +131,11 @@ impl Studio {
                     .color(EG_BONE),
             );
             if let Some(previous) = editor.dock_height {
-                if ui.button("Dock editor").clicked() {
+                if ui.button("dock editor").clicked() {
                     self.detail_height = previous;
                     editor.dock_height = None;
                 }
-            } else if compact && ui.button("Expand editor").clicked() {
+            } else if compact && ui.button("expand editor").clicked() {
                 editor.dock_height = Some(self.detail_height);
                 // detail_panel applies its existing clamp on the next frame.
                 self.detail_height = f32::MAX;
@@ -332,26 +332,26 @@ fn midi_fx_controls(
                 .add_enabled(
                     editing,
                     egui::Button::new(if effect.enabled {
-                        egui::RichText::new("● Enabled").color(EG_EMBER)
+                        egui::RichText::new("enabled").color(EG_EMBER)
                     } else {
-                        egui::RichText::new("○ Bypassed").color(EG_BONE)
+                        egui::RichText::new("bypassed").color(EG_BONE)
                     }),
                 )
-                .on_hover_text("Toggle MIDI effect bypass")
+                .on_hover_text("toggle midi effect bypass")
                 .clicked()
             {
                 edits.push(MidiFxEdit::Bypass);
             }
             ui.add_enabled_ui(editing, |ui| {
-                ui.menu_button("Chain actions", |ui| {
+                ui.menu_button("chain actions", |ui| {
                     for (allowed, label, action) in [
-                        (position > 0, "Move earlier", MidiFxEdit::Earlier),
+                        (position > 0, "move earlier", MidiFxEdit::Earlier),
                         (
                             position + 1 < effects.len(),
-                            "Move later",
+                            "move later",
                             MidiFxEdit::Later,
                         ),
-                        (true, "Remove", MidiFxEdit::Remove),
+                        (true, "remove", MidiFxEdit::Remove),
                     ] {
                         if ui.add_enabled(allowed, egui::Button::new(label)).clicked() {
                             edits.push(action);
@@ -433,7 +433,7 @@ fn midi_fx_control(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button("A")
-                        .on_hover_text(format!("Show {} automation in Arrangement", info.name))
+                        .on_hover_text(format!("show {} automation in arrangement", info.name))
                         .clicked()
                     {
                         *lane = Some(param);
@@ -512,8 +512,8 @@ fn midi_fx_control(
                     || (info.taper == ParamTaper::Stepped && info.max - info.min <= 24.0);
                 if discrete
                     && ui
-                        .small_button("Reset")
-                        .on_hover_text(format!("Reset {} to default", info.name))
+                        .small_button("reset")
+                        .on_hover_text(format!("reset {} to default", info.name))
                         .clicked()
                 {
                     value = info.default;

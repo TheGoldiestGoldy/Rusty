@@ -449,9 +449,9 @@ impl Studio {
             self.park_driver();
         }
         self.status = if missing {
-            format!("MIDI input disconnected: {port}")
+            format!("midi input disconnected: {port}")
         } else {
-            format!("MIDI input off: {port}")
+            format!("midi input off: {port}")
         };
     }
 
@@ -479,11 +479,11 @@ impl Studio {
         );
         let result = (|| -> Result<MidiInputConnection<()>, String> {
             let mut input = MidiInput::new("Rusty input")
-                .map_err(|e| format!("Initialize MIDI: {e}"))?;
+                .map_err(|e| format!("initialize midi: {e}"))?;
             input.ignore(Ignore::None);
             let port = input.ports().into_iter()
                 .find(|port| input.port_name(port).ok().as_deref() == Some(port_name))
-                .ok_or_else(|| format!("MIDI port no longer available: {port_name}"))?;
+                .ok_or_else(|| format!("midi port no longer available: {port_name}"))?;
             let overflow = Arc::clone(&self.midi_overflow);
             input.connect(&port, "Rusty live keyboard", move |_at, bytes, _| {
                 // Stamp first: this is when the key reached the computer.
@@ -492,14 +492,14 @@ impl Studio {
                     && sender.try_send(router.route(message, time_ns)).is_err() {
                         overflow.store(true, Ordering::Release);
                     }
-            }, ()).map_err(|e| format!("Connect MIDI: {e}"))
+            }, ()).map_err(|e| format!("connect midi: {e}"))
         })();
         match result {
             Ok(connection) => {
                 self.midi_connections.insert(port_name.to_owned(), connection);
                 self.midi_receivers.push((port_name.to_owned(), receiver));
                 self.midi_port_track_flags.insert(port_name.to_owned(), track_enabled);
-                self.status = format!("MIDI input connected: {port_name}");
+                self.status = format!("midi input connected: {port_name}");
                 self.error = None;
                 if !self.playing {
                     self.start_midi_monitor();
@@ -589,7 +589,7 @@ impl Studio {
                     Ok(event) => events.push(event),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        self.error = Some(format!("MIDI port disconnected: {port}. Reconnect in Devices."));
+                        self.error = Some(format!("midi port disconnected: {port}. reconnect in devices."));
                         break;
                     }
                 }
@@ -605,7 +605,7 @@ impl Studio {
             }
             self.finish_midi_take();
             self.midi_release_held_notes();
-            self.error = Some("MIDI input overflow. Active notes were released.".into());
+            self.error = Some("midi input overflow. active notes were released.".into());
             return;
         }
         for routed in events {
@@ -627,7 +627,7 @@ impl Studio {
                 && !ctx.input(|input| input.modifiers.any())
             {
                 self.computer_keyboard = true;
-                self.status = "Computer keyboard MIDI on: A-K plays, Z/X octave, C/V velocity".into();
+                self.status = "computer keyboard midi on: a-k plays, z/x octave, c/v velocity".into();
             }
             return;
         }
@@ -835,22 +835,22 @@ impl Studio {
     /// the clock slice and appears there when clock input ships.
     fn midi_device_editor(&mut self, ui: &mut egui::Ui, in_settings: bool) {
         ui.separator();
-        ui.heading("Hardware MIDI");
-        ui.weak("Enable Track for notes to the selected track and Remote for MIDI learn. Ports reconnect when plugged back in.");
+        eg_group_row(ui, "hardware midi", None);
+        ui.weak("enable track for notes to the selected track and remote for midi learn. ports reconnect when plugged back in.");
         let ports = Self::midi_input_ports();
         let mut change: Option<(String, bool, bool, bool)> = None;
         for name in &ports {
             let setting = self.midi_port_setting(name);
             let connected = self.midi_connections.contains_key(name);
             ui.horizontal(|ui| {
-                let label = if connected { format!("● {name}") } else { format!("○ {name}") };
+                let label = if connected { format!("{name} · on") } else { format!("{name} · off") };
                 ui.add_sized(Vec2::new(260.0, 18.0), egui::Label::new(egui::RichText::new(label).font(eg_mono(10.0))))
-                    .help("MIDI PORT", "Stable ALSA port name. Settings follow the name across reconnects.");
+                    .help("MIDI PORT", "stable alsa port name. settings follow the name across reconnects.");
                 let mut track = setting.track;
                 let mut remote = setting.remote;
                 let sync = setting.sync;
-                if ui.checkbox(&mut track, "TRACK").help("TRACK", "Play this port's notes on the selected MIDI track, honouring its port and channel filter.").changed()
-                    || ui.checkbox(&mut remote, "REMOTE").help("REMOTE", "Send this port to MIDI learn and the saved mappings.").changed()
+                if ui.checkbox(&mut track, eg_legend("TRACK")).help("TRACK", "play this port's notes on the selected midi track, honouring its port and channel filter.").changed()
+                    || ui.checkbox(&mut remote, eg_legend("REMOTE")).help("REMOTE", "send this port to midi learn and the saved mappings.").changed()
                 {
                     change = Some((name.clone(), track, remote, sync));
                 }
@@ -860,7 +860,7 @@ impl Studio {
             self.midi_set_port_flag(&name, track, remote, sync);
         }
         if ports.is_empty() {
-            ui.weak("No ALSA MIDI input ports found. Plug a controller in and it appears within a second.");
+            ui.weak("no alsa midi input ports found. plug a controller in and it appears within a second.");
         }
         if let Some(name) = self.midi_port_targets.keys().next() {
             let held = if self.midi_held.is_empty() {
@@ -870,7 +870,7 @@ impl Studio {
             };
             ui.small(format!("{} listening · {held}", name));
         }
-        if in_settings && ui.button("All notes off").help("ALL NOTES OFF", "Release every held MIDI note.").clicked() {
+        if in_settings && ui.button("all notes off").help("ALL NOTES OFF", "release every held midi note.").clicked() {
             self.midi_release_held_notes();
         }
         ui.separator();
@@ -884,10 +884,10 @@ impl Studio {
         let Some(track_id) = self.selected_track.filter(|id| {
             self.project.tracks.iter().any(|track| track.id == *id && track.kind == TrackKind::Midi)
         }) else {
-            ui.weak("Select a MIDI track to set its input port and channel.");
+            ui.weak("select a midi track to set its input port and channel.");
             return;
         };
-        ui.heading("Track MIDI input");
+        eg_group_row(ui, "track midi input", None);
         let ports = Self::midi_input_ports();
         let current = self.project.tracks.iter()
             .find(|track| track.id == track_id)
@@ -896,10 +896,10 @@ impl Studio {
         let mut next = current.clone();
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("rustie_track_midi_port")
-                .selected_text(current.port.as_deref().unwrap_or("All ports"))
+                .selected_text(current.port.as_deref().unwrap_or("all ports"))
                 .width(240.0)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(current.port.is_none(), "All ports").clicked() {
+                    if ui.selectable_label(current.port.is_none(), "all ports").clicked() {
                         next.port = None;
                     }
                     for name in &ports {
@@ -909,16 +909,16 @@ impl Studio {
                     }
                 });
             let channel_text = current.channel
-                .map_or_else(|| "All channels".to_owned(), |channel| format!("Channel {}", channel + 1));
+                .map_or_else(|| "all channels".to_owned(), |channel| format!("channel {}", channel + 1));
             egui::ComboBox::from_id_salt("rustie_track_midi_channel")
                 .selected_text(channel_text)
                 .width(150.0)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(current.channel.is_none(), "All channels").clicked() {
+                    if ui.selectable_label(current.channel.is_none(), "all channels").clicked() {
                         next.channel = None;
                     }
                     for channel in 0..16u8 {
-                        let label = format!("Channel {}", channel + 1);
+                        let label = format!("channel {}", channel + 1);
                         if ui.selectable_label(current.channel == Some(channel), label).clicked() {
                             next.channel = Some(channel);
                         }
@@ -940,7 +940,7 @@ impl Studio {
         }) else {
             return;
         };
-        ui.heading("MIDI out · external instrument");
+        eg_group_row(ui, "midi out · external instrument", None);
         let outputs = Self::midi_output_ports();
         let current = self.project.tracks.iter()
             .find(|track| track.id == track_id)
@@ -954,10 +954,10 @@ impl Studio {
         let mut changed = false;
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("rustie_midi_out_port")
-                .selected_text(if next.port.is_empty() { "No MIDI out" } else { &next.port })
+                .selected_text(if next.port.is_empty() { "no midi out" } else { &next.port })
                 .width(240.0)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(next.port.is_empty(), "No MIDI out").clicked() {
+                    if ui.selectable_label(next.port.is_empty(), "no midi out").clicked() {
                         next.port.clear();
                         changed = true;
                     }
@@ -978,13 +978,13 @@ impl Studio {
         });
         if !next.port.is_empty() {
             let sources = self.input_devices_snapshot();
-            let return_name = next.return_input.clone().unwrap_or_else(|| "No return input".to_owned());
+            let return_name = next.return_input.clone().unwrap_or_else(|| "no return input".to_owned());
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("rustie_external_return")
                     .selected_text(&return_name)
                     .width(240.0)
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(next.return_input.is_none(), "No return input").clicked() {
+                        if ui.selectable_label(next.return_input.is_none(), "no return input").clicked() {
                             next.return_input = None;
                             changed = true;
                         }
@@ -1006,8 +1006,8 @@ impl Studio {
                     changed = true;
                 }
             });
-            ui.small("Latency trims the external synth's audio return when it is recorded.");
-            if ui.button("Create external return track").help("RETURN", "Add the audio track that records the external instrument and applies this latency.").clicked() {
+            ui.small("latency trims the external synth's audio return when it is recorded.");
+            if ui.button("create external return track").help("RETURN", "add the audio track that records the external instrument and applies this latency.").clicked() {
                 self.create_external_return_track(track_id, &next);
             }
         }
@@ -1035,12 +1035,12 @@ impl Studio {
     /// input calibration, so the existing recording path aligns the take.
     fn create_external_return_track(&mut self, midi_track_id: u64, route: &MidiOutRoute) {
         let Some(source) = route.return_input.clone() else {
-            self.error = Some("Choose the external instrument's return input first".into());
+            self.error = Some("choose the external instrument's return input first".into());
             return;
         };
         let name = self.project.tracks.iter()
             .find(|track| track.id == midi_track_id)
-            .map_or("External".to_owned(), |track| track.name.clone());
+            .map_or("external".to_owned(), |track| track.name.clone());
         let return_name = format!("{name} return");
         let existing = self.project.tracks.iter()
             .find(|track| track.kind == TrackKind::Audio && track.name == return_name)

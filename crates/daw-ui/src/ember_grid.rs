@@ -469,6 +469,28 @@ enum EgKeyStyle {
     Record,
 }
 
+/// Legend for an egui button that acts as a hardware key: the same mono
+/// face and size as `eg_key`, so every key in the chrome reads alike.
+fn eg_legend(text: &str) -> egui::RichText {
+    egui::RichText::new(text).font(eg_mono(11.0))
+}
+
+/// Point size of a symbol legend: about half the key's short side, so a
+/// glyph never crowds its key. 22 px keys get 11 pt, 40 px keys get 16 pt.
+fn eg_key_glyph_size(size: Vec2) -> f32 {
+    (size.min_elem() * 0.5).clamp(9.0, 16.0)
+}
+
+/// Every lettered legend (M, S, TAP, SAVE) is the same mono 11 face; only a
+/// symbol legend (▶ ■ ‹ › ↻) is drawn in the interface face, scaled to fit.
+fn eg_key_legend_font(label: &str, size: Vec2) -> egui::FontId {
+    if label.chars().any(char::is_alphanumeric) {
+        eg_mono(11.0)
+    } else {
+        eg_ui(eg_key_glyph_size(size))
+    }
+}
+
 /// Square hardware key. `on` lights the LED (or fills a Primary key).
 fn eg_key(
     ui: &mut egui::Ui,
@@ -514,19 +536,18 @@ fn eg_key(
         EgKeyStyle::Record => EG_REC,
         _ => EG_EMBER,
     };
-    // Small step keys (under 24 pt) have no room for an LED.
-    if style != EgKeyStyle::Primary && size.x >= 24.0 {
+    // Keys under 30 pt wide (M, S, ‹, ›) have no room for an LED.
+    if style != EgKeyStyle::Primary && size.x >= 30.0 {
         eg_led(&painter, Pos2::new(body.right() - 7.0, body.top() + 7.0), on, led_color);
     }
     let text_color = if style == EgKeyStyle::Record { EG_REC } else if on && style == EgKeyStyle::Toggle { EG_EMBER } else { text };
     if label == "●" {
         // Archivo has no black circle; paint it so the key never shows tofu.
-        painter.circle_filled(body.center(), 6.5, text_color);
+        painter.circle_filled(body.center(), eg_key_glyph_size(size) * 0.4, text_color);
         return response;
     }
-    let glyph = label.chars().count() <= 2;
     painter.text(body.center(), egui::Align2::CENTER_CENTER, label,
-        if glyph { eg_ui(16.0) } else { eg_mono(11.0) }, text_color);
+        eg_key_legend_font(label, size), text_color);
     response
 }
 
@@ -612,34 +633,175 @@ fn eg_scope(painter: &egui::Painter, rect: Rect, samples: &[f32]) {
 
 /// Tiny spaced uppercase label: "labels whisper, values speak".
 fn eg_label(painter: &egui::Painter, pos: Pos2, align: egui::Align2, text: &str, color: Color32) -> Rect {
-    let spaced: String = text
-        .to_uppercase()
+    // Silkscreen is uppercase, but unit symbols keep their standard case.
+    let upper: String = text
+        .split(' ')
+        .map(|word| match word {
+            "dB" | "db" | "DB" => "dB".to_string(),
+            "Hz" | "hz" | "HZ" => "Hz".to_string(),
+            "kHz" | "khz" | "KHZ" => "kHz".to_string(),
+            "ms" | "MS" => "ms".to_string(),
+            _ => word.to_uppercase(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let spaced: String = upper
         .chars()
         .flat_map(|ch| [ch, '\u{2009}'])
         .collect();
     painter.text(pos, align, spaced.trim_end(), eg_mono(9.5), color)
 }
 
+/// Rusty's closed glyph vocabulary for lists, category keys and empty states.
+/// Each glyph is a few 1 px strokes inside a square; add new ones only through
+/// the registry in `.agents/skills/rusty-design/references/rusty-adaptation.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EgGlyph {
-    Square,
+    /// An audio effect: a knob with its pointer.
     Circle,
+    /// Audio: a decaying wave.
     Wave,
+    /// An instrument: three keys.
+    Keys,
+    /// A MIDI effect: rising event dots.
+    Dots,
+    /// A plug-in: a socket with two pins.
+    Plug,
+    /// A folder on disk.
+    Folder,
+    /// A MIDI file: a note head and stem.
+    Note,
+    /// The factory library: a crate.
+    Crate,
+    /// Everything: four cells.
+    Grid,
+    /// Saved settings: two stacked cards.
+    Stack,
 }
 
-/// Group header band inside a list: spaced mono label on carbon, optional count.
-fn eg_group_row(ui: &mut egui::Ui, label: &str, count: Option<usize>) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, EG_CARBON);
-    eg_label(&painter, rect.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, label, EG_ASH);
-    if let Some(count) = count {
-        painter.text(rect.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER,
-            count.to_string(), eg_mono(9.5), EG_ASH);
+/// Draw one glyph centred in `rect` with 1 px strokes.
+fn eg_glyph_icon(painter: &egui::Painter, rect: Rect, glyph: EgGlyph, ink: Color32) {
+    let stroke = Stroke::new(1.0_f32, ink);
+    let side = rect.width().min(rect.height());
+    let r = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    let c = r.center();
+    let at = |x: f32, y: f32| Pos2::new(r.left() + x * side, r.top() + y * side);
+    match glyph {
+        EgGlyph::Circle => {
+            painter.circle_stroke(c, side * 0.45, stroke);
+            painter.line_segment([c, c + Vec2::angled(-2.3) * side * 0.32], stroke);
+        }
+        EgGlyph::Wave => {
+            let points = (0..=12)
+                .map(|step| {
+                    let t = step as f32 / 12.0;
+                    at(t, 0.5 + (t * 9.5).sin() * 0.36 * (1.0 - t * 0.8))
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
+        }
+        EgGlyph::Keys => {
+            let body = Rect::from_min_max(at(0.0, 0.12), at(1.0, 0.88));
+            painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Inside);
+            for third in [1.0 / 3.0, 2.0 / 3.0] {
+                let x = body.left() + body.width() * third;
+                painter.line_segment([Pos2::new(x, body.center().y), Pos2::new(x, body.bottom())], stroke);
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(x - 1.0, body.top()), Pos2::new(x + 1.0, body.center().y + 1.0)),
+                    0.0,
+                    ink,
+                );
+            }
+        }
+        EgGlyph::Dots => {
+            for step in 0..3 {
+                let t = step as f32;
+                painter.circle_filled(at(0.15 + t * 0.35, 0.82 - t * 0.32), (side * 0.11).max(1.2), ink);
+            }
+        }
+        EgGlyph::Plug => {
+            let body = Rect::from_min_max(at(0.1, 0.42), at(0.9, 0.98));
+            painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Inside);
+            for x in [0.34, 0.66] {
+                painter.line_segment([at(x, 0.05), at(x, 0.42)], stroke);
+            }
+        }
+        EgGlyph::Folder => {
+            painter.add(egui::Shape::closed_line(
+                vec![at(0.0, 0.18), at(0.38, 0.18), at(0.5, 0.32), at(1.0, 0.32), at(1.0, 0.9), at(0.0, 0.9)],
+                stroke,
+            ));
+        }
+        EgGlyph::Note => {
+            painter.circle_filled(at(0.36, 0.76), side * 0.17, ink);
+            painter.line_segment([at(0.53, 0.76), at(0.53, 0.06)], stroke);
+            painter.line_segment([at(0.53, 0.06), at(0.88, 0.3)], stroke);
+        }
+        EgGlyph::Crate => {
+            painter.add(egui::Shape::line(
+                vec![at(0.0, 0.2), at(0.0, 0.94), at(1.0, 0.94), at(1.0, 0.2)],
+                stroke,
+            ));
+            painter.line_segment([at(0.0, 0.57), at(1.0, 0.57)], stroke);
+        }
+        EgGlyph::Stack => {
+            painter.rect_stroke(Rect::from_min_max(at(0.0, 0.3), at(0.76, 1.0)), 1.0, stroke, egui::StrokeKind::Inside);
+            painter.add(egui::Shape::line(vec![at(0.24, 0.3), at(0.24, 0.0), at(1.0, 0.0), at(1.0, 0.7), at(0.76, 0.7)], stroke));
+        }
+        EgGlyph::Grid => {
+            for (x, y) in [(0.0, 0.0), (0.56, 0.0), (0.0, 0.56), (0.56, 0.56)] {
+                painter.rect_stroke(Rect::from_min_size(at(x, y), Vec2::splat(side * 0.44)), 1.0, stroke, egui::StrokeKind::Inside);
+            }
+        }
     }
 }
 
-/// 28 px library row: glyph, name (truncated), mono tag on the right.
+/// A count that fits a small key: two digits up to 99, then 1.2k style.
+fn eg_compact_count(count: usize) -> String {
+    match count {
+        0..=99 => format!("{count:02}"),
+        100..=999 => count.to_string(),
+        _ if count < 10_000 => format!("{:.1}k", count as f64 / 1000.0),
+        _ => format!("{}k", count / 1000),
+    }
+}
+
+/// Group header inside a list: a spaced mono legend over a hairline, with an
+/// optional real count on the right.
+fn eg_group_row(ui: &mut egui::Ui, label: &str, count: Option<usize>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let y = rect.bottom() - 9.0;
+    eg_label(&painter, Pos2::new(rect.left() + 2.0, y), egui::Align2::LEFT_CENTER, label, EG_ASH);
+    if let Some(count) = count {
+        painter.text(Pos2::new(rect.right() - 2.0, y), egui::Align2::RIGHT_CENTER,
+            format!("{count:02}"), eg_mono(9.5), EG_ASH);
+    }
+    painter.line_segment(
+        [Pos2::new(rect.left(), rect.bottom() - 0.5), Pos2::new(rect.right(), rect.bottom() - 0.5)],
+        Stroke::new(1.0_f32, EG_LINE),
+    );
+}
+
+/// What one Library row shows. `name` may hold a code and a description
+/// separated by two spaces ("PNO-1  acoustic piano"): the code is drawn in
+/// ink and the description in dim.
+#[derive(Clone, Copy)]
+struct EgRow<'a> {
+    glyph: EgGlyph,
+    name: &'a str,
+    /// Right-hand tag. "DRAG" draws the grip instead of text.
+    tag: &'a str,
+    selected: bool,
+    enabled: bool,
+    /// Sub-rows (presets) sit one step in, on a tree line.
+    nested: bool,
+    /// Real playback position of an audition, 0..=1.
+    progress: Option<f32>,
+}
+
+/// 28 px library row: glyph, name (truncated), tag. A click selects, a drag
+/// inserts; the row grabs like a physical object.
 fn eg_list_row(
     ui: &mut egui::Ui,
     glyph: EgGlyph,
@@ -648,63 +810,253 @@ fn eg_list_row(
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
+    eg_row(ui, EgRow { glyph, name, tag, selected, enabled, nested: false, progress: None })
+}
+
+fn eg_row(ui: &mut egui::Ui, row: EgRow<'_>) -> egui::Response {
+    let EgRow { glyph, name, tag, selected, enabled, nested, progress } = row;
     // Rows can be clicked (select only) or dragged onto a track to insert.
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), sense);
+    let height = if nested { 24.0 } else { 28.0 };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), sense);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, name.replace("  ", " ")));
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::Grab)
+    } else {
+        response
+    };
+    if response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
     if !ui.is_rect_visible(rect) {
         return response;
     }
     let painter = ui.painter_at(rect);
+    let hovered = enabled && (response.hovered() || response.dragged());
+    let inset = if nested { 18.0 } else { 0.0 };
+    if nested {
+        let x = rect.left() + 14.0;
+        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0_f32, EG_LINE2));
+    }
     if selected {
-        painter.rect_filled(rect, 0.0, EG_GRAPHITE);
-        painter.rect_filled(Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), 0.0, EG_EMBER);
-    } else if response.hovered() && enabled {
-        painter.rect_filled(rect, 0.0, EG_CARBON);
+        // A bracket, not a fill: the row stays black like the rest.
+        let left = rect.left() + inset + 1.0;
+        let (top, bottom) = (rect.top() + 5.0, rect.bottom() - 5.0);
+        let bracket = Stroke::new(2.0_f32, EG_EMBER);
+        painter.line_segment([Pos2::new(left, top), Pos2::new(left, bottom)], bracket);
+        painter.line_segment([Pos2::new(left, top), Pos2::new(left + 4.0, top)], bracket);
+        painter.line_segment([Pos2::new(left, bottom), Pos2::new(left + 4.0, bottom)], bracket);
     }
-    painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, Color32::from_rgb(15, 15, 16)));
-    let ink = if !enabled { EG_SMOKE } else if selected { EG_EMBER } else { EG_ASH };
-    let icon = Rect::from_center_size(rect.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(11.0));
-    match glyph {
-        EgGlyph::Square => {
-            painter.rect_stroke(icon, 2.0, Stroke::new(1.2_f32, ink), egui::StrokeKind::Inside);
+    let ink = if !enabled {
+        EG_SMOKE
+    } else if selected || progress.is_some() {
+        EG_EMBER
+    } else if hovered {
+        EG_BONE
+    } else {
+        EG_ASH
+    };
+    let icon = Rect::from_center_size(rect.left_center() + Vec2::new(inset + 14.0, 0.0), Vec2::splat(if nested { 9.0 } else { 11.0 }));
+    eg_glyph_icon(&painter, icon, glyph, ink);
+
+    // Right side: the grip for draggable devices, otherwise a mono tag.
+    let right = rect.right() - 6.0;
+    let tag_left = if tag == "DRAG" {
+        let grip = if hovered { EG_BONE } else { EG_SMOKE };
+        for column in 0..2 {
+            for line in 0..3 {
+                painter.circle_filled(
+                    Pos2::new(right - 1.0 - column as f32 * 4.0, rect.center().y - 4.0 + line as f32 * 4.0),
+                    1.0,
+                    grip,
+                );
+            }
         }
-        EgGlyph::Circle => {
-            painter.circle_stroke(icon.center(), 5.5, Stroke::new(1.2_f32, ink));
-        }
-        EgGlyph::Wave => {
-            let points = (0..=10)
-                .map(|step| {
-                    let x = icon.left() + step as f32 * icon.width() / 10.0;
-                    let y = icon.center().y + (step as f32 * 1.7).sin() * 4.0 * (1.0 - step as f32 / 12.0);
-                    Pos2::new(x, y)
-                })
-                .collect();
-            painter.add(egui::Shape::line(points, Stroke::new(1.2_f32, ink)));
-        }
-    }
-    let tag_rect = painter.text(rect.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER,
-        tag, eg_mono(9.5), if enabled { EG_ASH } else { EG_SMOKE });
-    let name_left = rect.left() + 28.0;
-    let max_width = (tag_rect.left() - 8.0 - name_left).max(10.0);
-    let galley = ui.painter().layout(
-        name.to_string(),
-        eg_ui(12.0),
-        if enabled { EG_BONE } else { EG_SMOKE },
-        f32::INFINITY,
-    );
-    let text = if galley.size().x > max_width {
+        right - 8.0
+    } else if tag.is_empty() {
+        right
+    } else {
+        painter.text(Pos2::new(right, rect.center().y), egui::Align2::RIGHT_CENTER,
+            tag, eg_mono(9.5), if enabled { EG_ASH } else { EG_SMOKE }).left()
+    };
+
+    let size = if nested { 11.5 } else { 12.0 };
+    let name_left = rect.left() + inset + 28.0;
+    let max_width = (tag_left - 8.0 - name_left).max(10.0);
+    let (primary, secondary) = name.split_once("  ").unwrap_or((name, ""));
+    let primary_ink = if !enabled { EG_SMOKE } else if selected || hovered { EG_BONE } else { EG_BONE.gamma_multiply(0.85) };
+    let fits = |text: &str| ui.painter().layout_no_wrap(text.to_string(), eg_ui(size), EG_BONE).size().x;
+    let primary_text = if fits(primary) > max_width {
         // Truncate with an ellipsis to the space left of the tag.
-        let mut cut = name.to_string();
-        while !cut.is_empty() && ui.painter().layout_no_wrap(format!("{cut}…"), eg_ui(12.0), EG_BONE).size().x > max_width {
+        let mut cut = primary.to_string();
+        while !cut.is_empty() && fits(&format!("{cut}…")) > max_width {
             cut.pop();
         }
         format!("{cut}…")
     } else {
-        name.to_string()
+        primary.to_string()
     };
-    painter.text(Pos2::new(name_left, rect.center().y), egui::Align2::LEFT_CENTER, text,
-        eg_ui(12.0), if enabled { EG_BONE } else { EG_SMOKE });
+    let drawn = painter.text(Pos2::new(name_left, rect.center().y), egui::Align2::LEFT_CENTER,
+        &primary_text, eg_ui(size), primary_ink);
+    if !secondary.is_empty() && primary_text == primary {
+        let room = max_width - drawn.width() - 6.0;
+        if room > 24.0 {
+            let mut text = secondary.to_string();
+            while !text.is_empty() && fits(&text) > room {
+                text.pop();
+                if fits(&format!("{text}…")) <= room {
+                    text.push('…');
+                    break;
+                }
+            }
+            painter.text(Pos2::new(drawn.right() + 6.0, rect.center().y), egui::Align2::LEFT_CENTER,
+                text, eg_ui(size), if enabled { EG_ASH } else { EG_SMOKE });
+        }
+    }
+    if let Some(fraction) = progress {
+        // Honest audition position from the previewer, not a decoration.
+        let y = rect.bottom() - 1.5;
+        let x0 = name_left;
+        let x1 = x0 + (tag_left - 8.0 - x0).max(0.0) * fraction.clamp(0.0, 1.0);
+        painter.line_segment([Pos2::new(x0, y), Pos2::new(tag_left - 8.0, y)], Stroke::new(1.0_f32, EG_LINE));
+        painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.0_f32, EG_EMBER));
+    }
     response
+}
+
+/// Small disclosure row under a list item: chevron, mono legend and count.
+/// Returns whether its children show. `force_open` wins while searching.
+fn eg_disclosure_row(ui: &mut egui::Ui, id: egui::Id, label: &str, count: usize, force_open: Option<bool>) -> bool {
+    let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|data| data.insert_temp(id, open));
+    }
+    let shown = force_open.unwrap_or(open);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, label));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        let ink = if response.hovered() { EG_BONE } else { EG_ASH };
+        let c = Pos2::new(rect.left() + 14.0, rect.center().y);
+        let chevron = if shown {
+            [c + Vec2::new(-3.0, -1.5), c + Vec2::new(0.0, 1.5), c + Vec2::new(3.0, -1.5)]
+        } else {
+            [c + Vec2::new(-1.5, -3.0), c + Vec2::new(1.5, 0.0), c + Vec2::new(-1.5, 3.0)]
+        };
+        painter.add(egui::Shape::line(chevron.to_vec(), Stroke::new(1.0_f32, ink)));
+        let text = painter.text(Pos2::new(rect.left() + 28.0, rect.center().y), egui::Align2::LEFT_CENTER,
+            label, eg_mono(9.5), ink);
+        painter.text(Pos2::new(text.right() + 6.0, rect.center().y), egui::Align2::LEFT_CENTER,
+            format!("{count:02}"), eg_mono(9.5), EG_ASH);
+    }
+    shown
+}
+
+/// Every floating window: black ground and smoke outline (from the theme),
+/// and the title as an uppercase display legend like ARRANGEMENT or SESSION.
+/// The id comes from the title as written, so callers keep lowercase copy.
+///
+/// First-open position steps by a small offset taken from the title, so two
+/// windows opened together do not land exactly on top of each other. Once a
+/// window is shown egui remembers where the user moved it.
+fn eg_window(title: &str) -> egui::Window<'static> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    title.hash(&mut hasher);
+    let step = (hasher.finish() % 6) as f32 * 28.0;
+    egui::Window::new(egui::RichText::new(title.to_uppercase()))
+        .id(egui::Id::new(("eg_window", title.to_owned())))
+        // No collapse arrow on any window.
+        .collapsible(false)
+        .default_pos(Pos2::new(380.0 + step, 140.0 + step))
+}
+
+/// A settings line: `name …… value`, the name dim on the left and the
+/// value right-aligned in mono. Long values are cut, never wrapped; the full
+/// text is in the hover.
+fn eg_value_row(ui: &mut egui::Ui, name: &str, value: &str) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        painter.text(rect.left_center(), egui::Align2::LEFT_CENTER, name, eg_ui(12.0), EG_ASH);
+        let room = (width - 96.0).max(40.0);
+        let font = eg_mono(11.0);
+        let mut shown = value.to_owned();
+        let fits = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), EG_BONE).size().x <= room;
+        if !fits(&shown) {
+            while !shown.is_empty() && !fits(&format!("{shown}…")) {
+                shown.pop();
+            }
+            shown.push('…');
+        }
+        painter.text(rect.right_center(), egui::Align2::RIGHT_CENTER, shown, font, EG_BONE);
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, EG_LINE));
+    }
+    response
+}
+
+/// One size for every card in a device chain (the default voice, a drop
+/// socket), so a chain reads as a row of equal modules.
+const EG_CARD_SIZE: Vec2 = Vec2::new(360.0, 64.0);
+
+/// An empty socket in a chain: a dashed outline the size of a device card
+/// and one line. It brightens while a Library row is being dragged.
+fn eg_drop_slot(ui: &mut egui::Ui, line: &str) {
+    let width = ui.available_width().clamp(120.0, EG_CARD_SIZE.x);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, EG_CARD_SIZE.y), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let dragging = egui::DragAndDrop::has_any_payload(ui.ctx());
+    let ink = if dragging { EG_EMBER } else { EG_LINE2 };
+    let painter = ui.painter_at(rect.expand(1.0));
+    let r = rect.shrink(0.5);
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    for pair in corners.windows(2) {
+        painter.add(egui::Shape::dashed_line(&[pair[0], pair[1]], Stroke::new(1.0_f32, ink), 4.0, 4.0));
+    }
+    let plus = Pos2::new(rect.center().x, rect.center().y - 9.0);
+    painter.line_segment([plus - Vec2::new(5.0, 0.0), plus + Vec2::new(5.0, 0.0)], Stroke::new(1.0_f32, ink));
+    painter.line_segment([plus - Vec2::new(0.0, 5.0), plus + Vec2::new(0.0, 5.0)], Stroke::new(1.0_f32, ink));
+    painter.text(Pos2::new(rect.center().x, rect.center().y + 12.0), egui::Align2::CENTER_CENTER,
+        line, eg_ui(11.0), if dragging { EG_BONE } else { EG_ASH });
+}
+
+/// Empty state: a small object, one plain line and an optional key. The crate
+/// has the screen's one idle detail, a dust mote that drifts down while the
+/// user is around (never with reduced motion).
+fn eg_empty_state(ui: &mut egui::Ui, glyph: EgGlyph, line: &str, key: Option<&str>) -> Option<egui::Response> {
+    let mut pressed = None;
+    ui.add_space(4.0);
+    ui.horizontal_top(|ui| {
+        // Same column and size as a list row's glyph, so the note sits in
+        // the list instead of beside it.
+        let (icon, _) = ui.allocate_exact_size(Vec2::new(28.0, 18.0), Sense::hover());
+        let object = Rect::from_center_size(icon.center(), Vec2::splat(11.0));
+        eg_glyph_icon(ui.painter(), object, glyph, EG_ASH);
+        let (time, quiet) = ui.input(|input| (input.time, input.pointer.time_since_last_movement()));
+        let still = ui.ctx().style().animation_time <= 0.0;
+        if glyph == EgGlyph::Crate && !still && quiet < 60.0 {
+            let phase = (time % 3.0 / 3.0) as f32;
+            let mote = Pos2::new(object.center().x + 2.0, object.top() + 2.0 + phase * (object.height() * 0.5));
+            ui.painter().circle_filled(mote, 1.0, EG_ASH.gamma_multiply(1.0 - phase * 0.6));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        ui.vertical(|ui| {
+            ui.add_space(1.0);
+            ui.add(egui::Label::new(egui::RichText::new(line).font(eg_ui(11.5)).color(EG_ASH)).wrap());
+            if let Some(key) = key {
+                ui.add_space(4.0);
+                let width = ui.painter().layout_no_wrap(key.to_string(), eg_mono(11.0), EG_BONE).size().x + 20.0;
+                pressed = Some(eg_key(ui, key, Vec2::new(width.max(56.0), 20.0), key, false, EgKeyStyle::Toggle));
+            }
+        });
+    });
+    ui.add_space(4.0);
+    pressed
 }
 
 /// Track colour from the Ember/Grid palette: warm tones only, cycled by row.
@@ -745,7 +1097,7 @@ fn eg_track_color_of(track: &daw_core::Track, index: usize) -> Color32 {
 fn eg_panel_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(EG_VOID)
-        .stroke(Stroke::new(1.0_f32, EG_LINE))
+        .stroke(Stroke::new(1.0_f32, EG_LINE2))
         .inner_margin(egui::Margin::same(EG_GRID as i8))
 }
 
@@ -780,7 +1132,7 @@ mod ember_grid_tests {
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 eg_group_row(ui, "Audio effects", Some(37));
-                eg_list_row(ui, EgGlyph::Square, "Reverb", "FX", true, true);
+                eg_list_row(ui, EgGlyph::Keys, "Reverb", "FX", true, true);
                 eg_list_row(ui, EgGlyph::Circle, "Unavailable", "OFF", false, false);
             });
         });
@@ -803,6 +1155,77 @@ mod ember_grid_tests {
             assert!(ratio >= 4.5, "enabled tag contrast: {ratio:.2}:1");
         }
         assert_eq!(text_color("OFF"), EG_SMOKE);
+    }
+
+    /// Every non-ASCII character in a UI string literal must exist in the
+    /// body and mono faces, or it draws as an empty box (tofu).
+    #[test]
+    fn every_ui_glyph_exists_in_the_interface_fonts() {
+        let ctx = eg_test_context();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut missing = std::collections::BTreeMap::<char, String>::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("studio") || !name.ends_with(".rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let source = source.split("#[cfg(test)]\nmod").next().unwrap_or_default();
+            for line in source.lines().filter(|line| !line.trim_start().starts_with("//")) {
+                let code = line.split(" // ").next().unwrap_or_default();
+                for (index, literal) in code.split('"').enumerate() {
+                    // `eg_key` paints a lone "●" itself (record and arm keys).
+                    if index % 2 == 0 || literal == "●" {
+                        continue;
+                    }
+                    for c in literal.chars().filter(|c| !c.is_ascii()) {
+                        let drawable = ctx.fonts_mut(|fonts| {
+                            fonts.has_glyph(&eg_ui(12.0), c) && fonts.has_glyph(&eg_mono(11.0), c)
+                        });
+                        if !drawable {
+                            missing.entry(c).or_insert_with(|| format!("{name}: {}", literal.trim()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "characters without a glyph: {missing:#?}");
+    }
+
+    #[test]
+    fn compact_counts_fit_a_category_key() {
+        assert_eq!(eg_compact_count(0), "00");
+        assert_eq!(eg_compact_count(7), "07");
+        assert_eq!(eg_compact_count(107), "107");
+        assert_eq!(eg_compact_count(1_873), "1.9k");
+        assert_eq!(eg_compact_count(11_873), "11k");
+    }
+
+    #[test]
+    fn a_selected_library_row_is_bracketed_not_filled() {
+        let ctx = eg_test_context();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                eg_list_row(ui, EgGlyph::Keys, "PNO-1  piano", "DRAG", true, true);
+            });
+        });
+        let shapes: Vec<_> = output.shapes.iter().map(|clipped| &clipped.shape).collect();
+        // No row-wide fill: lists stay black, selection is a bracket.
+        assert!(!shapes.iter().any(|shape| matches!(shape,
+            egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT
+                && rect.rect.width() > 100.0 && rect.rect.height() <= 28.0)));
+        assert!(shapes.iter().any(|shape| matches!(shape,
+            egui::Shape::LineSegment { stroke, .. } if stroke.color == EG_EMBER)));
+        // "DRAG" becomes a grip, never text; the code and the description
+        // are drawn as two runs.
+        let texts: Vec<String> = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+            _ => None,
+        }).collect();
+        assert!(!texts.iter().any(|text| text == "DRAG"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "PNO-1") && texts.iter().any(|text| text == "piano"), "{texts:?}");
     }
 
     #[test]

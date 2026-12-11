@@ -117,13 +117,13 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
     let key = info.target.key();
     let mut action = None;
     if !info.enabled {
-        ui.weak("Finish the take to change presets or compare A/B.");
+        ui.weak("finish the take to change presets or compare a/b.");
         return None;
     }
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("preset").font(eg_mono(8.5)).color(EG_ASH));
         if eg_key(ui, ("preset-prev", key), Vec2::new(18.0, 18.0), "‹", false, EgKeyStyle::Toggle)
-            .help("PREVIOUS PRESET", "Load the previous factory or user preset for this device.")
+            .help("PREVIOUS PRESET", "load the previous factory or user preset for this device.")
             .clicked()
         {
             action = Some(PresetAction::Browse(info.target, -1));
@@ -139,7 +139,7 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
         )
         .on_hover_text(format!("{} preset. {} means edited settings.", info.kind_label, "CUSTOM"));
         if eg_key(ui, ("preset-next", key), Vec2::new(18.0, 18.0), "›", false, EgKeyStyle::Toggle)
-            .help("NEXT PRESET", "Load the next factory or user preset for this device.")
+            .help("NEXT PRESET", "load the next factory or user preset for this device.")
             .clicked()
         {
             action = Some(PresetAction::Browse(info.target, 1));
@@ -152,7 +152,7 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
             info.favourite,
             EgKeyStyle::Toggle,
         )
-        .help("FAVOURITE", "Mark this preset as a favourite. Favourites list first.")
+        .help("FAVOURITE", "mark this preset as a favourite. favourites list first.")
         .clicked()
         {
             action = Some(PresetAction::Favourite(info.target));
@@ -160,13 +160,13 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
     });
     ui.horizontal(|ui| {
         if eg_key(ui, ("preset-save", key), Vec2::new(44.0, 18.0), "SAVE", false, EgKeyStyle::Toggle)
-            .help("SAVE", "Save the current settings back to this user preset, or name a new one.")
+            .help("SAVE", "save the current settings back to this user preset, or name a new one.")
             .clicked()
         {
             action = Some(PresetAction::Save(info.target));
         }
         if eg_key(ui, ("preset-save-as", key), Vec2::new(58.0, 18.0), "SAVE AS", false, EgKeyStyle::Toggle)
-            .help("SAVE AS", "Save the current settings as a new user preset.")
+            .help("SAVE AS", "save the current settings as a new user preset.")
             .clicked()
         {
             action = Some(PresetAction::SaveAs(info.target));
@@ -181,7 +181,7 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
             info.side == daw_core::AbSide::A,
             EgKeyStyle::Toggle,
         )
-        .help("SIDE A", "Switch to comparison side A without rebuilding the graph.")
+        .help("SIDE A", "switch to comparison side a without rebuilding the graph.")
         .clicked()
         {
             action = Some(PresetAction::Ab(info.target, daw_core::AbSide::A));
@@ -194,13 +194,13 @@ fn preset_strip_ui(ui: &mut egui::Ui, info: &PresetStripInfo) -> Option<PresetAc
             info.side == daw_core::AbSide::B,
             EgKeyStyle::Toggle,
         )
-        .help("SIDE B", "Switch to comparison side B without rebuilding the graph.")
+        .help("SIDE B", "switch to comparison side b without rebuilding the graph.")
         .clicked()
         {
             action = Some(PresetAction::Ab(info.target, daw_core::AbSide::B));
         }
         if eg_key(ui, ("preset-a-to-b", key), Vec2::new(42.0, 18.0), "A→B", false, EgKeyStyle::Toggle)
-            .help("COPY A TO B", "Copy side A's settings over side B.")
+            .help("COPY A TO B", "copy side a's settings over side b.")
             .clicked()
         {
             action = Some(PresetAction::AbCopy(info.target));
@@ -460,7 +460,7 @@ impl Studio {
                 .effect_chain(track)?
                 .iter()
                 .find(|effect| effect.uid == uid)
-                .map(|effect| daw_core::effect_preset(effect, "Snapshot")),
+                .map(|effect| daw_core::effect_preset(effect, "snapshot")),
             PresetTarget::Midi { track, uid } => self
                 .project
                 .tracks
@@ -469,7 +469,7 @@ impl Studio {
                 .midi_effects
                 .iter()
                 .find(|effect| effect.uid == uid)
-                .map(|effect| daw_core::midi_effect_preset(effect, "Snapshot")),
+                .map(|effect| daw_core::midi_effect_preset(effect, "snapshot")),
             PresetTarget::Instrument { track } => self
                 .project
                 .tracks
@@ -477,7 +477,7 @@ impl Studio {
                 .find(|candidate| candidate.id == track)?
                 .instrument
                 .as_ref()
-                .map(|instrument| daw_core::instrument_preset(instrument, "Snapshot")),
+                .map(|instrument| daw_core::instrument_preset(instrument, "snapshot")),
             PresetTarget::Plugin { track, index } => {
                 self.capture_live_plugin_state(track);
                 let params = self
@@ -500,7 +500,7 @@ impl Studio {
                     .live_inserts
                     .get(index)?
                     .clone();
-                Some(daw_core::plugin_preset(&insert, &params, "Snapshot"))
+                Some(daw_core::plugin_preset(&insert, &params, "snapshot"))
             }
         }
     }
@@ -595,7 +595,7 @@ impl Studio {
                 let effect = self
                     .effect_chain_mut(track)
                     .and_then(|effects| effects.iter_mut().find(|effect| effect.uid == uid))
-                    .ok_or("The effect is no longer in this track")?;
+                    .ok_or("the effect is no longer in this track")?;
                 daw_core::apply_effect_preset(effect, preset)?;
                 self.push_effect_params(track);
             }
@@ -603,11 +603,11 @@ impl Studio {
                 let effect = self
                     .project
                     .track_mut(track)
-                    .ok_or("The track no longer exists")?
+                    .ok_or("the track no longer exists")?
                     .midi_effects
                     .iter_mut()
                     .find(|effect| effect.uid == uid)
-                    .ok_or("The MIDI effect is no longer in this track")?;
+                    .ok_or("the midi effect is no longer in this track")?;
                 daw_core::apply_midi_effect_preset(effect, preset)?;
                 self.push_midi_fx_params(track);
             }
@@ -618,12 +618,12 @@ impl Studio {
                     .iter()
                     .find(|candidate| candidate.id == track)
                     .and_then(|candidate| candidate.instrument.clone())
-                    .ok_or("The track has no instrument")?;
+                    .ok_or("the track has no instrument")?;
                 let after = self
                     .project
                     .track_mut(track)
                     .and_then(|candidate| candidate.instrument.as_mut())
-                    .ok_or("The track has no instrument")?;
+                    .ok_or("the track has no instrument")?;
                 daw_core::apply_instrument_preset(after, preset)?;
                 let after = after.clone();
                 let structural = instrument_structure_changes(&before, &after);
@@ -638,7 +638,7 @@ impl Studio {
                     .project
                     .track_mut(track)
                     .and_then(|candidate| candidate.live_inserts.get_mut(index))
-                    .ok_or("The plug-in is no longer in this track")?;
+                    .ok_or("the plug-in is no longer in this track")?;
                 let params = daw_core::apply_plugin_preset(insert, preset)?;
                 if let Some(control) = self.plugin_control(track, index) {
                     for (id, value) in params {
@@ -661,11 +661,11 @@ impl Studio {
 
     fn browse_preset(&mut self, target: PresetTarget, step: i32) {
         let Some((kind, choices)) = self.preset_choices(target) else {
-            self.status = "This device has no preset browser".into();
+            self.status = "this device has no preset browser".into();
             return;
         };
         if choices.is_empty() {
-            self.status = format!("No {kind} presets yet. Use SAVE AS on the card first.");
+            self.status = format!("no {kind} presets yet. use save as on the card first.");
             return;
         }
         let key = target.key();
@@ -690,7 +690,7 @@ impl Studio {
                 path: choice.path,
             },
         );
-        self.status = format!("Preset: {}", choice.preset.name);
+        self.status = format!("preset: {}", choice.preset.name);
     }
 
     fn save_preset_dialog(&mut self, target: PresetTarget) {
@@ -701,7 +701,7 @@ impl Studio {
             .get(&key)
             .map(|current| current.name.clone())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "New preset".into());
+            .unwrap_or_else(|| "new preset".into());
         self.presets.dialog = Some(PresetSaveDialog { target, name });
     }
 
@@ -716,12 +716,12 @@ impl Studio {
             return;
         };
         let Some(mut preset) = self.capture_device_preset(target) else {
-            self.error = Some("The device disappeared before it could be saved".into());
+            self.error = Some("the device disappeared before it could be saved".into());
             return;
         };
         preset.name = current.name;
         let Some(store) = &self.presets.store else {
-            self.error = Some("No user preset folder is available".into());
+            self.error = Some("no user preset folder is available".into());
             return;
         };
         match store.save_to(&path, &preset) {
@@ -735,25 +735,25 @@ impl Studio {
                     },
                 );
                 self.refresh_presets();
-                self.status = format!("Preset saved: {}", preset.name);
+                self.status = format!("preset saved: {}", preset.name);
             }
-            Err(error) => self.error = Some(format!("Could not save the preset: {error}")),
+            Err(error) => self.error = Some(format!("could not save the preset: {error}")),
         }
     }
 
     fn save_preset_as(&mut self, target: PresetTarget, name: &str) {
         let name = name.trim();
         if name.is_empty() {
-            self.error = Some("Give the preset a name".into());
+            self.error = Some("give the preset a name".into());
             return;
         }
         let Some(mut preset) = self.capture_device_preset(target) else {
-            self.error = Some("The device disappeared before it could be saved".into());
+            self.error = Some("the device disappeared before it could be saved".into());
             return;
         };
         preset.name = name.to_string();
         let Some(store) = &self.presets.store else {
-            self.error = Some("No user preset folder is available".into());
+            self.error = Some("no user preset folder is available".into());
             return;
         };
         let path = store.path_for(&preset);
@@ -764,7 +764,7 @@ impl Studio {
             .and_then(|current| current.path.as_ref());
         if path.exists() && current_path != Some(&path) {
             self.error = Some(format!(
-                "A preset named “{name}” already exists. Choose another name."
+                "a preset named “{name}” already exists. choose another name."
             ));
             return;
         }
@@ -780,19 +780,19 @@ impl Studio {
                 );
                 self.presets.dialog = None;
                 self.refresh_presets();
-                self.status = format!("Preset saved: {}", preset.name);
+                self.status = format!("preset saved: {}", preset.name);
             }
-            Err(error) => self.error = Some(format!("Could not save the preset: {error}")),
+            Err(error) => self.error = Some(format!("could not save the preset: {error}")),
         }
     }
 
     fn toggle_preset_favourite(&mut self, target: PresetTarget) {
         let Some(current) = self.presets.current.get(&target.key()).cloned() else {
-            self.status = "Load or save a preset before marking a favourite".into();
+            self.status = "load or save a preset before marking a favourite".into();
             return;
         };
         let Some(store) = &self.presets.store else {
-            self.error = Some("No user preset folder is available".into());
+            self.error = Some("no user preset folder is available".into());
             return;
         };
         let favourite = !self.presets.favourites.ids.contains(&current.id);
@@ -805,12 +805,12 @@ impl Studio {
                 }
                 self.presets.choices.clear();
                 self.status = if favourite {
-                    format!("Favourite: {}", current.name)
+                    format!("favourite: {}", current.name)
                 } else {
-                    format!("Removed favourite: {}", current.name)
+                    format!("removed favourite: {}", current.name)
                 };
             }
-            Err(error) => self.error = Some(format!("Could not update favourites: {error}")),
+            Err(error) => self.error = Some(format!("could not update favourites: {error}")),
         }
     }
 
@@ -830,7 +830,7 @@ impl Studio {
 
     fn switch_ab(&mut self, target: PresetTarget, requested: daw_core::AbSide) {
         let Some(mut slots) = self.ab_slots(target) else {
-            self.error = Some("The device disappeared before it could be compared".into());
+            self.error = Some("the device disappeared before it could be compared".into());
             return;
         };
         let active = self.preset_ab_side(target).unwrap_or(daw_core::AbSide::A);
@@ -862,12 +862,12 @@ impl Studio {
         {
             self.dirty = true;
         }
-        self.status = format!("Comparing side {}", requested.label());
+        self.status = format!("comparing side {}", requested.label());
     }
 
     fn copy_ab(&mut self, target: PresetTarget) {
         let Some(mut slots) = self.ab_slots(target) else {
-            self.error = Some("The device disappeared before it could be compared".into());
+            self.error = Some("the device disappeared before it could be compared".into());
             return;
         };
         // Keep edits made on the active side before copying.
@@ -885,7 +885,7 @@ impl Studio {
             return;
         }
         self.presets.ab.insert(target.key(), slots);
-        self.status = "Copied A to B".into();
+        self.status = "copied a to b".into();
     }
 
     fn apply_preset_action(&mut self, action: PresetAction) {
@@ -918,7 +918,7 @@ impl Studio {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             close = true;
         }
-        egui::Window::new("save preset")
+        eg_window("save preset")
             .id(egui::Id::new("save_device_preset"))
             .collapsible(false)
             .resizable(false)
@@ -930,12 +930,12 @@ impl Studio {
                         .hint_text("preset name")
                         .desired_width(260.0),
                 );
-                response.on_hover_text("a short name shown in the card display and the Library.");
+                response.on_hover_text("a short name shown in the card display and the library.");
                 ui.horizontal(|ui| {
-                    if ui.button("save").help("SAVE", "Write this preset to the user preset folder.").clicked() {
+                    if ui.button("save").help("SAVE", "write this preset to the user preset folder.").clicked() {
                         save = true;
                     }
-                    if ui.button("cancel").help("CANCEL", "Close without saving.").clicked() {
+                    if ui.button("cancel").help("CANCEL", "close without saving.").clicked() {
                         close = true;
                     }
                 });
@@ -972,7 +972,7 @@ impl Studio {
                 })
         } else {
             let Some(track_id) = self.selected_track else {
-                self.status = "Select a track with a matching device first".into();
+                self.status = "select a track with a matching device first".into();
                 return;
             };
             self.find_preset_target(track_id, preset)
@@ -988,19 +988,19 @@ impl Studio {
                             path,
                         },
                     );
-                    self.status = format!("Preset: {}", preset.name);
+                    self.status = format!("preset: {}", preset.name);
                 }
                 Err(error) => self.error = Some(error),
             },
             None => {
                 self.status = if master {
                     format!(
-                        "No {} effect on the master. Select a track with one.",
+                        "no {} effect on the master. select a track with one.",
                         preset.device_kind
                     )
                 } else {
                     format!(
-                        "No {} device on this track. Select a track that has one.",
+                        "no {} device on this track. select a track that has one.",
                         preset.device_kind
                     )
                 };
@@ -1081,7 +1081,7 @@ impl Studio {
         );
         if favourite_ids.is_empty() {
             ui.label(
-                egui::RichText::new("Star a preset on a device card to keep it here.")
+                egui::RichText::new("star a preset on a device card to keep it here.")
                     .size(10.5)
                     .color(STUDIO_DIM),
             );
@@ -1216,14 +1216,14 @@ impl Studio {
                 .unwrap_or_else(|| "USER".into());
             let row = eg_list_row(
                 ui,
-                EgGlyph::Square,
+                EgGlyph::Stack,
                 &format!("{star}{}", stored.preset.name),
                 &tag,
                 false,
                 true,
             )
             .on_hover_text(format!(
-                "{}\n{}\nClick to load it on the selected track.",
+                "{}\n{}\nclick to load it on the selected track.",
                 stored.preset.device_kind,
                 stored.path.display()
             ));
@@ -1242,7 +1242,7 @@ impl Studio {
         }
         if self.presets.user.is_empty() {
             ui.label(
-                egui::RichText::new("No user presets yet. Use SAVE AS on a device card.")
+                egui::RichText::new("no user presets yet. use save as on a device card.")
                     .size(10.5)
                     .color(STUDIO_DIM),
             );

@@ -43,7 +43,7 @@ impl HardwareOutputRouting {
 }
 
 fn hardware_pair_label(pair: usize) -> String {
-    format!("Out {}–{}", pair * 2 + 1, pair * 2 + 2)
+    format!("out {}–{}", pair * 2 + 1, pair * 2 + 2)
 }
 
 fn hardware_output_picker(
@@ -59,7 +59,7 @@ fn hardware_output_picker(
     }
     let mut picked = None;
     let label = pair.map_or_else(|| default.to_owned(), |pair| {
-        if pair < pairs { hardware_pair_label(pair) } else { "Out unavailable".into() }
+        if pair < pairs { hardware_pair_label(pair) } else { "out unavailable".into() }
     });
     ui.add_enabled_ui(enabled, |ui| {
         egui::ComboBox::from_id_salt(key).width(92.0).selected_text(label).show_ui(ui, |ui| {
@@ -72,7 +72,7 @@ fn hardware_output_picker(
                     picked = Some(Some(choice));
                 }
             }
-        }).response.help("LIVE OUTPUT", "Physical playback pair for this session. The saved project and WAV export keep the normal stereo mix.");
+        }).response.help("LIVE OUTPUT", "physical playback pair for this session. the saved project and wav export keep the normal stereo mix.");
     });
     picked
 }
@@ -91,16 +91,16 @@ impl Studio {
 
     fn set_hardware_output(&mut self, track: Option<u64>, pair: Option<usize>) {
         if self.recorder.is_some() || self.midi_take.is_some() || self.settings.calibration_job.is_some() {
-            self.error = Some("Stop recording before changing physical outputs".into());
+            self.error = Some("stop recording before changing physical outputs".into());
             return;
         }
         if let Some(pair) = pair {
             let Some((device, _)) = self.hardware_output_device().filter(|(_, pairs)| pair < *pairs) else {
-                self.error = Some("The selected physical output pair is unavailable".into());
+                self.error = Some("the selected physical output pair is unavailable".into());
                 return;
             };
             if self.hardware_outputs.device.as_ref().is_some_and(|current| current != &device) {
-                self.error = Some("Restore the saved output assignments to Master before choosing a different device".into());
+                self.error = Some("restore the saved output assignments to master before choosing a different device".into());
                 return;
             }
             self.hardware_outputs.device = Some(device);

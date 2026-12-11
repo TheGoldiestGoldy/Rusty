@@ -70,7 +70,7 @@ impl PluginScanFailure {
         use std::os::unix::process::ExitStatusExt;
         let reason = String::from_utf8_lossy(stderr).trim().chars().take(400).collect::<String>();
         Self {
-            reason: format!("Inspection failed ({status}). {reason}"),
+            reason: format!("inspection failed ({status}). {reason}"),
             // GNU timeout reports a deadline as 124 and a child signal as
             // 128 + signal. Missing helpers and ordinary exit 1 are errors,
             // but neither proves the plug-in crashed.
@@ -117,7 +117,7 @@ impl Studio {
         let worker = match crate::plugin_worker_path() {
             Ok(worker) if worker.is_file() => worker,
             Ok(_) => {
-                self.record_plugin_scan_failure(&path, PluginScanFailure::error("The plug-in inspection helper is missing."), true);
+                self.record_plugin_scan_failure(&path, PluginScanFailure::error("the plug-in inspection helper is missing."), true);
                 return;
             }
             Err(error) => {
@@ -134,7 +134,7 @@ impl Studio {
                 .arg(command)
                 .arg(path)
                 .output()
-                .map_err(|error| PluginScanFailure::error(format!("Could not start plug-in inspection ({error})")))
+                .map_err(|error| PluginScanFailure::error(format!("could not start plug-in inspection ({error})")))
                 .and_then(|output| {
                     if !output.status.success() {
                         return Err(PluginScanFailure::exit(output.status, &output.stderr));
@@ -144,7 +144,7 @@ impl Studio {
                         .filter_map(PluginClass::parse)
                         .collect::<Vec<_>>();
                     if classes.is_empty() {
-                        Err(PluginScanFailure::error("The host reported no usable classes."))
+                        Err(PluginScanFailure::error("the host reported no usable classes."))
                     } else {
                         Ok(classes)
                     }
@@ -153,7 +153,7 @@ impl Studio {
         });
         match start {
             Ok(_) => self.plugin_scan_job = Some((scan_path, rx)),
-            Err(error) => self.record_plugin_scan_failure(&scan_path, PluginScanFailure::error(format!("Could not start inspection: {error}")), true),
+            Err(error) => self.record_plugin_scan_failure(&scan_path, PluginScanFailure::error(format!("could not start inspection: {error}")), true),
         }
     }
 
@@ -191,7 +191,7 @@ impl Studio {
         if let Some((id, name)) = compatible {
             self.selected_track = Some(id);
             self.selected_clip = None;
-            self.status = format!("Plug-in target: {name}");
+            self.status = format!("plug-in target: {name}");
         }
     }
 
@@ -204,7 +204,7 @@ impl Studio {
         }
         if is_current {
             if self.plugin_windows.pending_insert.take().is_some() {
-                self.status = format!("Plug-in not inserted: {}", error.reason);
+                self.status = format!("plug-in not inserted: {}", error.reason);
             }
             self.plugin_scan_error = Some(error.reason);
             self.plugin_manager.inspect_only = false;
@@ -218,7 +218,7 @@ impl Studio {
         let result = match job.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err(PluginScanFailure::error("Plug-in inspection stopped.")),
+            Err(mpsc::TryRecvError::Disconnected) => Err(PluginScanFailure::error("plug-in inspection stopped.")),
         };
         let path = path.clone();
         let is_current = self.plugin_selected.as_ref() == Some(&path);

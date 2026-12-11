@@ -110,14 +110,14 @@ impl Studio {
         }
         let Some(track_id) = self.selected_track.filter(|id| self.project.tracks.iter()
             .any(|track| track.id == *id && track.kind == TrackKind::Midi)) else {
-            self.error = Some("Select a MIDI track before recording MIDI notes".into());
+            self.error = Some("select a midi track before recording midi notes".into());
             return;
         };
         if !self.arrangement_tracks_unfrozen([track_id]) {
             return;
         }
         if !self.midi_keyboard_available() {
-            self.error = Some("Enable a MIDI port or the computer keys in Devices before recording MIDI".into());
+            self.error = Some("enable a midi port or the computer keys in devices before recording midi".into());
             return;
         }
         self.prepare_recording_rate();
@@ -125,7 +125,7 @@ impl Studio {
         let start = timing.map_or(self.playhead_frame, |plan| plan.start);
         if self.clip_count() >= MAX_CLIPS
             && self.midi_overdub_target(track_id, self.tick_at_frame(start)).is_none() {
-            self.error = Some(format!("Maximum {MAX_CLIPS} clips; cannot record another MIDI clip"));
+            self.error = Some(format!("maximum {MAX_CLIPS} clips; cannot record another midi clip"));
             return;
         }
         if let Some(plan) = timing {
@@ -138,7 +138,7 @@ impl Studio {
             self.start_playback();
         }
         if !self.playing {
-            self.error = Some("Audio transport failed to start for MIDI recording".into());
+            self.error = Some("audio transport failed to start for midi recording".into());
             return;
         }
         let start = timing.map_or(self.playhead_frame, |plan| plan.start);
@@ -147,7 +147,7 @@ impl Studio {
         take.overdub_clip = self.midi_overdub_target(track_id, take.start_tick);
         self.midi_take = Some(take);
         self.error = None;
-        self.status = "Recording MIDI notes • REC again or Stop to finish".into();
+        self.status = "recording midi notes • rec again or stop to finish".into();
     }
 
     fn finish_midi_take(&mut self) {
@@ -157,7 +157,7 @@ impl Studio {
         let overdub_clip = take.overdub_clip;
         let (track_id, midi, duration) = take.finish(end_frame);
         if midi.notes.is_empty() && midi.controllers.is_empty() {
-            self.status = "MIDI take finished without notes; project unchanged".into();
+            self.status = "midi take finished without notes; project unchanged".into();
             return;
         }
         if !self.arrangement_tracks_unfrozen([track_id]) {
@@ -186,15 +186,15 @@ impl Studio {
             self.selected_track = Some(track_id);
             self.detail = Detail::Clip;
             self.dirty = true;
-            self.status = "MIDI overdub added to the existing clip".into();
+            self.status = "midi overdub added to the existing clip".into();
             return;
         }
         if self.clip_count() >= MAX_CLIPS {
-            self.error = Some(format!("Maximum {MAX_CLIPS} clips; recorded MIDI take was not added"));
+            self.error = Some(format!("maximum {MAX_CLIPS} clips; recorded midi take was not added"));
             return;
         }
         if self.insert_midi_take_clip(track_id, start_ticks, midi, duration) {
-            self.status = "MIDI performance captured in a new editable clip".into();
+            self.status = "midi performance captured in a new editable clip".into();
         }
     }
 
@@ -250,8 +250,8 @@ mod midi_take_tests {
         studio.finish_midi_take();
 
         assert_eq!(studio.project, before);
-        assert!(start_error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
-        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
+        assert!(start_error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
+        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
     }
 
     #[test]
