@@ -3035,10 +3035,10 @@ impl Studio {
                     continue;
                 }
                 let control = &runtime.control;
-                let format = if insert.bundle.extension().is_some_and(|ext| ext == "vst3") {
-                    daw_core::plugin_state::FORMAT_VST3
-                } else {
-                    daw_core::plugin_state::FORMAT_CLAP
+                let format = match insert.bundle.extension().and_then(|ext| ext.to_str()) {
+                    Some("vst3") => daw_core::plugin_state::FORMAT_VST3,
+                    Some("lv2") => daw_core::plugin_state::FORMAT_LV2,
+                    _ => daw_core::plugin_state::FORMAT_CLAP,
                 };
                 // Values moved before this capture are in the blob it returns.
                 control.take_params_dirty();

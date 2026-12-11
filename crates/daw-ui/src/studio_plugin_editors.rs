@@ -51,8 +51,15 @@ impl Studio {
 
     fn open_plugin_editor(&mut self, track_id: u64, index: usize) {
         self.project.ensure_insert_uids();
-        let Some(uid) = self.project.tracks.iter().find(|track| track.id == track_id)
-            .and_then(|track| track.live_inserts.get(index)).map(|insert| insert.uid) else { return; };
+        let Some(insert) = self.project.tracks.iter().find(|track| track.id == track_id)
+            .and_then(|track| track.live_inserts.get(index)) else { return; };
+        if insert.bundle.extension().is_some_and(|ext| ext == "lv2") {
+            // Native LV2 UIs are brief 300. The generic parameter card stays
+            // available without pretending a window is opening.
+            self.status = "LV2 plug-in editors arrive with brief 300; use the parameter card".into();
+            return;
+        }
+        let Some(uid) = Some(insert.uid) else { return; };
         self.plugin_editors
             .insert((track_id, uid), EditorWish::default());
         if self.plugin_control(track_id, index).is_none() && !self.playing {
