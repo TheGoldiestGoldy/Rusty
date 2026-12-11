@@ -55,6 +55,9 @@ impl Studio {
             return;
         }
         clip.start = MusicalTime::ZERO;
+        // Session clips are independent launch cells, not comp segments;
+        // a take reference would not have a lane on this Session slot.
+        clip.take_id = None;
         clip.id = self.next_id;
         self.selected_track = Some(track_id);
         self.selected_clip = Some(clip.id);

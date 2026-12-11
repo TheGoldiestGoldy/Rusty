@@ -754,6 +754,17 @@ impl Studio {
                 self.error = Some("The selection needs all of its original tracks to paste".into());
                 return;
             }
+            // A comp segment's take belongs to its track. Pasting onto a
+            // track without that lane would leave a dangling reference, so
+            // the copy becomes an ordinary audio clip.
+            if clip.take_id.is_some_and(|id| {
+                !self.project.tracks.iter().any(|track| {
+                    track.id == *track_id
+                        && track.take_lanes.iter().any(|lane| lane.id == id)
+                })
+            }) {
+                clip.take_id = None;
+            }
             let Some(start) = clip.start.ticks().checked_add(delta).filter(|start| {
                 *start >= 0 && start.checked_add(clip.duration.ticks()).is_some()
             }) else {

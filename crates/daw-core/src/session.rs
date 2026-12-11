@@ -67,7 +67,7 @@ impl Project {
     /// Called before installing a deserialized project or decoding its assets.
     pub fn prepare_session(&mut self) -> Result<(), &'static str> {
         let mut ids = HashSet::new();
-        for track in &self.tracks {
+        for track in &mut self.tracks {
             if !ids.insert(track.id)
                 || !track.all_clips().all(|c| ids.insert(c.id))
                 || !track.take_ids().all(|id| ids.insert(id))
@@ -86,13 +86,14 @@ impl Project {
             if track.take_lanes.len() > MAX_TAKE_LANES_PER_TRACK {
                 return Err("track exceeds the take lane limit");
             }
-            // A comp segment must name a take on its own track. Otherwise
-            // the segment's origin is lost on save and reopen.
-            if track.clips.iter().any(|clip| {
-                clip.take_id
-                    .is_some_and(|id| !track.take_lanes.iter().any(|lane| lane.id == id))
-            }) {
-                return Err("comp segment names a take that is not on its track");
+            // A take reference is optional, recoverable metadata. If its
+            // lane is not on this track, keep the audio but drop the stale
+            // origin instead of refusing to open the project.
+            let lane_ids: HashSet<u64> = track.take_lanes.iter().map(|lane| lane.id).collect();
+            for clip in track.all_clips_mut() {
+                if clip.take_id.is_some_and(|id| !lane_ids.contains(&id)) {
+                    clip.take_id = None;
+                }
             }
         }
         let count: usize = self.tracks.iter().map(|t| t.clips.len()).sum();
@@ -205,22 +206,22 @@ mod tests {
     }
 
     #[test]
-    fn comp_segments_must_name_a_take_on_their_own_track() {
+    fn orphan_comp_take_references_are_dropped_on_load() {
         let mut project = with_take(2, Some(1001));
         assert!(project.prepare_session().is_ok());
+        assert_eq!(project.tracks[0].clips[0].take_id, Some(1001));
 
         let mut missing = with_take(2, Some(4242));
-        assert_eq!(
-            missing.prepare_session(),
-            Err("comp segment names a take that is not on its track")
-        );
+        assert!(missing.prepare_session().is_ok());
+        assert_eq!(missing.tracks[0].clips[0].take_id, None);
 
         // A take on another track does not satisfy the reference.
         let mut elsewhere = with_take(0, Some(1001));
         let mut other = Track::new(8, "Other", TrackKind::Audio);
         other.take_lanes = with_take(2, None).tracks[0].take_lanes.clone();
         elsewhere.tracks.push(other);
-        assert!(elsewhere.prepare_session().is_err());
+        assert!(elsewhere.prepare_session().is_ok());
+        assert_eq!(elsewhere.tracks[0].clips[0].take_id, None);
     }
 
     #[test]
