@@ -703,6 +703,7 @@ mod automation_gesture_tests {
                 muted: false,
             }])),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
@@ -812,6 +813,7 @@ mod automation_gesture_tests {
                 muted: false,
             }])),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });

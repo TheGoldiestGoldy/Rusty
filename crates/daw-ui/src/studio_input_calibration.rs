@@ -948,6 +948,7 @@ mod input_calibration_tests {
                 alignment: RecordingAlignment::default(),
                 progress_frames: 0,
                 progress_at: Instant::now(),
+                passes: None,
             });
             studio.finish_recording();
             assert!(studio.error.is_none(), "{:?}", studio.error);

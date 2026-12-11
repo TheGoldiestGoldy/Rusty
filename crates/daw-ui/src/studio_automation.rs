@@ -22,7 +22,7 @@ fn automation_lanes_height(track: &Track) -> f32 {
 
 /// Clip row plus its automation lanes.
 fn arrangement_row_total_height(track: &Track) -> f32 {
-    arrangement_track_height(track) + automation_lanes_height(track)
+    arrangement_track_height(track) + under_track_height(track)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -843,6 +843,9 @@ impl Studio {
     /// Loop bracket in project frames for the running Arrangement playback.
     /// Takes never loop: recording across a wrap would overwrite the take.
     fn playback_loop_frames(&self) -> Option<(u64, u64)> {
+        if let Some(pass) = self.active_loop_pass() {
+            return Some(pass);
+        }
         if self.playback_view != View::Arrangement
             || self.recorder.is_some()
             || self.midi_take.is_some()

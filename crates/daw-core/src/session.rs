@@ -53,6 +53,7 @@ impl Project {
                 };
                 std::iter::once(track.id)
                     .chain(track.all_clips().map(|clip| clip.id))
+                    .chain(track.take_ids())
                     .chain(input)
             })
             .max()
@@ -64,8 +65,20 @@ impl Project {
     pub fn prepare_session(&mut self) -> Result<(), &'static str> {
         let mut ids = HashSet::new();
         for track in &self.tracks {
-            if !ids.insert(track.id) || !track.all_clips().all(|c| ids.insert(c.id)) {
+            if !ids.insert(track.id)
+                || !track.all_clips().all(|c| ids.insert(c.id))
+                || !track.take_ids().all(|id| ids.insert(id))
+            {
                 return Err("duplicate track or clip ID");
+            }
+            if !track.take_lanes.is_empty()
+                && (track.kind != TrackKind::Audio
+                    || track.take_lanes.iter().any(|lane| {
+                        !matches!(lane.take.kind, ClipKind::Audio(_))
+                            || lane.take.duration.ticks() <= 0
+                    }))
+            {
+                return Err("take lanes hold audio passes on an Audio track");
             }
         }
         let count: usize = self.tracks.iter().map(|t| t.clips.len()).sum();
@@ -149,6 +162,7 @@ mod tests {
             duration: MusicalTime::from_ticks(2 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });

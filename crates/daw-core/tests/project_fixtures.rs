@@ -113,6 +113,7 @@ fn full_project() -> Project {
         )),
         groove: Some(ClipGroove::new(GrooveTemplate::Swing16, 70.0, 7)),
         color: None,
+        take_id: None,
     });
     drums.session_slots.insert(
         1,
@@ -122,6 +123,7 @@ fn full_project() -> Project {
             duration: ticks(960 * 4),
             kind: ClipKind::Midi(notes),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         },
@@ -239,6 +241,7 @@ fn full_project() -> Project {
             crossfade_curve: CrossfadeCurve::EqualPower,
         }),
         scale_override: None,
+        take_id: None,
         groove: None,
         color: None,
     });
@@ -269,7 +272,44 @@ fn full_project() -> Project {
         .master
         .effects
         .push(BuiltinEffect::new(BuiltinEffectKind::Limiter));
-    project.tracks = vec![group, drums, keys, lnf, synth, vocal, return_track];
+    // Schema 10: three loop passes over bars 1-2 and an A/B/C comp of them.
+    let mut guitar = Track::new(8, "Loop guitar", TrackKind::Audio);
+    let bar = 960 * 4;
+    let take_clip = |id: u64, take: u64, start: i64, end: i64| Clip {
+        id,
+        start: ticks(start),
+        duration: ticks(end - start),
+        kind: ClipKind::Audio(AudioClip {
+            source_offset_frames: 0,
+            ..AudioClip::new(PathBuf::from(format!("Recordings/loop-pass-{take}.wav")))
+        }),
+        scale_override: None,
+        groove: None,
+        color: None,
+        take_id: None,
+    };
+    for pass in 1..=3_u64 {
+        guitar.take_lanes.push(daw_core::TakeLane {
+            id: 8000 + pass,
+            take: take_clip(8010 + pass, pass, 0, 2 * bar),
+            partial: pass == 3,
+        });
+    }
+    guitar.take_lanes_collapsed = true;
+    for (id, take, start, end) in [
+        (8021, 1, 0, bar / 2),
+        (8022, 2, bar / 2, bar),
+        (8023, 3, bar, 2 * bar),
+    ] {
+        let mut clip = take_clip(id, take, start, end);
+        clip.take_id = Some(8000 + take);
+        if let ClipKind::Audio(audio) = &mut clip.kind {
+            audio.source_offset_frames = 0;
+            audio.crossfade_in_ms = (start > 0).then_some(5);
+        }
+        guitar.clips.push(clip);
+    }
+    project.tracks = vec![group, drums, keys, lnf, synth, vocal, return_track, guitar];
     // Effect ids are random per session; the fixture needs fixed ones.
     for (n, effect) in project
         .tracks
@@ -968,5 +1008,73 @@ fn removing_or_repairing_the_instrument_keeps_effects_out_of_the_instrument_slot
     assert_eq!(
         synth.effect_slots(),
         [TrackEffectSlot::Plugin(0), TrackEffectSlot::Plugin(1)]
+    );
+}
+
+/// Brief 210: schema 9 projects open with no take lanes and write none of
+/// the new keys; schema 10 keeps three passes, their comp and every ID.
+#[test]
+fn version_ten_take_lanes_and_comp_round_trip_and_v9_stays_plain() {
+    let v9 = load_project_bytes(&std::fs::read(fixtures().join("v9-current.slate.json")).unwrap())
+        .unwrap();
+    assert_eq!(v9.file_version, 9);
+    assert!(
+        v9.project
+            .tracks
+            .iter()
+            .all(|track| track.take_lanes.is_empty()
+                && !track.take_lanes_collapsed
+                && track.all_clips().all(|clip| clip.take_id.is_none()))
+    );
+    let plain = String::from_utf8(project_to_json(&v9.project, false).unwrap()).unwrap();
+    assert!(!plain.contains("take_lanes") && !plain.contains("take_id"));
+
+    let v10 =
+        load_project_bytes(&std::fs::read(fixtures().join("v10-current.slate.json")).unwrap())
+            .unwrap();
+    assert_eq!(v10.file_version, 10);
+    let guitar = v10
+        .project
+        .tracks
+        .iter()
+        .find(|track| track.id == 8)
+        .unwrap();
+    assert_eq!(
+        guitar
+            .take_lanes
+            .iter()
+            .map(|lane| lane.id)
+            .collect::<Vec<_>>(),
+        [8001, 8002, 8003]
+    );
+    assert_eq!(
+        guitar
+            .take_lanes
+            .iter()
+            .map(|lane| lane.partial)
+            .collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert_eq!(
+        guitar
+            .clips
+            .iter()
+            .map(|clip| clip.take_id)
+            .collect::<Vec<_>>(),
+        [Some(8001), Some(8002), Some(8003)]
+    );
+    assert!(guitar.take_lanes_collapsed);
+    assert!(v10.project.next_object_id().unwrap() > 8023);
+    let saved = project_to_json(&v10.project, true).unwrap();
+    assert_eq!(load_project_bytes(&saved).unwrap().project, v10.project);
+
+    // A take identity may not collide with any other project ID.
+    let mut clash = v10.project.clone();
+    clash.track_mut(8).unwrap().take_lanes[0].id = 20;
+    let json = project_to_json(&clash, false).unwrap();
+    assert!(
+        load_project_bytes(&json)
+            .and_then(|mut loaded| loaded.project.prepare_session().map_err(str::to_owned))
+            .is_err()
     );
 }

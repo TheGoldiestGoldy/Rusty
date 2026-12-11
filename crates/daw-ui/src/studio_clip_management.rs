@@ -1047,6 +1047,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(end.saturating_sub(start).max(1)),
             kind: ClipKind::Midi(merged),
             scale_override: first.scale_override,
+            take_id: None,
             groove: first.groove,
             color,
         });
@@ -1295,6 +1296,7 @@ mod clip_edit_tests {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
@@ -1457,6 +1459,7 @@ mod clip_edit_tests {
                     crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                 }),
                 scale_override: None,
+                take_id: None,
                 groove: None,
                 color: None,
             });
@@ -1668,7 +1671,7 @@ mod clip_edit_tests {
         ];
         track.clips.push(Clip {
             id: 2, start: MusicalTime::from_ticks(8 * PPQ), duration: MusicalTime::from_ticks(4 * PPQ),
-            kind: ClipKind::Midi(midi), scale_override: None, groove: None,
+            kind: ClipKind::Midi(midi), scale_override: None, take_id: None, groove: None,
             color: None,
         });
         project.tracks.push(track);

@@ -7,6 +7,9 @@ struct RecordingPlan {
     start: u64,
     end: Option<u64>,
     count_in: Option<CountIn>,
+    /// Loop recording (brief 210): the engine keeps this project loop on
+    /// and the take is split into one pass per `end - start` frames.
+    loop_pass: Option<(u64, u64)>,
 }
 
 impl RecordingPlan {
@@ -39,11 +42,35 @@ impl Studio {
                 )
             })
             .filter(|&(start, end)| start < end);
-        let bars = self.count_in_bars();
-        if punch.is_none() && bars == 0 {
+        if punch.is_none() && self.count_in_bars() == 0 {
             return None;
         }
         let start = punch.map_or(self.playhead_frame, |(start, _)| start);
+        Some(self.plan_at(start, punch.map(|(_, end)| end)))
+    }
+
+    /// Audio takes: an active punch keeps its linear window. Otherwise an
+    /// active Arrangement loop records one take per pass, starting at the
+    /// loop start after a count-in or a pre-roll.
+    fn audio_recording_plan(&self) -> Option<RecordingPlan> {
+        if self.project.punch_range.is_some_and(|range| range.active()) {
+            return self.recording_plan();
+        }
+        let Some(range) = self.project.arrangement_loop.filter(|range| range.active()) else {
+            return self.recording_plan();
+        };
+        let start = self.tick_to_frame(range.start.ticks());
+        let end = self.tick_to_frame(range.end.ticks());
+        if end <= start {
+            return self.recording_plan();
+        }
+        let mut plan = self.plan_at(start, None);
+        plan.loop_pass = Some((start, end));
+        Some(plan)
+    }
+
+    fn plan_at(&self, start: u64, end: Option<u64>) -> RecordingPlan {
+        let bars = self.count_in_bars();
         let tick = self.tick_at_frame(start);
         let bpm = self.project.tempo_map.bpm_at(MusicalTime::from_ticks(tick)).unwrap_or(120.0);
         let changes = &self.project.meter_changes;
@@ -70,12 +97,18 @@ impl Studio {
             let previous_meter = daw_core::meter::meter_at(changes, initial, previous);
             self.tick_to_frame(tick.saturating_sub(daw_core::meter::bar_ticks(previous_meter)).max(0))
         };
-        Some(RecordingPlan {
+        RecordingPlan {
             play_from,
             start,
-            end: punch.map(|(_, end)| end),
+            end,
             count_in,
-        })
+            loop_pass: None,
+        }
+    }
+
+    /// The loop a running take records over, which playback must keep.
+    fn active_loop_pass(&self) -> Option<(u64, u64)> {
+        self.recorder.as_ref()?.timing?.loop_pass
     }
 
     fn active_recording_plan(&self) -> Option<RecordingPlan> {
@@ -299,6 +332,7 @@ mod record_timing_tests {
             start: 24_000,
             end: Some(48_000),
             count_in: None,
+            loop_pass: None,
         });
         take.note_on(0, 55, 100, 23_999);
         take.note_on(0, 60, 100, 24_000);

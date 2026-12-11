@@ -31,6 +31,7 @@ mod durability_tests {
                     duration: MusicalTime::from_ticks(PPQ * 32),
                     kind: ClipKind::Midi(MidiClip::new(notes)),
                     scale_override: None, groove: None,
+                    take_id: None,
                     color: None,
                 });
                 next_id += 1;
@@ -77,7 +78,7 @@ mod durability_tests {
                 let clip = Clip { id: *next_id, start: MusicalTime::ZERO,
                     duration: MusicalTime::from_ticks(PPQ), kind: ClipKind::Midi(MidiClip::default()),
                         color: None,
-                    scale_override: None, groove: None };
+                    scale_override: None, take_id: None, groove: None };
                 track.session_slots.insert(rng.next(8) as u64, clip);
             }
             8 => { track.muted = !track.muted; track.group_id = None; }

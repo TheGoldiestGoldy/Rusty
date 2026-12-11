@@ -604,6 +604,7 @@ mod send_return_tests {
                 muted: false,
             }])),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
@@ -949,6 +950,7 @@ mod send_return_tests {
                 muted: false,
             }])),
             scale_override: None,
+            take_id: None,
             groove: None,
             color: None,
         });
