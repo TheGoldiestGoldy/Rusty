@@ -310,23 +310,27 @@ impl EffectRack {
         } else {
             (input, self.units.as_mut_slice())
         };
-        let output = if keys.connected == 0 {
-            inserts.iter_mut().fold(pre_fx, |frame, unit| {
-                unit.advance_curves();
-                unit.unit.process(frame, position)
-            })
-        } else {
-            inserts.iter_mut().fold(pre_fx, |frame, unit| {
-                unit.advance_curves();
-                match &mut unit.unit {
-                    EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
-                    EffectUnit::Live(plugin) if plugin.has_sidechain() => {
-                        plugin.process_with_key(frame, keys.frames[plugin.sidechain_slot()])
-                    }
-                    other => other.process(frame, position),
+        // A keyed plug-in must receive a fresh key on every frame, including
+        // frames whose route was dropped (deleted source, loop or NONE).
+        // Replaying the last key block would duck forever while the UI says
+        // the second input is silent. A COMP's `process_keyed` already falls
+        // back to its self key when its slot is disconnected.
+        let output = inserts.iter_mut().fold(pre_fx, |frame, unit| {
+            unit.advance_curves();
+            match &mut unit.unit {
+                EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
+                EffectUnit::Live(plugin) if plugin.has_sidechain() => {
+                    let slot = plugin.sidechain_slot();
+                    let key = if keys.is_connected(slot) {
+                        keys.frames[slot]
+                    } else {
+                        StereoFrame::ZERO
+                    };
+                    plugin.process_with_key(frame, key)
                 }
-            })
-        };
+                other => other.process(frame, position),
+            }
+        });
         (pre_fx, output)
     }
 

@@ -261,14 +261,19 @@ fn run_stream(
     // Plug-ins without one keep working with the main input alone.
     let sidechain_inputs = !instrument
         && plugin.audio_bus_layout().is_ok_and(|layout| {
-            layout
-                .inputs
-                .get(1)
-                .is_some_and(|bus| bus.channel_count == 2)
+            layout.inputs.len() >= 2
+                && layout.inputs[0].active
+                && layout.inputs[0].channel_count == 2
+                && layout.inputs[1].channel_count == 2
         })
         && plugin
             .set_bus_active(MediaType::Audio, BusDirection::Input, 1, true)
-            .is_ok();
+            .is_ok()
+        // Flat buffers map to active buses in index order. Only the main and
+        // aux buses may be active, or channels 2/3 would not be the key.
+        && plugin
+            .audio_bus_layout()
+            .is_ok_and(|layout| layout.inputs.iter().filter(|bus| bus.active).count() == 2);
     plugin
         .start_processing()
         .map_err(|e| format!("Start live VST3: {e}"))?;
@@ -490,10 +495,13 @@ fn audio_loop(
                 if !read_block(&mut input, &mut audio, "audio")? {
                     break;
                 }
-                if opcode[0] & OPCODE_SIDECHAIN != 0
-                    && !read_block(&mut input, &mut key_audio, "sidechain")?
-                {
-                    break;
+                if opcode[0] & OPCODE_SIDECHAIN != 0 {
+                    if !read_block(&mut input, &mut key_audio, "sidechain")? {
+                        break;
+                    }
+                } else {
+                    // An untagged block must never replay the previous key.
+                    key_audio.fill(0);
                 }
                 if instrument {
                     input.read_exact(&mut notes).map_err(|e| e.to_string())?;

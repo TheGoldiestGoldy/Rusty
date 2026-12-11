@@ -1032,13 +1032,16 @@ impl LivePluginEffect {
     /// Bind this insert to a key route slot. Called on the control thread
     /// while compiling the graph; the audio thread only reads it.
     pub fn set_sidechain_slot(&mut self, slot: usize) {
+        // `usize::MAX` is the unkeyed sentinel used by adoption placeholders.
+        // Any other out-of-range value is treated as unkeyed by
+        // `has_sidechain`, so the audio thread never indexes past `KeyInputs`.
         self.sidechain_slot = slot;
     }
 
-    /// Whether a graph key route feeds this insert's second input.
+    /// Whether a graph key route can feed this insert's second input.
     #[inline]
     pub fn has_sidechain(&self) -> bool {
-        self.sidechain_slot != usize::MAX
+        self.sidechain_slot < crate::effects::KEY_SLOTS
     }
 
     #[inline]

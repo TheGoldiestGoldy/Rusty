@@ -31,19 +31,44 @@ and export of the same keyed project.
 | --- | --- | --- |
 | Rust format | `cargo +1.97.0 fmt --all -- --check` | Passed |
 | Strict Clippy | `rusty-cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| Workspace tests | `rusty-cargo +1.97.0 test --workspace --locked` | 1090 passed, 0 failed, 35 ignored across 25 suites on the merged tree (origin/main `485dfd8`, PR #107); source test functions 1097 → 1105 before the merge |
-| Realtime guards | `rusty-cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 56 passed, 0 failed on the merged tree |
-| Transport fixtures | `rusty-cargo +1.97.0 test -p daw-plugin-host --test sidechain_transport --locked` | 3 passed: CLAP pipe, CLAP shared memory, VST3 aux bus; each output `main + 2*key` = 1.25 from main 0.25 and key 0.5 |
+| Workspace tests | isolated `CARGO_TARGET_DIR=.../target-280 cargo +1.97.0 test --workspace --locked` | 1089 passed, 0 failed, 37 ignored across 25 suites on the merged tree (origin/main `485dfd8`, PR #107); source test functions 1097 → 1105 before the merge |
+| Realtime guards | isolated `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 56 passed, 0 failed |
+| Transport fixtures | isolated `cargo +1.97.0 test -p daw-plugin-host --test sidechain_transport --locked` | 2 passed (CLAP pipe and shared memory); VST3 aux test is opt-in on a clean checkout and was run separately with `--ignored`: output `main + 2*key` = 1.25 from main 0.25 and key 0.5 |
 | UI key routes | `rusty-cargo +1.97.0 test -p daw-ui sidechain --locked` | 4 passed: acyclic routes, feedback rejection, worker adoption across swap plus reload from saved project, native ghost-key regression |
 | Playback/export parity | `rusty-cargo +1.97.0 test -p daw-ui keyed_external_insert --locked` | Passed: pulses stay on source frames in export and shift by the fixed 256-frame shared bridge delay in paced playback; main 0.125 and key 0.5 on both paths |
 | Project fixtures | `rusty-cargo +1.97.0 test -p daw-core --test project_fixtures --locked` | 17 passed, 1 ignored |
 | Licensing/notices | No `Cargo.lock` change | Not required |
 
-Storage: 26.20 GB before launch; 26.64 GB at checkpoint; 28.48 GB at final
-handoff. Controlled target `~/.cache/rusty-build/target` via
-`rusty-cargo`, serialization via its build lock. Another lane shared that
-target and once overwrote a `daw-core`/worker artifact; sources were touched
-and all final gates were rerun on this candidate.
+Storage: 26.20 GB before launch; 28.48 GB before post-review verification;
+36.38 GB peak with an isolated verification target; 33.93 GB at handoff after
+removing that verified generated scratch. Ordinary builds used
+`~/.cache/rusty-build/target` via `rusty-cargo`; final gates used an isolated
+target under the same measured root because other lanes overwrite shared
+artifacts. Evidence: `cube-sprint/orchestration/runtime/manual-280/final-gates-2026-12-11.txt`.
+
+## 3a. Independent review and fixes
+
+An independently conducted, read-only audit of the first pushed candidate
+returned REQUEST CHANGES. All findings were fixed before this handoff:
+
+- Blocker: a dropped key replayed the last key block forever. `process_tapped`
+  now writes a fresh key (silence when disconnected) to every keyed plug-in on
+  every frame; unkeyed inserts no longer carry a sidechain tag at all. New
+  export assertions cover both NONE and a missing source.
+- Blocker: the VST3 fixture test panicked on a clean checkout. It is now
+  `#[ignore]`-guarded like the other VST3 tests and was run explicitly with
+  the locally built fixture.
+- Major: VST3 pipe packets without `OPCODE_SIDECHAIN` reused stale `key_audio`.
+  They now clear it to zero.
+- Major: key sources on audio tracks with external inserts were tapped before
+  those inserts. `add_sidechain_routes` now prefers the insert-bus node when
+  the source has one; a route test asserts this.
+- Minor: CLAP port count must be exactly two, VST3 requires exactly two active
+  stereo input buses, the VST3 fixture null-checks aux channel pointers, and
+  `has_sidechain` bounds-checks the slot before indexing `KeyInputs`.
+
+The remaining documented limitation is intra-rack key delay (below); the
+re-review verdict on the final pushed SHA is recorded in the numbered brief.
 
 ## 4. Known issues and limitations
 

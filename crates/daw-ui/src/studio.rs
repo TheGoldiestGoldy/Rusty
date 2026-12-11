@@ -1632,7 +1632,9 @@ impl Studio {
                                 runtime,
                                 true,
                             );
-                            if let Some(slot) = plugin_key_slot(group, index) {
+                            if insert.sidechain.is_some()
+                                && let Some(slot) = plugin_key_slot(group, index)
+                            {
                                 effect.set_sidechain_slot(slot);
                             }
                             bus.effects.add_live(effect);
@@ -1879,7 +1881,9 @@ impl Studio {
                                             runtime,
                                             primary,
                                         );
-                                        if let Some(slot) = plugin_key_slot(track, index) {
+                                        if insert.sidechain.is_some()
+                                            && let Some(slot) = plugin_key_slot(track, index)
+                                        {
                                             effect.set_sidechain_slot(slot);
                                         }
                                         spec.effects.add_live(effect);
@@ -2045,7 +2049,9 @@ impl Studio {
                                         runtime,
                                         true,
                                     );
-                                    if let Some(slot) = plugin_key_slot(track, index) {
+                                    if insert.sidechain.is_some()
+                                        && let Some(slot) = plugin_key_slot(track, index)
+                                    {
                                         effect.set_sidechain_slot(slot);
                                     }
                                     bus.effects.add_live(effect);

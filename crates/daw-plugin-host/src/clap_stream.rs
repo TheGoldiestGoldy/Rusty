@@ -177,7 +177,9 @@ impl PluginAudioPortsExt {
         };
         // SAFETY: queried for the live plugin instance on its main thread.
         unsafe {
-            if count(plugin, true) < 2 {
+            // We supply exactly two input buffers; a plug-in declaring more
+            // ports must not be given a shorter array than it advertised.
+            if count(plugin, true) != 2 {
                 return false;
             }
             let mut info = clap_audio_port_info {

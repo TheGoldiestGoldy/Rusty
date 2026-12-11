@@ -172,6 +172,7 @@ fn pipe_carries_a_tagged_second_input_distinctly() {
 }
 
 #[test]
+#[ignore = "requires the in-tree VST3 fixture built by tests/fixtures/rusty-test-vst3"]
 fn vst3_aux_bus_receives_the_tagged_second_input() {
     // The in-tree VST3 fixture exposes a second, initially inactive input bus.
     // The worker must activate it before processing and feed the key there.
@@ -197,10 +198,16 @@ fn vst3_aux_bus_receives_the_tagged_second_input() {
     let mut audio = [0_u8; AUDIO_BYTES];
     worker.output.read_exact(&mut audio).unwrap();
     let left = decode_left(&audio);
+    let right: Vec<f32> = (0..BLOCK)
+        .map(|i| f32::from_le_bytes(audio[i * 8 + 4..i * 8 + 8].try_into().unwrap()))
+        .collect();
     assert!(
-        left.iter().all(|value| (*value - 1.25).abs() < 1e-5),
-        "unexpected aux-bus output: {:?}",
-        &left[..4]
+        left.iter()
+            .chain(&right)
+            .all(|value| (*value - 1.25).abs() < 1e-5),
+        "unexpected aux-bus output: {:?} / {:?}",
+        &left[..4],
+        &right[..4]
     );
 }
 

@@ -123,7 +123,15 @@ fn add_sidechain_routes(
                 plugin_nodes.get(id).or_else(|| nodes.get(id))
             }
         };
-        let (Some(sources), Some(targets)) = (nodes.get(&source), targets_for(&keyed)) else {
+        // A source with external inserts renders its plug-ins on the bus node;
+        // tapping the monitor node would key from a pre-plug-in signal.
+        let sources_for = |id: &u64| {
+            plugin_nodes
+                .get(id)
+                .filter(|nodes| !nodes.is_empty())
+                .or_else(|| nodes.get(id))
+        };
+        let (Some(sources), Some(targets)) = (sources_for(&source), targets_for(&keyed)) else {
             continue;
         };
         for &from in sources {
@@ -476,29 +484,27 @@ mod sidechain_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
         let mut project = daw_core::Project::new("plug-in keys", daw_core::time::Tempo::default());
-        let group = Track::new(10, "Bus", TrackKind::Group);
+        // The source track has its own external insert, so a post-effects key
+        // must tap its insert bus, not the pre-plug-in monitor node.
+        let mut source = Track::new(10, "Source", TrackKind::Audio);
+        source.live_inserts.push(keyed_insert(2));
         let mut target = Track::new(2, "Target", TrackKind::Audio);
         target.live_inserts.push(keyed_insert(10));
-        project.tracks.extend([group, target]);
+        project.tracks.extend([source, target]);
         studio.project = project;
 
         assert_eq!(
-            project_sidechains(&studio.project),
-            vec![(2, daw_engine::effects::BUILTIN_KEY_SLOTS, 10)]
-        );
-        assert_eq!(
             resolved_sidechains(&studio.project),
-            vec![(2, daw_engine::effects::BUILTIN_KEY_SLOTS, 10)]
+            vec![(10, daw_engine::effects::BUILTIN_KEY_SLOTS, 2)]
         );
         let graph = studio.compiled_graph_with_live(false).unwrap();
         assert!(graph.has_sidechain(
-            Studio::group_node(10).unwrap(),
-            Studio::live_audio_bus_node(2).unwrap()
+            Studio::live_audio_bus_node(2).unwrap(),
+            Studio::live_audio_bus_node(10).unwrap()
         ));
 
         // The reverse key would close a 2 -> 10 -> 2 loop; it is dropped and
         // the insert's second input stays silent instead of feeding back.
-        studio.project.tracks[0].live_inserts.push(keyed_insert(2));
         assert!(sidechain_choices(&studio.project, 10, daw_engine::effects::BUILTIN_KEY_SLOTS)
             .iter()
             .find(|choice| choice.track_id == 2)
@@ -516,8 +522,8 @@ mod sidechain_tests {
         assert!(resolved_sidechains(&studio.project).is_empty());
         let dry = studio.compiled_graph_with_live(false).unwrap();
         assert!(!dry.has_sidechain(
-            Studio::group_node(10).unwrap_or(9999),
-            Studio::live_audio_bus_node(2).unwrap()
+            Studio::live_audio_bus_node(2).unwrap(),
+            Studio::live_audio_bus_node(10).unwrap()
         ));
     }
 

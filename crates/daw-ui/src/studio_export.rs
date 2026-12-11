@@ -1530,6 +1530,42 @@ mod export_tests {
                 assert!((left - 0.125).abs() < 1e-5, "playback main {left}");
                 assert!((right - 0.5).abs() < 1e-5, "playback key {right}");
             }
+
+            // A dropped key must become silence, never a replay of the last
+            // key block through an adopted worker. Check both NONE and a
+            // persisted source whose track no longer exists.
+            let mut render_key = |source: Option<u64>| {
+                studio.project.track_mut(target_id).unwrap().live_inserts[0].sidechain =
+                    source.map(daw_core::SidechainConfig::new);
+                let compiled = studio.compiled_plugin_export_graph().unwrap();
+                let path = dir.join("key-check.wav");
+                render_mix_to_wav_compensated(
+                    compiled.graph,
+                    &schedule,
+                    FRAMES,
+                    compiled.latency_frames,
+                    &path,
+                    RATE,
+                    compiled.runtimes,
+                )
+                .unwrap();
+                let samples: Vec<f32> = hound::WavReader::open(&path)
+                    .unwrap()
+                    .into_samples::<f32>()
+                    .map(Result::unwrap)
+                    .collect();
+                impulses(&samples)
+            };
+            assert!(
+                render_key(None).iter().all(|(_, _, right)| right.abs() < 1e-5),
+                "NONE must send a silent key"
+            );
+            assert!(
+                render_key(Some(999))
+                    .iter()
+                    .all(|(_, _, right)| right.abs() < 1e-5),
+                "a missing source must send a silent key"
+            );
             fs::remove_dir_all(dir).unwrap();
         });
     }

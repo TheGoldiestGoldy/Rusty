@@ -546,6 +546,9 @@ impl IAudioProcessorTrait for GainProcessor {
         }
 
         if let Some(key) = key_channels {
+            if key[0].is_null() || key[1].is_null() {
+                return kResultOk;
+            }
             let key_l = slice::from_raw_parts(key[0], num_samples);
             let key_r = slice::from_raw_parts(key[1], num_samples);
             for i in 0..num_samples {

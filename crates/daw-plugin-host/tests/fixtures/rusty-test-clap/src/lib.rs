@@ -92,7 +92,7 @@ static AUDIO_PORTS_EXT: clap_plugin_audio_ports = clap_plugin_audio_ports {
 };
 
 unsafe extern "C" fn audio_port_count(_: *const clap_plugin, is_input: bool) -> u32 {
-    u32::from(is_input) * 2 + 1
+    if is_input { 2 } else { 1 }
 }
 
 unsafe extern "C" fn audio_port_info(
