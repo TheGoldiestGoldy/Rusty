@@ -369,6 +369,8 @@ fn full_project() -> Project {
         lane.set_point(ticks(0), 0.7);
         project.master.automation.push(lane);
     }
+    // Schema 11: only the active comparison side is persisted.
+    project.set_ab_side(5, daw_core::INSTRUMENT_DEVICE, daw_core::AbSide::B);
     project
 }
 
@@ -554,6 +556,29 @@ fn the_current_fixture_is_exactly_what_this_build_writes() {
     let path = fixtures().join(format!("v{CURRENT_SCHEMA_VERSION}-current.slate.json"));
     let on_disk = load_project_bytes(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(on_disk.project, full_project());
+    assert_eq!(
+        on_disk.project.ab_side(5, daw_core::INSTRUMENT_DEVICE),
+        daw_core::AbSide::B,
+        "the current fixture records the active A/B side"
+    );
+}
+
+#[test]
+fn schema_9_projects_load_with_every_side_on_a() {
+    let loaded =
+        load_project_bytes(&std::fs::read(fixtures().join("v9-current.slate.json")).unwrap())
+            .unwrap();
+    assert_eq!(loaded.file_version, 9);
+    assert!(loaded.project.ab_sides.is_empty());
+    assert_eq!(
+        loaded.project.ab_side(5, daw_core::INSTRUMENT_DEVICE),
+        daw_core::AbSide::A
+    );
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&saved).contains("ab_sides"),
+        "an untouched project writes no ab_sides key"
+    );
 }
 
 #[test]

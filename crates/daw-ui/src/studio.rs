@@ -123,6 +123,7 @@ enum BrowserSection {
     Effects,
     MidiFx,
     Plugins,
+    Presets,
     Samples,
     Places,
 }
@@ -527,6 +528,9 @@ pub struct Studio {
     last_plugin_touch: HashMap<u64, (u64, u64, u32)>,
     /// TAP key burst (studio_tap_tempo.rs).
     tap: TapTempo,
+    /// Device presets, A/B comparison and the preset save dialog
+    /// (studio_presets.rs). The comparison slots are session state.
+    presets: PresetUi,
     dirty: bool,
 }
 
@@ -1049,6 +1053,7 @@ impl Studio {
             plugin_editors: HashMap::new(),
             last_plugin_touch: HashMap::new(),
             tap: TapTempo::default(),
+            presets: PresetUi::default(),
             dirty: false,
         };
         if studio.view == View::Session {
@@ -3463,6 +3468,7 @@ impl Studio {
         self.read_only = None;
         self.last_autosave = Instant::now();
         self.project = project;
+        self.presets.reset_session_state();
         self.midi_fx_editor.reset();
         self.plugin_windows.pending_insert = None;
         self.plugin_windows.class_choice = None;
@@ -4160,6 +4166,7 @@ impl eframe::App for Studio {
         self.draw_clip_delete_window(ctx);
         self.draw_slice_dialog(ctx);
         self.draw_piano_tool_dialog(ctx);
+        self.draw_preset_save_dialog(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             help_region(
                 ui,
@@ -4355,6 +4362,7 @@ include!("studio_midi_recording.rs");
 include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
+include!("studio_presets.rs");
 include!("studio_midi_fx_editor.rs");
 include!("studio_midi_fx_preview.rs");
 include!("studio_beat_fx.rs");

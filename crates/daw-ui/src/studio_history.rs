@@ -212,6 +212,8 @@ impl Studio {
         // Automation point indices refer to the pre-undo lanes.
         self.automation_selected.clear();
         self.sync_native_handles();
+        // Comparison slots belong to the pre-undo device state.
+        self.forget_preset_comparisons();
         // The restored project's plug-in state is the truth now: values the
         // running workers moved must not be captured back over it.
         self.forget_moved_plugin_params();

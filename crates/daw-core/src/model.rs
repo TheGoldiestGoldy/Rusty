@@ -59,7 +59,51 @@ pub struct Project {
     /// parameter or transport action). Older projects have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_mappings: Vec<crate::midi_map::MidiMapping>,
+    /// Which A/B side is active per device (schema 11). The comparison
+    /// slots themselves are session state; only the active side is saved,
+    /// so a reopened project shows the same side it was left on. Older
+    /// projects have none and read as side A.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ab_sides: Vec<DeviceAbSide>,
     pub tracks: Vec<Track>,
+}
+
+/// One side of a device's live A/B comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbSide {
+    #[default]
+    A,
+    B,
+}
+
+impl AbSide {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
+
+/// Persisted active A/B side for one device on one track.
+///
+/// `device` is the effect, MIDI-effect or plug-in stable uid; a track's
+/// instrument uses [`crate::INSTRUMENT_DEVICE`] (0). A missing entry means
+/// side A, so old projects need no data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAbSide {
+    pub track: u64,
+    pub device: u64,
+    #[serde(default)]
+    pub side: AbSide,
 }
 
 /// A named Arrangement locator. The stable `id` survives renames and moves.
@@ -198,8 +242,75 @@ impl Project {
             master: MasterChannel::default(),
             markers: Vec::new(),
             midi_mappings: Vec::new(),
+            ab_sides: Vec::new(),
             tracks: Vec::new(),
         }
+    }
+
+    /// The saved A/B side of one device (A when it has never been switched).
+    pub fn ab_side(&self, track: u64, device: u64) -> AbSide {
+        self.ab_sides
+            .iter()
+            .find(|entry| entry.track == track && entry.device == device)
+            .map_or(AbSide::A, |entry| entry.side)
+    }
+
+    /// Persist the active A/B side of one device. Unchanged sides do not
+    /// create an edit, so pressing the already-active side is a no-op. Side A
+    /// is the default and keeps no entry, so untouched projects stay small.
+    pub fn set_ab_side(&mut self, track: u64, device: u64, side: AbSide) -> bool {
+        if let Some(position) = self
+            .ab_sides
+            .iter()
+            .position(|entry| entry.track == track && entry.device == device)
+        {
+            if self.ab_sides[position].side == side {
+                return false;
+            }
+            if side == AbSide::A {
+                self.ab_sides.remove(position);
+            } else {
+                self.ab_sides[position].side = side;
+            }
+            return true;
+        }
+        if side == AbSide::A {
+            return false;
+        }
+        self.ab_sides.push(DeviceAbSide {
+            track,
+            device,
+            side,
+        });
+        true
+    }
+
+    /// Drop A/B sides whose track or device no longer exists. Called after a
+    /// load so deleted devices do not leave stale state.
+    pub fn prune_ab_sides(&mut self) {
+        self.ab_sides.retain(|entry| {
+            self.tracks.iter().any(|track| {
+                track.id == entry.track
+                    && (track
+                        .effects
+                        .iter()
+                        .any(|effect| effect.uid == entry.device)
+                        || track
+                            .midi_effects
+                            .iter()
+                            .any(|effect| effect.uid == entry.device)
+                        || track
+                            .live_inserts
+                            .iter()
+                            .any(|insert| insert.uid == entry.device)
+                        || (entry.device == crate::params::INSTRUMENT_DEVICE
+                            && track.instrument.is_some()))
+            }) || self
+                .master
+                .effects
+                .iter()
+                .any(|effect| effect.uid == entry.device)
+        });
     }
 
     /// Stable seed shared by MIDI randomizers in playback and export.
