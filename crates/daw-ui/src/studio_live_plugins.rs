@@ -172,25 +172,25 @@ fn read_reply_trailers(
     if status & 0x01 != 0 {
         let mut length = [0_u8; 4];
         if !read_live_block(output, &mut length, Duration::from_millis(1_000)) {
-            deliver_state(Err("Plugin state length was truncated".into()));
+            deliver_state(Err("plugin state length was truncated".into()));
             return false;
         }
         let length = u32::from_le_bytes(length) as usize;
         if length > daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES {
             deliver_state(Err(format!(
-                "Plugin state is {length} bytes; limit is {}",
+                "plugin state is {length} bytes; limit is {}",
                 daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES
             )));
             return false;
         }
         let mut state = vec![0_u8; length];
         if !read_live_block(output, &mut state, Duration::from_millis(1_000)) {
-            deliver_state(Err("Plugin state payload was truncated".into()));
+            deliver_state(Err("plugin state payload was truncated".into()));
             return false;
         }
         deliver_state(Ok(state));
     } else if status & 0x02 != 0 {
-        deliver_state(Err("Plugin worker could not save native state".into()));
+        deliver_state(Err("plugin worker could not save native state".into()));
     }
     let report = if status & STATUS_PARAMS != 0 {
         let Some(report) = read_sized_message(output, MAX_PARAM_REPORT_BYTES, timeout)
@@ -260,11 +260,11 @@ fn write_live_state_file(bytes: &[u8]) -> Result<PathBuf, String> {
         .create_new(true)
         .mode(0o600)
         .open(&path)
-        .map_err(|e| format!("Create plugin state tempfile {}: {e}", path.display()))?;
+        .map_err(|e| format!("create plugin state tempfile {}: {e}", path.display()))?;
     let result = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("Write plugin state tempfile: {e}"));
+        .map_err(|e| format!("write plugin state tempfile: {e}"));
     drop(file);
     if let Err(err) = result {
         let _ = fs::remove_file(&path);
@@ -356,7 +356,7 @@ fn prepare_offline_plugin(
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), String> {
     if insert.bundle.extension().is_some_and(|ext| ext == "lv2") {
         // Brief 300 owns LV2 state paths, editors and export parity.
-        return Err("LV2 offline export arrives with brief 300".into());
+        return Err("lv2 offline export arrives with brief 300".into());
     }
     prepare_live_plugin(insert, rate, instrument, true)
 }
@@ -377,7 +377,7 @@ fn decode_state_for_insert(
         state.plugin_uid == insert.class_id
     };
     if !state.plugin_uid.is_empty() && !same_class {
-        return Err("Saved state belongs to a different plug-in".into());
+        return Err("saved state belongs to a different plug-in".into());
     }
     let bytes = state.decode(format)?;
     Ok((!bytes.is_empty()).then_some(bytes))
@@ -395,19 +395,19 @@ fn deliver_shm_state(
     let timeout = Duration::from_secs(1);
     let mut marker = [0];
     let (result, complete) = if !read_live_block(output, &mut marker, timeout) {
-        (Err("Plugin state marker was truncated".into()), false)
+        (Err("plugin state marker was truncated".into()), false)
     } else {
         match marker[0] {
-            STATE_FAILED_MARKER => (Err("Plugin worker could not save native state".into()), true),
+            STATE_FAILED_MARKER => (Err("plugin worker could not save native state".into()), true),
             STATE_SAVED_MARKER => match read_sized_message(
                 output,
                 daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES,
                 timeout,
             ) {
                 Some(bytes) => (Ok(bytes), true),
-                None => (Err("Plugin state reply was truncated or oversized".into()), false),
+                None => (Err("plugin state reply was truncated or oversized".into()), false),
             },
-            _ => (Err("Plugin worker sent an invalid state marker".into()), false),
+            _ => (Err("plugin worker sent an invalid state marker".into()), false),
         }
     };
     if let Some(id) = pending_state.take() {
@@ -450,7 +450,7 @@ fn signal_exit_during_activation(child: &mut std::process::Child) -> Option<Stri
     let deadline = Instant::now() + Duration::from_millis(10);
     loop {
         match child.try_wait().ok()? {
-            Some(status) => return status.signal().map(|_| format!("Worker exited during activation ({status})")),
+            Some(status) => return status.signal().map(|_| format!("worker exited during activation ({status})")),
             None if Instant::now() >= deadline => return None,
             None => std::thread::sleep(Duration::from_millis(1)),
         }
@@ -465,23 +465,23 @@ fn prepare_live_plugin_with_transport(
     force_pipe: bool,
 ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure> {
     if !insert.enabled {
-        return Err(String::from("Inactive live CLAP insert").into());
+        return Err(String::from("inactive live clap insert").into());
     }
     let is_clap = insert.bundle.extension().is_some_and(|ext| ext == "clap");
     let is_vst3 = insert.bundle.extension().is_some_and(|ext| ext == "vst3");
     let is_lv2 = insert.bundle.extension().is_some_and(|ext| ext == "lv2");
     if !insert.bundle.exists() || !(is_clap || is_vst3 || is_lv2) {
         return Err(format!(
-            "Live CLAP/VST3/LV2 bundle unavailable: {}",
+            "live clap/vst3/lv2 bundle unavailable: {}",
             insert.bundle.display()
         ).into());
     }
     if (is_clap || is_lv2) && insert.class_id.trim().is_empty() {
-        return Err(String::from("Select a plug-in class before enabling live processing").into());
+        return Err(String::from("select a plug-in class before enabling live processing").into());
     }
     let host = crate::plugin_worker_path()?;
     if !host.is_file() {
-        return Err(format!("Live plug-in helper missing: {}", host.display()).into());
+        return Err(format!("live plug-in helper missing: {}", host.display()).into());
     }
 
     // A malformed, oversized, wrong-format or wrong-class native state blob
@@ -497,7 +497,7 @@ fn prepare_live_plugin_with_transport(
     if offline
         && let Err(err) = &decoded_state
     {
-        return Err(format!("Saved plug-in state is invalid: {err}").into());
+        return Err(format!("saved plug-in state is invalid: {err}").into());
     }
     let state_path = match decoded_state {
         Ok(Some(bytes)) => match write_live_state_file(&bytes) {
@@ -956,15 +956,15 @@ fn prepare_live_plugin_with_transport(
             }
             }
             if let Some(id) = pending_state {
-                control.deliver_state(id, Err("Plugin worker stopped before returning state".into()));
+                control.deliver_state(id, Err("plugin worker stopped before returning state".into()));
             }
             // A normal graph retirement stops the worker explicitly. Report
             // unexpected process death or bridge termination to the UI only.
             if !worker.stopped() {
                 let reason = match child.try_wait() {
-                    Ok(Some(status)) => format!("Worker exited ({status})"),
-                    Ok(None) => "Worker stopped responding to the audio bridge".into(),
-                    Err(error) => format!("Could not read the worker exit status: {error}"),
+                    Ok(Some(status)) => format!("worker exited ({status})"),
+                    Ok(None) => "worker stopped responding to the audio bridge".into(),
+                    Err(error) => format!("could not read the worker exit status: {error}"),
                 };
                 let _ = bridge_failure.set(reason);
             }
@@ -977,11 +977,11 @@ fn prepare_live_plugin_with_transport(
             let _ = child.kill();
             let _ = child.wait();
         })
-        .map_err(|e| format!("Start isolated CLAP audio bridge: {e}"))?;
+        .map_err(|e| format!("start isolated clap audio bridge: {e}"))?;
     let ready = ready_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| {
         PluginActivationFailure {
             message: format!(
-                "CLAP/VST3 could not be activated: {} ({})",
+                "clap/vst3 could not be activated: {} ({})",
                 insert.bundle.display(), insert.class_id
             ),
             worker_crash: failure.get().cloned(),
@@ -1039,7 +1039,7 @@ pub(crate) fn probe_live_lv2_timeout(path: &Path, uri: &str, rate: u32) -> Resul
     generator.latency_samples = daw_engine::live_plugin::LIVE_DELAY + reported_latency;
     builder.add_node(generator).add_node(NodeSpec::master(MASTER_ID));
     builder.route(9, MASTER_ID, 1.0);
-    let mut graph = builder.build().map_err(|e| format!("LV2 timeout graph: {e:?}"))?;
+    let mut graph = builder.build().map_err(|e| format!("lv2 timeout graph: {e:?}"))?;
     let blocks = 120_u64;
     let block_time = Duration::from_secs_f64(LIVE_BLOCK as f64 / f64::from(rate));
     let mut peak = 0.0_f32;
@@ -1056,20 +1056,20 @@ pub(crate) fn probe_live_lv2_timeout(path: &Path, uri: &str, rate: u32) -> Resul
     }
     let misses = missed.load(Ordering::Relaxed);
     println!(
-        "LV2 timeout probe: {blocks} blocks in {:?}, peak {peak:.5}, missed blocks {misses}",
+        "lv2 timeout probe: {blocks} blocks in {:?}, peak {peak:.5}, missed blocks {misses}",
         started.elapsed()
     );
     if peak < 0.001 {
-        return Err("LV2 timeout fallback produced no dry audio".into());
+        return Err("lv2 timeout fallback produced no dry audio".into());
     }
     if misses == 0 {
-        return Err("Hung LV2 worker did not miss a deadline".into());
+        return Err("hung lv2 worker did not miss a deadline".into());
     }
     // A stalled bridge keeps queueing input, so the counter is not bounded by
     // the rendered block count; a dry peak plus a fast return is the gate.
     if started.elapsed() > Duration::from_secs(5) {
         return Err(format!(
-            "Hung LV2 worker delayed the render for {:?}",
+            "hung lv2 worker delayed the render for {:?}",
             started.elapsed()
         ));
     }
@@ -1264,7 +1264,7 @@ mod live_clap_tests {
         };
         assert_eq!(
             prepare_offline_plugin(&insert, 48_000, false).err().unwrap(),
-            "LV2 offline export arrives with brief 300"
+            "lv2 offline export arrives with brief 300"
         );
     }
 
@@ -1284,7 +1284,7 @@ mod live_clap_tests {
                     sidechain: None,
 };
         let mismatch = decode_state_for_insert(&insert, FORMAT_CLAP).unwrap_err();
-        assert_eq!(mismatch, "Saved state belongs to a different plug-in");
+        assert_eq!(mismatch, "saved state belongs to a different plug-in");
         assert!(!mismatch.contains("foreign.class"));
         assert!(decode_state_for_insert(&insert, FORMAT_VST3).is_err());
 

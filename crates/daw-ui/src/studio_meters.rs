@@ -17,9 +17,9 @@ fn master_peak_help(left: f32, right: f32) -> String {
         }
     };
     if left <= 0.0 && right <= 0.0 {
-        "Master output peak, left and right: silent.".to_owned()
+        "master output peak, left and right: silent.".to_owned()
     } else {
-        format!("Master output peak, left and right: L {}, R {}.", level(left), level(right))
+        format!("master output peak, left and right: l {}, r {}.", level(left), level(right))
     }
 }
 

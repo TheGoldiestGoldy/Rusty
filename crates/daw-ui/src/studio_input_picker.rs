@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Compact per-channel input drop-down (maturity 6, item 1.A). One small menu
 // lists every physical input and its channel choices, e.g.
-// "AIR 192|6 · In 1", "AIR 192|6 · In 1+2 (stereo)", plus Auto. It reads the
+// "AIR 192|6 · in 1", "AIR 192|6 · in 1+2 (stereo)", plus Auto. It reads the
 // cached device list only; discovery runs off the UI thread.
 
 /// What the user picked in an input drop-down.
@@ -19,9 +19,9 @@ enum InputChoice {
 
 fn tap_stage_label(stage: TrackTapStage) -> &'static str {
     match stage {
-        TrackTapStage::PreFx => "Pre FX",
-        TrackTapStage::PostFx => "Post FX",
-        TrackTapStage::PostMixer => "Post Mixer",
+        TrackTapStage::PreFx => "pre fx",
+        TrackTapStage::PostFx => "post fx",
+        TrackTapStage::PostMixer => "post mixer",
     }
 }
 
@@ -34,7 +34,7 @@ fn input_tap_sources(project: &Project) -> Vec<(u64, String)> {
 
 fn input_tap_label(tap: AudioInputTap, sources: &[(u64, String)]) -> Option<String> {
     match tap {
-        AudioInputTap::Master => Some("Master".into()),
+        AudioInputTap::Master => Some("master".into()),
         AudioInputTap::Track { track_id, stage } =>
             sources.iter().find(|(id, _)| *id == track_id)
                 .map(|(_, name)| format!("{name} · {}", tap_stage_label(stage))),
@@ -43,8 +43,8 @@ fn input_tap_label(tap: AudioInputTap, sources: &[(u64, String)]) -> Option<Stri
 
 fn input_channel_short(channels: InputChannelMap) -> String {
     match channels {
-        InputChannelMap::Mono(first) => format!("In {}", first + 1),
-        InputChannelMap::Stereo(first) => format!("In {}+{} (stereo)", first + 1, first + 2),
+        InputChannelMap::Mono(first) => format!("in {}", first + 1),
+        InputChannelMap::Stereo(first) => format!("in {}+{} (stereo)", first + 1, first + 2),
     }
 }
 
@@ -58,7 +58,7 @@ fn input_button_text(channels: InputChannelMap, auto: bool) -> String {
 
 /// Every entry of the drop-down, in order: Auto, then each input's channels.
 fn input_menu_entries(devices: &[CaptureSource]) -> Vec<(String, InputChoice)> {
-    let mut entries = vec![("Auto (first physical input)".to_owned(), InputChoice::Auto)];
+    let mut entries = vec![("auto (first physical input)".to_owned(), InputChoice::Auto)];
     for source in devices {
         let duplicate_label = devices
             .iter()
@@ -179,11 +179,11 @@ fn input_dropdown(
                 ui.set_min_width(220.0);
                 match devices {
                     None => {
-                        ui.weak("Looking for inputs…");
+                        ui.weak("looking for inputs…");
                         ui.ctx().request_repaint_after(Duration::from_millis(100));
                     }
                     Some(Err(error)) => {
-                        ui.colored_label(RECORDING_RED, format!("Inputs unavailable: {error}"));
+                        ui.colored_label(RECORDING_RED, format!("inputs unavailable: {error}"));
                     }
                     Some(Ok(_)) => {}
                 }
@@ -191,7 +191,7 @@ fn input_dropdown(
                     ui.colored_label(
                         RECORDING_RED,
                         format!(
-                            "Saved input unavailable: {}",
+                            "saved input unavailable: {}",
                             current.label.as_deref().unwrap_or("unknown")
                         ),
                     );
@@ -202,20 +202,20 @@ fn input_dropdown(
                     ui.close();
                 }
                 ui.separator();
-                if ui.selectable_label(current.tap == Some(AudioInputTap::Master), "Master")
-                    .help("MASTER INPUT", "Record the stereo master mix. It already plays through the master output.")
+                if ui.selectable_label(current.tap == Some(AudioInputTap::Master), "master")
+                    .help("MASTER INPUT", "record the stereo master mix. it already plays through the master output.")
                     .clicked() {
                     picked = Some(InputChoice::Tap(AudioInputTap::Master));
                     ui.close();
                 }
-                ui.menu_button("Track inputs", |ui| {
+                ui.menu_button("track inputs", |ui| {
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                         for (id, name) in tap_sources.iter().filter(|(id, _)| *id != current.track_id) {
                             ui.push_id(id, |ui| ui.menu_button(name, |ui| {
                                 for stage in [TrackTapStage::PreFx, TrackTapStage::PostFx, TrackTapStage::PostMixer] {
                                     let tap = AudioInputTap::Track { track_id: *id, stage };
                                     if ui.selectable_label(current.tap == Some(tap), tap_stage_label(stage))
-                                        .help("TRACK INPUT", "Record this stereo signal and hear it through this track when armed.")
+                                        .help("TRACK INPUT", "record this stereo signal and hear it through this track when armed.")
                                         .clicked() {
                                         picked = Some(InputChoice::Tap(tap));
                                         ui.close();
@@ -228,18 +228,18 @@ fn input_dropdown(
             });
             let tip = if let Some(tap) = current.tap {
                 match (tap, tap_label.as_deref()) {
-                    (AudioInputTap::Master, _) => "Master · records the mix. It is already audible through Master.".into(),
-                    (_, Some(label)) => format!("{label} · stereo. Arm to monitor."),
-                    (_, None) => "Saved track input is unavailable. Pick another input.".into(),
+                    (AudioInputTap::Master, _) => "master · records the mix. it is already audible through master.".into(),
+                    (_, Some(label)) => format!("{label} · stereo. arm to monitor."),
+                    (_, None) => "saved track input is unavailable. pick another input.".into(),
                 }
             } else if missing {
-                "The saved input is not connected. Pick another one here.".to_owned()
+                "the saved input is not connected. pick another one here.".to_owned()
             } else if current.auto {
-                "Records and monitors the first physical input. Click to pick one.".to_owned()
+                "records and monitors the first physical input. click to pick one.".to_owned()
             } else {
                 format!(
-                    "{} · {}. Click to pick another input.",
-                    current.label.as_deref().unwrap_or("Input"),
+                    "{} · {}. click to pick another input.",
+                    current.label.as_deref().unwrap_or("input"),
                     input_channel_short(current.channels)
                 )
             };
@@ -270,7 +270,7 @@ impl Studio {
     /// does: input id, label and channel selection.
     fn apply_track_input(&mut self, track_id: u64, choice: InputChoice) {
         if self.recorder.is_some() {
-            self.status = "Stop the take before changing inputs".into();
+            self.status = "stop the take before changing inputs".into();
             return;
         }
         let tap = match &choice {
@@ -283,7 +283,7 @@ impl Studio {
             let keys: Vec<_> = resolved_sidechains(&self.project).into_iter()
                 .map(|(keyed, _, source)| (source, keyed)).collect();
             if tap_label.is_none() || self.project.routing_reaches(track_id, source, &keys) {
-                self.error = Some("That input is unavailable or would feed back into its source.".into());
+                self.error = Some("that input is unavailable or would feed back into its source.".into());
                 return;
             }
         }
@@ -304,7 +304,7 @@ impl Studio {
                 track.record_input = None;
                 track.record_input_id = None;
                 track.record_input_channels = RecordInputChannels::default();
-                self.status = format!("{} • input: Auto", track.name);
+                self.status = format!("{} • input: auto", track.name);
             }
             InputChoice::Source { id, label, channels } => {
                 self.status = format!("{} • {label} · {}", track.name, channels.menu_label());
@@ -364,10 +364,10 @@ mod input_picker_tests {
         assert_eq!(
             labels,
             [
-                "Auto (first physical input)",
-                "AIR 192|6 · In 1",
-                "AIR 192|6 · In 2",
-                "AIR 192|6 · In 1+2 (stereo)",
+                "auto (first physical input)",
+                "AIR 192|6 · in 1",
+                "AIR 192|6 · in 2",
+                "AIR 192|6 · in 1+2 (stereo)",
             ]
         );
     }

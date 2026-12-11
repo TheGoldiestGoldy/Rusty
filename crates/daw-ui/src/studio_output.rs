@@ -53,7 +53,7 @@ impl Studio {
         config: &DriverConfig,
     ) -> Result<AudioDriver, String> {
         if let Some(lost) = &self.audio_health.lost_device {
-            return Err(format!("Waiting for playback output {}. Reconnect it or choose another audio route.", lost.label));
+            return Err(format!("waiting for playback output {}. reconnect it or choose another audio route.", lost.label));
         }
         let mut graph: daw_engine::AudioGraph = graph;
         if let Some(parked) = self.parked_driver.take() {
@@ -87,7 +87,7 @@ impl Studio {
     fn open_playback_route(&mut self, graph: daw_engine::AudioGraph, config: &DriverConfig) -> Result<AudioDriver, String> {
         let driver = AudioDriver::start(graph, config).map_err(|error| error.to_string())?;
         if let Some(previous) = &self.audio_health.jack_output_to_restore {
-            let current = driver.info().jack_route.as_ref().ok_or("Cannot reopen the previous JACK playback route")?;
+            let current = driver.info().jack_route.as_ref().ok_or("cannot reopen the previous jack playback route")?;
             current.restore(previous, false)?;
             self.audio_health.jack_output_to_restore = None;
         }

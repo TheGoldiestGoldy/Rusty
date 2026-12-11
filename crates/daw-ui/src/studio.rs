@@ -614,7 +614,7 @@ impl Studio {
     fn seek_to_frame(&mut self, frame: u64) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.error = Some(
-                "Stop the current take before seeking: moving the transport while armed would misalign the recording."
+                "stop the current take before seeking: moving the transport while armed would misalign the recording."
                     .into(),
             );
             return;
@@ -629,7 +629,7 @@ impl Studio {
                     .is_err()
             }) {
                 self.error =
-                    Some("Audio command queue is full; seek was not applied. Try again.".into());
+                    Some("audio command queue is full; seek was not applied. try again.".into());
                 return;
             }
             self.arrangement_seek_revision = revision;
@@ -641,7 +641,7 @@ impl Studio {
             self.playhead_frame = frame;
             self.restart_for_edit();
         }
-        self.status = format!("Seek: {}", self.time_display());
+        self.status = format!("seek: {}", self.time_display());
     }
 
     /// The engine rebased its timeline at `frame` (play, seek, live swap).
@@ -987,7 +987,7 @@ impl Studio {
             project_path: None,
             search: String::new(),
             error: None,
-            status: "Ready • Start with ▶ Play to hear the built-in MIDI demo".into(),
+            status: "ready · press ▶ to hear the built-in demo".into(),
             zoom: 56.0,
             snap: true,
             grid: load_arrange_grid(),
@@ -1047,7 +1047,7 @@ impl Studio {
                 Some(v)
             }
             Err(err) => {
-                self.status = "Operation failed".into();
+                self.status = "operation failed".into();
                 self.error = Some(err);
                 None
             }
@@ -1057,19 +1057,19 @@ impl Studio {
     fn pick_path(save: bool, audio: bool) -> Option<PathBuf> {
         let mut args = vec!["--file-selection", "--title"];
         let title = if audio {
-            "Choose an audio file"
+            "choose an audio file"
         } else if save {
-            "Save Rusty project"
+            "save rusty project"
         } else {
-            "Open Rusty project"
+            "open rusty project"
         };
         args.push(title);
         if audio {
             args.push("--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff");
         } else {
-            args.push("--file-filter=Rusty projects | *.rusty");
+            args.push("--file-filter=rusty projects | *.rusty");
             if save {
-                args.extend(["--save", "--confirm-overwrite", "--filename=Untitled.rusty"]);
+                args.extend(["--save", "--confirm-overwrite", "--filename=untitled.rusty"]);
             }
         }
         let output = Command::new("zenity").args(&args).output().ok()?;
@@ -1159,7 +1159,7 @@ impl Studio {
         let prepared = Self::prepare_audio_asset(asset);
         if prepared.frames() != frames {
             return Err(format!(
-                "Finalized take has {} frames, expected {frames}: {}",
+                "finalized take has {} frames, expected {frames}: {}",
                 prepared.frames(),
                 path.display()
             ));
@@ -1190,7 +1190,7 @@ impl Studio {
             || self.project.tracks.len() >= MAX_TRACKS
         {
             self.error = Some(format!(
-                "Limit: at most {} clips and {MAX_TRACKS} tracks",
+                "limit: at most {} clips and {MAX_TRACKS} tracks",
                 self.visible_clip_limit()
             ));
             return;
@@ -1220,7 +1220,7 @@ impl Studio {
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("Audio")
+            .unwrap_or("audio")
             .to_string();
         let mut track = Track::new(track_id, name, TrackKind::Audio);
         let clip = Clip {
@@ -1258,7 +1258,7 @@ impl Studio {
         self.selected_track = Some(track_id);
         self.selected_clip = Some(clip_id);
         self.dirty = true;
-        self.status = format!("Imported {} ({duration_seconds:.1}s)", path.display());
+        self.status = format!("imported {} ({duration_seconds:.1}s)", path.display());
         self.restart_for_edit();
     }
 
@@ -1292,7 +1292,7 @@ impl Studio {
 
     fn add_audio_track(&mut self) {
         if self.project.tracks.len() >= MAX_TRACKS {
-            self.error = Some("Maximum 48 tracks and groups".into());
+            self.error = Some("maximum 48 tracks and groups".into());
             return;
         }
         let id = self.next_id;
@@ -1303,7 +1303,7 @@ impl Studio {
         self.selected_track = Some(id);
         self.selected_clip = None;
         self.dirty = true;
-        self.status = "Audio track created • right-click its name to import a clip".into();
+        self.status = "audio track created • right-click its name to import a clip".into();
         self.restart_for_edit();
     }
 
@@ -1312,7 +1312,7 @@ impl Studio {
             || self.project.tracks.len() >= MAX_TRACKS
         {
             self.error = Some(format!(
-                "Limit: at most {} clips and {MAX_TRACKS} tracks",
+                "limit: at most {} clips and {MAX_TRACKS} tracks",
                 self.visible_clip_limit()
             ));
             return;
@@ -1352,7 +1352,7 @@ impl Studio {
             .ok()
             .and_then(|n| n.checked_add(MIDI_OFFSET))
             .filter(|id| *id < MASTER_ID)
-            .ok_or("MIDI track ID out of range".into())
+            .ok_or("midi track id out of range".into())
     }
 
     /// The Session lane node of MIDI track `id`: plays every slot clip of
@@ -1362,7 +1362,7 @@ impl Studio {
             .ok()
             .and_then(|n| n.checked_add(SESSION_MIDI_OFFSET))
             .filter(|id| *id < SESSION_MIDI_OFFSET * 2)
-            .ok_or("MIDI track ID out of range".into())
+            .ok_or("midi track id out of range".into())
     }
 
     /// One track's Session lane, resuming the clip that is playing now and
@@ -1383,7 +1383,7 @@ impl Studio {
         u32::try_from(id)
             .ok()
             .and_then(|n| n.checked_add(GROUP_OFFSET))
-            .ok_or("Group ID out of range".into())
+            .ok_or("group id out of range".into())
     }
 
     /// Returns are buses like groups and share their id range: track ids
@@ -1398,7 +1398,7 @@ impl Studio {
             .ok()
             .and_then(|id| id.checked_add(LIVE_BUS_OFFSET))
             .filter(|id| *id < MASTER_ID)
-            .ok_or("Live CLAP audio bus ID out of range".into())
+            .ok_or("live clap audio bus id out of range".into())
     }
 
     fn audio_uses_insert_bus(track: &Track) -> bool {
@@ -1410,7 +1410,7 @@ impl Studio {
             .ok()
             .and_then(|id| id.checked_add(TRACK_TAP_OFFSET))
             .filter(|&id| id < SESSION_MIDI_OFFSET)
-            .ok_or("Track tap ID out of range".into())
+            .ok_or("track tap id out of range".into())
     }
 
     /// Graph nodes that carry a track's fader gain and pan in the given view.
@@ -1445,7 +1445,7 @@ impl Studio {
             .ok()
             .and_then(|id| id.checked_add(MONITOR_OFFSET))
             .filter(|id| *id < MASTER_ID)
-            .ok_or("Input monitor ID out of range".into())
+            .ok_or("input monitor id out of range".into())
     }
 
     /// Fader gain of an armed, audible audio track's input monitor; silent
@@ -1466,7 +1466,7 @@ impl Studio {
             .ok()
             .and_then(|n| n.checked_add(AUDIO_OFFSET))
             .filter(|id| *id < MIDI_OFFSET)
-            .ok_or("Audio clip ID out of range".into())
+            .ok_or("audio clip id out of range".into())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1557,7 +1557,7 @@ impl Studio {
             }
         }
         if self.visible_clip_count() > self.visible_clip_limit() {
-            return Err("Too many clips".into());
+            return Err("too many clips".into());
         }
         let mut live_media = if stream_live {
             self.prepare_live_media(session)?
@@ -1713,7 +1713,7 @@ impl Studio {
                         Err(err) => {
                             if plugin_mode == PluginGraphMode::Offline {
                                 return Err(format!(
-                                    "Offline export could not load plug-in on '{}': {err}",
+                                    "offline export could not load plug-in on '{}': {err}",
                                     group.name
                                 ));
                             }
@@ -1756,7 +1756,7 @@ impl Studio {
                 let path = self.frozen_media_path(frozen);
                 let prepared = self.media.get(&path).ok_or_else(|| {
                     format!(
-                        "Cannot play frozen track '{}': {} is unavailable",
+                        "cannot play frozen track '{}': {} is unavailable",
                         track.name,
                         path.display()
                     )
@@ -1764,7 +1764,7 @@ impl Studio {
                 let node_id = match track.kind {
                     TrackKind::Audio => Self::track_audio_node(track.id)?,
                     TrackKind::Midi => Self::track_midi_node(track.id)?,
-                    _ => return Err(format!("Unsupported frozen channel '{}'", track.name)),
+                    _ => return Err(format!("unsupported frozen channel '{}'", track.name)),
                 };
                 let placement = Self::frozen_placement(prepared.frames());
                 let source = match prepared.asset.as_ref() {
@@ -1775,7 +1775,7 @@ impl Studio {
                         let voice = live_media
                             .arrangement
                             .remove(&track.id)
-                            .ok_or("Missing prepared frozen Arrangement voice")?;
+                            .ok_or("missing prepared frozen arrangement voice")?;
                         daw_engine::LaneClipSource::Streamed(Box::new(voice))
                     }
                     AudioAsset::Streamed(asset) if stream_offline => {
@@ -1905,7 +1905,7 @@ impl Studio {
                                 Err(err) => {
                                     if plugin_mode == PluginGraphMode::Offline {
                                         return Err(format!(
-                                            "Offline export could not load instrument on '{}': {err}",
+                                            "offline export could not load instrument on '{}': {err}",
                                             track.name
                                         ));
                                     }
@@ -1962,12 +1962,12 @@ impl Studio {
                                     Err(err) => {
                                         if plugin_mode == PluginGraphMode::Offline {
                                             return Err(format!(
-                                                "Offline export could not load plug-in on '{}': {err}",
+                                                "offline export could not load plug-in on '{}': {err}",
                                                 track.name
                                             ));
                                         }
                                         eprintln!(
-                                            "Rusty skipped unavailable plug-in effect: {err}"
+                                            "rusty skipped unavailable plug-in effect: {err}"
                                         );
                                         self.plugin_manager
                                             .record_activation_failure(&insert.bundle, &err);
@@ -2130,7 +2130,7 @@ impl Studio {
                                 Err(err) => {
                                     if plugin_mode == PluginGraphMode::Offline {
                                         return Err(format!(
-                                            "Offline export could not load plug-in on '{}': {err}",
+                                            "offline export could not load plug-in on '{}': {err}",
                                             track.name
                                         ));
                                     }
@@ -2205,7 +2205,7 @@ impl Studio {
                             };
                             let Some(prepared) = self.media.get(&audio.source) else {
                                 return Err(format!(
-                                    "Audio not cached: {}",
+                                    "audio not cached: {}",
                                     audio.source.display()
                                 ));
                             };
@@ -2220,7 +2220,7 @@ impl Studio {
                                     let voice = live_media
                                         .arrangement
                                         .remove(&clip.id)
-                                        .ok_or("Missing prepared Arrangement voice")?;
+                                        .ok_or("missing prepared arrangement voice")?;
                                     daw_engine::LaneClipSource::Streamed(Box::new(voice))
                                 }
                                 AudioAsset::Streamed(asset) if stream_offline => {
@@ -2277,7 +2277,7 @@ impl Studio {
                             continue;
                         };
                         let Some(prepared) = self.media.get(&audio.source) else {
-                            return Err(format!("Audio not cached: {}", audio.source.display()));
+                            return Err(format!("audio not cached: {}", audio.source.display()));
                         };
                         let placement = self.session_audio_placement(clip, audio);
                         let loop_frames = placement
@@ -2288,7 +2288,7 @@ impl Studio {
                             AudioAsset::Streamed(_) if stream_live => live_media
                                 .session
                                 .remove(&clip.id)
-                                .ok_or("Missing prepared Session voice")?,
+                                .ok_or("missing prepared session voice")?,
                             asset => daw_engine::session::SessionVoice::new(clip).with_audio(
                                 Source::LoopedSamples {
                                     frames: match asset {
@@ -2494,7 +2494,7 @@ impl Studio {
         add_sidechain_routes(&mut builder, &self.project, &key_nodes, &plugin_key_nodes);
         let mut graph = builder
             .build()
-            .map_err(|err| format!("Cannot compile audio graph: {err:?}"))?;
+            .map_err(|err| format!("cannot compile audio graph: {err:?}"))?;
         if self.view == View::Arrangement {
             for route in &mut live_routes {
                 if route.send_lane(&self.project).is_some() {
@@ -2642,7 +2642,7 @@ impl Studio {
         recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
     ) {
         if self.settings.calibration_job.is_some() {
-            self.error = Some("Finish the latency measurement before playing".into());
+            self.error = Some("finish the latency measurement before playing".into());
             return;
         }
         self.live_swap_pending = false;
@@ -2731,7 +2731,7 @@ impl Studio {
         if let Some(capture) = capture
             && driver.controller().start_track_capture(capture).is_err()
         {
-            self.error = Some("The audio engine already has a queued take".into());
+            self.error = Some("the audio engine already has a queued take".into());
             self.playing = false;
             return;
         }
@@ -2756,7 +2756,7 @@ impl Studio {
             EngineCommand::Play
         };
         if driver.controller().immediate(play).is_err() {
-            self.error = Some("Cannot queue playback on the audio engine".into());
+            self.error = Some("cannot queue playback on the audio engine".into());
             self.playing = false;
             return;
         }
@@ -2766,7 +2766,7 @@ impl Studio {
         self.sync_live_midi();
         self.playing = true;
         self.playback_upkeep();
-        self.status = "Playing through the native audio engine".into();
+        self.status = "playing through the native audio engine".into();
     }
 
     fn pause_playback(&mut self) {
@@ -2785,9 +2785,9 @@ impl Studio {
         self.playing = false;
         self.schedule = ArrangementSchedule::default();
         self.status = if finishing_audio_take {
-            format!("Paused • {}", self.status)
+            format!("paused • {}", self.status)
         } else {
-            "Paused".into()
+            "paused".into()
         };
         self.start_midi_monitor();
     }
@@ -2807,9 +2807,9 @@ impl Studio {
         self.playhead_frame = 0;
         self.schedule = ArrangementSchedule::default();
         self.status = if finishing_audio_take {
-            format!("Stopped • {}", self.status)
+            format!("stopped • {}", self.status)
         } else {
-            "Stopped".into()
+            "stopped".into()
         };
         self.start_midi_monitor();
     }
@@ -2834,7 +2834,7 @@ impl Studio {
                 .as_ref()
                 .is_some_and(|take| take.timing.is_some())
         {
-            self.error = Some("Finish recording before restarting the output clock".into());
+            self.error = Some("finish recording before restarting the output clock".into());
             return;
         }
         if self.playing {
@@ -3043,7 +3043,7 @@ impl Studio {
             self.live_plugin_runtimes.remove(&key);
             self.live_plugin_errors
                 .entry((track, slot))
-                .or_insert_with(|| "Lost the running plug-in worker during the edit".into());
+                .or_insert_with(|| "lost the running plug-in worker during the edit".into());
         }
         self.fx_rebuild_pending = true;
     }
@@ -3180,18 +3180,18 @@ impl Studio {
 
     fn save_project(&mut self, save_as: bool) {
         if self.recorder.is_some() {
-            self.error = Some("Finish the WAV take before saving so its finalized file and clip are included in the project.".into());
+            self.error = Some("finish the wav take before saving so its finalized file and clip are included in the project.".into());
             return;
         }
         if self.save_job.is_some() {
-            self.status = "Still saving…".into();
+            self.status = "still saving…".into();
             return;
         }
         if !save_as
             && self.project_path.is_some()
             && let Some(reason) = &self.read_only
         {
-            self.error = Some(format!("{reason} Save did not overwrite it."));
+            self.error = Some(format!("{reason} save did not overwrite it."));
             return;
         }
         let path = if save_as || self.project_path.is_none() {
@@ -3201,7 +3201,7 @@ impl Studio {
         };
         let Some(path) = path else { return };
         if !crate::is_native_project_path(&path) {
-            self.error = Some("Save Rusty projects with the .rusty extension.".into());
+            self.error = Some("save rusty projects with the .rusty extension.".into());
             return;
         }
         self.capture_live_plugin_states(None);
@@ -3210,7 +3210,7 @@ impl Studio {
 
     fn open_project(&mut self) {
         if self.recorder.is_some() {
-            self.error = Some("Finish the WAV take before opening a different project.".into());
+            self.error = Some("finish the wav take before opening a different project.".into());
             return;
         }
         if let Some(path) = Self::pick_path(false, false) {
@@ -3224,13 +3224,13 @@ impl Studio {
         self.midi_close_outputs();
         if self.recorder.is_some() {
             self.error =
-                Some("Finish and save the current WAV take before opening another project.".into());
+                Some("finish and save the current wav take before opening another project.".into());
             return;
         }
         let (project, read_only) = match Self::read_project_file(&path) {
             Ok(loaded) => loaded,
             Err(error) => {
-                self.status = "Operation failed".into();
+                self.status = "operation failed".into();
                 self.error = Some(error);
                 return;
             }
@@ -3288,7 +3288,7 @@ impl Studio {
     /// Read, parse and validate a project file without touching the Studio.
     fn read_project_file(path: &Path) -> Result<(Project, Option<String>), String> {
         if !crate::is_native_project_path(path) {
-            return Err("Open a Rusty project with the .rusty extension.".into());
+            return Err("open a rusty project with the .rusty extension.".into());
         }
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let loaded = load_project_bytes(&bytes)?;
@@ -3296,7 +3296,7 @@ impl Studio {
         let mut project = loaded.project;
         if project.tracks.iter().any(|track| track.frozen.is_some()) {
             let project_file = std::path::absolute(path)
-                .map_err(|error| format!("Resolve project path: {error}"))?;
+                .map_err(|error| format!("resolve project path: {error}"))?;
             let directory = project_file.parent().expect("project path has a file name");
             for frozen in project
                 .tracks
@@ -3310,10 +3310,10 @@ impl Studio {
         }
         project
             .prepare_session()
-            .map_err(|error| format!("Invalid Session project: {error}"))?;
+            .map_err(|error| format!("invalid session project: {error}"))?;
         project
             .validate_groups()
-            .map_err(|error| format!("Invalid project routing: {error}"))?;
+            .map_err(|error| format!("invalid project routing: {error}"))?;
         Ok((project, read_only))
     }
 
@@ -3423,14 +3423,14 @@ impl Studio {
             .and_then(|t| t.playback_clips(self.view == View::Session).next())
             .map(|c| c.id);
         if missing.is_empty() {
-            self.status = "Project opened • audio waveforms ready".into();
+            self.status = "project opened • audio waveforms ready".into();
         } else {
             self.error = Some(format!(
                 "{} audio file(s) unavailable: {}",
                 missing.len(),
                 missing[0]
             ));
-            self.status = "Project opened with missing audio".into();
+            self.status = "project opened with missing audio".into();
         }
         self.dirty = false;
         if !self.midi_connections.is_empty() {
@@ -3518,7 +3518,7 @@ impl Studio {
                     Vec2::new(ui.available_width(), 7.0), Sense::click_and_drag());
                 let grip_response = grip_response
                     .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-                    .help("EDITOR SIZE", "Drag to resize the panel. Double-click resets.");
+                    .help("EDITOR SIZE", "drag to resize the panel. double-click resets.");
                 ui.painter().hline(
                     (grip.center().x - 18.0)..=(grip.center().x + 18.0), grip.center().y,
                     Stroke::new(2.0_f32, if grip_response.hovered() || grip_response.dragged() {
@@ -3533,25 +3533,25 @@ impl Studio {
                 }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("EDITOR").strong().size(11.0).color(ACCENT));
-                    ui.selectable_value(&mut self.detail, Detail::Clip, "PIANO ROLL / CLIP")
-                        .help("CLIP EDITOR", "Edit the selected clip's notes or audio.");
-                    ui.selectable_value(&mut self.detail, Detail::Channel, "CHANNEL")
-                        .help("CHANNEL", "What is on the selected track, in signal order: its instrument or input, then its effects and plug-ins. Add more from the Library.");
-                    ui.selectable_value(&mut self.detail, Detail::Mixer, "MIXER")
-                        .help("MIXER", "Faders, pan, mute and solo for every track.");
+                    ui.selectable_value(&mut self.detail, Detail::Clip, eg_legend("PIANO ROLL / CLIP"))
+                        .help("CLIP EDITOR", "edit the selected clip's notes or audio.");
+                    ui.selectable_value(&mut self.detail, Detail::Channel, eg_legend("CHANNEL"))
+                        .help("CHANNEL", "what is on the selected track, in signal order: its instrument or input, then its effects and plug-ins. add more from the library.");
+                    ui.selectable_value(&mut self.detail, Detail::Mixer, eg_legend("MIXER"))
+                        .help("MIXER", "faders, pan, mute and solo for every track.");
 
                     ui.separator();
+                    // CHANNEL names its track with the picker's own legend.
                     if self.detail == Detail::Channel {
-                        ui.weak("Track");
                     } else if let Some((track, _)) = self.selected_clip_pair() {
-                        ui.label(&track.name).help("CLIP TRACK", "The track that holds the clip being edited.");
+                        ui.label(&track.name).help("CLIP TRACK", "the track that holds the clip being edited.");
                         if self.detail == Detail::Clip
                             && (self.view == View::Session || track.frozen.is_none())
                         {
                             self.step_view_switch(ui);
                         }
                     } else {
-                        ui.weak("Select a clip");
+                        ui.weak("select a clip");
                     }
                     if self.detail == Detail::Channel {
                         self.device_track_selector(ui);
@@ -3576,7 +3576,7 @@ impl Studio {
                                 track.frozen.is_some() && matches!(clip.kind, ClipKind::Midi(_))
                             }))) =>
                     {
-                        ui.label("Unfreeze the track to edit its Arrangement clips.");
+                        ui.label("unfreeze the track to edit its arrangement clips.");
                     }
                     Some((track_id, _, clip, _)) if matches!(clip.kind, ClipKind::Midi(_)) => {
                         if self.clip_shows_steps(&clip) && !self.piano_multi_clip() {
@@ -3598,23 +3598,23 @@ impl Studio {
                         if let Some(track) = empty_audio {
                             let id = track.id;
                             ui.vertical_centered(|ui| {
-                                ui.heading("Empty audio track");
-                                ui.label("Pick this track's input, arm ● to hear it, then record or import audio.");
+                                ui.heading("empty audio track");
+                                ui.label("pick this track's input, arm it to hear it, then record or import audio.");
                                 ui.horizontal(|ui| {
                                     ui.add_space((ui.available_width() / 2.0 - 40.0).max(0.0));
                                     ui.label(egui::RichText::new("INPUT").size(10.0).color(STUDIO_DIM));
                                     self.track_input_dropdown(ui, id);
                                 });
-                                if ui.button("＋ Import WAV / FLAC / MP3…")
-                                    .help("IMPORT", "Add an audio file to this track.").clicked()
+                                if ui.button("import wav, flac or mp3…")
+                                    .help("IMPORT", "add an audio file to this track.").clicked()
                                     && let Some(path) = Self::pick_path(false, true) {
                                     self.session_append_audio(id, path);
                                 }
                                 if ui.button(if self.recorder.is_some() {
-                                    "■ Stop recording and keep take"
+                                    "■ stop recording and keep take"
                                 } else {
-                                    "● Arm and record this track"
-                                }).help("RECORD", "Arm this track and record. Click again to stop.").clicked() {
+                                    "arm and record this track"
+                                }).help("RECORD", "arm this track and record. click again to stop.").clicked() {
                                     if self.recorder.is_none()
                                         && !self.project.track_mut(id).is_some_and(|t| t.armed) {
                                         self.toggle_arm(id);
@@ -3624,7 +3624,7 @@ impl Studio {
                             });
                         } else {
                             ui.centered_and_justified(|ui| {
-                                ui.label("Select a clip, or import WAV / FLAC / MP3 / OGG to get started.");
+                                ui.label("select a clip, or import wav / flac / mp3 / ogg to get started.");
                             });
                         }
                     }
@@ -3659,11 +3659,11 @@ impl Studio {
                         telem.callbacks.load(Ordering::Relaxed)
                     ));
                 } else {
-                    ui.weak("Audio engine idle");
+                    ui.weak("audio engine idle");
                 }
                 ui.separator();
-                ui.small("F1 / Ctrl+/ Search Settings · F3 Devices · Tab switches view")
-                    .help("SHORTCUTS", "Space plays or stops. Shift+Tab switches the editor. Ctrl+C/V copies and pastes clips. S splits and Delete removes the selected clip. Q toggles snap; right-click the timeline for grid spacing. Arrow keys move the selected clip on the grid (Shift: a bar; Up/Down: next track), or seek by bar with nothing selected. Ctrl+Z/Y undoes or redoes an edit.");
+                ui.small("F1 / ctrl+/ search settings · F3 devices · tab switches view")
+                    .help("SHORTCUTS", "space plays or stops. shift+tab switches the editor. ctrl+c and ctrl+v copy and paste clips. s splits and del removes the selected clip. q toggles snap; right-click the timeline for grid spacing. arrows move the selected clip on the grid (shift: a bar; up/down: next track), or seek by bar with nothing selected. ctrl+z and ctrl+y undo and redo.");
             });
         });
     }
@@ -4029,10 +4029,10 @@ impl eframe::App for Studio {
                 self.finish_recording();
                 let writer_error = self.error.take();
                 self.error = Some(format!(
-                    "Output clock stalled during recording; capture stopped to prevent a misaligned take. Save the recovered clip if present.{}",
-                    writer_error.map_or(String::new(), |error| format!(" Writer status: {error}"))
+                    "output clock stalled during recording; capture stopped to prevent a misaligned take. save the recovered clip if present.{}",
+                    writer_error.map_or(String::new(), |error| format!(" writer status: {error}"))
                 ));
-                self.status = "Recording stopped: output clock lost".into();
+                self.status = "recording stopped: output clock lost".into();
             } else if stalled {
                 // A rate chosen in Settings is kept; only AUTO follows the server.
                 let rate = if self.backend == Backend::PulseAudio
@@ -4044,16 +4044,16 @@ impl eframe::App for Studio {
                     None
                 };
                 if rate.is_some_and(|new_rate| new_rate != self.sample_rate) {
-                    self.status = "Audio clock changed: rebuilding graph at new rate".into();
+                    self.status = "audio clock changed: rebuilding graph at new rate".into();
                     self.restart_for_edit();
                 } else {
                     self.drop_all_drivers();
                     self.playing = false;
                     self.error = Some(format!(
-                        "Playback stream stalled at {} Hz. Check the interface clock and PulseAudio output. The project was not modified.",
+                        "playback stream stalled at {} Hz. check the interface clock and pulseaudio output. the project was not modified.",
                         self.sample_rate
                     ));
-                    self.status = "Audio device stopped delivering buffers".into();
+                    self.status = "audio device stopped delivering buffers".into();
                 }
             } else {
                 self.playback_upkeep();
@@ -4115,7 +4115,7 @@ impl eframe::App for Studio {
         });
         if self.show_devices {
             let mut open = true;
-            egui::Window::new("Devices & Plug-ins")
+            egui::Window::new("devices & plug-ins")
                 .id(egui::Id::new("studio_devices_window"))
                 .default_width(720.0)
                 .default_height(450.0)
@@ -4208,7 +4208,7 @@ pub fn smoke_audio() {
     let mut driver =
         AudioDriver::start(graph, &config).unwrap_or_else(|e| panic!("audio backend: {e}"));
     println!(
-        "Audio smoke: {} / {}",
+        "audio smoke: {} / {}",
         driver.info().backend,
         driver.info().device
     );
@@ -4240,7 +4240,7 @@ pub fn smoke_audio() {
     println!("Audio smoke callbacks={callbacks}; peak={peak:.6}");
     assert!(
         callbacks > 0 && peak > 0.001,
-        "MIDI demo generated no audible samples"
+        "midi demo generated no audible samples"
     );
 }
 

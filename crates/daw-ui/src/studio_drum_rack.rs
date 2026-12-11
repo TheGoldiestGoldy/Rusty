@@ -65,13 +65,13 @@ fn load_native_sample(sample: &SampleRef, rate: u32) -> Result<NativeSample, Str
             Err(daw_engine::AudioLoadError::Io(error))
                 if error.kind() == std::io::ErrorKind::NotFound =>
             {
-                return Err(format!("File missing: {}", path.display()));
+                return Err(format!("file missing: {}", path.display()));
             }
             Err(error) => return Err(format!("{}: {error}", path.display())),
         },
         SampleRef::Content { pack, path } => {
             let Some(file) = sample.file_path() else {
-                return Err(format!("Unsafe factory path: {pack}/{path}"));
+                return Err(format!("unsafe factory path: {pack}/{path}"));
             };
             match decode_to_source(&file, rate, 0) {
                 Ok(Source::Samples { frames, .. }) => frames,
@@ -79,14 +79,14 @@ fn load_native_sample(sample: &SampleRef, rate: u32) -> Result<NativeSample, Str
                 Err(daw_engine::AudioLoadError::Io(error))
                     if error.kind() == std::io::ErrorKind::NotFound =>
                 {
-                    return Err(format!("Factory pack missing: {pack} ({path}). Install the pack to restore it."));
+                    return Err(format!("factory pack missing: {pack} ({path}). install the pack to restore it."));
                 }
                 Err(error) => return Err(format!("{pack}/{path}: {error}")),
             }
         }
         SampleRef::Factory { kit, voice } => {
             daw_engine::drum_synth::render_factory_voice(kit, voice, rate)
-                .ok_or_else(|| format!("Factory voice not found: {kit} / {voice}"))?
+                .ok_or_else(|| format!("factory voice not found: {kit} / {voice}"))?
                 .into()
         }
     };
@@ -280,7 +280,7 @@ fn drum_pad_name(rack: &DrumRackState, pad: usize) -> String {
         .get(pad)
         .and_then(|pad| pad.sample.as_ref())
         .map(|sample| sample.label())
-        .unwrap_or_else(|| format!("Pad {:02}", pad + 1))
+        .unwrap_or_else(|| format!("pad {:02}", pad + 1))
 }
 
 fn midi_note_name(note: u8) -> String {
@@ -311,11 +311,11 @@ fn chassis_title(ui: &mut egui::Ui, name: &str, subtitle: &str, lit: bool) {
     ui.label(egui::RichText::new(subtitle).font(eg_mono(9.0)).color(CHASSIS_DIM));
 }
 
-const PAD_SWING_HELP: &str = "Swing for this pad only: 50% is straight, 66% a triplet feel. Other pads keep their own timing. Above 50% it replaces the clip or project groove for this pad; at 50% the pad follows it. Grid: which notes get delayed.";
+const PAD_SWING_HELP: &str = "swing for this pad only: 50% is straight, 66% a triplet feel. other pads keep their own timing. above 50% it replaces the clip or project groove for this pad; at 50% the pad follows it. grid: which notes get delayed.";
 
 const PAD_SWING_GRIDS: [(daw_core::GrooveGrid, &str); 2] = [
-    (daw_core::GrooveGrid::Sixteenth, "Swing this pad on the 1/16 grid: every second 1/16 note is delayed."),
-    (daw_core::GrooveGrid::Eighth, "Swing this pad on the 1/8 grid: every second 1/8 note is delayed."),
+    (daw_core::GrooveGrid::Sixteenth, "swing this pad on the 1/16 grid: every second 1/16 note is delayed."),
+    (daw_core::GrooveGrid::Eighth, "swing this pad on the 1/8 grid: every second 1/8 note is delayed."),
 ];
 
 /// Small flat key on the light chassis with an ember LED when `on`.
@@ -544,7 +544,7 @@ impl Studio {
     /// track when `target` is `None`, then show it in the DEVICE tab.
     fn load_native_device(&mut self, target: Option<u64>, bank: &str) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before changing devices".into();
+            self.status = "finish the take before changing devices".into();
             return;
         }
         if let Some(kind) = daw_engine::NativeKind::from_bank(bank) {
@@ -626,11 +626,11 @@ impl Studio {
                 .map(|track| (track.id, track.kind))
         });
         let Some((track_id, kind)) = track else {
-            ui.weak("Select a MIDI track to see its device.");
+            ui.weak("select a midi track to see its device.");
             return;
         };
         if kind != TrackKind::Midi {
-            ui.weak("Native instruments live on MIDI tracks. Select or add a MIDI track.");
+            ui.weak("native instruments live on midi tracks. select or add a midi track.");
             return;
         }
         self.native_instrument_automation_menu(ui, track_id);
@@ -656,13 +656,13 @@ impl Studio {
                             .font(eg_mono(10.0))
                             .color(EG_ASH),
                     );
-                    ui.weak("Load one here, or drag DRUM RACK or SAMPLER from the Library onto the track.");
+                    ui.weak("load one here, or drag DRUM RACK or SAMPLER from the library onto the track.");
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         for device in daw_core::NATIVE_DEVICES {
                             if eg_key(ui, ("load-native", device.bank), Vec2::new(96.0, 26.0),
                                 device.name, false, EgKeyStyle::Toggle)
-                                .on_hover_text(format!("Load {} on this track. {}", device.name, device.summary))
+                                .on_hover_text(format!("load {} on this track. {}", device.name, device.summary))
                                 .clicked()
                             {
                                 self.load_native_device(Some(track_id), device.bank);
@@ -724,25 +724,25 @@ impl Studio {
                 ui.label(egui::RichText::new("KIT").font(eg_mono(9.0)).color(CHASSIS_DIM));
                 egui::ComboBox::from_id_salt(("drum-kit", track_id))
                     .width(150.0)
-                    .selected_text(rack.kit.clone().unwrap_or_else(|| "Custom".into()))
+                    .selected_text(rack.kit.clone().unwrap_or_else(|| "custom".into()))
                     .show_ui(ui, |ui| {
                         for kit in daw_engine::drum_synth::factory_kits() {
                             if ui.selectable_label(rack.kit.as_deref() == Some(kit.name), kit.name)
-                                .on_hover_text("Load this factory kit onto the pads. Synthesized in memory, no sample files.")
+                                .on_hover_text("load this factory kit onto the pads. synthesized in memory, no sample files.")
                                 .clicked()
                             {
                                 kit_choice = Some(Some(kit));
                             }
                         }
-                        if ui.selectable_label(false, "Empty")
-                            .on_hover_text("Clear all 16 pads.")
+                        if ui.selectable_label(false, "empty")
+                            .on_hover_text("clear all 16 pads.")
                             .clicked()
                         {
                             kit_choice = Some(None);
                         }
                     })
                     .response
-                    .on_hover_text("Choose a factory kit for the pads, or Empty.");
+                    .on_hover_text("choose a factory kit for the pads, or empty.");
                 if self.native_samples.is_loading() {
                     ui.label(egui::RichText::new("LOADING…").font(eg_mono(9.0)).color(EG_EMBER));
                 }
@@ -769,9 +769,9 @@ impl Studio {
                     let status = info.sample.as_ref().map(|sample| self.native_samples.status(sample));
                     let name = drum_pad_name(&rack, pad);
                     let hover = match &status {
-                        Some(NativeSampleStatus::Failed(error)) => format!("Pad {} · {name}. {error}. Drag a Library sample here to replace it.", pad + 1),
-                        None => format!("Pad {} (note {}) is empty. Drag a sample from the Library onto it.", pad + 1, info.note),
-                        _ => format!("Pad {} · {name} · note {}. Click to play and edit it. Right-click to clear or mute.", pad + 1, info.note),
+                        Some(NativeSampleStatus::Failed(error)) => format!("pad {} · {name}. {error}. drag a library sample here to replace it.", pad + 1),
+                        None => format!("pad {} (note {}) is empty. drag a sample from the library onto it.", pad + 1, info.note),
+                        _ => format!("pad {} · {name} · note {}. click to play and edit it. right-click to clear or mute.", pad + 1, info.note),
                     };
                     let response = response.on_hover_text(hover);
                     if response.is_pointer_button_down_on() {
@@ -782,12 +782,12 @@ impl Studio {
                         select = Some(pad);
                     }
                     response.context_menu(|ui| {
-                        if ui.button("Clear pad").on_hover_text("Remove this pad's sample.").clicked() {
+                        if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
                             new_sample = Some((pad, None));
                             ui.close();
                         }
-                        let mute = if info.muted { "Unmute pad" } else { "Mute pad" };
-                        if ui.button(mute).on_hover_text("Silence or restore this pad.").clicked() {
+                        let mute = if info.muted { "unmute pad" } else { "mute pad" };
+                        if ui.button(mute).on_hover_text("silence or restore this pad.").clicked() {
                             toggle_mute = Some(pad);
                             ui.close();
                         }
@@ -892,20 +892,20 @@ impl Studio {
                     let caption: String = caption.chars().take(52).collect();
                     painter.text(lcd.left_top() + Vec2::new(8.0, 5.0), egui::Align2::LEFT_TOP,
                         caption, eg_mono(8.5), EG_BONE.gamma_multiply(0.8));
-                    lcd_response.on_hover_text("Waveform of the selected pad. A decay shorter than the sample dims what it cuts off.");
+                    lcd_response.on_hover_text("waveform of the selected pad. a decay shorter than the sample dims what it cuts off.");
                     ui.horizontal(|ui| {
                         knob_changed |= chassis_knob(ui, ("pad-tune", selected), "TUNE", &mut edited.tune_st,
                             -24.0..=24.0, 0.0, |v| format!("{v:+.1} st"),
-                            "Pitch of this pad in semitones. Shift-drag for fine steps, double-click resets.");
+                            "pitch of this pad in semitones. shift-drag for fine steps, double-click resets.");
                         knob_changed |= chassis_knob(ui, ("pad-decay", selected), "DECAY", &mut edited.decay_s,
                             0.0..=2.0, 0.0, |v| if v <= 0.0 { "FULL".into() } else { format!("{:.0} ms", v * 1000.0) },
-                            "How long the pad rings. FULL plays the whole sample.");
+                            "how long the pad rings. full plays the whole sample.");
                         knob_changed |= chassis_knob(ui, ("pad-gain", selected), "GAIN", &mut edited.gain,
                             0.0..=2.0, 1.0, |v| if v <= 0.0001 { "-INF".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) },
-                            "Level of this pad. Velocity scales it further.");
+                            "level of this pad. velocity scales it further.");
                         knob_changed |= chassis_knob(ui, ("pad-pan", selected), "PAN", &mut edited.pan,
                             -1.0..=1.0, 0.0, |v| if v.abs() < 0.01 { "C".into() } else if v < 0.0 { format!("L{:.0}", -v * 100.0) } else { format!("R{:.0}", v * 100.0) },
-                            "Stereo position of this pad.");
+                            "stereo position of this pad.");
                         let swing = ui.scope(|ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -939,9 +939,9 @@ impl Studio {
                             let on = edited.choke.unwrap_or(0) == group;
                             let label = if group == 0 { "OFF".to_string() } else { group.to_string() };
                             let hover = if group == 0 {
-                                "This pad is not in a choke group.".to_string()
+                                "this pad is not in a choke group.".to_string()
                             } else {
-                                format!("Choke group {group}: pads in the same group cut each other off, like open and closed hats.")
+                                format!("choke group {group}: pads in the same group cut each other off, like open and closed hats.")
                             };
                             if chassis_key(ui, &label, on, if group == 0 { 34.0 } else { 22.0 })
                                 .on_hover_text(hover)
@@ -953,14 +953,14 @@ impl Studio {
                         }
                         ui.add_space(8.0);
                         if chassis_key(ui, "MUTE", edited.muted, 50.0)
-                            .on_hover_text("Silence this pad.")
+                            .on_hover_text("silence this pad.")
                             .clicked()
                         {
                             edited.muted = !edited.muted;
                             knob_changed = true;
                         }
                         if chassis_key(ui, "CLEAR", false, 52.0)
-                            .on_hover_text("Remove this pad's sample.")
+                            .on_hover_text("remove this pad's sample.")
                             .clicked()
                         {
                             new_sample = Some((selected, None));
@@ -1057,8 +1057,8 @@ impl Studio {
             let state = choice.map(drum_rack_from_kit).unwrap_or_default();
             self.edit_drum_rack(track_id, true, |rack| *rack = state);
             self.status = match choice {
-                Some(kit) => format!("Drum kit loaded: {}", kit.name),
-                None => "Drum rack cleared".into(),
+                Some(kit) => format!("drum kit loaded: {}", kit.name),
+                None => "drum rack cleared".into(),
             };
         }
     }

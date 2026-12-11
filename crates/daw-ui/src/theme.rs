@@ -29,11 +29,12 @@ fn install_midnight_ember_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(0.7_f32, STUDIO_BORDER);
     visuals.widgets.inactive.bg_fill = INK_3;
     visuals.widgets.inactive.weak_bg_fill = INK_2;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(0.8_f32, STUDIO_BORDER);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, STUDIO_BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, STUDIO_TEXT);
-    visuals.widgets.hovered.bg_fill = ACCENT_TINT;
-    visuals.widgets.hovered.weak_bg_fill = ACCENT_TINT;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_DARK);
+    // Hover is a neutral lift, as on `eg_key`; orange means live or selected.
+    visuals.widgets.hovered.bg_fill = INK_3;
+    visuals.widgets.hovered.weak_bg_fill = INK_3;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, STUDIO_BORDER);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, STUDIO_TEXT);
     visuals.widgets.active.bg_fill = ACCENT_DARK;
     visuals.widgets.active.weak_bg_fill = ACCENT_DARK;
@@ -51,7 +52,8 @@ fn install_midnight_ember_theme(ctx: &egui::Context) {
             &mut style.visuals.widgets.noninteractive,
             &mut style.visuals.widgets.open,
         ] {
-            widgets.corner_radius = egui::CornerRadius::same(3);
+            // Same radius as `eg_key`: every key in the chrome is one shape.
+            widgets.corner_radius = egui::CornerRadius::same(EG_KEY_RADIUS);
         }
         style.visuals.window_corner_radius = egui::CornerRadius::same(6);
         style.visuals.menu_corner_radius = egui::CornerRadius::same(4);

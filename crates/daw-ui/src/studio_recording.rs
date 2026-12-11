@@ -130,7 +130,7 @@ fn audio_placement_offset_frames(audio: &AudioClip, rate: u32) -> i64 {
 fn next_take_path(track_id: u64) -> Result<PathBuf, String> {
     let directory = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
         .join("Music/Rusty Recordings");
-    fs::create_dir_all(&directory).map_err(|error| format!("Recording directory: {error}"))?;
+    fs::create_dir_all(&directory).map_err(|error| format!("recording directory: {error}"))?;
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_millis());
     let mut path = directory.join(format!("Take-{timestamp}-{track_id}.wav"));
@@ -178,7 +178,7 @@ impl LoopPasses {
     /// Claim the `.partial` file of pass `number` (1-based) without replacing
     /// any file: an occupied name gets a numeric suffix.
     fn claim(&self, number: usize) -> Result<(PathBuf, fs::File), String> {
-        let stem = self.base.file_stem().map_or_else(|| "Take".into(), |stem| stem.to_string_lossy().into_owned());
+        let stem = self.base.file_stem().map_or_else(|| "take".into(), |stem| stem.to_string_lossy().into_owned());
         for suffix in 0..10_000 {
             let name = if suffix == 0 { format!("{stem}-pass{number}.wav") } else { format!("{stem}-pass{number}-{suffix}.wav") };
             let path = self.base.with_file_name(name);
@@ -188,10 +188,10 @@ impl LoopPasses {
             match fs::OpenOptions::new().read(true).write(true).create_new(true).open(partial_path(&path)) {
                 Ok(file) => return Ok((path, file)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(format!("Create loop pass {}: {error}", path.display())),
+                Err(error) => return Err(format!("create loop pass {}: {error}", path.display())),
             }
         }
-        Err(format!("No free name for loop pass {number} beside {}", self.base.display()))
+        Err(format!("no free name for loop pass {number} beside {}", self.base.display()))
     }
 }
 
@@ -209,13 +209,13 @@ fn spawn_wav_writer_until(
     // Claim the partial path before starting capture. An existing partial
     // can belong to another writer or a take the owner wants to recover.
     let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)
-        .map_err(|error| format!("Create recording {}: {error}", path.display()))?;
+        .map_err(|error| format!("create recording {}: {error}", path.display()))?;
     std::thread::Builder::new().name("rustie-wav-recorder".into())
         .spawn(move || -> Result<FinalizedRecording, String> {
             write_take(file, consumer, stopped, rate, channels, preview, capture_clock, passes)
         }).map_err(|e| {
             let _ = fs::remove_file(path);
-            format!("Start WAV writer: {e}")
+            format!("start wav writer: {e}")
         })
 }
 
@@ -235,7 +235,7 @@ impl PassFile {
         let spec = hound::WavSpec { channels, sample_rate: rate,
             bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
         let wav = hound::WavWriter::new(std::io::BufWriter::new(file), spec)
-            .map_err(|e| format!("Create recording: {e}"))?;
+            .map_err(|e| format!("create recording: {e}"))?;
         Ok(Self { wav, index, index_file, channels, frames: 0 })
     }
 
@@ -337,7 +337,7 @@ impl PinnedCaptureStream {
 
     fn restore_jack_route(&self, previous: Option<&daw_engine::driver::JackRoute>) -> Result<(), String> {
         if let Some(previous) = previous {
-            let current = self.jack_route().ok_or("Cannot reopen the previous JACK capture route")?;
+            let current = self.jack_route().ok_or("cannot reopen the previous jack capture route")?;
             current.restore(previous, true)?;
         }
         Ok(())
@@ -465,8 +465,8 @@ impl InputChannelMap {
 
     fn label(self) -> String {
         match self {
-            Self::Mono(first) => format!("Input {} (Mono)", first + 1),
-            Self::Stereo(first) => format!("Stereo {}–{}", first + 1, first + 2),
+            Self::Mono(first) => format!("input {} (mono)", first + 1),
+            Self::Stereo(first) => format!("stereo {}–{}", first + 1, first + 2),
         }
     }
 
@@ -594,8 +594,8 @@ fn open_pinned_capture(
     callback_done: std::sync::mpsc::Receiver<()>,
 ) -> Result<(PinnedCaptureStream, CaptureReady), String> {
     let source_name = std::ffi::CString::new(source_id.id()).map_err(|e| e.to_string())?;
-    let server = pulseaudio::socket_path_from_env().ok_or("PulseAudio capture server unavailable")?;
-    let socket = UnixStream::connect(server).map_err(|e| format!("Connect recording input: {e}"))?;
+    let server = pulseaudio::socket_path_from_env().ok_or("pulseaudio capture server unavailable")?;
+    let socket = UnixStream::connect(server).map_err(|e| format!("connect recording input: {e}"))?;
     socket.set_read_timeout(Some(CAPTURE_OPEN_TIMEOUT)).map_err(|e| e.to_string())?;
     socket.set_write_timeout(Some(CAPTURE_OPEN_TIMEOUT)).map_err(|e| e.to_string())?;
     let connection = socket.try_clone().map_err(|e| e.to_string())?;
@@ -609,12 +609,12 @@ fn open_pinned_capture(
             let client = pulseaudio::Client::new_unix(c"Rusty input", connection, cookie)
                 .map_err(|e| e.to_string())?;
             let source = block_on(client.source_info_by_name(source_name))
-                .map_err(|e| format!("Selected source unavailable: {e}"))?;
+                .map_err(|e| format!("selected source unavailable: {e}"))?;
             if source.monitor_of_sink_index.is_some() {
-                return Err("Selected source is an output monitor".into());
+                return Err("selected source is an output monitor".into());
             }
             if channels != source.sample_spec.channels {
-                return Err("The selected input's channel count changed".into());
+                return Err("the selected input's channel count changed".into());
             }
             let format = pulse::SampleFormat::Float32Le;
             let spec = pulse::SampleSpec { format, channels, sample_rate: rate };
@@ -647,7 +647,7 @@ fn open_pinned_capture(
                 || stream.sample_spec() != &spec
                 || stream.channel_map() != &source.channel_map
             {
-                return Err("PulseAudio returned a different recording source or format".into());
+                return Err("pulseaudio returned a different recording source or format".into());
             }
             block_on(stream.uncork()).map_err(|e| e.to_string())?;
             block_on(stream.started()).map_err(|e| e.to_string())?;
@@ -664,7 +664,7 @@ fn open_pinned_capture(
             clock.failed.store(true, Ordering::Release);
             let _ = ready.try_send(Err(error));
         }
-    }).map_err(|e| format!("Start recording clock: {e}"))?;
+    }).map_err(|e| format!("start recording clock: {e}"))?;
     Ok((handle, ready_rx))
 }
 
@@ -683,13 +683,13 @@ fn open_cpal_capture(
     let before = graph.as_ref().map(|graph| graph.stream_clients(true));
     let expected_ports = graph.as_ref().and_then(|graph| graph.system_ports(true));
     let device = daw_engine::driver::direct_input_device(id)
-        .ok_or_else(|| format!("The selected input {id} is unavailable"))?;
+        .ok_or_else(|| format!("the selected input {id} is unavailable"))?;
     let opened = device.id().map_err(|error| error.to_string())?;
     let minimum = sink.selected_channels[0].max(sink.selected_channels[1]) / 4 + 1;
     let channels = if jack {
         let width = expected_ports.as_ref().filter(|ports| !ports.is_empty()).map_or(2, Vec::len);
         if width < minimum {
-            return Err(format!("The selected JACK input needs {minimum} channels, but only {width} remain"));
+            return Err(format!("the selected jack input needs {minimum} channels, but only {width} remain"));
         }
         width
     } else {
@@ -698,15 +698,15 @@ fn open_cpal_capture(
         let preferred = minimum.max(sink.physical_channels.min(2));
         let width_limit = daw_engine::driver::alsa_input_channels(id, rate);
         if minimum > width_limit.unwrap_or(2) {
-            return Err(format!("The selected input {id} no longer has physical channel {minimum}"));
+            return Err(format!("the selected input {id} no longer has physical channel {minimum}"));
         }
-        device.supported_input_configs().map_err(|error| format!("Query {id}: {error}"))?
+        device.supported_input_configs().map_err(|error| format!("query {id}: {error}"))?
             .filter(|config| config.sample_format() == cpal::SampleFormat::F32
                 && (config.min_sample_rate()..=config.max_sample_rate()).contains(&rate))
             .map(|config| usize::from(config.channels()))
             .filter(|&count| count >= minimum && width_limit.is_none_or(|limit| count <= limit))
             .min_by_key(|&count| (count < preferred, count))
-            .ok_or_else(|| format!("The selected input {id} no longer supports the requested channels at {rate} Hz"))?
+            .ok_or_else(|| format!("the selected input {id} no longer supports the requested channels at {rate} Hz"))?
     };
     sink.physical_channels = channels;
     let config = cpal::StreamConfig {
@@ -732,10 +732,10 @@ fn open_cpal_capture(
             }
         },
         None,
-    ).map_err(|e| format!("Open {id}: {e}"))?;
-    stream.play().map_err(|e| format!("Start {id}: {e}"))?;
+    ).map_err(|e| format!("open {id}: {e}"))?;
+    stream.play().map_err(|e| format!("start {id}: {e}"))?;
     if !daw_engine::driver::opened_device_matches(&opened, id) {
-        return Err(format!("The selected input changed while opening {id}"));
+        return Err(format!("the selected input changed while opening {id}"));
     }
     Ok(if jack {
         let route = before.as_ref().and_then(|before| {
@@ -744,7 +744,7 @@ fn open_cpal_capture(
         if let Some(expected) = &expected_ports && !expected.is_empty()
             && !route.as_ref().is_some_and(|route| route.matches_system_ports(expected))
         {
-            return Err("The JACK capture ports changed or did not match their channel numbers".into());
+            return Err("the jack capture ports changed or did not match their channel numbers".into());
         }
         PinnedCaptureStream::Jack { _stream: stream, route }
     } else {
@@ -809,11 +809,11 @@ impl CaptureInput {
                 {
                     return Ok(false);
                 }
-                Err(error) => return Err(format!("Wait for recording input: {error}")),
+                Err(error) => return Err(format!("wait for recording input: {error}")),
             }
         }
         if self.clock.failed.load(Ordering::Acquire) {
-            return Err("Input device disconnected".into());
+            return Err("input device disconnected".into());
         }
         let last_buffer_ns = self.clock.last_buffer_ns.load(Ordering::Acquire);
         let elapsed = if last_buffer_ns == u64::MAX {
@@ -822,7 +822,7 @@ impl CaptureInput {
             self.clock.elapsed_ns().saturating_sub(last_buffer_ns)
         };
         if elapsed >= CAPTURE_STALL_TIMEOUT.as_nanos() as u64 {
-            return Err("Input device stopped delivering frames".into());
+            return Err("input device stopped delivering frames".into());
         }
         Ok(true)
     }
@@ -830,7 +830,7 @@ impl CaptureInput {
     fn wait_ready(&mut self) -> Result<(), String> {
         if let Some(ready) = self.ready.take() {
             ready.recv_timeout(CAPTURE_OPEN_TIMEOUT)
-                .map_err(|error| format!("Wait for recording input: {error}"))??;
+                .map_err(|error| format!("wait for recording input: {error}"))??;
         }
         self.poll_ready().map(|_| ())
     }
@@ -957,7 +957,7 @@ fn publish_take(
 
 fn finalize_take(partial: &Path, final_path: &Path) -> Result<(), String> {
     publish_take(partial, final_path, rename_take_noreplace).map_err(|error| format!(
-        "Recording finished but could not be published ({} → {}): {error}",
+        "recording finished but could not be published ({} → {}): {error}",
         partial.display(), final_path.display()
     ))
 }
@@ -1016,7 +1016,7 @@ fn select_capture_source<'a>(
 ) -> Result<&'a CaptureSource, String> {
     if let Some(id) = requested {
         return sources.iter().find(|source| source.id == *id).ok_or_else(|| {
-            "The selected recording device is unavailable. Choose a new input in Devices.".into()
+            "the selected recording device is unavailable. choose a new input in devices.".into()
         });
     }
     sources
@@ -1024,7 +1024,7 @@ fn select_capture_source<'a>(
         .find(|source| source.label.to_lowercase().contains("air 192"))
         .or_else(|| sources.first())
         .ok_or_else(|| {
-            "No recording input found. Check Devices and the selected audio server.".into()
+            "no recording input found. check devices and the selected audio server.".into()
         })
 }
 
@@ -1043,7 +1043,7 @@ fn select_track_capture_source<'a>(
                         || (source.saved_id() == JACK_DEFAULT_INPUT && legacy_label == Some("JACK capture (stereo)")))
             })
         }).ok_or_else(|| {
-            "The selected recording device is unavailable. Choose a new input in Devices.".into()
+            "the selected recording device is unavailable. choose a new input in devices.".into()
         });
     }
     let Some(label) = legacy_label else {
@@ -1053,7 +1053,7 @@ fn select_track_capture_source<'a>(
         || (source.saved_id() == JACK_DEFAULT_INPUT && label == "JACK capture (stereo)"));
     match (matches.next(), matches.next()) {
         (Some(source), None) => Ok(source),
-        _ => Err("The saved recording label is missing or ambiguous. Choose its input in Devices.".into()),
+        _ => Err("the saved recording label is missing or ambiguous. choose its input in devices.".into()),
     }
 }
 
@@ -1098,7 +1098,7 @@ impl Studio {
     fn discover_capture_devices(backend: Backend, rate: u32) -> Result<Vec<CaptureSource>, String> {
         if backend == Backend::Jack {
             let graph = daw_engine::driver::JackGraph::open()
-                .ok_or("JACK input unavailable. Start the server and check its capture ports.")?;
+                .ok_or("jack input unavailable. start the server and check its capture ports.")?;
             let channels = graph.system_ports(true).map_or(0, |ports| ports.len());
             return Ok(vec![jack_capture_source(channels)]);
         }
@@ -1116,7 +1116,7 @@ impl Studio {
 
     fn available_input_devices() -> Result<Vec<CaptureSource>, String> {
         let server = pulseaudio::socket_path_from_env()
-            .ok_or("PulseAudio server socket unavailable")?;
+            .ok_or("pulseaudio server socket unavailable")?;
         let socket = UnixStream::connect(server).map_err(|err| err.to_string())?;
         socket.set_read_timeout(Some(CAPTURE_OPEN_TIMEOUT)).map_err(|err| err.to_string())?;
         socket.set_write_timeout(Some(CAPTURE_OPEN_TIMEOUT)).map_err(|err| err.to_string())?;
@@ -1210,8 +1210,8 @@ impl Studio {
         track_id: Option<u64>,
     ) -> Result<(&CaptureSource, InputChannelMap), String> {
         let devices = self.capture_devices.as_ref()
-            .ok_or("Recording inputs have not been discovered")?.1.as_ref()
-            .map_err(|error| format!("Cannot query recording inputs: {error}"))?;
+            .ok_or("recording inputs have not been discovered")?.1.as_ref()
+            .map_err(|error| format!("cannot query recording inputs: {error}"))?;
         let track = track_id.and_then(|id| self.project.tracks.iter().find(|track| {
             track.id == id && track.kind == TrackKind::Audio
         }));
@@ -1236,7 +1236,7 @@ impl Studio {
             if let AudioInputTap::Track { track_id: source, .. } = tap
                 && !self.project.tracks.iter().any(|track| track.id == source)
             {
-                return TrackInputStatus::Unavailable("The selected source track is unavailable");
+                return TrackInputStatus::Unavailable("the selected source track is unavailable");
             }
             let node = if tap == AudioInputTap::Master { Some(MASTER_ID) } else { Self::tap_input_node(track_id).ok() };
             return node.and_then(|node| self.driver.as_ref()?.telemetry().node_peaks.peak_of(node))
@@ -1254,7 +1254,7 @@ impl Studio {
         }
         let Some(probe) = self.input_probes.get(&track_id) else {
             if self.capture_devices.is_some() && self.track_capture_settings(Some(track_id)).is_err() {
-                return TrackInputStatus::Unavailable("The selected input or channel is unavailable");
+                return TrackInputStatus::Unavailable("the selected input or channel is unavailable");
             }
             return TrackInputStatus::Selected;
         };
@@ -1296,7 +1296,7 @@ impl Studio {
             matches!(rec.input_stream, Some(PinnedCaptureStream::Alsa { .. })).then_some(rec.track_id)
         });
         if let Some(owner) = recording_owner.or(monitor_owner) {
-            return Err(format!("Track {owner} already owns the ALSA input. Finish its take or disarm it and select this track."));
+            return Err(format!("track {owner} already owns the alsa input. finish its take or disarm it and select this track."));
         }
         Ok(())
     }
@@ -1391,22 +1391,22 @@ impl Studio {
         if self.view == View::Arrangement
             && self.project.tracks.iter().any(|track| track.id == track_id && track.frozen.is_some())
         {
-            self.error = Some("Unfreeze the track before arming it in Arrangement".into());
+            self.error = Some("unfreeze the track before arming it in arrangement".into());
             return;
         }
         if self.settings.calibration_job.is_some() {
-            self.error = Some("Finish the latency measurement before recording".into());
+            self.error = Some("finish the latency measurement before recording".into());
             return;
         }
         if let Some(lost) = &self.audio_health.lost_device {
-            self.error = Some(format!("Waiting for playback output {} before recording", lost.label));
+            self.error = Some(format!("waiting for playback output {} before recording", lost.label));
             return;
         }
         let changes_tapped_monitor = self.project.tracks.iter().any(|track| {
             matches!(track.input_tap, Some(AudioInputTap::Track { track_id: source, .. }) if source == track_id)
         });
         if changes_tapped_monitor && self.recorder.is_some() {
-            self.status = "Stop the take before changing its source monitoring".into();
+            self.status = "stop the take before changing its source monitoring".into();
             return;
         }
         toggle_track_arm(&mut self.project.tracks, track_id);
@@ -1478,7 +1478,7 @@ impl Studio {
             return;
         }
         let Some(label) = input_tap_label(tap, &input_tap_sources(&self.project)) else {
-            self.error = Some("The selected source track is unavailable".into());
+            self.error = Some("the selected source track is unavailable".into());
             return;
         };
         let started_transport = !self.playing;
@@ -1505,13 +1505,13 @@ impl Studio {
         };
         if started {
             self.recorder = Some(recording);
-            self.status = format!("Recording → {label} (click REC or Stop to finish)");
+            self.status = format!("recording → {label} (click rec or stop to finish)");
             self.error = None;
         } else {
             drop(recording);
             let _ = fs::remove_file(partial_path(&path));
             if self.error.is_none() {
-                self.error = Some("Cannot start the engine track capture".into());
+                self.error = Some("cannot start the engine track capture".into());
             }
         }
     }
@@ -1519,11 +1519,11 @@ impl Studio {
     fn start_recording(&mut self) {
         if self.recorder.is_some() { return; }
         if self.settings.calibration_job.is_some() {
-            self.error = Some("Finish the latency measurement before recording".into());
+            self.error = Some("finish the latency measurement before recording".into());
             return;
         }
         if self.clip_count() >= MAX_CLIPS {
-            self.error = Some(format!("Free an Arrangement clip slot before recording (limit {MAX_CLIPS})"));
+            self.error = Some(format!("free an arrangement clip slot before recording (limit {MAX_CLIPS})"));
             return;
         }
         if let Some(track) = self.project.tracks.iter().find(|track| Some(track.id) == self.selected_track)
@@ -1546,7 +1546,7 @@ impl Studio {
             }
         };
         if source.id.host() == cpal::HostId::Jack && self.audio_health.missing_jack_capture.is_some() {
-            self.error = Some("Waiting for the selected JACK capture ports to return".into());
+            self.error = Some("waiting for the selected jack capture ports to return".into());
             return;
         }
         let input_name = &source.label;
@@ -1583,7 +1583,7 @@ impl Studio {
         if started_transport && timing.is_none() {
             self.start_playback();
             if !self.playing {
-                self.error = Some("Cannot start the transport for audio recording".into());
+                self.error = Some("cannot start the transport for audio recording".into());
                 return;
             }
         }
@@ -1664,7 +1664,7 @@ impl Studio {
                     progress_frames: 0, progress_at: std::time::Instant::now(),
                     passes,
                 });
-                self.status = format!("Recording → {input_name} (click REC or Stop to finish)");
+                self.status = format!("recording → {input_name} (click rec or stop to finish)");
                 self.error = None;
                 // The output-delay estimate comes from the
                 // output stream's reported delay, never an acoustic loopback.
@@ -1714,7 +1714,7 @@ impl Studio {
         }
         recording.stop.store(true, Ordering::Release);
         let result = recording.worker.take().and_then(|worker| worker.join().ok())
-            .unwrap_or_else(|| Err("Recording writer thread crashed".into()));
+            .unwrap_or_else(|| Err("recording writer thread crashed".into()));
         let dropped = recording.dropped.load(Ordering::Relaxed);
         let input_xruns = recording.clock.xruns.load(Ordering::Relaxed);
         if input_xruns != 0 {
@@ -1756,30 +1756,30 @@ impl Studio {
                 // rename. A failed rename/finalize leaves the .partial file in
                 // place and never exposes a plausible complete clip.
                 let publication = take.verify_path(&partial)
-                    .map_err(|error| format!("Verify the finalized take {}: {error}", partial.display()))
+                    .map_err(|error| format!("verify the finalized take {}: {error}", partial.display()))
                     .and_then(|_| finalize_take(&partial, &path));
                 if let Err(error) = publication {
                     self.error = Some(error);
-                    self.status = "Recording not added to the project".into();
+                    self.status = "recording not added to the project".into();
                     return;
                 }
                 if source_trim >= frames {
-                    self.error = Some("The corrected take ends before the project starts".into());
-                    self.status = format!("WAV take saved at {}", path.display());
+                    self.error = Some("the corrected take ends before the project starts".into());
+                    self.status = format!("wav take saved at {}", path.display());
                     return;
                 }
                 if self.clip_count() >= MAX_CLIPS {
-                    self.error = Some(format!("Arrangement clip limit reached. Free a slot and import the saved take at {}", path.display()));
-                    self.status = format!("WAV take saved • {dropped} dropped input frames");
+                    self.error = Some(format!("arrangement clip limit reached. free a slot and import the saved take at {}", path.display()));
+                    self.status = format!("wav take saved • {dropped} dropped input frames");
                     return;
                 }
                 if !self.arrangement_tracks_unfrozen([recording.track_id]) {
-                    self.status = format!("WAV take saved at {}", path.display());
+                    self.status = format!("wav take saved at {}", path.display());
                     return;
                 }
                 if let Err(error) = self.prepare_recorded_take(&path, take) {
-                    self.status = format!("WAV take saved at {}", path.display());
-                    self.error = Some(format!("Could not prepare the saved take: {error}"));
+                    self.status = format!("wav take saved at {}", path.display());
+                    self.error = Some(format!("could not prepare the saved take: {error}"));
                     return;
                 }
                 let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() || calibrated_start.is_some() {
@@ -1809,17 +1809,17 @@ impl Studio {
                     self.detail = Detail::Clip;
                     self.dirty = true;
                     self.status = format!(
-                        "Saved WAV take ({:.2}s, {} frames) to {} • {} dropped input frames",
+                        "saved wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
                         frames as f64 / self.sample_rate as f64, frames, path.display(), dropped);
                     if dropped > 0 {
                         self.error = Some(format!(
-                            "Recording buffer overran: {dropped} frames were lost. The WAV was preserved, but later audio may be shifted earlier on the timeline; review the take before using it."
+                            "recording buffer overran: {dropped} frames were lost. the wav was preserved, but later audio may be shifted earlier on the timeline; review the take before using it."
                         ));
                     }
                     if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-                        self.error = Some("Track capture stopped because plug-in delay compensation changed. The contiguous portion was saved.".into());
+                        self.error = Some("track capture stopped because plug-in delay compensation changed. the contiguous portion was saved.".into());
                     } else if interrupted {
-                        self.error = Some("Track capture stopped after a transport discontinuity or busy input queue. The contiguous portion was saved.".into());
+                        self.error = Some("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was saved.".into());
                     }
                     let padding = recording.clock.timed_first_offset.load(Ordering::Acquire);
                     if padding > 0 {
@@ -1842,24 +1842,24 @@ impl Studio {
             Ok(_) => {
                 let _ = fs::remove_file(&partial);
                 self.error = Some(if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-                    "Track capture stopped because plug-in delay compensation changed before the first sample."
+                    "track capture stopped because plug-in delay compensation changed before the first sample."
                 } else {
-                    "Recording had no input samples; nothing was added"
+                    "recording had no input samples; nothing was added"
                 }.into());
-                self.status = "Empty recording discarded".into();
+                self.status = "empty recording discarded".into();
             }
             Err(e) => {
                 // Keep whatever reached disk, but name it honestly and never
                 // present an unfinalized/truncated take as a complete clip.
                 let detail = if partial.exists() {
-                    format!("Unfinalized audio remains at {}.", partial.display())
+                    format!("unfinalized audio remains at {}.", partial.display())
                 } else {
-                    "No take file was created.".into()
+                    "no take file was created.".into()
                 };
-                self.error = Some(format!("Recording writer failed: {e}. {detail}"));
+                self.error = Some(format!("recording writer failed: {e}. {detail}"));
                 eprintln!("Rusty recording writer failed: captured_frames={}; dropped={dropped}; rate={}Hz; {e}",
                     recording.clock.accepted_frames.load(Ordering::Acquire), self.sample_rate);
-                self.status = "Recording failed; partial take not imported".into();
+                self.status = "recording failed; partial take not imported".into();
             }
         }
     }
@@ -1913,7 +1913,7 @@ impl Studio {
             return;
         }
         if recording.clock.failed.load(Ordering::Acquire) {
-            self.stop_after_capture_failure("Capture device stopped delivering audio");
+            self.stop_after_capture_failure("capture device stopped delivering audio");
             return;
         }
         let rate = self.sample_rate;
@@ -1946,7 +1946,7 @@ impl Studio {
             frames
         };
         let seconds = stalled_frames as f64 / self.sample_rate as f64;
-        self.stop_after_capture_failure(&format!("Recording input stopped delivering frames at {seconds:.2}s"));
+        self.stop_after_capture_failure(&format!("recording input stopped delivering frames at {seconds:.2}s"));
     }
 
     fn stop_after_capture_failure(&mut self, message: &str) {
@@ -1957,7 +1957,7 @@ impl Studio {
         self.stop_after_stream_failure();
         let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
         self.error = Some(format!("{message}. {outcome}"));
-        self.status = "Recording stopped: capture interrupted".into();
+        self.status = "recording stopped: capture interrupted".into();
     }
 
     fn jack_capture_routes(&self) -> Vec<(Arc<CaptureClock>, daw_engine::driver::JackRoute)> {
@@ -1970,7 +1970,7 @@ impl Studio {
 
     fn toggle_recording(&mut self) {
         if self.settings.calibration_job.is_some() {
-            self.error = Some("Finish the latency measurement before recording".into());
+            self.error = Some("finish the latency measurement before recording".into());
             return;
         }
         if self.waiting_for_record_start() {
@@ -2128,7 +2128,7 @@ mod recorder_tests {
 
         assert_eq!(studio.project, before);
         assert!(studio.recorder.is_none());
-        assert!(studio.error.as_deref().unwrap().contains("Free an Arrangement clip slot"));
+        assert!(studio.error.as_deref().unwrap().contains("free an arrangement clip slot"));
     }
 
     #[test]
@@ -2154,7 +2154,7 @@ mod recorder_tests {
         assert_eq!(studio.project, before);
         assert!(studio.recorder.is_none());
         assert!(studio.view == View::Session);
-        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
+        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
     }
 
     #[test]

@@ -17,7 +17,7 @@ struct AudioRenderInput {
 
 fn write_audio_clip_input(path: &Path, clip: &AudioRenderInput) -> Result<(), String> {
     if clip.frames == 0 || clip.frames > clip.rate as u64 * 60 * 10 {
-        return Err("Offline plugin processing is limited to 10 minutes per clip".into());
+        return Err("offline plugin processing is limited to 10 minutes per clip".into());
     }
     let mut builder = GraphBuilder::new(clip.rate);
     builder.add_node(NodeSpec::audio(
@@ -35,11 +35,11 @@ fn write_audio_clip_input(path: &Path, clip: &AudioRenderInput) -> Result<(), St
     ));
     builder.add_node(NodeSpec::master(MASTER_ID));
     builder.route(1, MASTER_ID, 1.0);
-    let mut graph = builder.build().map_err(|e| format!("Build plugin input graph: {e:?}"))?;
+    let mut graph = builder.build().map_err(|e| format!("build plugin input graph: {e:?}"))?;
     let spec = hound::WavSpec { channels: 2, sample_rate: clip.rate,
         bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
     let mut wav = hound::WavWriter::create(path, spec)
-        .map_err(|e|format!("Write plugin source clip: {e}"))?;
+        .map_err(|e|format!("write plugin source clip: {e}"))?;
     for frame in 0..clip.frames {
         let sample = graph.render_frame(frame);
         wav.write_sample(sample.left).map_err(|e|e.to_string())?;
@@ -51,46 +51,46 @@ fn write_audio_clip_input(path: &Path, clip: &AudioRenderInput) -> Result<(), St
 impl Studio {
     fn plugin_render_start(&mut self) {
         if self.plugin_job.is_some() {
-            self.status = "A plugin render is already running".into();
+            self.status = "a plugin render is already running".into();
             return;
         }
         let Some(plugin) = self.plugin_selected.clone() else {
-            self.error = Some("Select a native Linux CLAP, VST2 or VST3 plugin first".into());
+            self.error = Some("select a native linux clap, vst2 or vst3 plugin first".into());
             return;
         };
         if let Some(reason) = self.plugin_manager.blocked_reason(&plugin) {
-            self.error = Some(format!("Plug-in unavailable: {reason}"));
+            self.error = Some(format!("plug-in unavailable: {reason}"));
             return;
         }
         let is_vst3 = plugin.extension().is_some_and(|e| e == "vst3");
         let is_clap = plugin.extension().is_some_and(|e| e == "clap");
         if is_clap && self.selected_class_id.is_none() {
-            self.error=Some("Choose a CLAP plugin class from the scan list first".into());
+            self.error=Some("choose a clap plugin class from the scan list first".into());
             return;
         }
         let is_vst2 = plugin.extension().is_some_and(|e| e == "so");
         let is_lv2 = plugin.extension().is_some_and(|e| e == "lv2");
         if is_lv2 {
-            self.error = Some("LV2 offline export arrives with brief 300".into());
+            self.error = Some("lv2 offline export arrives with brief 300".into());
             return;
         }
         if !plugin.exists() || !(is_vst3 || is_vst2 || is_clap) {
-            self.error = Some("Selected native CLAP/VST2/VST3 plugin no longer exists".into());
+            self.error = Some("selected native clap/vst2/vst3 plugin no longer exists".into());
             return;
         }
         let Some((_, clip)) = self.selected_clip_pair().map(|(t, c)| (t.id, c.clone())) else {
-            self.error = Some("Select an audio or MIDI clip to process with the plug-in".into());
+            self.error = Some("select an audio or midi clip to process with the plug-in".into());
             return;
         };
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let output_dir = home.join("Music/Rusty Plugin Renders");
         if let Err(e) = fs::create_dir_all(&output_dir) {
-            self.error = Some(format!("Cannot create plugin render directory: {e}"));
+            self.error = Some(format!("cannot create plugin render directory: {e}"));
             return;
         }
         let cache_dir = home.join(".cache/rustie");
         if let Err(e) = fs::create_dir_all(&cache_dir) {
-            self.error = Some(format!("Cannot create plugin cache: {e}"));
+            self.error = Some(format!("cannot create plugin cache: {e}"));
             return;
         }
         let now = std::time::SystemTime::now()
@@ -100,7 +100,7 @@ impl Studio {
         let (kind, input, prepared_audio) = match &clip.kind {
             ClipKind::Audio(audio) => {
                 let Some(cached) = self.media.get(&audio.source) else {
-                    self.error = Some(format!("Audio source has no decoded waveform: {}",audio.source.display()));
+                    self.error = Some(format!("audio source has no decoded waveform: {}",audio.source.display()));
                     return;
                 };
                 let length = self.tick_to_frame(clip.duration.ticks()).max(1);
@@ -156,7 +156,7 @@ impl Studio {
                     "events": events
                 });
                 if let Err(e) = fs::write(&request, content.to_string()) {
-                    self.error = Some(format!("Write render request: {e}"));
+                    self.error = Some(format!("write render request: {e}"));
                     return;
                 }
                 (if is_clap { "render-clap-midi" } else if is_vst3 { "render-midi" } else { "render-vst2-midi" },
@@ -171,12 +171,12 @@ impl Studio {
             }
         };
         if !worker.is_file() {
-            self.error = Some(format!("Plug-in worker missing: {}. Build with cargo build --release -p daw-plugin-host",worker.display()));
+            self.error = Some(format!("plug-in worker missing: {}. build with cargo build --release -p daw-plugin-host",worker.display()));
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.plugin_job = Some(rx);
-        self.status = format!("Rendering selected clip with {} (separate plug-in worker)…",
+        self.status = format!("rendering selected clip with {} (separate plug-in worker)…",
             plugin.file_name().unwrap_or_default().to_string_lossy());
         self.error = None;
         let selected_clap_class=self.selected_class_id.clone();
@@ -194,9 +194,9 @@ impl Studio {
                     let result=command.output();
                     match result {
                         Ok(output) if output.status.success() && out.is_file() => Ok(out.clone()),
-                        Ok(output) => Err(format!("Plug-in worker failed (code {:?}): {}",
+                        Ok(output) => Err(format!("plug-in worker failed (code {:?}): {}",
                             output.status.code(), String::from_utf8_lossy(&output.stderr).trim())),
-                        Err(e) => Err(format!("Launch plug-in worker: {e}")),
+                        Err(e) => Err(format!("launch plug-in worker: {e}")),
                     }
                 }
             };
@@ -213,12 +213,12 @@ impl Studio {
             self.plugin_job = None;
             match result {
                 Ok(path) => {
-                    self.status = format!("Plug-in audio render complete: {}", path.display());
+                    self.status = format!("plug-in audio render complete: {}", path.display());
                     self.add_audio(path);
                 }
                 Err(err) => {
                     self.error = Some(err);
-                    self.status = "Plug-in render failed; original clips untouched".into();
+                    self.status = "plug-in render failed; original clips untouched".into();
                 }
             }
         }
@@ -228,15 +228,15 @@ impl Studio {
     /// running (with fallback blocks) or idle.
     fn live_insert_status(&self, ui: &mut egui::Ui, id: u64, slot: usize, saved: &ClapLiveInsert, instrument: bool) {
         if let Some(reason) = self.plugin_manager.blocked_reason(&saved.bundle) {
-            ui.colored_label(SUNSET, "Unavailable · see Manager").help("PLUG-IN MANAGER", reason);
+            ui.colored_label(SUNSET, "unavailable · see manager").help("PLUG-IN MANAGER", reason);
         } else if !saved.enabled {
-            ui.weak("Bypassed");
+            ui.weak("bypassed");
         } else if !saved.bundle.exists() {
-            ui.colored_label(SUNSET, "Assigned bundle missing");
+            ui.colored_label(SUNSET, "assigned bundle missing");
         } else if let Some(error) = self.live_plugin_errors.get(&(id, slot)) {
-            ui.colored_label(SUNSET, "Plug-in activation failed").help("ERROR", error);
+            ui.colored_label(SUNSET, "plug-in activation failed").help("ERROR", error);
         } else if self.driver.is_none() {
-            ui.weak("Assigned · engine idle");
+            ui.weak("assigned · engine idle");
         } else {
             let runtimes: Vec<&LivePluginRuntime> = self
                 .live_plugin_runtimes
@@ -244,21 +244,21 @@ impl Studio {
                 .filter(|runtime| runtime.track == id && runtime.slot == slot)
                 .collect();
             if runtimes.is_empty() {
-                ui.weak("Assigned · worker is idle");
+                ui.weak("assigned · worker is idle");
             } else {
                 let stopped = runtimes.iter().filter(|runtime| runtime.bridge.is_finished()).count();
                 let missed: u64 = runtimes.iter()
                     .map(|runtime| runtime.missed_blocks.load(Ordering::Relaxed)).sum();
                 if stopped == 0 {
-                    ui.small(format!("Worker active · {missed} fallback blocks"))
+                    ui.small(format!("worker active · {missed} fallback blocks"))
                         .help(
                             "WORKER PID",
-                            format!("Isolated worker process {}.", runtimes.iter().map(|runtime| runtime.pid.load(Ordering::Relaxed)).find(|pid| *pid != 0).unwrap_or(0)),
+                            format!("isolated worker process {}.", runtimes.iter().map(|runtime| runtime.pid.load(Ordering::Relaxed)).find(|pid| *pid != 0).unwrap_or(0)),
                         );
                 } else {
                     ui.colored_label(SUNSET, format!("{stopped} plug-in worker(s) stopped · {missed} fallback blocks"));
                 }
-                ui.weak(if instrument { "Fallback: silence" } else { "Fallback: dry audio" });
+                ui.weak(if instrument { "fallback: silence" } else { "fallback: dry audio" });
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
         }
@@ -271,17 +271,17 @@ impl Studio {
             ui.separator();
             ui.small("CLAP  /  VST3  /  VST2");
             if ui.small_button("↻ Rescan").help("RESCAN", 
-                "Look again for installed plug-ins and samples.").clicked() {
+                "look again for installed plug-ins and samples.").clicked() {
                 self.refresh_library();
             }
         });
         ui.label(egui::RichText::new(
-            "Choose a bundle to inspect its classes and assign a track insert, or render a selected clip to WAV."
+            "choose a bundle to inspect its classes and assign a track insert, or render a selected clip to wav."
         ).size(10.0).color(STUDIO_DIM));
         let plugins = self.plugin_paths.iter().filter(|p|
             p.extension().is_some_and(|e| e == "vst3" || e == "so" || e == "clap" || e == "lv2"));
         if plugins.clone().next().is_none() {
-            ui.colored_label(SUNSET, "No loadable bundles indexed. Use Rescan.");
+            ui.colored_label(SUNSET, "no loadable bundles indexed. use rescan.");
         }
         let mut choice = None;
         ui.small("PLUG-IN BUNDLE");
@@ -297,7 +297,7 @@ impl Studio {
                         choice = Some(plugin.clone());
                     }
                 }
-            }).response.help("PLUG-IN", "Choose an installed CLAP, VST2 or VST3 plug-in.");
+            }).response.help("PLUG-IN", "choose an installed clap, vst2 or vst3 plug-in.");
         if let Some(path) = choice { self.select_plugin_bundle(path); }
         let format = self.plugin_selected.as_ref().and_then(|p| p.extension()?.to_str());
         let is_clap = format == Some("clap");
@@ -306,19 +306,19 @@ impl Studio {
         let previous_class = self.selected_class_id.clone();
         if is_clap || is_vst3 || is_lv2 {
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(self.plugin_scan_job.is_none(), egui::Button::new("Inspect classes"))
-                    .help("INSPECT", "Read the plug-in's classes in a safe process.").clicked() {
+                if ui.add_enabled(self.plugin_scan_job.is_none(), egui::Button::new("inspect classes"))
+                    .help("INSPECT", "read the plug-in's classes in a safe process.").clicked() {
                     self.inspect_plugin_bundle();
                 }
                 if self.plugin_scan_job.is_some() {
                     ui.spinner();
-                    ui.label("Inspecting plug-in…");
+                    ui.label("inspecting plug-in…");
                 }
                 if !self.plugin_classes.is_empty() {
                     let selected = self.plugin_classes.iter().find(|c| Some(&c.id) == self.selected_class_id.as_ref());
                     if is_clap || is_lv2 {
                         egui::ComboBox::from_id_salt("rustie_clap_class")
-                            .selected_text(selected.map_or("Select class", |c| &c.name))
+                            .selected_text(selected.map_or("select class", |c| &c.name))
                             .show_ui(ui, |ui| {
                                 for class in &self.plugin_classes {
                                     ui.selectable_value(&mut self.selected_class_id, Some(class.id.clone()), &class.name);
@@ -345,20 +345,20 @@ impl Studio {
             && self.plugin_job.is_none() && self.selected_clip_pair().is_some();
         ui.horizontal(|ui| {
             if ui.add_enabled(can_render,
-                egui::Button::new("Render selected clip to WAV").small())
-                .on_disabled_hover_text(if is_lv2 { "LV2 offline export arrives with brief 300." } else { "Select a clip and a class first." })
-                .help("RENDER", "Render instrument MIDI or process audio in an isolated worker. Creates a separate WAV track.")
+                egui::Button::new("render selected clip to wav").small())
+                .on_disabled_hover_text(if is_lv2 { "lv2 offline export arrives with brief 300." } else { "select a clip and a class first." })
+                .help("RENDER", "render instrument midi or process audio in an isolated worker. creates a separate wav track.")
                 .clicked() {
                 self.plugin_render_start();
             }
-            if self.plugin_job.is_some() { ui.spinner(); ui.label("Processing…"); }
+            if self.plugin_job.is_some() { ui.spinner(); ui.label("processing…"); }
         });
 
         ui.separator();
         ui.label(egui::RichText::new("LIVE CLAP/VST3 INSTRUMENT / EFFECT · EXPERIMENTAL")
             .size(11.0).strong().color(ACCENT_BRIGHT));
         ui.label(egui::RichText::new(
-            "MIDI tracks take instruments. Audio tracks and groups take effects. Project Save captures native state from running workers that support it."
+            "midi tracks take instruments. audio tracks and groups take effects. project save captures native state from running workers that support it."
         ).color(STUDIO_DIM).size(10.0));
         let target_track = self.selected_track.and_then(|id| self.project.tracks.iter()
             .find(|track| track.id == id && matches!(track.kind, TrackKind::Audio | TrackKind::Group | TrackKind::Midi | TrackKind::Return)));
@@ -377,7 +377,7 @@ impl Studio {
             (PluginInsertTarget { track_id: track.id, before: None }).fits(track, class)
         });
         if selected_class.is_some() && !class_fits && track_id.is_some() {
-            ui.weak("Select a track compatible with this plug-in class.");
+            ui.weak("select a track compatible with this plug-in class.");
         }
         let same_insert = saved.is_some_and(|insert| Some(&insert.bundle) == self.plugin_selected.as_ref()
             && (is_vst3 || Some(&insert.class_id) == self.selected_class_id.as_ref()));
@@ -386,18 +386,18 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(can_change && track_id.is_some() &&
                 bundle_exists && class_fits && !same_insert && (is_vst3 || is_clap || is_lv2),
-                egui::Button::new(if same_insert { "Assigned to track" }
+                egui::Button::new(if same_insert { "assigned to track" }
                     else if midi_track && selected_class.is_some_and(|class| class.supports_track(true)) {
-                        "Assign instrument"
-                    } else { "Add audio effect" }))
-                .help("ASSIGN", "Assign this class to the track. The isolated worker starts with the playback graph.")
-                .on_disabled_hover_text("Inspect the bundle, choose a compatible class and select a track. Finish any active take before changing inserts.")
+                        "assign instrument"
+                    } else { "add audio effect" }))
+                .help("ASSIGN", "assign this class to the track. the isolated worker starts with the playback graph.")
+                .on_disabled_hover_text("inspect the bundle, choose a compatible class and select a track. finish any active take before changing inserts.")
                 .clicked() {
                 live_action = Some("attach");
             }
             if ui.add_enabled(can_change && saved.is_some(),
-                egui::Button::new("Remove insert"))
-                .help("REMOVE", "Remove the live plug-in. Built-in effects stay.")
+                egui::Button::new("remove insert"))
+                .help("REMOVE", "remove the live plug-in. built-in effects stay.")
                 .clicked() {
                 live_action = Some("remove");
             }
@@ -407,18 +407,18 @@ impl Studio {
                 let bundle_name = saved.bundle.file_name().unwrap_or_default().to_string_lossy();
                 let insert_name = selected_class.filter(|_| same_insert)
                     .map_or(bundle_name.as_ref(), |class| class.name.as_str());
-                ui.small(format!("Track insert: {insert_name}"))
+                ui.small(format!("track insert: {insert_name}"))
                     .help("LIVE PLUG-IN", if saved.class_id.is_empty() { bundle_name.as_ref() } else { &saved.class_id });
-                if ui.add_enabled(can_change, egui::Button::new(if saved.enabled { "Bypass" } else { "Enable" }))
-                    .help("POWER", "Bypass or enable the plug-in. Its settings are kept.").clicked() {
+                if ui.add_enabled(can_change, egui::Button::new(if saved.enabled { "bypass" } else { "enable" }))
+                    .help("POWER", "bypass or enable the plug-in. its settings are kept.").clicked() {
                     live_action = Some("toggle");
                 }
                 let instrument = target_track.and_then(Track::live_instrument_index) == saved_slot;
                 self.live_insert_status(ui, id, saved_slot.unwrap_or(0), saved, instrument);
-                ui.small(if saved.state.is_some() { "Project contains native state" } else { "No native state saved" });
+                ui.small(if saved.state.is_some() { "project contains native state" } else { "no native state saved" });
             } else {
-                ui.weak(if midi_track { "No live CLAP/VST3 instrument on selected MIDI track" }
-                    else { "No live effect on selected track" });
+                ui.weak(if midi_track { "no live clap/vst3 instrument on selected midi track" }
+                    else { "no live effect on selected track" });
             }
         });
         match (live_action, track_id) {
@@ -445,7 +445,7 @@ impl Studio {
                     track.remove_live_insert(index);
                     self.live_plugin_errors.retain(|(track, _), _| *track != id);
                     self.dirty = true;
-                    self.status = "Live plugin effect removed".into();
+                    self.status = "live plugin effect removed".into();
                     self.restart_for_edit();
                 }
             }

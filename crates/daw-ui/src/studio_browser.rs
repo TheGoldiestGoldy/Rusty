@@ -3,15 +3,29 @@
 // Search vendor subdirectories but treat a bundle as a single entry. Never descend
 // into symlinked directories. An explicitly linked bundle can still be selected.
 const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 8] = [
-    (BrowserSection::Factory, "Factory", "Show the factory sound library in the list below."),
-    (BrowserSection::Instruments, "Instr", "Show Instruments in the list below."),
-    (BrowserSection::Effects, "FX", "Show Effects in the list below."),
-    (BrowserSection::MidiFx, "MIDI", "Show MIDI effects in the list below."),
-    (BrowserSection::Plugins, "Plug", "Show Plugins in the list below."),
-    (BrowserSection::Samples, "Samples", "Show Samples in the list below."),
-    (BrowserSection::Places, "Places", "Show Places in the list below."),
-    (BrowserSection::All, "All", "Show All content in the list below."),
+    (BrowserSection::Factory, "factory", "show the factory sound library in the list below."),
+    (BrowserSection::Instruments, "synths", "show instruments in the list below."),
+    (BrowserSection::Effects, "fx", "show effects in the list below."),
+    (BrowserSection::MidiFx, "midi fx", "show midi effects in the list below."),
+    (BrowserSection::Plugins, "plug-ins", "show plugins in the list below."),
+    (BrowserSection::Samples, "samples", "show samples in the list below."),
+    (BrowserSection::Places, "places", "show places in the list below."),
+    (BrowserSection::All, "all", "show all content in the list below."),
 ];
+
+/// One glyph per Library category, from the closed `EgGlyph` set.
+fn browser_section_glyph(section: BrowserSection) -> EgGlyph {
+    match section {
+        BrowserSection::Factory => EgGlyph::Crate,
+        BrowserSection::Instruments => EgGlyph::Keys,
+        BrowserSection::Effects => EgGlyph::Circle,
+        BrowserSection::MidiFx => EgGlyph::Dots,
+        BrowserSection::Plugins => EgGlyph::Plug,
+        BrowserSection::Samples => EgGlyph::Wave,
+        BrowserSection::Places => EgGlyph::Folder,
+        BrowserSection::All => EgGlyph::Grid,
+    }
+}
 
 fn discover_plugin_bundles(root: &Path, extension: &str, found: &mut Vec<PathBuf>) {
     let mut pending = vec![(root.to_owned(), 0)];
@@ -84,7 +98,7 @@ impl Studio {
     /// Insertion happens only when a row is dropped on a valid target.
     fn select_library_row(&mut self, id: String) {
         self.library_selected = Some(id);
-        self.status = "Library row selected · drag it onto a target to insert".into();
+        self.status = "library row selected · drag it onto a target to insert".into();
     }
 
     fn studio_browser(&mut self, ctx: &egui::Context) {
@@ -126,26 +140,26 @@ impl Studio {
                     let (label, _) = ui.allocate_exact_size(Vec2::new(64.0, 14.0), Sense::hover());
                     eg_label(ui.painter(), label.left_center(), egui::Align2::LEFT_CENTER, "library", EG_ASH);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("↻").help("RESCAN", "Look again for new samples and plug-ins.").clicked() {
+                        if ui.small_button("↻").help("RESCAN", "look again for new samples and plug-ins.").clicked() {
                             refresh = true;
                         }
                         // The arrows point where the inner edge moves: toward
                         // the arrangement grows the Library, toward the
                         // window edge shrinks it. Mirrored on the left.
                         let (narrower, wider) = if on_left { ("‹", "›") } else { ("›", "‹") };
-                        if ui.small_button(narrower).help("NARROWER", "Make the Library narrower.").clicked() {
+                        if ui.small_button(narrower).help("NARROWER", "make the library narrower.").clicked() {
                             self.browser_width = (self.browser_width - 24.0).max(220.0);
                         }
-                        if ui.small_button(wider).help("WIDER", "Make the Library wider.").clicked() {
+                        if ui.small_button(wider).help("WIDER", "make the library wider.").clicked() {
                             self.browser_width = (self.browser_width + 24.0).min(350.0);
                         }
                     });
                 });
                 ui.add_space(8.0);
                 ui.add(egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Search this category  ·  Ctrl+F")
+                    .hint_text(egui::RichText::new("search  ·  ctrl+f").color(EG_ASH))
                     .id(egui::Id::new("source_search"))
-                    .desired_width(f32::INFINITY)).help("SEARCH", "Filter this category. Pick All to search everything.");
+                    .desired_width(f32::INFINITY)).help("SEARCH", "filter this category. pick all to search everything.");
                 ui.add_space(12.0);
 
                 let counts = [
@@ -158,7 +172,8 @@ impl Studio {
                     Some(self.sample_roots.len()),
                     None,
                 ];
-                // Eight category tiles on a 4 x 2 grid.
+                // Eight category keys on a 4 x 2 grid: glyph, name, real count.
+                // The selected key is lit like a hardware key; nothing else is.
                 let gap = 4.0;
                 let tile_w = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
                 for row in BROWSER_SECTIONS.chunks(4).zip(counts.chunks(4)) {
@@ -167,28 +182,25 @@ impl Studio {
                         for ((value, short, help), count) in row.0.iter().zip(row.1) {
                             let selected = self.browser_section == *value;
                             let (rect, response) = ui.allocate_exact_size(Vec2::new(tile_w, 44.0), Sense::click());
+                            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, *short));
+                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let painter = ui.painter_at(rect.expand(1.0));
-                            if selected {
-                                let top = EG_EMBER.gamma_multiply(0.14);
-                                let mut mesh = egui::Mesh::default();
-                                mesh.colored_vertex(rect.left_top(), top);
-                                mesh.colored_vertex(rect.right_top(), top);
-                                mesh.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT);
-                                mesh.colored_vertex(rect.left_bottom(), Color32::TRANSPARENT);
-                                mesh.add_triangle(0, 1, 2);
-                                mesh.add_triangle(0, 2, 3);
-                                painter.add(egui::Shape::mesh(mesh));
-                            } else {
-                                painter.rect_filled(rect, 3.0,
-                                    if response.hovered() { EG_GRAPHITE } else { EG_CARBON });
-                            }
-                            painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32,
+                            let pressed = response.is_pointer_button_down_on();
+                            let body = rect.translate(Vec2::new(0.0, if pressed { 1.0 } else { 0.0 }));
+                            let fill = if response.hovered() && !selected { EG_GRAPHITE } else { EG_CARBON };
+                            painter.rect_filled(body, EG_KEY_RADIUS, fill);
+                            painter.rect_stroke(body, EG_KEY_RADIUS, Stroke::new(1.0_f32,
                                 if selected { EG_EMBER } else { EG_LINE }), egui::StrokeKind::Inside);
-                            painter.text(rect.left_top() + Vec2::new(6.0, 5.0), egui::Align2::LEFT_TOP,
-                                *short, eg_ui(11.0), EG_BONE);
-                            let count_text = count.map_or_else(|| "··".to_string(), |count| format!("{count:02}"));
-                            painter.text(rect.left_bottom() + Vec2::new(6.0, -4.0), egui::Align2::LEFT_BOTTOM,
-                                count_text, eg_mono(9.5), if selected { EG_EMBER } else { EG_SMOKE });
+                            let ink = if selected { EG_EMBER } else if response.hovered() { EG_BONE } else { EG_ASH };
+                            // Top row: glyph and real count. Bottom: the name.
+                            let icon = Rect::from_min_size(body.left_top() + Vec2::new(7.0, 7.0), Vec2::splat(10.0));
+                            eg_glyph_icon(&painter, icon, browser_section_glyph(*value), ink);
+                            if let Some(count) = count {
+                                painter.text(body.right_top() + Vec2::new(-6.0, 6.0), egui::Align2::RIGHT_TOP,
+                                    eg_compact_count(*count), eg_mono(9.0), if selected { EG_EMBER } else { EG_SMOKE });
+                            }
+                            painter.text(body.left_bottom() + Vec2::new(7.0, -5.0), egui::Align2::LEFT_BOTTOM,
+                                *short, eg_ui(11.0), if selected { EG_BONE } else { EG_ASH });
                             if response.help("CATEGORY", *help).clicked() {
                                 self.browser_section = *value;
                             }
@@ -230,6 +242,8 @@ impl Studio {
                         // The nested scroll content must never advertise a
                         // wider minimum than the sidebar's allocated viewport.
                         ui.set_max_width(ui.available_width());
+                        // Rows sit edge to edge: their own height is the rhythm.
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         if show_instruments {
                             // Rusty built-in instruments: always available, no files needed.
                             eg_group_row(ui, "built-in instruments", Some(daw_engine::NativeKind::ALL.len()));
@@ -252,9 +266,9 @@ impl Studio {
                                 let id = format!("native:{}", device.bank);
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
                                 let idle = self.recorder.is_none() && self.midi_take.is_none();
-                                let row = eg_list_row(ui, EgGlyph::Square, device.name, "NATIVE", is_selected, idle)
-                                    .on_hover_text(format!("{} Select it, then drag it onto a MIDI track or empty space to load it.", device.summary))
-                                    .on_disabled_hover_text("Finish the active take to change instruments.");
+                                let row = eg_list_row(ui, EgGlyph::Keys, device.name, "DRAG", is_selected, idle)
+                                    .on_hover_text(format!("{} select it, then drag it onto a midi track or empty space to load it.", device.summary))
+                                    .on_disabled_hover_text("finish the active take to change instruments.");
                                 row.dnd_set_drag_payload(LibraryItem::Native(device.bank));
                                 if row.clicked() {
                                     selected_row = Some(id);
@@ -280,8 +294,8 @@ impl Studio {
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
                                 let idle = self.recorder.is_none() && self.midi_take.is_none();
                                 let row = eg_list_row(ui, EgGlyph::Circle, kind.label(), "DRAG", is_selected, idle)
-                                    .help(kind.label(), format!("{} Select it, then drag it onto a track, the FX chain or a mixer strip.", effect_description(kind)))
-                                    .on_disabled_hover_text("Finish the active take to add effects.");
+                                    .help(kind.label(), format!("{} select it, then drag it onto a track, the fx chain or a mixer strip.", effect_description(kind)))
+                                    .on_disabled_hover_text("finish the active take to add effects.");
                                 row.dnd_set_drag_payload(LibraryItem::Effect(kind));
                                 if row.clicked() {
                                     selected_row = Some(id);
@@ -292,14 +306,14 @@ impl Studio {
                         if show_midi_fx {
                             let matching = MIDI_FX_DEVICES.into_iter()
                                 .filter(|kind| kind.label().to_lowercase().contains(&query));
-                            eg_group_row(ui, "MIDI FX", Some(matching.clone().count()));
+                            eg_group_row(ui, "midi fx", Some(matching.clone().count()));
                             for kind in matching {
                                 let id = format!("midi-fx:{}", kind.label());
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
                                 let idle = self.recorder.is_none() && self.midi_take.is_none();
-                                let row = eg_list_row(ui, EgGlyph::Circle, kind.label(), "DRAG", is_selected, idle)
-                                    .help(kind.label(), "MIDI processor. Drag it before a MIDI instrument.")
-                                    .on_disabled_hover_text("Finish the active take to add MIDI effects.");
+                                let row = eg_list_row(ui, EgGlyph::Dots, kind.label(), "DRAG", is_selected, idle)
+                                    .help(kind.label(), "midi processor. drag it before a midi instrument.")
+                                    .on_disabled_hover_text("finish the active take to add midi effects.");
                                 row.dnd_set_drag_payload(LibraryItem::MidiEffect(kind));
                                 if row.clicked() {
                                     selected_row = Some(id);
@@ -308,22 +322,22 @@ impl Studio {
                             ui.add_space(10.0);
                         }
                         if show_plugins {
-                            eg_group_row(ui, "installed plugins", Some(self.plugin_paths.len()));
+                            eg_group_row(ui, "plug-ins", Some(self.plugin_paths.len()));
                             let mut matches = self.plugin_paths.iter().filter(|p| p.file_name()
                                 .unwrap_or_default().to_string_lossy()
                                 .to_lowercase().contains(&query));
                             for path in matches.by_ref().take(200) {
                                 let label = path.file_stem().unwrap_or_default().to_string_lossy();
                                 let (format, hint, usable) = match path.extension().and_then(|e| e.to_str()) {
-                                    Some("clap") => ("CLAP", "Drag onto a track to insert it", true),
-                                    Some("vst3") => ("VST3", "Drag onto a track to insert it", true),
-                                    Some("lv2") => ("LV2", "Drag onto a track to insert it", true),
-                                    Some("so") => ("VST2", "Drag onto a track to render through it", true),
-                                    _ => ("LV2", "Bundle discovered. This format cannot be loaded by this host.", false),
+                                    Some("clap") => ("CLAP", "drag onto a track to insert it", true),
+                                    Some("vst3") => ("VST3", "drag onto a track to insert it", true),
+                                    Some("lv2") => ("LV2", "drag onto a track to insert it", true),
+                                    Some("so") => ("VST2", "drag onto a track to render through it", true),
+                                    _ => ("LV2", "bundle discovered. this format cannot be loaded by this host.", false),
                                 };
                                 let id = format!("plugin:{}", path.display());
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-                                let row = eg_list_row(ui, EgGlyph::Square, &label, format, is_selected, usable)
+                                let row = eg_list_row(ui, EgGlyph::Plug, &label, format, is_selected, usable)
                                     .help("PLUG-IN", format!("{hint}."))
                                     .on_disabled_hover_text(hint);
                                 if usable {
@@ -334,46 +348,55 @@ impl Studio {
                                 }
                             }
                             if matches.next().is_some() {
-                                ui.small("Showing the first 200 matches. Refine the search for more.");
+                                ui.label(egui::RichText::new("first 200 shown. type to narrow it down.")
+                                    .font(eg_ui(11.0)).color(EG_ASH));
                             }
                             if self.plugin_paths.is_empty() {
-                                ui.label(egui::RichText::new("No CLAP / VST3 / LV2 plugins found")
-                                    .size(11.0).color(STUDIO_DIM));
+                                eg_empty_state(ui, EgGlyph::Plug, "no clap, vst3 or lv2 plug-ins found. install some, then rescan.", None);
                             }
                             ui.add_space(10.0);
                         }
                         if show_samples {
-                            eg_group_row(ui, "audio samples", Some(self.sample_paths.len()));
+                            eg_group_row(ui, "samples", Some(self.sample_paths.len()));
                             for path in self.sample_paths.iter().filter(|p| p.display()
                                 .to_string().to_lowercase().contains(&query)).take(500) {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                                 let tag = path.extension().map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
                                 let id = format!("sample:{}", path.display());
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-                                let row = eg_list_row(ui, EgGlyph::Wave, &name, &tag, is_selected, true)
-                                    .help("SAMPLE", format!("{}. Click to audition it; drag it onto an audio track or a drum pad to place it. Right-click: Open in Sampler.", path.display()));
+                                let playing = self.factory.previewer.track().is_some_and(|track| track.id == id);
+                                let row = eg_row(ui, EgRow {
+                                    glyph: EgGlyph::Wave,
+                                    name: &name,
+                                    tag: &tag,
+                                    selected: is_selected,
+                                    enabled: true,
+                                    nested: false,
+                                    progress: playing.then(|| self.factory.previewer.progress_fraction()).flatten(),
+                                })
+                                    .help("SAMPLE", format!("{}. click to audition it; drag it onto an audio track or a drum pad to place it. right-click: open in sampler.", path.display()));
                                 row.dnd_set_drag_payload(LibraryItem::Sample(path.clone()));
                                 if row.clicked() {
                                     audition_sample = Some(path.clone());
                                     selected_row = Some(id);
                                 }
                                 row.context_menu(|ui| {
-                                    if ui.button("Open in Sampler")
-                                        .on_hover_text("Make a new MIDI track with a SAMPLER playing this file.")
+                                    if ui.button("open in sampler")
+                                        .on_hover_text("make a new midi track with a SAMPLER playing this file.")
                                         .clicked()
                                     {
                                         open_in_sampler = Some(path.clone());
                                         ui.close();
                                     }
-                                    if ui.button("Slice to Drum Rack…")
-                                        .on_hover_text("Cut this sample into pads on a new DRUM RACK track, with a MIDI clip that plays it back.")
+                                    if ui.button("slice to drum rack…")
+                                        .on_hover_text("cut this sample into pads on a new DRUM RACK track, with a midi clip that plays it back.")
                                         .clicked()
                                     {
                                         slice_sample = Some(path.clone());
                                         ui.close();
                                     }
-                                    if ui.button("Import to an audio track")
-                                        .on_hover_text("Place this file on an audio track.")
+                                    if ui.button("import to an audio track")
+                                        .on_hover_text("place this file on an audio track.")
                                         .clicked()
                                     {
                                         import = Some(path.clone());
@@ -381,9 +404,11 @@ impl Studio {
                                     }
                                 });
                             }
-                            if self.sample_paths.is_empty() {
-                                ui.label(egui::RichText::new("Add a folder to discover audio")
-                                    .size(11.0).color(STUDIO_DIM));
+                            if self.sample_paths.is_empty()
+                                && eg_empty_state(ui, EgGlyph::Wave, "no samples yet. add a folder of audio.", Some("+ folder"))
+                                    .is_some_and(|key| key.clicked())
+                            {
+                                add_folder = true;
                             }
                             ui.add_space(10.0);
                             if !self.midi_paths.is_empty() {
@@ -393,8 +418,8 @@ impl Studio {
                                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                                     let id = format!("midi:{}", path.display());
                                     let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-                                    let row = eg_list_row(ui, EgGlyph::Square, &name, "MIDI", is_selected, true)
-                                        .on_hover_text(format!("Select it, then drag {} onto a MIDI track or empty space to import it.", path.display()));
+                                    let row = eg_list_row(ui, EgGlyph::Note, &name, "MID", is_selected, true)
+                                        .on_hover_text(format!("select it, then drag {} onto a midi track or empty space to import it.", path.display()));
                                     row.dnd_set_drag_payload(LibraryItem::Midi(path.clone()));
                                     if row.clicked() { selected_row = Some(id); }
                                 }
@@ -406,17 +431,25 @@ impl Studio {
                             for path in &self.sample_roots {
                                 if query.is_empty() || path.display().to_string()
                                     .to_lowercase().contains(&query) {
-                                    ui.label(egui::RichText::new(format!("▱  {}",
-                                        path.file_name().unwrap_or_default().to_string_lossy()))
-                                        .size(11.0).color(STUDIO_TEXT))
-                                        .help("FOLDER", format!("Indexed folder: {}.", path.display()));
+                                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                    eg_row(ui, EgRow {
+                                        glyph: EgGlyph::Folder,
+                                        name: &name,
+                                        tag: "",
+                                        selected: false,
+                                        enabled: true,
+                                        nested: false,
+                                        progress: None,
+                                    })
+                                    .help("FOLDER", format!("indexed folder: {}.", path.display()));
                                 }
                             }
                             ui.add_space(5.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.small_button("+ Folder").help("ADD FOLDER", "Add a folder of samples to the Library.").clicked() { add_folder = true; }
-                                if ui.small_button("Import file…").help("IMPORT FILE",
-                                    "File chooser shortcut: import an audio file onto an audio track. Drag Library samples to place them instead.").clicked() {
+                                if eg_key(ui, "add_folder", Vec2::new(72.0, 24.0), "+ folder", false, EgKeyStyle::Toggle)
+                                    .help("ADD FOLDER", "add a folder of samples to the library.").clicked() { add_folder = true; }
+                                if eg_key(ui, "import_file", Vec2::new(72.0, 24.0), "import…", false, EgKeyStyle::Toggle).help("IMPORT FILE",
+                                    "file chooser shortcut: import an audio file onto an audio track. drag library samples to place them instead.").clicked() {
                                     import = Self::pick_path(false, true);
                                 }
                             });
@@ -460,9 +493,9 @@ impl Studio {
             self.select_library_row(id);
             if auditioning {
                 if let Some(error) = &self.factory.previewer.error {
-                    self.status = format!("Sample selected · preview unavailable: {error}");
+                    self.status = format!("sample selected · preview unavailable: {error}");
                 } else {
-                    self.status = "Loading sample preview · drag it onto an audio track or pad to place it".into();
+                    self.status = "loading sample preview · drag it onto an audio track or pad to place it".into();
                 }
             }
         }
@@ -573,13 +606,25 @@ mod browser_geometry_tests {
     /// reachable. The merged candidate rendered only seven tiles, so no MIDI
     /// effect could be dragged onto a track.
     #[test]
+    fn every_library_category_has_its_own_glyph_and_a_lowercase_name() {
+        let glyphs: Vec<EgGlyph> = BROWSER_SECTIONS.iter().map(|(section, _, _)| browser_section_glyph(*section)).collect();
+        for (index, glyph) in glyphs.iter().enumerate() {
+            assert!(!glyphs[index + 1..].contains(glyph), "duplicate glyph {glyph:?}");
+        }
+        for (_, name, _) in BROWSER_SECTIONS {
+            assert_eq!(name, name.to_lowercase(), "category names are lowercase");
+            assert!(name.chars().count() <= 10, "{name} is longer than one short label");
+        }
+    }
+
+    #[test]
     fn library_exposes_the_midi_fx_category_and_all_seven_devices() {
         assert_eq!(BROWSER_SECTIONS.len(), 8, "eight Library category tiles");
         assert!(
             matches!(BROWSER_SECTIONS[3].0, BrowserSection::MidiFx),
             "MIDI effects sit beside the other device categories"
         );
-        assert_eq!(BROWSER_SECTIONS[3].1, "MIDI");
+        assert_eq!(BROWSER_SECTIONS[3].1, "midi fx");
         assert_eq!(MIDI_FX_DEVICES.len(), 7);
 
         let ctx = eg_test_context();

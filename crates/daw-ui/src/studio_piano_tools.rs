@@ -462,7 +462,7 @@ impl Studio {
                 ),
                 PianoTool::Arpeggiate(rate, gate, pattern) => {
                     *notes = note_tools::arpeggiate(notes, rate.ticks(), gate, pattern, 0).ok_or(
-                        "Arpeggio is too long. Select a shorter phrase or use a coarser rate.",
+                        "arpeggio is too long. select a shorter phrase or use a coarser rate.",
                     )?;
                 }
                 PianoTool::Chop(pieces) => note_tools::chop(notes, None, pieces),
@@ -615,57 +615,57 @@ impl Studio {
     fn piano_tools_menu(&mut self, ui: &mut egui::Ui, active: u64) -> Option<PianoEdit> {
         let grid = self.piano_grid;
         let mut edit = None;
-        ui.menu_button("TOOLS", |ui| {
+        ui.menu_button(eg_legend("TOOLS"), |ui| {
             let button = |ui: &mut egui::Ui, title, help| {
                 let clicked = ui.button(title).help(title, help).clicked();
                 if clicked { ui.close(); }
                 clicked
             };
             for (title, help, tool) in [
-                ("Quantize…", "Set how hard and where notes snap to GRID (Q).", PianoTool::Quantize(self.piano_quantize)),
-                ("Fixed length…", "Set a length in ticks for every target note.", PianoTool::Length(grid.ticks())),
-                ("Strum…", "Spread the notes of each chord in pitch order.", PianoTool::Strum(StrumDirection::Down, 60.0, 1.0)),
-                ("Flam…", "Add quieter grace notes around each target note.", PianoTool::Flam(2, 20.0, 50, FlamDirection::After)),
-                ("Chop…", "Split each target note into a chosen number of pieces.", PianoTool::Chop(4)),
-                ("Invert…", "Mirror pitches around a MIDI note.", PianoTool::Invert(60)),
-                ("Transpose in scale…", "Shift notes by scale degrees in their own clip's key.", PianoTool::Transpose(1)),
-                ("Randomize…", "Vary pitch, velocity and timing using a reproducible seed.", PianoTool::Randomize(RandomizeOptions { velocity_amount: 8, ..Default::default() }, 0.0)),
+                ("quantize…", "set how hard and where notes snap to grid (q).", PianoTool::Quantize(self.piano_quantize)),
+                ("fixed length…", "set a length in ticks for every target note.", PianoTool::Length(grid.ticks())),
+                ("strum…", "spread the notes of each chord in pitch order.", PianoTool::Strum(StrumDirection::Down, 60.0, 1.0)),
+                ("flam…", "add quieter grace notes around each target note.", PianoTool::Flam(2, 20.0, 50, FlamDirection::After)),
+                ("chop…", "split each target note into a chosen number of pieces.", PianoTool::Chop(4)),
+                ("invert…", "mirror pitches around a midi note.", PianoTool::Invert(60)),
+                ("transpose in scale…", "shift notes by scale degrees in their own clip's key.", PianoTool::Transpose(1)),
+                ("randomize…", "vary pitch, velocity and timing using a reproducible seed.", PianoTool::Randomize(RandomizeOptions { velocity_amount: 8, ..Default::default() }, 0.0)),
             ] {
                 if button(ui, title, help) {
                     self.open_piano_tool(active, PianoToolDialog::Transform(tool));
                 }
             }
-            if ui.add_enabled(!self.piano_selection.is_empty(), egui::Button::new("Arpeggiate…"))
-                .help("ARPEGGIATE", "Select notes first, then replace them with a repeating arpeggio.").clicked() {
+            if ui.add_enabled(!self.piano_selection.is_empty(), egui::Button::new("arpeggiate…"))
+                .help("ARPEGGIATE", "select notes first, then replace them with a repeating arpeggio.").clicked() {
                 ui.close();
                 self.open_piano_tool(active, PianoToolDialog::Transform(
                     PianoTool::Arpeggiate(grid, 75, ArpeggioPattern::Up)));
             }
             ui.separator();
             for (title, help, tool) in [
-                ("Legato", "End each note at the next distinct onset.", PianoTool::Legato),
-                ("Length to grid", "Set target note lengths to the current GRID step.", PianoTool::Length(grid.ticks())),
-                ("Length ×2", "Double the target note lengths.", PianoTool::ScaleLength(2, 1)),
-                ("Length ×½", "Halve the target note lengths.", PianoTool::ScaleLength(1, 2)),
-                ("Reverse", "Reverse target notes within their phrase's time span.", PianoTool::Reverse),
-                ("Glue", "Merge touching or overlapping target notes of the same pitch.", PianoTool::Glue),
+                ("legato", "end each note at the next distinct onset.", PianoTool::Legato),
+                ("length to grid", "set target note lengths to the current grid step.", PianoTool::Length(grid.ticks())),
+                ("length ×2", "double the target note lengths.", PianoTool::ScaleLength(2, 1)),
+                ("length ×½", "halve the target note lengths.", PianoTool::ScaleLength(1, 2)),
+                ("reverse", "reverse target notes within their phrase's time span.", PianoTool::Reverse),
+                ("glue", "merge touching or overlapping target notes of the same pitch.", PianoTool::Glue),
             ] {
                 if button(ui, title, help) {
                     edit = Some(PianoEdit::Transform(tool));
                 }
             }
             ui.separator();
-            if button(ui, "Chord stamp…", "Choose a voicing, then click the grid to place a chord.") {
+            if button(ui, "chord stamp…", "choose a voicing, then click the grid to place a chord.") {
                 self.open_piano_tool(active, PianoToolDialog::Stamp(self.piano_stamp.unwrap_or(PianoStamp {
                     kind: ChordKind::Minor7, inversion: 0,
                 })));
             }
-            if ui.add_enabled(self.piano_selected.is_some(), egui::Button::new("Euclidean rhythm…"))
-                .help("EUCLIDEAN RHYTHM", "Select a note first. Replace that note with a rhythm at its pitch and time.").clicked() {
+            if ui.add_enabled(self.piano_selected.is_some(), egui::Button::new("euclidean rhythm…"))
+                .help("EUCLIDEAN RHYTHM", "select a note first. replace that note with a rhythm at its pitch and time.").clicked() {
                 ui.close();
                 self.open_piano_tool(active, PianoToolDialog::Euclidean { pulses: 5, steps: 16, rotation: 0, rate: grid });
             }
-        }).response.help("NOTE TOOLS", "Transform selected notes, or edit all notes in the active clip. Chord stamp and Euclidean rhythm write notes.");
+        }).response.help("NOTE TOOLS", "transform selected notes, or edit all notes in the active clip. chord stamp and euclidean rhythm write notes.");
         edit
     }
 
@@ -698,22 +698,22 @@ impl Studio {
                         .show_ui(ui, |ui| {
                             for kind in ChordKind::ALL {
                                 ui.selectable_value(&mut stamp.kind, kind, kind.label())
-                                    .help("CHORD TYPE", "Use this chord's interval pattern.");
+                                    .help("CHORD TYPE", "use this chord's interval pattern.");
                             }
                         })
                         .response
-                        .help("CHORD TYPE", "Choose the intervals of the chord to place.");
+                        .help("CHORD TYPE", "choose the intervals of the chord to place.");
                     stamp.inversion = stamp.inversion.min(stamp.kind.intervals().len() - 1);
                     ui.add(
                         egui::DragValue::new(&mut stamp.inversion)
                             .range(0..=stamp.kind.intervals().len() - 1)
-                            .prefix("Inversion "),
+                            .prefix("inversion "),
                     )
                     .help(
                         "INVERSION",
-                        "Raise this many chord tones an octave. Zero uses the root in the bass.",
+                        "raise this many chord tones an octave. zero uses the root in the bass.",
                     );
-                    ui.weak("Click in the grid to place each chord. Esc exits stamp mode.");
+                    ui.weak("click in the grid to place each chord. esc exits stamp mode.");
                 }
                 PianoToolDialog::Euclidean {
                     pulses,
@@ -722,25 +722,25 @@ impl Studio {
                     rate,
                 } => {
                     piano_tool_heading(ui, "EUCLIDEAN RHYTHM");
-                    ui.add(egui::DragValue::new(steps).range(1..=128).prefix("Steps "))
+                    ui.add(egui::DragValue::new(steps).range(1..=128).prefix("steps "))
                         .help(
                             "STEPS",
-                            "Number of equally spaced positions in the pattern.",
+                            "number of equally spaced positions in the pattern.",
                         );
                     *pulses = (*pulses).min(*steps);
                     ui.add(
                         egui::DragValue::new(pulses)
                             .range(0..=*steps)
-                            .prefix("Pulses "),
+                            .prefix("pulses "),
                     )
-                    .help("PULSES", "Number of hits spread across the steps.");
+                    .help("PULSES", "number of hits spread across the steps.");
                     *rotation %= *steps;
                     ui.add(
                         egui::DragValue::new(rotation)
                             .range(0..=*steps - 1)
-                            .prefix("Rotation "),
+                            .prefix("rotation "),
                     )
-                    .help("ROTATION", "Rotate the pattern forward by this many steps.");
+                    .help("ROTATION", "rotate the pattern forward by this many steps.");
                     piano_tool_rate(ui, rate);
                     let rhythm: String = note_tools::euclidean_rhythm(*pulses, *steps, *rotation)
                         .into_iter()
@@ -759,17 +759,17 @@ impl Studio {
             ui.separator();
             ui.horizontal(|ui| {
                 let label = if matches!(dialog, PianoToolDialog::Stamp(_)) {
-                    "Enable stamp"
+                    "enable stamp"
                 } else {
-                    "Apply"
+                    "apply"
                 };
                 let apply = ui
                     .button(label)
-                    .help("APPLY", "Use these settings. A note edit is one undo step.")
+                    .help("APPLY", "use these settings. a note edit is one undo step.")
                     .clicked();
                 let cancel = ui
-                    .button("Cancel")
-                    .help("CANCEL", "Close the tool without editing notes.")
+                    .button("cancel")
+                    .help("CANCEL", "close the tool without editing notes.")
                     .clicked();
                 (apply, cancel)
             })
@@ -824,7 +824,7 @@ impl Studio {
                 if let PianoTool::Quantize(prefs) = tool {
                     self.piano_quantize = prefs;
                     if let Err(error) = prefs.save(&self.settings) {
-                        self.error = Some(format!("Could not remember quantize settings: {error}"));
+                        self.error = Some(format!("could not remember quantize settings: {error}"));
                     }
                 }
                 PianoEdit::Transform(tool)
@@ -844,58 +844,58 @@ fn piano_tool_heading(ui: &mut egui::Ui, heading: &str) {
 
 fn piano_tool_rate(ui: &mut egui::Ui, rate: &mut PianoGrid) {
     egui::ComboBox::from_id_salt("piano_tool_rate")
-        .selected_text(format!("Rate {}", rate.label()))
+        .selected_text(format!("rate {}", rate.label()))
         .show_ui(ui, |ui| {
             for grid in PIANO_GRIDS {
                 ui.selectable_value(rate, grid, grid.label())
-                    .help("RATE", "Use this duration for one step.");
+                    .help("RATE", "use this duration for one step.");
             }
         })
         .response
-        .help("RATE", "Time between adjacent steps.");
+        .help("RATE", "time between adjacent steps.");
 }
 
 fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid) {
     match tool {
         PianoTool::Quantize(prefs) => {
             piano_tool_heading(ui, "QUANTIZE");
-            ui.label(format!("Grid {}", grid.label()))
-                .help("GRID", "Uses the Piano Roll GRID.");
+            ui.label(format!("grid {}", grid.label()))
+                .help("GRID", "uses the piano roll grid.");
             ui.add(
                 egui::Slider::new(&mut prefs.strength, 0..=100)
-                    .text("Strength")
+                    .text("strength")
                     .suffix("%"),
             )
             .help(
                 "STRENGTH",
-                "Move this percentage of the way to the nearest grid line.",
+                "move this percentage of the way to the nearest grid line.",
             );
-            ui.add(egui::Slider::new(&mut prefs.swing, 0..=75).text("Swing").suffix("%"))
-                .help("SWING", "50% is straight. Lower values pull odd steps earlier; higher values push them later.");
+            ui.add(egui::Slider::new(&mut prefs.swing, 0..=75).text("swing").suffix("%"))
+                .help("SWING", "50% is straight. lower values pull odd steps earlier; higher values push them later.");
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut prefs.part, QuantizePart::Starts, "Starts")
+                ui.selectable_value(&mut prefs.part, QuantizePart::Starts, "starts")
                     .help(
                         "STARTS",
-                        "Quantize note starts and keep their original lengths.",
+                        "quantize note starts and keep their original lengths.",
                     );
-                ui.selectable_value(&mut prefs.part, QuantizePart::Ends, "Ends")
+                ui.selectable_value(&mut prefs.part, QuantizePart::Ends, "ends")
                     .help(
                         "ENDS",
-                        "Quantize note ends while leaving the starts in place.",
+                        "quantize note ends while leaving the starts in place.",
                     );
-                ui.selectable_value(&mut prefs.part, QuantizePart::Both, "Both")
-                    .help("BOTH", "Quantize both ends of each note.");
+                ui.selectable_value(&mut prefs.part, QuantizePart::Both, "both")
+                    .help("BOTH", "quantize both ends of each note.");
             });
             ui.add(
                 egui::DragValue::new(&mut prefs.humanize_ms)
                     .range(0.0..=200.0)
                     .speed(0.25)
-                    .prefix("Humanize after ±")
+                    .prefix("humanize after ±")
                     .suffix(" ms"),
             )
             .help(
                 "HUMANIZE AFTER",
-                "Add up to this much timing variation after quantizing.",
+                "add up to this much timing variation after quantizing.",
             );
         }
         PianoTool::Length(ticks) => {
@@ -907,30 +907,30 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
             )
             .help(
                 "LENGTH",
-                "Length to set on each target note. One quarter note is 960 ticks.",
+                "length to set on each target note. one quarter note is 960 ticks.",
             );
         }
         PianoTool::Strum(direction, ms, curve) => {
             piano_tool_heading(ui, "STRUM");
             ui.horizontal(|ui| {
-                ui.selectable_value(direction, StrumDirection::Up, "Up")
-                    .help("UP", "Play low notes first.");
-                ui.selectable_value(direction, StrumDirection::Down, "Down")
-                    .help("DOWN", "Play high notes first.");
+                ui.selectable_value(direction, StrumDirection::Up, "up")
+                    .help("UP", "play low notes first.");
+                ui.selectable_value(direction, StrumDirection::Down, "down")
+                    .help("DOWN", "play high notes first.");
             });
             ui.add(
                 egui::Slider::new(ms, 0.0..=200.0)
-                    .text("Spread")
+                    .text("spread")
                     .suffix(" ms"),
             )
             .help(
                 "SPREAD",
-                "Time from the first to the last strike in each chord.",
+                "time from the first to the last strike in each chord.",
             );
             ui.add(
                 egui::Slider::new(curve, 0.1..=10.0)
                     .logarithmic(true)
-                    .text("Curve"),
+                    .text("curve"),
             )
             .help("CURVE", "1 is even; above 1 bunches the early strikes.");
         }
@@ -939,56 +939,56 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
             ui.add(
                 egui::DragValue::new(count)
                     .range(1..=16)
-                    .prefix("Grace notes "),
+                    .prefix("grace notes "),
             )
-            .help("COUNT", "Number of extra strikes per note.");
+            .help("COUNT", "number of extra strikes per note.");
             ui.add(
                 egui::DragValue::new(ms)
                     .range(1.0..=200.0)
-                    .prefix("Spacing ")
+                    .prefix("spacing ")
                     .suffix(" ms"),
             )
-            .help("SPACING", "Time between strikes.");
+            .help("SPACING", "time between strikes.");
             ui.add(
                 egui::DragValue::new(decay)
                     .range(0..=100)
-                    .prefix("Velocity decay ")
+                    .prefix("velocity decay ")
                     .suffix("%"),
             )
-            .help("DECAY", "Reduce each additional strike by this percentage.");
+            .help("DECAY", "reduce each additional strike by this percentage.");
             ui.horizontal(|ui| {
-                ui.selectable_value(direction, FlamDirection::Before, "Before")
+                ui.selectable_value(direction, FlamDirection::Before, "before")
                     .help(
                         "BEFORE",
-                        "Put grace notes before the original, within the clip.",
+                        "put grace notes before the original, within the clip.",
                     );
-                ui.selectable_value(direction, FlamDirection::After, "After")
-                    .help("AFTER", "Put grace notes after the original.");
+                ui.selectable_value(direction, FlamDirection::After, "after")
+                    .help("AFTER", "put grace notes after the original.");
             });
         }
         PianoTool::Arpeggiate(rate, gate, pattern) => {
             piano_tool_heading(ui, "ARPEGGIATE");
             ui.horizontal(|ui| {
                 for (value, label) in [
-                    (ArpeggioPattern::Up, "Up"),
-                    (ArpeggioPattern::Down, "Down"),
-                    (ArpeggioPattern::UpDown, "Up/down"),
-                    (ArpeggioPattern::Random, "Random"),
+                    (ArpeggioPattern::Up, "up"),
+                    (ArpeggioPattern::Down, "down"),
+                    (ArpeggioPattern::UpDown, "up/down"),
+                    (ArpeggioPattern::Random, "random"),
                 ] {
                     ui.selectable_value(pattern, value, label)
-                        .help("PATTERN", "Order in which the pitches are played.");
+                        .help("PATTERN", "order in which the pitches are played.");
                 }
             });
             piano_tool_rate(ui, rate);
-            ui.add(egui::Slider::new(gate, 1..=100).text("Gate").suffix("%"))
-                .help("GATE", "Length of each note as a percentage of one step.");
+            ui.add(egui::Slider::new(gate, 1..=100).text("gate").suffix("%"))
+                .help("GATE", "length of each note as a percentage of one step.");
         }
         PianoTool::Chop(pieces) => {
             piano_tool_heading(ui, "CHOP");
-            ui.add(egui::DragValue::new(pieces).range(2..=64).prefix("Pieces "))
+            ui.add(egui::DragValue::new(pieces).range(2..=64).prefix("pieces "))
                 .help(
                     "PIECES",
-                    "Split each note without changing its total length.",
+                    "split each note without changing its total length.",
                 );
         }
         PianoTool::Invert(centre) => {
@@ -996,11 +996,11 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
             ui.add(
                 egui::DragValue::new(centre)
                     .range(0..=127)
-                    .prefix("Centre MIDI note "),
+                    .prefix("centre midi note "),
             )
             .help(
                 "CENTRE",
-                "Mirror pitches above and below this note. MIDI 60 is C4.",
+                "mirror pitches above and below this note. midi 60 is C4.",
             );
         }
         PianoTool::Transpose(degrees) => {
@@ -1012,27 +1012,27 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
             )
             .help(
                 "DEGREES",
-                "Move by this many scale steps. Negative values go down.",
+                "move by this many scale steps. negative values go down.",
             );
         }
         PianoTool::Randomize(options, ms) => {
             piano_tool_heading(ui, "RANDOMIZE");
             let mut pitch = options.pitch_range.is_some();
-            ui.checkbox(&mut pitch, "Randomize pitch in scale").help(
+            ui.checkbox(&mut pitch, "randomize pitch in scale").help(
                 "PITCH",
-                "Pick only pitches in the clip's key and the chosen range.",
+                "pick only pitches in the clip's key and the chosen range.",
             );
             if pitch {
                 let (mut low, mut high) = options.pitch_range.unwrap_or((48, 72));
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut low).range(0..=127).prefix("Low "))
-                        .help("LOW PITCH", "Lower MIDI note in the pitch range.");
+                    ui.add(egui::DragValue::new(&mut low).range(0..=127).prefix("low "))
+                        .help("LOW PITCH", "lower midi note in the pitch range.");
                     ui.add(
                         egui::DragValue::new(&mut high)
                             .range(0..=127)
-                            .prefix("High "),
+                            .prefix("high "),
                     )
-                    .help("HIGH PITCH", "Upper MIDI note in the pitch range.");
+                    .help("HIGH PITCH", "upper midi note in the pitch range.");
                 });
                 options.pitch_range = Some((low, high));
             } else {
@@ -1041,30 +1041,30 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
             ui.add(
                 egui::DragValue::new(&mut options.velocity_amount)
                     .range(0..=126)
-                    .prefix("Velocity ±"),
+                    .prefix("velocity ±"),
             )
             .help(
                 "VELOCITY",
-                "Maximum change in MIDI velocity. Zero leaves it alone.",
+                "maximum change in midi velocity. zero leaves it alone.",
             );
             ui.add(
                 egui::DragValue::new(ms)
                     .range(0.0..=200.0)
-                    .prefix("Timing ±")
+                    .prefix("timing ±")
                     .suffix(" ms"),
             )
             .help(
                 "TIMING",
-                "Maximum change in note start time. Zero leaves it alone.",
+                "maximum change in note start time. zero leaves it alone.",
             );
             ui.add(
                 egui::DragValue::new(&mut options.seed)
                     .range(0..=u64::from(u32::MAX))
-                    .prefix("Seed "),
+                    .prefix("seed "),
             )
             .help(
                 "SEED",
-                "Reuse this seed and settings on the same notes to get the same variation.",
+                "reuse this seed and settings on the same notes to get the same variation.",
             );
         }
         PianoTool::Legato | PianoTool::ScaleLength(..) | PianoTool::Reverse | PianoTool::Glue => {}

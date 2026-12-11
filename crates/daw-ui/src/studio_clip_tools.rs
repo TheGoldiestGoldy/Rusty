@@ -153,9 +153,9 @@ impl SliceChoice {
             Self::Equal4 => "4 equal slices",
             Self::Equal8 => "8 equal slices",
             Self::Equal16 => "16 equal slices",
-            Self::GridEighth => "By grid: 1/8 notes",
-            Self::GridSixteenth => "By grid: 1/16 notes",
-            Self::Transients => "By transients",
+            Self::GridEighth => "by grid: 1/8 notes",
+            Self::GridSixteenth => "by grid: 1/16 notes",
+            Self::Transients => "by transients",
         }
     }
 }
@@ -261,7 +261,7 @@ impl Studio {
             }
         }
         self.dirty = true;
-        self.status = if reverse { "Reversed clip" } else { "Clip plays forward again" }.into();
+        self.status = if reverse { "reversed clip" } else { "clip plays forward again" }.into();
         self.restart_for_edit();
         true
     }
@@ -311,7 +311,7 @@ impl Studio {
                 changed |= self.set_audio_pitch(track, clip, st + steps, cents);
             }
         }
-        if changed { self.status = "Repitched clip (speed and length change together)".into(); }
+        if changed { self.status = "repitched clip (speed and length change together)".into(); }
         changed
     }
 
@@ -321,12 +321,12 @@ impl Studio {
             SliceTarget::Clip { track, clip } => {
                 let found = self.project.tracks.iter().find(|t| t.id == *track)
                     .and_then(|t| t.all_clips().find(|c| c.id == *clip))
-                    .ok_or("That clip no longer exists")?;
+                    .ok_or("that clip no longer exists")?;
                 let ClipKind::Audio(audio) = &found.kind else {
-                    return Err("Only audio clips can be sliced".into());
+                    return Err("only audio clips can be sliced".into());
                 };
                 if audio.reversed {
-                    return Err("Turn Reverse off before slicing this clip".into());
+                    return Err("turn reverse off before slicing this clip".into());
                 }
                 let (audio, start, duration) = (audio.clone(), found.start.ticks(), found.duration.ticks());
                 self.decode_cached(&audio.source)?;
@@ -337,7 +337,7 @@ impl Studio {
                 let from = audio.source_offset_frames.min(source_len);
                 let to = (from + (length_frames as f64 * rate).round() as u64).min(source_len);
                 Ok(SliceSource {
-                    name: audio.source.file_stem().map_or_else(|| "Slices".into(),
+                    name: audio.source.file_stem().map_or_else(|| "slices".into(),
                         |s| s.to_string_lossy().into_owned()),
                     path: audio.source.clone(),
                     region: (from, to),
@@ -355,7 +355,7 @@ impl Studio {
                 let start_frame = self.tick_to_frame(start);
                 let end = self.tick_at_frame(start_frame + len);
                 Ok(SliceSource {
-                    name: path.file_stem().map_or_else(|| "Slices".into(),
+                    name: path.file_stem().map_or_else(|| "slices".into(),
                         |s| s.to_string_lossy().into_owned()),
                     path: path.clone(),
                     region: (0, len),
@@ -374,16 +374,16 @@ impl Studio {
         if self.visible_clip_count() >= self.visible_clip_limit()
             || self.project.tracks.len() >= MAX_TRACKS
         {
-            return Err(format!("Limit: at most {} clips and {MAX_TRACKS} tracks",
+            return Err(format!("limit: at most {} clips and {MAX_TRACKS} tracks",
                 self.visible_clip_limit()));
         }
         let source = self.resolve_slice_source(&dialog.target)?;
         let (from, to) = source.region;
         if to <= from {
-            return Err("There is no audio in this clip to slice".into());
+            return Err("there is no audio in this clip to slice".into());
         }
         let samples = self.media.get(&source.path)
-            .ok_or("The audio is not decoded yet")?.resident_frames()?;
+            .ok_or("the audio is not decoded yet")?.resident_frames()?;
         let step_frames = |beats: f64| {
             let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO).map_or(120.0, |t| t.bpm());
             60.0 / bpm * f64::from(self.sample_rate) * beats * source.rate
@@ -400,7 +400,7 @@ impl Studio {
         let span = &samples[from as usize..to as usize];
         let starts = daw_engine::slicing::slice_starts(span, self.sample_rate, mode);
         if starts.is_empty() {
-            return Err("There is no audio in this clip to slice".into());
+            return Err("there is no audio in this clip to slice".into());
         }
         // MIDI time is whole ticks (about 25 frames at 120 BPM), so a cut that
         // falls between ticks would replay late or early. Move each cut to the
@@ -455,7 +455,7 @@ impl Studio {
         let session = self.view == View::Session;
         if session {
             let scene = self.project.session.as_ref().and_then(|s| s.scenes.first().copied())
-                .ok_or("Add a scene before slicing in Session")?;
+                .ok_or("add a scene before slicing in session")?;
             let mut clip = clip;
             clip.start = MusicalTime::ZERO;
             track.session_slots.insert(scene, clip);
@@ -469,7 +469,7 @@ impl Studio {
         self.piano_selected = None;
         self.dirty = true;
         self.soundfont_rebuild_pending = true;
-        self.status = format!("Sliced into {} pads on a new DRUM RACK track. Ctrl+Z undoes it.",
+        self.status = format!("sliced into {} pads on a new DRUM RACK track. ctrl+z undoes it.",
             starts.len());
         self.restart_for_edit();
         Ok(())
@@ -480,39 +480,39 @@ impl Studio {
         let Some(mut dialog) = self.slice_dialog.clone() else { return };
         let mut run = false;
         let mut close = false;
-        egui::Window::new("Slice to Drum Rack")
+        egui::Window::new("slice to drum rack")
             .id(egui::Id::new("slice_to_drum_rack"))
             .collapsible(false).resizable(false)
             .show(ctx, |ui| {
-                ui.weak("Cuts the audio into pads on a new DRUM RACK track, with a MIDI clip that plays it back in order. The audio file is not copied or changed.");
+                ui.weak("cuts the audio into pads on a new DRUM RACK track, with a midi clip that plays it back in order. the audio file is not copied or changed.");
                 ui.add_space(4.0);
                 for choice in SliceChoice::ALL {
                     ui.radio_value(&mut dialog.choice, choice, choice.label())
                         .help("SLICE MODE", match choice {
                             SliceChoice::Equal4 | SliceChoice::Equal8 | SliceChoice::Equal16 =>
-                                "Cut into this many slices of the same length.",
+                                "cut into this many slices of the same length.",
                             SliceChoice::GridEighth | SliceChoice::GridSixteenth =>
-                                "Cut at every grid step at the project tempo, up to 16 slices.",
+                                "cut at every grid step at the project tempo, up to 16 slices.",
                             SliceChoice::Transients =>
-                                "Cut where the sound hits: up to 16 slices, at least 50 ms apart.",
+                                "cut where the sound hits: up to 16 slices, at least 50 ms apart.",
                         });
                 }
                 if dialog.choice == SliceChoice::Transients {
                     ui.horizontal(|ui| {
-                        ui.label("Sensitivity");
+                        ui.label("sensitivity");
                         ui.add(egui::Slider::new(&mut dialog.sensitivity, 0.0..=1.0)
                             .fixed_decimals(2))
                             .help("SENSITIVITY",
-                                "Low finds only the loudest hits. High also cuts at quiet bumps.");
+                                "low finds only the loudest hits. high also cuts at quiet bumps.");
                     });
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Slice").help("SLICE",
-                        "Make the DRUM RACK track. Ctrl+Z undoes it in one step.").clicked() {
+                    if ui.button("slice").help("SLICE",
+                        "make the DRUM RACK track. ctrl+z undoes it in one step.").clicked() {
                         run = true;
                     }
-                    if ui.button("Cancel").clicked() { close = true; }
+                    if ui.button("cancel").clicked() { close = true; }
                 });
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
             });
@@ -874,7 +874,7 @@ mod clip_tool_tests {
         // A reversed clip is refused with a plain message.
         studio.toggle_reverse(&[(track, clip)]);
         let error = studio.slice_to_drum_rack(&SliceDialog::new(SliceTarget::Clip { track, clip }));
-        assert!(error.unwrap_err().contains("Reverse"));
+        assert!(error.unwrap_err().contains("reverse"));
         let _ = fs::remove_dir_all(&dir);
     }
 

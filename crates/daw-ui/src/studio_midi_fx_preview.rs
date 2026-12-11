@@ -55,26 +55,26 @@ fn midi_fx_preview(
     eg_panel_frame().fill(EG_CARBON).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new("Preview")
+                egui::RichText::new("preview")
                     .font(eg_display(13.0))
                     .color(EG_BONE),
             );
             if effect.kind == MidiEffectKind::Arp && effect.enabled {
                 let running = editor.preview_started.is_some();
                 if ui
-                    .button(if running { "Stop" } else { "Run LEDs" })
+                    .button(if running { "stop" } else { "run leds" })
                     .clicked()
                 {
                     editor.preview_started = if running { None } else { Some(Instant::now()) };
                     editor.preview_step = 0;
                 }
-                if !running && ui.button("Step").clicked() {
+                if !running && ui.button("step").clicked() {
                     editor.preview_step = (editor.preview_step + 1) % 12;
                 }
             }
         });
         if !effect.enabled {
-            ui.label("Bypassed · MIDI passes through");
+            ui.label("bypassed · midi passes through");
             return;
         }
 
@@ -91,7 +91,7 @@ fn midi_fx_preview(
             MidiEffectKind::Arp => {
                 editor.preview_visible = true;
                 draw_midi_arp_preview(ui, &painter, plot, editor, effect, &values, clock);
-                "Held notes: C3 · E3 · G3".to_owned()
+                "held notes: C3 · E3 · G3".to_owned()
             }
             MidiEffectKind::Chord => {
                 use daw_engine::live_plugin::LiveMidiMessage::NoteOn;
@@ -161,7 +161,7 @@ fn midi_fx_preview(
                     }
                 }
                 let mode = if values[3] >= 0.5 {
-                    "Project scale".to_owned()
+                    "project scale".to_owned()
                 } else {
                     midi_fx_display(effect.kind, 1, values[1])
                 };
@@ -189,7 +189,7 @@ fn midi_fx_preview(
                 format!(
                     "{} · {} · {:.0} ms",
                     if sync { "Sync" } else { "Free" },
-                    if on_release { "Note-off" } else { "Note-on" },
+                    if on_release { "note-off" } else { "note-on" },
                     duration
                 )
             }
@@ -219,12 +219,12 @@ fn midi_fx_preview(
                         }
                     }
                 } else {
-                    midi_fx_plot_text(&painter, plot.center(), "All notes suppressed");
+                    midi_fx_plot_text(&painter, plot.center(), "all notes suppressed");
                 }
                 format!(
                     "{:.0}% pass · {}{}",
                     chance * 100.0,
-                    if alternate { "Alternate" } else { "Random" },
+                    if alternate { "alternate" } else { "random" },
                     if values[4] >= 0.5 {
                         " · before scale fold"
                     } else {
@@ -263,7 +263,7 @@ fn midi_fx_preview(
                     .collect();
                 eg_glow_path(&painter, points, 1.4, EG_EMBER);
                 format!(
-                    "Out {:.0}–{:.0} · Random {:.0}%",
+                    "out {:.0}–{:.0} · random {:.0}%",
                     values[2].max(1.0),
                     values[3].max(values[2]).max(1.0),
                     values[4] * 100.0
@@ -309,7 +309,7 @@ fn midi_fx_preview(
                 .color(EG_BONE),
         );
         if effect.kind == MidiEffectKind::Velocity && values[4] > 0.0 {
-            ui.label("Curve shown without random variation.");
+            ui.label("curve shown without random variation.");
         }
     });
 }

@@ -39,54 +39,54 @@ fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Option<TrackA
         return;
     }
     if !track.take_lanes.is_empty() {
-        if ui.button(if track.take_lanes_collapsed { "Show take lanes" } else { "Hide take lanes" })
-            .help("TAKE LANES", "Show or hide the loop-recorded takes under this track.")
+        if ui.button(if track.take_lanes_collapsed { "show take lanes" } else { "hide take lanes" })
+            .help("TAKE LANES", "show or hide the loop-recorded takes under this track.")
             .clicked()
         {
             *action = Some(TrackAction::ToggleTakeLanes(track.id));
             ui.close();
         }
         if track.clips.iter().any(|clip| clip.take_id.is_some())
-            && ui.button("Flatten comp")
-                .help("FLATTEN COMP", "Render the comp into one new audio clip. The takes and their files stay; Undo restores the comp.")
+            && ui.button("flatten comp")
+                .help("FLATTEN COMP", "render the comp into one new audio clip. the takes and their files stay; undo restores the comp.")
                 .clicked()
         {
             *action = Some(TrackAction::FlattenComp(track.id));
             ui.close();
         }
     }
-    ui.menu_button("Render track", |ui| {
-        if ui.button("Bounce to new audio track")
-            .help("BOUNCE", "Render the device chain before the fader and mute the original track.")
+    ui.menu_button("render track", |ui| {
+        if ui.button("bounce to new audio track")
+            .help("BOUNCE", "render the device chain before the fader and mute the original track.")
             .clicked()
         {
             *action = Some(TrackAction::Print(track.id, TrackPrint::Bounce));
             ui.close();
         }
-        if ui.button("Bounce selection to new track")
-            .help("BOUNCE SELECTION", "Render the selected clips’ time range, or use the Arrangement loop bracket.")
+        if ui.button("bounce selection to new track")
+            .help("BOUNCE SELECTION", "render the selected clips’ time range, or use the arrangement loop bracket.")
             .clicked()
         {
             *action = Some(TrackAction::Print(track.id, TrackPrint::BounceSelection));
             ui.close();
         }
         if track.frozen.is_some() {
-            if ui.button("Unfreeze")
-                .help("UNFREEZE", "Restore the Arrangement track's devices and original clips.")
+            if ui.button("unfreeze")
+                .help("UNFREEZE", "restore the arrangement track's devices and original clips.")
                 .clicked()
             {
                 *action = Some(TrackAction::Unfreeze(track.id));
                 ui.close();
             }
-            if ui.button("Flatten to audio")
-                .help("FLATTEN", "Replace the Arrangement clips and devices with the frozen audio. Undo restores them.")
+            if ui.button("flatten to audio")
+                .help("FLATTEN", "replace the arrangement clips and devices with the frozen audio. undo restores them.")
                 .clicked()
             {
                 *action = Some(TrackAction::Flatten(track.id));
                 ui.close();
             }
-        } else if track.kind != TrackKind::Group && ui.button("Freeze")
-            .help("FREEZE", "Use a rendered file for Arrangement playback while keeping the original clips and devices for Unfreeze.")
+        } else if track.kind != TrackKind::Group && ui.button("freeze")
+            .help("FREEZE", "use a rendered file for arrangement playback while keeping the original clips and devices for unfreeze.")
             .clicked()
         {
             *action = Some(TrackAction::Print(track.id, TrackPrint::Freeze));
@@ -107,7 +107,7 @@ fn make_track_print_project(project: &Project, id: u64) -> Result<Project, Strin
         .tracks
         .iter()
         .find(|track| track.id == id)
-        .ok_or("The source track was removed")?;
+        .ok_or("the source track was removed")?;
     let descendants = group_print_descendants(project, id);
     let mut render = project.clone();
     render
@@ -157,7 +157,7 @@ fn open_track_print_wav(
 ) -> Result<(PathBuf, fs::File), String> {
     let safe_name = export_media_name(name, 224);
     fs::create_dir_all(directory)
-        .map_err(|error| format!("Create project media folder: {error}"))?;
+        .map_err(|error| format!("create project media folder: {error}"))?;
     let stem = match purpose {
         TrackPrint::Freeze => format!(".{safe_name} freeze"),
         TrackPrint::Consolidate => format!("{safe_name} consolidated"),
@@ -172,10 +172,10 @@ fn open_track_print_wav(
         {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(format!("Create render file: {error}")),
+            Err(error) => return Err(format!("create render file: {error}")),
         }
     }
-    Err("No available render file name".into())
+    Err("no available render file name".into())
 }
 
 impl Studio {
@@ -207,22 +207,22 @@ impl Studio {
             || self.recorder.is_some()
             || self.midi_take.is_some()
         {
-            return Err("Finish recording or the current render first".into());
+            return Err("finish recording or the current render first".into());
         }
         let project_path = self
             .project_path
             .clone()
-            .ok_or("Save the project before rendering a track")?;
+            .ok_or("save the project before rendering a track")?;
         let source = self
             .project
             .tracks
             .iter()
             .find(|track| track.id == id)
-            .ok_or("The source track was removed")?;
+            .ok_or("the source track was removed")?;
         if purpose == TrackPrint::Freeze {
             if source.frozen.is_some() || !matches!(source.kind, TrackKind::Audio | TrackKind::Midi)
             {
-                return Err("Select an unfrozen audio or MIDI track".into());
+                return Err("select an unfrozen audio or midi track".into());
             }
             // In the current Audio plug-in graph the fader precedes external
             // inserts. A non-unity fader there cannot be moved after them.
@@ -238,19 +238,19 @@ impl Studio {
                             )
                     }))
             {
-                return Err("Freeze this audio plug-in chain at unity gain and centre pan with fader automation disabled".into());
+                return Err("freeze this audio plug-in chain at unity gain and centre pan with fader automation disabled".into());
             }
         } else if purpose != TrackPrint::Consolidate
             && (self.project.tracks.len() >= MAX_TRACKS || self.clip_count() >= MAX_CLIPS)
         {
-            return Err("Free an Arrangement track and clip slot before bouncing".into());
+            return Err("free an arrangement track and clip slot before bouncing".into());
         }
         let selection: Vec<u64> = if purpose == TrackPrint::Consolidate {
             if source.frozen.is_some() {
-                return Err("Unfreeze the track before consolidating".into());
+                return Err("unfreeze the track before consolidating".into());
             }
             if source.kind != TrackKind::Audio {
-                return Err("Consolidate renders audio clips into one audio clip".into());
+                return Err("consolidate renders audio clips into one audio clip".into());
             }
             let ids: Vec<u64> = self
                 .selected_arrangement_clips()
@@ -258,7 +258,7 @@ impl Studio {
                 .map(|(_, clip)| clip.id)
                 .collect();
             if ids.is_empty() {
-                return Err("Select the audio clips to consolidate".into());
+                return Err("select the audio clips to consolidate".into());
             }
             ids
         } else {
@@ -314,7 +314,7 @@ impl Studio {
             let tick = self.tick_at_frame(frozen_end);
             last = last.max(tick + i64::from(self.tick_to_frame(tick) < frozen_end));
         } else if bounds.is_none() {
-            return Err("This track has no Arrangement clips".into());
+            return Err("this track has no arrangement clips".into());
         }
         if (purpose == TrackPrint::Bounce || purpose == TrackPrint::Consolidate) && first > 0 {
             let nominal_start = self.tick_to_frame(first);
@@ -343,7 +343,7 @@ impl Studio {
                         .filter(|bracket| bracket.is_valid())?;
                     Some((bracket.start.ticks(), bracket.end.ticks()))
                 })
-                .ok_or("Select Arrangement clips or set a loop bracket to bounce a range")?,
+                .ok_or("select arrangement clips or set a loop bracket to bounce a range")?,
         };
         // Clone the project settings, then compile only the requested track
         // or group. Restore the editor's project before propagating errors.
@@ -372,7 +372,7 @@ impl Studio {
         let frames = nominal.saturating_add(tail);
         if frames == 0 || frames > MAX_WAV_FRAMES {
             discard_plugin_export(compiled);
-            return Err("The selected render length is outside the WAV limit".into());
+            return Err("the selected render length is outside the wav limit".into());
         }
 
         let directory = project_path
@@ -459,7 +459,7 @@ impl Studio {
             end_tick,
             rate,
         });
-        self.status = format!("Rendering {name}…");
+        self.status = format!("rendering {name}…");
         Ok(())
     }
 
@@ -471,13 +471,13 @@ impl Studio {
             Ok(result) => result,
             Err(export_mpsc::TryRecvError::Empty) => return,
             Err(export_mpsc::TryRecvError::Disconnected) => {
-                Err("Track render worker disconnected".into())
+                Err("track render worker disconnected".into())
             }
         };
         let pending = self.track_print_job.take().unwrap();
         if let Err(error) = result.and_then(|span| self.apply_track_print(&pending, span)) {
             let _ = fs::remove_file(&pending.wav);
-            self.status = "Track render failed".into();
+            self.status = "track render failed".into();
             self.error = Some(error);
         }
     }
@@ -494,7 +494,7 @@ impl Studio {
             || self.midi_take.is_some()
         {
             return Err(
-                "The project changed while the track was rendering. Render it again.".into(),
+                "the project changed while the track was rendering. render it again.".into(),
             );
         }
         let index = self
@@ -502,11 +502,11 @@ impl Studio {
             .tracks
             .iter()
             .position(|track| track.id == job.track)
-            .ok_or("The source track was removed")?;
+            .ok_or("the source track was removed")?;
         let frozen_path = (job.purpose == TrackPrint::Freeze)
             .then(|| std::path::absolute(&job.wav))
             .transpose()
-            .map_err(|error| format!("Resolve frozen render path: {error}"))?;
+            .map_err(|error| format!("resolve frozen render path: {error}"))?;
         self.decode_cached(frozen_path.as_deref().unwrap_or(&job.wav))?;
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, false);
@@ -546,10 +546,10 @@ impl Studio {
                 path: frozen_path.expect("prepared for Freeze"),
                 frames: span.frames,
             });
-            self.status = format!("Frozen {}", source.name);
+            self.status = format!("frozen {}", source.name);
         } else if job.purpose == TrackPrint::Consolidate {
             let clip_id = self.next_id;
-            self.next_id = clip_id.checked_add(1).ok_or("No clip IDs remain")?;
+            self.next_id = clip_id.checked_add(1).ok_or("no clip ids remain")?;
             source.clips.retain(|clip| !job.selection.contains(&clip.id));
             let clip = printed_clip(clip_id, job.wav.clone(), start_tick, end_tick);
             source.clips.push(clip);
@@ -557,13 +557,13 @@ impl Studio {
             self.selected_track = Some(job.track);
             self.selected_clip = Some(clip_id);
             self.arrangement_selection = vec![clip_id];
-            self.status = "Consolidated the selected clips into one audio clip".into();
+            self.status = "consolidated the selected clips into one audio clip".into();
         } else {
             let id = self.next_id;
-            let clip_id = id.checked_add(1).ok_or("No track and clip IDs remain")?;
+            let clip_id = id.checked_add(1).ok_or("no track and clip ids remain")?;
             self.next_id = clip_id
                 .checked_add(1)
-                .ok_or("No track and clip IDs remain")?;
+                .ok_or("no track and clip ids remain")?;
             let mut track = Track::new(id, format!("{} bounce", source.name), TrackKind::Audio);
             track.group_id = source.group_id;
             let mut clip = printed_clip(clip_id, job.wav.clone(), start_tick, end_tick);
@@ -598,7 +598,7 @@ impl Studio {
             self.project.tracks.insert(index + 1, track);
             self.selected_track = Some(id);
             self.selected_clip = Some(clip_id);
-            self.status = "Bounce added to Arrangement".into();
+            self.status = "bounce added to arrangement".into();
         }
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, false);
@@ -609,7 +609,7 @@ impl Studio {
 
     fn change_frozen_track(&mut self, id: u64, flatten: bool) -> Result<(), String> {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            return Err("Finish recording before changing a frozen track".into());
+            return Err("finish recording before changing a frozen track".into());
         }
         let Some(frozen) = self
             .project
@@ -628,7 +628,7 @@ impl Studio {
                 .any(|t| t.id == id && !t.session_slots.is_empty())
             {
                 return Err(
-                    "Move this track’s Session clips to another track before flattening".into(),
+                    "move this track’s session clips to another track before flattening".into(),
                 );
             }
             let path = self.frozen_media_path(frozen);
@@ -639,7 +639,7 @@ impl Studio {
                 .saturating_add(i64::from(self.tick_to_frame(tick) < frames))
                 .max(1);
             let clip_id = self.next_id;
-            self.next_id = self.next_id.checked_add(1).ok_or("No clip IDs remain")?;
+            self.next_id = self.next_id.checked_add(1).ok_or("no clip ids remain")?;
             let track = self.project.track_mut(id).unwrap();
             track.kind = TrackKind::Audio;
             track.clips = vec![printed_clip(clip_id, path, 0, end_tick)];
@@ -807,7 +807,7 @@ mod track_print_tests {
     fn consolidate_rejects_a_frozen_track_before_any_mutation() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
-        studio.project_path = Some(std::env::temp_dir().join("Song.rusty"));
+        studio.project_path = Some(std::env::temp_dir().join("song.rusty"));
         studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
             path: "frozen.wav".into(),
             frames: 1,
@@ -816,7 +816,7 @@ mod track_print_tests {
         studio.selected_clip = Some(2);
         let before = studio.project.clone();
         let error = studio.print_track(1, TrackPrint::Consolidate).unwrap_err();
-        assert!(error.contains("Unfreeze"), "{error}");
+        assert!(error.contains("unfreeze"), "{error}");
         assert_eq!(studio.project, before);
     }
 

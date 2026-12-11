@@ -165,7 +165,7 @@ fn take_lanes_ui(
             }
         }
         let head_response = ui.interact(head, egui::Id::new(("take_lane_head", track.id, lane.id)), Sense::click())
-            .help("TAKE", "Click puts this whole take in the comp. Drag across a take to comp only that range.");
+            .help("TAKE", "click puts this whole take in the comp. drag across a take to comp only that range.");
         if head_response.clicked() {
             action = Some((lane.id, start, end));
         }
@@ -222,9 +222,9 @@ impl Studio {
             Err(error) => {
                 let partial = partial_path(&current);
                 problems.push(if partial.exists() {
-                    format!("Recording writer failed: {error}. Unfinalized audio remains at {}.", partial.display())
+                    format!("recording writer failed: {error}. unfinalized audio remains at {}.", partial.display())
                 } else {
-                    format!("Recording writer failed: {error}.")
+                    format!("recording writer failed: {error}.")
                 });
             }
         }
@@ -235,7 +235,7 @@ impl Studio {
             let frames = take.frames();
             let outcome = take
                 .verify_path(&partial)
-                .map_err(|error| format!("Verify the finalized take {}: {error}", partial.display()))
+                .map_err(|error| format!("verify the finalized take {}: {error}", partial.display()))
                 .and_then(|_| finalize_take(&partial, &path))
                 .and_then(|_| self.prepare_recorded_take(&path, take));
             match outcome {
@@ -245,8 +245,8 @@ impl Studio {
         }
         let dropped = recording.dropped.load(Ordering::Relaxed);
         if published.is_empty() {
-            self.error = Some(problems.pop().unwrap_or_else(|| "Recording had no input samples; nothing was added".into()));
-            self.status = "Empty recording discarded".into();
+            self.error = Some(problems.pop().unwrap_or_else(|| "recording had no input samples; nothing was added".into()));
+            self.status = "empty recording discarded".into();
             return;
         }
         if !self.arrangement_tracks_unfrozen([recording.track_id]) {
@@ -257,10 +257,10 @@ impl Studio {
         if held + published.len() > daw_core::session::MAX_TAKE_LANES_PER_TRACK {
             let saved = published.first().map(|(path, _)| path.display().to_string()).unwrap_or_default();
             self.error = Some(format!(
-                "This track already holds {held} take lanes (limit {}). The passes were saved as files, not added. First pass: {saved}",
+                "this track already holds {held} take lanes (limit {}). the passes were saved as files, not added. first pass: {saved}",
                 daw_core::session::MAX_TAKE_LANES_PER_TRACK
             ));
-            self.status = "Loop takes saved as files; not added to the track".into();
+            self.status = "loop takes saved as files; not added to the track".into();
             return;
         }
         let mut lanes = Vec::with_capacity(published.len());
@@ -294,15 +294,15 @@ impl Studio {
         }
         self.selected_track = Some(recording.track_id);
         self.dirty = true;
-        self.status = format!("Recorded {count} loop take{} • {dropped} dropped input frames", if count == 1 { "" } else { "s" });
+        self.status = format!("recorded {count} loop take{} • {dropped} dropped input frames", if count == 1 { "" } else { "s" });
         let tapped = recording.tap.as_deref();
         if dropped > 0 {
-            problems.push(format!("Recording buffer overran: {dropped} frames were lost. Review the takes before using them."));
+            problems.push(format!("recording buffer overran: {dropped} frames were lost. review the takes before using them."));
         }
         if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-            problems.push("Track capture stopped because plug-in delay compensation changed. The contiguous passes were saved.".into());
+            problems.push("track capture stopped because plug-in delay compensation changed. the contiguous passes were saved.".into());
         } else if tapped.is_some_and(TrackCaptureStatus::interrupted) {
-            problems.push("Track capture stopped after a transport discontinuity or busy input queue. The contiguous passes were saved.".into());
+            problems.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous passes were saved.".into());
         }
         self.error = (!problems.is_empty()).then(|| problems.join(" "));
         if self.playing {
@@ -314,10 +314,10 @@ impl Studio {
     /// as ONE undo step.
     fn comp_select(&mut self, track_id: u64, take: u64, start: i64, end: i64) -> Result<(), String> {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            return Err("Finish recording before comping".into());
+            return Err("finish recording before comping".into());
         }
         if !self.arrangement_tracks_unfrozen([track_id]) {
-            return Err("Unfreeze the track before comping".into());
+            return Err("unfreeze the track before comping".into());
         }
         let selection = self.editor_selection();
         self.history.observe(&mut self.project, selection, false);
@@ -333,12 +333,12 @@ impl Studio {
     /// clamped to that take. Nothing changes when an error is returned.
     fn write_comp(&mut self, track_id: u64, take: u64, start: i64, end: i64) -> Result<(), String> {
         let track = self.project.tracks.iter().find(|track| track.id == track_id)
-            .ok_or("The comp track was removed")?;
-        let lane = track.take_lanes.iter().find(|lane| lane.id == take).ok_or("That take was removed")?;
+            .ok_or("the comp track was removed")?;
+        let lane = track.take_lanes.iter().find(|lane| lane.id == take).ok_or("that take was removed")?;
         let start = start.max(lane.take.start.ticks());
         let end = end.min(lane.take.start.ticks() + lane.take.duration.ticks());
         if end <= start {
-            return Err("Select a range inside the take".into());
+            return Err("select a range inside the take".into());
         }
         let segments = select_into_comp(&comp_segments(track), take, start, end);
         // Prepare every source first so a missing file changes nothing.
@@ -407,7 +407,7 @@ impl Studio {
         }
         let removed = reused.len();
         if self.clip_count() - removed + clips.len() > MAX_CLIPS {
-            return Err(format!("The comp needs more than the Arrangement clip limit ({MAX_CLIPS})"));
+            return Err(format!("the comp needs more than the arrangement clip limit ({MAX_CLIPS})"));
         }
         for clip in &mut clips {
             clip.id = reused.pop().unwrap_or_else(|| self.take_next_id());
@@ -426,7 +426,7 @@ impl Studio {
             .map(|track| track.clips.iter().filter(|clip| clip.take_id.is_some()).map(|clip| clip.id).collect())
             .unwrap_or_default();
         if ids.is_empty() {
-            return Err("This track has no comp to flatten".into());
+            return Err("this track has no comp to flatten".into());
         }
         self.selected_track = Some(track_id);
         self.selected_clip = ids.last().copied();

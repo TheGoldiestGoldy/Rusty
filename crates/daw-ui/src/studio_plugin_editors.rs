@@ -18,14 +18,14 @@ impl Studio {
     /// `"<track> · <plug-in>"`.
     fn plugin_editor_title(&self, track_id: u64, index: usize) -> String {
         let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
-            return "Plug-in".into();
+            return "plug-in".into();
         };
         let plugin = track
             .live_inserts
             .get(index)
             .and_then(|insert| insert.bundle.file_stem())
             .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Plug-in".into());
+            .unwrap_or_else(|| "plug-in".into());
         format!("{} · {plugin}", track.name)
     }
 
@@ -56,7 +56,7 @@ impl Studio {
         if insert.bundle.extension().is_some_and(|ext| ext == "lv2") {
             // Native LV2 UIs are brief 300. The generic parameter card stays
             // available without pretending a window is opening.
-            self.status = "LV2 plug-in editors arrive with brief 300; use the parameter card".into();
+            self.status = "lv2 plug-in editors arrive with brief 300; use the parameter card".into();
             return;
         }
         let Some(uid) = Some(insert.uid) else { return; };
@@ -96,9 +96,9 @@ impl Studio {
             }
         }
         self.status = match (count, opened) {
-            (0, _) => "This track has no plug-ins".into(),
-            (_, 0) => "Plug-in windows are already open".into(),
-            (_, n) => format!("Opening {n} plug-in window(s)"),
+            (0, _) => "this track has no plug-ins".into(),
+            (_, 0) => "plug-in windows are already open".into(),
+            (_, n) => format!("opening {n} plug-in window(s)"),
         };
     }
 
@@ -179,7 +179,7 @@ impl Studio {
                 )
                 .help(
                     "CRASHED",
-                    "The plug-in stopped working. Its track plays on without it (dry audio or silence) until you reload.",
+                    "the plug-in stopped working. its track plays on without it (dry audio or silence) until you reload.",
                 );
                 if eg_key(
                     ui,
@@ -189,7 +189,7 @@ impl Studio {
                     false,
                     EgKeyStyle::Toggle,
                 )
-                .help("RELOAD", "Start the plug-in again with its last saved settings.")
+                .help("RELOAD", "start the plug-in again with its last saved settings.")
                 .clicked()
                 {
                     self.reload_plugin_workers();
@@ -206,18 +206,18 @@ impl Studio {
             )
             .help(
                 "EDIT",
-                "Open or close the plug-in's own window. Double-click the plug-in's name does the same.",
+                "open or close the plug-in's own window. double-click the plug-in's name does the same.",
             )
             .clicked()
             {
                 self.toggle_plugin_editor(track_id, index);
             }
             let text = match state {
-                Some((EditorState::Open, _)) => "Window open",
-                Some((EditorState::Opening, _)) => "Opening window…",
-                Some((EditorState::Failed, Some(EditorFailure::NoEditor))) => "No editor window",
-                Some((EditorState::Failed, _)) => "Window failed to open",
-                _ if wanted => "Starting plug-in…",
+                Some((EditorState::Open, _)) => "window open",
+                Some((EditorState::Opening, _)) => "opening window…",
+                Some((EditorState::Failed, Some(EditorFailure::NoEditor))) => "no editor window",
+                Some((EditorState::Failed, _)) => "window failed to open",
+                _ if wanted => "starting plug-in…",
                 _ => "",
             };
             if !text.is_empty() {
@@ -247,7 +247,7 @@ impl Studio {
             self.park_driver();
             self.start_monitor_driver();
         }
-        self.status = "Plug-in reloaded".into();
+        self.status = "plug-in reloaded".into();
     }
 }
 
@@ -334,7 +334,7 @@ mod plugin_editor_tests {
 });
         studio.project.tracks.push(track);
         assert_eq!(studio.plugin_editor_title(5, 0), "Bass · Surge XT");
-        assert_eq!(studio.plugin_editor_title(9, 0), "Plug-in");
+        assert_eq!(studio.plugin_editor_title(9, 0), "plug-in");
     }
 
     #[test]

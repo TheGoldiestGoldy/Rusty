@@ -110,7 +110,7 @@ fn automation_device_value_text(info: daw_core::params::DeviceParamInfo, normali
         ParamUnit::Milliseconds => format!("{value:.1} ms"),
         ParamUnit::Hertz => format!("{value:.1} Hz"),
         ParamUnit::Ratio => format!("{value:.2}:1"),
-        ParamUnit::Boolean => if value > 0.0 { "On" } else { "Off" }.into(),
+        ParamUnit::Boolean => if value > 0.0 { "on" } else { "off" }.into(),
         ParamUnit::Choice => format!("{value:.0}"),
         ParamUnit::Bits => format!("{value:.0} bit"),
         ParamUnit::Multiplier => format!("×{value:.2}"),
@@ -168,12 +168,12 @@ fn automation_lane_ui(
         Vec2::new(20.0, 18.0));
     let menu = ui.interact(menu_rect,
         egui::Id::new(("automation-menu", owner, lane_index)), Sense::click())
-        .help("AUTOMATION POINTS", "Select, copy, paste, clear or simplify this lane's points.");
+        .help("AUTOMATION POINTS", "select, copy, paste, clear or simplify this lane's points.");
     painter.rect_filled(menu_rect, 2.0, if menu.hovered() { EG_STEEL } else { EG_GRAPHITE });
     painter.rect_stroke(menu_rect, 2.0, Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
     painter.text(menu_rect.center(), egui::Align2::CENTER_CENTER, "…", eg_mono(11.0), EG_ASH);
     menu.context_menu(|ui| {
-        if ui.button("Select all points").help("BOX SELECT", "Select every point of this lane.").clicked() {
+        if ui.button("select all points").help("BOX SELECT", "select every point of this lane.").clicked() {
             edit = Some(AutomationEdit::Select {
                 track: owner,
                 lane: lane_index,
@@ -181,19 +181,19 @@ fn automation_lane_ui(
             });
             ui.close();
         }
-        if ui.button("Clear lane").help("CLEAR LANE", "Delete every point. The lane stays and keeps playing the manual value.").clicked() {
+        if ui.button("clear lane").help("CLEAR LANE", "delete every point. the lane stays and keeps playing the manual value.").clicked() {
             edit = Some(AutomationEdit::ClearLane { track: owner, lane: lane_index });
             ui.close();
         }
-        if ui.button("Simplify").help("SIMPLIFY", "Drop points the curve can imply within 0.5% of the parameter range.").clicked() {
+        if ui.button("simplify").help("SIMPLIFY", "drop points the curve can imply within 0.5% of the parameter range.").clicked() {
             edit = Some(AutomationEdit::Simplify { track: owner, lane: lane_index });
             ui.close();
         }
-        if ui.button("Copy points").help("COPY POINTS", "Copy the selected points, or the whole lane when nothing is selected.").clicked() {
+        if ui.button("copy points").help("COPY POINTS", "copy the selected points, or the whole lane when nothing is selected.").clicked() {
             edit = Some(AutomationEdit::CopyPoints { track: owner, lane: lane_index });
             ui.close();
         }
-        if ui.button("Paste at playhead").help("PASTE POINTS", "Paste the copied points starting at the playhead.").clicked() {
+        if ui.button("paste at playhead").help("PASTE POINTS", "paste the copied points starting at the playhead.").clicked() {
             edit = Some(AutomationEdit::PastePoints {
                 track: owner,
                 lane: lane_index,
@@ -201,7 +201,7 @@ fn automation_lane_ui(
             });
             ui.close();
         }
-        if !selected.is_empty() && ui.button("Delete selected points").clicked() {
+        if !selected.is_empty() && ui.button("delete selected points").clicked() {
             edit = Some(AutomationEdit::DeleteSelection { track: owner, lane: lane_index });
             ui.close();
         }
@@ -213,9 +213,9 @@ fn automation_lane_ui(
         let response = ui.interact(key_rect,
             egui::Id::new(("automation-key", owner, lane_index, salt)), Sense::click())
             .help(if salt == "on" { "AUTOMATION ON" } else { "REMOVE LANE" }, if salt == "on" {
-                "Play this automation lane. Off restores the manual setting."
+                "play this automation lane. off restores the manual setting."
             } else {
-                "Remove this automation lane and its points."
+                "remove this automation lane and its points."
             });
         let fill = if response.hovered() { EG_STEEL } else { EG_GRAPHITE };
         painter.rect_filled(key_rect, 2.0, fill);
@@ -292,8 +292,8 @@ fn automation_lane_ui(
 
     let response = ui.interact(body, egui::Id::new(("automation-lane", owner, lane_index)),
         Sense::click_and_drag());
-    help_at(ui, header, "AUTOMATION", format!("{label} changes over time in the Arrangement."));
-    help_at(ui, body, "AUTOMATION", "Click adds a point. Drag to move it. Alt-drag a segment to bend it. Right-click a segment to select Hold or Linear, or right-click a point to remove it.");
+    help_at(ui, header, "AUTOMATION", format!("{label} changes over time in the arrangement."));
+    help_at(ui, body, "AUTOMATION", "click adds a point. drag to move it. alt-drag a segment to bend it. right-click a segment to select hold or linear, or right-click a point to remove it.");
     let bend_key = response.id.with("bend-drag");
     let box_key = response.id.with("point-box");
     let menu_key = response.id.with("segment-menu");
@@ -425,7 +425,7 @@ fn automation_lane_ui(
     }
     if let Some(Some(index)) = ui.data(|data| data.get_temp::<Option<usize>>(menu_key)) {
         response.context_menu(|ui| {
-            for (label, shape) in [("Linear", AutomationSegment::Linear), ("Hold", AutomationSegment::Hold)] {
+            for (label, shape) in [("linear", AutomationSegment::Linear), ("hold", AutomationSegment::Hold)] {
                 if ui.selectable_label(lane.points.get(index).is_some_and(|point| point.segment == shape), label).clicked() {
                     edit = Some(AutomationEdit::Segment { track: owner, lane: lane_index, point: index, shape, commit: true });
                     ui.close();
@@ -486,9 +486,9 @@ fn loop_bracket_ui(
     }
     if !editable { return (None, false); }
     let (id, name, help) = if punch {
-        ("arrangement_punch_zone", "PUNCH BRACKET", "Drag to set the punch-in and punch-out points. Double-click to enable or disable.")
+        ("arrangement_punch_zone", "PUNCH BRACKET", "drag to set the punch-in and punch-out points. double-click to enable or disable.")
     } else {
-        ("arrangement_loop_zone", "LOOP BRACKET", "Drag to draw or move the loop. Double-click: on/off.")
+        ("arrangement_loop_zone", "LOOP BRACKET", "drag to draw or move the loop. double-click: on/off.")
     };
     let response = ui.interact(zone, egui::Id::new(id), Sense::click_and_drag()).help(name, help);
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
@@ -563,7 +563,7 @@ fn loop_bracket_ui(
 fn automation_effect_picker(ui: &mut egui::Ui, effects: &[BuiltinEffect], master: bool) -> Option<AutomationTarget> {
     let mut selected = None;
     if effects.iter().any(|effect| effect.enabled) {
-        ui.menu_button("Effects", |ui| {
+        ui.menu_button("effects", |ui| {
             for (slot, effect) in effects.iter().enumerate().filter(|(_, effect)| effect.enabled) {
                 ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| {
                     for info in daw_core::params::effect_param_infos(effect.kind).filter(|info| {
@@ -589,7 +589,7 @@ fn automation_instrument_picker(ui: &mut egui::Ui, instrument: &daw_core::Builti
     if instrument.bank == daw_core::DRUM_RACK_BANK {
         use daw_core::rack_params::DrumField;
         for pad in 0..daw_core::DRUM_PADS {
-            ui.menu_button(format!("Pad {}", pad + 1), |ui| {
+            ui.menu_button(format!("pad {}", pad + 1), |ui| {
                 for field in DrumField::ALL {
                     if let Some(info) = field.info(pad) && ui.button(info.name).clicked() {
                         selected = Some(info.index);
@@ -616,8 +616,8 @@ fn automation_track_picker(
     plugin_control: impl Fn(usize) -> Option<LivePluginControl>,
 ) -> Option<AutomationTarget> {
     let mut selected = None;
-    ui.menu_button("+ AUTOMATION", |ui| {
-        ui.menu_button("Mixer", |ui| {
+    ui.menu_button(eg_legend("+ AUTOMATION"), |ui| {
+        ui.menu_button("mixer", |ui| {
             for target in [AutomationTarget::Volume, AutomationTarget::Pan] {
                 if ui.button(target.label()).clicked() {
                     selected = Some(target);
@@ -629,7 +629,7 @@ fn automation_track_picker(
             selected = Some(target);
         }
         if track.kind == TrackKind::Midi && track.midi_effects.iter().any(|effect| effect.enabled) {
-            ui.menu_button("MIDI FX", |ui| {
+            ui.menu_button(eg_legend("MIDI FX"), |ui| {
                 for (slot, effect) in track.midi_effects.iter().enumerate().filter(|(_, effect)| effect.enabled) {
                     ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| {
                         for &(param, name, _, _) in daw_core::params::midi_effect_params(effect.kind) {
@@ -643,14 +643,14 @@ fn automation_track_picker(
             });
         }
         if let Some(instrument) = track.instrument.as_ref().filter(|instrument| instrument.native_device().is_some()) {
-            ui.menu_button("Instrument", |ui| {
+            ui.menu_button("instrument", |ui| {
                 if let Some(param) = automation_instrument_picker(ui, instrument) {
                     selected = Some(AutomationTarget::DeviceParam { device_uid: instrument.uid, param });
                 }
             });
         }
         if sends_to_returns(track.kind) && !returns.is_empty() {
-            ui.menu_button("Sends", |ui| {
+            ui.menu_button("sends", |ui| {
                 for (return_id, name) in returns {
                     if ui.button(name).clicked() {
                         selected = Some(AutomationTarget::Send { return_id: *return_id });
@@ -660,12 +660,12 @@ fn automation_track_picker(
             });
         }
         if Studio::plugin_node(track).is_some() && track.live_inserts.iter().any(|insert| insert.enabled) {
-            ui.menu_button("Plug-ins", |ui| {
+            ui.menu_button("plug-ins", |ui| {
                 for (slot, insert) in track.live_inserts.iter().enumerate().filter(|(_, insert)| insert.enabled) {
                     let name = insert.bundle.file_stem().and_then(|name| name.to_str()).unwrap_or(&insert.class_id);
                     ui.menu_button(format!("{}  {name}", slot + 1), |ui| {
                         let Some(control) = plugin_control(slot) else {
-                            ui.label("Open the plug-in to discover its parameters.");
+                            ui.label("open the plug-in to discover its parameters.");
                             return;
                         };
                         let _ = control.with_params(|table| {
@@ -807,10 +807,10 @@ impl Studio {
             .and_then(|track| track.instrument.as_ref()).filter(|instrument| instrument.native_device().is_some())
         else { return };
         let uid = instrument.uid;
-        let selected = ui.menu_button("Instrument automation", |ui| {
+        let selected = ui.menu_button("instrument automation", |ui| {
             automation_instrument_picker(ui, instrument)
         });
-        selected.response.help("INSTRUMENT AUTOMATION", "Show a parameter lane at its current manual value.");
+        selected.response.help("INSTRUMENT AUTOMATION", "show a parameter lane at its current manual value.");
         let selected = selected.inner.flatten();
         if let Some(param) = selected {
             self.show_native_instrument_lane(ui.ctx(), owner, uid, param);
@@ -1157,9 +1157,9 @@ impl Studio {
         };
         self.set_arrangement_loop(Some(range), true);
         self.status = if range.enabled {
-            format!("Loop on: {}", self.loop_label())
+            format!("loop on: {}", self.loop_label())
         } else {
-            "Loop off".into()
+            "loop off".into()
         };
     }
 
@@ -1231,7 +1231,7 @@ impl Studio {
         self.selected_track = Some(track_id);
         self.dirty = true;
         self.status = format!(
-            "Added {} automation",
+            "added {} automation",
             self.automation_lane_label(track_id, target).to_lowercase()
         );
         self.refresh_arrangement_schedule();
@@ -1386,7 +1386,7 @@ impl Studio {
                         l.points = points;
                     }
                     self.status = format!(
-                        "Simplified automation from {before} to {} points",
+                        "simplified automation from {before} to {} points",
                         l.points.len()
                     );
                 }
@@ -1416,7 +1416,7 @@ impl Studio {
                             points,
                         });
                         self.status = format!(
-                            "Copied {} automation point(s)",
+                            "copied {} automation point(s)",
                             self.automation_clipboard.as_ref().map_or(0, |c| c.points.len())
                         );
                     }
@@ -1427,14 +1427,14 @@ impl Studio {
                 // Sorting the pasted points reorders the lane's indices.
                 self.automation_selected.clear();
                 let Some(clipboard) = self.automation_clipboard.clone() else {
-                    self.status = "Copy automation points first".into();
+                    self.status = "copy automation points first".into();
                     return;
                 };
                 let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) else {
                     return;
                 };
                 if l.target != clipboard.target {
-                    self.status = "Copied points target a different parameter".into();
+                    self.status = "copied points target a different parameter".into();
                     return;
                 }
                 let anchor = clipboard.points.first().map_or(0, |point| point.0);
@@ -1452,7 +1452,7 @@ impl Studio {
                     }
                 }
                 l.sort();
-                self.status = format!("Pasted {} automation point(s)", clipboard.points.len());
+                self.status = format!("pasted {} automation point(s)", clipboard.points.len());
                 true
             }
         };

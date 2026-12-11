@@ -163,18 +163,18 @@ impl Studio {
 
     fn capture_recent_midi(&mut self, now_ns: u64) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.error = Some("Finish the active take before using Capture MIDI".into());
+            self.error = Some("finish the active take before using capture midi".into());
             return;
         }
         let Some(track_id) = self.midi_capture_track() else {
-            self.error = Some("Select a MIDI track or arm a single MIDI track to capture".into());
+            self.error = Some("select a midi track or arm a single midi track to capture".into());
             return;
         };
         if !self.arrangement_tracks_unfrozen([track_id]) {
             return;
         }
         if self.clip_count() >= MAX_CLIPS {
-            self.error = Some(format!("Maximum {MAX_CLIPS} clips; cannot capture MIDI"));
+            self.error = Some(format!("maximum {MAX_CLIPS} clips; cannot capture midi"));
             return;
         }
         let Ok(node) = Self::track_midi_node(track_id) else {
@@ -193,7 +193,7 @@ impl Studio {
         let events = recent_midi_passage(&events);
         let Some(first) = events.first() else {
             self.error = None;
-            self.status = "Play some MIDI notes, then use Capture".into();
+            self.status = "play some midi notes, then use capture".into();
             return;
         };
         let stopped = first.position == CapturePosition::Stopped;
@@ -274,8 +274,8 @@ impl Studio {
             self.error = None;
             self.restart_for_edit();
             self.status = detected.map_or_else(
-                || "Captured MIDI to Arrangement".into(),
-                |tempo| format!("Captured MIDI to Arrangement • {:.1} BPM", tempo.bpm()),
+                || "captured midi to arrangement".into(),
+                |tempo| format!("captured midi to arrangement • {:.1} bpm", tempo.bpm()),
             );
         }
     }
@@ -332,7 +332,7 @@ mod midi_capture_tests {
 
         assert_eq!(studio.project, before);
         assert_eq!(studio.history.undo_len(), undo);
-        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("Unfreeze")));
+        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
 
         studio.session_append_midi(1, 1);
         assert!(studio.project.tracks[0].session_slots.contains_key(&1));

@@ -7,7 +7,7 @@ use std::sync::mpsc as autosave_mpsc;
 use std::time::Instant;
 
 fn atomic_save_project(path:&Path, bytes:&[u8])->Result<(),String> {
-    let Some(dir)=path.parent() else {return Err("Project path has no parent directory".into())};
+    let Some(dir)=path.parent() else {return Err("project path has no parent directory".into())};
     let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_err(|e|e.to_string())?.as_nanos();
     let filename=path.file_name().unwrap_or_default().to_string_lossy();
@@ -15,9 +15,9 @@ fn atomic_save_project(path:&Path, bytes:&[u8])->Result<(),String> {
     let result=(||->Result<(),String>{
         let mut file=std::fs::OpenOptions::new()
             .write(true).create_new(true).open(&tmp)
-            .map_err(|e|format!("Create save tempfile {}: {e}",tmp.display()))?;
-        file.write_all(bytes).map_err(|e|format!("Write save tempfile: {e}"))?;
-        file.sync_all().map_err(|e|format!("Sync save tempfile: {e}"))?;
+            .map_err(|e|format!("create save tempfile {}: {e}",tmp.display()))?;
+        file.write_all(bytes).map_err(|e|format!("write save tempfile: {e}"))?;
+        file.sync_all().map_err(|e|format!("sync save tempfile: {e}"))?;
         drop(file);
         std::fs::rename(&tmp,path).map_err(|e|format!("Commit project save: {e}"))?;
         Ok(())
@@ -133,7 +133,7 @@ impl Studio {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(28)
             .collect::<String>();
-        let name = if name.is_empty() { "Untitled" } else { &name };
+        let name = if name.is_empty() { "untitled" } else { &name };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.project_path
             .as_ref()
@@ -152,7 +152,7 @@ impl Studio {
                     fs::canonicalize(&path).is_ok_and(|destination| destination == original)
                 }))
         {
-            self.error = Some(format!("{reason} Save did not overwrite it."));
+            self.error = Some(format!("{reason} save did not overwrite it."));
             return;
         }
         let mut snapshot = self.history.snapshot(&mut self.project);
@@ -160,17 +160,17 @@ impl Studio {
         let target = path.clone();
         std::thread::spawn(move || {
             let result = std::path::absolute(&target)
-                .map_err(|error| format!("Resolve save path: {error}"))
+                .map_err(|error| format!("resolve save path: {error}"))
                 .and_then(|path| {
                     let directory = path.parent().expect("save path has a file name");
                     snapshot.relativize_frozen_renders(directory);
                     snapshot.to_json(true)
                 })
-                .map_err(|e| format!("Serialize project: {e}"))
+                .map_err(|e| format!("serialize project: {e}"))
                 .and_then(|bytes| atomic_save_project(&target, &bytes).map(|()| bytes.len()));
             let _ = tx.send(result);
         });
-        self.status = format!("Saving {}…", path.display());
+        self.status = format!("saving {}…", path.display());
         self.save_job = Some(SaveJob { path, revision: self.history.revision(),
             started: Instant::now(), rx });
     }
@@ -180,13 +180,13 @@ impl Studio {
             Ok(bytes) => {
                 if self.project_path.as_ref() != Some(&job.path) { self.read_only = None; }
                 self.project_path = Some(job.path.clone());
-                self.status = format!("Saved {} ({} KB, {} ms)", job.path.display(),
+                self.status = format!("saved {} ({} kb, {} ms)", job.path.display(),
                     bytes.div_ceil(1024), job.started.elapsed().as_millis());
                 // Edits made while the thread wrote stay unsaved.
                 if self.history.revision() == job.revision { self.dirty = false; }
             }
             Err(error) => {
-                self.status = "Operation failed".into();
+                self.status = "operation failed".into();
                 self.error = Some(error);
             }
         }
@@ -202,7 +202,7 @@ impl Studio {
             Err(autosave_mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(30)),
             Err(autosave_mpsc::TryRecvError::Disconnected) => {
                 self.save_job = None;
-                self.error = Some("Save stopped unexpectedly; the previous file is unchanged".into());
+                self.error = Some("save stopped unexpectedly; the previous file is unchanged".into());
             }
         }
     }
@@ -211,7 +211,7 @@ impl Studio {
     fn wait_for_save(&mut self) {
         let Some(job) = self.save_job.take() else { return };
         let result = job.rx.recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|_| Err("Save did not finish".into()));
+            .unwrap_or_else(|_| Err("save did not finish".into()));
         self.finish_save(job, result);
     }
 
@@ -232,7 +232,7 @@ impl Studio {
             if let Some(revision) = revision {
                 match result {
                     Ok(_) => self.autosaved_revision = revision,
-                    Err(err) => self.error = Some(format!("Autosave warning: {err}")),
+                    Err(err) => self.error = Some(format!("autosave warning: {err}")),
                 }
             }
         }
@@ -270,7 +270,7 @@ impl Studio {
     fn recover_autosave(&mut self){
         let list=list_autosaves(&self.autosave_dir());
         if list.is_empty(){
-            self.error=Some("No autosave found for the current project".into());return;
+            self.error=Some("no autosave found for the current project".into());return;
         }
         self.recover_list=Some(list);
     }
@@ -280,7 +280,7 @@ impl Studio {
         if self.error.is_none(){
             self.project_path=None; // Save As, don't overwrite recovery file accidentally.
             self.dirty=true;
-            self.status=format!("Recovered {}; use Save As to keep it",path.display());
+            self.status=format!("recovered {}; use save as to keep it",path.display());
         }
     }
 
@@ -291,7 +291,7 @@ impl Studio {
         let now = unix_now();
         egui::Window::new("RECOVER AUTOSAVE").open(&mut open).collapsible(false)
             .resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-                ui.label(egui::RichText::new("Newest first. Opening one keeps it unsaved, so use Save As to keep it.")
+                ui.label(egui::RichText::new("newest first. opening one keeps it unsaved, so use save as to keep it.")
                     .font(eg_mono(10.0)).color(EG_ASH));
                 ui.add_space(6.0);
                 for (index, entry) in list.iter().enumerate() {

@@ -115,7 +115,7 @@ impl Studio {
                 false,
                 EgKeyStyle::Toggle,
             )
-            .help("LOAD PARAMETERS", "Start the plug-in so its parameters show here.")
+            .help("LOAD PARAMETERS", "start the plug-in so its parameters show here.")
             .clicked()
             {
                 self.start_monitor_driver();
@@ -143,20 +143,20 @@ impl Studio {
             return;
         };
         if !loaded {
-            ui.weak("Reading parameters…");
+            ui.weak("reading parameters…");
             return;
         }
         if total == 0 {
-            ui.weak("This plug-in shows no parameters.");
+            ui.weak("this plug-in shows no parameters.");
             return;
         }
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.param_search)
-                    .hint_text("Search parameters")
+                    .hint_text("search parameters")
                     .desired_width(170.0),
             )
-            .help("SEARCH", "Show only parameters whose name contains this text.");
+            .help("SEARCH", "show only parameters whose name contains this text.");
             if eg_key(
                 ui,
                 ("plugin-automated-only", track_id, index),
@@ -165,7 +165,7 @@ impl Studio {
                 self.param_automated_only,
                 EgKeyStyle::Toggle,
             )
-            .help("AUTOMATED ONLY", "List only parameters that have an automation lane on this track.")
+            .help("AUTOMATED ONLY", "list only parameters that have an automation lane on this track.")
             .clicked()
             {
                 self.param_automated_only = !self.param_automated_only;
@@ -383,7 +383,7 @@ impl Studio {
         match touched {
             Some((index, param_id)) => self.show_plugin_automation(track_id, index, param_id),
             None => {
-                self.status = "Move a plug-in parameter on this track first".into();
+                self.status = "move a plug-in parameter on this track first".into();
             }
         }
     }
@@ -436,7 +436,7 @@ fn plugin_param_row(
                 .inner
                 .help(
                     "PLUG-IN PARAMETER",
-                    format!("{}: drag up or down. Double-click resets it.", info.name),
+                    format!("{}: drag up or down. double-click resets it.", info.name),
                 );
             if response.double_clicked() {
                 gesture = Some(ParamGesture::Commit(info.id, info.default_normalized()));
@@ -448,16 +448,16 @@ fn plugin_param_row(
             response.context_menu(|ui| {
                 if info.automatable()
                     && ui
-                        .button("Show automation")
-                        .help("SHOW AUTOMATION", "Add a lane for this parameter under the track.")
+                        .button("show automation")
+                        .help("SHOW AUTOMATION", "add a lane for this parameter under the track.")
                         .clicked()
                 {
                     gesture = Some(ParamGesture::ShowAutomation(info.id));
                     ui.close();
                 }
                 if ui
-                    .button("Reset to default")
-                    .help("RESET", "Set this parameter back to the plug-in's default.")
+                    .button("reset to default")
+                    .help("RESET", "set this parameter back to the plug-in's default.")
                     .clicked()
                 {
                     gesture = Some(ParamGesture::Commit(info.id, info.default_normalized()));

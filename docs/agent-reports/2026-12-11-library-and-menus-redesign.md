@@ -1,0 +1,132 @@
+# Library, menus and whole-app copy redesign (11 December 2026)
+
+Branch `design/library-menus`, worktree `~/Projects/Rustie-wt/design-library`, from `origin/main` `d35041b`. Nothing committed or pushed.
+
+The owner asked for the Library and menus to be reimagined, then for the remaining screens to be converted so the whole DAW is consistent before committing. Both passes are in this branch.
+
+## 1. What I implemented
+
+### Pass 1: Library, top menus, Channel empty card
+
+- **Closed glyph set** (`ember_grid.rs`): `EgGlyph` now has Keys, Dots, Plug, Folder, Note, Crate, Grid, Circle and Wave, drawn by `eg_glyph_icon` in 1 px strokes. `Square` was removed.
+- **List rows** (`eg_list_row`, new `eg_row` with `EgRow`):
+  - No row fill; the selected row gets an ember bracket.
+  - The `DRAG` tag is drawn as a six-dot grip.
+  - In `code  description` names, the code is drawn in ink and the description dim.
+  - Grab and grabbing cursors.
+  - Presets are nested rows.
+  - A sample audition shows a real progress line from `SamplePreviewer::progress_fraction`.
+- **Category keys** (`studio_browser.rs`): the gradient tiles became eight keys. Each has a glyph, a real count (`eg_compact_count`), a lit LED on the open category and a lowercase name.
+- **Preset folds**: `eg_disclosure_row` replaces `CollapsingHeader` for built-in instrument presets and SoundFont categories.
+- **Empty states**: `eg_empty_state` shows one object, one line and an optional key. `eg_drop_slot` is a dashed socket that lights while a Library row is being dragged. The Channel empty card shows a static sine drawing.
+- **Menu bar**: flat lowercase legends; shortcuts use egui `shortcut_text`. The duplicated "Track TRACK" label is removed.
+
+### Pass 2: every other screen
+
+- **One copy rule for the whole UI.** Every user-visible string in the non-test code of `crates/daw-ui/src/studio*.rs` is now lowercase. That covers menus, context menus, buttons, labels, hover help, settings, dialogs, status and error messages, about 1,800 literals.
+  - **Kept uppercase:** device codes and names (PNO-1, DRUM RACK, SAMPLER, COMP and so on), silkscreen legends and hardware-key legends.
+  - **Kept as written:** unit symbols (dB, Hz, kHz, ms, MB, kB), note names (C3, C4) and function keys (F1, F3).
+  - **Conversion method:** three scripted passes, each reviewed through a dry-run diff before writing.
+  - **Lines left alone:**
+    - data comparisons and string searches
+    - ids, file names and URLs
+    - process arguments
+    - logs
+    - port and client names given to midir and PulseAudio
+    - the persisted `"ALSA default PCM (stereo)"` label (it is matched when a saved project loads)
+    - `"Untitled Session"`
+    - `"Computer keyboard"`
+    - the `pactl` parse prefix `Default Sink:`
+- **One key style.** `eg_legend()` gives egui buttons that act as hardware keys the same mono legend as `eg_key`. It applies to 29 keys, including:
+  - `+ AUDIO`, `+ MIDI`, `+ GROUP`, `CAPTURE`, `SAVE`
+  - `+ AUTOMATION`, `+ SCENE`, `+ RETURN`
+  - `CANCEL QUEUED`, `STOP ALL`, `+ NEW MIDI CLIP`
+  - the editor tabs, `TOOLS`, `VIEW`, `LANE TOOLS`
+- **Theme** (`theme.rs`):
+  - Button corners use `EG_KEY_RADIUS`.
+  - Hover is a neutral steel lift, as on `eg_key`, not an orange tint.
+  - The inactive stroke is 1 px.
+- **No more tofu.** Archivo has no `▸`, `▾`, `✓`, `●` or full-width `＋`, so those drew as empty boxes in menus.
+  - Submenu labels lose their `▸`; egui draws the arrow itself.
+  - Check marks became egui's `selected` state.
+  - Dots in prose became words.
+  - New test `every_ui_glyph_exists_in_the_interface_fonts` scans the UI sources and fails on any literal character that the body or mono face cannot draw.
+- **Unit-safe silkscreen.** `eg_label` keeps dB, Hz, kHz and ms in standard case, so the master shows `STEREO OUT · 0 dB`.
+- **Other fixes:** the shortcut help was rewritten in plain lowercase, the launch-grid picker shows lowercase values, and the lane tools menu became `LANE TOOLS` so it no longer collides with the piano-roll `TOOLS` menu.
+
+### Files
+
+Every `crates/daw-ui/src/studio*.rs` file whose copy changed (66 files), plus `ember_grid.rs` and `theme.rs`. No engine, project format, drag payload or audio-thread code changed.
+
+## 2. Current state / screenshots
+
+All are captures of the compiled debug app under Xvfb at 1540x940, using an isolated HOME, the demo project and an idle audio engine.
+
+| File | Shows |
+| --- | --- |
+| `docs/screenshots/2026-12-11-library-menus/arrangement-1540x940.png` | Arrangement, Library, top bar, track headers, piano roll |
+| `session-1540x940.png` | Session grid and Mixer |
+| `mixer-1540x940.png` | Mixer tab under Arrangement |
+| `settings-1540x940.png` | Settings, AUDIO page |
+| `track-and-clip-menus.png` | Track and clip context menus |
+| `file-menu.png`, `edit-menu.png`, `library-*.png`, `channel-empty.png` | Pass 1 captures of the same branch; Library and menu copy changed little after them |
+
+## 3. Verification (toolchain 1.97.0, as CI)
+
+- `cargo fmt --all -- --check`: pass.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: pass.
+- `xvfb-run cargo test --workspace --locked`: 1157 passed, 0 failed, 37 ignored. After the last edits, the daw-ui suite on its own: 484 passed, 0 failed, 30 ignored. 513 daw-ui tests are listed; none were removed and 4 were added.
+- **About 60 test expectations** were updated from old copy to new copy. Every update was a string assertion, not a behaviour change.
+- **One flaky test:** `changing_clap_latency_preserves_paced_playback_and_export_positions` failed once in a run and passed on the next two. It is timing-based and was not caused by copy changes.
+- `git diff --check`: clean. Storage: 25.31 GB of 60 GB.
+- **Rubric** (rusty-design, menu and editor surfaces; rows 4, 5 and 7 n/a):
+
+  | Row | Score |
+  | --- | --- |
+  | colour wiring | 2 |
+  | live readout | 2 |
+  | one-frame response | 2 |
+  | shallow navigation | 2 |
+  | no fuzz | 2 |
+  | palette | 2 |
+  | type and copy | 2 |
+  | performance | not measured |
+  | delight | 1 |
+
+  That is 15/16 on the rows scored. It is a self-score; the five-second test belongs to the owner.
+
+## 4. Known issues and honest limitations
+
+- **Not verified:**
+  - real mouse drag from a Library row onto a track
+  - audition progress while audio plays
+  - reduced motion
+  - paint time
+  - every dialog and window: export, plug-in manager, MIDI map, the five Settings pages beyond AUDIO, and the device faces were not captured
+- **Copy left as is:**
+  - User content keeps its own case: track, clip and preset names, and device and file names from the system.
+  - Engine and daw-core messages that reach the UI were not converted (for example `Protocol error`, `Alsa · Default Audio Device`).
+- **Help readout titles** (`.help("UNDO", …)`) stay uppercase. They are silkscreen legends.
+- **Shipped effect names** stay as they are (for example `Vocal Reverb`, `Guitar Reverb`). Renaming a shipped device is the owner's call.
+- **Selection colour:** the skill's cobalt c1 bracket is not used, because `EG_COBALT` is only added together with the first device face.
+- **Merge conflicts:** open PRs #113, #114 and #81 touch many of the same files, and the copy pass changes lines across them. Whichever lands second needs a rebase. The conflicts are mechanical (string case) but numerous in `studio_track_management.rs` (#114) and `studio_views.rs`.
+
+## 5. What remains
+
+1. Owner review of the captures; the five-second test.
+2. Capture and check the export dialog, plug-in manager, MIDI map, all Settings pages and the device faces.
+3. Add `EG_COBALT` with the first device face, then move the list bracket to it.
+4. Decide on renaming the shipped effects (owner).
+5. Library briefs 450 and 460 build on the new rows.
+
+## 6. Git and files
+
+Uncommitted on branch `design/library-menus`; nothing pushed, no PR. 66 files modified under `crates/daw-ui/src/`. Untracked: `docs/screenshots/2026-12-11-library-menus/` and this report. Build target: `~/.cache/rusty-build/target`. The conversion scripts and raw captures are in the session scratchpad and are not part of the change.
+
+## 7. Instructions for the next agent
+
+- New UI copy is lowercase. Device codes, silkscreen legends and keys stay uppercase; units, note names and F-keys keep their standard form.
+- Use `eg_legend()` for any egui button that is a hardware key.
+- Run `every_ui_glyph_exists_in_the_interface_fonts` when you add symbols.
+- Never lowercase a string that is persisted or parsed. Check `==`, `contains`, saved labels and port names first.
+- Rebase on `main` after #113 and #114 land.

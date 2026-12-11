@@ -69,7 +69,7 @@ impl Studio {
     /// on a new MIDI track when none is selected.
     fn assign_native_device(&mut self, kind: BuiltinKind, preset: usize) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before changing instruments".into();
+            self.status = "finish the take before changing instruments".into();
             return;
         }
         let track_id = match self.selected_track.filter(|id| {
@@ -100,7 +100,7 @@ impl Studio {
         self.device_tab = DeviceTab::Native;
         self.show_devices = true;
         self.status = format!(
-            "{} {} on the track. Play the keyboard below or press Space",
+            "{} {} on the track. play the keyboard below or press space",
             kind.code(),
             preset.name
         );
@@ -155,64 +155,58 @@ impl Studio {
             let device_id = format!("native-device:{}", kind.bank());
             let row = eg_list_row(
                 ui,
-                EgGlyph::Square,
+                EgGlyph::Keys,
                 &format!("{}  {}", device.name, kind.role().to_lowercase()),
                 "DRAG",
                 selected == Some(device_id.as_str()),
                 idle,
             )
             .on_hover_text(format!(
-                "{} · {} presets · Click to audition, or drag it onto a MIDI track or empty space to load it",
+                "{} · {} presets · click to audition, or drag it onto a midi track or empty space to load it",
                 device.summary,
                 kind.presets().len()
             ))
-            .on_disabled_hover_text("Finish the active take to change instruments.");
+            .on_disabled_hover_text("finish the active take to change instruments.");
             row.dnd_set_drag_payload(LibraryItem::Device(kind, 0));
             if row.clicked() {
                 *select = Some(device_id);
                 *preview = Some((kind, 0));
             }
             // Searching opens the preset list so matching patches show.
-            let open = (!query.is_empty()).then_some(true);
-            egui::CollapsingHeader::new(
-                egui::RichText::new(format!("{} presets", device.name))
-                    .font(eg_mono(9.5))
-                    .color(EG_ASH),
-            )
-            .id_salt(("native_presets", kind.bank()))
-            .default_open(false)
-            .open(open)
-            .show(ui, |ui| {
+            let force_open = (!query.is_empty()).then_some(true);
+            let fold = egui::Id::new(("native_presets", kind.bank()));
+            if eg_disclosure_row(ui, fold, "presets", presets.len(), force_open) {
                 for (index, name) in presets {
                     let preset_id = format!("native-preset:{}:{index}", kind.bank());
-                    let button = ui
-                        .add_enabled(
-                            idle,
-                            egui::Button::new(egui::RichText::new(name).size(11.0))
-                                .selected(selected == Some(preset_id.as_str()))
-                                .frame(false)
-                                .sense(Sense::click_and_drag()),
-                        )
-                        .on_hover_text(format!("Preview {} {name}; drag onto a MIDI track to load it", device.name));
-                    button.dnd_set_drag_payload(LibraryItem::Device(kind, index));
-                    if button.clicked() {
+                    let preset = eg_row(ui, EgRow {
+                        glyph: EgGlyph::Dots,
+                        name,
+                        tag: "",
+                        selected: selected == Some(preset_id.as_str()),
+                        enabled: idle,
+                        nested: true,
+                        progress: None,
+                    })
+                    .on_hover_text(format!("preview {} {name}; drag onto a midi track to load it", device.name));
+                    preset.dnd_set_drag_payload(LibraryItem::Device(kind, index));
+                    if preset.clicked() {
                         *select = Some(preset_id);
                         *preview = Some((kind, index));
                     }
                 }
-            });
+            }
         }
     }
 
     /// The Built-in device tab.
     fn draw_native_device(&mut self, ui: &mut egui::Ui) {
         let Some(track_id) = self.selected_track else {
-            ui.weak("Select a MIDI track, or pick an instrument below to make one.");
+            ui.weak("select a midi track, or pick an instrument below to make one.");
             self.draw_native_picker(ui);
             return;
         };
         let Some((kind, mut values, preset_name)) = self.native_device_of(track_id) else {
-            ui.weak("This track has no built-in instrument. Pick one to load it here.");
+            ui.weak("this track has no built-in instrument. pick one to load it here.");
             self.draw_native_picker(ui);
             return;
         };
@@ -253,7 +247,7 @@ impl Studio {
                                     .color(NATIVE_DIM),
                             )
                             .on_hover_text(format!(
-                                "Rust port of {upstream} by {}, {} licence. See Help > Licences.",
+                                "rust port of {upstream} by {}, {} licence. see help > licences.",
                                 credit.authors, credit.licence
                             ));
                         }
@@ -280,7 +274,7 @@ impl Studio {
                         let label = format!("{} {}", index + 1, page.label);
                         if eg_key(ui, ("native_page", index), Vec2::new(78.0, 26.0), &label,
                             state.page == index, EgKeyStyle::Toggle)
-                            .on_hover_text(format!("Show the {} controls", page.label))
+                            .on_hover_text(format!("show the {} controls", page.label))
                             .clicked()
                         {
                             state.page = index;
@@ -301,7 +295,7 @@ impl Studio {
                             }
                         })
                         .response
-                        .on_hover_text("Factory presets. Loading one replaces the current settings");
+                        .on_hover_text("factory presets. loading one replaces the current settings");
                 });
                 ui.add_space(8.0);
                 let page = kind.pages()[state.page];
@@ -450,7 +444,7 @@ fn draw_native_lcd(
         let arrow = Rect::from_min_size(rect.left_top() + Vec2::new(offset, 8.0), Vec2::new(18.0, 22.0));
         let response = ui
             .interact(arrow, ui.id().with(("native_lcd_arrow", delta)), Sense::click())
-            .on_hover_text(if delta < 0 { "Previous preset" } else { "Next preset" });
+            .on_hover_text(if delta < 0 { "previous preset" } else { "next preset" });
         painter.text(arrow.center(), egui::Align2::CENTER_CENTER, glyph, eg_ui(18.0),
             if response.hovered() { EG_EMBER_HI } else { EG_ASH });
         if response.clicked() {
@@ -475,7 +469,7 @@ fn draw_native_knob(
         .push_id(("native-knob", slot, spec.name), |ui| eg_knob(ui, &mut normal, 48.0, true))
         .inner
         .on_hover_text(format!(
-            "{}: {}. Drag up or down; Shift drags finely; double-click resets.",
+            "{}: {}. drag up or down; shift drags finely; double-click resets.",
             spec.name, spec.help
         ));
     let mut changed = false;
