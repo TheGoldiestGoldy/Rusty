@@ -1775,7 +1775,8 @@ mod tests {
             muted: false,
         }]);
         // A filter envelope across the whole one-bar clip.
-        midi.controller_mut(ControllerTarget::Cc(74)).set_point(0, 0.0, true);
+        midi.controller_mut(ControllerTarget::Cc(74))
+            .set_point(0, 0.0, true);
         midi.controller_mut(ControllerTarget::Cc(74))
             .set_point(4 * PPQ, 1.0, true);
         let clip = Clip {
@@ -1803,10 +1804,10 @@ mod tests {
             "the envelope restarts from the clip top on every loop"
         );
         assert!(
-            lane.voices[0]
-                .events
-                .iter()
-                .any(|event| matches!(event.message, VoiceMessage::Midi(LiveMidiMessage::ControlChange(74, _)))),
+            lane.voices[0].events.iter().any(|event| matches!(
+                event.message,
+                VoiceMessage::Midi(LiveMidiMessage::ControlChange(74, _))
+            )),
             "the clip carries its controller envelope"
         );
     }
