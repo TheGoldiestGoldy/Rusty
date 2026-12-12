@@ -541,6 +541,11 @@
     }
     shown = index;
     ui("rackPosition").textContent = index < 0 ? "step —" : `step ${index + 1} / ${steps}`;
+    const beatScreen = ui("beatScreen");
+    if (beatScreen && index >= 0 && index % division === 0 && !reduceMotion.matches) {
+      beatScreen.dataset.pose = beatScreen.dataset.pose === "b" ? "a" : "b";
+      ui("beatCatStep").textContent = String(Math.floor(index / division) + 1).padStart(2, "0");
+    }
     if (index < 0) return;
     countEls[index].classList.add("play");
     stepEls.forEach((row) => row[index].classList.add("play"));
