@@ -3,7 +3,7 @@ use daw_engine::media::{AssetId, MediaMemory, StreamedAsset};
 
 enum LiveMediaClip {
     Arrangement { id: u64, placement: daw_engine::LaneClipPlacement },
-    Session(Clip),
+    Session(Box<Clip>),
 }
 
 #[derive(Default)]
@@ -167,7 +167,7 @@ impl Studio {
                     && let Some(media) = self.media.get(&audio.source)
                 {
                     let clip = if session || clip.session_capture.is_some() {
-                        LiveMediaClip::Session(clip.clone())
+                        LiveMediaClip::Session(Box::new(clip.clone()))
                     } else {
                         LiveMediaClip::Arrangement {
                             id: clip.id,
