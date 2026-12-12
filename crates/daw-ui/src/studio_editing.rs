@@ -88,6 +88,65 @@ const ARRANGE_GRIDS: [ArrangeGrid; 8] = [
     ArrangeGrid::ThirtySecond,
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditDivision {
+    Half,
+    Quarter,
+    Eighth,
+    Sixteenth,
+    ThirtySecond,
+    SixtyFourth,
+    OneTwentyEighth,
+    TwoFiftySixth,
+}
+
+impl EditDivision {
+    const ALL: [Self; 8] = [
+        Self::Half,
+        Self::Quarter,
+        Self::Eighth,
+        Self::Sixteenth,
+        Self::ThirtySecond,
+        Self::SixtyFourth,
+        Self::OneTwentyEighth,
+        Self::TwoFiftySixth,
+    ];
+
+    const fn denominator(self) -> i64 {
+        match self {
+            Self::Half => 2,
+            Self::Quarter => 4,
+            Self::Eighth => 8,
+            Self::Sixteenth => 16,
+            Self::ThirtySecond => 32,
+            Self::SixtyFourth => 64,
+            Self::OneTwentyEighth => 128,
+            Self::TwoFiftySixth => 256,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Half => "1/2",
+            Self::Quarter => "1/4",
+            Self::Eighth => "1/8",
+            Self::Sixteenth => "1/16",
+            Self::ThirtySecond => "1/32",
+            Self::SixtyFourth => "1/64",
+            Self::OneTwentyEighth => "1/128",
+            Self::TwoFiftySixth => "1/256",
+        }
+    }
+
+    const fn ticks(self) -> i64 {
+        4 * PPQ / self.denominator()
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|division| division.label() == text)
+    }
+}
+
 impl ArrangeGrid {
     /// Grid step in ticks. Bar-based steps follow the time signature.
     fn ticks(self, bar_ticks: i64) -> i64 {
@@ -96,11 +155,11 @@ impl ArrangeGrid {
             Self::FourBars => bar.saturating_mul(4),
             Self::TwoBars => bar.saturating_mul(2),
             Self::Bar => bar,
-            Self::Half => PPQ * 2,
-            Self::Quarter => PPQ,
-            Self::Eighth => PPQ / 2,
-            Self::Sixteenth => PPQ / 4,
-            Self::ThirtySecond => PPQ / 8,
+            Self::Half => EditDivision::Half.ticks(),
+            Self::Quarter => EditDivision::Quarter.ticks(),
+            Self::Eighth => EditDivision::Eighth.ticks(),
+            Self::Sixteenth => EditDivision::Sixteenth.ticks(),
+            Self::ThirtySecond => EditDivision::ThirtySecond.ticks(),
         }
     }
 
@@ -109,11 +168,11 @@ impl ArrangeGrid {
             Self::FourBars => "4 bars",
             Self::TwoBars => "2 bars",
             Self::Bar => "1 bar",
-            Self::Half => "1/2",
-            Self::Quarter => "1/4",
-            Self::Eighth => "1/8",
-            Self::Sixteenth => "1/16",
-            Self::ThirtySecond => "1/32",
+            Self::Half => EditDivision::Half.label(),
+            Self::Quarter => EditDivision::Quarter.label(),
+            Self::Eighth => EditDivision::Eighth.label(),
+            Self::Sixteenth => EditDivision::Sixteenth.label(),
+            Self::ThirtySecond => EditDivision::ThirtySecond.label(),
         }
     }
 
@@ -133,11 +192,11 @@ impl ArrangeGrid {
             Self::FourBars => "4bars",
             Self::TwoBars => "2bars",
             Self::Bar => "bar",
-            Self::Half => "1/2",
-            Self::Quarter => "1/4",
-            Self::Eighth => "1/8",
-            Self::Sixteenth => "1/16",
-            Self::ThirtySecond => "1/32",
+            Self::Half => EditDivision::Half.label(),
+            Self::Quarter => EditDivision::Quarter.label(),
+            Self::Eighth => EditDivision::Eighth.label(),
+            Self::Sixteenth => EditDivision::Sixteenth.label(),
+            Self::ThirtySecond => EditDivision::ThirtySecond.label(),
         }
     }
 
@@ -228,13 +287,38 @@ fn grid_menu(ui: &mut egui::Ui, current: ArrangeGrid, snap: bool, choice: &mut O
     });
 }
 
+/// Round to a grid rooted at a nonnegative origin, breaking ties forward.
+fn nearest_edit_grid_tick(tick: i64, origin: i64, quantum: i64) -> i64 {
+    let left = tick - (tick - origin) % quantum;
+    match left.checked_add(quantum) {
+        Some(right) if tick - left >= right - tick => right,
+        _ => left,
+    }
+}
+
+#[test]
+fn precision_subdivisions_are_exact() {
+    for (division, ticks) in EditDivision::ALL
+        .into_iter()
+        .zip([1920, 960, 480, 240, 120, 60, 30, 15])
+    {
+        assert_eq!(division.ticks(), ticks);
+        assert_eq!(EditDivision::parse(division.label()), Some(division));
+    }
+    assert_eq!(EditDivision::parse("1/512"), None);
+    assert_eq!(nearest_edit_grid_tick(30, 0, 60), 60);
+    assert_eq!(nearest_edit_grid_tick(7, 0, 15), 0);
+    assert_eq!(nearest_edit_grid_tick(8, 0, 15), 15);
+    assert_eq!(nearest_edit_grid_tick(167, 137, 60), 197);
+    assert_eq!(nearest_edit_grid_tick(i64::MAX, 0, 15), i64::MAX - i64::MAX % 15);
+}
+
 /// Snap an absolute tick to the nearest grid line (or leave it when off).
 fn snap_to_grid(tick: i64, snap: bool, grid_ticks: i64) -> i64 {
     if !snap {
         return tick.max(0);
     }
-    let q = grid_ticks.max(1);
-    (tick.max(0).saturating_add(q / 2) / q).saturating_mul(q)
+    nearest_edit_grid_tick(tick.max(0), 0, grid_ticks.max(1))
 }
 
 fn snap_timeline_tick(

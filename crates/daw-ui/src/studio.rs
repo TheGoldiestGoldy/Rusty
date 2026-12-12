@@ -138,18 +138,18 @@ enum PianoGrid {
 impl PianoGrid {
     fn ticks(self) -> i64 {
         match self {
-            Self::Quarter => PPQ,
-            Self::Eighth => PPQ / 2,
-            Self::Sixteenth => PPQ / 4,
-            Self::ThirtySecond => PPQ / 8,
+            Self::Quarter => EditDivision::Quarter.ticks(),
+            Self::Eighth => EditDivision::Eighth.ticks(),
+            Self::Sixteenth => EditDivision::Sixteenth.ticks(),
+            Self::ThirtySecond => EditDivision::ThirtySecond.ticks(),
         }
     }
     fn label(self) -> &'static str {
         match self {
-            Self::Quarter => "1/4",
-            Self::Eighth => "1/8",
-            Self::Sixteenth => "1/16",
-            Self::ThirtySecond => "1/32",
+            Self::Quarter => EditDivision::Quarter.label(),
+            Self::Eighth => EditDivision::Eighth.label(),
+            Self::Sixteenth => EditDivision::Sixteenth.label(),
+            Self::ThirtySecond => EditDivision::ThirtySecond.label(),
         }
     }
 }

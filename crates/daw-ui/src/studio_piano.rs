@@ -8,8 +8,7 @@ const PIANO_RULER_H: f32 = 22.0;
 const PIANO_KEY_W: f32 = 58.0;
 
 fn snap_piano_tick(tick: i64, quantum: i64) -> i64 {
-    let step = quantum.max(1);
-    (tick.max(0).saturating_add(step / 2) / step) * step
+    nearest_edit_grid_tick(tick.max(0), 0, quantum.max(1))
 }
 
 /// Map a pointer Y inside the velocity lane to a bounded MIDI velocity.
