@@ -1071,6 +1071,7 @@ impl Source {
                             params.speed.to_bits().hash(h);
                             params.semitones.to_bits().hash(h);
                             params.seed.hash(h);
+                            clip.mode().hash(h);
                         }
                     }
                     let clip = clip.placement();
