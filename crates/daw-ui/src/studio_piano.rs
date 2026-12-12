@@ -571,13 +571,32 @@ impl Studio {
             }
             ui.add_space(EG_GRID);
             ui.label(egui::RichText::new("GRID").font(eg_mono(9.0)).color(EG_ASH));
+            let effective = self.effective_piano_division();
+            let shown = if self.piano_grid_mode == EditorGridMode::Adaptive {
+                format!("{} ADAPT", effective.label())
+            } else {
+                effective.label().to_string()
+            };
             egui::ComboBox::from_id_salt("piano_grid")
-                .selected_text(egui::RichText::new(self.piano_grid.label()).font(eg_mono(11.0)))
-                .width(55.0).show_ui(ui, |ui| {
-                     for grid in PIANO_GRIDS {
-                        ui.selectable_value(&mut self.piano_grid, grid, grid.label());
+                .selected_text(egui::RichText::new(shown).font(eg_mono(11.0)))
+                .width(78.0).show_ui(ui, |ui| {
+                    for division in EditDivision::ALL {
+                        let current = self.piano_grid_mode == EditorGridMode::Fixed
+                            && self.piano_edit_division == division;
+                        if ui.selectable_label(current, division.label()).clicked() {
+                            self.choose_piano_division(division);
+                        }
                     }
-                }).response.help("GRID", "draw on this grid or use it as the move increment.");
+                }).response.help("GRID", "draw on this grid or use it as the move increment. the chosen division is kept while adaptive is on.");
+            if eg_key(ui, "piano-grid-adapt", Vec2::new(56.0, 24.0), "ADAPT",
+                self.piano_grid_mode == EditorGridMode::Adaptive, EgKeyStyle::Toggle)
+                .help("ADAPTIVE GRID", "on: the grid follows zoom and shows the finest readable division. off: it stays at the chosen division.").clicked() {
+                self.piano_grid_mode = self.piano_grid_mode.toggled();
+            }
+            if eg_key(ui, "piano-snap", Vec2::new(50.0, 24.0), "SNAP", self.piano_snap, EgKeyStyle::Toggle)
+                .help("SNAP", "snap notes to the grid. off: notes move by single ticks.").clicked() {
+                self.piano_snap = !self.piano_snap;
+            }
             ui.label(egui::RichText::new("LENGTH").font(eg_mono(9.0)).color(EG_ASH));
             egui::ComboBox::from_id_salt("piano_length")
                 .selected_text(egui::RichText::new(self.piano_note_length.label()).font(eg_mono(11.0)))

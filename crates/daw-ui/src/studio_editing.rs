@@ -75,9 +75,12 @@ enum ArrangeGrid {
     Eighth,
     Sixteenth,
     ThirtySecond,
+    SixtyFourth,
+    OneTwentyEighth,
+    TwoFiftySixth,
 }
 
-const ARRANGE_GRIDS: [ArrangeGrid; 8] = [
+const ARRANGE_GRIDS: [ArrangeGrid; 11] = [
     ArrangeGrid::FourBars,
     ArrangeGrid::TwoBars,
     ArrangeGrid::Bar,
@@ -86,6 +89,9 @@ const ARRANGE_GRIDS: [ArrangeGrid; 8] = [
     ArrangeGrid::Eighth,
     ArrangeGrid::Sixteenth,
     ArrangeGrid::ThirtySecond,
+    ArrangeGrid::SixtyFourth,
+    ArrangeGrid::OneTwentyEighth,
+    ArrangeGrid::TwoFiftySixth,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +166,22 @@ impl ArrangeGrid {
             Self::Eighth => EditDivision::Eighth.ticks(),
             Self::Sixteenth => EditDivision::Sixteenth.ticks(),
             Self::ThirtySecond => EditDivision::ThirtySecond.ticks(),
+            Self::SixtyFourth => EditDivision::SixtyFourth.ticks(),
+            Self::OneTwentyEighth => EditDivision::OneTwentyEighth.ticks(),
+            Self::TwoFiftySixth => EditDivision::TwoFiftySixth.ticks(),
+        }
+    }
+
+    fn from_division(division: EditDivision) -> Self {
+        match division {
+            EditDivision::Half => Self::Half,
+            EditDivision::Quarter => Self::Quarter,
+            EditDivision::Eighth => Self::Eighth,
+            EditDivision::Sixteenth => Self::Sixteenth,
+            EditDivision::ThirtySecond => Self::ThirtySecond,
+            EditDivision::SixtyFourth => Self::SixtyFourth,
+            EditDivision::OneTwentyEighth => Self::OneTwentyEighth,
+            EditDivision::TwoFiftySixth => Self::TwoFiftySixth,
         }
     }
 
@@ -173,6 +195,9 @@ impl ArrangeGrid {
             Self::Eighth => EditDivision::Eighth.label(),
             Self::Sixteenth => EditDivision::Sixteenth.label(),
             Self::ThirtySecond => EditDivision::ThirtySecond.label(),
+            Self::SixtyFourth => EditDivision::SixtyFourth.label(),
+            Self::OneTwentyEighth => EditDivision::OneTwentyEighth.label(),
+            Self::TwoFiftySixth => EditDivision::TwoFiftySixth.label(),
         }
     }
 
@@ -197,6 +222,9 @@ impl ArrangeGrid {
             Self::Eighth => EditDivision::Eighth.label(),
             Self::Sixteenth => EditDivision::Sixteenth.label(),
             Self::ThirtySecond => EditDivision::ThirtySecond.label(),
+            Self::SixtyFourth => EditDivision::SixtyFourth.label(),
+            Self::OneTwentyEighth => EditDivision::OneTwentyEighth.label(),
+            Self::TwoFiftySixth => EditDivision::TwoFiftySixth.label(),
         }
     }
 
@@ -231,6 +259,59 @@ fn visible_grid_ticks(grid: ArrangeGrid, bar_ticks: i64, pixels_per_beat: f32) -
         }
         grid = coarser;
     }
+}
+
+/// Fixed keeps the chosen division at every zoom; Adaptive picks the finest
+/// division whose lines stay readable at the current zoom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EditorGridMode {
+    #[default]
+    Fixed,
+    Adaptive,
+}
+
+impl EditorGridMode {
+    const FILE: &str = "arrange-grid-mode";
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Adaptive => "adaptive",
+        }
+    }
+
+    /// Missing or invalid text means Fixed.
+    fn parse(text: &str) -> Self {
+        match text.trim() {
+            "adaptive" => Self::Adaptive,
+            _ => Self::Fixed,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Adaptive => "adaptive",
+        }
+    }
+
+    fn toggled(self) -> Self {
+        match self {
+            Self::Fixed => Self::Adaptive,
+            Self::Adaptive => Self::Fixed,
+        }
+    }
+}
+
+/// Finest note division from `coarsest` down to 1/256 whose neighbouring
+/// lines stay at least `GRID_MIN_PX` apart, or `None` when even `coarsest`
+/// is too dense.
+fn adaptive_note_division(px_per_quarter: f32, coarsest: EditDivision) -> Option<EditDivision> {
+    EditDivision::ALL
+        .into_iter()
+        .filter(|division| division.ticks() <= coarsest.ticks())
+        .take_while(|division| division.ticks() as f32 * px_per_quarter / PPQ as f32 >= GRID_MIN_PX)
+        .last()
 }
 
 /// Where the arrangement grid choice is remembered between sessions.
@@ -528,7 +609,7 @@ impl Studio {
         }
         let Some(anchor) = self.selected_arrangement_clips()
             .map(|(_, clip)| clip.start.ticks()).min() else { return false };
-        let grid = if by_bar { ArrangeGrid::Bar } else { self.grid };
+        let grid = if by_bar { ArrangeGrid::Bar } else { self.effective_arrange_grid() };
         let changes = &self.project.meter_changes;
         let initial = self.project.time_signature;
         let query = if direction < 0 { anchor.saturating_sub(1).max(0) } else { anchor };
@@ -598,7 +679,49 @@ impl Studio {
     }
 
     fn arrange_grid_ticks(&self) -> i64 {
-        self.grid.ticks(self.bar_ticks())
+        self.effective_arrange_grid().ticks(self.bar_ticks())
+    }
+
+    /// The Arrangement grid in force: the chosen one when Fixed, or the
+    /// finest readable at this zoom (one bar when none) when Adaptive.
+    fn effective_arrange_grid(&self) -> ArrangeGrid {
+        match self.arrange_grid_mode {
+            EditorGridMode::Fixed => self.grid,
+            EditorGridMode::Adaptive => adaptive_note_division(self.zoom, EditDivision::Half)
+                .map_or(ArrangeGrid::Bar, ArrangeGrid::from_division),
+        }
+    }
+
+    /// The Piano division in force, as above with Quarter as the fallback.
+    fn effective_piano_division(&self) -> EditDivision {
+        match self.piano_grid_mode {
+            EditorGridMode::Fixed => self.piano_edit_division,
+            EditorGridMode::Adaptive => adaptive_note_division(self.piano_zoom, EditDivision::Quarter)
+                .unwrap_or(EditDivision::Quarter),
+        }
+    }
+
+    fn set_arrange_grid_mode(&mut self, mode: EditorGridMode) {
+        if self.arrange_grid_mode == mode {
+            return;
+        }
+        self.arrange_grid_mode = mode;
+        if let Err(error) = self.settings.save(EditorGridMode::FILE, mode.key()) {
+            self.status = format!("could not save the grid mode: {error}");
+        } else {
+            self.status = format!("arrangement grid {}", mode.label());
+        }
+    }
+
+    /// A Piano division picked from the menu. Legacy divisions also update
+    /// the field the quantize and rate tools still read until 260-2C.
+    fn choose_piano_division(&mut self, division: EditDivision) {
+        self.piano_edit_division = division;
+        self.piano_grid_mode = EditorGridMode::Fixed;
+        self.piano_snap = true;
+        if let Some(legacy) = PianoGrid::from_division(division) {
+            self.piano_grid = legacy;
+        }
     }
 
     fn apply_grid_choice(&mut self, choice: GridChoice) {
@@ -609,6 +732,7 @@ impl Studio {
                 }
                 self.grid = grid;
                 self.snap = true;
+                self.arrange_grid_mode = EditorGridMode::Fixed;
                 self.status = format!("grid {} • snap on", grid.label());
             }
             GridChoice::SnapOff => {
@@ -628,10 +752,10 @@ impl Studio {
 }
 
 /// Arrangement pixels per beat.
-const ARRANGE_ZOOM: (f32, f32) = (8.0, 320.0);
+const ARRANGE_ZOOM: (f32, f32) = (8.0, 512.0);
 const ARRANGE_ZOOM_DEFAULT: f32 = 56.0;
 /// Piano roll pixels per beat.
-const PIANO_ZOOM: (f32, f32) = (20.0, 480.0);
+const PIANO_ZOOM: (f32, f32) = (20.0, 512.0);
 const PIANO_ZOOM_DEFAULT: f32 = 92.0;
 /// Audio clip editor magnification; 1 fits the clip to the panel.
 const AUDIO_ZOOM: (f32, f32) = (1.0, 64.0);
@@ -1231,16 +1355,16 @@ mod editing_tests {
     }
 
     #[test]
-    fn grid_offers_four_bars_to_a_thirty_second_and_follows_the_meter() {
+    fn grid_offers_four_bars_to_a_256th_and_follows_the_meter() {
         let bar = 4 * PPQ;
         let ticks: Vec<i64> = ARRANGE_GRIDS.iter().map(|g| g.ticks(bar)).collect();
-        assert_eq!(ticks, vec![16 * PPQ, 8 * PPQ, 4 * PPQ, 2 * PPQ, PPQ, PPQ / 2, PPQ / 4, PPQ / 8]);
+        assert_eq!(ticks, vec![16 * PPQ, 8 * PPQ, 4 * PPQ, 2 * PPQ, PPQ, PPQ / 2, PPQ / 4, PPQ / 8, PPQ / 16, PPQ / 32, PPQ / 64]);
         assert!(ticks.windows(2).all(|w| w[0] > w[1]), "coarsest to finest");
         // 6/8: a bar is three quarter notes.
         assert_eq!(ArrangeGrid::Bar.ticks(3 * PPQ), 3 * PPQ);
         assert_eq!(ArrangeGrid::FourBars.ticks(3 * PPQ), 12 * PPQ);
         assert_eq!(ARRANGE_GRIDS.first().unwrap().label(), "4 bars");
-        assert_eq!(ARRANGE_GRIDS.last().unwrap().label(), "1/32");
+        assert_eq!(ARRANGE_GRIDS.last().unwrap().label(), "1/256");
     }
 
     #[test]
@@ -1310,17 +1434,17 @@ mod editing_tests {
     }
 
     #[test]
-    fn grid_selector_steps_through_all_eight_resolutions_in_order() {
+    fn grid_selector_steps_through_all_eleven_resolutions_in_order() {
         let (mut studio, _) = studio_with_clip();
         studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::FourBars));
         let mut seen = vec![studio.grid];
-        for _ in 0..7 {
+        for _ in 0..10 {
             studio.step_arrange_grid(true);
             seen.push(studio.grid);
         }
-        assert_eq!(seen, ARRANGE_GRIDS.to_vec(), "finer walks 4 bars down to 1/32");
+        assert_eq!(seen, ARRANGE_GRIDS.to_vec(), "finer walks 4 bars down to 1/256");
         studio.step_arrange_grid(true);
-        assert_eq!(studio.grid, ArrangeGrid::ThirtySecond, "finer stops at 1/32");
+        assert_eq!(studio.grid, ArrangeGrid::TwoFiftySixth, "finer stops at 1/256");
         for expected in ARRANGE_GRIDS.iter().rev().skip(1) {
             studio.step_arrange_grid(false);
             assert_eq!(studio.grid, *expected);
@@ -1334,11 +1458,101 @@ mod editing_tests {
         assert_eq!(studio.status, "grid 2 bars • snap on");
         // Readout labels and the preference words round-trip.
         let lcd: Vec<&str> = ARRANGE_GRIDS.iter().map(|grid| grid.lcd_label()).collect();
-        assert_eq!(lcd, ["4BAR", "2BAR", "1BAR", "1/2", "1/4", "1/8", "1/16", "1/32"]);
+        assert_eq!(lcd, ["4BAR", "2BAR", "1BAR", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64", "1/128", "1/256"]);
+        for text in ["1/64", "1/128", "1/256"] {
+            assert!(eg_dot_matrix_width(text, 2.0) <= 64.0 - 4.0, "{text} fits the LCD");
+        }
         for grid in ARRANGE_GRIDS {
             assert_eq!(ArrangeGrid::parse(grid.key()), Some(grid));
         }
         assert_eq!(ArrangeGrid::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn precision_adaptive_thresholds_and_fixed_bypass() {
+        use EditDivision as D;
+        for (px, expected) in [
+            (47.99, D::Sixteenth),
+            (48.0, D::ThirtySecond),
+            (96.0, D::SixtyFourth),
+            (192.0, D::OneTwentyEighth),
+            (383.99, D::OneTwentyEighth),
+            (384.0, D::TwoFiftySixth),
+        ] {
+            assert_eq!(adaptive_note_division(px, D::Half), Some(expected), "{px}");
+        }
+        assert_eq!(adaptive_note_division(20.0, D::Quarter), Some(D::Eighth));
+        assert_eq!(adaptive_note_division(8.0, D::Half), Some(D::Quarter));
+        assert_eq!(adaptive_note_division(2.0, D::Half), None);
+
+        let (mut studio, _) = studio_with_clip();
+        // Defaults, and old preference words still parse.
+        assert_eq!(studio.arrange_grid_mode, EditorGridMode::Fixed);
+        assert_eq!(studio.piano_grid_mode, EditorGridMode::Fixed);
+        assert_eq!(studio.effective_piano_division(), D::Sixteenth);
+        assert!(studio.piano_snap);
+        for old in ["4bars", "2bars", "bar", "1/2", "1/4", "1/8", "1/16", "1/32"] {
+            assert!(ArrangeGrid::parse(old).is_some(), "{old}");
+        }
+        assert_eq!(EditorGridMode::parse(""), EditorGridMode::Fixed);
+        assert_eq!(EditorGridMode::parse("garbage"), EditorGridMode::Fixed);
+        assert_eq!(EditorGridMode::parse("adaptive\n"), EditorGridMode::Adaptive);
+        // Fixed 1/256 at 56 px keeps its quantum: 38 -> 45, SNAP off keeps 38.
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::TwoFiftySixth));
+        studio.zoom = 56.0;
+        let (signature, changes) = (studio.project.time_signature, studio.project.meter_changes.clone());
+        let grid = studio.effective_arrange_grid();
+        assert_eq!(grid, ArrangeGrid::TwoFiftySixth);
+        assert_eq!(snap_timeline_tick(signature, &changes, grid, true, 38), 45);
+        assert_eq!(snap_timeline_tick(signature, &changes, grid, false, 38), 38);
+        assert_eq!(visible_grid_ticks(grid, studio.bar_ticks(), 56.0), 120, "paint thins, snap does not");
+        // Adaptive follows zoom and keeps the fixed choice; zoom, mode and
+        // grid alone neither dirty the project nor touch history.
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let (before, revision, dirty) = (studio.project.clone(), studio.history.revision(), studio.dirty);
+        studio.arrange_grid_mode = EditorGridMode::Adaptive;
+        for (zoom, expected) in [(8.0, ArrangeGrid::Quarter), (47.99, ArrangeGrid::Sixteenth),
+            (48.0, ArrangeGrid::ThirtySecond), (512.0, ArrangeGrid::TwoFiftySixth)] {
+            studio.zoom = zoom;
+            assert_eq!(studio.effective_arrange_grid(), expected, "zoom {zoom}");
+        }
+        assert_eq!(studio.grid, ArrangeGrid::TwoFiftySixth, "adaptive keeps the fixed choice");
+        studio.piano_grid_mode = EditorGridMode::Adaptive;
+        studio.piano_zoom = 20.0;
+        assert_eq!(studio.effective_piano_division(), D::Eighth);
+        studio.piano_zoom = 512.0;
+        assert_eq!(studio.effective_piano_division(), D::TwoFiftySixth);
+        assert_eq!(studio.piano_edit_division, D::Sixteenth);
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.history.revision(), revision);
+        assert_eq!(studio.dirty, dirty);
+        // Picking a legacy spacing explicitly returns to Fixed.
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::Eighth));
+        assert_eq!(studio.arrange_grid_mode, EditorGridMode::Fixed);
+        // Piano: finer choices never overwrite the legacy field; legacy ones do.
+        studio.choose_piano_division(D::SixtyFourth);
+        assert_eq!((studio.piano_edit_division, studio.piano_grid), (D::SixtyFourth, PianoGrid::Sixteenth));
+        assert_eq!(studio.effective_piano_division(), D::SixtyFourth);
+        studio.choose_piano_division(D::Eighth);
+        assert_eq!(studio.piano_grid, PianoGrid::Eighth);
+        // Zoom bounds.
+        assert_eq!(ARRANGE_ZOOM, (8.0, 512.0));
+        assert_eq!(PIANO_ZOOM, (20.0, 512.0));
+    }
+
+    #[test]
+    fn arrange_grid_mode_persists_and_defaults_to_fixed() {
+        let dir = std::env::temp_dir().join(format!("rusty-grid-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut studio, _) = studio_with_clip();
+        studio.settings.config_dir = Some(dir.clone());
+        studio.set_arrange_grid_mode(EditorGridMode::Adaptive);
+        let saved = read_pref(Some(&dir), EditorGridMode::FILE).unwrap();
+        assert_eq!(EditorGridMode::parse(&saved), EditorGridMode::Adaptive);
+        studio.set_arrange_grid_mode(EditorGridMode::Fixed);
+        assert_eq!(EditorGridMode::parse(&read_pref(Some(&dir), EditorGridMode::FILE).unwrap()), EditorGridMode::Fixed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

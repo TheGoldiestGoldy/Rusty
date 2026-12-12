@@ -724,7 +724,7 @@ impl Studio {
             return;
         }
         let raw_tick = self.tick_at_frame(self.playhead_frame);
-        let paste_tick = snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.grid, self.snap, raw_tick);
+        let paste_tick = snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.effective_arrange_grid(), self.snap, raw_tick);
         let first_tick = clips.iter().map(|(_, clip)| clip.start.ticks()).min().unwrap_or(0);
         self.insert_clip_copies(clips, paste_tick.saturating_sub(first_tick), false);
     }
@@ -950,7 +950,7 @@ impl Studio {
         let ticks = if self.project.meter_changes.is_empty() {
             grid_move_delta(earliest, raw_ticks, self.snap, self.arrange_grid_ticks())
         } else {
-            snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.grid, self.snap, earliest.saturating_add(raw_ticks)) - earliest
+            snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.effective_arrange_grid(), self.snap, earliest.saturating_add(raw_ticks)) - earliest
         };
         ticks.clamp(-earliest, i64::MAX - latest)
     }

@@ -136,6 +136,16 @@ enum PianoGrid {
     ThirtySecond,
 }
 impl PianoGrid {
+    /// The legacy value for a division, when the old four-value list has one.
+    fn from_division(division: EditDivision) -> Option<Self> {
+        match division {
+            EditDivision::Quarter => Some(Self::Quarter),
+            EditDivision::Eighth => Some(Self::Eighth),
+            EditDivision::Sixteenth => Some(Self::Sixteenth),
+            EditDivision::ThirtySecond => Some(Self::ThirtySecond),
+            _ => None,
+        }
+    }
     fn ticks(self) -> i64 {
         match self {
             Self::Quarter => EditDivision::Quarter.ticks(),
@@ -433,6 +443,10 @@ pub struct Studio {
     scale_highlight: bool,
     scale_lock: bool,
     piano_grid: PianoGrid,
+    /// Piano editing division and its mode and snap toggle (session-local).
+    piano_edit_division: EditDivision,
+    piano_grid_mode: EditorGridMode,
+    piano_snap: bool,
     piano_note_length: PianoGrid,
     piano_selected: Option<PianoNoteId>,
     piano_scroll_clip: Option<BTreeSet<u64>>,
@@ -507,6 +521,8 @@ pub struct Studio {
     snap: bool,
     /// Arrangement grid spacing used by snapping and keyboard moves.
     grid: ArrangeGrid,
+    /// Fixed or Adaptive Arrangement grid (saved as `arrange-grid-mode`).
+    arrange_grid_mode: EditorGridMode,
     /// Tracks selected by modifier clicks or a rubber band, besides
     /// `selected_track` (the focused one).
     selected_tracks: Vec<u64>,
@@ -785,6 +801,8 @@ impl Studio {
     fn with_sample_rate(sample_rate: u32) -> Self {
         let settings = AppSettings::load(default_config_dir());
         let grid = load_arrange_grid();
+        let arrange_grid_mode = read_pref(settings.config_dir.as_deref(), EditorGridMode::FILE)
+            .map_or_else(EditorGridMode::default, |text| EditorGridMode::parse(&text));
         let (duration, step_pref_result) = StepDivision::load(&settings, grid);
         let automation_record_mode = settings.automation_record_mode;
         let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
@@ -1054,6 +1072,9 @@ impl Studio {
             scale_highlight: true,
             scale_lock: false,
             piano_grid: PianoGrid::Sixteenth,
+            piano_edit_division: EditDivision::Sixteenth,
+            piano_grid_mode: EditorGridMode::Fixed,
+            piano_snap: true,
             piano_note_length: PianoGrid::Quarter,
             piano_selected: None,
             piano_scroll_clip: None,
@@ -1126,6 +1147,7 @@ impl Studio {
             zoom: 56.0,
             snap: true,
             grid,
+            arrange_grid_mode,
             selected_tracks: Vec::new(),
             piano_zoom: PIANO_ZOOM_DEFAULT,
             audio_zoom: 1.0,

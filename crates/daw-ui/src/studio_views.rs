@@ -1251,7 +1251,7 @@ impl Studio {
             painter.rect_stroke(rect.shrink(1.5), 3.0, Stroke::new(1.0_f32, EG_EMBER.gamma_multiply(0.35)),
                 egui::StrokeKind::Inside);
         }
-        let text = self.grid.lcd_label();
+        let text = self.effective_arrange_grid().lcd_label();
         let color = if self.snap { EG_EMBER } else { EG_EMBER.gamma_multiply(0.5) };
         eg_dot_matrix(&painter, Pos2::new(rect.center().x - eg_dot_matrix_width(text, 2.0) * 0.5, rect.top() + 4.0),
             text, 2.0, color, self.snap);
@@ -1299,6 +1299,11 @@ impl Studio {
         if eg_key(ui, "grid_snap", Vec2::new(50.0, 22.0), "SNAP", self.snap, EgKeyStyle::Toggle)
             .help("SNAP", "snap clips to the grid. key q.").clicked() {
             self.snap = !self.snap;
+        }
+        let adaptive = self.arrange_grid_mode == EditorGridMode::Adaptive;
+        if eg_key(ui, "grid_mode", Vec2::new(56.0, 22.0), "ADAPT", adaptive, EgKeyStyle::Toggle)
+            .help("ADAPTIVE GRID", "on: the grid follows zoom and shows the finest readable division. off: it stays at the chosen division. the chosen division is kept.").clicked() {
+            self.set_arrange_grid_mode(self.arrange_grid_mode.toggled());
         }
     }
 
@@ -1406,7 +1411,7 @@ impl Studio {
         let mut band_start: Option<Pos2> = None;
         let mut gesture_done: Option<GestureDone> = None;
         let gesture = self.arrange_gesture.clone();
-        let (grid_now, snap_now) = (self.grid, self.snap);
+        let (grid_now, snap_now) = (self.effective_arrange_grid(), self.snap);
         let grid_now_ticks = self.arrange_grid_ticks();
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
@@ -1438,6 +1443,7 @@ impl Studio {
         let mut automation_target = None;
         let automation_returns: Vec<_> = self.project.returns().map(|track| (track.id, track.name.clone())).collect();
         self.arrangement_overview(ui, end_tick);
+        let effective_grid = self.effective_arrange_grid();
         let live_clap_controls = &self.live_clap_controls;
         let live_plugin_runtimes = &self.live_plugin_runtimes;
         let mut loop_edit = None;
@@ -2244,7 +2250,7 @@ impl Studio {
                         let tick_to_frame = |tick: i64| tempo_map
                             .sample_frame_at(MusicalTime::from_ticks(tick.max(0)), rate).unwrap_or(0);
                         let (signature, meters, grid, snap) = (self.project.time_signature,
-                            &self.project.meter_changes, self.grid, self.snap);
+                            &self.project.meter_changes, effective_grid, self.snap);
                         let snap = |tick| snap_timeline_tick(signature, meters, grid, snap, tick);
                         let geometry = TakeLaneGeometry {
                             left: canvas.left(), right: canvas.right(), zoom: self.zoom,
@@ -2742,7 +2748,7 @@ impl Studio {
                     ClipTrimEdge::Left => start,
                     ClipTrimEdge::Right => start.saturating_add(clip.duration.ticks()),
                 };
-                snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.grid, self.snap, anchor.saturating_add(raw_ticks)) - anchor
+                snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.effective_arrange_grid(), self.snap, anchor.saturating_add(raw_ticks)) - anchor
             } else { raw_ticks };
             self.apply_clip_trim(id, edge, tick_delta);
         }
