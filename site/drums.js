@@ -4,6 +4,16 @@
   if (!pads) return;
 
   const KITS = ["Boom", "Punch", "Tight", "Dust", "Steel", "Studio Rock", "Tape Room", "Dry Break", "Live House"];
+  const RECORDED_KITS = {
+    "Big Rusty Drums": {
+      Rim: "Sidestick", Clap: "Rimshot", "Snare B": "Brush Snare",
+      Cowbell: "Ride Bell", Conga: "Floor Tom", Shaker: "Stack",
+    },
+    "Virtuosity Drums": {
+      Rim: "Cross-stick", Clap: "Stickshot", "Snare B": "Snare Off", "Mid Tom": "Tom Rim",
+      Cowbell: "Ride Bell", Conga: "Flat Ride", Shaker: "Sizzle",
+    },
+  };
   const VOICES = ["Kick", "Rim", "Snare", "Clap", "Snare B", "Low Tom", "Closed Hat", "Mid Tom",
     "Pedal Hat", "High Tom", "Open Hat", "Cowbell", "Conga", "Crash", "Shaker", "Ride"];
   const PAD_ORDER = [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3];
@@ -187,9 +197,21 @@
     for (let i = 0; i < repeat; i++) paint.fillRect(left + span * i / repeat, height - 14, 3, 4);
   }
 
+  function voiceName(voice) {
+    const name = VOICES[voice];
+    return RECORDED_KITS[kit]?.[name] ?? name;
+  }
+
+  function labelRow(voice) {
+    const name = voiceName(voice);
+    rowEls[voice].textContent = name.toLowerCase();
+    rowEls[voice].setAttribute("aria-label", `Audition ${name}`);
+    stepEls[voice].forEach((button, s) => button.setAttribute("aria-label", `${name} step ${s + 1}`));
+  }
+
   function selectPad(voice) {
     selected = voice;
-    ui("padName").textContent = VOICES[voice].toLowerCase();
+    ui("padName").textContent = voiceName(voice).toLowerCase();
     padEls.forEach((pad, i) => pad.classList.toggle("sel", i === voice));
     rowEls.forEach((row, i) => row.classList.toggle("sel", i === voice));
     for (const { id, key, format } of controls) {
@@ -308,10 +330,20 @@
   });
 
   for (const name of KITS) kitSelect.add(new Option(name, name));
+  const recordedOptions = document.createElement("optgroup");
+  recordedOptions.label = "Recorded kits";
+  for (const name of Object.keys(RECORDED_KITS)) recordedOptions.appendChild(new Option(name, name));
+  kitSelect.appendChild(recordedOptions);
   kitSelect.addEventListener("change", () => {
     kit = kitSelect.value;
     kitRequest++;
-    drawWave();
+    padEls.forEach((pad, voice) => {
+      const name = voiceName(voice);
+      pad.lastElementChild.textContent = name.toLowerCase();
+      pad.setAttribute("aria-label", name + " pad");
+    });
+    rowEls.forEach((_, voice) => labelRow(voice));
+    selectPad(selected);
     prepareKit().then((ready) => { if (ready && !playing && !starting) trigger(selected, ctx.currentTime); });
   });
   kitStatus.textContent = "play a pad to load";
@@ -376,8 +408,6 @@
       name.type = "button";
       name.className = "row-name";
       name.classList.toggle("sel", voice === selected);
-      name.setAttribute("aria-label", `Audition ${VOICES[voice]}`);
-      name.textContent = VOICES[voice].toLowerCase();
       name.addEventListener("click", () => audition(voice));
       seq.appendChild(name);
       rowEls[voice] = name;
@@ -388,7 +418,6 @@
         button.type = "button";
         button.dataset.voice = voice;
         button.dataset.step = s;
-        button.setAttribute("aria-label", `${VOICES[voice]} step ${s + 1}`);
         button.addEventListener("click", (event) => {
           // A painted mouse stroke already applied the edit on pointerdown.
           if (event.detail && mousePainted) return;
@@ -401,6 +430,7 @@
         seq.appendChild(button);
         stepEls[voice].push(button);
       }
+      labelRow(voice);
     });
     renderPattern();
   }
@@ -511,6 +541,11 @@
     }
     shown = index;
     ui("rackPosition").textContent = index < 0 ? "step —" : `step ${index + 1} / ${steps}`;
+    const beatScreen = ui("beatScreen");
+    if (beatScreen && index >= 0 && index % division === 0 && !reduceMotion.matches) {
+      beatScreen.dataset.pose = beatScreen.dataset.pose === "b" ? "a" : "b";
+      ui("beatCatStep").textContent = String(Math.floor(index / division) + 1).padStart(2, "0");
+    }
     if (index < 0) return;
     countEls[index].classList.add("play");
     stepEls.forEach((row) => row[index].classList.add("play"));

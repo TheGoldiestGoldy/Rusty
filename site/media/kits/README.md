@@ -23,3 +23,12 @@ Use variation 01 for matching voices. The rack's alternate slots use
 `perc_02` (conga) and `crash_02` (ride). These are synthesized sound substitutes
 for the corresponding rack slots. Encode the WAV files using
 `ffmpeg -i INPUT.wav -c:a libmp3lame -b:a 96k OUTPUT.mp3`.
+
+## Recorded browser kits
+
+The dropdown's recorded kits use stereo one-shots from two CC0 libraries.
+The per-kit credits list the pinned source, recording used for each pad, and
+its browser encoding settings.
+
+- [Big Rusty Drums](big-rusty-drums-kit/ATTRIBUTION.md) by Karoryfer Samples.
+- [Virtuosity Drums](virtuosity-drums-kit/ATTRIBUTION.md) by Versilian Studios and Karoryfer Samples, played by Austin McMahon.
