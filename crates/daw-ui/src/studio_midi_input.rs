@@ -1031,10 +1031,11 @@ impl Studio {
                         }
                     } else { self.midi_clock_outputs.remove(&name); }
                 }
-                if let Some(output) = self.midi_clock_outputs.get_mut(&name) {
-                    if ui.add(egui::DragValue::new(&mut output.offset_ms).range(-250..=250).prefix("offset ").suffix(" ms")).changed() {
-                        self.midi_clock_offsets.insert(name.clone(),output.offset_ms);
-                    }
+                if let Some(output) = self.midi_clock_outputs.get_mut(&name)
+                    && ui.add(egui::DragValue::new(&mut output.offset_ms)
+                        .range(-250..=250).prefix("offset ").suffix(" ms")).changed()
+                {
+                    self.midi_clock_offsets.insert(name.clone(), output.offset_ms);
                 }
             });
         }
