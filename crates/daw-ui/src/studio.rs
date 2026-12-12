@@ -494,6 +494,10 @@ pub struct Studio {
     /// Scene playing by launch and the frame it started, for scene follow.
     session_scene: Option<(u64, u64)>,
     playback_view: View,
+    session_trace_readers: Vec<(u64, SessionTraceReader)>,
+    session_mix_reader: Option<SessionMixerTrace>,
+    session_performance: Option<SessionPerformanceCapture>,
+    pending_performance_scene: Option<PendingPerformanceScene>,
     session_meters: HashMap<u64, Arc<daw_engine::session::SlotMeter>>,
     project_path: Option<PathBuf>,
     search: String,
@@ -782,6 +786,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -810,6 +815,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(bass_notes)),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -842,6 +848,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::new(chord_notes)),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -1077,6 +1084,10 @@ impl Studio {
             session_gate: None,
             session_scene: None,
             playback_view: View::Arrangement,
+            session_trace_readers: Vec::new(),
+            session_mix_reader: None,
+            session_performance: None,
+            pending_performance_scene: None,
             session_meters: HashMap::new(),
             project_path: None,
             search: String::new(),
@@ -1338,6 +1349,7 @@ impl Studio {
             }),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -1425,6 +1437,7 @@ impl Studio {
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -1780,7 +1793,13 @@ impl Studio {
         if enable_live {
             self.soundfont_handles.clear();
         }
-        let clock = if session {
+        let has_performance = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .any(|clip| clip.session_capture.is_some());
+        let clock = if session || has_performance {
             Some(Arc::new(daw_engine::session::SessionClock::with_meter(
                 &self.project.tempo_map,
                 self.sample_rate,
@@ -1792,7 +1811,9 @@ impl Studio {
         };
         if enable_live {
             self.session_meters.clear();
+            self.session_trace_readers.clear();
         }
+        let mut trace_readers = Vec::new();
         let mut builder = GraphBuilder::new(self.sample_rate);
         let click_source = builder.project_timeline(
             &self.project.tempo_map,
@@ -2026,7 +2047,8 @@ impl Studio {
                     // Session one more node, the lane, plays every slot clip
                     // of the track with one instrument and one effect chain.
                     let mut nodes = vec![(Self::track_midi_node(track.id)?, None)];
-                    if let Some(clock) = &clock
+                    if session
+                        && let Some(clock) = &clock
                         && !track.session_slots.is_empty()
                     {
                         let pads = track_pad_grooves(track);
@@ -2046,7 +2068,7 @@ impl Studio {
                                 .with_envelopes(self.session_clip_envelopes(track, clip))
                             })
                             .collect();
-                        let session_lane = Self::session_lane(
+                        let mut session_lane = Self::session_lane(
                             &mut self.session_meters,
                             self.session_active
                                 .get(&track.id)
@@ -2056,7 +2078,39 @@ impl Studio {
                             voices,
                             self.project.follow_seed(),
                         );
+                        if enable_live {
+                            trace_readers.push((track.id, session_lane.enable_performance_trace()));
+                        }
                         nodes.push((Self::session_midi_node(track.id)?, Some(session_lane)));
+                    } else if let Some(clock) = &clock
+                        && !session
+                    {
+                        let clips = self.performance_clips(track);
+                        if !clips.is_empty() {
+                            let pads = track_pad_grooves(track);
+                            let voices = clips
+                                .iter()
+                                .map(|clip| {
+                                    let groove = self.clip_groove_plan(clip);
+                                    daw_engine::session::SessionVoice::new_grooved(
+                                        clip,
+                                        groove.as_ref(),
+                                        pads.as_ref(),
+                                        &self.project.tempo_map,
+                                    )
+                                    .with_envelopes(self.session_clip_envelopes(track, clip))
+                                })
+                                .collect();
+                            let replay = self.performance_replay_cues(&clips);
+                            let lane = daw_engine::session::SessionLane::new(
+                                Arc::clone(clock),
+                                lane,
+                                voices,
+                                None,
+                            )
+                            .with_performance_replay(replay);
+                            nodes.push((Self::session_midi_node(track.id)?, Some(lane)));
+                        }
                     }
                     for (id, session_lane) in nodes {
                         // The monitor owns plug-in state capture; the lane's
@@ -2568,7 +2622,11 @@ impl Studio {
                         // Arrangement: one node per track plays all its clips, so
                         // the track's effects run once and clips add no nodes.
                         let mut lane = Vec::new();
-                        for clip in &track.clips {
+                        for clip in track
+                            .clips
+                            .iter()
+                            .filter(|clip| clip.session_capture.is_none())
+                        {
                             let ClipKind::Audio(audio) = &clip.kind else {
                                 continue;
                             };
@@ -2609,6 +2667,35 @@ impl Studio {
                         }
                         let id = Self::track_audio_node(track.id)?;
                         let mut spec = NodeSpec::audio(id, Source::prepared_clip_lane(lane));
+                        if let Some(clock) = &clock {
+                            let clips = self.performance_clips(track);
+                            if !clips.is_empty() {
+                                let voices = clips
+                                    .iter()
+                                    .map(|clip| {
+                                        self.performance_audio_voice(
+                                            track,
+                                            clip,
+                                            &mut live_media,
+                                            &resident_pcm,
+                                            stream_live,
+                                            stream_offline,
+                                        )
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                let replay = self.performance_replay_cues(&clips);
+                                spec.session = Some(
+                                    daw_engine::session::SessionLane::new(
+                                        Arc::clone(clock),
+                                        0,
+                                        voices,
+                                        None,
+                                    )
+                                    .with_performance_replay(replay),
+                                );
+                                spec.session_fader_audible = self.project.track_audible(track);
+                            }
+                        }
                         if post_fader_bus.is_none() {
                             spec.gain = self.project.source_gain(track);
                             spec.pan = track.pan;
@@ -2692,7 +2779,7 @@ impl Studio {
                         spec.gain = self.project.source_gain(track);
                         spec.pan = track.pan;
                     }
-                    spec.session = Some(Self::session_lane(
+                    let mut session_lane = Self::session_lane(
                         &mut self.session_meters,
                         self.session_active
                             .get(&track.id)
@@ -2701,7 +2788,11 @@ impl Studio {
                         lane,
                         voices,
                         self.project.follow_seed(),
-                    ));
+                    );
+                    if enable_live {
+                        trace_readers.push((track.id, session_lane.enable_performance_trace()));
+                    }
+                    spec.session = Some(session_lane);
                     spec.effects = effect_rack(
                         &mut self.effect_params,
                         enable_live,
@@ -2919,6 +3010,8 @@ impl Studio {
         }
         graph.set_spatial_reservation(spatial_budget.reserved);
         if enable_live {
+            self.session_trace_readers = trace_readers;
+            self.session_mix_reader = session.then(|| graph.enable_session_mix_trace());
             self.live_routes = live_routes;
         } else {
             self.offline_routes = live_routes;
@@ -2946,7 +3039,11 @@ impl Studio {
             };
             // Time order, so a clip's controller reset at its end lands before
             // the next clip's first value on a shared frame.
-            let mut clips: Vec<&Clip> = track.clips.iter().collect();
+            let mut clips: Vec<&Clip> = track
+                .clips
+                .iter()
+                .filter(|clip| clip.session_capture.is_none())
+                .collect();
             clips.sort_by_key(|clip| clip.start.ticks());
             // Drum-pad swing, built once per track.
             let pads = track_pad_grooves(track);
@@ -3055,6 +3152,20 @@ impl Studio {
         capture: Option<TrackCapture>,
         recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
     ) {
+        self.start_playback_inner(select_first_scene, capture, recording, false);
+    }
+
+    fn start_playback_inner(
+        &mut self,
+        select_first_scene: bool,
+        capture: Option<TrackCapture>,
+        recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
+        record_performance: bool,
+    ) {
+        if self.session_performance.is_some() {
+            self.error = Some("finish the arrangement recording before starting playback".into());
+            return;
+        }
         if self.settings.calibration_job.is_some() {
             self.error = Some("finish the latency measurement before playing".into());
             return;
@@ -3177,7 +3288,12 @@ impl Studio {
         } else {
             EngineCommand::Play
         };
-        if driver.controller().immediate(play).is_err() {
+        if record_performance {
+            if !self.prepare_arrangement_performance(&mut driver, true) {
+                self.playing = false;
+                return;
+            }
+        } else if driver.controller().immediate(play).is_err() {
             self.error = Some("cannot queue playback on the audio engine".into());
             self.playing = false;
             return;
@@ -3191,7 +3307,9 @@ impl Studio {
         self.sync_live_midi();
         self.playing = true;
         self.playback_upkeep();
-        self.status = "playing through the native audio engine".into();
+        if !record_performance {
+            self.status = "playing through the native audio engine".into();
+        }
     }
 
     fn pause_playback(&mut self) {
@@ -3214,7 +3332,9 @@ impl Studio {
         } else {
             "paused".into()
         };
-        self.start_midi_monitor();
+        if self.session_performance.is_none() {
+            self.start_midi_monitor();
+        }
     }
 
     fn stop_playback(&mut self) {
@@ -3237,7 +3357,9 @@ impl Studio {
         } else {
             "stopped".into()
         };
-        self.start_midi_monitor();
+        if self.session_performance.is_none() {
+            self.start_midi_monitor();
+        }
     }
 
     /// Apply a project edit to the sound. While the Arrangement plays, the
@@ -3254,7 +3376,8 @@ impl Studio {
     /// changes (backend, rate) or while recording-related routing changes,
     /// where the take's clock must not be rebased.
     fn restart_stream(&mut self) {
-        if self.recorder.is_some()
+        if self.session_performance.is_some()
+            || self.recorder.is_some()
             || self
                 .midi_take
                 .as_ref()
@@ -3647,6 +3770,11 @@ impl Studio {
     }
 
     fn open_project(&mut self) {
+        if self.session_performance.is_some() {
+            self.error =
+                Some("finish the arrangement recording before opening another project".into());
+            return;
+        }
         if self.recorder.is_some() {
             self.error = Some("finish the wav take before opening a different project.".into());
             return;
@@ -3659,6 +3787,11 @@ impl Studio {
     /// Loading through the File menu and through --project shares one path.
     /// Invalid or missing files leave the current project intact.
     fn load_project_path(&mut self, path: PathBuf) {
+        if self.session_performance.is_some() {
+            self.error =
+                Some("finish the arrangement recording before opening another project".into());
+            return;
+        }
         self.midi_close_outputs();
         if self.recorder.is_some() {
             self.error =
@@ -3760,7 +3893,10 @@ impl Studio {
         crate::project_media::resolve_project_references(&mut project, path)?;
         project
             .prepare_session()
-            .map_err(|error| format!("invalid session project: {error}"))?;
+            .map_err(|error| match project.captured_clip_problem() {
+                Some(problem) => format!("invalid session project: {problem}"),
+                None => format!("invalid session project: {error}"),
+            })?;
         project
             .validate_groups()
             .map_err(|error| format!("invalid project routing: {error}"))?;
@@ -4392,6 +4528,8 @@ impl eframe::App for Studio {
         self.computer_keyboard_input(ctx);
         self.midi_mappings_window(ctx);
         self.poll_session_recording();
+        self.poll_performance_scene();
+        self.poll_arrangement_performance();
         if self
             .midi_take
             .as_ref()
@@ -4444,6 +4582,7 @@ impl eframe::App for Studio {
             || self.export_job.is_some()
             || self.track_print_job.is_some()
             || self.recorder.is_some()
+            || self.session_performance.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -4752,6 +4891,8 @@ include!("studio_midi_lanes.rs");
 include!("studio_midi_files.rs");
 include!("studio_session.rs");
 include!("studio_session_recording.rs");
+include!("studio_session_performance.rs");
+include!("studio_session_mix.rs");
 include!("studio_hover_help.rs");
 include!("studio_recording.rs");
 include!("studio_input_calibration.rs");

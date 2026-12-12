@@ -602,6 +602,7 @@ mod step_sequencer_tests {
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,

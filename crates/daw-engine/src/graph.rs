@@ -984,6 +984,9 @@ pub struct NodeSpec {
     pub session_fader_audible: bool,
     session_gain: Option<crate::session::SessionFaderValue>,
     session_pan: Option<crate::session::SessionFaderValue>,
+    /// External audition/input can leave MIDI or DSP history outside the
+    /// recorded slot timeline. Kept until a freshly compiled graph plays.
+    live_monitor_history: bool,
     pub latency_samples: usize,
     pub source: Source,
     pub effects: EffectRack,
@@ -1104,6 +1107,7 @@ impl NodeSpec {
             session_fader_audible: true,
             session_gain: None,
             session_pan: None,
+            live_monitor_history: false,
             latency_samples: 0,
             source,
             effects: EffectRack::default(),
@@ -1124,7 +1128,32 @@ impl NodeSpec {
         let pan = self.session_pan.map_or(pan, |envelope| envelope.at(frame));
         (gain, pan)
     }
-    /// Deliver one MIDI message to this node's instrument and live plug-ins.
+
+    #[inline]
+    fn observe_live_monitor(
+        &mut self,
+        input: StereoFrame,
+        pre_fx: StereoFrame,
+        post_fx: StereoFrame,
+        has_pre_fx_tap: bool,
+    ) {
+        if self.live_monitor_history {
+            return;
+        }
+        self.live_monitor_history = if matches!(self.source, Source::LiveInput { .. }) {
+            input != StereoFrame::ZERO
+        } else if self.kind == NodeKind::MidiTrack && self.session.is_none() {
+            // A routed CC may also operate a mapped mixer control. Observe
+            // actual monitor-channel sound so its silent Track route alone
+            // does not invalidate the recorded Remote move.
+            // An armed track can hear a Pre FX tap before an insert produces
+            // any output on the monitor's own channel.
+            post_fx != StereoFrame::ZERO || has_pre_fx_tap && pre_fx != StereoFrame::ZERO
+        } else {
+            false
+        };
+    }
+
     pub(crate) fn live_midi(&mut self, channel: u8, message: LiveMidiMessage, sample_rate: u32) {
         self.live_midi_at(0, channel, message, sample_rate);
     }
@@ -1469,6 +1498,7 @@ pub struct AudioGraph {
     midi_rack_leaves: Vec<Vec<usize>>,
     midi_rack_adoption: Vec<bool>,
     session_curve_nodes: Vec<usize>,
+    session_mix_trace: Option<crate::session::SessionMixerTraceWriter>,
     session_curve_actions: Vec<crate::session::SessionEnvelopeAction>,
     edges: Vec<Edge>,
     outgoing: Vec<Vec<usize>>,
@@ -1829,9 +1859,13 @@ impl AudioGraph {
     }
 
     fn offline_media_sources(&self) -> impl Iterator<Item = &OfflineLaneClip> {
-        self.nodes
-            .iter()
-            .flat_map(|node| node.source.offline_lane_clips())
+        self.nodes.iter().flat_map(|node| {
+            node.source.offline_lane_clips().chain(
+                node.session
+                    .iter()
+                    .flat_map(crate::session::SessionLane::offline_media),
+            )
+        })
     }
 
     /// Bind the reader's episode counter before handing the graph to playback.
@@ -1848,6 +1882,142 @@ impl AudioGraph {
         for node in &mut self.nodes {
             node.queue_session(launch, now);
         }
+    }
+
+    pub(crate) fn apply_session_scene_clock(
+        &mut self,
+        update: &mut crate::session::SessionSceneClockUpdate,
+    ) {
+        update.old_transport = Some(std::mem::replace(
+            &mut self.plugin_transport,
+            update.transport.clone(),
+        ));
+        for node in &mut self.nodes {
+            if matches!(
+                node.source,
+                Source::Metronome { .. } | Source::TimelineMetronome { .. }
+            ) {
+                update.old_clicks.push(std::mem::replace(
+                    &mut node.source,
+                    Source::TimelineMetronome {
+                        timeline: update.transport.clone(),
+                        click: (0, 0, false),
+                    },
+                ));
+            }
+            if let Some(lane) = &mut node.session {
+                update
+                    .old_clocks
+                    .push(lane.replace_scene_clock(std::sync::Arc::clone(&update.clock)));
+                lane.queue_at(&update.launch, update.frame, Some(update.tick));
+            }
+        }
+    }
+
+    pub fn enable_session_mix_trace(&mut self) -> crate::session::SessionMixerTrace {
+        let (writer, reader) = crate::session::SessionMixerTraceWriter::new();
+        self.session_mix_trace = Some(writer);
+        reader
+    }
+
+    pub(crate) fn trace_session_mixer(&mut self, frame: u64, command: crate::EngineCommand) {
+        if let Some(trace) = &mut self.session_mix_trace {
+            trace.write(frame, command);
+        }
+    }
+
+    pub(crate) fn set_session_trace(&mut self, frame: u64, enabled: bool) {
+        if let Some(trace) = &mut self.session_mix_trace {
+            use crate::EngineCommand;
+            trace.enabled(enabled);
+            if enabled {
+                for node in &self.nodes {
+                    trace.write(
+                        frame,
+                        EngineCommand::SetGain {
+                            node: node.id,
+                            gain: node.gain,
+                        },
+                    );
+                    trace.write(
+                        frame,
+                        EngineCommand::SetPan {
+                            node: node.id,
+                            pan: node.pan,
+                        },
+                    );
+                    trace.write(
+                        frame,
+                        EngineCommand::SetSessionFaderAudible {
+                            node: node.id,
+                            audible: node.session_fader_audible,
+                        },
+                    );
+                }
+                for edge in &self.edges {
+                    let from = self.nodes[edge.source].id;
+                    let to = self.nodes[edge.destination].id;
+                    trace.write(
+                        frame,
+                        EngineCommand::AutomateRouteGain {
+                            from,
+                            to,
+                            gain: edge.gain,
+                            frames: 0,
+                        },
+                    );
+                    if edge.target != edge.gain {
+                        trace.write(
+                            frame,
+                            EngineCommand::SetRouteGain {
+                                from,
+                                to,
+                                gain: edge.target,
+                            },
+                        );
+                    }
+                    if edge.tap == RouteTap::PostFx {
+                        trace.write(
+                            frame,
+                            EngineCommand::SetSessionSendAudible {
+                                from,
+                                to,
+                                audible: edge.session_send_audible,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        for node in &mut self.nodes {
+            if let Some(lane) = &mut node.session {
+                lane.set_performance_trace(frame, enabled);
+            }
+        }
+    }
+
+    /// A loop reader can restore its own PCM position. MIDI instruments and
+    /// racks further down the graph may still hold runtime state from an
+    /// earlier clip, including a tail after the last lane stopped.
+    pub(crate) fn session_trace_opening_supported(&self) -> bool {
+        !self
+            .nodes
+            .iter()
+            .filter_map(|node| node.session.as_ref())
+            .any(|lane| lane.has_midi_history())
+            && !(self
+                .nodes
+                .iter()
+                .any(|node| node.effects.needs_performance_preroll())
+                && self
+                    .nodes
+                    .iter()
+                    .filter_map(|node| node.session.as_ref())
+                    .any(|lane| lane.has_audio_history()))
+    }
+
+    pub(crate) fn has_live_monitor_history(&self) -> bool {
+        self.nodes.iter().any(|node| node.live_monitor_history)
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -2983,7 +3153,12 @@ impl AudioGraph {
             }
             // Live input monitors play while stopped too: an armed track is
             // heard as soon as it is armed, not only once the song runs.
-            let mut source = if with_audio
+            let suppress_arrangement = matches!(node.source, Source::ClipLane(_))
+                && node
+                    .session
+                    .as_ref()
+                    .is_some_and(crate::session::SessionLane::suppresses_arrangement_audio);
+            let mut source = if (!suppress_arrangement && with_audio)
                 || node.kind == NodeKind::MidiTrack
                 || matches!(node.source, Source::LiveInput { .. })
             {
@@ -3006,12 +3181,19 @@ impl AudioGraph {
                 source.add(lane_audio);
             }
             self.src_frame[index] = source;
+            let monitor_input = source;
             let source = self.source_delays[index].process(source);
             node.effects.begin_block_at(project_frame);
             let mut result = self.scratch[index];
             result.add(source);
             let keys = &mut self.keys[index];
             let (pre_fx, post_fx) = node.effects.process_tapped(result, keys);
+            node.observe_live_monitor(
+                monitor_input,
+                pre_fx,
+                post_fx,
+                self.pre_fx_out_index[index] != NO_KEY,
+            );
             keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
             let pre_fx = pre_fx.scaled(gate);
             result = post_fx.scaled(gate);
@@ -3200,7 +3382,12 @@ impl BlockJob {
                     (*self.midi_rack_blocks.add(midi_output)).record(source, i, gate);
                 }
                 // As in the frame path: armed inputs are heard while stopped.
-                let mut source = if self.with_audio
+                let suppress_arrangement = matches!(node.source, Source::ClipLane(_))
+                    && node
+                        .session
+                        .as_ref()
+                        .is_some_and(crate::session::SessionLane::suppresses_arrangement_audio);
+                let mut source = if (!suppress_arrangement && self.with_audio)
                     || node.kind == NodeKind::MidiTrack
                     || matches!(node.source, Source::LiveInput { .. })
                 {
@@ -3220,6 +3407,7 @@ impl BlockJob {
                     keys.frames[slot].add(key_delays[route].process_at(key, i));
                 }
                 let (pre_fx, post_fx) = node.effects.process_tapped(result, &keys);
+                node.observe_live_monitor(source, pre_fx, post_fx, own_pre_fx != NO_KEY);
                 result = post_fx.scaled(gate);
                 if own_pre_fx != NO_KEY {
                     *self.pre_fx_out.add(own_pre_fx * MAX_BLOCK + i) = pre_fx.scaled(gate);
@@ -3766,10 +3954,13 @@ impl GraphBuilder {
         for &node in &order {
             levels[depth[node]].push(node);
         }
-        let has_blocking_media = self
-            .nodes
-            .iter()
-            .any(|node| node.source.has_blocking_media());
+        let has_blocking_media = self.nodes.iter().any(|node| {
+            node.source.has_blocking_media()
+                || node
+                    .session
+                    .as_ref()
+                    .is_some_and(|lane| lane.offline_media().next().is_some())
+        });
         let hardware_latency = hardware_outputs
             .iter()
             .map(|&(_, node)| arrival[node])
@@ -3870,6 +4061,7 @@ impl GraphBuilder {
             midi_rack_leaves,
             midi_rack_adoption: vec![true; count],
             session_curve_nodes,
+            session_mix_trace: None,
             session_curve_actions: Vec::with_capacity(session_curve_capacity),
             has_blocking_media,
             media_underruns: None,

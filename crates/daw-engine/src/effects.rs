@@ -620,6 +620,12 @@ impl EffectRack {
             .any(|unit| matches!(unit.unit, EffectUnit::Live(_)))
     }
 
+    /// Runtime effect state is needed to reproduce a take after audio has
+    /// already passed through this rack.
+    pub(crate) fn needs_performance_preroll(&self) -> bool {
+        !self.units.is_empty()
+    }
+
     /// `(uid, kind tag)` of each built-in unit in chain order, for matching
     /// units across graphs. Live plug-ins are left out.
     pub fn unit_identities(&self) -> impl Iterator<Item = (u64, u8)> + '_ {

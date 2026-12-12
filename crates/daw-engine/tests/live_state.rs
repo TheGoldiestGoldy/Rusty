@@ -321,6 +321,7 @@ fn session_graph(b_clips: u64, a_never: bool) -> AudioGraph {
         }])),
         scale_override: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
         groove: None,
         color: None,

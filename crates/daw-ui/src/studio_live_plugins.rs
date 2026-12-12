@@ -1500,7 +1500,7 @@ mod live_clap_tests {
         let clip = Clip {
             id: 8, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip::default()), scale_override: None,
-            envelopes: Vec::new(), groove: None, color: None, take_id: None,
+            envelopes: Vec::new(), groove: None, color: None, session_capture: None, take_id: None,
         };
         let mut lane = AutomationLane::new(AutomationTarget::PluginParam { insert_uid: 42, param_id: 2 });
         lane.set_point(MusicalTime::ZERO, 0.0);

@@ -78,6 +78,15 @@ pub enum EngineCommand {
     CancelSessionRecording {
         ticket: u32,
     },
+    BeginSessionTrace {
+        ticket: u32,
+    },
+    PlayAndBeginSessionTrace {
+        ticket: u32,
+    },
+    EndSessionTrace {
+        ticket: u32,
+    },
     Stop,
     /// Allow live instrument audition without advancing transport or samples.
     SetMonitoring(bool),
@@ -349,6 +358,19 @@ pub struct EngineTelemetry {
     pub recording_start: AtomicU64,
     pub count_in_remaining: AtomicU64,
     pub session_recording_rejected: AtomicU32,
+    /// Exclusive frame bounds of the realized performance, encoded as
+    /// frame plus one so zero means the engine has not acknowledged it.
+    pub session_trace_start: AtomicU64,
+    pub session_trace_end: AtomicU64,
+    pub session_trace_ticket: AtomicU32,
+    pub session_trace_graph_swaps: AtomicU64,
+    pub session_trace_opening_rejected: std::sync::atomic::AtomicBool,
+    pub session_trace_live_input: std::sync::atomic::AtomicBool,
+    pub session_trace_invalid: std::sync::atomic::AtomicBool,
+    session_trace_stop_request: AtomicU32,
+    pub session_trace_stop_ack: AtomicU32,
+    pub session_scene_applied: AtomicU32,
+    pub session_scene_rejected: AtomicU32,
     /// Replacement graphs adopted by the callback since the stream opened.
     pub graph_swaps: AtomicU64,
     /// Unwrapped arrangement clock: like `project_frame`, but keeps counting
@@ -473,6 +495,8 @@ pub struct Controller {
     queue: Producer<(u64, QueuedCommand)>,
     epoch: u64,
     sessions: Producer<crate::session::SessionLaunch>,
+    scene_clocks: Producer<QueuedSceneClock>,
+    retired_scene_clocks: Consumer<QueuedSceneClock>,
     session_mix: Producer<SessionMixerUpdate>,
     retired_session_mix: Consumer<SessionMixerUpdate>,
     /// Replacement graphs travel to the callback boxed, so the swap is a pointer move.
@@ -509,6 +533,11 @@ struct PendingTrackCapture {
     begin: Option<(u32, u64, Option<CountIn>)>,
 }
 
+struct QueuedSceneClock {
+    update: Box<crate::session::SessionSceneClockUpdate>,
+    graph_swaps: u64,
+}
+
 struct SessionMixerUpdate {
     epoch: u64,
     commands: Vec<EngineCommand>,
@@ -526,6 +555,28 @@ pub enum QueueError {
 }
 
 impl Controller {
+    /// Stop playback and seal the active take even when the ordinary
+    /// command queue is full. There is only one owned capture per stream.
+    pub fn stop_session_capture(&mut self, ticket: u32) {
+        self.telemetry
+            .session_trace_stop_request
+            .store(ticket, Ordering::Release);
+    }
+
+    /// Queue the exact scene sample and the clock for that scene.
+    pub fn schedule_session_scene(
+        &mut self,
+        update: crate::session::SessionSceneClockUpdate,
+    ) -> Result<(), QueueError> {
+        while self.retired_scene_clocks.pop().is_ok() {}
+        self.scene_clocks
+            .push(QueuedSceneClock {
+                update: Box::new(update),
+                graph_swaps: self.telemetry.graph_swaps.load(Ordering::Acquire),
+            })
+            .map_err(|_| QueueError::Full)
+    }
+
     /// Deliver all fader, mute and route changes together at one callback
     /// boundary. A busy renderer rejects the whole update so the editor can
     /// recalculate it from the latest mixer state.
@@ -703,6 +754,7 @@ impl Controller {
             drop(sequencer);
         }
         while self.retired_session_mix.pop().is_ok() {}
+        while self.retired_scene_clocks.pop().is_ok() {}
         while let Ok(graph) = self.retired.pop() {
             drop(graph);
             dropped += 1;
@@ -784,6 +836,9 @@ pub struct RenderEngine {
     commands: Consumer<(u64, QueuedCommand)>,
     epoch: u64,
     sessions: Consumer<crate::session::SessionLaunch>,
+    scene_clocks: Consumer<QueuedSceneClock>,
+    retired_scene_clocks: Producer<QueuedSceneClock>,
+    pending_scene_clock: Option<QueuedSceneClock>,
     session_mix: Consumer<SessionMixerUpdate>,
     retired_session_mix: Producer<SessionMixerUpdate>,
     graphs: Consumer<Box<AudioGraph>>,
@@ -854,6 +909,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let sample_rate = graph.sample_rate();
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);
+    let (scene_clock_queue, scene_clocks) = RingBuffer::new(1);
+    let (retired_scene_clock_queue, retired_scene_clocks) = RingBuffer::new(2);
     let (session_mix_queue, session_mix) = RingBuffer::new(1);
     let (retired_session_mix_queue, retired_session_mix) = RingBuffer::new(2);
     let (graph_queue, graphs) = RingBuffer::new(GRAPH_SWAP_CAPACITY);
@@ -878,6 +935,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         live_midi: LiveMidiSender::new(live_midi_queue, Arc::clone(&telemetry)),
         queue,
         sessions: session_queue,
+        scene_clocks: scene_clock_queue,
+        retired_scene_clocks,
         session_mix: session_mix_queue,
         retired_session_mix,
         graphs: graph_queue,
@@ -893,6 +952,9 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         graph: Box::new(graph),
         commands,
         sessions,
+        scene_clocks,
+        retired_scene_clocks: retired_scene_clock_queue,
+        pending_scene_clock: None,
         session_mix,
         retired_session_mix: retired_session_mix_queue,
         graphs,
@@ -967,6 +1029,7 @@ impl RenderEngine {
             let Ok(mut next) = self.graphs.pop() else {
                 break;
             };
+            self.invalidate_session_trace();
             self.keep_newest_sequencer(&mut next);
             if next.live_swap.is_some()
                 && let Some(range) = next.live_arrangement_loop.take()
@@ -1169,6 +1232,7 @@ impl RenderEngine {
                     project_frame,
                     revision,
                 } => {
+                    self.invalidate_session_trace();
                     // Compact in place; never allocate or drop heap objects in the callback.
                     let mut keep = 0;
                     for index in 0..self.pending_len {
@@ -1192,6 +1256,34 @@ impl RenderEngine {
         }
     }
 
+    fn dispatch_session_scene(&mut self) {
+        if self.pending_scene_clock.is_none() {
+            self.pending_scene_clock = self.scene_clocks.pop().ok();
+        }
+        let Some(pending) = &self.pending_scene_clock else {
+            return;
+        };
+        let valid = self.playing
+            && self.fading.is_none()
+            && pending.graph_swaps == self.telemetry.graph_swaps.load(Ordering::Relaxed);
+        if self.retired_scene_clocks.is_full()
+            || (valid && self.project_frame < pending.update.frame)
+        {
+            return;
+        }
+        let mut pending = self.pending_scene_clock.take().unwrap();
+        let stamp = if valid && self.project_frame == pending.update.frame {
+            self.graph.apply_session_scene_clock(&mut pending.update);
+            &self.telemetry.session_scene_applied
+        } else {
+            &self.telemetry.session_scene_rejected
+        };
+        stamp.store(pending.update.ticket, Ordering::Release);
+        if let Err(rtrb::PushError::Full(pending)) = self.retired_scene_clocks.push(pending) {
+            std::mem::forget(pending);
+        }
+    }
+
     fn apply_session_mixer_update(&mut self) {
         if self.retired_session_mix.is_full() {
             return;
@@ -1202,6 +1294,7 @@ impl RenderEngine {
         if update.epoch == self.epoch {
             for &command in &update.commands {
                 self.apply_command(command);
+                self.graph.trace_session_mixer(self.project_frame, command);
             }
         }
         if let Err(rtrb::PushError::Full(update)) = self.retired_session_mix.push(update) {
@@ -1298,6 +1391,16 @@ impl RenderEngine {
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
             EngineCommand::Play => self.start_playing_with_midi_clock(),
+            EngineCommand::BeginSessionTrace { ticket } => self.begin_session_trace(ticket),
+            EngineCommand::PlayAndBeginSessionTrace { ticket } => {
+                self.start_playing_with_midi_clock();
+                self.begin_session_trace(ticket);
+            }
+            EngineCommand::EndSessionTrace { ticket } => {
+                if self.telemetry.session_trace_ticket.load(Ordering::Relaxed) == ticket {
+                    self.end_session_trace();
+                }
+            }
             EngineCommand::BeginSessionRecording {
                 ticket,
                 start_frame,
@@ -1357,6 +1460,7 @@ impl RenderEngine {
                 self.graph.reset_clip_meters();
             }
             EngineCommand::Stop => {
+                self.end_session_trace();
                 self.clear_count_in();
                 self.telemetry.recording_start.store(0, Ordering::Release);
                 self.playing = false;
@@ -1369,6 +1473,7 @@ impl RenderEngine {
                 }
             }
             EngineCommand::Seek { project_frame } => {
+                self.invalidate_session_trace();
                 self.project_frame = project_frame;
                 self.timeline_frame = project_frame;
                 self.graph.reset();
@@ -1569,6 +1674,85 @@ impl RenderEngine {
                     self.graph.curve_plugin_parameter(node, insert, param, span)
                 }
             },
+        }
+    }
+
+    fn begin_session_trace(&mut self, ticket: u32) {
+        let start = self.project_frame.saturating_add(1);
+        let invalid = !self.playing;
+        let live_input = !invalid && self.graph.has_live_monitor_history();
+        let opening_rejected =
+            !invalid && !live_input && !self.graph.session_trace_opening_supported();
+        if !opening_rejected && !live_input && !invalid {
+            self.graph.set_session_trace(self.project_frame, true);
+            for ramp in self
+                .gain_ramps
+                .iter()
+                .flatten()
+                .filter(|ramp| ramp.param == RampParam::Gain)
+            {
+                self.graph.trace_session_mixer(
+                    self.project_frame,
+                    EngineCommand::RampGain {
+                        node: ramp.node,
+                        target_gain: ramp.target,
+                        duration_frames: ramp.remaining,
+                    },
+                );
+            }
+        }
+        let telemetry = &self.telemetry;
+        telemetry
+            .session_trace_live_input
+            .store(live_input, Ordering::Relaxed);
+        telemetry
+            .session_trace_opening_rejected
+            .store(opening_rejected, Ordering::Relaxed);
+        telemetry.session_trace_end.store(
+            if invalid || opening_rejected || live_input {
+                start
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
+        telemetry
+            .session_trace_invalid
+            .store(invalid, Ordering::Relaxed);
+        telemetry
+            .session_trace_start
+            .store(start, Ordering::Relaxed);
+        telemetry.session_trace_graph_swaps.store(
+            telemetry.graph_swaps.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        telemetry
+            .session_trace_ticket
+            .store(ticket, Ordering::Release);
+    }
+
+    fn end_session_trace(&mut self) {
+        if self.telemetry.session_trace_start.load(Ordering::Acquire) != 0
+            && self.telemetry.session_trace_end.load(Ordering::Relaxed) == 0
+        {
+            self.telemetry
+                .session_trace_live_input
+                .store(self.graph.has_live_monitor_history(), Ordering::Relaxed);
+            self.graph.set_session_trace(self.project_frame, false);
+            self.telemetry
+                .session_trace_end
+                .store(self.project_frame.saturating_add(1), Ordering::Release);
+        }
+    }
+
+    fn invalidate_session_trace(&mut self) {
+        if self.telemetry.session_trace_ticket.load(Ordering::Relaxed) != 0
+            && self.telemetry.session_trace_end.load(Ordering::Relaxed) == 0
+        {
+            self.telemetry
+                .session_trace_invalid
+                .store(true, Ordering::Relaxed);
+            self.end_session_trace();
         }
     }
 
@@ -1819,6 +2003,9 @@ impl RenderEngine {
             len = len.min(next.saturating_sub(self.project_frame));
         }
         if self.playing {
+            if let Some(scene) = self.pending_scene_clock.as_ref() {
+                len = len.min(scene.update.frame.saturating_sub(self.project_frame));
+            }
             len = len.min(
                 self.graph
                     .session_curve_boundary()
@@ -1933,6 +2120,7 @@ impl RenderEngine {
 
     fn next_block(&mut self, limit: usize) -> usize {
         self.dispatch_due();
+        self.dispatch_session_scene();
         if let Some((playback_start, end)) = self
             .count_in
             .as_ref()
@@ -2112,6 +2300,24 @@ impl RenderEngine {
             return;
         }
         self.drain_inbox();
+        if self
+            .telemetry
+            .session_trace_stop_request
+            .load(Ordering::Acquire)
+            != 0
+        {
+            let ticket = self
+                .telemetry
+                .session_trace_stop_request
+                .swap(0, Ordering::Relaxed);
+            // Apply the already queued Begin or End before sealing the take.
+            self.dispatch_due();
+            self.apply_command(EngineCommand::Stop);
+            self.apply_command(EngineCommand::SetMonitoring(false));
+            self.telemetry
+                .session_trace_stop_ack
+                .store(ticket, Ordering::Release);
+        }
         self.apply_session_mixer_update();
         self.update_track_capture();
         for _ in 0..16 {
@@ -2285,6 +2491,12 @@ impl RenderEngine {
         self.telemetry
             .arrangement_seek_revision
             .store(self.arrangement_seek_revision, Ordering::Release);
+        if self.telemetry.session_trace_ticket.load(Ordering::Relaxed) != 0
+            && self.telemetry.session_trace_end.load(Ordering::Relaxed) == 0
+            && self.graph.has_live_monitor_history()
+        {
+            self.end_session_trace();
+        }
         // Release: a reader that sees this count also sees the frame
         // positions stored above for the same callback.
         self.telemetry.callbacks.fetch_add(1, Ordering::Release);

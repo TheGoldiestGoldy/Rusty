@@ -110,10 +110,44 @@ impl OfflineLaneClip {
         self.error.as_ref()
     }
 
-    pub(super) fn scratch_bytes(&self) -> usize {
+    pub(crate) fn scratch_bytes(&self) -> usize {
         std::mem::size_of_val(self.playback.frames.as_ref())
             + std::mem::size_of_val(self.seam.frames.as_ref())
             + self.reader.scratch_bytes()
+    }
+
+    pub(crate) fn begin_session_loop(&mut self, frame: u64, length: u64) {
+        self.placement.start_frame = frame;
+        self.placement.end_frame = frame.saturating_add(length.max(1));
+    }
+
+    pub(crate) fn sample_session_loop(&mut self, frame: u64) -> StereoFrame {
+        let clip = self.placement;
+        let length = clip.end_frame.saturating_sub(clip.start_frame).max(1);
+        let Some(offset) = frame.checked_sub(clip.start_frame) else {
+            return StereoFrame::ZERO;
+        };
+        let local = offset % length;
+        let Some(position) = crate::graph::clip_source_position(
+            self.frames,
+            clip.source_offset_frames,
+            local,
+            length,
+            clip.play,
+        ) else {
+            return StereoFrame::ZERO;
+        };
+        let playable = ((self.frames.saturating_sub(clip.source_offset_frames) as f64)
+            / clip.play.rate)
+            .ceil() as u64;
+        let value = self.read_at(position, false);
+        value.scaled(crate::graph::envelope_gain(
+            clip.gain,
+            local,
+            length.min(playable),
+            clip.fade_in_frames,
+            clip.fade_out_frames,
+        ))
     }
 
     pub(super) fn sample(&mut self, position: u64, seam: bool) -> StereoFrame {
@@ -123,6 +157,14 @@ impl OfflineLaneClip {
         let Some(source) = self.placement.source_position(self.frames, position) else {
             return StereoFrame::ZERO;
         };
+        let frame = self.read_at(source, seam);
+        self.placement.apply_envelope(frame, position)
+    }
+
+    fn read_at(&mut self, source: f64, seam: bool) -> StereoFrame {
+        if self.error.is_some() {
+            return StereoFrame::ZERO;
+        }
         let window = if seam {
             &mut self.seam
         } else {
@@ -135,7 +177,7 @@ impl OfflineLaneClip {
             source,
             self.placement.play,
         ) {
-            Ok(frame) => self.placement.apply_envelope(frame, position),
+            Ok(frame) => frame,
             Err(error) => {
                 self.error = Some(io::Error::new(
                     error.kind(),

@@ -17,8 +17,21 @@ use std::sync::{
 
 mod streamed;
 use streamed::StreamedLoop;
+mod clock_update;
 mod envelopes;
+mod mix_trace;
+mod performance;
+pub use clock_update::SessionSceneClockUpdate;
 pub use envelopes::SessionEnvelope;
+pub(crate) use mix_trace::SessionMixerTraceWriter;
+pub use mix_trace::{SessionMixerTrace, SessionMixerTransition};
+use performance::{SessionReplay, SessionTraceWriter};
+pub use performance::{
+    SessionReplayCue, SessionTraceReader, SessionTransition, SessionTransitionKind,
+};
+#[cfg(test)]
+mod performance_tests;
+mod replay;
 pub(crate) use envelopes::{SessionEnvelopeAction, SessionFaderValue};
 
 /// Lane actions per launch, one per track position (the project's track limit).
@@ -52,6 +65,7 @@ impl SessionLaunch {
 #[derive(Debug)]
 pub struct SessionClock {
     timeline: TempoTimeline,
+    rate: NonZeroU32,
     meter: MeterTimeline,
 }
 
@@ -68,13 +82,19 @@ impl SessionClock {
         initial: TimeSignature,
         changes: &[(u32, TimeSignature)],
     ) -> Result<Self, &'static str> {
-        TempoTimeline::new(map, rate)
+        let rate = NonZeroU32::new(rate).ok_or("invalid Session clock")?;
+        TempoTimeline::new(map, rate.get())
             .map(|timeline| Self {
                 timeline,
+                rate,
                 meter: MeterTimeline::new(initial, changes),
             })
             .map_err(|_| "invalid Session clock")
     }
+    pub fn tick_at_frame(&self, frame: u64) -> i64 {
+        self.tick(frame as f64).round() as i64
+    }
+
     pub fn frame(&self, tick: i64) -> u64 {
         self.timeline.frame_at_tick(tick)
     }
@@ -218,6 +238,35 @@ pub fn controller_message(target: ControllerTarget, raw: u16) -> LiveMidiMessage
     }
 }
 
+use daw_core::session_capture::CapturedAudioState;
+use std::num::{NonZeroU32, NonZeroU64};
+
+/// Maps project frames to the loop reader's clock. Resumed voices use a
+/// zero-based reader so their saved phase also works when moved to frame zero.
+#[derive(Clone, Copy, Debug)]
+struct SessionAudioCycle {
+    project_anchor: u64,
+    reader_anchor: u64,
+    length: NonZeroU64,
+    resumed: bool,
+}
+
+impl SessionAudioCycle {
+    fn reader_frame(self, frame: u64) -> u64 {
+        if !self.resumed {
+            return frame;
+        }
+        let length = self.length.get();
+        let elapsed = frame.saturating_sub(self.project_anchor) % length;
+        let wrap_at = length - self.reader_anchor;
+        if elapsed >= wrap_at {
+            elapsed - wrap_at
+        } else {
+            self.reader_anchor + elapsed
+        }
+    }
+}
+
 /// One Session clip, prepared on the control thread: its sorted MIDI events,
 /// controller rest values, loop length and, for audio, its looped source.
 /// A [`SessionLane`] owns the voices and their playback state.
@@ -231,6 +280,7 @@ pub struct SessionVoice {
     resets: Vec<LiveMidiMessage>,
     duration: i64,
     audio: Option<SessionAudio>,
+    audio_cycle: Option<SessionAudioCycle>,
     /// Launch mode, quantize override, legato and follow action.
     launch: ClipLaunch,
     /// Scene row of this clip on its track, for Previous/Next/First/Last.
@@ -244,18 +294,41 @@ pub struct SessionVoice {
 enum SessionAudio {
     Resident(Source),
     Streamed(Box<StreamedLoop>),
+    Offline(Box<crate::OfflineLaneClip>),
 }
 
 impl SessionAudio {
+    fn set_cycle(&mut self, start: u64, length: u64) {
+        match self {
+            Self::Resident(Source::LoopedSamples {
+                start_frame,
+                loop_frames,
+                ..
+            }) => {
+                *start_frame = start;
+                *loop_frames = length;
+            }
+            Self::Streamed(source) => source.begin_cycle(start, length),
+            Self::Offline(source) => source.begin_session_loop(start, length),
+            Self::Resident(_) => {}
+        }
+    }
+
     fn sample(&mut self, frame: u64, rate: u32, block: u64) -> StereoFrame {
         match self {
             Self::Resident(source) => source.sample(frame, rate),
             Self::Streamed(source) => source.sample(frame, block),
+            Self::Offline(source) => source.sample_session_loop(frame),
         }
     }
 }
 
 impl SessionVoice {
+    pub fn with_offline_audio(mut self, source: crate::OfflineLaneClip) -> Self {
+        self.audio = Some(SessionAudio::Offline(Box::new(source)));
+        self
+    }
+
     pub fn account_windows(&self, memory: &mut crate::media::MediaMemory) {
         if let Some(SessionAudio::Streamed(voice)) = &self.audio {
             voice.account_windows(memory);
@@ -276,7 +349,7 @@ impl SessionVoice {
         pads: Option<&PitchGrooves>,
         tempo: &TempoMap,
     ) -> Self {
-        let duration = clip.duration.ticks().max(1);
+        let duration = clip.session_loop_ticks();
         let mut events = Vec::new();
         let mut resets = Vec::new();
         if let ClipKind::Midi(midi) = &clip.kind {
@@ -314,6 +387,7 @@ impl SessionVoice {
             resets,
             duration,
             audio: None,
+            audio_cycle: None,
             launch: ClipLaunch {
                 clip: clip.id,
                 ..ClipLaunch::default()
@@ -413,12 +487,23 @@ pub struct SessionLane {
     prepared_frame: Option<u64>,
     curve_owner: Option<usize>,
     curve_next: u64,
+    trace: Option<SessionTraceWriter>,
+    midi_history: bool,
+    replay: Option<SessionReplay>,
+    replay_source_clip: u64,
 }
 
 /// Length of every Session gain ramp.
 pub const GATE_FRAMES: u8 = 128;
 
 impl SessionLane {
+    pub(crate) fn offline_media(&self) -> impl Iterator<Item = &crate::OfflineLaneClip> {
+        self.voices.iter().filter_map(|voice| match &voice.audio {
+            Some(SessionAudio::Offline(source)) => Some(source.as_ref()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn has_blocking_media(&self) -> bool {
         self.voices.iter().any(|voice| {
             matches!(&voice.audio, Some(SessionAudio::Resident(source)) if source.has_blocking_media())
@@ -479,6 +564,10 @@ impl SessionLane {
             prepared_frame: None,
             curve_owner: None,
             curve_next: u64::MAX,
+            trace: None,
+            midi_history: false,
+            replay: None,
+            replay_source_clip: 0,
         }
     }
 
@@ -489,6 +578,25 @@ impl SessionLane {
         self
     }
 
+    pub fn with_performance_replay(mut self, cues: Vec<SessionReplayCue>) -> Self {
+        for cue in &cues {
+            if let Some(state) = cue.opening_audio
+                && let Some(clip) = cue.clip
+                && let Ok(index) = self.voices.binary_search_by_key(&clip, |voice| voice.clip)
+                && let Some(SessionAudio::Streamed(source)) = &mut self.voices[index].audio
+            {
+                let (position, length) = state.playback_position(self.clock.rate.get());
+                source.prime_at(position, length);
+            }
+        }
+        self.replay = Some(SessionReplay::new(cues));
+        self
+    }
+
+    pub(crate) fn suppresses_arrangement_audio(&self) -> bool {
+        self.replay.is_some() && (self.active.is_some() || self.outgoing.is_some())
+    }
+
     /// Structural identity of this lane for state-preserving live swaps:
     /// track position, tempo clock and every clip's prepared content. Two
     /// lanes with the same key play identically from the same state.
@@ -496,6 +604,9 @@ impl SessionLane {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.track.hash(&mut h);
+        if let Some(replay) = &self.replay {
+            replay.cues.hash(&mut h);
+        }
         self.clock.timeline.hash(&mut h);
         for voice in &self.voices {
             voice.clip.hash(&mut h);
@@ -565,13 +676,19 @@ impl SessionLane {
         self.next_frame = old.next_frame;
         self.block = old.block;
         self.rng = old.rng;
+        self.midi_history = old.midi_history;
         self.repeat_next = old.repeat_next;
         self.follow_at = old.follow_at;
+        if let (Some(next), Some(old)) = (&mut self.replay, &mut old.replay) {
+            next.take_position_from(old);
+        }
+        self.replay_source_clip = old.replay_source_clip;
         self.launch_anchor = old.launch_anchor;
         self.prepared_frame = None;
         self.curve_owner = None;
         self.curve_next = 0;
         for (new, old) in self.voices.iter_mut().zip(&mut old.voices) {
+            new.audio_cycle = old.audio_cycle;
             match (&mut new.audio, &mut old.audio) {
                 (
                     Some(SessionAudio::Resident(Source::LoopedSamples {
@@ -627,7 +744,120 @@ impl SessionLane {
         self.active.map(|i| self.voices[i].clip)
     }
 
+    /// Only interactive Session graphs preallocate a trace channel. One
+    /// lane owns one producer, including under node-parallel rendering.
+    pub fn enable_performance_trace(&mut self) -> SessionTraceReader {
+        let (writer, reader) = SessionTraceWriter::channel();
+        self.trace = Some(writer);
+        reader
+    }
+
+    pub(crate) fn set_performance_trace(&mut self, frame: u64, enabled: bool) {
+        let tick = self.clock.tick(frame as f64).round() as i64;
+        let mut state = self.performance_transition(frame, tick, SessionTransitionKind::Initial);
+        state.opening_audio = self
+            .active
+            .and_then(|index| self.opening_audio_state(index, frame, self.fade_in, false));
+        let outgoing = self.outgoing.and_then(|(index, gain, falling)| {
+            self.opening_audio_state(index, frame, gain, falling)
+                .map(|audio| SessionTransition {
+                    clip: Some(self.voices[index].clip),
+                    kind: SessionTransitionKind::OpeningTail,
+                    opening_audio: Some(audio),
+                    anchor_tick: tick,
+                    launch_tick: tick,
+                    ..state
+                })
+        });
+        if let Some(trace) = &mut self.trace {
+            if enabled {
+                trace.start(state);
+                if let Some(outgoing) = outgoing {
+                    trace.publish(outgoing);
+                }
+            } else {
+                trace.stop();
+            }
+        }
+    }
+
+    pub(crate) fn has_midi_history(&self) -> bool {
+        self.midi_history
+    }
+
+    pub(crate) fn has_audio_history(&self) -> bool {
+        self.voices.iter().any(|voice| voice.audio_cycle.is_some())
+    }
+
+    fn opening_audio_state(
+        &self,
+        index: usize,
+        frame: u64,
+        voice_gain: u8,
+        falling: bool,
+    ) -> Option<CapturedAudioState> {
+        let cycle = self.voices[index].audio_cycle?;
+        Some(CapturedAudioState {
+            sample_rate: self.clock.rate,
+            position: cycle
+                .reader_frame(frame)
+                .saturating_sub(cycle.reader_anchor)
+                % cycle.length.get(),
+            loop_frames: cycle.length,
+            frames_to_wrap: self.cycle_end.saturating_sub(frame),
+            voice_gain,
+            track_gate: self.envelope,
+            falling,
+        })
+    }
+
+    fn performance_transition(
+        &self,
+        frame: u64,
+        tick: i64,
+        kind: SessionTransitionKind,
+    ) -> SessionTransition {
+        SessionTransition {
+            frame,
+            tick,
+            clip: self.active_clip(),
+            anchor_tick: self.cycle_tick,
+            launch_tick: self.launch_anchor,
+            kind,
+            opening_audio: None,
+        }
+    }
+
+    fn trace_transition(&mut self, frame: u64, tick: i64, kind: SessionTransitionKind) {
+        let state = self.performance_transition(frame, tick, kind);
+        if let Some(trace) = &mut self.trace {
+            trace.publish(state);
+        }
+    }
+
+    pub(crate) fn replace_scene_clock(&mut self, clock: Arc<SessionClock>) -> Arc<SessionClock> {
+        let old = std::mem::replace(&mut self.clock, clock);
+        if let Some(index) = self.active {
+            self.cycle_end = self
+                .clock
+                .frame(self.cycle_tick.saturating_add(self.voices[index].duration));
+            self.update_next_event(index);
+        }
+        if let Some((frame, tick, _)) = &mut self.pending {
+            *frame = self.clock.frame(*tick);
+        }
+        self.curve_next = 0;
+        old
+    }
+
     pub(crate) fn queue(&mut self, launch: &SessionLaunch, now: u64) {
+        self.queue_at(launch, now, None);
+    }
+
+    pub(crate) fn queue_at(&mut self, launch: &SessionLaunch, now: u64, exact_tick: Option<i64>) {
+        if self.replay.is_some() {
+            return;
+        }
         let Some(action) = launch.tracks.get(self.track) else {
             return;
         };
@@ -665,7 +895,9 @@ impl SessionLane {
         };
         let previous = self.pending.and_then(|(_, _, target)| target);
         self.pending = target.map(|target| {
-            if step <= 0 {
+            if let Some(tick) = exact_tick {
+                (now, tick, target)
+            } else if step <= 0 {
                 // No wait: apply on the block that carries the launch.
                 (now, self.clock.tick(now as f64).round() as i64, target)
             } else {
@@ -731,21 +963,21 @@ impl SessionLane {
         } else {
             0
         };
-        match &mut voice.audio {
-            Some(SessionAudio::Resident(Source::LoopedSamples {
-                start_frame,
-                loop_frames,
-                ..
-            })) => {
-                *start_frame = frame.saturating_sub(offset_frames);
-                *loop_frames = self.cycle_end.saturating_sub(*start_frame).max(1);
-            }
-            Some(SessionAudio::Streamed(source)) => {
-                // The streamed ring always starts at the cycle start; a legato
-                // offset applies to MIDI and resident audio.
-                source.begin_cycle(frame, self.cycle_end - frame);
-            }
-            _ => {}
+        if let Some(audio) = &mut voice.audio {
+            // Session streaming starts each ordinary pass at its own origin.
+            let start = if matches!(audio, SessionAudio::Resident(_)) {
+                frame.saturating_sub(offset_frames)
+            } else {
+                frame
+            };
+            let length = NonZeroU64::new(self.cycle_end.saturating_sub(start).max(1)).unwrap();
+            audio.set_cycle(start, length.get());
+            voice.audio_cycle = Some(SessionAudioCycle {
+                project_anchor: start,
+                reader_anchor: start,
+                length,
+                resumed: false,
+            });
         }
         voice
             .meter
@@ -942,6 +1174,7 @@ impl SessionLane {
             effects,
             midi_fx,
         );
+        self.trace_transition(frame, anchor_tick, SessionTransitionKind::Follow);
     }
 
     /// The clip in the previous or next Session row of this track, wrapping.
@@ -995,6 +1228,7 @@ impl SessionLane {
             let Some(event) = self.voices[index].events.get(self.next_event) else {
                 break;
             };
+            self.midi_history = true;
             match event.message {
                 VoiceMessage::NoteOn(pitch, velocity) => {
                     emit_midi_scaled(
@@ -1060,12 +1294,24 @@ impl SessionLane {
         midi_fx: &mut Option<Box<MidiFxChain>>,
         defer_midi: bool,
     ) {
+        if self.replay.is_some() {
+            self.prepare_replay(frame, rate, source, effects, midi_fx);
+        }
         if let Some((at, tick, target)) = self.pending
             && frame >= at
         {
             self.pending = None;
             self.apply_target(
                 at, tick, target, true, frame, rate, source, effects, midi_fx,
+            );
+            self.trace_transition(
+                frame,
+                tick,
+                if target.is_some() {
+                    SessionTransitionKind::Launch
+                } else {
+                    SessionTransitionKind::Stop
+                },
             );
         }
         if let Some(index) = self.active {
@@ -1075,7 +1321,7 @@ impl SessionLane {
             }
             // A follow action fires at its own boundary, which may fall part
             // way through a pass longer than the follow interval.
-            let followed = self.follow_due(frame);
+            let followed = self.replay.is_none() && self.follow_due(frame);
             if !defer_midi || followed || frame >= self.cycle_end || self.repeat_due(frame) {
                 self.emit_due(index, frame, rate, source, effects, midi_fx);
             }
@@ -1086,7 +1332,7 @@ impl SessionLane {
         }
         if let Some(index) = self.active {
             let wrapped = self.cycle_end != 0 && frame >= self.cycle_end;
-            let repeated = self.repeat_due(frame);
+            let repeated = self.replay.is_none() && self.repeat_due(frame);
             if wrapped || repeated {
                 // Repeat cuts the pass short at its rate step; a plain loop
                 // continues from its own anchor.
@@ -1110,6 +1356,7 @@ impl SessionLane {
                         .meter
                         .activation
                         .fetch_add(1, Ordering::Release);
+                    self.trace_transition(frame, anchor, SessionTransitionKind::Repeat);
                 }
             }
         }
@@ -1139,6 +1386,11 @@ impl SessionLane {
             .min(self.pending.map_or(u64::MAX, |(frame, _, _)| frame))
             .min(tick_frame(self.follow_at))
             .min(tick_frame(self.repeat_next))
+            .min(
+                self.replay
+                    .as_ref()
+                    .map_or(u64::MAX, SessionReplay::next_frame),
+            )
     }
 
     pub(crate) fn restore_envelopes(
@@ -1199,10 +1451,14 @@ impl SessionLane {
         let mut audio = StereoFrame::ZERO;
         if let Some(index) = self.active {
             self.envelope = self.envelope.saturating_add(1).min(GATE_FRAMES);
-            if let Some(looped) = &mut self.voices[index].audio {
+            let voice = &mut self.voices[index];
+            if let Some(looped) = &mut voice.audio {
+                let read = voice
+                    .audio_cycle
+                    .map_or(frame, |cycle| cycle.reader_frame(frame));
                 self.fade_in = self.fade_in.saturating_add(1).min(GATE_FRAMES);
                 audio = looped
-                    .sample(frame, rate, self.block)
+                    .sample(read, rate, self.block)
                     .scaled(f32::from(self.fade_in) / f32::from(GATE_FRAMES));
             }
         } else {
@@ -1212,10 +1468,14 @@ impl SessionLane {
             if *falling {
                 *gain = gain.saturating_sub(1);
             }
-            if let Some(looped) = &mut self.voices[*index].audio {
+            let voice = &mut self.voices[*index];
+            if let Some(looped) = &mut voice.audio {
+                let read = voice
+                    .audio_cycle
+                    .map_or(frame, |cycle| cycle.reader_frame(frame));
                 audio.add(
                     looped
-                        .sample(frame, rate, self.block)
+                        .sample(read, rate, self.block)
                         .scaled(f32::from(*gain) / f32::from(GATE_FRAMES)),
                 );
             }
@@ -1223,7 +1483,15 @@ impl SessionLane {
                 self.outgoing = None;
             }
         }
-        (f32::from(self.envelope) / f32::from(GATE_FRAMES), audio)
+        let gate = if !self.suppresses_arrangement_audio()
+            && self.replay.is_some()
+            && matches!(source, Source::ClipLane(lane) if !lane.is_empty())
+        {
+            1.0
+        } else {
+            f32::from(self.envelope) / f32::from(GATE_FRAMES)
+        };
+        (gate, audio)
     }
 
     pub(crate) fn begin_block(&mut self) {
@@ -1340,6 +1608,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -1395,6 +1664,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -1447,6 +1717,7 @@ mod tests {
             kind: ClipKind::Midi(midi),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -1497,6 +1768,7 @@ mod tests {
             }),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -1663,6 +1935,7 @@ mod tests {
             kind: ClipKind::Audio(daw_core::AudioClip::new("dc".into())),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -1859,6 +2132,7 @@ mod tests {
             )),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -2104,6 +2378,7 @@ mod tests {
             kind: ClipKind::Midi(midi),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,

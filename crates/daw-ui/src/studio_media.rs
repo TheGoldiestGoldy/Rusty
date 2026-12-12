@@ -66,7 +66,7 @@ impl Studio {
         clip: &Clip,
         audio: &AudioClip,
     ) -> daw_engine::LaneClipPlacement {
-        let loop_frames = self.tick_to_frame(clip.duration.ticks()).max(1);
+        let loop_frames = self.tick_to_frame(clip.session_loop_ticks()).max(1);
         let min_fade = 32.min(loop_frames / 2);
         daw_engine::LaneClipPlacement {
             start_frame: self.playhead_frame,
@@ -166,7 +166,7 @@ impl Studio {
                 if let ClipKind::Audio(audio) = &clip.kind
                     && let Some(media) = self.media.get(&audio.source)
                 {
-                    let clip = if session {
+                    let clip = if session || clip.session_capture.is_some() {
                         LiveMediaClip::Session(clip.clone())
                     } else {
                         LiveMediaClip::Arrangement {

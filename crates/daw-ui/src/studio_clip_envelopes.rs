@@ -381,6 +381,7 @@ mod session_clip_envelope_tests {
             scale_override: None,
             groove: None,
             color: None,
+            session_capture: None,
             take_id: None,
             envelopes: vec![ClipEnvelope {
                 lane,

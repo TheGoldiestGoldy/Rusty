@@ -599,7 +599,7 @@ impl Studio {
                 help_region(ui, ui.max_rect(), "TOP BAR");
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
-                let recording = self.recorder.is_some() || self.midi_take.is_some();
+                let recording = self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some();
                 let midi_track_selected = self.selected_track.is_some_and(|id| self.project.tracks.iter()
                         .any(|track| track.id == id && track.kind == TrackKind::Midi));
                 // ---- Row 1: brand · mode keys · transport keys · LCDs · meters
@@ -658,6 +658,12 @@ impl Studio {
                             "finish and keep the midi take."
                         } else if self.recorder.is_some() {
                             "stop and keep the take as a wav clip."
+                        } else if self.session_performance.is_some() {
+                            "finish recording the session into arrangement."
+                        } else if self.playing && self.playback_view == View::Session {
+                            "record session launches into arrangement."
+                        } else if !self.playing && self.view == View::Session {
+                            "start arrangement recording, then launch session clips."
                         } else if midi_track_selected {
                             "record your midi keyboard. enable ovr to add to an existing clip."
                         } else {
@@ -3257,7 +3263,7 @@ mod track_lane_context_tests {
                 take: Clip {
                     id: 20 + take, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(4 * PPQ),
                     kind: ClipKind::Audio(AudioClip::new(path)),
-                    scale_override: None, envelopes: Vec::new(), take_id: None, groove: None, color: None,
+                    scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None, color: None,
                 },
                 partial: false,
             });

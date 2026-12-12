@@ -233,7 +233,19 @@ impl ProjectSnapshot {
         let meta = if other.is_some_and(|other| Arc::ptr_eq(&other.meta, &self.meta)) {
             0
         } else {
-            std::mem::size_of::<Project>() + 512
+            use crate::session_capture::{CapturedSessionMix, CapturedSessionMixerEvent};
+            std::mem::size_of::<Project>()
+                + 512
+                + self
+                    .meta
+                    .session_mixes
+                    .iter()
+                    .map(|mix| {
+                        std::mem::size_of::<CapturedSessionMix>()
+                            + mix.events.len() * std::mem::size_of::<CapturedSessionMixerEvent>()
+                            + mix.clips.len() * std::mem::size_of::<u64>()
+                    })
+                    .sum::<usize>()
         };
         meta + self
             .tracks

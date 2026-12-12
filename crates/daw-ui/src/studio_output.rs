@@ -23,8 +23,12 @@ impl Studio {
             return;
         };
         let controller = driver.controller();
-        let _ = controller.immediate(EngineCommand::Stop);
-        let _ = controller.immediate(EngineCommand::SetMonitoring(false));
+        if let Some(take) = &self.session_performance {
+            controller.stop_session_capture(take.ticket);
+        } else {
+            let _ = controller.immediate(EngineCommand::Stop);
+            let _ = controller.immediate(EngineCommand::SetMonitoring(false));
+        }
         controller.collect_retired();
         let callbacks_at_park = driver.telemetry().callbacks.load(Ordering::Relaxed);
         self.parked_driver = Some(ParkedDriver {
@@ -39,6 +43,10 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     fn drop_all_drivers(&mut self) {
+        if self.session_performance.take().is_some() {
+            self.error = Some("arrangement recording interrupted by the audio device".into());
+        }
+        self.pending_performance_scene = None;
         self.driver = None;
         self.parked_driver = None;
         self.spatial_ui.readers.clear();

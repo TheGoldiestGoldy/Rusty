@@ -589,6 +589,31 @@ impl Project {
         self.prepare_session()
     }
 
+    /// Names the first captured Session clip that fails validation, so a
+    /// load error can say which one instead of only that one is invalid.
+    pub fn captured_clip_problem(&self) -> Option<String> {
+        self.tracks.iter().find_map(|track| {
+            track.clips.iter().find_map(|clip| {
+                let capture = clip.session_capture.as_ref()?;
+                let reason = if clip.start.ticks() < 0 {
+                    "it starts before the project"
+                } else if clip.duration.ticks() <= 0 {
+                    "it has no length"
+                } else if clip.take_id.is_some() {
+                    "it also belongs to a take lane"
+                } else if !capture.is_valid() {
+                    "its recorded timing is out of range"
+                } else {
+                    return None;
+                };
+                Some(format!(
+                    "captured session clip {} on track '{}' is invalid: {reason}",
+                    clip.id, track.name
+                ))
+            })
+        })
+    }
+
     /// Called before installing a deserialized project or decoding its assets.
     pub fn prepare_session(&mut self) -> Result<(), &'static str> {
         let mut ids = HashSet::new();
@@ -598,6 +623,16 @@ impl Project {
                 || !track.take_ids().all(|id| ids.insert(id))
             {
                 return Err("duplicate track or clip ID");
+            }
+            for clip in &track.clips {
+                if let Some(capture) = &clip.session_capture
+                    && (clip.start.ticks() < 0
+                        || clip.duration.ticks() <= 0
+                        || clip.take_id.is_some()
+                        || !capture.is_valid())
+                {
+                    return Err("invalid captured Session clip");
+                }
             }
             if !track.take_lanes.is_empty()
                 && (track.kind != TrackKind::Audio
@@ -625,6 +660,31 @@ impl Project {
         if count > MAX_ARRANGEMENT_CLIPS || self.tracks.len() > MAX_TRACKS {
             return Err("project exceeds track or arrangement clip limit");
         }
+        let captured_ids = self
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|clip| clip.session_capture.is_some())
+            .map(|clip| clip.id)
+            .collect::<HashSet<_>>();
+        self.session_mixes.retain_mut(|mix| {
+            mix.clips.retain(|clip| captured_ids.contains(clip));
+            !mix.clips.is_empty() && !mix.events.is_empty()
+        });
+        if self
+            .session_mixes
+            .iter()
+            .map(|mix| mix.events.len())
+            .sum::<usize>()
+            > crate::session_capture::MAX_MIXER_EVENTS
+            || self
+                .session_mixes
+                .iter()
+                .flat_map(|mix| &mix.events)
+                .any(|event| !event.is_valid())
+        {
+            return Err("invalid captured Session mixer events");
+        }
         if self.session.is_none() {
             if self.tracks.iter().any(|t| !t.session_slots.is_empty()) {
                 return Err("Session slots require scenes");
@@ -647,6 +707,8 @@ impl Project {
                     clip.id = id;
                     id += 1;
                     clip.start = crate::MusicalTime::ZERO;
+                    clip.duration = crate::MusicalTime::from_ticks(clip.session_loop_ticks());
+                    clip.session_capture = None;
                     t.session_slots.insert(row as u64 + 1, clip);
                 }
             }
@@ -672,6 +734,7 @@ impl Project {
         for track in &self.tracks {
             for (scene, clip) in &track.session_slots {
                 if !scenes.contains(scene)
+                    || clip.session_capture.is_some()
                     || clip.duration.ticks() <= 0
                     || !matches!(
                         (track.kind, &clip.kind),
@@ -807,6 +870,7 @@ mod tests {
                     kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
                     scale_override: None,
                     envelopes: Vec::new(),
+                    session_capture: None,
                     take_id: None,
                     groove: None,
                     color: None,
@@ -822,6 +886,7 @@ mod tests {
                 kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
                 scale_override: None,
                 envelopes: Vec::new(),
+                session_capture: None,
                 take_id: Some(take),
                 groove: None,
                 color: None,
@@ -866,6 +931,7 @@ mod tests {
                 kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
                 scale_override: None,
                 envelopes: Vec::new(),
+                session_capture: None,
                 take_id: Some(4242),
                 groove: None,
                 color: None,
@@ -899,6 +965,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -964,6 +1031,7 @@ mod tests {
                     kind: ClipKind::Midi(MidiClip::default()),
                     scale_override: None,
                     envelopes: Vec::new(),
+                    session_capture: None,
                     take_id: None,
                     groove: None,
                     color: None,
@@ -1186,6 +1254,7 @@ mod tests {
                 duration: MusicalTime::from_ticks(PPQ),
                 kind: ClipKind::Audio(crate::model::AudioClip::new("take.wav".into())),
                 scale_override: None,
+                session_capture: None,
                 take_id: Some(40),
                 groove: None,
                 color: None,
@@ -1199,6 +1268,7 @@ mod tests {
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Audio(crate::model::AudioClip::new("comp.wav".into())),
             scale_override: None,
+            session_capture: None,
             take_id: Some(40),
             groove: None,
             color: None,
@@ -1327,6 +1397,48 @@ mod tests {
         assert_eq!(
             p.meter_changes,
             vec![(1, TimeSignature::new(3, 4).unwrap())]
+        );
+    }
+
+    #[test]
+    fn captured_clip_problem_names_the_clip_and_track() {
+        use crate::session_capture::{CapturedSessionClip, CapturedSessionCue};
+        let mut project = Project::new("Captured", crate::Tempo::default());
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        let mut clip = Clip {
+            id: 7,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::default()),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: Some(CapturedSessionClip {
+                loop_ticks: std::num::NonZeroU64::new(PPQ as u64).unwrap(),
+                phase_ticks: 0,
+                launch_age_ticks: 0,
+                start_offset_ns: 0,
+                end_offset_ns: 0,
+                cue: CapturedSessionCue::Initial,
+                follow_stop: false,
+                source_clip: 9,
+                opening_audio: None,
+            }),
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        track.clips.push(clip.clone());
+        project.tracks.push(track);
+        assert_eq!(project.captured_clip_problem(), None);
+        clip.duration = MusicalTime::from_ticks(0);
+        project.tracks[0].clips[0] = clip;
+        assert_eq!(
+            project.prepare_session(),
+            Err("invalid captured Session clip")
+        );
+        assert_eq!(
+            project.captured_clip_problem().as_deref(),
+            Some("captured session clip 7 on track 'Keys' is invalid: it has no length")
         );
     }
 }

@@ -1865,6 +1865,7 @@ impl Studio {
                         kind: ClipKind::Audio(audio),
                         scale_override: None,
                         envelopes: Vec::new(),
+                        session_capture: None,
                         take_id: None,
                         groove: None,
                         color: None,
@@ -2052,6 +2053,17 @@ impl Studio {
             if self.playing && !slot_take { self.restart_for_edit(); }
         } else if self.recorder.is_some() {
             self.finish_recording();
+        } else if self.session_performance.is_some() {
+            self.end_arrangement_performance();
+        } else if self.playing && self.playback_view == View::Session {
+            self.begin_arrangement_performance();
+        } else if !self.playing && self.view == View::Session {
+            if self.performance_start_blocked(self.playhead_frame) {
+                return;
+            }
+            self.session_active.clear();
+            self.session_scene = None;
+            self.start_playback_inner(false, None, None, true);
         } else {
             // REC captures into the armed track. With nothing armed, the
             // selected track is armed for the user (or a new Audio track is
@@ -2119,6 +2131,7 @@ mod recorder_tests {
             kind: ClipKind::Audio(AudioClip::new(source_path)),
             scale_override: None, groove: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             color: None,
         });
@@ -2203,8 +2216,12 @@ mod recorder_tests {
     }
 
     #[test]
-    fn brief201_session_transport_record_rejects_frozen_arrangement_target_before_arming() {
+    fn arrangement_transport_record_rejects_frozen_target_while_session_is_visible() {
         let mut studio = Studio::with_sample_rate(48_000);
+        // Global Record follows the running transport even when the user
+        // switches which view is visible.
+        studio.playing = true;
+        studio.playback_view = View::Arrangement;
         studio.view = View::Session;
         let mut track = Track::new(1, "Frozen Audio", TrackKind::Audio);
         // An unavailable source prevents even the unguarded path from opening a stream.
@@ -2226,6 +2243,36 @@ mod recorder_tests {
         assert!(studio.recorder.is_none());
         assert!(studio.view == View::Session);
         assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
+    }
+
+    #[test]
+    fn brief201_stopped_session_record_never_arms_or_records_into_a_frozen_arrangement_target() {
+        // With the transport stopped and Session visible, global Record now
+        // starts a Session performance capture (brief 440) instead of an
+        // Arrangement audio take, so the original brief 201 scenario maps to
+        // this one: the frozen target is never armed and no take is opened.
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Session;
+        let mut track = Track::new(1, "Frozen Audio", TrackKind::Audio);
+        track.input_tap = Some(AudioInputTap::Track {
+            track_id: 99,
+            stage: TrackTapStage::PostMixer,
+        });
+        track.frozen = Some(daw_core::FrozenRender {
+            path: "unused.wav".into(),
+            frames: 1,
+        });
+        studio.project.tracks = vec![track];
+        studio.selected_track = Some(1);
+        let before = studio.project.clone();
+
+        studio.toggle_recording();
+
+        assert_eq!(studio.project, before);
+        assert!(!studio.project.tracks[0].armed);
+        assert!(studio.recorder.is_none() && studio.midi_take.is_none());
+        assert!(studio.session_performance.is_none());
+        assert!(studio.view == View::Session);
     }
 
     #[test]
@@ -2867,6 +2914,7 @@ mod recorder_tests {
             }),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,

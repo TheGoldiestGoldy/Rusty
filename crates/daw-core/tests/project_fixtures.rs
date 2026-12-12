@@ -128,6 +128,7 @@ fn full_project() -> Project {
         groove: Some(ClipGroove::new(GrooveTemplate::Swing16, 70.0, 7)),
         color: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
     });
     let mut local_pan = AutomationLane::new(AutomationTarget::Pan);
@@ -153,6 +154,7 @@ fn full_project() -> Project {
                     loop_ticks: None,
                 },
             ],
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -273,6 +275,7 @@ fn full_project() -> Project {
         }),
         scale_override: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
         groove: None,
         color: None,
@@ -319,6 +322,7 @@ fn full_project() -> Project {
         groove: None,
         color: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
     };
     for pass in 1..=3_u64 {
@@ -454,6 +458,58 @@ fn full_project() -> Project {
         .unwrap(),
     );
     project.tracks.push(rack_track);
+    use daw_core::session_capture::{
+        CapturedMixerAction, CapturedMixerChannel, CapturedSessionClip, CapturedSessionCue,
+        CapturedSessionMix, CapturedSessionMixerEvent,
+    };
+    let clip = project.track_mut(2).unwrap().clips.first_mut().unwrap();
+    clip.session_capture = Some(CapturedSessionClip {
+        loop_ticks: std::num::NonZeroU64::new(1920).unwrap(),
+        phase_ticks: 240,
+        launch_age_ticks: 240,
+        start_offset_ns: 1500,
+        end_offset_ns: -800,
+        cue: CapturedSessionCue::Initial,
+        follow_stop: true,
+        opening_audio: Some(daw_core::session_capture::CapturedAudioState {
+            sample_rate: 48_000.try_into().unwrap(),
+            position: 100,
+            frames_to_wrap: 23_900,
+            loop_frames: 24_000.try_into().unwrap(),
+            voice_gain: 32,
+            track_gate: 128,
+            falling: false,
+        }),
+        source_clip: 10001,
+    });
+    let clip = clip.id;
+    let event = |action| CapturedSessionMixerEvent {
+        tick: ticks(0),
+        offset_ns: -200,
+        channel: CapturedMixerChannel::SessionMidi(2),
+        action,
+    };
+    project.session_mixes = vec![CapturedSessionMix {
+        clips: vec![clip],
+        events: vec![
+            event(CapturedMixerAction::Volume {
+                gain: 0.6,
+                ramp_ns: 220_000,
+            }),
+            event(CapturedMixerAction::Pan(-0.2)),
+            event(CapturedMixerAction::Audible(true)),
+            event(CapturedMixerAction::Route {
+                return_id: Some(7),
+                gain: 0.4,
+                instant: false,
+            }),
+            event(CapturedMixerAction::RouteAudible {
+                return_id: 7,
+                audible: false,
+            }),
+        ],
+    }];
+
     project
 }
 
@@ -734,6 +790,47 @@ fn schema_13_spatial_settings_survive_rack_migration() {
     assert_eq!(convolution.spatial.width, 0.6);
     let saved = project_to_json(&loaded.project, false).unwrap();
     assert!(!String::from_utf8_lossy(&saved).contains("\"racks\""));
+    assert_eq!(load_project_bytes(&saved).unwrap().project, loaded.project);
+}
+
+#[test]
+fn schema_13_reopens_without_captured_performance_fields() {
+    let old = std::fs::read(fixtures().join("v13-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&old).unwrap();
+    assert_eq!(loaded.file_version, 13);
+    assert!(loaded.project.session_mixes.is_empty());
+    assert!(
+        loaded
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .all(|clip| clip.session_capture.is_none())
+    );
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    let text = std::str::from_utf8(&saved).unwrap();
+    assert!(!text.contains("\"session_capture\""));
+    assert!(!text.contains("\"session_mixes\""));
+    assert_eq!(load_project_bytes(&saved).unwrap().project, loaded.project);
+}
+
+#[test]
+fn schema_14_racks_reopen_without_captured_performance_fields() {
+    let old = std::fs::read(fixtures().join("v14-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&old).unwrap();
+    assert_eq!(loaded.file_version, 14);
+    assert_eq!(loaded.project.schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(
+        loaded
+            .project
+            .tracks
+            .iter()
+            .any(|track| !track.racks.is_empty())
+    );
+    assert!(loaded.project.session_mixes.is_empty());
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    let text = std::str::from_utf8(&saved).unwrap();
+    assert!(!text.contains("\"session_capture\"") && !text.contains("\"session_mixes\""));
     assert_eq!(load_project_bytes(&saved).unwrap().project, loaded.project);
 }
 

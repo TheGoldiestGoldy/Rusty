@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{SessionClock, SessionLaunch};
+use crate::graph::{MAX_NODES, Source};
+use crate::live_plugin::PluginTransportTimeline;
+use daw_core::{TempoMap, TimeSignature};
+use std::sync::Arc;
+
+/// One scene launch and its replacement clock, allocated before it enters the
+/// renderer. Retired clock owners return to the controller with the packet.
+pub struct SessionSceneClockUpdate {
+    pub(crate) ticket: u32,
+    pub(crate) frame: u64,
+    pub(crate) tick: i64,
+    pub(crate) launch: SessionLaunch,
+    pub(crate) clock: Arc<SessionClock>,
+    pub(crate) transport: PluginTransportTimeline,
+    pub(crate) old_clocks: Vec<Arc<SessionClock>>,
+    pub(crate) old_transport: Option<PluginTransportTimeline>,
+    pub(crate) old_clicks: Vec<Source>,
+}
+
+impl SessionSceneClockUpdate {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        ticket: u32,
+        frame: u64,
+        tick: i64,
+        launch: SessionLaunch,
+        map: &TempoMap,
+        rate: u32,
+        meter: TimeSignature,
+        changes: &[(u32, TimeSignature)],
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
+            ticket,
+            frame,
+            tick,
+            launch,
+            clock: Arc::new(SessionClock::with_meter(map, rate, meter, changes)?),
+            transport: PluginTransportTimeline::with_meter_changes(rate, map, meter, changes),
+            old_clocks: Vec::with_capacity(MAX_NODES),
+            old_transport: None,
+            old_clicks: Vec::with_capacity(MAX_NODES),
+        })
+    }
+}
