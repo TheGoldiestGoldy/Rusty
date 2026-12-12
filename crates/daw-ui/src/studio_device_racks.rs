@@ -225,26 +225,52 @@ fn native_track_racks_supported(track: &Track) -> bool {
     if !supports_rack_stage || !track.live_inserts.is_empty() {
         return false;
     }
-    fn supported(rack: &daw_core::device_rack::DeviceRack) -> bool {
-        rack.chains.iter().all(|chain| {
-            let instrument = match &chain.instrument {
-                Some(RackInstrument::Plugin(_)) => false,
-                Some(RackInstrument::Rack(rack)) => supported(rack),
-                _ => true,
-            };
-            instrument
-                && chain.devices.iter().all(|device| match device {
-                    RackDevice::Builtin(effect) => effect.sidechain.is_none(),
-                    RackDevice::Rack(nested) => supported(nested),
-                    RackDevice::Plugin(_) => false,
-                })
-        })
-    }
     track
         .effects
         .iter()
         .all(|effect| effect.sidechain.is_none())
-        && track.racks.iter().all(supported)
+        && track.racks.iter().all(native_rack_supported)
+}
+
+fn native_rack_supported(rack: &DeviceRack) -> bool {
+    rack.chains.iter().all(|chain| {
+        let instrument = match &chain.instrument {
+            Some(RackInstrument::Plugin(_)) => false,
+            Some(RackInstrument::Rack(rack)) => native_rack_supported(rack),
+            _ => true,
+        };
+        instrument
+            && chain.devices.iter().all(|device| match device {
+                RackDevice::Builtin(effect) => effect.sidechain.is_none(),
+                RackDevice::Rack(nested) => native_rack_supported(nested),
+                RackDevice::Plugin(_) => false,
+            })
+    })
+}
+
+fn track_accepts_rack_preset(track: &Track, rack: &DeviceRack) -> bool {
+    let position = match rack.kind {
+        RackKind::Audio => {
+            matches!(
+                track.kind,
+                TrackKind::Audio | TrackKind::Group | TrackKind::Return
+            ) || Studio::instrument_rack(track).is_some()
+        }
+        RackKind::Instrument => {
+            track.kind == TrackKind::Midi
+                && track.instrument.is_none()
+                && Studio::instrument_rack(track).is_none()
+        }
+    };
+    position
+        && track.frozen.is_none()
+        && track.live_inserts.is_empty()
+        && track
+            .effects
+            .iter()
+            .all(|effect| effect.sidechain.is_none())
+        && track.racks.iter().all(native_rack_supported)
+        && native_rack_supported(rack)
 }
 
 #[derive(Clone, Default)]
@@ -330,10 +356,10 @@ impl Studio {
         else {
             return;
         };
-        let can_ungroup = rack.transparent_audio_chain().is_some()
-            && self.recorder.is_none()
-            && self.midi_take.is_none();
+        let editing = self.recorder.is_none() && self.midi_take.is_none();
+        let can_ungroup = editing && rack.transparent_audio_chain().is_some();
         let mut ungroup = false;
+        let mut save = false;
         eg_panel_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let title = if rack.kind == RackKind::Instrument {
@@ -354,6 +380,9 @@ impl Studio {
                         )
                         .clicked();
                 }
+                save = ui
+                    .add_enabled(editing, egui::Button::new("save preset…"))
+                    .clicked();
             });
             for chain in &rack.chains {
                 let instrument = chain
@@ -382,6 +411,13 @@ impl Studio {
                 });
             }
         });
+        if save {
+            self.ensure_presets_loaded();
+            self.save_preset_dialog(PresetTarget::Rack {
+                track: track_id,
+                uid: rack_uid,
+            });
+        }
         if ungroup {
             match self.project.ungroup_effect_rack(track_id, rack_uid) {
                 Ok(()) => {
@@ -862,7 +898,7 @@ mod device_rack_studio_tests {
         assert!(expected.iter().any(|sample| sample.abs() > 0.0001));
         let mut stop = daw_engine::session::SessionLaunch::new(0);
         stop.tracks[0] = daw_engine::session::TrackLaunch::Stop;
-        source_control.launch_session(stop.clone()).unwrap();
+        source_control.launch_session(stop).unwrap();
         tap_control.launch_session(stop).unwrap();
         source.process_interleaved(&mut expected, 2);
         tap.process_interleaved(&mut actual, 2);

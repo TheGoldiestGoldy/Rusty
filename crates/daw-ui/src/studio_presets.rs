@@ -15,6 +15,7 @@ enum PresetTarget {
     Midi { track: u64, uid: u64 },
     Instrument { track: u64 },
     Plugin { track: u64, index: usize },
+    Rack { track: u64, uid: u64 },
 }
 
 impl PresetTarget {
@@ -23,7 +24,7 @@ impl PresetTarget {
     fn key(self) -> (u64, u64) {
         const PLUGIN_KEY: u64 = 1 << 63;
         match self {
-            Self::Effect { track, uid } | Self::Midi { track, uid } => (track, uid),
+            Self::Effect { track, uid } | Self::Midi { track, uid } | Self::Rack { track, uid } => (track, uid),
             Self::Instrument { track } => (track, daw_core::INSTRUMENT_DEVICE),
             Self::Plugin { track, index } => (track, PLUGIN_KEY | index as u64),
         }
@@ -34,7 +35,8 @@ impl PresetTarget {
             Self::Effect { track, .. }
             | Self::Midi { track, .. }
             | Self::Instrument { track }
-            | Self::Plugin { track, .. } => track,
+            | Self::Plugin { track, .. }
+            | Self::Rack { track, .. } => track,
         }
     }
 }
@@ -387,6 +389,12 @@ impl Studio {
                 .live_inserts
                 .get(index)
                 .map(daw_core::plugin_device_kind),
+            PresetTarget::Rack { track, uid } => self.project.tracks.iter()
+                .find(|candidate| candidate.id == track)?.racks.iter().find(|rack| rack.uid == uid)
+                .map(|rack| match rack.kind {
+                    RackKind::Audio => "rack/audio".into(),
+                    RackKind::Instrument => "rack/instrument".into(),
+                }),
         }
     }
 
@@ -436,6 +444,7 @@ impl Studio {
     fn preset_ab_device(&self, target: PresetTarget) -> Option<u64> {
         match target {
             PresetTarget::Effect { uid, .. } | PresetTarget::Midi { uid, .. } => Some(uid),
+            PresetTarget::Rack { .. } => None,
             PresetTarget::Instrument { .. } => Some(daw_core::INSTRUMENT_DEVICE),
             PresetTarget::Plugin { track, index } => self
                 .project
@@ -478,6 +487,9 @@ impl Studio {
                 .instrument
                 .as_ref()
                 .map(|instrument| daw_core::instrument_preset(instrument, "snapshot")),
+            PresetTarget::Rack { track, uid } => self.project.tracks.iter()
+                .find(|candidate| candidate.id == track)?.racks.iter().find(|rack| rack.uid == uid)
+                .map(|rack| daw_core::preset::rack_preset(rack, "snapshot")),
             PresetTarget::Plugin { track, index } => {
                 self.capture_live_plugin_state(track);
                 let params = self
@@ -646,6 +658,7 @@ impl Studio {
                     }
                 }
             }
+            PresetTarget::Rack { .. } => return Err("load rack presets from the Library".into()),
         }
         self.dirty = true;
         Ok(())
@@ -959,6 +972,12 @@ impl Studio {
         id: String,
         path: Option<PathBuf>,
     ) {
+        if matches!(preset.family(), Some(daw_core::preset::PresetFamily::Rack(_))) {
+            if let Err(error) = self.insert_rack_from_library(preset, id, path) {
+                self.error = Some(error);
+            }
+            return;
+        }
         let master = self.master_selected();
         let target = if master {
             self.project
@@ -1006,6 +1025,32 @@ impl Studio {
                 };
             }
         }
+    }
+
+    fn insert_rack_from_library(
+        &mut self, preset: &daw_core::DevicePreset, id: String, path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        preset.validate()?;
+        let payload = preset.rack.as_ref().ok_or("the preset needs a rack")?;
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            return Err("finish the take before inserting a rack".into());
+        }
+        let track_id = self.selected_track.filter(|_| !self.master_selected())
+            .ok_or("select a track for the rack preset")?;
+        let track = self.project.tracks.iter().find(|track| track.id == track_id)
+            .ok_or("the selected track is unavailable")?;
+        if !track_accepts_rack_preset(track, payload) {
+            return Err("the rack preset needs a compatible track and native devices without sidechains".into());
+        }
+        let uid = self.project.insert_rack_preset(track_id, payload)?;
+        self.presets.current.insert(PresetTarget::Rack { track: track_id, uid }.key(), CurrentPreset {
+            name: preset.name.clone(), id, path,
+        });
+        self.dirty = true;
+        self.fx_rebuild_pending = true;
+        self.detail = Detail::Channel;
+        self.status = format!("preset: {}", preset.name);
+        Ok(())
     }
 
     fn find_preset_target(
@@ -1541,6 +1586,69 @@ mod preset_ui_tests {
         assert!(choices.iter().any(|choice| choice.preset.name == "Wobble User"));
         assert!(choices.len() > daw_core::factory_effect_presets(daw_core::BuiltinEffectKind::Filter).len());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rack_preset_saves_from_channel_and_recalls_mappings_with_new_ids() {
+        use daw_core::device_rack::{MacroMapping, RackChain};
+
+        let root = std::env::temp_dir().join(format!("rusty-rack-preset-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = daw_core::PresetStore::new(root.clone());
+        let mut source = Studio::with_sample_rate(48_000);
+        source.project = Project::new("Source rack", Tempo::default());
+        let mut track = Track::new(1, "Source", TrackKind::Audio);
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        effect.uid = 7;
+        let mut chain = RackChain::new(3);
+        chain.devices.push(RackDevice::Builtin(Box::new(effect)));
+        let mut rack = DeviceRack {
+            uid: 2,
+            kind: RackKind::Audio,
+            selector: 0,
+            chains: vec![chain, RackChain::new(4)],
+            macros: Default::default(),
+        };
+        let param = daw_core::EffectParam::UtilityGain as u16;
+        rack.macros[0].value = 0.6;
+        rack.macros[0].mappings.push(MacroMapping {
+            target: MacroTarget::Native { uid: 7, param }, min: 0.8, max: 0.2,
+        });
+        track.racks.push(rack);
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            effects: vec![TrackEffectRef::Rack(2)], ..Default::default()
+        });
+        source.project.tracks.push(track);
+        source.presets.store = Some(store.clone());
+        let target = PresetTarget::Rack { track: 1, uid: 2 };
+        source.save_preset_dialog(target);
+        assert_eq!(source.presets.dialog.as_ref().unwrap().target, target);
+        source.save_preset_as(target, "Parallel utility");
+        assert!(source.error.is_none(), "{:?}", source.error);
+        let [saved] = source.presets.user.as_slice() else { panic!("one saved preset") };
+
+        let mut destination = Studio::with_sample_rate(48_000);
+        destination.project = Project::new("Destination rack", Tempo::default());
+        destination.project.tracks.push(Track::new(10, "Destination", TrackKind::Audio));
+        destination.selected_track = Some(10);
+        for _ in 0..2 {
+            destination.apply_preset_from_library(&saved.preset, store.id_for(&saved.path), Some(saved.path.clone()));
+            assert!(destination.error.is_none(), "{:?}", destination.error);
+        }
+        let [first, second] = destination.project.tracks[0].racks.as_slice() else { panic!("two inserted racks") };
+        assert_ne!(first.uid, 2);
+        assert_ne!(first.uid, second.uid);
+        for rack in [first, second] {
+            let RackDevice::Builtin(child) = &rack.chains[0].devices[0] else { panic!("utility in recalled rack") };
+            assert_ne!(child.uid, 7);
+            assert_eq!(rack.macros[0].value, 0.6);
+            assert_eq!(rack.macros[0].mappings[0], MacroMapping {
+                target: MacroTarget::Native { uid: child.uid, param }, min: 0.8, max: 0.2,
+            });
+        }
+        assert!(destination.fx_rebuild_pending);
+        assert!(destination.compiled_graph_with_live(false).is_ok());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
