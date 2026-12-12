@@ -1451,7 +1451,6 @@ impl Studio {
         let mut loop_finished = false;
         let meter_changes = &self.project.meter_changes;
         let initial_meter = self.project.time_signature;
-        let bar_ticks = self.bar_ticks();
         let frames_per_tick = self.sample_rate as f64 * seconds_per_beat / PPQ as f64;
         let play_tick = self.tick_at_frame(self.playhead_frame);
         // Automation point selection and the paste position, snapshotted for
@@ -1532,23 +1531,11 @@ impl Studio {
                 let bars: Vec<_> = daw_core::meter::bars_in_tick_range(
                     meter_changes, initial_meter, first_tick, last_tick + 1,
                 ).collect();
-                let grid_step = visible_grid_ticks(grid_now, bar_ticks, self.zoom);
-                let bright_every = if grid_step >= 2 * bar_ticks.max(1) {
-                    (grid_step / bar_ticks.max(1)) as u64
-                } else { 4 };
-                let grid_dots: Vec<_> = if meter_changes.is_empty() {
-                    ((first_tick / grid_step)..=(last_tick / grid_step))
-                        .map(|step| step * grid_step)
-                        .filter(|tick| tick % bar_ticks != 0).collect()
-                } else {
-                    bars.iter().flat_map(|&(_, start, signature)| {
-                        let length = daw_core::meter::bar_ticks(signature);
-                        let step = visible_grid_ticks(grid_now, length, self.zoom);
-                        ((step..length).step_by(step as usize))
-                            .map(move |offset| start + offset)
-                            .filter(|&tick| (first_tick..=last_tick).contains(&tick))
-                    }).collect()
+                let bright_every = match grid_now {
+                    ArrangeGrid::TwoBars => 2,
+                    _ => 4,
                 };
+                let grid_dots = grid_dot_ticks(&bars, grid_now, self.zoom, first_tick, last_tick);
                 for &(bar, start, _) in &bars {
                     let x = canvas.left() + TRACK_HEADER_W + start as f32 / PPQ as f32 * self.zoom;
                     // Ember/Grid: hairline bars, a brighter rule every 4 bars
@@ -2572,7 +2559,7 @@ impl Studio {
                     grid_now_ticks as f32 / PPQ as f32
                 } else { 0.25 / 8.0 };
                 let snap_beat = |beat: f32| {
-                    if meter_changes.is_empty() || !snap_now {
+                    if !snap_now {
                         (beat / beat_grid).round() * beat_grid
                     } else {
                         snap_timeline_tick(initial_meter, meter_changes, grid_now, true, (beat * PPQ as f32).round() as i64)
@@ -2580,12 +2567,12 @@ impl Studio {
                     }
                 };
                 let adjacent_beat = |beat: f32, direction: i64| {
-                    if meter_changes.is_empty() || !snap_now {
+                    if !snap_now {
                         return beat + direction as f32 * beat_grid.max(0.25);
                     }
                     let tick = (beat * PPQ as f32).round() as i64;
                     let query = if direction < 0 { tick.saturating_sub(1).max(0) } else { tick };
-                    let (left, right) = timeline_grid_interval(initial_meter, meter_changes, grid_now, query);
+                    let (left, right) = arrangement_grid_bounds(initial_meter, meter_changes, grid_now, query);
                     let adjacent = if direction < 0 { left } else { right };
                     adjacent as f32 / PPQ as f32
                 };

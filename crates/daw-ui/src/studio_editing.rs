@@ -247,18 +247,49 @@ impl ArrangeGrid {
 /// Smallest on-screen gap, in points, between drawn grid steps.
 const GRID_MIN_PX: f32 = 6.0;
 
-/// Spacing in ticks of the grid drawn in the lanes: the chosen grid, or the
-/// next coarser one while its steps would be closer than `GRID_MIN_PX`.
-fn visible_grid_ticks(grid: ArrangeGrid, bar_ticks: i64, pixels_per_beat: f32) -> i64 {
-    let mut grid = grid;
-    loop {
-        let ticks = grid.ticks(bar_ticks);
-        let coarser = grid.step(false);
-        if ticks as f32 / PPQ as f32 * pixels_per_beat >= GRID_MIN_PX || coarser == grid {
-            return ticks;
-        }
-        grid = coarser;
+/// How many grid cells to skip between painted dots so painted dots stay at
+/// least `GRID_MIN_PX` apart. Paint only: snapping always uses the full
+/// quantum of the chosen grid.
+fn grid_paint_stride(quantum_ticks: i64, px_per_quarter: f32) -> i64 {
+    let cell_px = quantum_ticks.max(1) as f32 * px_per_quarter / PPQ as f32;
+    if !cell_px.is_finite() || cell_px <= 0.0 {
+        return 1;
     }
+    (GRID_MIN_PX / cell_px).ceil().max(1.0) as i64
+}
+
+/// Dot positions inside `[first, last]` for the visible `bars` (bar index,
+/// start tick, meter): note divisions restart at each real bar start and
+/// are thinned by an integer stride; bar-based grids paint no dots (the
+/// bar lines are the grid).
+fn grid_dot_ticks(
+    bars: &[(u64, i64, TimeSignature)],
+    grid: ArrangeGrid,
+    px_per_quarter: f32,
+    first: i64,
+    last: i64,
+) -> Vec<i64> {
+    let mut dots = Vec::new();
+    for &(_, start, signature) in bars {
+        let length = daw_core::meter::bar_ticks(signature);
+        if matches!(grid, ArrangeGrid::FourBars | ArrangeGrid::TwoBars | ArrangeGrid::Bar) {
+            continue;
+        }
+        let quantum = grid.ticks(length);
+        let step = quantum.saturating_mul(grid_paint_stride(quantum, px_per_quarter));
+        let mut offset = step;
+        while offset < length {
+            let tick = start.saturating_add(offset);
+            if tick > last {
+                break;
+            }
+            if tick >= first {
+                dots.push(tick);
+            }
+            offset += step;
+        }
+    }
+    dots
 }
 
 /// Fixed keeps the chosen division at every zoom; Adaptive picks the finest
@@ -413,26 +444,22 @@ fn snap_timeline_tick(
     if !snap {
         return tick;
     }
-    if changes.is_empty() {
-        return snap_to_grid(
-            tick,
-            true,
-            grid.ticks(daw_core::meter::bar_ticks(signature)),
-        );
-    }
-    let (left, right) = timeline_grid_interval(signature, changes, grid, tick);
+    let (left, right) = arrangement_grid_bounds(signature, changes, grid, tick);
     if tick - left < right - tick { left } else { right }
 }
 
-/// Grid lines bracketing the given tick, including the line at that tick.
-fn timeline_grid_interval(
+/// Grid lines bracketing the given tick: the line at or before it and the
+/// next one. One lattice for constant and changing meters: note divisions
+/// restart at every real bar start (the last cell of a bar may be shorter);
+/// bar groups count zero-based global bar indices.
+fn arrangement_grid_bounds(
     initial: TimeSignature,
     changes: &[(u32, TimeSignature)],
     grid: ArrangeGrid,
     tick: i64,
 ) -> (i64, i64) {
     let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial, tick);
-    let start = tick - offset;
+    let start = tick.saturating_sub(offset);
     let bar_count = match grid {
         ArrangeGrid::FourBars => 4,
         ArrangeGrid::TwoBars => 2,
@@ -613,15 +640,14 @@ impl Studio {
         let changes = &self.project.meter_changes;
         let initial = self.project.time_signature;
         let query = if direction < 0 { anchor.saturating_sub(1).max(0) } else { anchor };
-        let target = if self.snap && !changes.is_empty() {
-            let (left, right) = timeline_grid_interval(initial, changes, grid, query);
+        let target = if self.snap {
+            let (left, right) = arrangement_grid_bounds(initial, changes, grid, query);
             if direction < 0 { left } else { right }
         } else {
             let (bar, _) = daw_core::meter::bar_and_offset_of_tick(changes, initial, query);
             let meter = daw_core::meter::meter_at(changes, initial, bar);
             let step = grid.ticks(daw_core::meter::bar_ticks(meter));
-            if self.snap { next_grid_tick(anchor, direction, step) }
-            else { anchor.saturating_add(direction.signum() * step).max(0) }
+            anchor.saturating_add(direction.signum() * step).max(0)
         };
         let delta = target - anchor;
         if delta == 0 {
@@ -1505,7 +1531,7 @@ mod editing_tests {
         assert_eq!(grid, ArrangeGrid::TwoFiftySixth);
         assert_eq!(snap_timeline_tick(signature, &changes, grid, true, 38), 45);
         assert_eq!(snap_timeline_tick(signature, &changes, grid, false, 38), 38);
-        assert_eq!(visible_grid_ticks(grid, studio.bar_ticks(), 56.0), 120, "paint thins, snap does not");
+        assert_eq!(grid_paint_stride(grid.ticks(studio.bar_ticks()), 56.0), 7, "paint thins, snap does not");
         // Adaptive follows zoom and keeps the fixed choice; zoom, mode and
         // grid alone neither dirty the project nor touch history.
         let selection = studio.editor_selection();
@@ -1542,6 +1568,41 @@ mod editing_tests {
     }
 
     #[test]
+    fn precision_arrangement_lattice_follows_meter_boundaries() {
+        let initial = TimeSignature::default();
+        let changes = [
+            (1, TimeSignature::new(6, 8).unwrap()),
+            (2, TimeSignature::new(7, 8).unwrap()),
+        ];
+        let bounds = |grid, tick| arrangement_grid_bounds(initial, &changes, grid, tick);
+        let bar_edges: Vec<i64> = [0, 3840, 6720, 10080].to_vec();
+        for window in bar_edges.windows(2) {
+            assert_eq!(bounds(ArrangeGrid::Bar, window[0]), (window[0], window[1]));
+            assert_eq!(bounds(ArrangeGrid::Bar, window[1] - 1), (window[0], window[1]));
+        }
+        assert_eq!(bounds(ArrangeGrid::SixtyFourth, 6719), (6660, 6720));
+        assert_eq!(bounds(ArrangeGrid::SixtyFourth, 6720), (6720, 6780));
+        // A fixed quarter in 7/8 keeps the short last cell and reaches the bar line.
+        assert_eq!(bounds(ArrangeGrid::Quarter, 6720 + 3 * 960 + 10), (9600, 10080));
+        assert_eq!(bounds(ArrangeGrid::TwoBars, 6720).0, 6720);
+        assert_eq!(bounds(ArrangeGrid::TwoBars, 100).0, 0);
+        assert_eq!(bounds(ArrangeGrid::TwoBars, 100).1, 6720);
+        // Equal distance snaps later; no-change odd meters use the same lattice.
+        let snap = |tick| snap_timeline_tick(initial, &changes, ArrangeGrid::Bar, true, tick);
+        assert_eq!(snap(1920), 3840);
+        let seven_eight = TimeSignature::new(7, 8).unwrap();
+        let bar = daw_core::meter::bar_ticks(seven_eight);
+        assert_eq!(bar, 3360);
+        // Quarter lines restart at each real bar start, so bar 2 begins on a line.
+        assert_eq!(snap_timeline_tick(seven_eight, &[], ArrangeGrid::Quarter, true, bar + 100), bar);
+        assert_eq!(snap_timeline_tick(seven_eight, &[], ArrangeGrid::Quarter, true, bar - 100), bar);
+        assert_eq!(snap_timeline_tick(seven_eight, &[], ArrangeGrid::Quarter, false, bar - 100), bar - 100);
+        // Domain limit saturates instead of overflowing.
+        let (left, right) = arrangement_grid_bounds(initial, &[], ArrangeGrid::Sixteenth, i64::MAX / 2);
+        assert!(left <= i64::MAX / 2 && right >= left);
+    }
+
+    #[test]
     fn arrange_grid_mode_persists_and_defaults_to_fixed() {
         let dir = std::env::temp_dir().join(format!("rusty-grid-mode-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1556,14 +1617,22 @@ mod editing_tests {
     }
 
     #[test]
-    fn visible_grid_follows_the_choice_and_coarsens_when_too_dense() {
-        let bar = 4 * PPQ;
-        // 56 px per beat: a 1/16 is 14 px, drawn as chosen.
-        assert_eq!(visible_grid_ticks(ArrangeGrid::Sixteenth, bar, 56.0), PPQ / 4);
-        // 8 px per beat: 1/32 (1 px) coarsens to 1/4 (8 px), never below 6 px.
-        assert_eq!(visible_grid_ticks(ArrangeGrid::ThirtySecond, bar, 8.0), PPQ);
-        assert_eq!(visible_grid_ticks(ArrangeGrid::Eighth, bar, 12.0), PPQ / 2);
-        assert_eq!(visible_grid_ticks(ArrangeGrid::FourBars, bar, 8.0), 4 * bar);
+    fn paint_stride_thins_dense_grids_but_never_changes_the_quantum() {
+        // 56 px per beat: a 1/16 is 14 px, painted every cell.
+        assert_eq!(grid_paint_stride(PPQ / 4, 56.0), 1);
+        // 1/256 at 56 px is 0.875 px per cell: every 7th cell is painted.
+        assert_eq!(grid_paint_stride(PPQ / 64, 56.0), 7);
+        assert_eq!(grid_paint_stride(PPQ / 8, 8.0), 6);
+        let four_four = [(0, 0, TimeSignature::default())];
+        let dots = grid_dot_ticks(&four_four, ArrangeGrid::TwoFiftySixth, 56.0, 0, 4 * PPQ);
+        assert_eq!(dots[0], 7 * 15);
+        assert!(dots.windows(2).all(|w| w[1] - w[0] == 105));
+        // Bar grids paint no dots; odd bars restart at their own start.
+        assert!(grid_dot_ticks(&four_four, ArrangeGrid::Bar, 56.0, 0, 4 * PPQ).is_empty());
+        let seven_eight = TimeSignature::new(7, 8).unwrap();
+        let bars = [(0, 0, seven_eight), (1, 3360, seven_eight)];
+        let dots = grid_dot_ticks(&bars, ArrangeGrid::Quarter, 56.0, 0, 7000);
+        assert_eq!(dots, vec![960, 1920, 2880, 3360 + 960, 3360 + 1920, 3360 + 2880]);
     }
 
     #[test]

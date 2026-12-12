@@ -709,7 +709,7 @@ impl Studio {
             let left = query - offset % step;
             (left, left.saturating_add(step))
         } else {
-            timeline_grid_interval(initial_meter, changes, ArrangeGrid::Bar, query)
+            arrangement_grid_bounds(initial_meter, changes, ArrangeGrid::Bar, query)
         };
         if direction < 0 { left } else { right }
     }
