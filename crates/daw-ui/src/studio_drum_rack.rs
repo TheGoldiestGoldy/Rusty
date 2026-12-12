@@ -878,7 +878,7 @@ impl Studio {
                     Vec2::new(pad_size.x * 4.0 + gap * 3.0, pad_size.y * 4.0 + gap * 3.0),
                     Sense::hover(),
                 );
-                for pad in 0..DRUM_PADS {
+                for (pad, info) in pads.iter().enumerate() {
                     let column = (pad % 4) as f32;
                     let row = 3.0 - (pad / 4) as f32;
                     let rect = Rect::from_min_size(
@@ -887,7 +887,6 @@ impl Studio {
                     );
                     let response = ui.interact(rect, ui.id().with(("drum-pad", track_id, pad)),
                         Sense::click_and_drag());
-                    let info = &pads[pad];
                     let status = info.audible_sample().map(|sample| self.native_samples.status(sample));
                     let name = pad_display_name(info, pad);
                     let hover = match &status {
@@ -927,7 +926,7 @@ impl Studio {
                     }
                     let (fill, ink, sub) = if is_selected {
                         (EG_EMBER, EG_VOID, Color32::from_rgb(70, 24, 8))
-                    } else if info.sample.is_none() {
+                    } else if info.audible_sample().is_none() {
                         (Color32::from_rgb(232, 230, 224), CHASSIS_DIM, CHASSIS_EDGE)
                     } else if response.hovered() {
                         (Color32::WHITE, EG_CHASSIS_INK, CHASSIS_DIM)

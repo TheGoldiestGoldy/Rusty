@@ -30,6 +30,16 @@ pub const SYNTH_UPDATE_CAPACITY: usize = 4;
 /// always equal length and are never longer than a single render block.
 pub trait Instrument: Send + fmt::Debug {
     fn render(&mut self, left: &mut [f32], right: &mut [f32]);
+    /// Control-thread setup for independent Drum Rack mixer outputs.
+    fn configure_drum_pad_outputs(&mut self, _mask: u64) -> bool {
+        false
+    }
+
+    /// The pad's contribution to the most recently rendered frame.
+    fn drum_pad_output(&self, _pad: u8) -> crate::graph::StereoFrame {
+        crate::graph::StereoFrame::ZERO
+    }
+
     fn note_on(&mut self, note: u8, velocity: u8);
     fn note_off(&mut self, note: u8);
     /// 14-bit pitch-bend wheel value, 0..=16383 (8192 = center).
@@ -161,6 +171,14 @@ impl Instrument for AutomatedInstrument {
     fn manual_native_parameter(&self, param: usize) -> Option<f32> {
         self.inner.manual_native_parameter(param)
     }
+    fn configure_drum_pad_outputs(&mut self, mask: u64) -> bool {
+        self.inner.configure_drum_pad_outputs(mask)
+    }
+
+    fn drum_pad_output(&self, pad: u8) -> crate::graph::StereoFrame {
+        self.inner.drum_pad_output(pad)
+    }
+
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         if self.moving == 0 {
             self.inner.render(left, right);

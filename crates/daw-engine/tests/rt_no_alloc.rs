@@ -1433,7 +1433,52 @@ fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
 }
 
 #[test]
-fn bank_d_layers_trigger_and_mix_without_allocations() {
+fn routed_drum_pad_mixes_without_allocations() {
+    let audio: std::sync::Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.4,
+            right: -0.2
+        };
+        512
+    ]
+    .into();
+    let mut pads = std::array::from_fn(|_| None);
+    pads[1] = Some(audio);
+    let mut node = NodeSpec::midi(1);
+    node.source = Source::SoundFont {
+        instrument: Box::new(DrumRackInstrument::new(
+            48_000,
+            pads,
+            DrumRackShared::new(DrumRackParams::default()),
+        )),
+    };
+    let mut strip = NodeSpec::returns(2);
+    strip.gain = 0.4;
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(node)
+        .add_node(strip)
+        .add_node(NodeSpec::master(3));
+    builder
+        .route(1, 3, 1.0)
+        .route(2, 3, 1.0)
+        .route_drum_pad(1, 1, 2, 1.0);
+    let mut graph = builder.build().unwrap();
+    let mut out = [StereoFrame {
+        left: 0.0,
+        right: 0.0,
+    }; 128];
+    assert_no_alloc(|| {
+        for block in 0..16 {
+            graph.note_on(1, 37, 100);
+            graph.render_block(block * 128, &mut out);
+            assert!(out[0].left > 0.0);
+        }
+    });
+}
+
+#[test]
+fn drum_bank_d_layers_trigger_and_mix_without_allocations() {
     use daw_core::drum_rack::{DRUM_TOTAL_PADS, DrumLayerMode};
     use daw_engine::drum_rack::{DrumLayerAudio, DrumPadAudio};
     let audio: std::sync::Arc<[StereoFrame]> = vec![

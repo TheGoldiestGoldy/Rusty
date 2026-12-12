@@ -371,6 +371,8 @@ pub struct DrumRackInstrument {
     pad_right: [f32; TOTAL_PADS],
     pad_rate: [f64; TOTAL_PADS],
     pad_decay: [f32; TOTAL_PADS],
+    routed: u64,
+    pad_outputs: [StereoFrame; TOTAL_PADS],
     voices: Box<[PadVoice]>,
     active: usize,
     clock: u64,
@@ -447,6 +449,8 @@ impl DrumRackInstrument {
             pad_right: [1.0; TOTAL_PADS],
             pad_rate: [1.0; TOTAL_PADS],
             pad_decay: [1.0; TOTAL_PADS],
+            routed: 0,
+            pad_outputs: [StereoFrame::ZERO; TOTAL_PADS],
             voices: vec![PadVoice::default(); pad_count * SLOTS_PER_PAD].into_boxed_slice(),
             active: 0,
             clock: 0,
@@ -594,6 +598,18 @@ impl DrumRackInstrument {
 }
 
 impl Instrument for DrumRackInstrument {
+    fn configure_drum_pad_outputs(&mut self, mask: u64) -> bool {
+        self.routed = mask;
+        true
+    }
+
+    fn drum_pad_output(&self, pad: u8) -> StereoFrame {
+        self.pad_outputs
+            .get(usize::from(pad))
+            .copied()
+            .unwrap_or(StereoFrame::ZERO)
+    }
+
     #[cfg(test)]
     fn effective_native_parameter(&self, param: usize) -> Option<f32> {
         self.params.to_cells().get(param).copied()
@@ -617,6 +633,12 @@ impl Instrument for DrumRackInstrument {
             self.expression += (self.expression_target - self.expression) * smooth;
             self.pan += (self.pan_target - self.pan) * smooth;
             self.bend += (self.bend_target - self.bend) * f64::from(smooth);
+            let mut routed = self.routed;
+            while routed != 0 {
+                let pad = routed.trailing_zeros() as usize;
+                self.pad_outputs[pad] = StereoFrame::ZERO;
+                routed &= routed - 1;
+            }
             if self.active == 0 {
                 *out_l = 0.0;
                 *out_r = 0.0;
@@ -655,8 +677,15 @@ impl Instrument for DrumRackInstrument {
                     let frame = read_interpolated(frames, *pos);
                     let end_fade = (remaining / END_FADE_FRAMES).min(1.0) as f32;
                     let gain = voice.velocity * voice.env * voice.fade * end_fade * layer.gain;
-                    l += frame.left * gain * self.pad_left[pad];
-                    r += frame.right * gain * self.pad_right[pad];
+                    let left = frame.left * gain * self.pad_left[pad];
+                    let right = frame.right * gain * self.pad_right[pad];
+                    if self.routed & (1_u64 << pad) == 0 {
+                        l += left;
+                        r += right;
+                    } else {
+                        self.pad_outputs[pad].left += left;
+                        self.pad_outputs[pad].right += right;
+                    }
                     *pos += self.pad_rate[pad] * self.bend * layer.rate;
                 }
                 voice.env *= self.pad_decay[pad];
@@ -672,6 +701,13 @@ impl Instrument for DrumRackInstrument {
             self.active = still_active;
             let level = self.volume * self.expression;
             let (pan_l, pan_r) = pan_gains(self.pan);
+            let mut routed = self.routed;
+            while routed != 0 {
+                let pad = routed.trailing_zeros() as usize;
+                self.pad_outputs[pad].left = self.pad_outputs[pad].left * level * pan_l;
+                self.pad_outputs[pad].right = self.pad_outputs[pad].right * level * pan_r;
+                routed &= routed - 1;
+            }
             *out_l = l * level * pan_l;
             *out_r = r * level * pan_r;
         }
