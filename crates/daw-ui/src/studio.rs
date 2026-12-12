@@ -138,18 +138,18 @@ enum PianoGrid {
 impl PianoGrid {
     fn ticks(self) -> i64 {
         match self {
-            Self::Quarter => PPQ,
-            Self::Eighth => PPQ / 2,
-            Self::Sixteenth => PPQ / 4,
-            Self::ThirtySecond => PPQ / 8,
+            Self::Quarter => EditDivision::Quarter.ticks(),
+            Self::Eighth => EditDivision::Eighth.ticks(),
+            Self::Sixteenth => EditDivision::Sixteenth.ticks(),
+            Self::ThirtySecond => EditDivision::ThirtySecond.ticks(),
         }
     }
     fn label(self) -> &'static str {
         match self {
-            Self::Quarter => "1/4",
-            Self::Eighth => "1/8",
-            Self::Sixteenth => "1/16",
-            Self::ThirtySecond => "1/32",
+            Self::Quarter => EditDivision::Quarter.label(),
+            Self::Eighth => EditDivision::Eighth.label(),
+            Self::Sixteenth => EditDivision::Sixteenth.label(),
+            Self::ThirtySecond => EditDivision::ThirtySecond.label(),
         }
     }
 }
@@ -761,6 +761,8 @@ impl Studio {
 
     fn with_sample_rate(sample_rate: u32) -> Self {
         let settings = AppSettings::load(default_config_dir());
+        let grid = load_arrange_grid();
+        let (duration, step_pref_result) = StepDivision::load(&settings, grid);
         let automation_record_mode = settings.automation_record_mode;
         let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
         let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
@@ -985,7 +987,10 @@ impl Studio {
             drum_rack_handles: HashMap::new(),
             sampler_handles: HashMap::new(),
             drum_ui: DrumRackUi::default(),
-            step_ui: StepUi::default(),
+            step_ui: StepUi {
+                duration,
+                ..StepUi::default()
+            },
             sampler_ui: SamplerUi::default(),
             keyboard_mouse_note: None,
             keyboard_held: HashMap::new(),
@@ -1091,11 +1096,13 @@ impl Studio {
             session_meters: HashMap::new(),
             project_path: None,
             search: String::new(),
-            error: None,
+            error: step_pref_result
+                .err()
+                .map(|error| format!("could not remember step size: {error}")),
             status: "ready · press ▶ to hear the built-in demo".into(),
             zoom: 56.0,
             snap: true,
-            grid: load_arrange_grid(),
+            grid,
             selected_tracks: Vec::new(),
             piano_zoom: PIANO_ZOOM_DEFAULT,
             audio_zoom: 1.0,
