@@ -4896,9 +4896,14 @@ impl eframe::App for Studio {
         }
         if escaped && self.clip_drag_origin_x.is_some() {
             self.cancel_clip_gesture();
+            // End egui's own drag too, or the held button re-creates the preview.
+            ctx.stop_dragging();
             self.status = "move canceled".into();
         }
         if !ctx.input(|i| i.pointer.any_down()) {
+            // A tempo drag whose point stopped being interactive never reaches
+            // its own stop handler; never leave its frozen snap behind.
+            ctx.data_mut(clear_tempo_drag_freeze);
             self.cancel_clip_gesture();
             self.piano_lane_gesture = None;
             self.piano_rubber = None;

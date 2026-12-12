@@ -31,6 +31,10 @@ enum TempoLaneEdit {
 /// ctx-memory key of the frozen snap while a tempo point is being dragged.
 const TEMPO_DRAG_FROZEN: &str = "arrangement_tempo_drag_frozen";
 
+fn clear_tempo_drag_freeze(data: &mut egui::util::IdTypeMap) {
+    data.remove::<EditGestureSnap<ArrangeGrid>>(egui::Id::new(TEMPO_DRAG_FROZEN));
+}
+
 fn tempo_lane_ui(
     ui: &mut egui::Ui,
     lane: Rect,
