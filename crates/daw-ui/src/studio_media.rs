@@ -44,11 +44,13 @@ impl Studio {
         let musical_end = self.tick_to_frame(clip.start.ticks().saturating_add(clip.duration.ticks()));
         let mut end_frame = musical_end;
         let mut offset = audio.source_offset_frames;
-        if let Some(map) = saved_map {
+        if saved_map.is_some() || audio.stretch_settings().is_some_and(|warp| warp.follow_tempo) {
             // Mapped trims are stored at the map reference rate. Translate the
             // complete mapped window together when the clip has a sample nudge.
             let musical_start = self.tick_to_frame(clip.start.ticks());
             end_frame = start_frame.saturating_add(musical_end.saturating_sub(musical_start));
+        }
+        if let Some(map) = saved_map {
             offset = map.tick_to_source(0, self.sample_rate).ok_or("invalid mapped source offset")?;
         }
         Ok(daw_engine::LaneClipPlacement {

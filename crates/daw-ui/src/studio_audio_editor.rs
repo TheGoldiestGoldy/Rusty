@@ -11,7 +11,9 @@ impl Studio {
                 audio.source.file_name().unwrap_or_default().to_string_lossy()
             ).size(11.0).color(STUDIO_DIM)).help("SOURCE FILE", audio.source.display().to_string());
         });
-        let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
+        let saved_map = audio.warp.as_ref().and_then(|warp| warp.map.as_ref());
+        let trim_rate = saved_map.map_or(self.sample_rate, |map| map.sample_rate).max(1);
+        let bpm = self.project.tempo_map.tempo_at(clip.start)
             .map_or(120.0, |t| t.bpm());
         ui.horizontal(|ui| {
             let mut start_beats = clip.start.ticks() as f64 / PPQ as f64;
@@ -28,10 +30,14 @@ impl Studio {
             if moved || trimmed {
                 let start_ticks = (start_beats * PPQ as f64).round().max(0.0) as i64;
                 let length_ticks = (duration_beats * PPQ as f64).round().max(1.0) as i64;
-                if let Some(target) = self.project.track_mut(track_id)
+                if trimmed && saved_map.is_some() {
+                    self.apply_clip_trim(clip.id, ClipTrimEdge::Right, length_ticks - clip.duration.ticks());
+                }
+                if (moved || (trimmed && saved_map.is_none())) && self.arrangement_tracks_editable([track_id])
+                    && let Some(target) = self.project.track_mut(track_id)
                     .and_then(|t| t.all_clips_mut().find(|c| c.id == clip.id)) {
                     if moved { target.start = MusicalTime::from_ticks(start_ticks); }
-                    if trimmed { target.duration = MusicalTime::from_ticks(length_ticks); }
+                    if trimmed && saved_map.is_none() { target.duration = MusicalTime::from_ticks(length_ticks); }
                     self.dirty = true;
                     self.restart_for_edit();
                 }
@@ -41,7 +47,7 @@ impl Studio {
             // Left trim is expressed in source frames so split/trim never
             // changes the original WAV or silently shifts audio content.
             let mut trim_in_beats = audio.source_offset_frames as f64
-                / self.sample_rate.max(1) as f64 * bpm / 60.0;
+                / f64::from(trim_rate) * bpm / 60.0;
             let before = trim_in_beats;
             ui.label("trim in").help("TRIM IN", 
                 "skip audio at the start. the file is not changed.");
@@ -58,7 +64,7 @@ impl Studio {
             ui.label(egui::RichText::new(format!(
                 "source in {} frames · {:.3}s",
                 audio.source_offset_frames,
-                audio.source_offset_frames as f64 / self.sample_rate.max(1) as f64
+                audio.source_offset_frames as f64 / f64::from(trim_rate)
             )).size(10.0).color(STUDIO_DIM))
                 .help("SOURCE FRAME", "exact source frame of the clip's first sample.");
         });
