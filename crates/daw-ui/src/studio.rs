@@ -136,6 +136,16 @@ enum PianoGrid {
     ThirtySecond,
 }
 impl PianoGrid {
+    /// The legacy value for a division, when the old four-value list has one.
+    fn from_division(division: EditDivision) -> Option<Self> {
+        match division {
+            EditDivision::Quarter => Some(Self::Quarter),
+            EditDivision::Eighth => Some(Self::Eighth),
+            EditDivision::Sixteenth => Some(Self::Sixteenth),
+            EditDivision::ThirtySecond => Some(Self::ThirtySecond),
+            _ => None,
+        }
+    }
     fn ticks(self) -> i64 {
         match self {
             Self::Quarter => EditDivision::Quarter.ticks(),
@@ -433,6 +443,10 @@ pub struct Studio {
     scale_highlight: bool,
     scale_lock: bool,
     piano_grid: PianoGrid,
+    /// Piano editing division and its mode and snap toggle (session-local).
+    piano_edit_division: EditDivision,
+    piano_grid_mode: EditorGridMode,
+    piano_snap: bool,
     piano_note_length: PianoGrid,
     piano_selected: Option<PianoNoteId>,
     piano_scroll_clip: Option<BTreeSet<u64>>,
@@ -507,6 +521,8 @@ pub struct Studio {
     snap: bool,
     /// Arrangement grid spacing used by snapping and keyboard moves.
     grid: ArrangeGrid,
+    /// Fixed or Adaptive Arrangement grid (saved as `arrange-grid-mode`).
+    arrange_grid_mode: EditorGridMode,
     /// Tracks selected by modifier clicks or a rubber band, besides
     /// `selected_track` (the focused one).
     selected_tracks: Vec<u64>,
@@ -526,6 +542,13 @@ pub struct Studio {
     folded_arrangement_groups: HashSet<u64>,
     clip_drag_preview: Option<(u64, f32)>,
     clip_drag_origin_x: Option<f32>,
+    /// Snap parameters frozen when the current clip move or trim started.
+    clip_gesture_snap: Option<EditGestureSnap<ArrangeGrid>>,
+    /// A wheel or key zoom that arrived during a timing drag, applied after it.
+    queued_arrange_zoom: Option<(f32, f32)>,
+    queued_piano_zoom: Option<(f32, f32)>,
+    /// Loop or punch bracket drag in progress (frozen snap, original brackets).
+    ruler_gesture: Option<RulerGesture>,
     clip_resize_drag: Option<ClipTrimEdge>,
     clip_resize_preview: Option<(u64, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
@@ -866,7 +889,7 @@ impl Studio {
             let left = query - offset % step;
             (left, left.saturating_add(step))
         } else {
-            timeline_grid_interval(initial_meter, changes, ArrangeGrid::Bar, query)
+            arrangement_grid_bounds(initial_meter, changes, ArrangeGrid::Bar, query)
         };
         if direction < 0 { left } else { right }
     }
@@ -958,6 +981,8 @@ impl Studio {
     fn with_sample_rate(sample_rate: u32) -> Self {
         let settings = AppSettings::load(default_config_dir());
         let grid = load_arrange_grid();
+        let arrange_grid_mode = read_pref(settings.config_dir.as_deref(), EditorGridMode::FILE)
+            .map_or_else(EditorGridMode::default, |text| EditorGridMode::parse(&text));
         let (duration, step_pref_result) = StepDivision::load(&settings, grid);
         let automation_record_mode = settings.automation_record_mode;
         let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
@@ -1227,6 +1252,9 @@ impl Studio {
             scale_highlight: true,
             scale_lock: false,
             piano_grid: PianoGrid::Sixteenth,
+            piano_edit_division: EditDivision::Sixteenth,
+            piano_grid_mode: EditorGridMode::Fixed,
+            piano_snap: true,
             piano_note_length: PianoGrid::Quarter,
             piano_selected: None,
             piano_scroll_clip: None,
@@ -1299,6 +1327,7 @@ impl Studio {
             zoom: 56.0,
             snap: true,
             grid,
+            arrange_grid_mode,
             selected_tracks: Vec::new(),
             piano_zoom: PIANO_ZOOM_DEFAULT,
             audio_zoom: 1.0,
@@ -1311,6 +1340,10 @@ impl Studio {
             folded_arrangement_groups: HashSet::new(),
             clip_drag_preview: None,
             clip_drag_origin_x: None,
+            clip_gesture_snap: None,
+            queued_arrange_zoom: None,
+            queued_piano_zoom: None,
+            ruler_gesture: None,
             clip_resize_drag: None,
             clip_resize_preview: None,
             clip_clipboard: Vec::new(),
@@ -5080,11 +5113,21 @@ impl eframe::App for Studio {
             .observe_frame(&mut self.project, selection, gesture_active, had_input);
         // A pointer release outside every panel can leave a preview behind.
         // Dropping the stale preview never applies an uncommitted edit.
+        let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escaped && self.piano_note_drag.take().is_some() {
+            self.status = "note edit canceled".into();
+        }
+        if escaped && self.clip_drag_origin_x.is_some() {
+            self.cancel_clip_gesture();
+            // End egui's own drag too, or the held button re-creates the preview.
+            ctx.stop_dragging();
+            self.status = "move canceled".into();
+        }
         if !ctx.input(|i| i.pointer.any_down()) {
-            self.clip_drag_preview = None;
-            self.clip_drag_origin_x = None;
-            self.clip_resize_preview = None;
-            self.clip_resize_drag = None;
+            // A tempo drag whose point stopped being interactive never reaches
+            // its own stop handler; never leave its frozen snap behind.
+            ctx.data_mut(clear_tempo_drag_freeze);
+            self.cancel_clip_gesture();
             self.piano_lane_gesture = None;
             self.piano_rubber = None;
             self.piano_note_drag = None;
