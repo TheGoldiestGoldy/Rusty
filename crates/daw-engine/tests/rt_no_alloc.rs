@@ -3909,3 +3909,88 @@ fn session_mixer_envelope_keeps_mutes_and_manual_values_independent() {
         "stop exposes the latest manual 0.6 + 0.1, during the track tail"
     );
 }
+
+/// Live graph swaps that carry warped voices. Changed keys build a new voice;
+/// unchanged keys keep the old one. The old graph retires inside the callback
+/// when its fade ends, and that retirement must not deallocate there: this
+/// test would fail if the retired graph were dropped in the callback.
+#[test]
+fn live_swaps_with_warped_voices_retire_without_allocating_in_the_callback() {
+    use daw_engine::{
+        AudioGraph, ClipPlayback, EngineCommand, LaneClipPlacement, LaneClipSource, WarpMode,
+        WarpParams, WarpedLaneClip,
+    };
+    let source: std::sync::Arc<[StereoFrame]> = (0..60_000)
+        .map(|i| {
+            let v = (std::f32::consts::TAU * 330.0 * i as f32 / 48_000.0).sin() * 0.4;
+            StereoFrame { left: v, right: v }
+        })
+        .collect();
+    let build = |speed: f64| -> AudioGraph {
+        let placement = LaneClipPlacement {
+            start_frame: 0,
+            end_frame: 50_000,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            play: ClipPlayback::NORMAL,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+        };
+        let voice = WarpedLaneClip::new(
+            placement,
+            std::sync::Arc::clone(&source),
+            48_000,
+            WarpParams {
+                speed,
+                semitones: 0.0,
+                seed: 5,
+            },
+            WarpMode::Realtime,
+            0,
+        )
+        .unwrap();
+        let lane = Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]);
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::audio(1, lane))
+            .add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        builder.build().unwrap()
+    };
+    let (mut controller, mut engine) = create_engine(build(1.0));
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut pcm = [0.0; 256];
+    let mut run = |engine: &mut daw_engine::RenderEngine, blocks: usize| {
+        for _ in 0..blocks {
+            assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    run(&mut engine, 40);
+    // Changed key (1.25, 1.0) and unchanged key (same as the current graph).
+    let plan = [1.25, 1.0, 1.0, 1.25, 1.25, 1.0, 1.0, 1.25];
+    let mut current = 1.0;
+    for (index, &speed) in plan.iter().enumerate() {
+        let graph = build(speed);
+        let revision = index as u64 + 1;
+        assert!(
+            controller.replace_graph_live(graph, revision).is_ok(),
+            "live swap {index} was refused"
+        );
+        current = speed;
+        // Let the fade finish and the old graph retire in the callback.
+        run(&mut engine, 30);
+        controller.collect_retired();
+    }
+    assert_eq!(current, 1.25);
+    assert!(
+        controller
+            .telemetry()
+            .graph_swaps
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= plan.len() as u64,
+        "the swaps did not take effect"
+    );
+}
