@@ -954,13 +954,13 @@ impl Studio {
                         if track.frozen.is_some() {
                             continue;
                         }
-                        if !track.racks.is_empty() {
-                            if let AutomationTarget::DeviceParam { device_uid, param } = lane.target
-                                && let Some(node) = Self::rack_native_automation_node(track, device_uid, param)
-                            {
-                                curves.push(self.compile_automation_lane(lane, node,
-                                    AutomationParam::NativeEffect { device: device_uid, param }));
-                            }
+                        if !track.racks.is_empty()
+                            && let AutomationTarget::DeviceParam { device_uid, param } = lane.target
+                        {
+                            let nodes = Self::rack_native_automation_nodes(track, device_uid, param);
+                            curves.extend(nodes.into_iter().map(|node| self.compile_automation_lane(
+                                lane, node, AutomationParam::NativeEffect { device: device_uid, param },
+                            )));
                             continue;
                         }
                         let nodes = if track.kind == TrackKind::Audio && !track.has_interleaved_effects() {

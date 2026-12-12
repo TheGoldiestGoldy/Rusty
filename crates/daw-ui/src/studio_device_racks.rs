@@ -7,29 +7,89 @@ impl Studio {
         0x4000_0000 | owner
     }
 
-    fn rack_native_automation_node(track: &Track, uid: u64, param: u16) -> Option<u32> {
+    fn rack_native_automation_nodes(track: &Track, uid: u64, param: u16) -> Vec<u32> {
         let owner = match track.kind {
             TrackKind::Audio => Self::live_audio_bus_node(track.id),
             TrackKind::Group => Self::group_node(track.id),
             TrackKind::Return => Self::return_node(track.id),
-            _ => return None,
-        }
-        .ok()?;
+            _ => return Vec::new(),
+        };
+        let Ok(owner) = owner else {
+            return Vec::new();
+        };
         let target = MacroTarget::Native { uid, param };
         if track.racks.iter().any(|rack| rack.has_mapping(target)) {
-            return None;
+            return Vec::new();
         }
+        let expanded = rack_uses_expanded_graph(track);
         if track.racks.iter().any(|rack| rack.rack(uid).is_some()) {
-            return (param <= SELECTOR_PARAM).then_some(owner);
+            return if expanded && param <= SELECTOR_PARAM {
+                vec![owner]
+            } else {
+                Vec::new()
+            };
         }
         let effect = track
             .effects
             .iter()
             .find(|effect| effect.uid == uid)
-            .or_else(|| track.racks.iter().find_map(|rack| rack.audio_effect(uid)))?;
-        (effect.enabled && daw_core::params::effect_param_info(effect.kind, param).is_some())
-            .then(|| GraphBuilder::rack_insert_node(owner, uid))
+            .or_else(|| track.racks.iter().find_map(|rack| rack.audio_effect(uid)));
+        if !effect.is_some_and(|effect| {
+            effect.enabled && daw_core::params::effect_param_info(effect.kind, param).is_some()
+        }) {
+            return Vec::new();
+        }
+        if expanded {
+            vec![GraphBuilder::rack_insert_node(owner, uid)]
+        } else if track.kind == TrackKind::Audio {
+            [
+                Self::track_audio_node(track.id),
+                Self::monitor_node(track.id),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            vec![owner]
+        }
     }
+}
+
+fn rack_uses_expanded_graph(track: &Track) -> bool {
+    fn serial(rack: &daw_core::device_rack::DeviceRack) -> bool {
+        rack.transparent_audio_chain().is_some_and(|devices| {
+            devices.iter().all(|device| match device {
+                RackDevice::Builtin(_) => true,
+                RackDevice::Rack(nested) => serial(nested),
+                RackDevice::Plugin(_) => false,
+            })
+        })
+    }
+    !track.racks.is_empty()
+        && (!track.live_inserts.is_empty() || track.racks.iter().any(|rack| !serial(rack)))
+}
+
+/// Recreate the legacy effect bank in its resolved order, keeping the
+/// original source/fader node IDs and the effect UIDs used for state adoption.
+fn flatten_native_rack_chain(track: &Track) -> Vec<BuiltinEffect> {
+    fn push(rack: &daw_core::device_rack::DeviceRack, order: &mut Vec<BuiltinEffect>) {
+        for device in rack.transparent_audio_chain().expect("checked serial rack") {
+            match device {
+                RackDevice::Builtin(effect) => order.push(effect.as_ref().clone()),
+                RackDevice::Rack(nested) => push(nested, order),
+                RackDevice::Plugin(_) => unreachable!("checked native rack"),
+            }
+        }
+    }
+    let mut effects = Vec::new();
+    for slot in track.effect_slots() {
+        match slot {
+            daw_core::TrackEffectSlot::Builtin(index) => effects.push(track.effects[index].clone()),
+            daw_core::TrackEffectSlot::Rack(index) => push(&track.racks[index], &mut effects),
+            daw_core::TrackEffectSlot::Plugin(_) => unreachable!("checked native track"),
+        }
+    }
+    effects
 }
 
 /// Native rack buses use the existing dry lane and monitor endpoints. The
@@ -124,10 +184,9 @@ mod device_rack_studio_tests {
     use daw_core::device_rack::{DeviceRack, MacroMapping, RackChain};
     use daw_core::params::{EffectParam, effect_param_info};
 
-    #[test]
-    fn saved_audio_rack_and_macro_use_the_normal_studio_compiler() {
+    fn audio_fixture(label: &str) -> (Studio, Track, std::path::PathBuf) {
         let path =
-            std::env::temp_dir().join(format!("rusty-parallel-rack-{}.wav", std::process::id()));
+            std::env::temp_dir().join(format!("rusty-rack-{label}-{}.wav", std::process::id()));
         let mut writer = hound::WavWriter::create(
             &path,
             hound::WavSpec {
@@ -171,6 +230,63 @@ mod device_rack_studio_tests {
                 crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
             }),
         });
+        (studio, track, path)
+    }
+
+    #[test]
+    fn transparent_group_preserves_node_ids_order_and_the_playing_effect_tail() {
+        let (mut studio, mut track, path) = audio_fixture("serial");
+        for (uid, kind) in [
+            (3, BuiltinEffectKind::Utility),
+            (4, BuiltinEffectKind::VocalReverb),
+            (5, BuiltinEffectKind::Filter),
+        ] {
+            let mut effect = BuiltinEffect::new(kind);
+            effect.uid = uid;
+            track.effects.push(effect);
+        }
+        studio.project.tracks.push(track);
+        let reference = studio.compiled_graph_with_live(false).unwrap();
+        let original = studio.compiled_graph_with_live(false).unwrap();
+        let original_nodes = original.node_ids().collect::<Vec<_>>();
+        let (mut controller, mut engine) = daw_engine::create_engine(original);
+        let (mut expected_control, mut expected_engine) = daw_engine::create_engine(reference);
+        controller.immediate(EngineCommand::Play).unwrap();
+        expected_control.immediate(EngineCommand::Play).unwrap();
+        let mut warm = [0.0; 1024];
+        let mut want = [0.0; 1024];
+        engine.process_interleaved(&mut warm, 2);
+        expected_engine.process_interleaved(&mut want, 2);
+        assert_eq!(warm, want);
+
+        let uid = studio
+            .project
+            .group_effects(1, &[TrackEffectRef::Builtin(3), TrackEffectRef::Builtin(4)])
+            .unwrap();
+        let grouped = studio.compiled_graph_with_live(false).unwrap();
+        assert_eq!(grouped.node_ids().collect::<Vec<_>>(), original_nodes);
+        assert!(controller.replace_graph_live(grouped, 1).is_ok());
+        engine.process_interleaved(&mut warm, 2);
+        expected_engine.process_interleaved(&mut want, 2);
+        assert!(
+            want.iter().any(|sample| sample.abs() > 0.00001),
+            "the tail is active"
+        );
+        assert_eq!(warm, want);
+
+        studio.project.ungroup_effect_rack(1, uid).unwrap();
+        let flat = studio.compiled_graph_with_live(false).unwrap();
+        assert_eq!(flat.node_ids().collect::<Vec<_>>(), original_nodes);
+        assert!(controller.replace_graph_live(flat, 2).is_ok());
+        engine.process_interleaved(&mut warm, 2);
+        expected_engine.process_interleaved(&mut want, 2);
+        assert_eq!(warm, want);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn saved_audio_rack_and_macro_use_the_normal_studio_compiler() {
+        let (mut studio, mut track, path) = audio_fixture("parallel");
         let chain = |uid, name: &str, devices| RackChain {
             uid,
             name: name.into(),

@@ -1519,7 +1519,7 @@ impl Studio {
     fn audio_uses_insert_bus(track: &Track) -> bool {
         track.live_inserts.iter().any(|insert| insert.enabled)
             || track.has_interleaved_effects()
-            || !track.racks.is_empty()
+            || rack_uses_expanded_graph(track)
     }
 
     fn tap_input_node(id: u64) -> Result<u32, String> {
@@ -1796,21 +1796,24 @@ impl Studio {
             let mut bus = NodeSpec::returns(node_id);
             bus.gain = self.project.source_gain(group);
             bus.pan = group.pan;
-            if group.racks.is_empty() {
-                bus.effects = effect_rack(
-                    &mut self.effect_params,
-                    enable_live,
-                    group.id,
-                    &group.effects,
-                    self.sample_rate,
-                    rack_tempo,
-                );
-            } else {
+            let expanded_rack = rack_uses_expanded_graph(group);
+            let serial_effects = (!group.racks.is_empty() && !expanded_rack)
+                .then(|| flatten_native_rack_chain(group));
+            if expanded_rack {
                 let input = compile_native_rack_bus(
                     &mut builder, group, &mut self.effect_params, self.sample_rate,
                     rack_tempo, enable_live, node_id,
                 )?;
                 rack_bus_inputs.insert(node_id, input);
+            } else {
+                bus.effects = effect_rack(
+                    &mut self.effect_params,
+                    enable_live,
+                    group.id,
+                    serial_effects.as_deref().unwrap_or(&group.effects),
+                    self.sample_rate,
+                    rack_tempo,
+                );
             }
             if enable_plugins {
                 let mut latency = 0;
@@ -1870,7 +1873,7 @@ impl Studio {
                 }
                 bus.latency_samples = latency;
             }
-            if let Some(chain) = &group.device_chain {
+            if serial_effects.is_none() && let Some(chain) = &group.device_chain {
                 bus.effects.reorder_effects(&chain.effects);
             }
             builder.add_node(bus);
@@ -2204,12 +2207,14 @@ impl Studio {
                 TrackKind::Audio => {
                     // The shared audio-insert bus owns the channel fader.
                     // Both clips and input monitoring feed the same inserts.
-                    let has_rack = !track.racks.is_empty();
-                    let mixed_rack = track.has_interleaved_effects() || has_rack;
+                    let expanded_rack = rack_uses_expanded_graph(track);
+                    let serial_effects = (!track.racks.is_empty() && !expanded_rack)
+                        .then(|| flatten_native_rack_chain(track));
+                    let mixed_rack = track.has_interleaved_effects() || expanded_rack;
                     let source_effects = if mixed_rack {
                         &[][..]
                     } else {
-                        track.effects.as_slice()
+                        serial_effects.as_deref().unwrap_or(&track.effects)
                     };
                     let mut audio_destination = destination;
                     let mut post_fader_bus = None;
@@ -2219,7 +2224,7 @@ impl Studio {
                         bus.gain = self.project.source_gain(track);
                         bus.pan = track.pan;
                         bus.session_fader_audible = self.project.track_audible(track);
-                        if mixed_rack && !has_rack {
+                        if mixed_rack && !expanded_rack {
                             bus.effects = effect_rack(
                                 &mut self.effect_params,
                                 enable_live,
@@ -2289,12 +2294,12 @@ impl Studio {
                                 }
                             }
                         }
-                        if let Some(chain) = &track.device_chain {
+                        if serial_effects.is_none() && let Some(chain) = &track.device_chain {
                             bus.effects.reorder_effects(&chain.effects);
                         }
                         builder.add_node(bus);
                         routes.push((node_id, destination));
-                        audio_destination = if has_rack {
+                        audio_destination = if expanded_rack {
                             compile_native_rack_bus(
                                 &mut builder, track, &mut self.effect_params, self.sample_rate,
                                 rack_tempo, enable_live, node_id,
@@ -2340,7 +2345,7 @@ impl Studio {
                         self.sample_rate,
                         rack_tempo,
                     );
-                    if let Some(chain) = &track.device_chain {
+                    if serial_effects.is_none() && let Some(chain) = &track.device_chain {
                         node.effects.reorder_effects(&chain.effects);
                     }
                     builder.add_node(node);
@@ -2406,7 +2411,7 @@ impl Studio {
                             self.sample_rate,
                             rack_tempo,
                         );
-                        if let Some(chain) = &track.device_chain {
+                        if serial_effects.is_none() && let Some(chain) = &track.device_chain {
                             spec.effects.reorder_effects(&chain.effects);
                         }
                         builder.add_node(spec);
@@ -2492,7 +2497,7 @@ impl Studio {
                         self.sample_rate,
                         rack_tempo,
                     );
-                    if let Some(chain) = &track.device_chain {
+                    if serial_effects.is_none() && let Some(chain) = &track.device_chain {
                         spec.effects.reorder_effects(&chain.effects);
                     }
                     builder.add_node(spec);

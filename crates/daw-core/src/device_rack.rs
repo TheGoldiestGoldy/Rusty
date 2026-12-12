@@ -286,6 +286,20 @@ impl DeviceRack {
         }
     }
 
+    /// The unchanged group shape can use the original serial DSP path.
+    pub fn transparent_audio_chain(&self) -> Option<&[RackDevice]> {
+        let [chain] = self.chains.as_slice() else {
+            return None;
+        };
+        (self.kind == RackKind::Audio
+            && chain.transparent()
+            && self
+                .macros
+                .iter()
+                .all(|control| control.mappings.is_empty()))
+        .then_some(chain.devices.as_slice())
+    }
+
     pub fn visit_audio_effects(&self, visit: &mut impl FnMut(&BuiltinEffect)) {
         for chain in &self.chains {
             for device in &chain.devices {
@@ -700,6 +714,7 @@ impl Project {
         }
         let is_rack_control = |target| matches!(target, AutomationTarget::DeviceParam { device_uid, .. } if device_uid == uid);
         if track.automation.iter().any(|lane| is_rack_control(lane.target))
+            || track.all_clips().any(|clip| clip.envelopes.iter().any(|entry| is_rack_control(entry.lane.target)))
             || self.midi_mappings.iter().any(|mapping| matches!(mapping.target, MidiTarget::Param(target) if is_rack_control(target)))
             || self.ab_sides.iter().any(|side| side.track == track_id && side.device == uid)
         {
