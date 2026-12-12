@@ -546,6 +546,7 @@ pub struct Studio {
     clip_gesture_snap: Option<EditGestureSnap<ArrangeGrid>>,
     /// A wheel or key zoom that arrived during a timing drag, applied after it.
     queued_arrange_zoom: Option<(f32, f32)>,
+    queued_piano_zoom: Option<(f32, f32)>,
     /// Loop or punch bracket drag in progress (frozen snap, original brackets).
     ruler_gesture: Option<RulerGesture>,
     clip_resize_drag: Option<ClipTrimEdge>,
@@ -1168,6 +1169,7 @@ impl Studio {
             clip_drag_origin_x: None,
             clip_gesture_snap: None,
             queued_arrange_zoom: None,
+            queued_piano_zoom: None,
             ruler_gesture: None,
             clip_resize_drag: None,
             clip_resize_preview: None,
@@ -4889,6 +4891,9 @@ impl eframe::App for Studio {
         // A pointer release outside every panel can leave a preview behind.
         // Dropping the stale preview never applies an uncommitted edit.
         let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escaped && self.piano_note_drag.take().is_some() {
+            self.status = "note edit canceled".into();
+        }
         if escaped && self.clip_drag_origin_x.is_some() {
             self.cancel_clip_gesture();
             self.status = "move canceled".into();

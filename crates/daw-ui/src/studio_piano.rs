@@ -55,6 +55,8 @@ struct PianoNoteDrag {
     id: PianoNoteId,
     resize: bool,
     press: Pos2,
+    /// Division, SNAP and scale frozen when the drag was accepted.
+    snap: EditGestureSnap<EditDivision>,
 }
 
 struct PianoClipView {
@@ -97,11 +99,19 @@ impl PianoRoll {
         self.clip_offset(self.active)
     }
 
-    fn placement_tick(&self, roll_tick: i64, grid: i64) -> Option<i64> {
+    /// Clip-local tick for a click at `roll_tick`. With SNAP the click
+    /// floors to the preceding grid line of the roll's zero-based axis (or
+    /// to the first line at or after the clip's start); without SNAP it is
+    /// the exact tick. A click before the active clip is rejected.
+    fn placement_tick(&self, roll_tick: i64, grid: i64, snap: bool) -> Option<i64> {
         let offset = self.active_offset();
         if roll_tick < offset {
             return None;
         }
+        if !snap {
+            return Some(roll_tick - offset);
+        }
+        let grid = grid.max(1);
         let snapped = (roll_tick / grid) * grid;
         // A clip may start between grid lines. The first usable line is
         // ahead of its boundary if snapping down would go before it.
@@ -954,16 +964,22 @@ impl Studio {
                                      }));
                                  } else {
                                      let resize = press.x >= bounds.right() - (bounds.width() / 3.0).clamp(2.0, 9.0);
-                                     self.piano_note_drag = Some(PianoNoteDrag { id, resize, press });
+                                     self.piano_note_drag = Some(PianoNoteDrag { id, resize, press, snap: EditGestureSnap {
+                                         grid: division, enabled: self.piano_snap, px_per_quarter: px_beat,
+                                         scroll_x: visible.left() - rect.left(), time_origin_x: PIANO_KEY_W } });
                                  }
                              }
                              if let Some(pos) = pointer && (response.dragged() || stopped) {
                                  if let Some(drag) = self.piano_note_drag.filter(|drag| drag.id == id) {
                                      let delta = pos - drag.press;
-                                     let ticks = snap_piano_tick((delta.x.abs() / px_beat * PPQ as f32).round() as i64, quantum)
+                                     let frozen = drag.snap;
+                                     let raw = frozen.raw_ticks(delta.x.abs());
+                                     let drag_quantum = frozen.grid.ticks();
+                                     let ticks = if frozen.enabled { snap_piano_tick(raw, drag_quantum) } else { raw }
                                          * if delta.x < 0.0 { -1 } else { 1 };
                                      if drag.resize {
-                                         let length = end.saturating_sub(start).saturating_add(ticks).max(quantum);
+                                         let length = end.saturating_sub(start).saturating_add(ticks)
+                                             .max(if frozen.enabled { drag_quantum } else { 1 });
                                          resizing = Some((id, length));
                                          if stopped && ticks != 0 { action = Some(PianoEdit::Resize(id, length)); }
                                      } else {
@@ -1131,18 +1147,27 @@ impl Studio {
                 }
                 if canvas_response.clicked()
                     && let Some(pos) = canvas_response.interact_pointer_pos() {
-                        let raw = ((pos.x - origin) / px_beat * PPQ as f32).floor() as i64;
+                        let raw = x_tick(view_left, anchor_tick, pos.x, px_beat);
                         let row = ((pos.y - rect.top() - PIANO_RULER_H) / PIANO_ROW_H).floor() as usize;
                         if pos.y >= pinned_top + PIANO_RULER_H
                             && pos.y >= rect.top() + PIANO_RULER_H
                             && let Some(&pitch) = rows.get(row)
-                            && let Some(tick) = roll.placement_tick(raw, quantum)
+                            && let Some(tick) = roll.placement_tick(raw, quantum, self.piano_snap)
                             && (self.piano_stamp.is_some() || !self.scale_lock || scale.contains_midi_note(pitch))
                         {
                             action = Some(self.draw_or_stamp_note(clip, scale, pitch, tick));
                         }
                     }
             });
+        // A zoom that arrives during a note drag waits until the drag ends.
+        let zoom_result = if self.piano_note_drag.is_some() {
+            if zoom_result.is_some() {
+                self.queued_piano_zoom = zoom_result;
+            }
+            None
+        } else {
+            zoom_result.or(self.queued_piano_zoom.take())
+        };
         if let Some((zoom, scroll_x)) = zoom_result
             && (zoom - self.piano_zoom).abs() > f32::EPSILON
         {
