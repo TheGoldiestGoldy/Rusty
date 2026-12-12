@@ -2,7 +2,7 @@
 
 ## Current project persistence
 
-The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The field list here is a summary; the authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v12-keys.txt`. Main fields:
+The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v13-keys.txt`. Main fields:
 
 ```text
 Project
@@ -28,7 +28,7 @@ Project
 
 ## Schema versions and migrations
 
-- `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 12** (`daw_core::CURRENT_SCHEMA_VERSION`).
+- `schema_version` is a whole number at the top of the document. Files written before 30 November 2026 have none and are **version 0**. This build writes **version 13** (`daw_core::CURRENT_SCHEMA_VERSION`).
 - Loading (`daw_core::load_project_bytes`): a current file deserializes directly. Any other file is parsed to a JSON tree, run through `migrate(value, from)` one step at a time (`v0_to_v1`, `v1_to_v2`, ...), then deserialized. Version 0 → 1 changes no shape; it makes two old fix-ups explicit: a blank `record_input`/`record_input_id` means automatic input, and a missing `name` becomes "Untitled".
 - Additive fields that do not bump the version (2 December 2026, launch 09): `AudioClip.reversed`, `pitch_semitones`, `fine_cents` and `DrumPad.region` (`start_frame`, `end_frame`, `rate`). All are `#[serde(default)]` and omitted at their defaults, so older files load unchanged and untouched clips save as before. An older Rusty that opens a file using them ignores the fields and plays the clip forward at its original pitch.
 - Launch 13 adds optional `Track.frozen` at the current schema version. Its `path` identifies the hidden Arrangement render, typically in the saved project's `media` folder, and `frames` records the rendered length. Original clips and devices remain in the project for Unfreeze. The field is omitted for ordinary tracks, and older project files load with every track unfrozen.
@@ -43,6 +43,7 @@ Project
 - Version 9 → 10 (brief 210, owner-approved 11 December 2026) adds loop-recorded take lanes. `Track.take_lanes` lists the passes oldest first; each `TakeLane` has a stable `id` (never reused in the project), the pass as an ordinary audio `take` clip with its own WAV, and `partial` when Stop or an input failure cut the pass short. `Track.take_lanes_collapsed` hides them in Arrangement. The comp is ordinary audio clips in `Track.clips` whose `Clip.take_id` names the take they were cut from; adjacent comp segments overlap by up to 5 ms and use the existing `crossfade_in_ms`. A flattened comp is a normal clip with no `take_id`, and the take files stay. The migration only bumps the version: older projects load with no take lanes, and the new keys are omitted when empty.
 - Version 10 → 11 (brief 320) adds optional `Project.ab_sides`, the active A/B comparison side per device. Each entry stores the owning track, the device UID (0 for a track instrument) and `a` or `b`. Only the active side is saved; the opposite snapshot stays in the app session. Side A is the default and writes no entry, so projects that never used A/B keep the field omitted. Older projects load with every device on side A.
 - Version 11 → 12 (brief 440) adds optional `Clip.envelopes`. Each uses an existing automation lane evaluated relative to the Session clip. An optional positive `loop_ticks` gives the envelope an independent loop. Omitted length follows the clip. Older clips load without envelopes. Empty envelope lists are omitted when saved.
+- Version 12 → 13 (brief 380) adds Convolution, Plate/Hall, Spectrum and Tuner device kinds and optional `BuiltinEffect.spatial` settings. Custom convolution WAVs use project-relative paths. Earlier racks load with default spatial settings, and effects at those defaults omit the field when saved.
 - A file from a **newer** Rusty (higher `schema_version`) opens read-only when the known model can be decoded. An unknown enum variant, such as a schema 5 track automation target read by a schema 4 build, may instead prevent opening. A newer file is never overwritten by the older reader. Keep old originals and use Save As for migration review.
 - Saving always writes the current version (`ProjectSnapshot::to_json` / `project_to_json`). Downgrading to an older format is not supported.
 

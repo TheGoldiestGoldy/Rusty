@@ -49,6 +49,7 @@ struct SaveResult {
     /// Sources that existed but could not be read consistently. The save kept
     /// their recorded identity and reported them like a missing file.
     skipped_media: Vec<String>,
+    impulse_rewrites: Vec<(PathBuf, PathBuf)>,
 }
 
 /// A pending autosave. Its revision may belong to a project that has since closed.
@@ -941,6 +942,11 @@ impl Studio {
                             }
                         }
                     }
+                    let original_impulses: Vec<_> =
+                        crate::project_media::impulse_paths(&project).map(Path::to_path_buf).collect();
+                    if !collect_media {
+                        crate::project_media::collect_required_impulses(&mut project, &target, &mut previous)?;
+                    }
                     let sources = crate::project_media::referenced_paths(&project);
                     let (manifest, rewrites, copied_files, copied_bytes, skipped_media) =
                         if collect_media {
@@ -992,6 +998,12 @@ impl Studio {
                         &target,
                         &rewrites,
                     )?;
+                    crate::project_media::ensure_portable_impulses(&project)?;
+                    let impulse_rewrites = original_impulses.into_iter()
+                        .zip(crate::project_media::impulse_paths(&project))
+                        .map(|(old, path)| (old, directory.join(path)))
+                        .filter(|(old, new)| old != new)
+                        .collect();
                     let mut portable_snapshot = ProjectSnapshot::new(&project);
                     portable_snapshot.relativize_frozen_renders(directory);
                     let bytes = portable_snapshot
@@ -1012,6 +1024,7 @@ impl Studio {
                         collected: collect_media,
                         manifest_warning,
                         skipped_media,
+                        impulse_rewrites,
                     })
                 });
             let _ = tx.send(result);
@@ -1026,6 +1039,10 @@ impl Studio {
             Ok(result) => {
                 if self.project_path.as_ref() != Some(&job.path) { self.read_only = None; }
                 self.project_path = Some(job.path.clone());
+                // A user edit may arrive between starting the save and this
+                // frame's history observation. Record it before relocation.
+                self.history.sync(&mut self.project);
+                self.history.relocate_impulses(&mut self.project, &result.impulse_rewrites);
                 self.status = if result.collected {
                     format!(
                         "saved {} · collected {} asset(s), {} kb; copied {} file(s), {} kb ({} ms)",
@@ -1139,9 +1156,24 @@ impl Studio {
         self.last_autosave = Instant::now();
         std::thread::spawn(move || {
             // Compact JSON: autosaves are for recovery, not for reading.
-            let result = snapshot
-                .to_json(false)
-                .and_then(|data| write_autosave(&dir, &data, unix_now(), keep));
+            let result = (|| {
+                let mut project = snapshot.to_project();
+                if crate::project_media::impulse_paths(&project).next().is_none() {
+                    return snapshot.to_json(false)
+                        .and_then(|data| write_autosave(&dir, &data, unix_now(), keep));
+                }
+                std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+                let autosave = dir.join("autosave.rusty");
+                let mut manifest = crate::project_media::read_manifest(&autosave)?;
+                crate::project_media::collect_required_impulses(&mut project, &autosave, &mut manifest)?;
+                crate::project_media::rewrite_project_references(
+                    &mut project, &autosave, &HashMap::new(),
+                )?;
+                crate::project_media::ensure_portable_impulses(&project)?;
+                let data = ProjectSnapshot::new(&project).to_json(false)?;
+                crate::project_media::write_manifest_atomic(&autosave, &manifest)?;
+                write_autosave(&dir, &data, unix_now(), keep)
+            })();
             let _ = tx.send(result);
         });
         ctx.request_repaint_after(Duration::from_millis(50));

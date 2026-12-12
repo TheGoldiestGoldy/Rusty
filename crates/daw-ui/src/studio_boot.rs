@@ -922,7 +922,7 @@ fn load_project_for_boot(
     let sources = Studio::project_audio_sources(&project);
     counter.total.store(sources.len(), Ordering::Relaxed);
     let mut media = HashMap::new();
-    let mut missing = Vec::new();
+    let mut missing = crate::project_media::missing_impulses(&project, &path, &manifest);
     let mut loader = Studio::new_media_loader(streaming);
     for source in sources {
         let expected = crate::project_media::expected_asset(&manifest, &path, &source);
@@ -930,11 +930,12 @@ fn load_project_for_boot(
             Ok(prepared) => {
                 media.insert(source, prepared);
             }
-            Err(reason) => missing.push(crate::project_media::MissingMedia {
+            Err(reason) if !missing.iter().any(|entry| entry.path == source) => missing.push(crate::project_media::MissingMedia {
                 path: source,
                 reason,
                 expected,
             }),
+            Err(_) => {}
         }
         counter.done.fetch_add(1, Ordering::Relaxed);
     }

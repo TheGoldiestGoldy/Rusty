@@ -173,6 +173,138 @@ pub(crate) fn verify_candidate(path: &Path, expected: &MediaAsset) -> Result<(),
     Ok(())
 }
 
+/// Absolute runtime paths or portable saved paths for custom convolution
+/// responses. Factory recipes have no file ownership.
+pub(crate) fn impulse_paths(project: &Project) -> impl Iterator<Item = &Path> {
+    project
+        .tracks
+        .iter()
+        .flat_map(|track| &track.effects)
+        .chain(&project.master.effects)
+        .filter_map(|effect| effect.spatial.response.path())
+}
+
+fn impulse_paths_mut(project: &mut Project) -> impl Iterator<Item = &mut PathBuf> {
+    project
+        .tracks
+        .iter_mut()
+        .flat_map(|track| &mut track.effects)
+        .chain(&mut project.master.effects)
+        .filter_map(|effect| effect.spatial.response.path_mut())
+}
+
+/// IRs always remain inside the project, even in a Save As that leaves the
+/// ordinary audio clips in their original locations.
+pub(crate) fn collect_required_impulses(
+    project: &mut Project,
+    project_file: &Path,
+    previous: &mut MediaManifest,
+) -> Result<(), String> {
+    let directory = project_file
+        .parent()
+        .ok_or("Project path has no parent directory")?;
+    let mut external = Vec::new();
+    for path in impulse_paths(project) {
+        if path.is_absolute() && relative_if_inside(directory, path)?.is_none() {
+            external.push(path.to_path_buf());
+        }
+    }
+    external.sort();
+    external.dedup();
+    if external.is_empty() {
+        return Ok(());
+    }
+    let collected = collect_into_project(project_file, &external, previous, || false)?;
+    for path in impulse_paths_mut(project) {
+        if let Some(relative) = collected.rewritten_sources.get(path) {
+            *path = resolve_project_path(directory, relative)?;
+        } else if external.binary_search(path).is_ok() {
+            return Err(format!(
+                "could not contain impulse response {} in the saved project",
+                path.display()
+            ));
+        }
+    }
+    for asset in collected.manifest.assets {
+        previous.assets.retain(|entry| entry.path != asset.path);
+        previous.assets.push(asset);
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_portable_impulses(project: &Project) -> Result<(), String> {
+    for path in impulse_paths(project) {
+        if path.components().next().is_none()
+            || path
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(format!(
+                "impulse response path must be inside the project: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn missing_impulses(
+    project: &Project,
+    project_file: &Path,
+    manifest: &MediaManifest,
+) -> Vec<MissingMedia> {
+    let mut paths: Vec<_> = impulse_paths(project).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let reason = match fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() => return None,
+                Ok(_) => "impulse response path is not a file".to_owned(),
+                Err(error) => format!("impulse response: {error}"),
+            };
+            Some(MissingMedia {
+                path: path.to_path_buf(),
+                reason,
+                expected: expected_asset(manifest, project_file, path),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn apply_impulse_rewrites(project: &mut Project, rewrites: &[(PathBuf, PathBuf)]) {
+    for track in &mut project.tracks {
+        daw_core::spatial_fx::relocate_impulse_paths(&mut track.effects, rewrites);
+    }
+    daw_core::spatial_fx::relocate_impulse_paths(&mut project.master.effects, rewrites);
+}
+
+pub(crate) fn stage_impulse_response(
+    project_file: &Path,
+    source: &Path,
+) -> Result<PathBuf, String> {
+    let directory = project_file
+        .parent()
+        .ok_or("Project path has no parent directory")?;
+    let source = absolute_path(source)?;
+    if relative_if_inside(directory, &source)?.is_some() {
+        return Ok(source);
+    }
+    let previous = read_manifest(project_file)?;
+    let result = collect_into_project(
+        project_file,
+        std::slice::from_ref(&source),
+        &previous,
+        || false,
+    )?;
+    let relative = result
+        .rewritten_sources
+        .get(&source)
+        .ok_or_else(|| format!("could not copy impulse response {}", source.display()))?;
+    resolve_project_path(directory, relative)
+}
+
 /// File-backed references that belong to a project. Factory content and
 /// installed SoundFonts are intentionally left as portable catalog IDs.
 pub(crate) fn referenced_paths(project: &Project) -> Vec<PathBuf> {
@@ -217,6 +349,7 @@ pub(crate) fn referenced_paths(project: &Project) -> Vec<PathBuf> {
             }
         }
     }
+    paths.extend(impulse_paths(project).map(Path::to_path_buf));
     paths.sort();
     paths.dedup();
     paths
@@ -228,6 +361,7 @@ pub(crate) fn resolve_project_references(
     project: &mut Project,
     project_file: &Path,
 ) -> Result<(), String> {
+    ensure_portable_impulses(project)?;
     let project_dir = project_file
         .parent()
         .ok_or_else(|| "Project path has no parent directory".to_owned())?;
@@ -270,6 +404,9 @@ fn visit_project_paths(
     project: &mut Project,
     visit: &mut impl FnMut(&mut PathBuf) -> Result<(), String>,
 ) -> Result<(), String> {
+    for response in impulse_paths_mut(project) {
+        visit(response)?;
+    }
     for track in &mut project.tracks {
         for clip in track
             .clips

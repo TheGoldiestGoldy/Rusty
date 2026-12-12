@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -64,6 +64,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             9 => v9_to_v10(value),
             10 => v10_to_v11(value),
             11 => v11_to_v12(value),
+            12 => v12_to_v13(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -71,6 +72,12 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
         object.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
     }
     Ok(value)
+}
+
+/// Version 13 adds native spatial processors and analyzer settings. Older
+/// racks omit this settings group and retain their existing signal path.
+fn v12_to_v13(value: Value) -> Value {
+    value
 }
 
 /// Version 10 adds optional audio take lanes and the comp segment's take

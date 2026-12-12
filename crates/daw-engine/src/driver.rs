@@ -87,6 +87,33 @@ pub struct DriverInfo {
     pub render_workers: usize,
 }
 
+impl DriverInfo {
+    /// Use the opened stream's reported period while accounting for shorter
+    /// callbacks. The fixed period requested in settings can be rounded by
+    /// ALSA or renegotiated by PulseAudio.
+    fn spatial_buffer_frames(&self, negotiated: Option<u32>, observed: u32) -> u32 {
+        let selected = negotiated
+            .filter(|frames| *frames > 0)
+            .or(self.jack_buffer_frames_at_open)
+            .unwrap_or(32);
+        if observed == 0 {
+            selected
+        } else {
+            selected.min(observed)
+        }
+    }
+
+    fn check_spatial_workload(&self, workload: u64, frames: u32) -> Result<(), DriverError> {
+        if workload > crate::spatial::live_spatial_render_budget(self.sample_rate, frames) {
+            return Err(DriverError::UnsupportedConfig(format!(
+                "convolution exceeds the {} playback budget at {frames} frames. raise the active audio buffer or reduce impulse size.",
+                self.backend,
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub enum DriverError {
     InvalidConfig(String),
@@ -216,6 +243,7 @@ impl AudioDriver {
         let (device, stream_config, mut info) = selected.ok_or_else(|| {
             DriverError::NoDevice(format!("no supported audio output: {last_error}"))
         })?;
+        let workload = graph.spatial_workload_frames();
         let opened_id = device.id().ok();
         let jack_before = if info.backend == "Jack" {
             jack_graph
@@ -290,6 +318,10 @@ impl AudioDriver {
                     info.backend, info.device_id, info.sample_rate
                 ))
             })?;
+        if workload > 0 {
+            let frames = info.spatial_buffer_frames(stream.buffer_size().ok(), 0);
+            info.check_spatial_workload(workload, frames)?;
+        }
         stream.play().map_err(|error| {
             DriverError::Cpal(format!(
                 "Start {} output {}: {error}",
@@ -339,12 +371,16 @@ impl AudioDriver {
             realtime::query_thread_scheduler(tid)
         };
         info.render_workers = render_workers;
-        Ok(Self {
+        let driver = Self {
             _stream: stream,
             controller,
             info,
             startup,
-        })
+        };
+        // The freshly opened engine is stopped. Check the first measured
+        // callback before returning it to a caller that can start playback.
+        driver.check_spatial_workload(workload)?;
+        Ok(driver)
     }
 
     pub fn controller(&mut self) -> &mut Controller {
@@ -370,12 +406,37 @@ impl AudioDriver {
         self.controller.telemetry()
     }
 
+    pub fn spatial_buffer_frames(&self) -> u32 {
+        self.info.spatial_buffer_frames(
+            self._stream.buffer_size().ok(),
+            self.observed_buffer_frames(),
+        )
+    }
+
+    pub fn check_spatial_workload(&self, workload: u64) -> Result<(), DriverError> {
+        if workload == 0 {
+            return Ok(());
+        }
+        self.info
+            .check_spatial_workload(workload, self.spatial_buffer_frames())
+    }
+
+    fn observed_buffer_frames(&self) -> u32 {
+        self.telemetry()
+            .health
+            .last_buffer_frames
+            .load(Ordering::Relaxed)
+    }
+
     /// Reuse this open output stream for a new graph. Returns the graph when the
     /// sample rate differs or two swaps are already in flight; the caller should
     /// then open a fresh driver. See `Controller::replace_graph`.
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
         if graph.sample_rate() != self.info.sample_rate
             || graph.required_output_channels() > usize::from(self.info.channels)
+            || self
+                .check_spatial_workload(graph.spatial_workload_frames())
+                .is_err()
         {
             return Err(Box::new(graph));
         }
@@ -391,6 +452,9 @@ impl AudioDriver {
     ) -> Result<(), Box<AudioGraph>> {
         if graph.sample_rate() != self.info.sample_rate
             || graph.required_output_channels() > usize::from(self.info.channels)
+            || self
+                .check_spatial_workload(graph.spatial_workload_frames())
+                .is_err()
         {
             return Err(Box::new(graph));
         }
@@ -607,6 +671,81 @@ mod tests {
 
     #[global_allocator]
     static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+    #[test]
+    fn convolution_admission_uses_the_selected_route_and_observed_callback() {
+        let mut info = DriverInfo {
+            backend: "Jack".into(),
+            device: String::new(),
+            device_id: String::new(),
+            sample_rate: 96_000,
+            channels: 2,
+            physical_output_channels: 2,
+            requested_fixed_buffer_frames: None,
+            jack_buffer_frames_at_open: Some(32),
+            jack_route: None,
+            rt_scheduling: PriorityStatus::Unavailable,
+            render_workers: 0,
+        };
+        let check = |info: &DriverInfo, workload, negotiated, observed| {
+            info.check_spatial_workload(workload, info.spatial_buffer_frames(negotiated, observed))
+        };
+        assert!(check(&info, 192_000, None, 0).is_ok());
+        let error = check(&info, 250_000, Some(32), 0).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Jack playback budget at 32 frames")
+        );
+        assert!(check(&info, 192_000, Some(32), 16).is_err());
+        assert!(check(&info, 0, Some(32), 16).is_ok());
+
+        info.backend = "PulseAudio".into();
+        info.jack_buffer_frames_at_open = None;
+        assert!(check(&info, 250_000, None, 512).is_err());
+        info.requested_fixed_buffer_frames = Some(512);
+        assert!(check(&info, 250_000, Some(32), 0).is_err());
+        assert!(check(&info, 250_000, Some(512), 0).is_ok());
+        assert!(check(&info, 250_000, Some(512), 32).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated ALSA null default PCM"]
+    fn convolution_admission_checks_the_opened_alsa_period() {
+        let path = std::env::var_os("ALSA_CONFIG_PATH").expect("isolated ALSA config required");
+        let config_text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(config_text.trim(), "pcm.!default { type null }");
+        let graph = || {
+            let mut effect = daw_core::BuiltinEffect::new(daw_core::BuiltinEffectKind::Convolution);
+            effect.spatial.response = daw_core::spatial_fx::ImpulseResponse::Factory(
+                daw_core::spatial_fx::FactoryIr::Hall,
+            );
+            let mut master = crate::graph::NodeSpec::master(1);
+            master.effects = crate::effects::EffectRack::prepare(&[effect.clone(), effect], 96_000);
+            let mut builder = crate::graph::GraphBuilder::new(96_000);
+            builder.add_node(master);
+            let graph = builder.build().unwrap();
+            assert_eq!(graph.spatial_workload_frames(), 384_000);
+            graph
+        };
+        let mut config = DriverConfig {
+            buffer_frames: 32,
+            sample_rate: 96_000,
+            promote_realtime: false,
+            device_id: Some(cpal::DeviceId::new(cpal::HostId::Alsa, "default")),
+            ..DriverConfig::default()
+        };
+        let error = AudioDriver::start(graph(), &config).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Alsa playback budget at 32 frames"),
+            "{error}"
+        );
+        config.buffer_frames = 128;
+        let driver = AudioDriver::start(graph(), &config).unwrap();
+        assert_eq!(driver.spatial_buffer_frames(), 128);
+    }
 
     #[test]
     #[ignore = "requires an isolated ALSA config with stable_092 and null default PCMs"]

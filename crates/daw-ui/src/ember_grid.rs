@@ -13,6 +13,7 @@ const EG_GRAPHITE: Color32 = Color32::from_rgb(19, 19, 20);
 const EG_STEEL: Color32 = Color32::from_rgb(29, 29, 31);
 const EG_LINE: Color32 = Color32::from_rgb(35, 35, 37);
 const EG_LINE2: Color32 = Color32::from_rgb(54, 54, 58);
+const EG_COBALT: Color32 = Color32::from_rgb(76, 125, 255);
 const EG_BONE: Color32 = Color32::from_rgb(238, 235, 228);
 const EG_ASH: Color32 = Color32::from_rgb(139, 135, 128);
 const EG_SMOKE: Color32 = Color32::from_rgb(79, 77, 73);
