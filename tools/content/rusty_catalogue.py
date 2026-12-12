@@ -276,7 +276,15 @@ def revision_of(source: dict, lock: dict) -> tuple[str, str]:
     return "unrecorded", ""
 
 
-def build(content: Path, rules: dict, supported: set, lock: dict) -> dict:
+def registry_licenses(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    reg = json.loads(path.read_text(encoding="utf-8"))
+    return {s["id"]: s for s in reg.get("sources", [])}
+
+
+def build(content: Path, rules: dict, supported: set, lock: dict, registry: dict | None = None) -> dict:
+    registry = registry or {}
     patches, skipped, packs_out, excluded_packs = [], [], [], []
     for manifest_path in sorted(content.glob("*/pack.json")):
         pack_dir = manifest_path.parent
@@ -293,6 +301,11 @@ def build(content: Path, rules: dict, supported: set, lock: dict) -> dict:
             "license_spdx": lic["id"], "license_url": lic["url"],
             "attribution_required": lic["attribution_required"], "sharealike": lic["sharealike"],
             "license_evidence": f"{pid}/LICENSE and {pid}/ATTRIBUTION.md (installed copies); registry check in CONTENT_SOURCES.json",
+            "license_file_present": (pack_dir / "LICENSE").is_file(),
+            "attribution_file_present": (pack_dir / "ATTRIBUTION.md").is_file(),
+            "registry_status": registry.get(pid, {}).get("status", "not_in_registry"),
+            "registry_license_spdx": registry.get(pid, {}).get("license", ""),
+            "license_matches_registry": registry.get(pid, {}).get("license") == lic["id"],
             "pack_json_sha256": sha256_bytes(manifest_path.read_bytes()),
             "index_json_sha256": sha256_bytes(index_bytes),
             "manifest_instruments": len(manifest["instruments"]),
@@ -317,6 +330,14 @@ def build(content: Path, rules: dict, supported: set, lock: dict) -> dict:
         for item in sorted(manifest.get("skipped_instruments", []), key=lambda i: i["sfz"]):
             skipped.append({"pack_id": pid, "sfz_path": item["sfz"], "reason": item["reason"]})
     patches.sort(key=lambda p: (p["pack_id"], p["sfz_path"]))
+    for pk in packs_out:
+        rows = [p for p in patches if p["pack_id"] == pk["pack_id"]]
+        pk["patches"] = len(rows)
+        pk["patches_by_recording_kind"] = dict(sorted(
+            {k: sum(p["recording_kind"] == k for p in rows) for k in {p["recording_kind"] for p in rows}}.items()))
+        pk["distinct_source_instruments"] = len({p["source_instrument_id"] for p in rows})
+        pk["patches_with_missing_samples"] = sum(bool(p["missing_samples"]) for p in rows)
+        pk["skipped_by_pack_tool"] = sum(s["pack_id"] == pk["pack_id"] for s in skipped)
     summary = summarise(patches)
     return {"schema_version": SCHEMA_VERSION, "generator": GENERATOR,
             "supported_opcodes_sha256": sha256_bytes("\n".join(sorted(supported)).encode()),
@@ -346,6 +367,21 @@ def summarise(patches: list[dict]) -> dict:
     }
 
 
+def markdown_table(cat: dict) -> str:
+    head = ("| pack | licence | registry | LICENSE / ATTRIBUTION | patches | distinct instruments | kinds | "
+            "missing-sample patches | skipped by pack tool | note |\n|---|---|---|---|---:|---:|---|---:|---:|---|")
+    reasons = {e["pack_id"]: e["reason"] for e in cat["packs_without_instruments"]}
+    rows = []
+    for p in cat["packs"]:
+        reg = "match" if p["license_matches_registry"] else f"MISMATCH ({p['registry_license_spdx'] or 'absent'})"
+        files = ("yes" if p["license_file_present"] else "NO") + " / " + ("yes" if p["attribution_file_present"] else "NO")
+        kinds = ", ".join(f"{k} {v}" for k, v in p["patches_by_recording_kind"].items()) or "-"
+        rows.append(f"| {p['pack_id']} | {p['license_spdx']} | {reg} | {files} | {p['patches']} | "
+                    f"{p['distinct_source_instruments']} | {kinds} | {p['patches_with_missing_samples']} | "
+                    f"{p['skipped_by_pack_tool']} | {reasons.get(p['pack_id'], '')} |")
+    return head + "\n" + "\n".join(rows) + "\n"
+
+
 def render(catalogue: dict) -> str:
     return json.dumps(catalogue, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
 
@@ -369,11 +405,17 @@ def main(argv=None) -> int:
     ap.add_argument("--rules", type=Path, default=RULES)
     ap.add_argument("--lock", type=Path, default=None,
                     help="sources.lock.json (adds archive SHA-256 for non-git packs)")
+    ap.add_argument("--registry", type=Path, default=REPO / "CONTENT_SOURCES.json")
+    ap.add_argument("--markdown", action="store_true", help="print the per-pack licence and count table")
     ap.add_argument("--out", type=Path, help="write the catalogue here (default: stdout)")
     ap.add_argument("--check", type=Path, help="exit 1 unless this file equals a fresh run")
     args = ap.parse_args(argv)
     rules = json.loads(args.rules.read_text(encoding="utf-8"))
-    text = render(build(args.content_dir, rules, set(supported_opcodes()), load_lock(args.lock)))
+    cat = build(args.content_dir, rules, set(supported_opcodes()), load_lock(args.lock), registry_licenses(args.registry))
+    if args.markdown:
+        sys.stdout.write(markdown_table(cat))
+        return 0
+    text = render(cat)
     if args.check:
         same = args.check.read_text(encoding="utf-8") == text
         print("catalogue matches" if same else "catalogue DIFFERS", file=sys.stderr)
