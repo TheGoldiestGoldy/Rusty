@@ -2878,10 +2878,11 @@ impl Studio {
                                 continue;
                             };
                             let placement = self.arrangement_audio_placement(clip, audio)?;
-                            // A stretch clip on a resident source renders through
-                            // the warp voice. Any failure plays it unwarped.
+                            // A stretch clip renders through the warp voice, read
+                            // from resident PCM or the streamed media cache. A
+                            // realtime failure plays it unwarped; an export fails.
                             let warped = match (prepared.asset.as_ref(), audio.stretch_settings()) {
-                                (AudioAsset::Resident(asset), Some(warp)) => {
+                                (asset, Some(warp)) => {
                                     let params = warp_params(
                                         clip.id,
                                         warp,
@@ -2899,15 +2900,37 @@ impl Studio {
                                         warp,
                                         clip,
                                         placement,
-                                        asset.frames.len() as u64,
+                                        prepared.frames(),
                                         &self.project,
                                         self.sample_rate,
                                     )
                                     .and_then(|map| {
+                                        let frames = match asset {
+                                            AudioAsset::Resident(asset) => {
+                                                Arc::clone(&asset.frames)
+                                            }
+                                            AudioAsset::Streamed(asset)
+                                                if stream_live || stream_offline =>
+                                            {
+                                                return daw_engine::WarpedLaneClip::new_streamed(
+                                                    placement,
+                                                    asset,
+                                                    self.sample_rate,
+                                                    params,
+                                                    mode,
+                                                    self.playhead_frame,
+                                                    map,
+                                                )
+                                                .map_err(|error| error.to_string());
+                                            }
+                                            AudioAsset::Streamed(_) => {
+                                                Arc::clone(&resident_pcm[&audio.source])
+                                            }
+                                        };
                                         match map {
                                             Some(map) => daw_engine::WarpedLaneClip::new_mapped(
                                                 placement,
-                                                Arc::clone(&asset.frames),
+                                                frames,
                                                 self.sample_rate,
                                                 params,
                                                 mode,
@@ -2916,7 +2939,7 @@ impl Studio {
                                             ),
                                             None => daw_engine::WarpedLaneClip::new(
                                                 placement,
-                                                Arc::clone(&asset.frames),
+                                                frames,
                                                 self.sample_rate,
                                                 params,
                                                 mode,

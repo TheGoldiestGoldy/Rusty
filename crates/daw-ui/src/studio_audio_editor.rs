@@ -228,9 +228,7 @@ impl Studio {
                     .saturating_sub(self.tick_to_frame(clip.start.ticks())).max(1);
                 let rate = audio.playback_rate();
                 let available = prepared.frames().saturating_sub(audio.source_offset_frames);
-                let resolved_map = if audio.stretch_settings().is_some()
-                    && matches!(prepared.asset.as_ref(), AudioAsset::Resident(_))
-                {
+                let resolved_map = if audio.stretch_settings().is_some() {
                     audio.warp.as_ref().and_then(|warp| {
                         resolved_warp_map(
                             warp,
