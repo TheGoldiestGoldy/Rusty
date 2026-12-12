@@ -67,6 +67,7 @@
   let kitRequest = 0;
   let ctx = null;
   let master = null;
+  let analyser = null;
   const buffers = new Map();
   const loading = new Map();
   const envelopes = new WeakMap();
@@ -74,6 +75,8 @@
   const hatHits = new Set();
   const padEls = [];
   let rowEls = [];
+  let halfEls = [];
+  let volEls = [];
   let countEls = [];
   let stepEls = [];
   let gesture = null;
@@ -93,11 +96,33 @@
     if (!ctx) {
       ctx = new (window.AudioContext || window.webkitAudioContext)();
       master = ctx.createGain();
-      master.gain.value = 0.65;
+      master.gain.value = 0.5;
+      // Soften the top end and the transient spikes before the limiter:
+      // a high shelf and low-pass take the edge off the hats and snares,
+      // a gentle compressor glues the kit, the limiter only catches peaks.
+      const shelf = ctx.createBiquadFilter();
+      shelf.type = "highshelf";
+      shelf.frequency.value = 5500;
+      shelf.gain.value = -5;
+      const rolloff = ctx.createBiquadFilter();
+      rolloff.type = "lowpass";
+      rolloff.frequency.value = 13000;
+      rolloff.Q.value = 0.5;
+      const glue = ctx.createDynamicsCompressor();
+      glue.threshold.value = -20;
+      glue.knee.value = 14;
+      glue.ratio.value = 2.5;
+      glue.attack.value = 0.012;
+      glue.release.value = 0.2;
       const limiter = ctx.createDynamicsCompressor();
-      limiter.threshold.value = -8;
-      limiter.ratio.value = 12;
-      master.connect(limiter).connect(ctx.destination);
+      limiter.threshold.value = -6;
+      limiter.knee.value = 0;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.002;
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      master.connect(shelf).connect(rolloff).connect(glue).connect(limiter).connect(ctx.destination);
+      limiter.connect(analyser);
     }
     return ctx.state === "running" ? Promise.resolve() : ctx.resume();
   }
@@ -207,6 +232,10 @@
     rowEls[voice].textContent = name.toLowerCase();
     rowEls[voice].setAttribute("aria-label", `Audition ${name}`);
     stepEls[voice].forEach((button, s) => button.setAttribute("aria-label", `${name} step ${s + 1}`));
+    volEls[voice]?.setAttribute("aria-label", `${name} volume`);
+    volEls[voice]?.paintKnob(settings[voice].level);
+    halfEls[voice]?.forEach((button, offset) => button.setAttribute("aria-label",
+      `${name}: fill half the steps ${offset ? "off" : "on"} the beat`));
   }
 
   function selectPad(voice) {
@@ -221,8 +250,19 @@
     drawWave();
   }
 
+  function setLevel(voice, level) {
+    settings[voice].level = level;
+    volEls[voice]?.paintKnob(level);
+    if (voice === selected) {
+      ui("padLevel").value = level;
+      ui("padLevelOut").textContent = controls[0].format(level);
+      drawWave();
+    }
+  }
+
   for (const { id, key, format } of controls) {
     ui(id).addEventListener("input", (event) => {
+      if (key === "level") setLevel(selected, Number(event.target.value));
       settings[selected][key] = Number(event.target.value);
       ui(id + "Out").textContent = format(settings[selected][key]);
       drawWave();
@@ -230,6 +270,72 @@
   }
   new ResizeObserver(drawWave).observe(wave);
   reduceMotion.addEventListener("change", drawWave);
+
+  // Output scope in the header: same look as Rusty's top-bar scope. The
+  // glow is clipped inside the glass so it never bleeds past the border.
+  const scopeCanvas = ui("outScope");
+  const scopePaint = scopeCanvas?.getContext("2d");
+  const scopeData = new Float32Array(1024);
+  let scopeFrame = 0;
+  function drawScope() {
+    scopeFrame = 0;
+    if (!scopePaint) return;
+    const ratio = window.devicePixelRatio || 1;
+    const width = Math.max(1, Math.round(scopeCanvas.clientWidth));
+    const height = Math.max(1, Math.round(scopeCanvas.clientHeight));
+    if (scopeCanvas.width !== width * ratio || scopeCanvas.height !== height * ratio) {
+      scopeCanvas.width = width * ratio;
+      scopeCanvas.height = height * ratio;
+    }
+    scopePaint.setTransform(ratio, 0, 0, ratio, 0, 0);
+    scopePaint.clearRect(0, 0, width, height);
+    scopePaint.save();
+    scopePaint.beginPath();
+    scopePaint.rect(2, 2, width - 4, height - 4);
+    scopePaint.clip();
+    const mid = height / 2;
+    scopePaint.strokeStyle = ink.line;
+    scopePaint.lineWidth = 1;
+    scopePaint.beginPath();
+    scopePaint.moveTo(0, mid + 0.5);
+    scopePaint.lineTo(width, mid + 0.5);
+    scopePaint.stroke();
+    let live = false;
+    if (analyser && ctx?.state === "running") {
+      analyser.getFloatTimeDomainData(scopeData);
+      let peak = 0;
+      for (const v of scopeData) peak = Math.max(peak, Math.abs(v));
+      live = peak > 0.0005;
+      const amp = mid - 5;
+      const count = Math.min(width, 240);
+      scopePaint.beginPath();
+      for (let i = 0; i < count; i++) {
+        const v = live ? scopeData[Math.floor(i * (scopeData.length - 1) / (count - 1))] : 0;
+        const x = 2 + i * (width - 4) / (count - 1);
+        const y = mid - Math.max(-1, Math.min(1, v)) * amp;
+        i ? scopePaint.lineTo(x, y) : scopePaint.moveTo(x, y);
+      }
+      for (const [lineWidth, alpha] of [[6, 0.06], [3, 0.18], [1.2, 1]]) {
+        scopePaint.strokeStyle = ink.ember;
+        scopePaint.globalAlpha = alpha;
+        scopePaint.lineWidth = lineWidth;
+        scopePaint.stroke();
+      }
+      scopePaint.globalAlpha = 1;
+    }
+    scopePaint.fillStyle = "rgba(0,0,0,.35)";
+    for (let y = 3; y < height - 2; y += 3) scopePaint.fillRect(2, y, width - 4, 1);
+    scopePaint.restore();
+    if (live && !reduceMotion.matches) scopeFrame = requestAnimationFrame(drawScope);
+    else if (live || voices.size) scopeFrame = setTimeout(() => { scopeFrame = 0; startScope(); }, 120);
+  }
+  function startScope() {
+    if (!scopeFrame) scopeFrame = requestAnimationFrame(drawScope);
+  }
+  if (scopeCanvas) {
+    new ResizeObserver(startScope).observe(scopeCanvas);
+    startScope();
+  }
 
   function choke(hit, when) {
     if (when < hit.cutoff) {
@@ -263,6 +369,7 @@
     }, { once: true });
     voices.add(hit);
     src.start(time);
+    startScope();
     if (HATS.has(voice)) {
       for (const previous of hatHits) {
         if (previous.time <= time) choke(previous, time);
@@ -361,8 +468,29 @@
     button.setAttribute("aria-pressed", String(pattern[voice][s]));
   }
 
+  // Half fill: "on" lights steps 1, 3, 5…; "off" lights steps 2, 4, 6…
+  function halfFillMatches(voice, offset) {
+    return pattern[voice].slice(0, steps).every((on, s) => on === (s % 2 === offset));
+  }
+
+  function renderHalfFill(voice) {
+    halfEls[voice]?.forEach((button, offset) => button.setAttribute("aria-pressed", String(halfFillMatches(voice, offset))));
+  }
+
   function renderPattern() {
     stepEls.forEach((row, voice) => row.forEach((_, s) => renderStep(voice, s)));
+    halfEls.forEach((_, voice) => renderHalfFill(voice));
+  }
+
+  function halfFill(voice, offset) {
+    rememberPattern();
+    const clear = halfFillMatches(voice, offset);
+    // Only the visible steps change; steps hidden by a shorter meter keep their state.
+    pattern[voice] = Array.from({ length: MAX_STEPS }, (_, s) => (s < steps ? !clear && s % 2 === offset : Boolean(pattern[voice][s])));
+    stepEls[voice].forEach((_, s) => renderStep(voice, s));
+    renderHalfFill(voice);
+    if (!clear && !playing && !starting) audition(voice);
+    else selectPad(voice);
   }
 
   function applyGroove(groove) {
@@ -377,6 +505,98 @@
     renderStep(voice, s);
   }
 
+  // Rusty-style rotary knob: 270 degree sweep, ticks, glowing ember arc.
+  // Mouse wheel (shift = finer), vertical drag, arrow keys, double-click resets.
+  const SVG = "http://www.w3.org/2000/svg";
+  function makeKnob(voice) {
+    const size = 34;
+    const c = size / 2;
+    const radius = 13;
+    const start = -225 * Math.PI / 180;
+    const sweep = 270 * Math.PI / 180;
+    const at = (angle, r) => [c + Math.cos(angle) * r, c + Math.sin(angle) * r];
+    const arc = (from, to) => {
+      const [x1, y1] = at(from, radius - 1);
+      const [x2, y2] = at(to, radius - 1);
+      return `M${x1.toFixed(2)} ${y1.toFixed(2)}A${radius - 1} ${radius - 1} 0 ${to - from > Math.PI ? 1 : 0} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+    };
+    const el = document.createElement("div");
+    el.className = "knob";
+    el.tabIndex = 0;
+    el.setAttribute("role", "slider");
+    el.setAttribute("aria-valuemin", "0");
+    el.setAttribute("aria-valuemax", "100");
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+    const part = (tag, attrs) => {
+      const node = document.createElementNS(SVG, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      svg.appendChild(node);
+      return node;
+    };
+    for (let i = 0; i <= 10; i++) {
+      const a = start + sweep * i / 10;
+      const [x1, y1] = at(a, radius + 2.5);
+      const [x2, y2] = at(a, radius + 0.5);
+      part("line", { x1, y1, x2, y2, class: "knob-tick" });
+    }
+    part("path", { d: arc(start, start + sweep), class: "knob-track" });
+    const glow = part("path", { class: "knob-glow" });
+    const fill = part("path", { class: "knob-fill" });
+    part("circle", { cx: c, cy: c, r: radius - 5, class: "knob-body" });
+    const pointer = part("line", { class: "knob-pointer" });
+    el.appendChild(svg);
+    el.paintKnob = (level) => {
+      const a = start + sweep * level / 100;
+      const d = level > 0 ? arc(start, Math.max(a, start + 0.001)) : "";
+      glow.setAttribute("d", d);
+      fill.setAttribute("d", d);
+      const [x1, y1] = at(a, 3);
+      const [x2, y2] = at(a, radius - 6);
+      pointer.setAttribute("x1", x1);
+      pointer.setAttribute("y1", y1);
+      pointer.setAttribute("x2", x2);
+      pointer.setAttribute("y2", y2);
+      el.setAttribute("aria-valuenow", String(level));
+      el.setAttribute("aria-valuetext", `${level}%`);
+      el.setAttribute("aria-label", `${voiceName(voice)} volume`);
+      el.title = `${voiceName(voice)} volume ${level}% · scroll, drag or arrow keys · double-click resets`;
+    };
+    const set = (level) => setLevel(voice, Math.max(0, Math.min(100, Math.round(level))));
+    el.addEventListener("wheel", (event) => {
+      event.preventDefault();
+      const direction = event.deltaY < 0 ? 1 : -1;
+      set(settings[voice].level + direction * (event.shiftKey ? 1 : 2));
+    }, { passive: false });
+    let drag = null;
+    el.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      drag = { y: event.clientY, level: settings[voice].level };
+      el.setPointerCapture(event.pointerId);
+      el.focus({ preventScroll: true });
+      event.preventDefault();
+    });
+    el.addEventListener("pointermove", (event) => {
+      if (drag) set(drag.level + (drag.y - event.clientY) * (event.shiftKey ? 0.25 : 0.7));
+    });
+    const end = () => { drag = null; };
+    el.addEventListener("pointerup", end);
+    el.addEventListener("pointercancel", end);
+    el.addEventListener("dblclick", () => set(100));
+    el.addEventListener("keydown", (event) => {
+      const step = event.shiftKey ? 1 : 5;
+      const keys = { ArrowUp: step, ArrowRight: step, ArrowDown: -step, ArrowLeft: -step, PageUp: 10, PageDown: -10 };
+      if (event.key in keys) set(settings[voice].level + keys[event.key]);
+      else if (event.key === "Home") set(0);
+      else if (event.key === "End") set(100);
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    el.paintKnob(settings[voice].level);
+    return el;
+  }
+
   function buildGrid() {
     const [beats, denominator] = meter.value.split("/").map(Number);
     division = 16 / denominator;
@@ -389,6 +609,8 @@
     seq.replaceChildren();
     countEls = [];
     rowEls = [];
+    halfEls = [];
+    volEls = [];
     stepEls = [];
     const corner = document.createElement("span");
     corner.className = "seq-corner";
@@ -404,12 +626,35 @@
     }
     const rows = lanes.getAttribute("aria-pressed") === "true" ? ROWS : MAIN_ROWS;
     rows.forEach((voice) => {
+      const head = document.createElement("div");
+      head.className = "row-head";
       const name = document.createElement("button");
       name.type = "button";
       name.className = "row-name";
       name.classList.toggle("sel", voice === selected);
       name.addEventListener("click", () => audition(voice));
-      seq.appendChild(name);
+      const top = document.createElement("div");
+      top.className = "row-top";
+      top.appendChild(name);
+      head.appendChild(top);
+      const half = document.createElement("div");
+      half.className = "half-fill";
+      half.setAttribute("role", "group");
+      halfEls[voice] = [["on", "on the beat: steps 1, 3, 5…", 0], ["off", "off the beat: steps 2, 4, 6…", 1]].map(([label, hint, offset]) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "half-key";
+        button.textContent = label;
+        button.title = `Fill half the steps ${hint} Press again to clear.`;
+        button.addEventListener("click", () => halfFill(voice, offset));
+        half.appendChild(button);
+        return button;
+      });
+      head.appendChild(half);
+      const vol = makeKnob(voice);
+      volEls[voice] = vol;
+      top.appendChild(vol);
+      seq.appendChild(head);
       rowEls[voice] = name;
       stepEls[voice] = [];
       for (let s = 0; s < steps; s++) {

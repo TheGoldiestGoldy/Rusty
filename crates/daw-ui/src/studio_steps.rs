@@ -10,8 +10,8 @@
 // edits use, when the pointer lifts. One press-drag-release is one undo
 // step because the history coalesces while a pointer is down.
 
-/// Width of the pad name column (name, M key).
-const STEP_HEADER_W: f32 = 136.0;
+/// Width of the pad name column (name, half-fill ON and OFF keys, M key).
+const STEP_HEADER_W: f32 = 180.0;
 /// Height of the velocity strip under the rows.
 const STEP_VEL_H: f32 = 54.0;
 /// Gap between the last row and the velocity strip.
@@ -237,6 +237,53 @@ fn apply_step_op(notes: &mut Vec<MidiNote>, pitch: u8, start: i64, len: i64, cli
     }
 }
 
+/// Half fill: whether `pitch` is exactly every other step of the clip, the
+/// even steps (`odd == false`: steps 1, 3, 5...) or the odd ones (steps 2, 4,
+/// 6...), each as one on-grid hit and nothing else.
+fn half_fill_matches(notes: &[MidiNote], pitch: u8, step_ticks: i64, clip_ticks: i64, odd: bool) -> bool {
+    if step_ticks <= 0 || clip_ticks <= 0 {
+        return false;
+    }
+    let steps = ((clip_ticks - 1) / step_ticks + 1) as usize;
+    // One pass over the notes: count hits per step; any off-grid or doubled
+    // hit inside the clip means the pad is not a clean half fill.
+    let mut hits = vec![0u8; steps];
+    for note in notes.iter().filter(|n| n.pitch == pitch && n.start.ticks() < clip_ticks) {
+        let tick = note.start.ticks();
+        if tick < 0 || tick % step_ticks != 0 {
+            return false;
+        }
+        let slot = &mut hits[(tick / step_ticks) as usize];
+        *slot = slot.saturating_add(1);
+    }
+    hits.iter().enumerate().all(|(step, &count)| count == u8::from((step % 2 == 1) == odd))
+}
+
+/// Half fill: replace the pad's notes in the clip with every other step
+/// (one hit of `velocity` per lit step). Pressing the same fill again
+/// clears the pad. Returns whether the notes changed.
+fn apply_half_fill(notes: &mut Vec<MidiNote>, pitch: u8, step_ticks: i64, clip_ticks: i64, odd: bool, velocity: u8) -> bool {
+    if step_ticks <= 0 || clip_ticks <= 0 {
+        return false;
+    }
+    let clear = half_fill_matches(notes, pitch, step_ticks, clip_ticks, odd);
+    let before = notes.clone();
+    notes.retain(|n| n.pitch != pitch || n.start.ticks() >= clip_ticks);
+    if !clear {
+        let steps = (clip_ticks - 1) / step_ticks + 1;
+        for step in (0..steps).filter(|step| (step % 2 == 1) == odd) {
+            notes.push(MidiNote {
+                pitch,
+                start: MusicalTime::from_ticks(step * step_ticks),
+                duration: MusicalTime::from_ticks(step_ticks),
+                velocity,
+                muted: false,
+            });
+        }
+    }
+    *notes != before
+}
+
 /// Set the velocity of every `pitch` note starting in the step.
 fn set_step_velocity(notes: &mut [MidiNote], pitch: u8, start: i64, len: i64, clip_ticks: i64, velocity: u8) -> bool {
     let mut changed = false;
@@ -310,6 +357,20 @@ impl Studio {
         changed
     }
 
+    fn step_half_fill(&mut self, clip_id: u64, pitch: u8, step_ticks: i64, odd: bool) -> bool {
+        let Some(target) = self.project.tracks.iter_mut()
+            .flat_map(|track| track.all_clips_mut()).find(|c| c.id == clip_id) else { return false };
+        let clip_ticks = target.duration.ticks();
+        let ClipKind::Midi(midi) = &mut target.kind else { return false };
+        let changed = apply_half_fill(&mut midi.notes, pitch, step_ticks, clip_ticks, odd, STEP_VELOCITY);
+        if changed {
+            self.piano_selected = None;
+            self.piano_selection.clear();
+            self.dirty = true;
+        }
+        changed
+    }
+
     fn step_set_velocity(&mut self, clip_id: u64, pitch: u8, start: i64, len: i64, velocity: u8) -> bool {
         let Some(target) = self.project.tracks.iter_mut()
             .flat_map(|track| track.all_clips_mut()).find(|c| c.id == clip_id) else { return false };
@@ -369,6 +430,7 @@ impl Studio {
         let mut duration = self.step_ui.duration;
         let editing = self.step_ui.paint.is_some() || self.step_ui.vel_drag.is_some();
         let mut mute_pad: Option<usize> = None;
+        let mut half_fill: Option<(usize, bool)> = None;
 
         // ---- toolbar
         ui.horizontal_wrapped(|ui| {
@@ -431,7 +493,7 @@ impl Studio {
             for (row, (note, name, muted)) in pads.iter().enumerate() {
                 let y = header.top() + row as f32 * row_h;
                 let name_rect = Rect::from_min_size(Pos2::new(header.left(), y),
-                    Vec2::new(STEP_HEADER_W - 26.0, row_h - 1.0));
+                    Vec2::new(STEP_HEADER_W - 94.0, row_h - 1.0));
                 let response = ui.interact(name_rect, egui::Id::new(("step_pad", track_id, row)), Sense::click_and_drag())
                     .help("PAD", format!("pad {} · {name} · note {note}. click to hear it and to show its velocities.", row + 1));
                 let selected = row == selected_row;
@@ -449,6 +511,22 @@ impl Studio {
                 }
                 let mut key_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
                     Pos2::new(header.right() - 24.0, y + 1.0), Vec2::new(22.0, row_h - 2.0))));
+                let pitch = *note;
+                for (odd, label, x) in [(false, "ON", 90.0_f32), (true, "OFF", 58.0)] {
+                    let width = if odd { 30.0 } else { 28.0 };
+                    let mut half_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                        Pos2::new(header.right() - x, y + 1.0), Vec2::new(width, row_h - 2.0))));
+                    let lit = half_fill_matches(&notes, pitch, step_ticks, clip_ticks, odd);
+                    let (title, body) = if odd {
+                        ("HALF FILL · OFF-BEAT", format!("fill {name} on every other step, 2 4 6 8 (1 off, 1 on). replaces this pad's notes. click again to clear."))
+                    } else {
+                        ("HALF FILL · ON-BEAT", format!("fill {name} on every other step, 1 3 5 7 (1 on, 1 off). replaces this pad's notes. click again to clear."))
+                    };
+                    if eg_key(&mut half_ui, ("step-half", row, odd), Vec2::new(width, (row_h - 3.0).max(10.0)), label, lit, EgKeyStyle::Toggle)
+                        .help(title, body).clicked() {
+                        half_fill = Some((row, odd));
+                    }
+                }
                 if eg_key(&mut key_ui, ("step-mute", row), Vec2::new(22.0, (row_h - 3.0).max(10.0)), "M", *muted, EgKeyStyle::Toggle)
                     .help("MUTE PAD", "silence or restore this pad (the same mute as the drum rack's pad menu).").clicked() {
                     mute_pad = Some(row);
@@ -613,6 +691,13 @@ impl Studio {
             });
         });
 
+        if let Some((row, odd)) = half_fill {
+            let step_ticks = self.step_ui.duration.ticks();
+            if self.step_half_fill(clip.id, pads[row].0, step_ticks, odd) {
+                self.step_ui.selected_row = row;
+                self.restart_for_edit();
+            }
+        }
         if let Some(row) = mute_pad {
             self.edit_drum_rack(track_id, false, |rack| {
                 if let Some(pad) = rack.pads.get_mut(row) {
@@ -762,6 +847,53 @@ mod step_sequencer_tests {
         assert_eq!(notes(&studio, clip_id), added);
         studio.history.redo(&mut studio.project, nothing);
         assert!(notes(&studio, clip_id).is_empty());
+    }
+
+    #[test]
+    fn half_fill_lights_every_other_step_and_a_second_press_clears() {
+        let step = PPQ / 4;
+        let clip = 16 * step;
+        let mut notes = vec![MidiNote {
+            pitch: 36, start: MusicalTime::from_ticks(3 * step), duration: MusicalTime::from_ticks(step),
+            velocity: 90, muted: false,
+        }, MidiNote {
+            pitch: 38, start: MusicalTime::from_ticks(0), duration: MusicalTime::from_ticks(step),
+            velocity: 90, muted: false,
+        }];
+        assert!(apply_half_fill(&mut notes, 36, step, clip, false, STEP_VELOCITY));
+        let mine: Vec<i64> = notes.iter().filter(|n| n.pitch == 36).map(|n| n.start.ticks() / step).collect();
+        assert_eq!(mine.len(), 8, "8 of 16 lit");
+        assert!(mine.iter().all(|s| s % 2 == 0), "on-beat: steps 1, 3, 5...");
+        assert_eq!(notes.iter().filter(|n| n.pitch == 38).count(), 1, "other pads are untouched");
+        assert!(half_fill_matches(&notes, 36, step, clip, false) && !half_fill_matches(&notes, 36, step, clip, true));
+        // The other variant replaces it with the odd steps.
+        assert!(apply_half_fill(&mut notes, 36, step, clip, true, STEP_VELOCITY));
+        let mine: Vec<i64> = notes.iter().filter(|n| n.pitch == 36).map(|n| n.start.ticks() / step).collect();
+        assert_eq!(mine.len(), 8);
+        assert!(mine.iter().all(|s| s % 2 == 1), "off-beat: steps 2, 4, 6...");
+        // Pressing it again clears the pad.
+        assert!(apply_half_fill(&mut notes, 36, step, clip, true, STEP_VELOCITY));
+        assert!(notes.iter().all(|n| n.pitch != 36));
+    }
+
+    #[test]
+    fn half_fill_keys_in_the_pad_row_fill_the_clip_and_undo_in_one_step() {
+        let (mut studio, ctx, _, clip_id) = drum_studio();
+        let none = egui::Modifiers::NONE;
+        frame(&ctx, &mut studio, vec![], none);
+        let g = studio.step_ui.geometry;
+        let key_y = g.origin.y + 2.5 * g.row_h;
+        // Row 3 (note 38): the ON key, then the OFF key.
+        click(&ctx, &mut studio, Pos2::new(g.origin.x - 76.0, key_y), none);
+        let on = notes(&studio, clip_id);
+        assert_eq!(on.len(), 16, "two bars of 1/16 = 32 steps, half lit");
+        assert!(on.iter().all(|n| n.pitch == 38 && (n.start.ticks() / (PPQ / 4)) % 2 == 0));
+        observe(&mut studio);
+        click(&ctx, &mut studio, Pos2::new(g.origin.x - 43.0, key_y), none);
+        assert!(notes(&studio, clip_id).iter().all(|n| (n.start.ticks() / (PPQ / 4)) % 2 == 1));
+        observe(&mut studio);
+        studio.history.undo(&mut studio.project, EditorSelection::default());
+        assert_eq!(notes(&studio, clip_id), on, "one undo step per press");
     }
 
     #[test]
