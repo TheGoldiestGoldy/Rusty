@@ -4602,9 +4602,8 @@ mod tests {
                 semitones: 0.0,
                 seed: 1,
             };
-            let voice =
-                WarpedLaneClip::new(placement, Arc::clone(source), 48_000, params, mode, 0)
-                    .unwrap();
+            let voice = WarpedLaneClip::new(placement, Arc::clone(source), 48_000, params, mode, 0)
+                .unwrap();
             let mut b = GraphBuilder::new(48_000);
             b.add_node(NodeSpec::audio(
                 1,
