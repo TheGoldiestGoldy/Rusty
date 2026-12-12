@@ -32,6 +32,12 @@ impl Studio {
         (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
     }
 
+    fn rack_plugin_control(&self, track: u64, uid: u64) -> Option<LivePluginControl> {
+        let key = self.live_rack_plugin_controls.get(&(track, uid))?;
+        let runtime = self.live_plugin_runtimes.get(key)?;
+        (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
+    }
+
     /// Poll the mapped worker for each insert. Session lane workers may be
     /// separate instances and must not overwrite the monitor insert's state.
     fn poll_native_plugin_edits(&mut self) {

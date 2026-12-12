@@ -376,7 +376,7 @@ impl Studio {
         let selected_class = self.plugin_classes.iter()
             .find(|class| Some(&class.id) == self.selected_class_id.as_ref());
         let class_fits = target_track.zip(selected_class).is_some_and(|(track, class)| {
-            (PluginInsertTarget { track_id: track.id, before: None }).fits(track, class)
+            (PluginInsertTarget::on_track(track.id, None)).fits(track, class)
         });
         if selected_class.is_some() && !class_fits && track_id.is_some() {
             ui.weak("select a track compatible with this plug-in class.");
@@ -426,7 +426,7 @@ impl Studio {
         match (live_action, track_id) {
             (Some("attach"), Some(id)) => {
                 if let (Some(bundle), Some(class)) = (self.plugin_selected.clone(), selected_class.cloned()) {
-                    self.insert_plugin_class(PluginInsertTarget { track_id: id, before: None }, bundle, &class);
+                    self.insert_plugin_class(PluginInsertTarget::on_track(id, None), bundle, &class);
                 }
             }
             (Some("toggle"), Some(id)) => {

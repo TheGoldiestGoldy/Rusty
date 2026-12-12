@@ -380,4 +380,80 @@ mod rack_plugin_studio_tests {
             assert!(!studio.dirty && !studio.fx_rebuild_pending);
         });
     }
+
+    #[test]
+    fn channel_plugin_picker_targets_the_rack_branch_and_maps_the_child() {
+        super::plugin_param_tests::with_fixture(|bundle| {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = Project::new("Channel rack", Tempo::default());
+            studio
+                .project
+                .tracks
+                .push(Track::new(1, "Audio", TrackKind::Audio));
+            let rack_uid = studio
+                .project
+                .insert_rack_preset(
+                    1,
+                    &DeviceRack {
+                        uid: 10,
+                        kind: RackKind::Audio,
+                        selector: 0,
+                        chains: vec![RackChain::new(11)],
+                        macros: Default::default(),
+                    },
+                )
+                .unwrap();
+            let chain = studio.project.tracks[0].racks[0].chains[0].uid;
+            studio
+                .apply_rack_edit(
+                    1,
+                    rack_uid,
+                    RackEdit::ChoosePlugin {
+                        chain,
+                        instrument: false,
+                    },
+                )
+                .unwrap();
+            let target = studio.plugin_windows.picker_rack.unwrap();
+            assert_eq!(target.track_id, 1);
+            assert!(studio.plugin_windows.picker && !studio.dirty && !studio.fx_rebuild_pending);
+            let class = PluginClass {
+                id: "org.rusty.test.dc-param".into(),
+                name: "Fixture".into(),
+                vendor: "Rusty".into(),
+                version: "1".into(),
+                category: "audio-effect".into(),
+            };
+            studio.insert_plugin_class(target, bundle, &class);
+            assert!(studio.dirty && studio.fx_rebuild_pending);
+            assert!(studio.project.tracks[0].live_inserts.is_empty());
+            let RackDevice::Plugin(plugin) =
+                &studio.project.tracks[0].racks[0].chains[0].devices[0]
+            else {
+                panic!("a branch plug-in")
+            };
+            let uid = plugin.uid;
+            let mapped = MacroTarget::Plugin { uid, param: 7 };
+            studio
+                .apply_rack_edit(
+                    1,
+                    rack_uid,
+                    RackEdit::Assign {
+                        control: 0,
+                        target: mapped,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                studio.project.tracks[0].racks[0].macros[0].mappings[0].target,
+                mapped
+            );
+            let compiled = studio.compiled_plugin_export_graph().unwrap();
+            assert_eq!(
+                compiled.runtimes.values().next().unwrap().rack_uid,
+                Some(uid)
+            );
+            discard_plugin_export(compiled);
+        });
+    }
 }

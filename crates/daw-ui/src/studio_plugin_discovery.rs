@@ -172,7 +172,7 @@ impl Studio {
             matches!(
                 track.kind,
                 TrackKind::Audio | TrackKind::Group | TrackKind::Midi | TrackKind::Return
-            ) && (PluginInsertTarget { track_id: track.id, before: None }).fits(track, class)
+            ) && (PluginInsertTarget::on_track(track.id, None)).fits(track, class)
         };
         if self
             .selected_track

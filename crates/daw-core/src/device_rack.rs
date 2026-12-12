@@ -784,6 +784,35 @@ impl Project {
         })
     }
 
+    pub fn insert_rack_plugin(
+        &mut self,
+        track_id: u64,
+        rack_uid: u64,
+        chain_uid: u64,
+        mut insert: ClapLiveInsert,
+        instrument: bool,
+    ) -> Result<u64, &'static str> {
+        let uid = self.fresh_rack_uid(&[]);
+        insert.uid = uid;
+        self.edit_rack(track_id, rack_uid, |rack| {
+            let chain = rack
+                .chains
+                .iter_mut()
+                .find(|chain| chain.uid == chain_uid)
+                .ok_or("rack chain not found")?;
+            if instrument {
+                if !matches!(chain.instrument, Some(RackInstrument::Sine)) {
+                    return Err("the branch already has an instrument");
+                }
+                chain.instrument = Some(RackInstrument::Plugin(Box::new(insert)));
+            } else {
+                chain.devices.push(RackDevice::Plugin(Box::new(insert)));
+            }
+            Ok(())
+        })?;
+        Ok(uid)
+    }
+
     /// Add one default sine branch in an empty MIDI instrument position.
     pub fn create_instrument_rack(&mut self, track_id: u64) -> Result<u64, &'static str> {
         // These are template IDs. Preset insertion assigns project IDs.

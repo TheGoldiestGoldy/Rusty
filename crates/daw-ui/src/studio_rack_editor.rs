@@ -3,6 +3,17 @@ use daw_core::device_rack::{MAX_RACK_CHAINS, MacroMapping, RackChain};
 
 enum RackEdit {
     AddChain,
+    ChoosePlugin {
+        chain: u64,
+        instrument: bool,
+    },
+    LoadPluginParameters,
+    PluginValue {
+        uid: u64,
+        param: u32,
+        value: Option<f64>,
+        commit: bool,
+    },
     SetInstrument {
         chain: u64,
         instrument: Box<BuiltinInstrument>,
@@ -81,6 +92,48 @@ impl Studio {
         }
         let live_parameter = matches!(&edit, RackEdit::EffectValue { .. });
         match edit {
+            RackEdit::ChoosePlugin { chain, instrument } => {
+                self.plugin_windows.picker = true;
+                self.plugin_windows.picker_rack = Some(PluginInsertTarget {
+                    track_id,
+                    before: None,
+                    rack: Some(RackPluginPlacement {
+                        rack_uid,
+                        chain_uid: chain,
+                        instrument,
+                    }),
+                });
+                return Ok(());
+            }
+            RackEdit::LoadPluginParameters => {
+                self.start_monitor_driver();
+                return Ok(());
+            }
+            RackEdit::PluginValue {
+                uid,
+                param,
+                value,
+                commit,
+            } => {
+                let control = self
+                    .rack_plugin_control(track_id, uid)
+                    .ok_or("the plug-in worker is unavailable")?;
+                if value.is_some_and(|value| !control.set_param(param, value)) {
+                    return Err("the plug-in could not take the parameter value");
+                }
+                self.dirty = true;
+                self.presets.current.remove(
+                    &PresetTarget::Rack {
+                        track: track_id,
+                        uid: rack_uid,
+                    }
+                    .key(),
+                );
+                if commit {
+                    self.capture_live_plugin_state(track_id);
+                }
+                return Ok(());
+            }
             RackEdit::AddChain => self.project.add_rack_chain(track_id, rack_uid)?,
             RackEdit::Assign { control, target } => {
                 self.project
@@ -142,7 +195,11 @@ impl Studio {
                             }
                         });
                     }
-                    RackEdit::AddChain | RackEdit::Assign { .. } => unreachable!("handled above"),
+                    RackEdit::AddChain
+                    | RackEdit::Assign { .. }
+                    | RackEdit::ChoosePlugin { .. }
+                    | RackEdit::LoadPluginParameters
+                    | RackEdit::PluginValue { .. } => unreachable!("handled above"),
                 }
                 Ok(())
             })?,
@@ -177,7 +234,12 @@ fn track_can_create_instrument_rack(track: &Track) -> bool {
         && track.racks.iter().all(native_rack_supported)
 }
 
-fn rack_editor(ui: &mut egui::Ui, rack: &DeviceRack, enabled: bool) -> Option<RackEdit> {
+fn rack_editor(
+    ui: &mut egui::Ui,
+    rack: &DeviceRack,
+    enabled: bool,
+    plugin_control: impl Fn(u64) -> Option<LivePluginControl>,
+) -> Option<RackEdit> {
     let mut edit = None;
     for chain in &rack.chains {
         egui::CollapsingHeader::new(&chain.name)
@@ -186,6 +248,13 @@ fn rack_editor(ui: &mut egui::Ui, rack: &DeviceRack, enabled: bool) -> Option<Ra
                 ui.add_enabled_ui(enabled, |ui| {
                     rack_chain_controls(ui, rack.kind, chain, &mut edit);
                     ui.menu_button("add effect", |ui| {
+                        if ui.button("plug-in…").clicked() {
+                            edit = Some(RackEdit::ChoosePlugin {
+                                chain: chain.uid,
+                                instrument: false,
+                            });
+                            ui.close();
+                        }
                         for kind in BUILTIN_EFFECTS {
                             if ui.button(kind.label()).clicked() {
                                 edit = Some(RackEdit::AddEffect {
@@ -207,6 +276,13 @@ fn rack_editor(ui: &mut egui::Ui, rack: &DeviceRack, enabled: bool) -> Option<Ra
                     if matches!(instrument, RackInstrument::Sine) {
                         ui.add_enabled_ui(enabled, |ui| {
                             ui.menu_button("choose instrument", |ui| {
+                                if ui.button("plug-in…").clicked() {
+                                    edit = Some(RackEdit::ChoosePlugin {
+                                        chain: chain.uid,
+                                        instrument: true,
+                                    });
+                                    ui.close();
+                                }
                                 let mut choose = |instrument| {
                                     edit = Some(RackEdit::SetInstrument {
                                         chain: chain.uid,
@@ -237,15 +313,30 @@ fn rack_editor(ui: &mut egui::Ui, rack: &DeviceRack, enabled: bool) -> Option<Ra
                             });
                         });
                     }
+                    if let RackInstrument::Plugin(plugin) = instrument {
+                        rack_plugin_editor(
+                            ui,
+                            rack,
+                            plugin,
+                            enabled,
+                            plugin_control(plugin.uid),
+                            &mut edit,
+                        );
+                    }
                 }
                 for device in &chain.devices {
                     match device {
                         RackDevice::Builtin(effect) => {
                             rack_child_editor(ui, rack, effect, enabled, &mut edit)
                         }
-                        RackDevice::Plugin(plugin) => {
-                            ui.weak(&plugin.class_id);
-                        }
+                        RackDevice::Plugin(plugin) => rack_plugin_editor(
+                            ui,
+                            rack,
+                            plugin,
+                            enabled,
+                            plugin_control(plugin.uid),
+                            &mut edit,
+                        ),
                         RackDevice::Rack(nested) => {
                             ui.weak(format!("rack · {} chains", nested.chains.len()));
                         }
@@ -274,6 +365,114 @@ fn rack_editor(ui: &mut egui::Ui, rack: &DeviceRack, enabled: bool) -> Option<Ra
             });
     }
     edit
+}
+
+fn rack_plugin_editor(
+    ui: &mut egui::Ui,
+    rack: &DeviceRack,
+    plugin: &ClapLiveInsert,
+    enabled: bool,
+    control: Option<LivePluginControl>,
+    edit: &mut Option<RackEdit>,
+) {
+    egui::CollapsingHeader::new(&plugin.class_id)
+        .id_salt(plugin.uid)
+        .show(ui, |ui| {
+            let Some(control) = control else {
+                if ui
+                    .add_enabled(
+                        enabled && plugin.enabled,
+                        egui::Button::new("load parameters"),
+                    )
+                    .clicked()
+                {
+                    *edit = Some(RackEdit::LoadPluginParameters);
+                }
+                return;
+            };
+            let Some((loaded, params)) =
+                control.with_params(|table| (table.loaded, table.params.clone()))
+            else {
+                return;
+            };
+            if !loaded {
+                ui.weak("loading parameters…");
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for param in params.iter().filter(|param| !param.info.hidden()) {
+                            let target = MacroTarget::Plugin {
+                                uid: plugin.uid,
+                                param: param.info.id,
+                            };
+                            let writable =
+                                enabled && !param.info.read_only() && !rack.has_mapping(target);
+                            let mut value = param.value as f32;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(73.0, 60.0),
+                                egui::Layout::top_down(egui::Align::Center),
+                                |ui| {
+                                    ui.set_width(73.0);
+                                    let response = ui
+                                        .add_enabled_ui(writable, |ui| {
+                                            eg_knob(ui, &mut value, 30.0, false)
+                                        })
+                                        .inner;
+                                    ui.label(eg_legend(&param.info.name))
+                                        .on_hover_text(&param.text);
+                                    if writable
+                                        && (response.changed()
+                                            || response.drag_stopped()
+                                            || response.double_clicked())
+                                    {
+                                        let value = if response.double_clicked() {
+                                            Some(param.info.default_normalized())
+                                        } else {
+                                            response.changed().then_some(f64::from(value))
+                                        };
+                                        *edit = Some(RackEdit::PluginValue {
+                                            uid: plugin.uid,
+                                            param: param.info.id,
+                                            value,
+                                            commit: response.drag_stopped() || !response.dragged(),
+                                        });
+                                    }
+                                    if enabled && param.info.automatable() {
+                                        // Label stays available when a macro owns the knob.
+                                        ui.interact(
+                                            response.rect,
+                                            response.id.with("macro"),
+                                            egui::Sense::click(),
+                                        )
+                                        .context_menu(
+                                            |ui| {
+                                                for control in 0..MACRO_COUNT {
+                                                    if ui
+                                                        .button(format!(
+                                                            "map to macro {}",
+                                                            control + 1
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        *edit = Some(RackEdit::Assign {
+                                                            control,
+                                                            target,
+                                                        });
+                                                        ui.close();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                    });
+                });
+        });
 }
 
 fn rack_chain_controls(

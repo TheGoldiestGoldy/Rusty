@@ -555,7 +555,9 @@ impl Studio {
             if selector_enabled {
                 draw_control_menu(SELECTOR_PARAM, response);
             }
-            structural = rack_editor(ui, rack, controls_enabled);
+            structural = rack_editor(ui, rack, controls_enabled, |uid| {
+                self.rack_plugin_control(track_id, uid)
+            });
         });
         if let Some(edit) = structural
             && let Err(error) = self.apply_rack_edit(track_id, rack_uid, edit)
