@@ -361,6 +361,16 @@ mod session_golden_tests {
     /// keeps playing it unwarped and reports the failure through its status.
     #[test]
     fn offline_export_reports_a_warp_voice_it_cannot_create() {
+        // The voice budget is process-wide. Other warp tests may run concurrently.
+        const CHILD: &str = "RUSTY_TEST_WARP_CAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "studio::session_golden_tests::offline_export_reports_a_warp_voice_it_cannot_create", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
         use daw_core::{WarpMode, WarpSettings, WARP_ENGINE_REV};
         let bytes = include_bytes!("../../daw-core/tests/fixtures/projects/v2-current.slate.json");
         let base = daw_core::load_project_bytes(bytes).unwrap().project;
