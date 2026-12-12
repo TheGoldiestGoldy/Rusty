@@ -1042,7 +1042,32 @@ impl Studio {
         if !track_accepts_rack_preset(track, payload) {
             return Err("the rack preset needs a compatible track and native devices without sidechains".into());
         }
+        let mut missing = None;
+        let mut banks = std::collections::BTreeSet::new();
+        visit_rack_instruments(payload, &mut |device| {
+            if device.native_device().is_none() {
+                if self.soundfonts.contains_key(&device.bank) {
+                    return;
+                }
+                if self.soundfont_path(&device.bank).is_some_and(|path| path.is_file()) {
+                    banks.insert(device.bank.clone());
+                } else {
+                    missing.get_or_insert_with(|| format!("rack preset needs the SoundFont bank {}", device.bank));
+                }
+            } else if device.bank == daw_core::MULTISAMPLER_BANK
+                && device.multisampler.as_ref().and_then(|state| state.sfz.as_ref())
+                    .and_then(sfz_location).is_none_or(|(path, _)| !path.is_file())
+            {
+                missing.get_or_insert_with(|| format!("rack preset needs the MULTI-SAMPLER instrument file for {}", device.preset));
+            }
+        });
+        if let Some(error) = missing {
+            return Err(error);
+        }
         let uid = self.project.insert_rack_preset(track_id, payload)?;
+        for bank in banks {
+            self.ensure_soundfont_loaded(&bank);
+        }
         self.presets.current.insert(PresetTarget::Rack { track: track_id, uid }.key(), CurrentPreset {
             name: preset.name.clone(), id, path,
         });
@@ -1649,6 +1674,41 @@ mod preset_ui_tests {
         assert!(destination.fx_rebuild_pending);
         assert!(destination.compiled_graph_with_live(false).is_ok());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rack_preset_with_unavailable_instrument_files_does_not_change_the_project() {
+        use daw_core::device_rack::RackChain;
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Missing rack media", Tempo::default());
+        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        let original = studio.project.clone();
+        let pending = studio.fx_rebuild_pending;
+        let compiles = studio.graph_compiles;
+        let soundfont = BuiltinInstrument::new("rusty-unavailable-rack-test.sf2", "Strings");
+        let multisampler = BuiltinInstrument::multisampler(MultiSamplerState {
+            sfz: Some(SampleRef::File { path: PathBuf::from("/nonexistent/rusty-rack-preset-test.sfz") }),
+            ..Default::default()
+        });
+        for (device, expected) in [(soundfont, "SoundFont bank"), (multisampler, "MULTI-SAMPLER instrument file")] {
+            let mut chain = RackChain::new(3);
+            chain.instrument = Some(RackInstrument::Native(Box::new(device)));
+            let rack = DeviceRack {
+                uid: 2, kind: RackKind::Instrument, selector: 0,
+                chains: vec![chain], macros: Default::default(),
+            };
+            let preset = daw_core::preset::rack_preset(&rack, "Missing instrument");
+            studio.apply_preset_from_library(&preset, "missing-preset".into(), None);
+            assert!(studio.error.as_deref().is_some_and(|error| error.contains(expected)), "{:?}", studio.error);
+            assert_eq!(studio.project, original);
+            assert!(studio.presets.current.is_empty());
+            assert_eq!(studio.fx_rebuild_pending, pending);
+            assert_eq!(studio.graph_compiles, compiles);
+            assert!(studio.soundfont_loads.is_empty());
+            assert!(studio.multi_samples.slots.is_empty());
+        }
     }
 
     #[test]

@@ -654,13 +654,7 @@ impl Boot {
         if self.soundfont_requested.is_none() {
             // The project's banks, plus the default bank so the Library's
             // instruments play on the first click.
-            let mut banks = self
-                .studio
-                .project
-                .tracks
-                .iter()
-                .filter_map(|track| track.instrument.as_ref().map(|i| i.bank.clone()))
-                .collect::<Vec<_>>();
+            let mut banks = self.studio.project_soundfont_banks().into_iter().collect::<Vec<_>>();
             if let Some(default) = self.studio.default_bank_name()
                 && self.studio.soundfont_path(&default).is_some_and(|path| {
                     fs::metadata(path).is_ok_and(|m| m.len() <= BOOT_PRELOAD_SOUNDFONT_LIMIT)

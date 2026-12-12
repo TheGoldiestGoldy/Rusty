@@ -248,6 +248,17 @@ fn native_rack_supported(rack: &DeviceRack) -> bool {
     })
 }
 
+fn visit_rack_instruments(rack: &DeviceRack, visit: &mut impl FnMut(&BuiltinInstrument)) {
+    for chain in &rack.chains {
+        if let Some(RackInstrument::Native(device)) = &chain.instrument {
+            visit(device);
+        }
+    }
+    for nested in rack.nested_racks() {
+        visit_rack_instruments(nested, visit);
+    }
+}
+
 fn track_accepts_rack_preset(track: &Track, rack: &DeviceRack) -> bool {
     let position = match rack.kind {
         RackKind::Audio => {
@@ -778,6 +789,56 @@ mod device_rack_studio_tests {
             studio,
             BuiltinInstrument::new(bank, "Acoustic Grand Piano"),
         );
+    }
+
+    #[test]
+    fn rack_multisampler_loads_without_blocking_live_graph_compilation() {
+        let (mut studio, _, wav) = audio_fixture("multisampler");
+        let sfz = wav.with_extension("sfz");
+        std::fs::write(
+            &sfz,
+            format!(
+                "<region> key=60\nsample={}\n",
+                wav.file_name().unwrap().to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let reference = SampleRef::File { path: sfz.clone() };
+        let instrument = BuiltinInstrument::multisampler(MultiSamplerState {
+            sfz: Some(reference.clone()),
+            ..Default::default()
+        });
+        let child = instrument.uid;
+        let mut chain = RackChain::new(3);
+        chain.instrument = Some(RackInstrument::Native(Box::new(instrument)));
+        let rack = DeviceRack {
+            uid: 2,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![chain],
+            macros: Default::default(),
+        };
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.apply_preset_from_library(
+            &daw_core::preset::rack_preset(&rack, "Keys"),
+            "rack-preset".into(),
+            None,
+        );
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(project_multisamplers(&studio.project), [reference.clone()]);
+        assert!(studio.multi_samples.slots.is_empty());
+        let fallback = studio.compiled_graph_with_live(true).unwrap();
+        assert!(studio.multi_samples.get(&reference, true).is_some());
+        let prepared = studio.compiled_graph_with_live(true).unwrap();
+        let key = |graph: &daw_engine::AudioGraph| graph.node_keys();
+        assert_ne!(key(&prepared), key(&fallback));
+        assert!(!studio.project.tracks[0].racks[0].contains_device(child));
+        std::fs::remove_file(sfz).unwrap();
+        std::fs::remove_file(wav).unwrap();
     }
 
     fn assert_held_rack_child_survives_swap(mut studio: Studio, device: BuiltinInstrument) {

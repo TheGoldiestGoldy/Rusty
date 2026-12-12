@@ -68,8 +68,14 @@ impl InstrumentSources<'_> {
             RackInstrument::Sine => {}
             RackInstrument::Native(device) => {
                 // Rack SoundFonts have no flat UI preset handle to repoint.
-                let source = self.build(track.id, device, id, enable_live && device.native_device().is_some())
-                    .ok_or_else(|| format!("could not prepare an instrument in the rack on '{}'", track.name))?;
+                let source = self.build(track.id, device, id, enable_live && device.native_device().is_some());
+                let source = match source {
+                    Some(source) => source,
+                    // This is the flat MIDI instrument's existing live fallback.
+                    // Keep the lane running while its real instrument loads.
+                    None if enable_live => Source::midi_sine(),
+                    None => return Err(format!("could not prepare {} in the rack on '{}'", device.preset, track.name)),
+                };
                 node.state_key = self.rack_source_state_key(track, device, enable_live);
                 node.source = match source {
                     Source::SoundFont { instrument } if device.native_device().is_some() => Source::SoundFont {
