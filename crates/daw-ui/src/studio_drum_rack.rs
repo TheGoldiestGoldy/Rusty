@@ -221,7 +221,7 @@ fn project_native_samples(project: &Project) -> Vec<SampleRef> {
     for track in &project.tracks {
         track.instrument.iter().for_each(&mut collect);
         for rack in &track.racks {
-            visit_rack_instruments(rack, &mut collect);
+            rack.visit_native_instruments(&mut collect);
         }
     }
     samples

@@ -148,7 +148,7 @@ impl Studio {
         for track in &self.project.tracks {
             track.instrument.iter().for_each(&mut collect);
             for rack in &track.racks {
-                visit_rack_instruments(rack, &mut collect);
+                rack.visit_native_instruments(&mut collect);
             }
         }
         banks

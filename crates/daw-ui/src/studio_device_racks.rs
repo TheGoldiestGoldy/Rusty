@@ -332,17 +332,6 @@ fn native_rack_supported(rack: &DeviceRack) -> bool {
     })
 }
 
-fn visit_rack_instruments(rack: &DeviceRack, visit: &mut impl FnMut(&BuiltinInstrument)) {
-    for chain in &rack.chains {
-        if let Some(RackInstrument::Native(device)) = &chain.instrument {
-            visit(device);
-        }
-    }
-    for nested in rack.nested_racks() {
-        visit_rack_instruments(nested, visit);
-    }
-}
-
 fn track_accepts_rack_preset(track: &Track, rack: &DeviceRack) -> bool {
     let position = match rack.kind {
         RackKind::Audio => {

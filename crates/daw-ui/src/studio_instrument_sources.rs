@@ -25,7 +25,7 @@ impl Studio {
             .collect();
         for track in &self.project.tracks {
             for rack in &track.racks {
-                visit_rack_instruments(rack, &mut |device| { keys.insert((track.id, device.uid)); });
+                rack.visit_native_instruments(&mut |device| { keys.insert((track.id, device.uid)); });
             }
         }
         self.lnf1_handles.retain(|key, _| keys.contains(key));

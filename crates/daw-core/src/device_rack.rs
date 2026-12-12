@@ -206,6 +206,36 @@ impl DeviceRack {
         })
     }
 
+    pub fn visit_native_instruments(&self, visit: &mut impl FnMut(&BuiltinInstrument)) {
+        for chain in &self.chains {
+            if let Some(RackInstrument::Native(device)) = &chain.instrument {
+                visit(device);
+            }
+        }
+        for rack in self.nested_racks() {
+            rack.visit_native_instruments(visit);
+        }
+    }
+
+    pub fn try_visit_native_instruments_mut<E>(
+        &mut self,
+        visit: &mut impl FnMut(&mut BuiltinInstrument) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for chain in &mut self.chains {
+            match &mut chain.instrument {
+                Some(RackInstrument::Native(device)) => visit(device)?,
+                Some(RackInstrument::Rack(rack)) => rack.try_visit_native_instruments_mut(visit)?,
+                _ => {}
+            }
+            for device in &mut chain.devices {
+                if let RackDevice::Rack(rack) = device {
+                    rack.try_visit_native_instruments_mut(visit)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Compose nested macro endpoints off the render thread.
     pub fn macro_destinations(&self, param: u16) -> Vec<MacroMapping> {
         let mut result = Vec::new();

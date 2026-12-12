@@ -1044,7 +1044,7 @@ impl Studio {
         }
         let mut missing = None;
         let mut banks = std::collections::BTreeSet::new();
-        visit_rack_instruments(payload, &mut |device| {
+        payload.visit_native_instruments(&mut |device| {
             if device.native_device().is_none() {
                 if self.soundfonts.contains_key(&device.bank) {
                     return;
