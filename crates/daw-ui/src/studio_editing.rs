@@ -727,6 +727,31 @@ impl Studio {
         }
     }
 
+    /// The snap parameters a new Arrangement gesture freezes.
+    fn arrange_gesture_snap(&self, scroll_x: f32, time_origin_x: f32) -> EditGestureSnap<ArrangeGrid> {
+        EditGestureSnap {
+            grid: self.effective_arrange_grid(),
+            enabled: self.snap,
+            px_per_quarter: self.zoom,
+            scroll_x,
+            time_origin_x,
+        }
+    }
+
+    /// The frozen parameters of the gesture in progress, else the live ones.
+    fn current_gesture_snap(&self) -> EditGestureSnap<ArrangeGrid> {
+        self.clip_gesture_snap.unwrap_or_else(|| self.arrange_gesture_snap(0.0, 0.0))
+    }
+
+    /// Cancel an in-progress clip move or trim without committing it.
+    fn cancel_clip_gesture(&mut self) {
+        self.clip_drag_preview = None;
+        self.clip_drag_origin_x = None;
+        self.clip_resize_preview = None;
+        self.clip_resize_drag = None;
+        self.clip_gesture_snap = None;
+    }
+
     fn set_arrange_grid_mode(&mut self, mode: EditorGridMode) {
         if self.arrange_grid_mode == mode {
             return;
@@ -787,6 +812,25 @@ const PIANO_ZOOM_DEFAULT: f32 = 92.0;
 const AUDIO_ZOOM: (f32, f32) = (1.0, 64.0);
 /// One Ctrl+= / Ctrl+- step.
 const ZOOM_STEP: f32 = 1.25;
+
+/// Grid and view parameters captured when a timing gesture is accepted, so
+/// zoom, scroll, mode or grid changes during the drag cannot change what the
+/// preview and the commit snap to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EditGestureSnap<G> {
+    grid: G,
+    enabled: bool,
+    px_per_quarter: f32,
+    scroll_x: f32,
+    time_origin_x: f32,
+}
+
+impl<G> EditGestureSnap<G> {
+    /// Raw tick displacement for a pixel displacement at the frozen scale.
+    fn raw_ticks(&self, pixels: f32) -> i64 {
+        (f64::from(pixels) / f64::from(self.px_per_quarter.max(f32::EPSILON)) * PPQ as f64).round() as i64
+    }
+}
 
 /// Inclusive tick range of the visible timeline: `scroll_x` is the left edge
 /// of the viewport in content coordinates, `time_origin_x` where tick 0 is
@@ -1703,6 +1747,36 @@ mod editing_tests {
             let after = x_tick(0.0, 0, next + anchor - origin_px, new);
             assert!((after - before).abs() <= 1, "{before} {after}");
         }
+    }
+
+    #[test]
+    fn precision_gesture_snap_is_frozen_for_the_whole_drag() {
+        let (mut studio, id) = studio_with_clip();
+        let start = clip_start(&studio, id);
+        assert_eq!(start % 60, 0);
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::SixtyFourth));
+        studio.zoom = 56.0;
+        // The drag starts here: q60 at 56 px per quarter.
+        studio.clip_gesture_snap = Some(studio.arrange_gesture_snap(0.0, 140.0));
+        // Mid-drag the grid becomes q15 and the zoom changes.
+        studio.apply_grid_choice(GridChoice::Spacing(ArrangeGrid::TwoFiftySixth));
+        studio.zoom = 512.0;
+        // 36 ticks of raw displacement at the frozen scale still commits 60.
+        let pixels = 36.0 * 56.0 / PPQ as f32;
+        assert_eq!(studio.arrangement_move_delta(pixels), 60);
+        // Without the frozen snapshot the live parameters would give 45 or 0.
+        studio.clip_gesture_snap = None;
+        assert_ne!(studio.arrangement_move_delta(pixels), 60);
+        // Zero displacement never snaps an off-grid clip.
+        assert_eq!(studio.arrangement_move_delta(0.0), 0);
+        // Escape and lost pointer clear every piece of gesture state.
+        studio.clip_gesture_snap = Some(studio.arrange_gesture_snap(0.0, 0.0));
+        studio.clip_drag_origin_x = Some(10.0);
+        studio.clip_drag_preview = Some((id, 4.0));
+        studio.cancel_clip_gesture();
+        assert!(studio.clip_gesture_snap.is_none() && studio.clip_drag_origin_x.is_none());
+        assert!(studio.clip_drag_preview.is_none());
+        assert_eq!(clip_start(&studio, id), start, "canceling moves nothing");
     }
 
     #[test]

@@ -542,6 +542,10 @@ pub struct Studio {
     folded_arrangement_groups: HashSet<u64>,
     clip_drag_preview: Option<(u64, f32)>,
     clip_drag_origin_x: Option<f32>,
+    /// Snap parameters frozen when the current clip move or trim started.
+    clip_gesture_snap: Option<EditGestureSnap<ArrangeGrid>>,
+    /// A wheel or key zoom that arrived during a timing drag, applied after it.
+    queued_arrange_zoom: Option<(f32, f32)>,
     clip_resize_drag: Option<ClipTrimEdge>,
     clip_resize_preview: Option<(u64, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
@@ -1160,6 +1164,8 @@ impl Studio {
             folded_arrangement_groups: HashSet::new(),
             clip_drag_preview: None,
             clip_drag_origin_x: None,
+            clip_gesture_snap: None,
+            queued_arrange_zoom: None,
             clip_resize_drag: None,
             clip_resize_preview: None,
             clip_clipboard: Vec::new(),
@@ -4879,11 +4885,13 @@ impl eframe::App for Studio {
             .observe_frame(&mut self.project, selection, gesture_active, had_input);
         // A pointer release outside every panel can leave a preview behind.
         // Dropping the stale preview never applies an uncommitted edit.
+        let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escaped && self.clip_drag_origin_x.is_some() {
+            self.cancel_clip_gesture();
+            self.status = "move canceled".into();
+        }
         if !ctx.input(|i| i.pointer.any_down()) {
-            self.clip_drag_preview = None;
-            self.clip_drag_origin_x = None;
-            self.clip_resize_preview = None;
-            self.clip_resize_drag = None;
+            self.cancel_clip_gesture();
             self.piano_lane_gesture = None;
             self.piano_rubber = None;
             self.piano_note_drag = None;

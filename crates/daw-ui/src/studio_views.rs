@@ -2051,6 +2051,10 @@ impl Studio {
                                 let delta = response.total_drag_delta().map_or(0.0, |d| d.x);
                                 let press_x = pos.x - delta;
                                 self.clip_drag_origin_x = Some(press_x);
+                                self.clip_gesture_snap = Some(EditGestureSnap {
+                                    grid: effective_grid, enabled: self.snap, px_per_quarter: self.zoom,
+                                    scroll_x: viewport.min.x, time_origin_x: canvas.left() + TRACK_HEADER_W,
+                                });
                                 let dl = (press_x - clip_rect.left()).abs();
                                 let dr = (press_x - clip_rect.right()).abs();
                                 self.clip_resize_drag = (dl.min(dr) <= edge_width).then_some({
@@ -2653,6 +2657,15 @@ impl Studio {
         if let Some(choice) = grid_choice {
             self.apply_grid_choice(choice);
         }
+        // A zoom that arrives during a clip drag waits until the drag ends.
+        let zoom_result = if self.clip_gesture_snap.is_some() {
+            if zoom_result.is_some() {
+                self.queued_arrange_zoom = zoom_result;
+            }
+            None
+        } else {
+            zoom_result.or(self.queued_arrange_zoom.take())
+        };
         if let Some((zoom, scroll_x)) = zoom_result
             && (zoom - self.zoom).abs() > f32::EPSILON {
             self.zoom = zoom;
@@ -2725,17 +2738,21 @@ impl Studio {
             self.automation_knob_change(track, target, value);
         }
         if !changed_tracks.is_empty() { self.volume_changed(changed_tracks[0]); }
+        let gesture_done = drop_trim.is_some() || drop_move.is_some();
         if let Some((id, edge, delta)) = drop_trim {
-            let raw_ticks = (delta / self.zoom * PPQ as f32).round() as i64;
-            let tick_delta = if self.project.meter_changes.is_empty() {
-                snapped_tick_delta(raw_ticks, self.snap, self.arrange_grid_ticks())
+            let frozen = self.current_gesture_snap();
+            let raw_ticks = frozen.raw_ticks(delta);
+            let tick_delta = if raw_ticks == 0 {
+                0
+            } else if self.project.meter_changes.is_empty() {
+                snapped_tick_delta(raw_ticks, frozen.enabled, frozen.grid.ticks(self.bar_ticks()))
             } else if let Some(clip) = self.project.tracks.iter().flat_map(|t| &t.clips).find(|clip| clip.id == id) {
                 let start = clip.start.ticks();
                 let anchor = match edge {
                     ClipTrimEdge::Left => start,
                     ClipTrimEdge::Right => start.saturating_add(clip.duration.ticks()),
                 };
-                snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.effective_arrange_grid(), self.snap, anchor.saturating_add(raw_ticks)) - anchor
+                snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, frozen.grid, frozen.enabled, anchor.saturating_add(raw_ticks)) - anchor
             } else { raw_ticks };
             self.apply_clip_trim(id, edge, tick_delta);
         }
@@ -2743,6 +2760,9 @@ impl Studio {
             && self.arrangement_clip_selected(id)
         {
             self.move_arrangement_selection(self.arrangement_move_delta(delta));
+        }
+        if gesture_done {
+            self.clip_gesture_snap = None;
         }
         if let Some(frame) = seek_to { self.seek_to_frame(frame); ui.ctx().request_repaint(); }
         if let Some(action) = track_action { self.apply_track_action(action); }

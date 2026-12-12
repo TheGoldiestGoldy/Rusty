@@ -939,19 +939,17 @@ impl Studio {
     }
 
     fn arrangement_move_delta(&self, pixels: f32) -> i64 {
-        let raw_ticks = (pixels / self.zoom * PPQ as f32).round() as i64;
+        let frozen = self.current_gesture_snap();
+        let raw_ticks = frozen.raw_ticks(pixels);
         let mut earliest = i64::MAX;
         let mut latest = 0;
         for (_, clip) in self.selected_arrangement_clips() {
             earliest = earliest.min(clip.start.ticks());
             latest = latest.max(clip.start.ticks().saturating_add(clip.duration.ticks()));
         }
-        if earliest == i64::MAX { return 0; }
-        let ticks = if self.project.meter_changes.is_empty() {
-            grid_move_delta(earliest, raw_ticks, self.snap, self.arrange_grid_ticks())
-        } else {
-            snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.effective_arrange_grid(), self.snap, earliest.saturating_add(raw_ticks)) - earliest
-        };
+        if earliest == i64::MAX || raw_ticks == 0 { return 0; }
+        let ticks = snap_timeline_tick(self.project.time_signature, &self.project.meter_changes,
+            frozen.grid, frozen.enabled, earliest.saturating_add(raw_ticks)) - earliest;
         ticks.clamp(-earliest, i64::MAX - latest)
     }
 
