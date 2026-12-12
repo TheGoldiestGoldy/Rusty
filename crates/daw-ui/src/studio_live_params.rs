@@ -98,20 +98,38 @@ fn hash_native_source(
     use std::hash::Hash;
     instrument.uid.hash(hasher);
     instrument.bank.hash(hasher);
-    let mut sample = |reference: Option<&SampleRef>, region: Option<daw_core::PadRegion>| {
+    let mut sample = |reference: Option<&SampleRef>, region: Option<daw_core::PadRegion>, hasher: &mut _| {
         reference.hash(hasher);
         let frames = reference.and_then(|r| samples.frames(r, !enable_live));
         frames.map_or(0, |frames| frames.as_ptr() as usize).hash(hasher);
-        // A sliced pad plays a span of a shared buffer.
         region.hash(hasher);
     };
     if let Some(rack) = &instrument.drum_rack {
-        for pad in &rack.pads {
-            sample(pad.sample.as_ref(), pad.region);
+        use daw_core::drum_rack::DrumBank;
+        for bank in DrumBank::ALL {
+            for slot in 0..DRUM_PADS {
+                let Some(pad) = rack.pad(bank, slot) else { continue };
+                bank.note(slot).hash(hasher);
+                if let Some(layers) = &pad.layers {
+                    (layers.mode as u8).hash(hasher);
+                    for (index, layer) in layers.slots.iter().enumerate() {
+                        let Some(layer) = layer else { continue };
+                        index.hash(hasher);
+                        sample(Some(&layer.sample), None, hasher);
+                        layer.gain.to_bits().hash(hasher);
+                        layer.tune_st.to_bits().hash(hasher);
+                        layer.start_frame.hash(hasher);
+                        layer.min_velocity.hash(hasher);
+                        layer.max_velocity.hash(hasher);
+                    }
+                } else {
+                    sample(pad.sample.as_ref(), pad.region, hasher);
+                }
+            }
         }
     }
     if let Some(sampler) = &instrument.sampler {
-        sample(sampler.sample.as_ref(), None);
+        sample(sampler.sample.as_ref(), None, hasher);
     }
 }
 

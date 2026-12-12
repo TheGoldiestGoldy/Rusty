@@ -390,6 +390,12 @@ fn edit_pad_layers(
     result
 }
 
+enum PadOutputChoice {
+    Default,
+    Track(u64),
+    NewTrack,
+}
+
 fn midi_note_name(note: u8) -> String {
     format!("{}{}", PIANO_NAMES[usize::from(note % 12)], i32::from(note) / 12 - 1)
 }
@@ -725,6 +731,43 @@ impl Studio {
         if rebuild {
             self.soundfont_rebuild_pending = true;
         }
+    }
+
+    fn set_drum_pad_output(&mut self, track_id: u64, bank: DrumBank, slot: usize, choice: PadOutputChoice) {
+        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some() {
+            self.status = "finish the take before changing pad routing".into();
+            return;
+        }
+        let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else { return };
+        let Some(rack) = track.instrument.as_ref()
+            .filter(|device| device.bank == DRUM_RACK_BANK)
+            .and_then(|device| device.drum_rack.as_ref()) else { return };
+        if bank.note(slot).is_none() {
+            return;
+        }
+        let destination = match choice {
+            PadOutputChoice::Default => None,
+            PadOutputChoice::Track(id) => {
+                if id == track_id || !self.project.tracks.iter().any(|track| {
+                    track.id == id && matches!(track.kind, TrackKind::Group | TrackKind::Return)
+                }) { return; }
+                Some(id)
+            }
+            PadOutputChoice::NewTrack => {
+                if self.project.tracks.len() >= MAX_TRACKS {
+                    self.error = Some(format!("maximum {MAX_TRACKS} tracks and groups"));
+                    return;
+                }
+                let pad = editable_bank(rack, bank);
+                let name = format!("{} · {}", track.name, pad_display_name(&pad[slot], slot));
+                let id = self.take_next_id();
+                self.project.tracks.push(Track::new(id, name, TrackKind::Group));
+                self.project.keep_returns_last();
+                Some(id)
+            }
+        };
+        self.edit_drum_rack(track_id, false, |rack| rack.set_output_track(bank, slot, destination));
+        self.restart_for_edit();
     }
 
     /// Bottom-editor DEVICE tab: the selected MIDI track's native device.
@@ -1175,6 +1218,35 @@ impl Studio {
                 }
                 if bank == DrumBank::A { rack.kit = None; }
             });
+        }
+        let current = rack.output_track(bank, selected);
+        let mut output = None;
+        let destinations = self.project.tracks.iter().filter(|track| {
+            track.id != track_id && matches!(track.kind, TrackKind::Group | TrackKind::Return)
+        });
+        let name = current.and_then(|id| destinations.clone().find(|track| track.id == id))
+            .map_or_else(
+                || if current.is_some() { "rack output (strip missing)" } else { "rack output" },
+                |track| track.name.as_str(),
+            );
+        egui::ComboBox::from_id_salt(("drum-output", track_id, bank as usize, selected))
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(current.is_none(), "rack output").clicked() {
+                    output = Some(PadOutputChoice::Default);
+                }
+                for track in destinations {
+                    if ui.selectable_label(current == Some(track.id), &track.name).clicked() {
+                        output = Some(PadOutputChoice::Track(track.id));
+                    }
+                }
+                ui.separator();
+                if ui.button("new mixer track").clicked() {
+                    output = Some(PadOutputChoice::NewTrack);
+                }
+            }).response.help("PAD OUTPUT", "send this pad to its own mixer strip, before the rack track's inserts and fader.");
+        if let Some(choice) = output {
+            self.set_drum_pad_output(track_id, bank, selected, choice);
         }
         if let Some(layers) = edit_pad_layers(ui, track_id, bank, selected, &pads[selected]) {
             self.native_samples.retry_failed();

@@ -1865,6 +1865,7 @@ impl Studio {
         let mut return_nodes = Vec::<(u64, u32)>::new();
         // Keep the original fader ID for sends, meters and selection. Bus
         // inputs route through the device chain before reaching that fader.
+        let mut pad_output_routes = Vec::new();
         let mut rack_bus_inputs = HashMap::<u32, u32>::new();
         // Group buses and return channels compile alike: a bus node with the
         // channel's effects and plug-ins, routed to a parent bus or master.
@@ -2208,12 +2209,24 @@ impl Studio {
                                     RackInstrument::Plugin(insert) => rack_plugins
                                         .borrow_mut()
                                         .prepare(track, insert, node_id, true),
-                                    native => sources.build_rack_instrument(
-                                        track,
-                                        native,
-                                        node_id,
-                                        enable_live,
-                                    ),
+                                    native => {
+                                        let node = sources.build_rack_instrument(
+                                            track,
+                                            native,
+                                            node_id,
+                                            enable_live,
+                                        )?;
+                                        if let RackInstrument::Native(device) = native
+                                            && device.bank == DRUM_RACK_BANK
+                                            && let Some(rack) = &device.drum_rack
+                                            && matches!(node.source, Source::SoundFont { .. })
+                                        {
+                                            pad_output_routes.extend(rack.pad_outputs.iter().map(
+                                                |(&pad, &destination)| (node_id, pad, destination),
+                                            ));
+                                        }
+                                        Ok(node)
+                                    }
                                 },
                                 &mut |device, node_id| {
                                     let effect = match device {
@@ -2434,6 +2447,19 @@ impl Studio {
                                 }
                                 source => source,
                             };
+                        }
+                        if let Some(rack) = track
+                            .instrument
+                            .as_ref()
+                            .filter(|device| device.bank == DRUM_RACK_BANK)
+                            .and_then(|device| device.drum_rack.as_ref())
+                            && matches!(spec.source, Source::SoundFont { .. })
+                        {
+                            pad_output_routes.extend(
+                                rack.pad_outputs
+                                    .iter()
+                                    .map(|(&pad, &destination)| (id, pad, destination)),
+                            );
                         }
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
                             spec.apply_pitch_bend_range(track.pitch_bend_range);
@@ -2977,6 +3003,26 @@ impl Studio {
             }
             let inlet = rack_bus_inputs.get(&to).copied().unwrap_or(to);
             builder.route(from, inlet, gain);
+        }
+        for (from, pad, destination) in pad_output_routes {
+            if usize::from(pad) >= daw_core::drum_rack::DRUM_TOTAL_PADS {
+                continue;
+            }
+            let Some(track) = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == destination)
+            else {
+                continue;
+            };
+            let bus = match track.kind {
+                TrackKind::Group => Self::group_node(track.id)?,
+                TrackKind::Return => Self::return_node(track.id)?,
+                _ => continue,
+            };
+            let inlet = rack_bus_inputs.get(&bus).copied().unwrap_or(bus);
+            builder.route_drum_pad(from, pad, inlet, 1.0);
         }
         key_nodes.extend(shared_effect_nodes);
         add_sidechain_routes(

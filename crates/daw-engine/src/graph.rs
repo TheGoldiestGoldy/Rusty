@@ -3595,6 +3595,11 @@ impl GraphBuilder {
 
     /// Route one Drum Rack pad to a mixer bus, bypassing the source track's
     /// inserts and fader. Identity is the source node and zero-based pad slot.
+    ///
+    /// The edge's gain is fixed at graph build. The destination strip owns
+    /// the live gain, mute, pan and automation. Ordinary send commands are
+    /// addressed only by a node pair, so they never alter pad outputs, even
+    /// when a send and a pad both feed the same bus.
     pub fn route_drum_pad(&mut self, from: u32, pad: u8, to: u32, gain: f32) -> &mut Self {
         self.routes.push((
             Route {

@@ -92,6 +92,27 @@ fn full_project() -> Project {
     rack.pads[1].sample = Some(SampleRef::File {
         path: PathBuf::from("samples/snare.wav"),
     });
+    let bank = daw_core::drum_rack::DrumBank::D;
+    let layer = rack.pad_mut(bank, 0).unwrap();
+    layer.layers = Some(Box::new(daw_core::drum_rack::DrumLayers {
+        mode: daw_core::drum_rack::DrumLayerMode::VelocitySplit,
+        slots: [
+            Some(daw_core::drum_rack::DrumLayer {
+                sample: SampleRef::File {
+                    path: "samples/layer.wav".into(),
+                },
+                gain: 0.75,
+                tune_st: 1.0,
+                start_frame: 48,
+                min_velocity: 1,
+                max_velocity: 127,
+            }),
+            None,
+            None,
+            None,
+        ],
+    }));
+    rack.set_output_track(bank, 0, Some(1));
     rack.pads[2].choke = Some(1);
     rack.pads[2].muted = true;
     drums.instrument = Some(BuiltinInstrument {
@@ -1076,6 +1097,32 @@ fn version_nine_midi_effects_preserve_order_parameters_and_ids() {
     assert!(!keys.midi_effects[1].enabled);
     let saved = project_to_json(&v9.project, false).unwrap();
     assert_eq!(load_project_bytes(&saved).unwrap().project, v9.project);
+}
+
+#[test]
+fn drum_pad_outputs_keep_track_identity_after_project_id_offset() {
+    use daw_core::drum_rack::DrumBank;
+    let mut project = full_project();
+    project.offset_object_ids(10_000).unwrap();
+    let drums = project
+        .tracks
+        .iter()
+        .find(|track| track.id == 10_002)
+        .unwrap();
+    let rack = drums
+        .instrument
+        .as_ref()
+        .unwrap()
+        .drum_rack
+        .as_ref()
+        .unwrap();
+    assert_eq!(rack.output_track(DrumBank::D, 0), Some(10_001));
+    let bytes = project_to_json(&project, false).unwrap();
+    assert_eq!(load_project_bytes(&bytes).unwrap().project, project);
+    let old = std::fs::read(fixtures().join("v15-current.slate.json")).unwrap();
+    let migrated = load_project_bytes(&old).unwrap();
+    let saved = project_to_json(&migrated.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("pad_outputs"));
 }
 
 /// Writes the current fixture and key list. Run after an intentional,

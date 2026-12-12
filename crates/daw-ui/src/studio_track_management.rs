@@ -289,6 +289,18 @@ impl Studio {
         self.folded_arrangement_groups.remove(&id);
         for child in &mut self.project.tracks {
             if child.group_id == Some(id) { child.group_id = removed.group_id; }
+            let mut remove_output = |instrument: &mut BuiltinInstrument| -> Result<(), std::convert::Infallible> {
+                if let Some(rack) = &mut instrument.drum_rack {
+                    rack.pad_outputs.retain(|_, destination| *destination != id);
+                }
+                Ok(())
+            };
+            if let Some(instrument) = &mut child.instrument {
+                remove_output(instrument).unwrap();
+            }
+            for rack in &mut child.racks {
+                rack.try_visit_native_instruments_mut(&mut remove_output).unwrap();
+            }
             child.sends.retain(|send| send.return_id != id);
             child.automation.retain(|lane| lane.target != AutomationTarget::Send { return_id: id });
         }

@@ -310,6 +310,9 @@ pub struct DrumRackState {
     /// Banks B, C and D. Empty racks retain the old serialized shape.
     #[serde(default, skip_serializing_if = "no_extra_banks")]
     pub extra_banks: ExtraBanks,
+    /// Physical slots 0–63 mapped to stable mixer track IDs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pad_outputs: std::collections::BTreeMap<u8, u64>,
 }
 
 impl Default for DrumRackState {
@@ -320,11 +323,30 @@ impl Default for DrumRackState {
                 .map(|index| DrumPad::empty(DRUM_FIRST_NOTE + index as u8))
                 .collect(),
             extra_banks: ExtraBanks::default(),
+            pad_outputs: Default::default(),
         }
     }
 }
 
 impl DrumRackState {
+    pub fn output_track(&self, bank: DrumBank, slot: usize) -> Option<u64> {
+        let index = bank.note(slot)? - DRUM_FIRST_NOTE;
+        self.pad_outputs.get(&index).copied()
+    }
+
+    pub fn set_output_track(&mut self, bank: DrumBank, slot: usize, track: Option<u64>) {
+        let Some(note) = bank.note(slot) else { return };
+        let index = note - DRUM_FIRST_NOTE;
+        match track {
+            Some(id) => {
+                self.pad_outputs.insert(index, id);
+            }
+            None => {
+                self.pad_outputs.remove(&index);
+            }
+        }
+    }
+
     pub fn all_pads(&self) -> impl Iterator<Item = &DrumPad> {
         self.pads.iter().chain(
             self.extra_banks

@@ -1961,3 +1961,36 @@ fn legacy_sixteen_pad_song_renders() {
         assert!(block.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 }
+
+#[test]
+fn drum_pad_output_survives_editor_assignment_save_and_reopen() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.project = daw_core::migrate::load_project_bytes(include_bytes!("test_data/legacy-sixteen.rusty"))
+        .unwrap().project;
+    let track = studio.project.tracks[0].id;
+    studio.next_id = 100;
+    studio.set_drum_pad_output(track, DrumBank::A, 1, PadOutputChoice::NewTrack);
+    let id = 100;
+    let render = |studio: &mut Studio| {
+        let mut samples = Vec::new();
+        let schedule = studio.compiled_arrangement_schedule();
+        let graph = studio.compiled_plugin_export_graph().unwrap();
+        stream_export(graph, &schedule, 0, 100_000, false, |pcm| {
+            samples.extend_from_slice(pcm);
+            Ok(())
+        }).unwrap();
+        samples
+    };
+    studio.project.track_mut(id).unwrap().volume = 0.25;
+    let before = render(&mut studio);
+    let saved = daw_core::migrate::project_to_json(&studio.project, false).unwrap();
+    studio.project = daw_core::migrate::load_project_bytes(&saved).unwrap().project;
+    let rack = studio.project.tracks[0].instrument.as_ref().unwrap().drum_rack.as_ref().unwrap();
+    assert_eq!(rack.output_track(DrumBank::A, 1), Some(id));
+    assert_eq!(render(&mut studio), before);
+    studio.project.track_mut(id).unwrap().volume = 0.0;
+    assert_ne!(render(&mut studio), before, "the assigned strip controls the pad");
+    studio.remove_track_confirmed(id);
+    let rack = studio.project.tracks[0].instrument.as_ref().unwrap().drum_rack.as_ref().unwrap();
+    assert_eq!(rack.output_track(DrumBank::A, 1), None);
+}

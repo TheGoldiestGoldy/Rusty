@@ -297,6 +297,20 @@ impl Studio {
                 .iter()
                 .any(|track| track.id == send.return_id && track.kind == TrackKind::Return)
         });
+        let mut retain_pad_outputs = |instrument: &mut BuiltinInstrument| -> Result<(), std::convert::Infallible> {
+            if let Some(rack) = &mut instrument.drum_rack {
+                rack.pad_outputs.retain(|_, destination| self.project.tracks.iter().any(|track| {
+                    track.id == *destination && matches!(track.kind, TrackKind::Group | TrackKind::Return)
+                }));
+            }
+            Ok(())
+        };
+        if let Some(instrument) = &mut copy.instrument {
+            retain_pad_outputs(instrument).unwrap();
+        }
+        for rack in &mut copy.racks {
+            rack.try_visit_native_instruments_mut(&mut retain_pad_outputs).unwrap();
+        }
         // Session slots need scenes that still exist.
         let scenes = self
             .project
