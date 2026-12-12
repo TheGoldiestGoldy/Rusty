@@ -178,6 +178,16 @@ impl StepDivision {
     }
 }
 
+/// Compound meters count dotted beats, so 6/8 is two groups of three eighths.
+fn step_group_ticks(meter: TimeSignature) -> i64 {
+    let beat = 4 * PPQ / i64::from(meter.denominator);
+    if meter.denominator >= 8 && meter.numerator >= 6 && meter.numerator.is_multiple_of(3) {
+        3 * beat
+    } else {
+        beat
+    }
+}
+
 /// Whether `note` is a `pitch` note starting inside `[start, start + len)`
 /// and inside the clip.
 fn note_in_step(note: &MidiNote, pitch: u8, start: i64, len: i64, clip_ticks: i64) -> bool {
@@ -348,6 +358,28 @@ impl Studio {
         }
     }
 
+    fn step_meter_timeline(
+        &self, track_id: u64, clip: &Clip,
+    ) -> (daw_core::meter::MeterTimeline, i64, f64) {
+        use daw_core::meter::MeterTimeline;
+        let scene = self.project.tracks.iter().find(|track| track.id == track_id)
+            .and_then(|track| track.session_slots.iter().find(|(_, slot)| slot.id == clip.id))
+            .map(|(&scene, _)| scene);
+        let origin = if scene.is_some() { 0 } else { clip.start.ticks() };
+        let tempo = self.project.tempo_map.bpm_at(MusicalTime::from_ticks(origin)).unwrap_or(120.0);
+        let initial_meter = self.project.time_signature;
+        let changes = &self.project.meter_changes;
+        if let Some(scene) = scene {
+            let setting = self.project.session.as_ref().and_then(|session| session.scene_setting(scene));
+            let meter = setting.and_then(|setting| setting.time_signature)
+                .unwrap_or_else(|| daw_core::meter::meter_at(changes, initial_meter, 0));
+            let tempo = setting.and_then(|setting| setting.tempo).map_or(tempo, |tempo| tempo.bpm());
+            (MeterTimeline::new(meter, &[]), origin, tempo)
+        } else {
+            (MeterTimeline::new(initial_meter, changes), origin, tempo)
+        }
+    }
+
     /// The step grid for a MIDI clip on a DRUM RACK track.
     fn step_editor(&mut self, ui: &mut egui::Ui, track_id: u64, clip: &Clip) {
         let ClipKind::Midi(midi) = &clip.kind else { return };
@@ -370,7 +402,8 @@ impl Studio {
             return;
         }
         self.step_ui.selected_row = self.step_ui.selected_row.min(rows - 1);
-        let bar_ticks = self.bar_ticks().max(1);
+        let (meters, origin, bpm) = self.step_meter_timeline(track_id, clip);
+        let (first_bar, first_bar_start, meter) = meters.bar_at_tick(origin);
         let mut duration = self.step_ui.duration;
         let mut mute_pad: Option<usize> = None;
 
@@ -380,6 +413,9 @@ impl Studio {
             let count = notes.iter().filter(|n| visible_note_span(n, clip_ticks).is_some()).count();
             ui.label(egui::RichText::new(format!("{count:02} NOTES")).font(eg_mono(9.5)).color(EG_ASH))
                 .help("NOTES", "number of notes in this clip.");
+            ui.label(egui::RichText::new(format!("{bpm:.1} bpm · {}/{}", meter.numerator, meter.denominator))
+                .font(eg_mono(9.5)).color(EG_ASH))
+                .help("CLIP TEMPO AND METER", "tempo and meter at the start of this clip.");
             ui.add_space(EG_GRID);
             ui.add_enabled_ui(!editing, |ui| {
                 egui::ComboBox::from_label("STEP")
@@ -414,13 +450,14 @@ impl Studio {
         }
         let step_ticks = self.step_ui.duration.ticks();
         let steps = ((clip_ticks - 1) / step_ticks + 1) as usize;
-        let steps_per_beat = (PPQ / step_ticks).max(1) as usize;
 
         // ---- sizes
         let grid_h = (ui.available_height() - STEP_VEL_H - STEP_VEL_GAP - 14.0).max(rows as f32 * 12.0);
         let row_h = (grid_h / rows as f32).clamp(12.0, 24.0);
         let view_w = (ui.available_width() - STEP_HEADER_W).max(120.0);
-        let page_steps = (self.step_ui.page_bars as i64 * bar_ticks / step_ticks).max(1) as f32;
+        let page_end = meters.start_tick(first_bar + u64::from(self.step_ui.page_bars))
+            .unwrap_or(i64::MAX);
+        let page_steps = ((page_end - first_bar_start) / step_ticks).max(1) as f32;
         let cell_w = (view_w / page_steps).floor().max(8.0);
         let canvas_h = rows as f32 * row_h + STEP_VEL_GAP + STEP_VEL_H;
         let playhead = self.step_playhead_tick(clip).map(|tick| (tick / step_ticks) as usize);
@@ -487,21 +524,28 @@ impl Studio {
                 let visible = ui.clip_rect();
                 let first = ((visible.left() - rect.left()) / cell_w).floor().max(0.0) as usize;
                 let last = (((visible.right() - rect.left()) / cell_w).ceil() as usize).min(steps);
-                // Beat groups: every other beat is a shade lighter, bar lines brighter.
+                // Shade the beat groups and draw bar lines at the meter map's
+                // tick positions, including a bar line inside a step cell.
                 for step in first..last {
                     let x = rect.left() + step as f32 * cell_w;
-                    let beat = step / steps_per_beat;
-                    if beat % 2 == 1 {
+                    let tick = origin.saturating_add(step as i64 * step_ticks);
+                    let (_, bar_start, meter) = meters.bar_at_tick(tick);
+                    if (tick - bar_start) / step_group_ticks(meter) % 2 == 1 {
                         painter.rect_filled(Rect::from_min_size(Pos2::new(x, rect.top()),
                             Vec2::new(cell_w, rows as f32 * row_h)), 0.0, EG_CARBON);
                     }
-                    let tick = step as i64 * step_ticks;
-                    if tick % bar_ticks == 0 {
-                        painter.line_segment([Pos2::new(x + 0.5, rect.top()), Pos2::new(x + 0.5, rect.bottom())],
-                            Stroke::new(1.0_f32, EG_LINE2));
-                        painter.text(Pos2::new(x + 3.0, geometry.vel_top - STEP_VEL_GAP * 0.5),
-                            egui::Align2::LEFT_CENTER, format!("{:02}", tick / bar_ticks + 1), eg_mono(7.5), EG_SMOKE);
-                    }
+                }
+                let from = origin.saturating_add(first as i64 * step_ticks);
+                let to = origin.saturating_add(last as i64 * step_ticks);
+                let (bar, start, _) = meters.bar_at_tick(from);
+                let mut bar = bar + u64::from(start < from);
+                while let Some(tick) = meters.start_tick(bar).filter(|&tick| tick < to) {
+                    let x = rect.left() + (tick - origin) as f32 / step_ticks as f32 * cell_w;
+                    painter.line_segment([Pos2::new(x + 0.5, rect.top()), Pos2::new(x + 0.5, rect.bottom())],
+                        Stroke::new(1.0_f32, EG_LINE2));
+                    painter.text(Pos2::new(x + 3.0, geometry.vel_top - STEP_VEL_GAP * 0.5),
+                        egui::Align2::LEFT_CENTER, format!("{:02}", bar + 1), eg_mono(7.5), EG_SMOKE);
+                    bar += 1;
                 }
                 if let Some(step) = playhead.filter(|step| (first..last).contains(step)) {
                     let x = rect.left() + step as f32 * cell_w;
@@ -953,6 +997,30 @@ mod step_sequencer_tests {
         click(&ctx, &mut studio, Pos2::new(header_right - STEP_HEADER_W + 30.0, g.cell_center(6, 0).y), none);
         assert_eq!(studio.step_ui.selected_row, 6);
         assert!(studio.step_ui.audition.is_none(), "audition ends when the pointer lifts");
+    }
+
+    #[test]
+    fn step_meter_groups_compound_beats_and_follows_clip_meter_changes() {
+        let (mut studio, ctx, track, clip_id) = drum_studio();
+        let six_eight = TimeSignature::new(6, 8).unwrap();
+        let seven_eight = TimeSignature::new(7, 8).unwrap();
+        let four_four = TimeSignature::new(4, 4).unwrap();
+        let step = StepDivision::Sixteenth.ticks();
+        assert_eq!(step_group_ticks(six_eight) / step, 6);
+        assert_eq!(step_group_ticks(seven_eight) / step, 2);
+        assert_eq!(step_group_ticks(four_four) / step, 4);
+        studio.project.time_signature = six_eight;
+        studio.project.meter_changes = vec![(1, seven_eight)];
+        let clip = studio.project.track_mut(track).unwrap().clips.iter_mut()
+            .find(|clip| clip.id == clip_id).unwrap();
+        clip.start = MusicalTime::ZERO;
+        clip.duration = MusicalTime::from_ticks(bar_ticks_for(six_eight) + bar_ticks_for(seven_eight));
+        let clip = clip.clone();
+        let (timeline, origin, _) = studio.step_meter_timeline(track, &clip);
+        assert_eq!(timeline.bar_at_tick(origin).2, six_eight);
+        assert_eq!(timeline.bar_at_tick(origin + 12 * step).2, seven_eight);
+        frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+        assert_eq!(studio.step_ui.geometry.steps, 26);
     }
 
     #[test]
