@@ -1753,6 +1753,25 @@ impl Track {
         }
     }
 
+    pub fn validate_warp_maps(&self) -> Result<(), &'static str> {
+        for clip in self
+            .all_clips()
+            .chain(self.take_lanes.iter().map(|lane| &lane.take))
+        {
+            if let ClipKind::Audio(audio) = &clip.kind
+                && let Some(map) = audio.warp.as_ref().and_then(|warp| warp.map.as_ref())
+            {
+                let last = map.anchors.last().ok_or("warp map has no endpoints")?;
+                map.validate(
+                    audio.source_offset_frames,
+                    last.source_frame,
+                    clip.duration.ticks(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn all_clips(&self) -> impl Iterator<Item = &Clip> {
         self.clips.iter().chain(self.session_slots.values())
     }
@@ -2323,14 +2342,97 @@ impl WarpMap {
 
     /// Convert an absolute source frame at `rate` to clip-local ticks.
     pub fn source_to_tick(&self, source_frame: u64, rate: u32) -> Option<i64> {
-        let frame = scale_frame(source_frame, rate, self.sample_rate)?;
-        i64::try_from(interpolate(&self.anchors, i128::from(frame), true)?).ok()
+        if rate == 0 || self.sample_rate == 0 {
+            return None;
+        }
+        let rate = i128::from(rate);
+        let x = i128::from(source_frame) * i128::from(self.sample_rate);
+        let upper = self
+            .anchors
+            .partition_point(|a| i128::from(a.source_frame) * rate < x);
+        let (a, b) = self.segment(upper)?;
+        let x0 = i128::from(a.source_frame) * rate;
+        let x1 = i128::from(b.source_frame) * rate;
+        if !(x0..=x1).contains(&x) {
+            return None;
+        }
+        let delta = (x - x0).checked_mul(i128::from(b.tick) - i128::from(a.tick))?;
+        i64::try_from(i128::from(a.tick) + round_ratio(delta, x1 - x0)?).ok()
+    }
+
+    fn segment(&self, upper: usize) -> Option<(&WarpAnchor, &WarpAnchor)> {
+        let end = upper.max(1);
+        Some((self.anchors.get(end - 1)?, self.anchors.get(end)?))
     }
 
     /// Convert clip-local ticks to absolute source frames at `rate`.
     pub fn tick_to_source(&self, tick: i64, rate: u32) -> Option<u64> {
-        let frame = u64::try_from(interpolate(&self.anchors, i128::from(tick), false)?).ok()?;
-        scale_frame(frame, self.sample_rate, rate)
+        if rate == 0 || self.sample_rate == 0 {
+            return None;
+        }
+        let upper = self.anchors.partition_point(|a| a.tick < tick);
+        let (a, b) = self.segment(upper)?;
+        if !(a.tick..=b.tick).contains(&tick) {
+            return None;
+        }
+        let span = i128::from(b.tick) - i128::from(a.tick);
+        let delta = (i128::from(tick) - i128::from(a.tick))
+            .checked_mul(i128::from(b.source_frame) - i128::from(a.source_frame))?;
+        let source = i128::from(a.source_frame)
+            .checked_mul(span)?
+            .checked_add(delta)?;
+        let scaled = source.checked_mul(i128::from(rate))?;
+        u64::try_from(round_ratio(scaled, span * i128::from(self.sample_rate))?).ok()
+    }
+
+    /// Rebase a trimmed interval to tick zero, continuing the nearest edge slope
+    /// when a trim reveals more source audio. The caller checks the media length.
+    pub fn trimmed(&self, begin: i64, end: i64) -> Option<Self> {
+        let duration = end.checked_sub(begin)?;
+        let first = self.anchors.first()?;
+        let last = self.anchors.last()?;
+        self.validate(first.source_frame, last.source_frame, last.tick)
+            .ok()?;
+        let frame = |tick| {
+            if (0..=last.tick).contains(&tick) {
+                return self.tick_to_source(tick, self.sample_rate);
+            }
+            let (a, b) = if tick < 0 {
+                self.segment(1)?
+            } else {
+                self.segment(self.anchors.len() - 1)?
+            };
+            let n = (i128::from(tick) - i128::from(a.tick))
+                .checked_mul(i128::from(b.source_frame) - i128::from(a.source_frame))?;
+            let shift = n.signum()
+                * round_ratio(n.checked_abs()?, i128::from(b.tick) - i128::from(a.tick))?;
+            u64::try_from(i128::from(a.source_frame) + shift).ok()
+        };
+        let source_start = frame(begin)?;
+        let source_end = frame(end)?;
+        let mut anchors = vec![WarpAnchor {
+            source_frame: source_start,
+            tick: 0,
+        }];
+        anchors.extend(
+            self.anchors
+                .iter()
+                .filter(|a| a.tick > begin && a.tick < end)
+                .map(|a| WarpAnchor {
+                    source_frame: a.source_frame,
+                    tick: a.tick - begin,
+                }),
+        );
+        anchors.push(WarpAnchor {
+            source_frame: source_end,
+            tick: duration,
+        });
+        let result = Self {
+            sample_rate: self.sample_rate,
+            anchors,
+        };
+        result.validate(source_start, source_end, duration).ok()?;
+        Some(result)
     }
 
     /// Fractional counterpart used when compiling a tempo-ramp render schedule.
@@ -2350,54 +2452,11 @@ impl WarpMap {
     }
 }
 
-fn scale_frame(frame: u64, from: u32, to: u32) -> Option<u64> {
-    if from == 0 || to == 0 {
+fn round_ratio(n: i128, d: i128) -> Option<i128> {
+    if n < 0 || d <= 0 {
         return None;
     }
-    let n = u128::from(frame).checked_mul(u128::from(to))?;
-    u64::try_from((n + u128::from(from) / 2) / u128::from(from)).ok()
-}
-
-fn interpolate(anchors: &[WarpAnchor], value: i128, source_axis: bool) -> Option<i128> {
-    let pair = anchors.windows(2).find(|w| {
-        let lo = if source_axis {
-            i128::from(w[0].source_frame)
-        } else {
-            i128::from(w[0].tick)
-        };
-        let hi = if source_axis {
-            i128::from(w[1].source_frame)
-        } else {
-            i128::from(w[1].tick)
-        };
-        value >= lo && value <= hi
-    })?;
-    let (a, b) = (&pair[0], &pair[1]);
-    let (x0, x1, y0, y1) = if source_axis {
-        (
-            i128::from(a.source_frame),
-            i128::from(b.source_frame),
-            i128::from(a.tick),
-            i128::from(b.tick),
-        )
-    } else {
-        (
-            i128::from(a.tick),
-            i128::from(b.tick),
-            i128::from(a.source_frame),
-            i128::from(b.source_frame),
-        )
-    };
-    if value == x0 {
-        return Some(y0);
-    }
-    if value == x1 {
-        return Some(y1);
-    }
-    let n = (value - x0).checked_mul(y1 - y0)?;
-    let d = x1 - x0;
-    let rounded = n.checked_add(d / 2)? / d;
-    y0.checked_add(rounded)
+    Some(n.checked_add(d / 2)? / d)
 }
 
 /// Engine revision that saved warp settings were written against.
@@ -2632,6 +2691,10 @@ mod tests {
         assert_eq!(map.tick_to_source(2_880, 48_000), Some(64_000));
         assert_eq!(map.source_to_tick(58_800, 44_100), Some(2_880));
         assert_eq!(map.tick_to_source(2_880, 44_100), Some(58_800));
+        assert_eq!(map.tick_to_source(2, 44_100), Some(41));
+        let right = map.trimmed(2_880, 7_680).unwrap();
+        right.validate(64_000, 256_000, 4_800).unwrap();
+        assert_eq!(right.tick_to_source(960, 48_000), Some(128_000));
         assert_eq!(map.tick_to_source(1_920, 48_000), Some(42_667));
     }
 

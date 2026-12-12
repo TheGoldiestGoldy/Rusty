@@ -2015,11 +2015,11 @@ mod export_tests {
 
         let schedule = studio.compiled_arrangement_schedule();
         let compiled = studio.compiled_plugin_export_graph().unwrap();
-        let mut exported = Vec::new();
-        stream_export(compiled, &schedule, 0, frames, false, |samples| {
-            exported.extend_from_slice(samples);
-            Ok(())
-        }).unwrap();
+        let rendered = dir.join("mapped-mix.wav");
+        render_mix_to_wav_compensated(compiled.graph, &schedule, frames, compiled.latency_frames,
+            &rendered, 48_000, compiled.runtimes).unwrap();
+        let exported = hound::WavReader::open(rendered).unwrap().into_samples::<f32>()
+            .collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(
             studio
                 .project
@@ -2060,7 +2060,11 @@ mod export_tests {
             old_location_peak < moved_peak * 0.5,
             "the transient remained near its old 48000-frame target: old peak {old_location_peak}, moved peak {moved_peak}"
         );
-        println!("WARP_MARKER expected=72000 measured={moved_knot_peak} old_window_peak={old_location_peak} moved_window_peak={moved_peak}");
+        let fixed_peak = (93_000_usize..99_000)
+            .max_by(|a,b| exported[a * 2].abs().total_cmp(&exported[b * 2].abs())).unwrap();
+        assert!(exported[fixed_peak * 2].abs() > 0.01 && fixed_peak.abs_diff(96_000) <= 1_000,
+            "unchanged source frame 128000 targeted 96000, measured {fixed_peak}");
+        println!("WARP_MARKER fixed_expected=96000 fixed_measured={fixed_peak} expected=72000 measured={moved_knot_peak} old_window_peak={old_location_peak} moved_window_peak={moved_peak}");
 
         let mut graph = studio.compiled_graph_with_live(false).unwrap();
         graph.set_sequencer(ArrangementSequencer::new(&schedule));
@@ -2164,6 +2168,23 @@ mod export_tests {
         let last_speed = (last[1].source_frame - last[0].source_frame) as f64
             / (last[1].output_frame - last[0].output_frame) as f64;
         assert!((first_speed - last_speed).abs() > 0.01);
+
+        let mut shifted = clip.clone();
+        let ClipKind::Audio(audio) = &mut shifted.kind else { unreachable!() };
+        audio.placement_offset_ns = 1_000_000;
+        audio.source_offset_frames = 48_000;
+        let settings = audio.warp.as_mut().unwrap();
+        for anchor in &mut settings.map.as_mut().unwrap().anchors { anchor.source_frame += 48_000; }
+        let mut switched = Studio::with_sample_rate(44_100);
+        switched.project = project.clone();
+        let ClipKind::Audio(audio) = &shifted.kind else { unreachable!() };
+        let shifted_placement = switched.arrangement_audio_placement(&shifted, audio).unwrap();
+        assert_eq!(shifted_placement.source_offset_frames, 44_100);
+        assert_eq!(shifted_placement.start_frame, 44);
+        let shifted_map = compile_warp_map(audio.warp.as_ref().unwrap(), &shifted, shifted_placement,
+            500_000, &project, 44_100).unwrap().unwrap();
+        assert_eq!(shifted_map.points()[0].source_frame, 44_100);
+        assert_eq!(shifted_map.end_frame(), shifted_placement.end_frame - shifted_placement.start_frame);
 
         let mut follow = warp.clone();
         follow.map = None;

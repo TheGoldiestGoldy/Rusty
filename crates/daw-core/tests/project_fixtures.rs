@@ -931,6 +931,13 @@ fn warp_map_survives_project_save_and_reopen_while_legacy_clips_stay_map_free() 
         audio.warp.as_ref().unwrap().map.as_ref().unwrap().anchors[1].tick,
         3_840
     );
+    let mut invalid = reopened.clone();
+    let ClipKind::Audio(ref mut audio) = invalid.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    audio.warp.as_mut().unwrap().map.as_mut().unwrap().anchors[1].tick = 0;
+    assert!(project_to_json(&invalid, true).is_err());
+    assert!(load_project_bytes(&serde_json::to_vec(&invalid).unwrap()).is_err());
 }
 
 #[test]

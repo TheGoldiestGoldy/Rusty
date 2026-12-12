@@ -675,12 +675,10 @@ fn compile_warp_map(
     if output_rate == 0 || map.sample_rate == 0 {
         return Err("warp map rates must be positive".to_owned());
     }
-    let offset_at_map_rate = u64::try_from(
-        (u128::from(placement.source_offset_frames) * u128::from(map.sample_rate)
-            + u128::from(output_rate / 2))
-            / u128::from(output_rate.max(1)),
-    )
-    .map_err(|_| "warp map source offset overflows".to_owned())?;
+    let offset_at_map_rate = match &clip.kind {
+        ClipKind::Audio(audio) => audio.source_offset_frames,
+        ClipKind::Midi(_) => return Err("warp maps require audio clips".into()),
+    };
     let end = map
         .anchors
         .last()
@@ -703,6 +701,7 @@ fn compile_warp_map(
     tick_at_output.insert(0, 0.0);
     tick_at_output.insert(length, clip.duration.ticks() as f64);
     let clip_start_tick = clip.start.ticks();
+    let musical_start_frame = timeline.frame_at_tick(clip_start_tick);
     let clip_end_tick = clip_start_tick
         .checked_add(clip.duration.ticks())
         .ok_or_else(|| "warp clip end tick overflows".to_owned())?;
@@ -714,7 +713,7 @@ fn compile_warp_map(
             .ok_or_else(|| "warp map timeline tick overflows".to_owned())?;
         let frame = timeline.frame_at_tick(tick);
         let output_frame = frame
-            .checked_sub(placement.start_frame)
+            .checked_sub(musical_start_frame)
             .ok_or_else(|| "warp map begins before clip placement".to_owned())?;
         tick_at_output.insert(output_frame, anchor.tick as f64);
     }
@@ -724,7 +723,7 @@ fn compile_warp_map(
         if tick > clip_start_tick && tick < clip_end_tick {
             let frame = timeline.frame_at_tick(tick);
             if let Some(relative) = frame
-                .checked_sub(placement.start_frame)
+                .checked_sub(musical_start_frame)
                 .filter(|frame| *frame < length)
             {
                 tick_at_output.entry(relative).or_insert_with(|| {
@@ -743,7 +742,7 @@ fn compile_warp_map(
                 let mut frame = ramp_start_frame.saturating_add(daw_engine::WARP_QUANTUM as u64);
                 while frame < ramp_end_frame {
                     if let Some(relative) = frame
-                        .checked_sub(placement.start_frame)
+                        .checked_sub(musical_start_frame)
                         .filter(|r| *r < length)
                     {
                         let local_tick =

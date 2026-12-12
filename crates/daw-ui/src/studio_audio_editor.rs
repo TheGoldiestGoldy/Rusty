@@ -141,6 +141,8 @@ impl Studio {
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Texture, "texture");
                 });
             let mut changed = warp.mode != old_mode;
+            let stretch_mode = matches!(warp.mode, daw_core::WarpMode::Tonal | daw_core::WarpMode::Texture);
+            ui.add_enabled_ui(stretch_mode, |ui| { ui.horizontal_wrapped(|ui| {
             let mut follow = warp.follow_tempo;
             if ui.checkbox(&mut follow, "follow tempo").changed() {
                 warp.follow_tempo = follow;
@@ -167,7 +169,8 @@ impl Studio {
                 warp.pitch_semitones = warp_pitch;
                 changed = true;
             }
-            if changed
+            }); });
+            if changed && self.arrangement_tracks_editable([track_id])
                 && let Some(target) = self.project.track_mut(track_id)
                     .and_then(|t| t.all_clips_mut().find(|c| c.id == clip.id))
                 && let ClipKind::Audio(ref mut settings) = target.kind {
@@ -215,7 +218,8 @@ impl Studio {
                     Pos2::new(rect.left(), rect.center().y),
                     Pos2::new(rect.right(), rect.center().y)
                 ], Stroke::new(0.6_f32, STUDIO_BORDER));
-                let clip_frames = self.tick_to_frame(clip.duration.ticks()).max(1);
+                let clip_frames = self.tick_to_frame(clip.start.ticks().saturating_add(clip.duration.ticks()))
+                    .saturating_sub(self.tick_to_frame(clip.start.ticks())).max(1);
                 let rate = audio.playback_rate();
                 let available = prepared.frames().saturating_sub(audio.source_offset_frames);
                 let resolved_map = if audio.stretch_settings().is_some()

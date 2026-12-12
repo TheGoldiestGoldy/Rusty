@@ -34,20 +34,21 @@ fn sixteen_mapped_warps_meet_a_paced_48khz_callback() {
             }
         })
         .collect();
-    let schedule = Arc::new(
-        WarpPlaybackMap::new(vec![
+    // A dense tempo-ramp schedule exercises the same lookup used by playback.
+    let points = (0..=output_frames)
+        .step_by(64)
+        .map(|output_frame| {
+            let phase = output_frame as f64 / output_frames as f64;
             WarpMapPoint {
-                output_frame: 0,
-                source_frame: 0,
-            },
-            WarpMapPoint {
-                output_frame: output_frames,
-                source_frame: source_frames,
-            },
-        ])
-        .unwrap(),
-    );
-    let mut clips = Vec::with_capacity(16);
+                output_frame,
+                source_frame: ((phase + phase * phase / 3.0) * output_frames as f64).round() as u64,
+            }
+        })
+        .collect();
+    let schedule = Arc::new(WarpPlaybackMap::new(points).unwrap());
+    let mut builder = GraphBuilder::new(RATE);
+    const MASTER: u32 = 17;
+    builder.add_node(NodeSpec::master(MASTER));
     let mut underruns = Vec::with_capacity(16);
     for seed in 0..16 {
         let voice = WarpedLaneClip::new_mapped(
@@ -76,13 +77,11 @@ fn sixteen_mapped_warps_meet_a_paced_48khz_callback() {
         )
         .unwrap();
         underruns.push(voice.underrun_counter());
-        clips.push(LaneClipSource::Warped(Box::new(voice)));
+        let track = seed + 1;
+        let source = Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]);
+        builder.add_node(NodeSpec::audio(track, source));
+        builder.route(track, MASTER, 1.0);
     }
-    let mut builder = GraphBuilder::new(RATE);
-    builder
-        .add_node(NodeSpec::audio(1, Source::prepared_clip_lane(clips)))
-        .add_node(NodeSpec::master(2));
-    builder.route(1, 2, 1.0);
     let (mut controller, mut engine) = create_engine(builder.build().unwrap());
     controller
         .immediate(daw_engine::EngineCommand::Play)

@@ -198,6 +198,9 @@ impl ProjectSnapshot {
     /// Serialize with the current schema version. Safe to call on a
     /// background thread: the snapshot never changes.
     pub fn to_json(&self, pretty: bool) -> Result<Vec<u8>, String> {
+        self.tracks
+            .iter()
+            .try_for_each(|track| track.validate_warp_maps())?;
         crate::device_rack::validate_project_racks(
             self.tracks.iter().map(Arc::as_ref),
             &self.meta.master,

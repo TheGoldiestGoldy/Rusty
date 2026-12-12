@@ -431,7 +431,13 @@ fn split_clip_in_project(
             let rate = audio.playback_rate();
             let scaled = |frames: u64| if rate == 1.0 { frames }
                 else { (frames as f64 * rate).round() as u64 };
-            if audio.reversed {
+            if let Some(map) = audio.warp.as_ref().and_then(|warp| warp.map.as_ref()) {
+                let Some(first) = map.trimmed(0, plan.left_ticks) else { return false };
+                let Some(second) = map.trimmed(plan.left_ticks, end - begin) else { return false };
+                audio.source_offset_frames = second.anchors[0].source_frame;
+                audio.warp.as_mut().unwrap().map = Some(second);
+                left.warp.as_mut().unwrap().map = Some(first);
+            } else if audio.reversed {
                 // Reversed playback starts at the source end, so the first
                 // (left) part owns the end of the region.
                 left.source_offset_frames = left.source_offset_frames
@@ -510,6 +516,23 @@ impl Studio {
             let Some(clip) = track.all_clips_mut().find(|c| c.id == clip_id) else { continue };
             let start = clip.start.ticks();
             let duration = clip.duration.ticks().max(1);
+            if let ClipKind::Audio(audio) = &mut clip.kind
+                && let Some(map) = audio.warp.as_ref().and_then(|warp| warp.map.as_ref()) {
+                let (begin,end) = match edge {
+                    ClipTrimEdge::Left => (clamped_left_trim(tick_delta, start, duration), duration),
+                    ClipTrimEdge::Right => (0, duration.saturating_add(tick_delta).max(1)),
+                };
+                let Some(trimmed) = map.trimmed(begin,end) else { return };
+                let new_duration = end - begin;
+                if let Some(media) = self.media.get(&audio.source)
+                    && trimmed.tick_to_source(new_duration,sample_rate).is_none_or(|frame| frame > media.frames()) {
+                    return;
+                }
+                audio.source_offset_frames = trimmed.anchors[0].source_frame;
+                audio.warp.as_mut().unwrap().map = Some(trimmed);
+                clip.start = MusicalTime::from_ticks(start + begin);
+                clip.duration = MusicalTime::from_ticks(new_duration);
+            } else {
             match edge {
                 ClipTrimEdge::Right => {
                     // Reversed or repitched audio trims in source frames.
@@ -622,6 +645,7 @@ impl Studio {
                     clip.start = MusicalTime::from_ticks(start + applied);
                     clip.duration = MusicalTime::from_ticks(duration - applied);
                 }
+            }
             }
             self.selected_clip = Some(clip_id);
             self.enable_overlap_crossfades(&[clip_id]);

@@ -284,6 +284,10 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     if let Ok(mut project) = serde_json::from_slice::<Project>(bytes)
         && project.schema_version == CURRENT_SCHEMA_VERSION
     {
+        project
+            .tracks
+            .iter()
+            .try_for_each(|track| track.validate_warp_maps())?;
         project.validate_racks().map_err(rack_error)?;
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
@@ -300,6 +304,10 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         // ignored, and the caller keeps the original file untouched.
         let mut project: Project = serde_json::from_value(value)
             .map_err(|error| format!("Project from a newer Rusty cannot be read: {error}"))?;
+        project
+            .tracks
+            .iter()
+            .try_for_each(|track| track.validate_warp_maps())?;
         project.validate_racks().map_err(rack_error)?;
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
@@ -313,6 +321,10 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     let value = migrate(value, file_version)?;
     let mut project: Project =
         serde_json::from_value(value).map_err(|error| format!("Invalid project: {error}"))?;
+    project
+        .tracks
+        .iter()
+        .try_for_each(|track| track.validate_warp_maps())?;
     project.validate_racks().map_err(rack_error)?;
     repair_project_device_uids(&mut project);
     Ok(LoadedProject {
@@ -346,6 +358,10 @@ fn rack_error(reason: &str) -> String {
 }
 
 pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, String> {
+    project
+        .tracks
+        .iter()
+        .try_for_each(|track| track.validate_warp_maps())?;
     project.validate_racks().map_err(str::to_owned)?;
     let value = serde_json::to_value(project).map_err(|error| error.to_string())?;
     versioned_json(value, pretty)

@@ -165,12 +165,11 @@ impl WarpPlaybackMap {
 
     fn source_at(&self, output_frame: i128) -> f64 {
         let value = output_frame as f64;
-        let pair = self
+        let end = self
             .points
-            .windows(2)
-            .find(|pair| value <= pair[1].output_frame as f64)
-            .unwrap_or_else(|| &self.points[self.points.len() - 2..]);
-        let (a, b) = (&pair[0], &pair[1]);
+            .partition_point(|p| i128::from(p.output_frame) < output_frame)
+            .clamp(1, self.points.len() - 1);
+        let (a, b) = (&self.points[end - 1], &self.points[end]);
         let span = (b.output_frame - a.output_frame) as f64;
         a.source_frame as f64
             + (value - a.output_frame as f64) * (b.source_frame - a.source_frame) as f64 / span
