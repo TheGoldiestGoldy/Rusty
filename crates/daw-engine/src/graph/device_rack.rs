@@ -218,6 +218,7 @@ impl MacroDestination {
                             .automate_native_effect(uid, param, mapping.map(value), frames);
                     }
                     (MacroTarget::Plugin { uid, param }, MacroChange::Value(value, frames)) => {
+                        spec.effects.mark_session_plugin_automation(uid);
                         spec.effects
                             .plugin_param(uid, param, mapping.map(value), frames);
                     }
@@ -229,6 +230,7 @@ impl MacroDestination {
                         spec.effects.curve_native_parameter(uid, param, span);
                     }
                     (MacroTarget::Plugin { uid, param }, MacroChange::Curve(span)) => {
+                        spec.effects.mark_session_plugin_automation(uid);
                         spec.effects.curve_plugin_parameter(
                             uid,
                             param,
@@ -473,6 +475,21 @@ impl AudioGraph {
 }
 
 impl CompiledMacro {
+    pub(super) fn owns_plugin_parameter(&self, node: u32, insert: u64, param: u32) -> bool {
+        self.destinations
+            .iter()
+            .any(|destination| match destination {
+                MacroDestination::Insert {
+                    node: destination,
+                    mapping,
+                } => {
+                    *destination == node
+                        && mapping.target == MacroTarget::Plugin { uid: insert, param }
+                }
+                MacroDestination::Selector { .. } => false,
+            })
+    }
+
     fn update(
         &mut self,
         nodes: &mut [NodeSpec],

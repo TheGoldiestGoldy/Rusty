@@ -26,12 +26,12 @@ fn discard_plugin_export(compiled: PluginExportGraph) {
 fn plugin_export_span_with(
     project: &Project,
     mut reported: impl FnMut(u64, usize) -> Option<(u32, u32)>,
+    mut rack_span: impl FnMut(&Track) -> Result<(u64, u64), String>,
 ) -> Result<(u64, u64), String> {
     let mut chains = HashMap::<u64, (u64, u64)>::new();
     for track in &project.tracks {
         if track.frozen.is_some() { continue; }
-        let mut latency = 0_u64;
-        let mut tail = 0_u64;
+        let (mut latency, mut tail) = rack_span(track)?;
         for (index, insert) in track.live_inserts.iter().enumerate() {
             if !insert.enabled {
                 continue;
@@ -81,17 +81,62 @@ fn plugin_export_span(
     project: &Project,
     runtimes: &HashMap<u64, LivePluginRuntime>,
 ) -> Result<(u64, u64), String> {
-    plugin_export_span_with(project, |track, index| {
-        runtimes
-            .values()
-            .find(|runtime| runtime.track == track && runtime.slot == index)
-            .map(|runtime| {
-                (
-                    runtime.control.latency_samples(),
-                    runtime.control.tail_samples(),
-                )
-            })
-    })
+    plugin_export_span_with(
+        project,
+        |track, index| {
+            runtimes.values().find(|runtime| {
+                runtime.track == track && runtime.rack_uid.is_none() && runtime.slot == index
+            }).map(|runtime| (runtime.control.latency_samples(), runtime.control.tail_samples()))
+        },
+        |track| {
+            let mut span = (0, 0);
+            for rack in &track.racks {
+                let branch = rack_plugin_export_span(track, rack, runtimes)?;
+                span = add_plugin_spans(span, branch)?;
+            }
+            Ok(span)
+        },
+    )
+}
+
+fn add_plugin_spans(a: (u64, u64), b: (u64, u64)) -> Result<(u64, u64), String> {
+    Ok((
+        a.0.checked_add(b.0).ok_or("plug-in latency path overflow")?,
+        a.1.checked_add(b.1).ok_or("plug-in tail path overflow")?,
+    ))
+}
+
+fn rack_plugin_export_span(
+    track: &Track,
+    rack: &DeviceRack,
+    runtimes: &HashMap<u64, LivePluginRuntime>,
+) -> Result<(u64, u64), String> {
+    let mut longest = (0, 0);
+    for chain in &rack.chains {
+        let mut span = match &chain.instrument {
+            Some(RackInstrument::Rack(nested)) => rack_plugin_export_span(track, nested, runtimes)?,
+            _ => (0, 0),
+        };
+        for device in &chain.devices {
+            let path = match device {
+                RackDevice::Rack(nested) => rack_plugin_export_span(track, nested, runtimes)?,
+                RackDevice::Plugin(insert) if insert.enabled => {
+                    let runtime = runtimes.values().find(|runtime| {
+                        runtime.track == track.id && runtime.rack_uid == Some(insert.uid)
+                    }).ok_or_else(|| format!("offline export did not create rack plug-in {} on '{}'", insert.uid, track.name))?;
+                    let tail = runtime.control.tail_samples();
+                    if tail >= INFINITE_PLUGIN_TAIL {
+                        return Err(format!("rack plug-in {} on '{}' reports an infinite tail; bypass or print it before export", insert.uid, track.name));
+                    }
+                    (daw_engine::live_plugin::LIVE_DELAY as u64 + u64::from(runtime.control.latency_samples()), u64::from(tail))
+                }
+                _ => continue,
+            };
+            span = add_plugin_spans(span, path)?;
+        }
+        longest = (longest.0.max(span.0), longest.1.max(span.1));
+    }
+    Ok(longest)
 }
 
 fn finish_offline_plugins(runtimes: HashMap<u64, LivePluginRuntime>) -> Result<(), String> {
@@ -255,12 +300,14 @@ impl Studio {
         // gets a completely separate set of fresh child processes.
         let playback_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
         let playback_controls = std::mem::take(&mut self.live_clap_controls);
+        let playback_rack_controls = std::mem::take(&mut self.live_rack_plugin_controls);
         let playback_errors = std::mem::take(&mut self.live_plugin_errors);
         let compiled = self.compiled_export_routing(PluginGraphMode::Offline, false, channel);
         let runtimes = std::mem::take(&mut self.live_plugin_runtimes);
         let _ = std::mem::take(&mut self.live_clap_controls);
         self.live_plugin_runtimes = playback_runtimes;
         self.live_clap_controls = playback_controls;
+        self.live_rack_plugin_controls = playback_rack_controls;
         self.live_plugin_errors = playback_errors;
 
         let graph = match compiled {
@@ -1289,7 +1336,7 @@ mod export_tests {
         ]);
         let span = plugin_export_span_with(&project, |track, index| {
             reported.get(&(track, index)).copied()
-        })
+        }, |_| Ok((0, 0)))
         .unwrap();
         assert_eq!(
             span,
@@ -1307,7 +1354,7 @@ mod export_tests {
         let mut audio = Track::new(1, "echo", TrackKind::Audio);
         audio.live_inserts = vec![test_insert("forever")];
         project.tracks.push(audio);
-        let err = plugin_export_span_with(&project, |_, _| Some((0, INFINITE_PLUGIN_TAIL)))
+        let err = plugin_export_span_with(&project, |_, _| Some((0, INFINITE_PLUGIN_TAIL)), |_| Ok((0, 0)))
             .unwrap_err();
         assert!(err.contains("infinite tail"), "{err}");
     }

@@ -306,6 +306,8 @@ pub struct Studio {
     /// Which adoption key serves a track's insert slot, for state capture
     /// and parameter access. The audio callback never touches these maps.
     live_clap_controls: HashMap<(u64, usize), u64>,
+    /// Persistent child UID selects the primary rack worker for state capture.
+    live_rack_plugin_controls: HashMap<(u64, u64), u64>,
     /// Adoption keys whose live swap was sent but not yet confirmed. Once
     /// the swap lands, an entry whose bridge died respawns on the next
     /// rebuild instead of leaving the insert dry.
@@ -925,6 +927,7 @@ impl Studio {
             live_plugin_errors: HashMap::new(),
             live_plugin_runtimes: HashMap::new(),
             live_clap_controls: HashMap::new(),
+            live_rack_plugin_controls: HashMap::new(),
             pending_live_adoptions: Vec::new(),
             planned_live_adoptions: Vec::new(),
             hover_help: HoverHelp::default(),
@@ -1660,10 +1663,10 @@ impl Studio {
         self.project.validate_racks().map_err(str::to_owned)?;
         if let Some(track) = self.project.tracks.iter().find(|track| {
             (self.view == View::Session || track.frozen.is_none())
-                && !native_track_racks_supported(track)
+                && !track_rack_graph_supported(track, true)
         }) {
             return Err(format!(
-                "The rack on '{}' uses an unsupported device position, external plug-in or sidechain.",
+                "The rack on '{}' uses an unsupported instrument position, flat plug-in or keyed insert.",
                 track.name,
             ));
         }
@@ -1772,6 +1775,7 @@ impl Studio {
                 self.live_plugin_runtimes.clear();
             }
             self.live_clap_controls.clear();
+            self.live_rack_plugin_controls.clear();
         }
         if enable_live {
             self.soundfont_handles.clear();
@@ -1862,6 +1866,18 @@ impl Studio {
                     enable_live,
                     node_id,
                     &mut spatial_budget,
+                    &mut RackPluginBuild {
+                        mode: plugin_mode,
+                        rate: self.sample_rate,
+                        adopt,
+                        primary: true,
+                        planned: &mut self.planned_live_adoptions,
+                        previous: &mut previous_runtimes,
+                        runtimes: &mut self.live_plugin_runtimes,
+                        controls: &mut self.live_rack_plugin_controls,
+                        manager: &mut self.plugin_manager,
+                        error: &mut self.error,
+                    },
                 )?;
                 rack_bus_inputs.insert(node_id, input);
             } else {
@@ -2109,6 +2125,18 @@ impl Studio {
                             spec.state_key =
                                 midi_source_state_key(track, sources.native_samples, enable_live);
                             builder.add_node(spec);
+                            let mut rack_plugins = RackPluginBuild {
+                                mode: plugin_mode,
+                                rate: self.sample_rate,
+                                adopt,
+                                primary: primary,
+                                planned: &mut self.planned_live_adoptions,
+                                previous: &mut previous_runtimes,
+                                runtimes: &mut self.live_plugin_runtimes,
+                                controls: &mut self.live_rack_plugin_controls,
+                                manager: &mut self.plugin_manager,
+                                error: &mut self.error,
+                            };
                             let expanded = builder.add_instrument_rack(
                                 id,
                                 rack,
@@ -2121,10 +2149,15 @@ impl Studio {
                                     )
                                 },
                                 &mut |device, node_id| {
-                                    let RackDevice::Builtin(effect) = device else {
-                                        return Err(
-                                            "this rack needs the external plug-in adapter".into()
-                                        );
+                                    let effect = match device {
+                                        RackDevice::Builtin(effect) => effect,
+                                        RackDevice::Plugin(insert) => {
+                                            return rack_plugins
+                                                .prepare_effect(track, insert, node_id);
+                                        }
+                                        RackDevice::Rack(_) => unreachable!(
+                                            "nested racks expand before insert preparation"
+                                        ),
                                     };
                                     let mut node = NodeSpec::returns(node_id);
                                     node.effects = effect_rack(
@@ -2149,6 +2182,7 @@ impl Studio {
                                 id,
                                 expanded.output,
                                 &mut spatial_budget,
+                                &mut rack_plugins,
                             )?;
                             let fader_id = fader.id;
                             builder
@@ -2454,6 +2488,18 @@ impl Studio {
                                 enable_live,
                                 node_id,
                                 &mut spatial_budget,
+                                &mut RackPluginBuild {
+                                    mode: plugin_mode,
+                                    rate: self.sample_rate,
+                                    adopt,
+                                    primary: true,
+                                    planned: &mut self.planned_live_adoptions,
+                                    previous: &mut previous_runtimes,
+                                    runtimes: &mut self.live_plugin_runtimes,
+                                    controls: &mut self.live_rack_plugin_controls,
+                                    manager: &mut self.plugin_manager,
+                                    error: &mut self.error,
+                                },
                             )?
                         } else {
                             node_id
@@ -3404,15 +3450,21 @@ impl Studio {
         for key in pending {
             match self.live_plugin_runtimes.get(&key) {
                 Some(runtime) if !runtime.bridge.is_finished() => {}
-                Some(runtime) => lost.push((key, runtime.track, runtime.slot)),
+                Some(runtime) => lost.push((key, runtime.track, runtime.slot, runtime.rack_uid)),
                 None => {}
             }
         }
         if lost.is_empty() {
             return;
         }
-        for &(key, track, slot) in &lost {
+        for &(key, track, slot, rack_uid) in &lost {
             self.live_plugin_runtimes.remove(&key);
+            if let Some(uid) = rack_uid {
+                self.error = Some(format!(
+                    "Lost rack plug-in {uid} on track {track} during the edit."
+                ));
+                continue;
+            }
             self.live_plugin_errors
                 .entry((track, slot))
                 .or_insert_with(|| "lost the running plug-in worker during the edit".into());
@@ -3458,6 +3510,18 @@ impl Studio {
     ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>
     {
         let key = live_adoption_key(insert, track, index, node_id, rate);
+        Self::prepare_live_insert_with_key(previous, insert, key, instrument, rate, adopt)
+    }
+
+    fn prepare_live_insert_with_key(
+        previous: &mut HashMap<u64, LivePluginRuntime>,
+        insert: &ClapLiveInsert,
+        key: u64,
+        instrument: bool,
+        rate: u32,
+        adopt: bool,
+    ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>
+    {
         if adopt
             && let Some(runtime) = previous.remove(&key)
             && !runtime.bridge.is_finished()
@@ -3492,58 +3556,24 @@ impl Studio {
                 continue;
             }
             let name = track.name.clone();
-            for (index, insert) in track.live_inserts.iter_mut().enumerate() {
+            let mut capture = |insert: &mut ClapLiveInsert, key: Option<&u64>| {
                 if !insert.enabled {
-                    continue;
+                    return;
                 }
-                let Some(key) = self.live_clap_controls.get(&(track.id, index)) else {
-                    continue;
-                };
-                let Some(runtime) = self.live_plugin_runtimes.get(key) else {
-                    continue;
-                };
-                if runtime.bridge.is_finished() {
-                    warnings.push(format!(
-                        "{}: kept previous plugin state (worker stopped)",
-                        name
-                    ));
-                    continue;
-                }
-                let control = &runtime.control;
-                let format = match insert.bundle.extension().and_then(|ext| ext.to_str()) {
-                    Some("vst3") => daw_core::plugin_state::FORMAT_VST3,
-                    Some("lv2") => daw_core::plugin_state::FORMAT_LV2,
-                    _ => daw_core::plugin_state::FORMAT_CLAP,
-                };
-                // Values moved before this capture are in the blob it returns.
-                control.take_params_dirty();
-                match capture_project_insert_state(insert, rate, control, format, &runtime.class_id)
+                if let Some(runtime) = key.and_then(|key| self.live_plugin_runtimes.get(key))
+                    && let Err(error) = capture_running_insert(insert, rate, runtime)
                 {
-                    Ok(bytes) if bytes.is_empty() => {
-                        // A plugin without opaque state is valid; keep the
-                        // persisted identity but do not claim a state blob.
-                        insert.class_id.clone_from(&runtime.class_id);
-                        insert.state = None;
-                    }
-                    Ok(bytes) => {
-                        match daw_core::plugin_state::PluginStateBlob::from_bytes(
-                            format,
-                            runtime.class_id.clone(),
-                            rate,
-                            &bytes,
-                        ) {
-                            Ok(blob) => {
-                                insert.class_id.clone_from(&runtime.class_id);
-                                insert.state = Some(blob);
-                            }
-                            Err(err) => warnings
-                                .push(format!("{}: saved without new plugin state ({err})", name)),
-                        }
-                    }
-                    Err(err) => {
-                        warnings.push(format!("{}: kept previous plugin state ({err})", name))
-                    }
+                    warnings.push(format!("{name}: kept previous plug-in state ({error})"));
                 }
+            };
+            for (index, insert) in track.live_inserts.iter_mut().enumerate() {
+                capture(insert, self.live_clap_controls.get(&(track.id, index)));
+            }
+            for rack in &mut track.racks {
+                rack.visit_plugins_mut(&mut |insert, _instrument| {
+                    let key = self.live_rack_plugin_controls.get(&(track.id, insert.uid));
+                    capture(insert, key);
+                });
             }
         }
         if !warnings.is_empty() {
@@ -3809,6 +3839,7 @@ impl Studio {
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
         self.live_clap_controls.clear();
+        self.live_rack_plugin_controls.clear();
         self.pending_live_adoptions.clear();
         self.planned_live_adoptions.clear();
         self.media = media;
@@ -4691,6 +4722,7 @@ include!("studio_live_edit.rs");
 include!("studio_live_params.rs");
 include!("studio_device_racks.rs");
 include!("studio_rack_editor.rs");
+include!("studio_rack_plugins.rs");
 include!("studio_durability_tests.rs");
 include!("studio_backup_tests.rs");
 include!("studio_audio_health.rs");

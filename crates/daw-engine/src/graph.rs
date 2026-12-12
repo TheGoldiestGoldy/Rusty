@@ -2306,11 +2306,22 @@ impl AudioGraph {
             node.effects.retain_plugin_automation(|insert, param| {
                 schedule
                     .is_some_and(|schedule| schedule.owns_plugin_parameter(node.id, insert, param))
+                    || self
+                        .rack_macros
+                        .iter()
+                        .any(|control| control.owns_plugin_parameter(node.id, insert, param))
             });
         }
     }
 
     pub(crate) fn release_plugin_parameter(&mut self, id: u32, insert: u64, param: u32) {
+        if self
+            .rack_macros
+            .iter()
+            .any(|control| control.owns_plugin_parameter(id, insert, param))
+        {
+            return;
+        }
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             node.effects
                 .retain_plugin_automation(|owner, key| owner != insert || key != param);

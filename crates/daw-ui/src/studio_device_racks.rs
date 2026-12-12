@@ -225,6 +225,7 @@ fn compile_native_rack_bus(
     live: bool,
     destination: u32,
     spatial_budget: &mut SpatialBuildBudget,
+    plugins: &mut RackPluginBuild<'_>,
 ) -> Result<u32, String> {
     let source = Studio::rack_audio_input(destination);
     builder.add_node(NodeSpec::returns(source));
@@ -238,6 +239,7 @@ fn compile_native_rack_bus(
         destination,
         source,
         spatial_budget,
+        plugins,
     )?;
     builder.route(output, destination, 1.0);
     Ok(source)
@@ -254,6 +256,7 @@ fn compile_native_rack_chain(
     owner: u32,
     source: u32,
     spatial_budget: &mut SpatialBuildBudget,
+    plugins: &mut RackPluginBuild<'_>,
 ) -> Result<u32, String> {
     let mut prepare_effect = |effect: &BuiltinEffect, id| -> Result<NodeSpec, String> {
         let mut node = NodeSpec::returns(id);
@@ -281,13 +284,18 @@ fn compile_native_rack_chain(
             }
             daw_core::TrackEffectSlot::Rack(index) => {
                 let rack = &track.racks[index];
-                let prepared =
-                    builder.add_audio_rack(owner, previous, rack, &mut |device, id| {
-                        let RackDevice::Builtin(effect) = device else {
-                            return Err("this rack needs the external plug-in adapter".into());
-                        };
-                        prepare_effect(effect, id)
-                    })?;
+                let prepared = builder.add_audio_rack(
+                    owner,
+                    previous,
+                    rack,
+                    &mut |device, id| match device {
+                        RackDevice::Builtin(effect) => prepare_effect(effect, id),
+                        RackDevice::Plugin(insert) => plugins.prepare_effect(track, insert, id),
+                        RackDevice::Rack(_) => {
+                            unreachable!("nested racks expand before insert preparation")
+                        }
+                    },
+                )?;
                 previous = prepared.output;
             }
             daw_core::TrackEffectSlot::Plugin(_) => {
@@ -299,6 +307,10 @@ fn compile_native_rack_chain(
 }
 
 fn native_track_racks_supported(track: &Track) -> bool {
+    track_rack_graph_supported(track, false)
+}
+
+fn track_rack_graph_supported(track: &Track, external_effects: bool) -> bool {
     if track.racks.is_empty() {
         return true;
     }
@@ -313,21 +325,28 @@ fn native_track_racks_supported(track: &Track) -> bool {
         .effects
         .iter()
         .all(|effect| effect.sidechain.is_none())
-        && track.racks.iter().all(native_rack_supported)
+        && track
+            .racks
+            .iter()
+            .all(|rack| rack_graph_supported(rack, external_effects))
 }
 
 fn native_rack_supported(rack: &DeviceRack) -> bool {
+    rack_graph_supported(rack, false)
+}
+
+fn rack_graph_supported(rack: &DeviceRack, external_effects: bool) -> bool {
     rack.chains.iter().all(|chain| {
         let instrument = match &chain.instrument {
             Some(RackInstrument::Plugin(_)) => false,
-            Some(RackInstrument::Rack(rack)) => native_rack_supported(rack),
+            Some(RackInstrument::Rack(rack)) => rack_graph_supported(rack, external_effects),
             _ => true,
         };
         instrument
             && chain.devices.iter().all(|device| match device {
                 RackDevice::Builtin(effect) => effect.sidechain.is_none(),
-                RackDevice::Rack(nested) => native_rack_supported(nested),
-                RackDevice::Plugin(_) => false,
+                RackDevice::Rack(nested) => rack_graph_supported(nested, external_effects),
+                RackDevice::Plugin(insert) => external_effects && insert.sidechain.is_none(),
             })
     })
 }

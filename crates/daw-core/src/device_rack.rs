@@ -236,6 +236,40 @@ impl DeviceRack {
         Ok(())
     }
 
+    pub fn visit_plugins<'a>(&'a self, visit: &mut impl FnMut(&'a ClapLiveInsert, bool)) {
+        for chain in &self.chains {
+            match &chain.instrument {
+                Some(RackInstrument::Plugin(insert)) => visit(insert, true),
+                Some(RackInstrument::Rack(rack)) => rack.visit_plugins(visit),
+                _ => {}
+            }
+            for device in &chain.devices {
+                match device {
+                    RackDevice::Plugin(insert) => visit(insert, false),
+                    RackDevice::Rack(rack) => rack.visit_plugins(visit),
+                    RackDevice::Builtin(_) => {}
+                }
+            }
+        }
+    }
+
+    pub fn visit_plugins_mut(&mut self, visit: &mut impl FnMut(&mut ClapLiveInsert, bool)) {
+        for chain in &mut self.chains {
+            match &mut chain.instrument {
+                Some(RackInstrument::Plugin(insert)) => visit(insert, true),
+                Some(RackInstrument::Rack(rack)) => rack.visit_plugins_mut(visit),
+                _ => {}
+            }
+            for device in &mut chain.devices {
+                match device {
+                    RackDevice::Plugin(insert) => visit(insert, false),
+                    RackDevice::Rack(rack) => rack.visit_plugins_mut(visit),
+                    RackDevice::Builtin(_) => {}
+                }
+            }
+        }
+    }
+
     /// Compose nested macro endpoints off the render thread.
     pub fn macro_destinations(&self, param: u16) -> Vec<MacroMapping> {
         let mut result = Vec::new();

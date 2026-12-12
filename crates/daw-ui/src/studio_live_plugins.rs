@@ -293,6 +293,8 @@ struct LivePluginRuntime {
     /// and span lookups, plus its chain slot.
     track: u64,
     slot: usize,
+    rack_uid: Option<u64>,
+    instrument: bool,
 }
 
 /// A stable identity for a running live worker: everything that must stay
@@ -318,6 +320,13 @@ pub(crate) fn live_adoption_key(
         }
     }
     hash
+}
+
+fn rack_live_adoption_key(insert: &ClapLiveInsert, track: u64, node: u32, rate: u32, instrument: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (track, insert.uid, &insert.bundle, &insert.class_id, node, rate, instrument).hash(&mut hash);
+    hash.finish()
 }
 
 /// A silent stand-in for an insert whose running worker will be adopted at
@@ -357,6 +366,26 @@ fn prepare_offline_plugin(
     prepare_live_plugin(insert, rate, instrument, true)
 }
 
+fn capture_running_insert(insert: &mut ClapLiveInsert, rate: u32, runtime: &LivePluginRuntime) -> Result<(), String> {
+    if runtime.bridge.is_finished() {
+        return Err("worker stopped".into());
+    }
+    let format = match insert.bundle.extension().and_then(|ext| ext.to_str()) {
+        Some("vst3") => daw_core::plugin_state::FORMAT_VST3,
+        Some("lv2") => daw_core::plugin_state::FORMAT_LV2,
+        _ => daw_core::plugin_state::FORMAT_CLAP,
+    };
+    let control = &runtime.control;
+    control.take_params_dirty();
+    let bytes = capture_project_insert_state(insert, rate, control, format, &runtime.class_id, runtime.instrument)?;
+    let state = if bytes.is_empty() { None } else {
+        Some(daw_core::plugin_state::PluginStateBlob::from_bytes(format, runtime.class_id.clone(), rate, &bytes)?)
+    };
+    insert.class_id.clone_from(&runtime.class_id);
+    insert.state = state;
+    Ok(())
+}
+
 /// Session automation can temporarily control the same worker as the audio
 /// insert. Serialize its latest manual values in an isolated offline worker
 /// initialized with the freshly captured opaque state. A live modulation value can
@@ -367,6 +396,7 @@ fn capture_project_insert_state(
     live: &LivePluginControl,
     format: &str,
     class_id: &str,
+    instrument: bool,
 ) -> Result<Vec<u8>, String> {
     let timeout = Duration::from_millis(1_200);
     let opaque = live.capture_state(timeout)?;
@@ -387,7 +417,7 @@ fn capture_project_insert_state(
             format, class_id.to_owned(), rate, &opaque,
         )?)
     };
-    let (mut effect, control, runtime) = prepare_offline_plugin(&snapshot, rate, false)?;
+    let (mut effect, control, runtime) = prepare_offline_plugin(&snapshot, rate, instrument)?;
     capture_after_parameter_replay(&mut effect, &control, runtime.bridge_delay_blocks, &values, timeout)
 }
 
@@ -1069,6 +1099,8 @@ fn prepare_live_plugin_with_transport(
         failure_reported: false,
         track: 0,
         slot: 0,
+        rack_uid: None,
+        instrument,
     };
     Ok((effect, control, runtime))
 }
@@ -1486,7 +1518,7 @@ mod live_clap_tests {
         assert!(control.has_session_automation());
         assert!(scratch[4_096..].iter().all(|sample| sample.abs() < 0.0001));
         let bytes = capture_project_insert_state(
-            &first, 48_000, &control, daw_core::plugin_state::FORMAT_LV2, &runtime.class_id,
+            &first, 48_000, &control, daw_core::plugin_state::FORMAT_LV2, &runtime.class_id, false,
         ).unwrap();
         drop(engine);
         drop(driver);
