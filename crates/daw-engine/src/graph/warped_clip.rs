@@ -327,6 +327,12 @@ impl WarpedLaneClip {
         self.params
     }
 
+    /// The clip-timeline frame the voice expects next (test hook).
+    #[cfg(test)]
+    pub(super) fn expected_position(&self) -> u64 {
+        self.expected_position
+    }
+
     pub(super) fn mode(&self) -> WarpMode {
         self.mode
     }
@@ -874,6 +880,10 @@ mod tests {
             )
             .unwrap()
         };
+        // Pins the rule itself: an export voice starts at the clip start whatever
+        // the playhead is. Reverting the Offline arm to `playhead` fails here.
+        assert_eq!(build(1000 + 9_000).expected_position(), 1000);
+        assert_eq!(build(1000).expected_position(), 1000);
         let from_start = render(&mut build(1000), 1000, 12_000);
         let from_elsewhere = render(&mut build(1000 + 9_000), 1000, 12_000);
         assert_eq!(bits(&from_start), bits(&from_elsewhere));
@@ -1087,6 +1097,60 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_entered_by_a_loop_wrap_uses_its_prepared_entry() {
+        // A clip that starts inside a loop is re-entered on every lap. Without a
+        // prepared entry, the re-entry jump finds no seam and primes from silence.
+        let _serial = serial();
+        let source = burst_source(80_000, 20_000);
+        let run = |prepare: bool| {
+            let mut voice = voice_at(&source, 1.0, 0.0, WarpMode::Realtime, 5_000, 0);
+            let _ = render(&mut voice, 5_000, 12_000); // first lap, plays to 17000
+            let _ = render(&mut voice, 0, 5_000); // loop wraps; clip not yet entered
+            if prepare {
+                voice.prepare_jump_to(0);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while voice.seam_frames_ready() < 4000 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let _ = voice.sample(5_000, 5_000 / 128);
+            voice.seam_window.is_some()
+        };
+        assert!(run(true), "the prepared entry was not used on re-entry");
+        assert!(!run(false), "re-entry used a seam nobody prepared");
+    }
+
+    #[test]
+    fn a_seam_only_serves_the_target_it_was_prepared_for() {
+        let _serial = serial();
+        let source = burst_source(80_000, 20_000);
+        let mut voice = voice_at(&source, 1.0, 0.0, WarpMode::Realtime, 0, 0);
+        let prepared = 19_000u64;
+        voice.prepare_jump_to(prepared);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while voice.seam_frames_ready() < 4000 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            voice.seam_frames_ready() >= 4000,
+            "the seam never became ready"
+        );
+
+        // A jump to another target must not use the seam prepared for A.
+        let _ = render(&mut voice, 0, 1000);
+        let _ = voice.sample(15_000, 15_000 / 128);
+        assert!(voice.seam_window.is_none(), "a seam for A played at B");
+
+        // Control: the prepared target does use it.
+        let _ = render(&mut voice, 0, 1000);
+        let _ = voice.sample(prepared, prepared / 128);
+        assert!(
+            voice.seam_window.is_some(),
+            "the prepared target did not use its seam"
+        );
+    }
+
+    #[test]
     fn one_prepared_loop_start_serves_every_wrap() {
         // A loop wrap is a jump to the loop start. One prepare covers every lap:
         // re-arming per wrap would replace the seam the wrap itself needs.
@@ -1116,6 +1180,32 @@ mod tests {
             // Play on past the wrap point so the next lap jumps back again.
             let _ = render(&mut voice, target + 4000, 6000);
         }
+    }
+
+    #[test]
+    fn texture_matches_tonal_when_nothing_is_shifted() {
+        // The tonality map only applies to a transpose, so at zero shift the limit
+        // has no effect and Texture renders the same bits as Tonal.
+        let _serial = serial();
+        let source = burst_source(80_000, 20_000);
+        let render_with = |hz: f32| {
+            let mut voice = WarpedLaneClip::new(
+                placement(0, 40_000, 0),
+                Arc::clone(&source),
+                RATE,
+                WarpParams {
+                    speed: 1.0,
+                    semitones: 0.0,
+                    seed: 9,
+                    tonality_hz: hz,
+                },
+                WarpMode::Offline,
+                0,
+            )
+            .unwrap();
+            render(&mut voice, 19_000, 8000)
+        };
+        assert_eq!(bits(&render_with(0.0)), bits(&render_with(1500.0)));
     }
 
     #[test]

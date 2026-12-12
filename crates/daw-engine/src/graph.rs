@@ -358,12 +358,16 @@ fn fade_shape(
 }
 
 impl ClipLane {
-    fn prepare_warp_jump(&mut self, project_frame: u64) {
+    fn prepare_warp_jump(&mut self, (loop_start, loop_end): (u64, u64)) {
         for clip in self.clips.iter_mut() {
             if let LaneClipSource::Warped(voice) = clip {
                 let start = voice.placement.start_frame;
-                if (start..voice.placement.end_frame).contains(&project_frame) {
-                    voice.prepare_jump_to(project_frame - start);
+                if (start..voice.placement.end_frame).contains(&loop_start) {
+                    voice.prepare_jump_to(loop_start - start);
+                } else if (loop_start..loop_end).contains(&start) {
+                    // A clip that starts inside the loop is entered at its start
+                    // on every lap; prepare that entry.
+                    voice.prepare_jump_to(0);
                 }
             }
         }
@@ -1082,6 +1086,7 @@ impl Source {
                             params.speed.to_bits().hash(h);
                             params.semitones.to_bits().hash(h);
                             params.seed.hash(h);
+                            params.tonality_hz.to_bits().hash(h);
                             clip.mode().hash(h);
                         }
                     }
@@ -2072,13 +2077,15 @@ impl AudioGraph {
         }
     }
 
-    /// Hints a loop start to every warped voice whose clip covers it, so the
-    /// wrap can play from a prepared seam buffer. Only stores an atomic, so
-    /// the command path may call it without allocating.
-    pub fn prepare_warp_jumps(&mut self, project_frame: u64) {
+    /// Hints a loop range to the warped voices: a voice whose clip covers the
+    /// loop start gets that jump prepared, and a clip that starts inside the
+    /// loop gets its entry prepared, so each wrap can play from a prepared seam
+    /// buffer. Only stores atomics, so the command path may call it without
+    /// allocating.
+    pub fn prepare_warp_jumps(&mut self, loop_range: (u64, u64)) {
         for node in &mut self.nodes {
             if let Source::ClipLane(lane) = &mut node.source {
-                lane.prepare_warp_jump(project_frame);
+                lane.prepare_warp_jump(loop_range);
             }
         }
     }
@@ -4607,7 +4614,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into();
-        let warped_key = |mode: WarpMode, source: &Arc<[StereoFrame]>| {
+        let warped_key = |mode: WarpMode, tonality_hz: f32, source: &Arc<[StereoFrame]>| {
             let placement = LaneClipPlacement {
                 start_frame: 0,
                 end_frame: 2048,
@@ -4623,7 +4630,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 1,
-                tonality_hz: 0.0,
+                tonality_hz,
             };
             let voice = WarpedLaneClip::new(placement, Arc::clone(source), 48_000, params, mode, 0)
                 .unwrap();
@@ -4642,11 +4649,16 @@ mod tests {
                 .unwrap()
                 .1
         };
-        let realtime = warped_key(WarpMode::Realtime, &source);
-        let offline = warped_key(WarpMode::Offline, &source);
+        let realtime = warped_key(WarpMode::Realtime, 0.0, &source);
+        let offline = warped_key(WarpMode::Offline, 0.0, &source);
         assert_ne!(realtime, offline, "warp mode must change the state key");
-        assert_eq!(realtime, warped_key(WarpMode::Realtime, &source));
-        assert_eq!(offline, warped_key(WarpMode::Offline, &source));
+        assert_eq!(realtime, warped_key(WarpMode::Realtime, 0.0, &source));
+        assert_eq!(offline, warped_key(WarpMode::Offline, 0.0, &source));
+        // The tonality limit changes the rendered sound, so it must change the key.
+        let plain = warped_key(WarpMode::Realtime, 0.0, &source);
+        let texture = warped_key(WarpMode::Realtime, 1500.0, &source);
+        assert_ne!(plain, texture, "tonality limit must change the state key");
+        assert_eq!(texture, warped_key(WarpMode::Realtime, 1500.0, &source));
     }
 
     fn tone_graph() -> AudioGraph {

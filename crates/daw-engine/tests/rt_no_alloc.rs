@@ -4516,12 +4516,11 @@ fn prepared_warped_jump_plays_at_once_without_allocating_in_the_callback() {
         .unwrap();
     // The first block after the jump is served from the seam buffer, so it is
     // audible without waiting for the main ring to restart.
-    let mut audible = false;
-    for _ in 0..4 {
-        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
-        audible |= pcm.iter().any(|sample| sample.abs() > 0.01);
-    }
-    assert!(audible, "the prepared jump stayed silent");
+    assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+    assert!(
+        pcm.iter().any(|sample| sample.abs() > 0.01),
+        "the first block after the prepared jump is silent"
+    );
 }
 
 /// Slice 4: a loop-start hint sent during playback (`SetArrangementLoop`) is
@@ -4664,12 +4663,19 @@ fn texture_voice_wraps_a_loop_without_allocating_in_the_callback() {
             enabled: true,
         })
         .unwrap();
+    // Poll until the worker has primed the voice (a few ms), with a deadline.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut audible = false;
+    while !audible && std::time::Instant::now() < deadline {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        audible = pcm.iter().any(|sample| sample.abs() > 0.01);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(audible, "the textured loop never became audible");
     for _ in 0..800 {
         assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
-        audible |= pcm.iter().any(|sample| sample.abs() > 0.01);
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(audible, "the textured loop stayed silent");
     let wraps = controller
         .telemetry()
         .loop_wraps
