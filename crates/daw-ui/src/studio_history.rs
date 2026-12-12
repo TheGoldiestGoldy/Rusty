@@ -479,6 +479,7 @@ mod history_tests {
                     start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
             ])),
             scale_override: None,
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,

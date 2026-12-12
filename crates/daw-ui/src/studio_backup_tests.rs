@@ -36,6 +36,7 @@ mod backup_tests {
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Audio(daw_core::model::AudioClip::new(path)),
             scale_override: None,
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
