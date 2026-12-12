@@ -358,8 +358,13 @@ impl Studio {
             .and_then(|track| track.instrument.as_ref())
             .and_then(|instrument| instrument.drum_rack.clone())
             .unwrap_or(fallback);
-        let pads: Vec<(u8, String, bool)> = rack.pads.iter().enumerate()
-            .map(|(index, pad)| (pad.note, drum_pad_name(&rack, index), pad.muted)).collect();
+        let editing = self.step_ui.paint.is_some() || self.step_ui.vel_drag.is_some()
+            || self.step_ui.audition.is_some();
+        let mut bank = self.drum_ui.bank;
+        ui.add_enabled_ui(!editing, |ui| drum_bank_picker(ui, ("step-bank", track_id), &mut bank));
+        self.drum_ui.bank = bank;
+        let pads: Vec<(u8, String, bool)> = editable_bank(&rack, bank).iter().enumerate()
+            .map(|(index, pad)| (pad.note, pad_display_name(pad, index), pad.muted)).collect();
         let rows = pads.len();
         if rows == 0 {
             return;
@@ -367,7 +372,6 @@ impl Studio {
         self.step_ui.selected_row = self.step_ui.selected_row.min(rows - 1);
         let bar_ticks = self.bar_ticks().max(1);
         let mut duration = self.step_ui.duration;
-        let editing = self.step_ui.paint.is_some() || self.step_ui.vel_drag.is_some();
         let mut mute_pad: Option<usize> = None;
 
         // ---- toolbar
@@ -615,7 +619,7 @@ impl Studio {
 
         if let Some(row) = mute_pad {
             self.edit_drum_rack(track_id, false, |rack| {
-                if let Some(pad) = rack.pads.get_mut(row) {
+                if let Some(pad) = rack.pad_mut(bank, row) {
                     pad.muted = !pad.muted;
                 }
             });
@@ -844,6 +848,23 @@ mod step_sequencer_tests {
             assert_eq!(added[0].duration.ticks(), step_ticks, "{grid:?}");
             assert_eq!(added[0].pitch, 37);
         }
+    }
+
+    #[test]
+    fn bank_d_steps_write_only_the_selected_bank_notes() {
+        let (mut studio, ctx, _, clip_id) = drum_studio();
+        let none = egui::Modifiers::NONE;
+        frame(&ctx, &mut studio, vec![], none);
+        let cell = studio.step_ui.geometry.cell_center(0, 0);
+        click(&ctx, &mut studio, cell, none);
+        studio.drum_ui.bank = DrumBank::D;
+        frame(&ctx, &mut studio, vec![], none);
+        let cell = studio.step_ui.geometry.cell_center(15, 1);
+        click(&ctx, &mut studio, cell, none);
+        let notes = notes(&studio, clip_id);
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().any(|note| note.pitch == 36 && note.start.ticks() == 0));
+        assert!(notes.iter().any(|note| note.pitch == 99 && note.start.ticks() == PPQ / 4));
     }
 
     #[test]

@@ -193,15 +193,37 @@ impl InstrumentSources<'_> {
                     // is still loading stays silent until the load finishes and
                     // triggers a rebuild. Offline renders wait for every pad.
                     self.native_samples.set_rate(self.sample_rate);
-                    let samples = core::array::from_fn(|index| {
-                        let pad = state.pads.get(index)?;
-                        let frames = self
-                            .native_samples
-                            .frames(pad.sample.as_ref()?, !enable_live)?;
-                        Some(pad_region_frames(frames, pad.region, self.sample_rate))
+                    use daw_core::drum_rack::{DRUM_LAYER_OFFSET_RATE, DrumBank};
+                    use daw_engine::drum_rack::{DrumLayerAudio, DrumPadAudio};
+                    let samples = std::array::from_fn(|index| {
+                        let bank = DrumBank::ALL[index / daw_core::DRUM_PADS];
+                        let Some(pad) = state.pad(bank, index % daw_core::DRUM_PADS) else {
+                            return DrumPadAudio::default();
+                        };
+                        if let Some(layers) = &pad.layers {
+                            return DrumPadAudio {
+                                mode: layers.mode,
+                                layers: std::array::from_fn(|slot| {
+                                    let layer = layers.slots[slot].as_ref()?;
+                                    let frames = self.native_samples.frames(&layer.sample, !enable_live);
+                                    let start = (u128::from(layer.start_frame)
+                                        * u128::from(self.sample_rate)
+                                        / u128::from(DRUM_LAYER_OFFSET_RATE))
+                                        .min(u128::from(u64::MAX)) as u64;
+                                    Some(DrumLayerAudio::new(
+                                        frames, layer.gain, layer.tune_st, start,
+                                        layer.min_velocity..=layer.max_velocity,
+                                    ))
+                                }),
+                            };
+                        }
+                        DrumPadAudio::single(pad.sample.as_ref().and_then(|sample| {
+                            let frames = self.native_samples.frames(sample, !enable_live)?;
+                            Some(pad_region_frames(frames, pad.region, self.sample_rate))
+                        }))
                     });
                     Some(Source::SoundFont {
-                        instrument: Box::new(DrumRackInstrument::new(
+                        instrument: Box::new(DrumRackInstrument::with_layers(
                             self.sample_rate,
                             samples,
                             handle,

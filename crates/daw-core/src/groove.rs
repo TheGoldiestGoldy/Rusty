@@ -355,12 +355,23 @@ impl PitchGrooves {
     /// pads share a note, the first one wins.
     pub fn from_drum_rack(rack: &DrumRackState) -> Option<Self> {
         let mut plans: Vec<(u8, GroovePlan)> = Vec::new();
-        for (index, pad) in rack.pads.iter().enumerate() {
-            if rack.pad_for_note(pad.note) != Some(index) {
-                continue;
-            }
-            if let Some(plan) = GroovePlan::swing(pad.swing_percent, pad.swing_grid) {
-                plans.push((pad.note, plan));
+        let mut seen = [false; 256];
+        for bank in crate::drum_rack::DrumBank::ALL {
+            for slot in 0..crate::DRUM_PADS {
+                let Some(pad) = rack.pad(bank, slot) else {
+                    continue;
+                };
+                let note = if bank == crate::drum_rack::DrumBank::A {
+                    pad.note
+                } else {
+                    bank.note(slot).expect("slot is within the bank")
+                };
+                if std::mem::replace(&mut seen[usize::from(note)], true) {
+                    continue;
+                }
+                if let Some(plan) = GroovePlan::swing(pad.swing_percent, pad.swing_grid) {
+                    plans.push((note, plan));
+                }
             }
         }
         (!plans.is_empty()).then_some(Self { plans })

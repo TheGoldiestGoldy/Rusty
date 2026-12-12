@@ -8,6 +8,37 @@
 // knob edits go straight to the running rack through `DrumRackHandle`
 // atomics, so they never rebuild the graph.
 
+use daw_core::drum_rack::{DRUM_LAYER_OFFSET_RATE, DrumBank, DrumLayer, DrumLayerMode, DrumLayers};
+
+fn drum_bank_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, bank: &mut DrumBank) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(format!("bank {bank:?}"))
+        .show_ui(ui, |ui| {
+            for choice in DrumBank::ALL {
+                ui.selectable_value(bank, choice, format!("bank {choice:?}"));
+            }
+        })
+        .response
+        .help("PAD BANK", "choose which group of sixteen pads to edit.");
+}
+
+fn editable_bank(rack: &DrumRackState, bank: DrumBank) -> [DrumPad; DRUM_PADS] {
+    std::array::from_fn(|slot| {
+        let note = bank.note(slot).expect("slot is within the bank");
+        let mut pad = rack.pad(bank, slot).cloned().unwrap_or_else(|| DrumPad::empty(note));
+        if bank != DrumBank::A {
+            pad.note = note;
+        }
+        pad
+    })
+}
+
+fn pad_display_name(pad: &DrumPad, slot: usize) -> String {
+    pad.audible_sample()
+        .map(SampleRef::label)
+        .unwrap_or_else(|| format!("pad {:02}", slot + 1))
+}
+
 // ------------------------------------------------------------ sample cache
 
 /// One decoded sample plus a coarse peak envelope for waveform drawing.
@@ -212,7 +243,7 @@ fn project_native_samples(project: &Project) -> Vec<SampleRef> {
     let mut samples = Vec::new();
     let mut collect = |instrument: &BuiltinInstrument| {
         if let Some(rack) = &instrument.drum_rack {
-            samples.extend(rack.pads.iter().filter_map(|pad| pad.sample.clone()));
+            samples.extend(rack.all_pads().flat_map(DrumPad::samples).cloned());
         }
         if let Some(sample) = instrument.sampler.as_ref().and_then(|s| s.sample.clone()) {
             samples.push(sample);
@@ -284,9 +315,79 @@ fn default_drum_rack() -> DrumRackState {
 fn drum_pad_name(rack: &DrumRackState, pad: usize) -> String {
     rack.pads
         .get(pad)
-        .and_then(|pad| pad.sample.as_ref())
+        .and_then(DrumPad::audible_sample)
         .map(|sample| sample.label())
         .unwrap_or_else(|| format!("pad {:02}", pad + 1))
+}
+
+/// Each open editor retains its draft until apply so a drag does not rebuild
+/// the graph for every pointer event.
+fn edit_pad_layers(
+    ui: &mut egui::Ui,
+    track: u64,
+    bank: DrumBank,
+    slot: usize,
+    pad: &DrumPad,
+) -> Option<Option<Box<DrumLayers>>> {
+    let id = ui.make_persistent_id(("drum-layers", track, bank as usize, slot));
+    let mut result = None;
+    ui.collapsing("layers", |ui| {
+        let saved = pad.layers.as_deref().cloned();
+        let initial = || {
+            let mut layers = DrumLayers::default();
+            layers.slots[0] = pad.sample.clone().map(|sample| DrumLayer {
+                sample, gain: 1.0, tune_st: 0.0, start_frame: 0,
+                min_velocity: 1, max_velocity: 127,
+            });
+            saved.clone().unwrap_or(layers)
+        };
+        let mut draft = ui.data_mut(|data| data.get_temp::<DrumLayers>(id)).unwrap_or_else(initial);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut draft.mode, DrumLayerMode::Stack, "stack");
+            ui.selectable_value(&mut draft.mode, DrumLayerMode::VelocitySplit, "velocity split");
+        });
+        for (index, slot) in draft.slots.iter_mut().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                let label = slot.as_ref().map_or_else(
+                    || format!("layer {} · drop sample", index + 1),
+                    |layer| layer.sample.label(),
+                );
+                let response = ui.label(label).help("LAYER SAMPLE", "drop a sample from the library here.");
+                if let Some(sample) = library_sample_drop_on(ui, response.rect.expand(3.0)) {
+                    *slot = Some(DrumLayer {
+                        sample, gain: 1.0, tune_st: 0.0, start_frame: 0,
+                        min_velocity: 1, max_velocity: 127,
+                    });
+                }
+                if let Some(layer) = slot {
+                    ui.add(egui::DragValue::new(&mut layer.gain).range(0.0..=2.0).speed(0.01).prefix("gain "));
+                    ui.add(egui::DragValue::new(&mut layer.tune_st).range(-24.0..=24.0).speed(0.05).suffix(" st"));
+                    let mut ms = layer.start_frame as f64 * 1000.0 / f64::from(DRUM_LAYER_OFFSET_RATE);
+                    if ui.add(egui::DragValue::new(&mut ms).range(0.0..=3_600_000.0).suffix(" ms")).changed() {
+                        layer.start_frame = (ms * f64::from(DRUM_LAYER_OFFSET_RATE) / 1000.0).round() as u64;
+                    }
+                    if draft.mode == DrumLayerMode::VelocitySplit {
+                        ui.add(egui::DragValue::new(&mut layer.min_velocity).range(1..=layer.max_velocity.max(1)).prefix("velocity "));
+                        ui.add(egui::DragValue::new(&mut layer.max_velocity).range(layer.min_velocity.max(1)..=127));
+                    }
+                    if ui.button("remove").clicked() { *slot = None; }
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.button("apply layers").clicked() {
+                result = Some(Some(Box::new(draft.clone())));
+            }
+            if ui.add_enabled(pad.layers.is_some(), egui::Button::new("use single sample")).clicked() {
+                result = Some(None);
+            }
+        });
+        ui.data_mut(|data| {
+            if result.is_some() { data.remove::<DrumLayers>(id); }
+            else { data.insert_temp(id, draft); }
+        });
+    });
+    result
 }
 
 fn midi_note_name(note: u8) -> String {
@@ -462,6 +563,7 @@ fn draw_peaks_lcd(painter: &egui::Painter, rect: Rect, peaks: Option<&[f32]>, di
 struct DrumRackUi {
     track: Option<u64>,
     selected_pad: usize,
+    bank: DrumBank,
     seen_hits: [u32; DRUM_PADS],
     lit_until: [f64; DRUM_PADS],
     /// Pad note held by a pointer press, as (graph node, note).
@@ -701,10 +803,21 @@ impl Studio {
                 self.drum_ui.seen_hits = core::array::from_fn(|pad| handle.hits(pad));
             }
         }
+        let mut bank = self.drum_ui.bank;
+        drum_bank_picker(ui, ("rack-bank", track_id), &mut bank);
+        let offset = bank as usize * DRUM_PADS;
+        if bank != self.drum_ui.bank {
+            self.drum_ui.bank = bank;
+            self.drum_ui.lit_until.fill(0.0);
+            self.drum_ui.seen_hits = self.instrument_key(track_id)
+                .and_then(|key| self.drum_rack_handles.get(&key))
+                .map_or([0; DRUM_PADS], |handle| std::array::from_fn(|pad| handle.hits(offset + pad)));
+        }
+        let pads = editable_bank(&rack, bank);
         let now = ui.input(|input| input.time);
         if let Some(handle) = self.instrument_key(track_id).and_then(|key| self.drum_rack_handles.get(&key)) {
             for pad in 0..DRUM_PADS {
-                let hits = handle.hits(pad);
+                let hits = handle.hits(offset + pad);
                 if hits != self.drum_ui.seen_hits[pad] {
                     self.drum_ui.seen_hits[pad] = hits;
                     self.drum_ui.lit_until[pad] = now + 0.12;
@@ -721,9 +834,9 @@ impl Studio {
         let mut toggle_mute: Option<usize> = None;
         let mut select: Option<usize> = None;
         let mut kit_choice: Option<Option<&'static daw_engine::drum_synth::FactoryKit>> = None;
-        let mut edited = rack.pads[selected].clone();
+        let mut edited = pads[selected].clone();
         let mut knob_changed = false;
-        let loaded = rack.pads.iter().filter(|pad| pad.sample.is_some()).count();
+        let loaded = pads.iter().filter(|pad| pad.audible_sample().is_some()).count();
 
         chassis_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -774,9 +887,9 @@ impl Studio {
                     );
                     let response = ui.interact(rect, ui.id().with(("drum-pad", track_id, pad)),
                         Sense::click_and_drag());
-                    let info = &rack.pads[pad];
-                    let status = info.sample.as_ref().map(|sample| self.native_samples.status(sample));
-                    let name = drum_pad_name(&rack, pad);
+                    let info = &pads[pad];
+                    let status = info.audible_sample().map(|sample| self.native_samples.status(sample));
+                    let name = pad_display_name(info, pad);
                     let hover = match &status {
                         Some(NativeSampleStatus::Failed(error)) => format!("pad {} · {name}. {error}. drag a library sample here to replace it.", pad + 1),
                         None => format!("pad {} (note {}) is empty. drag a sample from the library onto it.", pad + 1, info.note),
@@ -863,17 +976,18 @@ impl Studio {
                 // ---- selected pad editor.
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    let info = &rack.pads[selected];
+                    let info = &pads[selected];
                     let title = format!("PAD {:02} · {} · NOTE {} {}", selected + 1,
-                        drum_pad_name(&rack, selected).to_uppercase(), info.note, midi_note_name(info.note));
+                        pad_display_name(info, selected).to_uppercase(), info.note, midi_note_name(info.note));
                     ui.label(egui::RichText::new(title).font(eg_mono(10.0)).color(EG_CHASSIS_INK));
                     let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(318.0, 62.0), Sense::hover());
-                    let ready_sample = info.sample.as_ref()
+                    let ready_sample = info.audible_sample()
                         .and_then(|sample| self.native_samples.ready(sample));
                     // A sliced pad shows and measures only its own span.
-                    let span = ready_sample.map(|ready| info.region.map_or(0..ready.frames.len(),
+                    let region = info.region.filter(|_| info.layers.is_none());
+                    let span = ready_sample.map(|ready| region.map_or(0..ready.frames.len(),
                         |region| region.frame_range(self.sample_rate, ready.frames.len())));
-                    let peaks = match (ready_sample, &span, info.region) {
+                    let peaks = match (ready_sample, &span, region) {
                         (Some(ready), Some(span), Some(_)) =>
                             Some(native_sample_peaks(&ready.frames[span.clone()])),
                         (Some(ready), _, None) => Some(Arc::clone(&ready.peaks)),
@@ -888,7 +1002,7 @@ impl Studio {
                         .map(|length| (info.decay_s / length.max(1.0e-3)).min(1.0));
                     let painter = ui.painter_at(lcd);
                     draw_peaks_lcd(&painter, lcd, peaks.as_deref(), dim_after);
-                    let caption = match info.sample.as_ref().map(|s| (s, self.native_samples.status(s))) {
+                    let caption = match info.audible_sample().map(|s| (s, self.native_samples.status(s))) {
                         None => "EMPTY · DRAG A SAMPLE ONTO A PAD".to_string(),
                         Some((_, NativeSampleStatus::Failed(error))) => error.to_uppercase(),
                         Some((_, NativeSampleStatus::Loading)) => "LOADING".to_string(),
@@ -978,7 +1092,7 @@ impl Studio {
                 });
             });
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("CLICK A PAD TO PLAY · DRAG LIBRARY SAMPLES ONTO PADS · RIGHT-CLICK TO CLEAR · PADS PLAY NOTES 36-51 (C2-D#3)")
+            ui.label(egui::RichText::new("CLICK A PAD TO PLAY · DRAG LIBRARY SAMPLES ONTO PADS · RIGHT-CLICK TO CLEAR")
                 .font(eg_mono(8.5)).color(CHASSIS_DIM));
         });
 
@@ -989,7 +1103,7 @@ impl Studio {
         if let Some(pad) = press {
             self.drum_ui.selected_pad = pad;
             if self.drum_ui.pressed.is_none() {
-                let note = rack.pads[pad].note;
+                let note = pads[pad].note;
                 self.drum_ui.pressed = self.start_audition_note_velocity(note, 110);
             }
         }
@@ -998,7 +1112,7 @@ impl Studio {
         {
             self.stop_audition_note(held);
         }
-        let old_pad = &rack.pads[selected];
+        let old_pad = &pads[selected];
         if knob_changed
             && (edited.swing_percent != old_pad.swing_percent || edited.swing_grid != old_pad.swing_grid)
         {
@@ -1008,7 +1122,7 @@ impl Studio {
             let pad = selected;
             let pad_before = old_pad.clone();
             self.edit_drum_rack(track_id, false, |rack| {
-                if let Some(slot) = rack.pads.get_mut(pad) {
+                if let Some(slot) = rack.pad_mut(bank, pad) {
                     *slot = DrumPad { note: slot.note, sample: slot.sample.clone(), ..edited.clone() };
                 }
             });
@@ -1017,7 +1131,7 @@ impl Studio {
                 .find(|track| track.id == track_id)
                 .and_then(|track| track.instrument.as_ref())
                 .map(|instrument| instrument.uid);
-            if let Some(uid) = uid {
+            if bank == DrumBank::A && let Some(uid) = uid {
                 use daw_core::rack_params::DrumField;
                 for (field, before, after) in [
                     (DrumField::Gain, pad_before.gain, edited.gain),
@@ -1044,7 +1158,7 @@ impl Studio {
         }
                 if let Some(pad) = toggle_mute {
             self.edit_drum_rack(track_id, false, |rack| {
-                if let Some(slot) = rack.pads.get_mut(pad) {
+                if let Some(slot) = rack.pad_mut(bank, pad) {
                     slot.muted = !slot.muted;
                 }
             });
@@ -1055,16 +1169,40 @@ impl Studio {
                 self.native_samples.request(sample);
             }
             self.edit_drum_rack(track_id, true, |rack| {
-                if let Some(slot) = rack.pads.get_mut(pad) {
+                if let Some(slot) = rack.pad_mut(bank, pad) {
                     slot.sample = sample;
+                    slot.layers = None;
                     slot.region = None;
                 }
-                rack.kit = None;
+                if bank == DrumBank::A { rack.kit = None; }
+            });
+        }
+        if let Some(layers) = edit_pad_layers(ui, track_id, bank, selected, &pads[selected]) {
+            self.native_samples.retry_failed();
+            for layer in layers.iter().flat_map(|layers| layers.slots.iter().flatten()) {
+                self.native_samples.request(&layer.sample);
+            }
+            self.edit_drum_rack(track_id, true, |rack| {
+                if let Some(pad) = rack.pad_mut(bank, selected) {
+                    pad.layers = layers;
+                }
             });
         }
         if let Some(choice) = kit_choice {
             let state = choice.map(drum_rack_from_kit).unwrap_or_default();
-            self.edit_drum_rack(track_id, true, |rack| *rack = state);
+            self.edit_drum_rack(track_id, true, |rack| {
+                if bank == DrumBank::A {
+                    rack.pads = state.pads;
+                    rack.kit = state.kit;
+                } else {
+                    for (slot, mut pad) in state.pads.into_iter().enumerate() {
+                        if let Some(dest) = rack.pad_mut(bank, slot) {
+                            pad.note = bank.note(slot).expect("slot is within the bank");
+                            *dest = pad;
+                        }
+                    }
+                }
+            });
             self.status = match choice {
                 Some(kit) => format!("drum kit loaded: {}", kit.name),
                 None => "drum rack cleared".into(),

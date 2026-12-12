@@ -377,7 +377,7 @@ fn native_sample_refs(device: &BuiltinInstrument) -> impl Iterator<Item = &Sampl
     device
         .drum_rack
         .iter()
-        .flat_map(|rack| rack.pads.iter().filter_map(|pad| pad.sample.as_ref()))
+        .flat_map(|rack| rack.all_pads().flat_map(daw_core::DrumPad::samples))
         .chain(
             device
                 .sampler
@@ -396,7 +396,7 @@ fn native_sample_refs_mut(device: &mut BuiltinInstrument) -> impl Iterator<Item 
     device
         .drum_rack
         .iter_mut()
-        .flat_map(|rack| rack.pads.iter_mut().filter_map(|pad| pad.sample.as_mut()))
+        .flat_map(|rack| rack.all_pads_mut().flat_map(daw_core::DrumPad::samples_mut))
         .chain(
             device
                 .sampler

@@ -1433,6 +1433,49 @@ fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
 }
 
 #[test]
+fn bank_d_layers_trigger_and_mix_without_allocations() {
+    use daw_core::drum_rack::{DRUM_TOTAL_PADS, DrumLayerMode};
+    use daw_engine::drum_rack::{DrumLayerAudio, DrumPadAudio};
+    let audio: std::sync::Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.2,
+            right: -0.2
+        };
+        512
+    ]
+    .into();
+    let mut pads: [DrumPadAudio; DRUM_TOTAL_PADS] =
+        std::array::from_fn(|_| DrumPadAudio::default());
+    pads[63] = DrumPadAudio {
+        mode: DrumLayerMode::Stack,
+        layers: std::array::from_fn(|_| {
+            Some(DrumLayerAudio::new(
+                Some(audio.clone()),
+                0.5,
+                0.0,
+                0,
+                1..=127,
+            ))
+        }),
+    };
+    let mut rack = DrumRackInstrument::with_layers(
+        48_000,
+        pads,
+        DrumRackShared::new(DrumRackParams::default()),
+    );
+    let mut left = [0.0; 128];
+    let mut right = [0.0; 128];
+    assert_no_alloc(|| {
+        for _ in 0..32 {
+            rack.note_on(99, 100);
+            rack.render(&mut left, &mut right);
+            assert!(left[0] > 0.0);
+        }
+        rack.reset();
+    });
+}
+
+#[test]
 fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
     let one_shot: std::sync::Arc<[StereoFrame]> = (0..9_600)
         .map(|i| {

@@ -1929,3 +1929,35 @@ mod export_tests {
         let _ = fs::remove_file(output);
     }
 }
+
+#[test]
+fn legacy_sixteen_pad_song_renders() {
+    // The same old project and export probe run on upstream and the candidate.
+    let bytes = include_bytes!("test_data/legacy-sixteen.rusty");
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.project = daw_core::migrate::load_project_bytes(bytes).unwrap().project;
+    let schedule = studio.compiled_arrangement_schedule();
+    let frames = studio.tick_to_frame(8 * PPQ);
+    let mut pcm = Vec::new();
+    stream_export(studio.compiled_plugin_export_graph().unwrap(), &schedule, 0, frames, false, |block| {
+        pcm.extend_from_slice(block);
+        Ok(())
+    }).unwrap();
+    assert_eq!(pcm.len(), frames as usize * 2);
+    assert!(pcm.iter().any(|sample| sample.abs() > 0.02));
+    if let Some(path) = std::env::var_os("RUSTY_LEGACY_PCM") {
+        let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_bits().to_le_bytes()).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let mut graph = studio.compiled_graph_with_live(true).unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&schedule));
+    let (mut controller, mut engine) = daw_engine::create_engine(graph);
+    controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+    controller.seek_arrangement(0, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0; 256];
+    for expected in pcm.chunks(block.len()) {
+        engine.process_interleaved(&mut block[..expected.len()], 2);
+        assert!(block.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}

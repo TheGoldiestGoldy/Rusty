@@ -24,6 +24,7 @@ pub const DRUM_FIRST_NOTE: u8 = 36;
 pub const DRUM_BANKS: usize = 4;
 pub const DRUM_TOTAL_PADS: usize = DRUM_BANKS * DRUM_PADS;
 pub const DRUM_LAYERS: usize = 4;
+pub const DRUM_LAYER_OFFSET_RATE: u32 = 48_000;
 
 /// Bank A is the original rack. Banks B through D use the next MIDI notes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -166,7 +167,7 @@ pub struct DrumLayer {
     pub gain: f32,
     #[serde(default)]
     pub tune_st: f32,
-    /// Offset in frames at the sample's native rate.
+    /// Offset in frames at the fixed 48 kHz reference rate.
     #[serde(default)]
     pub start_frame: u64,
     #[serde(default = "first_velocity")]
@@ -244,6 +245,38 @@ pub struct DrumPad {
 }
 
 impl DrumPad {
+    pub fn samples(&self) -> impl Iterator<Item = &SampleRef> {
+        self.sample.iter().chain(
+            self.layers
+                .iter()
+                .flat_map(|layers| layers.slots.iter().flatten().map(|layer| &layer.sample)),
+        )
+    }
+
+    pub fn samples_mut(&mut self) -> impl Iterator<Item = &mut SampleRef> {
+        self.sample
+            .iter_mut()
+            .chain(self.layers.iter_mut().flat_map(|layers| {
+                layers
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .map(|layer| &mut layer.sample)
+            }))
+    }
+
+    pub fn audible_sample(&self) -> Option<&SampleRef> {
+        match &self.layers {
+            Some(layers) => layers
+                .slots
+                .iter()
+                .flatten()
+                .next()
+                .map(|layer| &layer.sample),
+            None => self.sample.as_ref(),
+        }
+    }
+
     pub fn empty(note: u8) -> Self {
         Self {
             note,
@@ -292,6 +325,24 @@ impl Default for DrumRackState {
 }
 
 impl DrumRackState {
+    pub fn all_pads(&self) -> impl Iterator<Item = &DrumPad> {
+        self.pads.iter().chain(
+            self.extra_banks
+                .iter()
+                .flatten()
+                .flat_map(|bank| bank.iter()),
+        )
+    }
+
+    pub fn all_pads_mut(&mut self) -> impl Iterator<Item = &mut DrumPad> {
+        self.pads.iter_mut().chain(
+            self.extra_banks
+                .iter_mut()
+                .flatten()
+                .flat_map(|bank| bank.iter_mut()),
+        )
+    }
+
     /// Locate a legacy Bank A pad by its saved note.
     pub fn pad_for_note(&self, note: u8) -> Option<usize> {
         self.pads.iter().position(|pad| pad.note == note)
