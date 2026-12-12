@@ -70,6 +70,12 @@ int ss_output_latency(const ss_handle *h) { return h->stretch->outputLatency(); 
 int ss_block_samples(const ss_handle *h) { return h->stretch->blockSamples(); }
 int ss_interval_samples(const ss_handle *h) { return h->stretch->intervalSamples(); }
 void ss_set_transpose_semitones(ss_handle *h, float semitones) { h->stretch->setTransposeSemitones(semitones); }
+// Pitch shift that keeps only the tonal content below `tonality_hz`; the rest
+// is left unshifted, which gives the textured sound of Texture clips.
+void ss_set_transpose_tonal(ss_handle *h, float semitones, float tonality_hz) {
+    // The header takes the limit as a fraction of the sample rate, not in Hz.
+    h->stretch->setTransposeSemitones(semitones, tonality_hz / (float)h->sample_rate);
+}
 
 // `preroll` is `channels` pointers to `frames` samples each.
 void ss_seek(ss_handle *h, const float *const *preroll, int frames, double playback_rate) noexcept {

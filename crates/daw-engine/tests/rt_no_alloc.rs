@@ -3498,6 +3498,7 @@ fn warped_clip_play_and_seek_do_not_allocate_in_the_callback() {
             speed: 1.0,
             semitones: 4.0,
             seed: 5,
+            tonality_hz: 0.0,
         },
         WarpMode::Realtime,
         0,
@@ -4260,6 +4261,7 @@ fn live_swaps_with_warped_voices_retire_without_allocating_in_the_callback() {
                 speed,
                 semitones: 0.0,
                 seed: 5,
+                tonality_hz: 0.0,
             },
             WarpMode::Realtime,
             0,
@@ -4486,6 +4488,7 @@ fn prepared_warped_jump_plays_at_once_without_allocating_in_the_callback() {
             speed: 1.0,
             semitones: 0.0,
             seed: 5,
+            tonality_hz: 0.0,
         },
         WarpMode::Realtime,
         0,
@@ -4554,6 +4557,7 @@ fn loop_start_hint_is_applied_in_the_callback_without_allocating() {
             speed: 1.0,
             semitones: 0.0,
             seed: 5,
+            tonality_hz: 0.0,
         },
         WarpMode::Realtime,
         0,
@@ -4595,4 +4599,80 @@ fn loop_start_hint_is_applied_in_the_callback_without_allocating() {
         audible |= pcm.iter().any(|sample| sample.abs() > 0.01);
     }
     assert!(audible, "the hinted loop start stayed silent");
+}
+
+#[test]
+fn texture_voice_wraps_a_loop_without_allocating_in_the_callback() {
+    use daw_engine::{
+        ClipPlayback, LaneClipPlacement, LaneClipSource, WarpMode, WarpParams, WarpedLaneClip,
+    };
+    let source: std::sync::Arc<[StereoFrame]> = (0..60_000)
+        .map(|i| {
+            let v = (std::f32::consts::TAU * 330.0 * i as f32 / 48_000.0).sin() * 0.4;
+            StereoFrame { left: v, right: v }
+        })
+        .collect();
+    let placement = LaneClipPlacement {
+        start_frame: 0,
+        end_frame: 30_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        play: ClipPlayback::NORMAL,
+        crossfade_frames: 0,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+    };
+    let voice = WarpedLaneClip::new(
+        placement,
+        source,
+        48_000,
+        WarpParams {
+            speed: 1.0,
+            semitones: 0.0,
+            seed: 5,
+            tonality_hz: 1500.0,
+        },
+        WarpMode::Realtime,
+        0,
+    )
+    .unwrap();
+    let source = Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]);
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, source))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut pcm = [0.0; 256];
+    for _ in 0..100 {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // Start inside the loop so it wraps: a wrap needs the frame to land on the end.
+    controller
+        .immediate(EngineCommand::Seek {
+            project_frame: 12_000,
+        })
+        .unwrap();
+    // The hint reaches the voice inside the callback's command handling.
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 12_000,
+            end: 20_000,
+            enabled: true,
+        })
+        .unwrap();
+    let mut audible = false;
+    for _ in 0..800 {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        audible |= pcm.iter().any(|sample| sample.abs() > 0.01);
+    }
+    assert!(audible, "the textured loop stayed silent");
+    let wraps = controller
+        .telemetry()
+        .loop_wraps
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(wraps >= 3, "expected several wraps, saw {wraps}");
 }

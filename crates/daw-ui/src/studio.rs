@@ -580,6 +580,9 @@ pub struct Studio {
     dirty: bool,
 }
 
+/// Tonality limit for Texture clips (Hz). Starting value; needs listening tests.
+const TEXTURE_TONALITY_HZ: f32 = 1500.0;
+
 /// Warp parameters for a saved stretch: the stretch ratio is the source
 /// frames consumed per timeline frame, and the warp's own pitch and cents
 /// shift the output. The seed is the clip id, so a saved clip always renders
@@ -590,6 +593,13 @@ fn warp_params(clip_id: u64, warp: &daw_core::WarpSettings) -> daw_engine::WarpP
         semitones: warp.pitch_semitones.clamp(-24.0, 24.0)
             + warp.fine_cents.clamp(-50.0, 50.0) / 100.0,
         seed: clip_id as u32,
+        // Texture keeps only the content below this limit in tune; Tonal shifts all.
+        // Starting value, not yet tuned by ear (see the PR's open items).
+        tonality_hz: if warp.mode == daw_core::WarpMode::Texture {
+            TEXTURE_TONALITY_HZ
+        } else {
+            0.0
+        },
     }
 }
 

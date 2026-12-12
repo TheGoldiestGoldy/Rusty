@@ -4623,6 +4623,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 1,
+                tonality_hz: 0.0,
             };
             let voice = WarpedLaneClip::new(placement, Arc::clone(source), 48_000, params, mode, 0)
                 .unwrap();

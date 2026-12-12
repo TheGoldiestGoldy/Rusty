@@ -103,6 +103,9 @@ pub struct WarpParams {
     /// Seed of the phase randomisation beyond a 2x slow-down; must be a pure
     /// function of saved project data.
     pub seed: u32,
+    /// Tonality limit in Hz: content above it is not pitch-shifted, which
+    /// gives the textured sound of Texture clips. 0 shifts everything (Tonal).
+    pub tonality_hz: f32,
 }
 
 fn pack(generation: u64, position: u64) -> u64 {
@@ -240,10 +243,12 @@ impl WarpedLaneClip {
         }
         let source_id = source.as_ptr() as usize;
         let length = placement.end_frame.saturating_sub(placement.start_frame);
-        let adapter = GridStretcher::new(2, sample_rate, params.seed)
+        let mut adapter = GridStretcher::new(2, sample_rate, params.seed)
             .map_err(|error| io::Error::other(error.to_string()))?;
-        let seam_adapter = GridStretcher::new(2, sample_rate, params.seed)
+        let mut seam_adapter = GridStretcher::new(2, sample_rate, params.seed)
             .map_err(|error| io::Error::other(error.to_string()))?;
+        adapter.set_tonality_hz(params.tonality_hz);
+        seam_adapter.set_tonality_hz(params.tonality_hz);
         let skip = compensation_frames(&adapter, params.speed);
         let (expected_position, first) = match playhead.checked_sub(placement.start_frame) {
             Some(relative) if relative < length => (playhead, relative),
@@ -767,6 +772,7 @@ mod tests {
             speed,
             semitones,
             seed: 3,
+            tonality_hz: 0.0,
         };
         WarpedLaneClip::build(
             placement(start, 60_000, 0),
@@ -855,6 +861,7 @@ mod tests {
             speed: 0.8,
             semitones: 1.0,
             seed: 3,
+            tonality_hz: 0.0,
         };
         let build = |playhead| {
             WarpedLaneClip::new(
@@ -960,6 +967,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 3,
+                tonality_hz: 0.0,
             },
             WarpMode::Realtime,
             0,
@@ -988,6 +996,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 3,
+                tonality_hz: 0.0,
             },
             WarpMode::Realtime,
             0,
@@ -1078,6 +1087,73 @@ mod tests {
     }
 
     #[test]
+    fn one_prepared_loop_start_serves_every_wrap() {
+        // A loop wrap is a jump to the loop start. One prepare covers every lap:
+        // re-arming per wrap would replace the seam the wrap itself needs.
+        let _serial = serial();
+        let source = burst_source(80_000, 20_000);
+        let target = 19_000u64;
+        let mut reference = voice_at(&source, 1.0, 0.0, WarpMode::Offline, 0, target);
+        let want = render(&mut reference, target, 4000);
+
+        let mut voice = voice_at(&source, 1.0, 0.0, WarpMode::Realtime, 0, 0);
+        voice.prepare_jump_to(target);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while voice.seam_frames_ready() < 4000 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            voice.seam_frames_ready() >= 4000,
+            "the seam never became ready"
+        );
+
+        let _ = render(&mut voice, 0, 12_000);
+        for lap in 0..4 {
+            let before = voice.underruns();
+            let got = render(&mut voice, target, 4000);
+            assert_eq!(voice.underruns(), before, "lap {lap} underran");
+            assert_eq!(bits(&got), bits(&want), "lap {lap} differs from a restart");
+            // Play on past the wrap point so the next lap jumps back again.
+            let _ = render(&mut voice, target + 4000, 6000);
+        }
+    }
+
+    #[test]
+    fn texture_tonality_limit_changes_the_shift_and_stays_finite() {
+        let _serial = serial();
+        let source = burst_source(80_000, 20_000);
+        let render_with = |hz: f32| {
+            let mut voice = WarpedLaneClip::new(
+                placement(0, 40_000, 0),
+                Arc::clone(&source),
+                RATE,
+                WarpParams {
+                    speed: 1.0,
+                    semitones: 5.0,
+                    seed: 9,
+                    tonality_hz: hz,
+                },
+                WarpMode::Offline,
+                0,
+            )
+            .unwrap();
+            render(&mut voice, 19_000, 8000)
+        };
+        let tonal = render_with(0.0);
+        let texture = render_with(1500.0);
+        assert_ne!(bits(&tonal), bits(&texture), "the limit had no effect");
+        assert!(
+            texture
+                .iter()
+                .all(|f| f.left.is_finite() && f.right.is_finite())
+        );
+        assert!(
+            texture.iter().any(|f| f.left.abs() > 1e-4),
+            "texture is silent"
+        );
+    }
+
+    #[test]
     fn frames_outside_the_clip_are_silent_and_reversed_playback_is_refused() {
         let _serial = serial();
         let source = burst_source(80_000, 20_000);
@@ -1094,6 +1170,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 1,
+                tonality_hz: 0.0,
             },
             WarpMode::Offline,
             0,

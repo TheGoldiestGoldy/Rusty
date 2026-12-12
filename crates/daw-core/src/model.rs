@@ -2360,7 +2360,7 @@ impl AudioClip {
     /// existing path. The caller still needs a resident source.
     pub fn stretch_settings(&self) -> Option<&WarpSettings> {
         let warp = self.warp.as_ref()?;
-        (warp.mode == WarpMode::Tonal
+        (matches!(warp.mode, WarpMode::Tonal | WarpMode::Texture)
             && !warp.follow_tempo
             && !self.reversed
             && self.playback_rate() == 1.0)
@@ -2509,12 +2509,13 @@ mod tests {
         assert!(following.stretch_settings().is_none());
         assert!(following.warp_requested());
 
+        // Texture renders through the same voice with a tonality limit.
         let texture = warp_clip(WarpMode::Texture);
-        assert!(texture.stretch_settings().is_none());
-        assert!(
-            texture.warp_requested(),
-            "Texture is requested but not rendered yet"
-        );
+        assert!(texture.stretch_settings().is_some());
+        assert!(texture.warp_requested());
+        let mut texture_reversed = warp_clip(WarpMode::Texture);
+        texture_reversed.reversed = true;
+        assert!(texture_reversed.stretch_settings().is_none());
 
         for mode in [WarpMode::Off, WarpMode::Repitch] {
             let plain = warp_clip(mode);
