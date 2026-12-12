@@ -1933,9 +1933,22 @@ impl Studio {
                             band.left_center() + Vec2::new(6.0, 0.5),
                             egui::Align2::LEFT_CENTER,
                             clip_title.to_uppercase(), eg_mono(9.5), EG_VOID);
-                        if let ClipKind::Audio(a) = &clip.kind
-                            && let Some(tag) = audio_clip_tag(a)
-                        {
+                        let warp_note = match &clip.kind {
+                            ClipKind::Audio(a) if warp_unavailable(&self.media, a) => {
+                                Some("warp not available for this clip".to_string())
+                            }
+                            _ => None,
+                        };
+                        let clip_tag = match &clip.kind {
+                            ClipKind::Audio(a) => audio_clip_tag(a),
+                            ClipKind::Midi(_) => None,
+                        };
+                        let tag = [clip_tag, warp_note]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join("  ");
+                        if !tag.is_empty() {
                             painter.with_clip_rect(band.intersect(painter.clip_rect())).text(
                                 band.right_center() - Vec2::new(6.0, -0.5),
                                 egui::Align2::RIGHT_CENTER, tag, eg_mono(9.0), EG_VOID);

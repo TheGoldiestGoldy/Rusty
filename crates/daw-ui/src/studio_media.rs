@@ -577,3 +577,14 @@ fn clip_waveform_columns(
         })
         .collect()
 }
+
+/// True when the clip asks for a stretch that the arrangement cannot render
+/// for it (streamed or session source, reversed, varispeed, tempo following,
+/// or a mode this build lacks). Such a clip plays unwarped.
+fn warp_unavailable(media: &HashMap<PathBuf, PreparedAudio>, audio: &AudioClip) -> bool {
+    audio.warp_requested()
+        && !(audio.stretch_settings().is_some()
+            && media
+                .get(&audio.source)
+                .is_some_and(|prepared| matches!(prepared.asset.as_ref(), AudioAsset::Resident(_))))
+}

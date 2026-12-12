@@ -580,6 +580,19 @@ pub struct Studio {
     dirty: bool,
 }
 
+/// Warp parameters for a saved stretch: the stretch ratio is the source
+/// frames consumed per timeline frame, and the warp's own pitch and cents
+/// shift the output. The seed is the clip id, so a saved clip always renders
+/// the same way.
+fn warp_params(clip_id: u64, warp: &daw_core::WarpSettings) -> daw_engine::WarpParams {
+    daw_engine::WarpParams {
+        speed: warp.stretch_ratio.unwrap_or(1.0),
+        semitones: warp.pitch_semitones.clamp(-24.0, 24.0)
+            + warp.fine_cents.clamp(-50.0, 50.0) / 100.0,
+        seed: clip_id as u32,
+    }
+}
+
 impl Studio {
     /// Read the actual default output sink's sample rate, not an unrelated
     /// microphone's rate or the daemon's generic default specification.
@@ -2636,33 +2649,59 @@ impl Studio {
                                 continue;
                             };
                             let placement = self.arrangement_audio_placement(clip, audio)?;
-                            let clip = match prepared.asset.as_ref() {
-                                AudioAsset::Resident(asset) => {
-                                    daw_engine::LaneClipSource::Resident(
-                                        placement.resident(Arc::clone(&asset.frames)),
-                                    )
-                                }
-                                AudioAsset::Streamed(_) if stream_live => {
-                                    let voice = live_media
-                                        .arrangement
-                                        .remove(&clip.id)
-                                        .ok_or("missing prepared arrangement voice")?;
-                                    daw_engine::LaneClipSource::Streamed(Box::new(voice))
-                                }
-                                AudioAsset::Streamed(asset) if stream_offline => {
-                                    let source = daw_engine::OfflineLaneClip::new(
+                            // A stretch clip on a resident source renders through
+                            // the warp voice. Any failure plays it unwarped.
+                            let warped = match (prepared.asset.as_ref(), audio.stretch_settings()) {
+                                (AudioAsset::Resident(asset), Some(warp)) => {
+                                    daw_engine::WarpedLaneClip::new(
                                         placement,
-                                        asset,
-                                        audio.source.clone(),
+                                        Arc::clone(&asset.frames),
+                                        self.sample_rate,
+                                        warp_params(clip.id, warp),
+                                        if plugin_mode == PluginGraphMode::Offline {
+                                            daw_engine::WarpMode::Offline
+                                        } else {
+                                            daw_engine::WarpMode::Realtime
+                                        },
+                                        self.playhead_frame,
                                     )
-                                    .map_err(|error| {
-                                        format!("{}: {error}", audio.source.display())
-                                    })?;
-                                    daw_engine::LaneClipSource::Offline(Box::new(source))
+                                    .ok()
                                 }
-                                AudioAsset::Streamed(_) => daw_engine::LaneClipSource::Resident(
-                                    placement.resident(Arc::clone(&resident_pcm[&audio.source])),
-                                ),
+                                _ => None,
+                            };
+                            let clip = match warped {
+                                Some(voice) => daw_engine::LaneClipSource::Warped(Box::new(voice)),
+                                None => match prepared.asset.as_ref() {
+                                    AudioAsset::Resident(asset) => {
+                                        daw_engine::LaneClipSource::Resident(
+                                            placement.resident(Arc::clone(&asset.frames)),
+                                        )
+                                    }
+                                    AudioAsset::Streamed(_) if stream_live => {
+                                        let voice = live_media
+                                            .arrangement
+                                            .remove(&clip.id)
+                                            .ok_or("missing prepared arrangement voice")?;
+                                        daw_engine::LaneClipSource::Streamed(Box::new(voice))
+                                    }
+                                    AudioAsset::Streamed(asset) if stream_offline => {
+                                        let source = daw_engine::OfflineLaneClip::new(
+                                            placement,
+                                            asset,
+                                            audio.source.clone(),
+                                        )
+                                        .map_err(|error| {
+                                            format!("{}: {error}", audio.source.display())
+                                        })?;
+                                        daw_engine::LaneClipSource::Offline(Box::new(source))
+                                    }
+                                    AudioAsset::Streamed(_) => {
+                                        daw_engine::LaneClipSource::Resident(
+                                            placement
+                                                .resident(Arc::clone(&resident_pcm[&audio.source])),
+                                        )
+                                    }
+                                },
                             };
                             lane.push(clip);
                         }

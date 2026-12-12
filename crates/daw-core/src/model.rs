@@ -2354,6 +2354,28 @@ impl AudioClip {
         !self.reversed && self.playback_rate() == 1.0
     }
 
+    /// Warp settings the engine can render for this clip. Only `Tonal`
+    /// stretches, and only for a forward clip with no varispeed and no
+    /// tempo following (not implemented). `None` keeps the clip on its
+    /// existing path. The caller still needs a resident source.
+    pub fn stretch_settings(&self) -> Option<&WarpSettings> {
+        let warp = self.warp.as_ref()?;
+        (warp.mode == WarpMode::Tonal
+            && !warp.follow_tempo
+            && !self.reversed
+            && self.playback_rate() == 1.0)
+            .then_some(warp)
+    }
+
+    /// True when the clip asks for a stretch mode this build cannot render
+    /// on the clip's path. Shown to the user; the clip plays unwarped.
+    pub fn warp_requested(&self) -> bool {
+        matches!(
+            self.warp.as_ref().map(|warp| warp.mode),
+            Some(WarpMode::Tonal | WarpMode::Texture)
+        )
+    }
+
     /// Source frames consumed per timeline frame: 2^((st + cents/100)/12).
     /// Always finite and within the clamped repitch range.
     pub fn playback_rate(&self) -> f64 {
@@ -2441,6 +2463,76 @@ pub struct MidiNote {
 
 #[cfg(test)]
 mod tests {
+    fn warp_clip(mode: WarpMode) -> AudioClip {
+        AudioClip {
+            source: PathBuf::from("a.wav"),
+            warped: false,
+            warp: Some(WarpSettings {
+                mode,
+                follow_tempo: false,
+                source_bpm: None,
+                stretch_ratio: Some(1.5),
+                pitch_semitones: 3.0,
+                fine_cents: 0.0,
+                formant_preserve: false,
+                engine_rev: WARP_ENGINE_REV,
+            }),
+            source_offset_frames: 0,
+            placement_offset_ns: 0,
+            gain: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            reversed: false,
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
+            crossfade_in_ms: None,
+            crossfade_curve: CrossfadeCurve::EqualPower,
+        }
+    }
+
+    #[test]
+    fn only_forward_tonal_clips_without_varispeed_stretch() {
+        let tonal = warp_clip(WarpMode::Tonal);
+        assert!(tonal.stretch_settings().is_some());
+        assert!(tonal.warp_requested());
+
+        let mut reversed = warp_clip(WarpMode::Tonal);
+        reversed.reversed = true;
+        assert!(reversed.stretch_settings().is_none());
+
+        let mut varispeed = warp_clip(WarpMode::Tonal);
+        varispeed.pitch_semitones = 2.0;
+        assert!(varispeed.stretch_settings().is_none());
+
+        let mut following = warp_clip(WarpMode::Tonal);
+        following.warp.as_mut().unwrap().follow_tempo = true;
+        assert!(following.stretch_settings().is_none());
+        assert!(following.warp_requested());
+
+        let texture = warp_clip(WarpMode::Texture);
+        assert!(texture.stretch_settings().is_none());
+        assert!(
+            texture.warp_requested(),
+            "Texture is requested but not rendered yet"
+        );
+
+        for mode in [WarpMode::Off, WarpMode::Repitch] {
+            let plain = warp_clip(mode);
+            assert!(plain.stretch_settings().is_none());
+            assert!(!plain.warp_requested());
+        }
+    }
+
+    #[test]
+    fn warp_block_is_omitted_when_absent_and_keeps_varispeed_fields() {
+        let mut plain = warp_clip(WarpMode::Off);
+        plain.warp = None;
+        plain.pitch_semitones = -2.0;
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("\"warp\""));
+        assert!(json.contains("pitch_semitones"));
+    }
+
     use super::*;
 
     #[test]
