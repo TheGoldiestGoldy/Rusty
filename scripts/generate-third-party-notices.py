@@ -64,7 +64,7 @@ NON_CARGO_COMPONENTS = [
     {
         "component": "GNU C++ standard library (libstdc++)",
         "licence": "GPL-3.0-or-later WITH GCC-exception-3.1",
-        "linkage": "System dynamic runtime needed by the C++ stretch shim once it is linked into a shipped binary",
+        "linkage": "Statically linked into shipped binaries (daw-stretch build.rs, cpp_link_stdlib_static); the GCC Runtime Library Exception permits this without copyleft spread to Rusty code",
         "source": "https://gcc.gnu.org/",
     },
     {
