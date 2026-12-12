@@ -31,6 +31,7 @@ pub mod session;
 pub mod sfz;
 
 pub mod snapshot;
+pub mod spatial_fx;
 pub mod time;
 pub mod utility;
 
@@ -61,10 +62,10 @@ pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, pro
 pub use model::{
     AbSide, ArrangementLoop, AudioClip, AutomationBend, AutomationLane, AutomationPoint,
     AutomationSegment, AutomationTarget, BuiltinEffect, BuiltinEffectKind, ClapLiveInsert, Clip,
-    ClipKind, CrossfadeCurve, DeviceAbSide, FrozenRender, MAX_RETURNS, Marker, MasterChannel,
-    MidiClip, MidiEffect, MidiEffectKind, MidiNote, Project, RecordInputChannels, SidechainConfig,
-    TakeLane, TimelineColor, Track, TrackDeviceChain, TrackEffectRef, TrackEffectSlot, TrackKind,
-    TrackSend, thinned_envelope_points,
+    ClipEnvelope, ClipKind, CrossfadeCurve, DeviceAbSide, FrozenRender, MAX_RETURNS, Marker,
+    MasterChannel, MidiClip, MidiEffect, MidiEffectKind, MidiNote, Project, RecordInputChannels,
+    SidechainConfig, TakeLane, TimelineColor, Track, TrackDeviceChain, TrackEffectRef,
+    TrackEffectSlot, TrackKind, TrackSend, thinned_envelope_points,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use note_tools::{

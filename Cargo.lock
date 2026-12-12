@@ -855,6 +855,7 @@ dependencies = [
  "hound",
  "jack",
  "libc",
+ "realfft",
  "pipewire",
  "rtrb 0.4.1",
  "rubato",

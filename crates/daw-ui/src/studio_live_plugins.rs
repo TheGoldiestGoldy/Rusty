@@ -357,6 +357,69 @@ fn prepare_offline_plugin(
     prepare_live_plugin(insert, rate, instrument, true)
 }
 
+/// Session automation can temporarily control the same worker as the audio
+/// insert. Serialize its latest manual values in an isolated offline worker
+/// initialized with the freshly captured opaque state. A live modulation value can
+/// never become the manual baseline through a project save.
+fn capture_project_insert_state(
+    insert: &ClapLiveInsert,
+    rate: u32,
+    live: &LivePluginControl,
+    format: &str,
+    class_id: &str,
+) -> Result<Vec<u8>, String> {
+    let timeout = Duration::from_millis(1_200);
+    let opaque = live.capture_state(timeout)?;
+    if !live.has_session_automation() {
+        return Ok(opaque);
+    }
+
+    let values = live.manual_parameter_values()?;
+    if values.is_empty() {
+        return Ok(opaque);
+    }
+    let mut snapshot = insert.clone();
+    snapshot.class_id = class_id.to_owned();
+    snapshot.state = if opaque.is_empty() {
+        None
+    } else {
+        Some(daw_core::plugin_state::PluginStateBlob::from_bytes(
+            format, class_id.to_owned(), rate, &opaque,
+        )?)
+    };
+    let (mut effect, control, runtime) = prepare_offline_plugin(&snapshot, rate, false)?;
+    capture_after_parameter_replay(&mut effect, &control, runtime.bridge_delay_blocks, &values, timeout)
+}
+
+fn capture_after_parameter_replay(
+    effect: &mut LivePluginEffect,
+    control: &LivePluginControl,
+    delay_blocks: usize,
+    values: &[(u32, f64)],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let missed = effect.missed_counter();
+    let before = missed.load(Ordering::Relaxed);
+    for batch in values.chunks(daw_engine::plugin_params::LIVE_PARAM_CAPACITY) {
+        for &(id, value) in batch {
+            effect.param(id, value);
+        }
+        for _ in 0..LIVE_BLOCK {
+            effect.process(daw_engine::StereoFrame::ZERO);
+        }
+    }
+    // Read through the first output sample of the last submitted block.
+    // Offline `process` waits for this sequenced worker reply. An empty
+    // pipe receive may otherwise dispatch Save ahead of the final batch.
+    for _ in 0..delay_blocks.saturating_sub(1) * LIVE_BLOCK + 1 {
+        effect.process(daw_engine::StereoFrame::ZERO);
+    }
+    if missed.load(Ordering::Relaxed) != before {
+        return Err("plug-in worker did not acknowledge the saved parameter values".into());
+    }
+    control.capture_state(timeout)
+}
+
 /// Validate the *identity* as well as the encoding before handing untrusted
 /// native state to a third-party worker. Old state without a UID is accepted
 /// for backwards compatibility; current saves always include their class ID.
@@ -1335,6 +1398,46 @@ mod live_clap_tests {
         }
     }
 
+    #[test]
+    fn parameter_replay_waits_for_the_last_processed_block_before_save() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        let control = effect.control();
+        let bridge_control = control.clone();
+        let delay = daw_engine::live_plugin::LIVE_DELAY / LIVE_BLOCK;
+        effect.enable_offline_wait();
+        effect.set_bridge_delay_blocks(delay);
+        let values = (0..=daw_engine::plugin_params::LIVE_PARAM_CAPACITY as u32)
+            .map(|id| (id, 0.25))
+            .collect::<Vec<_>>();
+        let last = values.last().unwrap().0;
+        let bridge = std::thread::spawn(move || {
+            let mut last_value = None;
+            while !worker.stopped() {
+                if let Some(block) = worker.recv() {
+                    if let Some(param) = block.param_events().iter().find(|param| param.id == last) {
+                        // Force the final audio reply to lag behind submission.
+                        std::thread::sleep(Duration::from_millis(25));
+                        if let Some(request) = bridge_control.take_state_request() {
+                            bridge_control.deliver_state(request, Err("state overtook the final parameter block".into()));
+                        }
+                        last_value = Some(param.value);
+                    }
+                    assert!(worker.send(block));
+                }
+                if let Some(request) = bridge_control.take_state_request() {
+                    let state = last_value.map(|value| value.to_le_bytes().to_vec())
+                        .ok_or_else(|| "state overtook parameter replay".to_owned());
+                    bridge_control.deliver_state(request, state);
+                }
+                std::thread::yield_now();
+            }
+        });
+        let result = capture_after_parameter_replay(&mut effect, &control, delay, &values, Duration::from_secs(1));
+        drop(effect);
+        bridge.join().unwrap();
+        assert_eq!(result.unwrap(), 0.25_f64.to_le_bytes());
+    }
+
     /// Acceptance (brief 300): state saved through the production control path
     /// survives a cold reopen, and normal playback and offline export render
     /// the same samples through the real isolated worker.
@@ -1344,16 +1447,49 @@ mod live_clap_tests {
             return;
         };
         // Session one: move the gain knob to 2.0 and save through the control path.
-        let first = filestate_insert(&bundle);
+        let mut first = filestate_insert(&bundle);
+        first.uid = 42;
         let (effect, control, runtime) = prepare_offline_plugin(&first, 48_000, false).unwrap();
         assert!(control.set_param(2, 0.5));
-        // The graph stays alive: project save captures state from a running worker.
-        let mut graph = tone_graph_through(effect);
-        for frame in 0..4_096_u64 {
-            graph.render_frame(frame);
-        }
-        let bytes = control.capture_state(Duration::from_millis(1_500)).unwrap();
-        drop(graph);
+        use daw_engine::session::{SessionClock, SessionEnvelope, SessionLane, SessionLaunch, SessionVoice, TrackLaunch};
+        let mut frames = vec![StereoFrame { left: 0.2, right: 0.2 }; 8_192];
+        // The fixture changes an opaque file-backed polarity flag only
+        // after the envelope has begun, independently of any control port.
+        frames[4_200] = StereoFrame { left: 0.95, right: 0.95 };
+        let mut node = NodeSpec::audio(9, Source::Samples { frames: frames.into(), start_frame: 0 });
+        node.effects.add_live(effect);
+        let clip = Clip {
+            id: 8, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::default()), scale_override: None,
+            envelopes: Vec::new(), groove: None, color: None, take_id: None,
+        };
+        let mut lane = AutomationLane::new(AutomationTarget::PluginParam { insert_uid: 42, param_id: 2 });
+        lane.set_point(MusicalTime::ZERO, 0.0);
+        let voice = SessionVoice::new(&clip).with_envelopes(vec![SessionEnvelope::new(
+            9, AutomationParam::Plugin { insert: 42, param: 2 },
+            daw_core::ClipEnvelope { lane, loop_ticks: None },
+        )]);
+        let clock = Arc::new(SessionClock::new(&daw_core::TempoMap::default(), 48_000).unwrap());
+        node.session = Some(SessionLane::new(clock, 0, vec![voice], None));
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(node).add_node(NodeSpec::master(MASTER_ID)).route(9, MASTER_ID, 1.0);
+        // The Session clip drives the authoritative worker's gain to zero.
+        // Project state must still capture manually selected gain 2.0.
+        let (mut driver, mut engine) = daw_engine::create_engine(builder.build().unwrap());
+        driver.immediate(EngineCommand::Play).unwrap();
+        let mut scratch = vec![0.0; 8_192];
+        engine.process_interleaved(&mut scratch, 2);
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(8);
+        driver.launch_session(launch).unwrap();
+        engine.process_interleaved(&mut scratch, 2);
+        assert!(control.has_session_automation());
+        assert!(scratch[4_096..].iter().all(|sample| sample.abs() < 0.0001));
+        let bytes = capture_project_insert_state(
+            &first, 48_000, &control, daw_core::plugin_state::FORMAT_LV2, &runtime.class_id,
+        ).unwrap();
+        drop(engine);
+        drop(driver);
         assert!(bytes.starts_with(b"RLV3"), "state is URI keyed");
         let blob = daw_core::plugin_state::PluginStateBlob::from_bytes(
             daw_core::plugin_state::FORMAT_LV2,
@@ -1399,13 +1535,13 @@ mod live_clap_tests {
         assert_eq!(playback.len(), exported.len());
         for n in 0..frames - delay.max(export_delay) {
             assert!(
-                (playback[n + delay] - 2.0 * tone[n]).abs() < 1e-5,
-                "restored gain did not apply at {n}: {} vs {}",
+                (playback[n + delay] + 2.0 * tone[n]).abs() < 1e-5,
+                "saved manual gain and live polarity did not both apply at {n}: {} vs {}",
                 playback[n + delay],
-                2.0 * tone[n]
+                -2.0 * tone[n]
             );
             assert!(
-                (exported[n + export_delay] - 2.0 * tone[n]).abs() < 1e-5,
+                (exported[n + export_delay] + 2.0 * tone[n]).abs() < 1e-5,
                 "export differs from the restored gain at {n}"
             );
         }

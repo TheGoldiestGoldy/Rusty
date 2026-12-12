@@ -495,6 +495,7 @@ pub fn session_graph(tracks: u32, assets: &Assets) -> AudioGraph {
                 duration: MusicalTime::from_ticks(bar_ticks),
                 kind: ClipKind::Midi(MidiClip::new(if midi { notes } else { Vec::new() })),
                 scale_override: None,
+                envelopes: Vec::new(),
                 take_id: None,
                 groove: None,
                 color: None,

@@ -407,7 +407,17 @@ impl Project {
             .chain(
                 self.tracks
                     .iter()
-                    .flat_map(|track| &track.automation)
+                    .flat_map(|track| {
+                        track.automation.iter().chain(
+                            track
+                                .clips
+                                .iter()
+                                .chain(track.session_slots.values())
+                                .flat_map(|clip| {
+                                    clip.envelopes.iter().map(|envelope| &envelope.lane)
+                                }),
+                        )
+                    })
                     .chain(&self.master.automation)
                     .filter_map(|lane| lane.target.device_uid()),
             )
@@ -479,7 +489,12 @@ impl Project {
                 TrackEffectRef::Plugin(_) => true,
             });
         }
-        for lane in &mut copy.automation {
+        let clip_lanes = copy
+            .clips
+            .iter_mut()
+            .chain(copy.session_slots.values_mut())
+            .flat_map(|clip| clip.envelopes.iter_mut().map(|envelope| &mut envelope.lane));
+        for lane in copy.automation.iter_mut().chain(clip_lanes) {
             if let AutomationTarget::DeviceParam { device_uid, .. } = &mut lane.target
                 && *device_uid != 0
                 && let Some(Some(fresh)) = remap.get(device_uid)
@@ -1735,6 +1750,10 @@ pub enum BuiltinEffectKind {
     /// Channel utility: gain, balance, width, mono, bass mono, phase,
     /// L/R swap and a DC filter.
     Utility,
+    Convolution,
+    PlateHall,
+    Spectrum,
+    Tuner,
 }
 
 /// MIDI processors that run before a MIDI track's instrument.
@@ -1863,6 +1882,10 @@ impl BuiltinEffectKind {
             Self::Bitcrusher => "BITCRUSH",
             Self::Chorus => "CHORUS",
             Self::Utility => "UTILITY",
+            Self::Convolution => "convolution",
+            Self::PlateHall => "plate / hall",
+            Self::Spectrum => "spectrum",
+            Self::Tuner => "tuner",
         }
     }
 }
@@ -1909,6 +1932,12 @@ pub struct BuiltinEffect {
     /// UTILITY device knobs. Written only when changed.
     #[serde(default, skip_serializing_if = "crate::UtilityParams::is_default")]
     pub utility: crate::UtilityParams,
+    /// Prepared spatial controls and an optional project-owned IR.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::spatial_fx::SpatialFxParams::is_default"
+    )]
+    pub spatial: crate::spatial_fx::SpatialFxParams,
 }
 
 /// External key for a compressor. The key is the source track's signal
@@ -2019,7 +2048,9 @@ impl BuiltinEffect {
             enabled: true,
             gains_db: [0.0; 8],
             wet: match kind {
-                BuiltinEffectKind::GuitarReverb => 0.30,
+                BuiltinEffectKind::GuitarReverb
+                | BuiltinEffectKind::Convolution
+                | BuiltinEffectKind::PlateHall => 0.30,
                 BuiltinEffectKind::Delay => 0.25,
                 BuiltinEffectKind::Chorus => 0.40,
                 BuiltinEffectKind::Saturator | BuiltinEffectKind::Bitcrusher => 1.0,
@@ -2027,9 +2058,14 @@ impl BuiltinEffect {
             },
             decay_s: match kind {
                 BuiltinEffectKind::GuitarReverb => 2.1,
+                BuiltinEffectKind::PlateHall => 1.3,
                 _ => 1.8,
             },
-            tone: 0.5,
+            tone: if kind == BuiltinEffectKind::Convolution {
+                0.25
+            } else {
+                0.5
+            },
             threshold_db: default_comp_threshold(),
             ratio: default_comp_ratio(),
             attack_ms: default_comp_attack(),
@@ -2041,7 +2077,24 @@ impl BuiltinEffect {
             sidechain: None,
             beat: crate::BeatFxParams::default(),
             utility: crate::UtilityParams::default(),
+            spatial: crate::spatial_fx::SpatialFxParams::default(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipEnvelope {
+    pub lane: AutomationLane,
+    /// Omitted for a curve linked to the length of its clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_ticks: Option<std::num::NonZeroU64>,
+}
+
+impl ClipEnvelope {
+    pub fn length(&self, clip_ticks: i64) -> i64 {
+        self.loop_ticks.map_or(clip_ticks.max(1), |ticks| {
+            i64::try_from(ticks.get()).unwrap_or(i64::MAX)
+        })
     }
 }
 
@@ -2058,6 +2111,9 @@ pub struct Clip {
     /// Per-clip colour override. `None` follows the track colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<TimelineColor>,
+    /// Clip-local automation, copied along with this clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub envelopes: Vec<ClipEnvelope>,
     /// The take lane this comp segment was cut from (schema 10). `None` for
     /// every other clip, including a flattened comp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2883,6 +2939,7 @@ mod controller_persistence_tests {
             duration: MusicalTime::from_ticks(3840),
             kind: ClipKind::Midi(midi),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

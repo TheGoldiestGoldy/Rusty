@@ -1847,6 +1847,7 @@ impl Studio {
                         duration: MusicalTime::from_ticks(ticks),
                         kind: ClipKind::Audio(audio),
                         scale_override: None,
+                        envelopes: Vec::new(),
                         take_id: None,
                         groove: None,
                         color: None,
@@ -2100,6 +2101,7 @@ mod recorder_tests {
             id: 20, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Audio(AudioClip::new(source_path)),
             scale_override: None, groove: None,
+            envelopes: Vec::new(),
             take_id: None,
             color: None,
         });
@@ -2847,6 +2849,7 @@ mod recorder_tests {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

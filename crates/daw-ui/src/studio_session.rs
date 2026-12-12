@@ -59,6 +59,27 @@ fn follow_step_combo(
 }
 
 impl Studio {
+    fn back_to_arrangement(&mut self) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.error = Some("finish the current take before returning to arrangement".into());
+            return;
+        }
+        self.change_view(View::Arrangement);
+        if self.playing && self.playback_view == View::Session {
+            // Compile/queue the ordinary Arrangement graph and sequencer
+            // through the existing transport-preserving handover.
+            self.playback_view = View::Arrangement;
+            if self.live_rebuild() {
+                self.session_active.clear();
+                self.session_scene = None;
+                self.status = "arrangement is playing".into();
+            } else {
+                self.playback_view = View::Session;
+                self.error = Some("could not return playback to arrangement. try again.".into());
+            }
+        }
+    }
+
     fn change_view(&mut self, next: View) {
         if self.view == next {
             return;
@@ -148,6 +169,7 @@ impl Studio {
                 duration: MusicalTime::from_ticks(4 * self.bar_ticks()),
                 kind: ClipKind::Midi(MidiClip::default()),
                 scale_override: self.project.global_scale,
+                envelopes: Vec::new(),
                 take_id: None,
                 groove: None,
                 color: None,
@@ -204,6 +226,7 @@ impl Studio {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1515,6 +1538,7 @@ mod piano_tests {
                         duration: MusicalTime::from_ticks(4 * PPQ),
                         kind: ClipKind::Midi(MidiClip::default()),
                         scale_override: None,
+                        envelopes: Vec::new(),
                         take_id: None,
                         groove: None,
                         color: None,

@@ -542,6 +542,7 @@ pub struct LivePluginControl {
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
     editor_baseline_pending: Arc<AtomicU64>,
     automation_generation: Arc<AtomicU32>,
+    session_automation_used: Arc<AtomicBool>,
     refresh_request: Arc<AtomicBool>,
     /// Editor command waiting for the bridge (the latest one wins).
     editor_command: Arc<Mutex<Option<EditorCommand>>>,
@@ -562,6 +563,23 @@ impl std::fmt::Debug for LivePluginControl {
 }
 
 impl LivePluginControl {
+    pub fn has_session_automation(&self) -> bool {
+        self.session_automation_used.load(Ordering::Acquire)
+    }
+
+    pub fn manual_parameter_values(&self) -> Result<Vec<(u32, f64)>, String> {
+        self.manual_params
+            .lock()
+            .map_err(|_| "Plug-in manual parameter table is unavailable".into())
+            .map(|writer| {
+                writer
+                    .values
+                    .iter()
+                    .map(|(&id, &value)| (id, value))
+                    .collect()
+            })
+    }
+
     /// Ask the worker for a native state snapshot and wait (bounded) for it.
     /// Intended for project save on the UI thread, never for the audio callback.
     pub fn capture_state(&self, timeout: Duration) -> Result<Vec<u8>, String> {
@@ -1027,6 +1045,12 @@ impl LivePluginEffect {
 
     pub fn key(&self) -> u64 {
         self.key
+    }
+
+    pub fn mark_session_automation(&self) {
+        self.control
+            .session_automation_used
+            .store(true, Ordering::Release);
     }
 
     /// Bind this insert to a key route slot. Called on the control thread
@@ -1543,6 +1567,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         param_sender: Arc::new(Mutex::new(param_tx)),
         editor_baseline_pending: Arc::new(AtomicU64::new(0)),
         automation_generation: Arc::new(AtomicU32::new(0)),
+        session_automation_used: Arc::default(),
         refresh_request: Arc::new(AtomicBool::new(false)),
         editor_command: Arc::new(Mutex::new(None)),
         editor_state: Arc::new(AtomicU8::new(EditorState::Closed as u8)),

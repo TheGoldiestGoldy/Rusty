@@ -6,7 +6,7 @@
 //! the snapshot while the editor keeps working on the live project.
 
 use crate::{ClipKind, Project, Track};
-use std::sync::Arc;
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 /// The whole project, with tracks shared between snapshots.
 #[derive(Clone, Debug)]
@@ -132,6 +132,51 @@ impl ProjectSnapshot {
             {
                 let relative = relative.to_path_buf();
                 Arc::make_mut(track).frozen.as_mut().unwrap().path = relative;
+            }
+        }
+    }
+
+    /// Keep a relocated impulse's identity across a group of shared snapshots.
+    /// Each changed track or settings record gets one replacement Arc.
+    pub fn relocate_impulses<'a>(
+        snapshots: impl IntoIterator<Item = &'a mut Self>,
+        rewrites: &[(PathBuf, PathBuf)],
+    ) {
+        let needs_relocation = |effects: &[crate::BuiltinEffect]| {
+            effects.iter().any(|effect| {
+                effect
+                    .spatial
+                    .response
+                    .path()
+                    .is_some_and(|path| rewrites.iter().any(|(source, _)| source == path))
+            })
+        };
+        let mut tracks = HashMap::new();
+        let mut settings = HashMap::new();
+        for snapshot in snapshots {
+            if needs_relocation(&snapshot.meta.master.effects) {
+                let replacement =
+                    settings
+                        .entry(Arc::as_ptr(&snapshot.meta))
+                        .or_insert_with(|| {
+                            let mut meta = (*snapshot.meta).clone();
+                            crate::spatial_fx::relocate_impulse_paths(
+                                &mut meta.master.effects,
+                                rewrites,
+                            );
+                            Arc::new(meta)
+                        });
+                snapshot.meta = Arc::clone(replacement);
+            }
+            for track in &mut snapshot.tracks {
+                if needs_relocation(&track.effects) {
+                    let replacement = tracks.entry(Arc::as_ptr(track)).or_insert_with(|| {
+                        let mut track = (**track).clone();
+                        crate::spatial_fx::relocate_impulse_paths(&mut track.effects, rewrites);
+                        Arc::new(track)
+                    });
+                    *track = Arc::clone(replacement);
+                }
             }
         }
     }
@@ -545,6 +590,14 @@ pub fn track_bytes(track: &Track) -> usize {
     use std::mem::size_of;
     let clip_bytes = |clip: &crate::Clip| {
         size_of::<crate::Clip>()
+            + clip
+                .envelopes
+                .iter()
+                .map(|envelope| {
+                    size_of::<crate::ClipEnvelope>()
+                        + envelope.lane.points.len() * size_of::<crate::AutomationPoint>()
+                })
+                .sum::<usize>()
             + match &clip.kind {
                 ClipKind::Midi(midi) => {
                     midi.notes.len() * size_of::<crate::MidiNote>()

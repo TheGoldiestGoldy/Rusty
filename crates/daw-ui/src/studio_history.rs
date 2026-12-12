@@ -154,6 +154,20 @@ impl ProjectHistory {
         self.last.clone()
     }
 
+    fn relocate_impulses(&mut self, project: &mut Project, rewrites: &[(PathBuf, PathBuf)]) {
+        if rewrites.is_empty() {
+            return;
+        }
+        crate::project_media::apply_impulse_rewrites(project, rewrites);
+        ProjectSnapshot::relocate_impulses(
+            std::iter::once(&mut self.last).chain(
+                self.pending.iter_mut().chain(&mut self.undo).chain(&mut self.redo)
+                    .map(|entry| &mut entry.project),
+            ),
+            rewrites,
+        );
+    }
+
     fn revision(&self) -> u64 { self.revision }
 
     /// Number of undoable steps: the index of the current state.
@@ -368,6 +382,7 @@ mod history_tests {
                 start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             }], ..Default::default()}),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -466,6 +481,7 @@ mod history_tests {
             take_id: None,
             groove: None,
             color: None,
+            envelopes: Vec::new(),
         });
         project.tracks.push(track);
         let mut history = ProjectHistory::new(&project);
