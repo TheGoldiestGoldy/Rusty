@@ -162,11 +162,17 @@ figcaption { font-size: 14px; color: var(--ash); margin-top: 12px; }
   text-transform: uppercase;
 }
 .beat-screen-label { grid-column: 1 / -1; color: var(--ash); letter-spacing: .08em; }
-.beat-cat { width: 43px; height: 25px; overflow: visible; }
+.beat-cat {
+  width: 43px;
+  height: 25px;
+  overflow: visible;
+  color: var(--ember);
+  filter: drop-shadow(0 0 2px var(--ember)) drop-shadow(0 0 5px #ff5a1f80);
+}
 .cat-pose-b { display: none; }
 .beat-screen[data-pose="b"] .cat-pose-a { display: none; }
 .beat-screen[data-pose="b"] .cat-pose-b { display: initial; }
-.beat-screen-step { color: var(--amber); text-align: right; }
+.beat-screen-step { color: var(--ember-hi); text-align: right; text-shadow: 0 0 5px var(--ember); }
 .rack-timing { margin-left: auto; }
 .rack-kit, .rack-meter, .knob-label { font: 500 11px var(--mono); color: var(--ash); }
 .rack-kit, .rack-meter { display: flex; align-items: center; gap: 8px; }
