@@ -51,7 +51,9 @@ fn main() {
         .flag_if_supported("-ffp-contract=off")
         // Link libstdc++ statically so shipped binaries need no system
         // libstdc++ at run time (GPL-3.0-or-later with the GCC Runtime Library
-        // Exception; see THIRD_PARTY_NOTICES.md).
+        // Exception; see THIRD_PARTY_NOTICES.md). Build-time consequence: the
+        // build machine needs libstdc++.a (GCC static runtime package). This is
+        // a release decision, owner-vetoable; see the PR description.
         .cpp_link_stdlib_static(true);
     if std::env::var_os("CARGO_FEATURE_ALLOC_PROBE").is_some() {
         build.define("SS_ALLOC_PROBE", None);
