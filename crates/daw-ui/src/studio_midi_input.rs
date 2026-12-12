@@ -1023,13 +1023,18 @@ impl Studio {
                 if ui.checkbox(&mut enabled, &name).changed() {
                     if enabled {
                         match crate::midi_clock_out::ClockPort::open(name.clone()) {
-                            Ok(output) => { self.midi_clock_outputs.insert(name.clone(), output); }
+                            Ok(mut output) => {
+                                output.offset_ms = self.midi_clock_offsets.get(&name).copied().unwrap_or(0);
+                                self.midi_clock_outputs.insert(name.clone(), output);
+                            }
                             Err(error) => { self.error = Some(error); }
                         }
                     } else { self.midi_clock_outputs.remove(&name); }
                 }
                 if let Some(output) = self.midi_clock_outputs.get_mut(&name) {
-                    ui.add(egui::DragValue::new(&mut output.offset_ms).range(-250..=250).prefix("offset ").suffix(" ms"));
+                    if ui.add(egui::DragValue::new(&mut output.offset_ms).range(-250..=250).prefix("offset ").suffix(" ms")).changed() {
+                        self.midi_clock_offsets.insert(name.clone(),output.offset_ms);
+                    }
                 }
             });
         }

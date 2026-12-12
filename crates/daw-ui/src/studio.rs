@@ -347,6 +347,7 @@ pub struct Studio {
     external_clock: ExternalClock,
     /// Hardware MIDI outputs for external instruments, keyed by port name.
     midi_outputs: BTreeMap<String, MidiOutputConnection>,
+    midi_clock_offsets: BTreeMap<String,i32>,
     midi_clock_outputs: BTreeMap<String, crate::midi_clock_out::ClockPort>,
     /// External notes by (input port, input channel, note), so a release
     /// reaches the output that received the note even after a route or track
@@ -1193,6 +1194,7 @@ impl Studio {
             external_clock: Default::default(),
             midi_outputs: BTreeMap::new(),
             midi_clock_outputs: BTreeMap::new(),
+            midi_clock_offsets: BTreeMap::new(),
             midi_external_held: HashMap::new(),
             midi_ports,
             midi_port_targets: BTreeMap::new(),

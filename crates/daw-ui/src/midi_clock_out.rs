@@ -120,6 +120,32 @@ impl Schedule {
         Ok(())
     }
 
+    // A receiver can only address six-clock steps with SPP. Resume on the
+    // next representable boundary, with the following clock as its first pulse.
+    fn reposition(
+        &mut self,
+        timeline: &TempoTimeline,
+        frame: u64,
+        mut send: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let tick = if frame == 0 {
+            0
+        } else {
+            timeline.next_grid(frame - 1, PPQ / 4)
+        };
+        let position = tick / (PPQ / 4);
+        if position > 16383 {
+            return Err("MIDI song position exceeds the 14-bit destination range".into());
+        }
+        send(&[0xf2, (position & 127) as u8, (position >> 7) as u8])?;
+        send(&[0xfb])?;
+        self.next = Some(ClockPulse::at_or_after(
+            timeline,
+            timeline.frame_at_tick(tick),
+        ));
+        Ok(())
+    }
+
     fn poll(
         &mut self,
         source: &Source,
@@ -146,13 +172,10 @@ impl Schedule {
             };
             if frame == 0 {
                 send(&[0xfa])?;
+                self.next = Some(ClockPulse::at_or_after(&source.timeline, 0));
             } else {
-                let tick = source.timeline.position_at_frame(frame as f64).0;
-                let spp = (tick / (PPQ / 4) as f64).floor().clamp(0., 16383.) as u16;
-                send(&[0xf2, (spp & 127) as u8, (spp >> 7) as u8])?;
-                send(&[0xfb])?;
+                self.reposition(&source.timeline, frame, &mut send)?;
             }
-            self.next = Some(ClockPulse::at_or_after(&source.timeline, frame));
             self.origin = Some(origin);
         }
         let cursor = self.next.as_mut().unwrap();
@@ -167,10 +190,12 @@ impl Schedule {
                 .project_frame
                 .saturating_add((elapsed_ns * f64::from(rate) / 1e9) as u64);
             if cursor.frame(&source.timeline, offset) <= now_frame {
-                *cursor = ClockPulse::at_or_after(
+                send(&[0xfc])?;
+                self.reposition(
                     &source.timeline,
                     now_frame.saturating_add(1).saturating_add_signed(-offset),
-                );
+                    &mut send,
+                )?;
             }
             return Ok(Duration::ZERO);
         }
@@ -353,5 +378,54 @@ mod alsa_clock_test {
             .count();
         assert!(pulses >= 2, "{messages:?}");
         eprintln!("private ALSA destination received Start, {pulses} timing clocks, Stop");
+    }
+}
+
+#[cfg(test)]
+mod reposition_tests {
+    use super::*;
+    use daw_engine::LiveClock;
+    #[test]
+    fn late_dispatch_reanchors_receiver_at_the_next_six_clock_boundary() {
+        let source = Source {
+            telemetry: None,
+            timeline: TempoTimeline::new(&TempoMap::default(), 48000).unwrap(),
+            start_frame: 0,
+            offset_ms: 0,
+        };
+        let mut schedule = Schedule {
+            first_play: true,
+            ..Schedule::default()
+        };
+        let mut clock = LiveClock::new(48000);
+        let mut events = Vec::new();
+        for frame in [0_u64, 3700, 5999, 6000] {
+            let time = frame * 1_000_000_000 / 48000;
+            clock.update(time, frame, 128);
+            let snap = LiveClockSnapshot {
+                clock,
+                latency: 128,
+                project_frame: frame,
+                playing: true,
+            };
+            schedule
+                .poll(&source, snap, time, |bytes| {
+                    events.push((frame, bytes.to_owned()));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            events,
+            [
+                (0, vec![0xfa]),
+                (0, vec![0xf8]),
+                (3700, vec![0xf8]),
+                (3700, vec![0xfc]),
+                (3700, vec![0xf2, 1, 0]),
+                (3700, vec![0xfb]),
+                (6000, vec![0xf8])
+            ]
+        );
     }
 }
