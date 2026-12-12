@@ -11,6 +11,7 @@ struct PluginWindows {
     /// Searchable "Insert plug-in on selected track" picker.
     picker: bool,
     picker_query: String,
+    picker_rack: Option<PluginInsertTarget>,
     /// The former bottom-panel plug-in section: bundle, classes, offline
     /// render and the track's live insert.
     tools: bool,
@@ -26,10 +27,35 @@ struct PluginInsertTarget {
     /// A drop between cards inserts before this stable project ID. The
     /// target is checked again after the asynchronous class inspection.
     before: Option<TrackEffectRef>,
+    rack: Option<RackPluginPlacement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RackPluginPlacement {
+    rack_uid: u64,
+    chain_uid: u64,
+    instrument: bool,
+}
+
+impl RackPluginPlacement {
+    fn chain(self, track: &Track) -> Option<&RackChain> {
+        track.racks.iter().find_map(|rack| rack.rack(self.rack_uid))?
+            .chains.iter().find(|chain| chain.uid == self.chain_uid)
+    }
 }
 
 impl PluginInsertTarget {
+    fn on_track(track_id: u64, before: Option<TrackEffectRef>) -> Self {
+        Self { track_id, before, rack: None }
+    }
+
     fn fits(self, track: &Track, class: &PluginClass) -> bool {
+        if let Some(placement) = self.rack {
+            return placement.chain(track).is_some_and(|chain| {
+                (!placement.instrument || matches!(chain.instrument, Some(RackInstrument::Sine)))
+                    && class.supports_track(placement.instrument)
+            });
+        }
         if track.kind != TrackKind::Midi {
             return class.supports_track(false);
         }
@@ -144,6 +170,7 @@ impl Studio {
                 .clicked()
             {
                 self.plugin_windows.picker = true;
+                self.plugin_windows.picker_rack = None;
                 ui.close();
             }
             if ui
@@ -221,13 +248,22 @@ impl Studio {
             self.status = "select a track to put the plug-in on".into();
             return;
         };
+        self.request_plugin_at(path, PluginInsertTarget::on_track(track_id, before));
+    }
+
+    fn request_plugin_at(&mut self, path: PathBuf, target: PluginInsertTarget) {
+        if !self.plugin_graph_editable() {
+            self.status = "finish the take before changing plug-ins".into();
+            return;
+        }
         if let Some(reason) = self.plugin_manager.blocked_reason(&path) {
             self.status = format!("plug-in unavailable: {reason}. open plug-ins > manager to recover.");
             return;
         }
         match plugin_format(&path) {
             Some("CLAP" | "VST3") => {}
-            Some("VST2") => {
+            Some("LV2") if target.rack.is_some() => {}
+            Some("VST2") if target.rack.is_none() => {
                 // VST2 bundles only render offline: open that tool for it.
                 self.select_plugin_bundle(path);
                 self.plugin_windows.tools = true;
@@ -240,7 +276,7 @@ impl Studio {
             }
         }
         self.plugin_manager.inspect_only = false;
-        self.plugin_windows.pending_insert = Some(PluginInsertTarget { track_id, before });
+        self.plugin_windows.pending_insert = Some(target);
         self.plugin_windows.class_choice = None;
         let already_inspected = self.plugin_selected.as_ref() == Some(&path)
             && self.plugin_scan_job.is_none()
@@ -287,6 +323,36 @@ impl Studio {
         }
         if !target.fits(track, class) {
             self.status = "the target plug-in chain changed during inspection".into();
+            return;
+        }
+        if let Some(placement) = target.rack {
+            let insert = ClapLiveInsert {
+                uid: 0,
+                bundle,
+                class_id: class.id.clone(),
+                enabled: true,
+                state: None,
+                last_touched: None,
+                sidechain: None,
+            };
+            match self.project.insert_rack_plugin(
+                target.track_id, placement.rack_uid, placement.chain_uid, insert, placement.instrument,
+            ) {
+                Ok(_) => {
+                    self.capture_live_plugin_state(target.track_id);
+                    self.selected_class_id = Some(class.id.clone());
+                    self.presets.current.remove(&PresetTarget::Rack { track: target.track_id, uid: placement.rack_uid }.key());
+                    self.dirty = true;
+                    self.fx_rebuild_pending = true;
+                    self.detail = Detail::Channel;
+                    self.status = format!("{} inserted in the rack", class.name);
+                }
+                Err(error) => self.error = Some(error.into()),
+            }
+            return;
+        }
+        if !track.racks.is_empty() {
+            self.status = "add the plug-in from the rack branch".into();
             return;
         }
         let instrument = track.kind == TrackKind::Midi && class.supports_track(true)
@@ -361,11 +427,15 @@ impl Studio {
                 .default_height(380.0)
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    let target = self
-                        .selected_track
+                    let rack_target = self.plugin_windows.picker_rack;
+                    let target = rack_target.map(|target| target.track_id).or(self.selected_track)
                         .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
-                        .map_or("no track selected".to_owned(), |track| track.name.clone());
-                    ui.label(format!("on: {target}"));
+                        .map_or_else(|| "no track selected".into(), |track| {
+                            rack_target.and_then(|target| target.rack)
+                                .and_then(|placement| placement.chain(track))
+                                .map_or_else(|| track.name.clone(), |chain| format!("{} / {}", track.name, chain.name))
+                        });
+                    ui.label(target);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.plugin_windows.picker_query)
                             .hint_text("search plug-ins")
@@ -375,7 +445,8 @@ impl Studio {
                     let query = self.plugin_windows.picker_query.trim().to_lowercase();
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         for path in self.plugin_paths.iter().filter(|path| {
-                            matches!(plugin_format(path), Some("CLAP" | "VST3"))
+                            (matches!(plugin_format(path), Some("CLAP" | "VST3"))
+                                || (rack_target.is_some() && plugin_format(path) == Some("LV2")))
                                 && path
                                     .file_stem()
                                     .unwrap_or_default()
@@ -395,10 +466,17 @@ impl Studio {
                     });
                 });
             if let Some(path) = chosen {
-                self.request_plugin_insert(path);
+                if let Some(target) = self.plugin_windows.picker_rack {
+                    self.request_plugin_at(path, target);
+                } else {
+                    self.request_plugin_insert(path);
+                }
                 open = false;
             }
             self.plugin_windows.picker &= open;
+            if !open {
+                self.plugin_windows.picker_rack = None;
+            }
         }
         if let Some(target) = self.plugin_windows.class_choice {
             let mut open = true;
@@ -485,7 +563,7 @@ mod plugins_menu_tests {
         let (mut studio, audio, midi) = studio_with_tracks();
         for (name, class_id) in [("A", "org.a"), ("B", "org.b")] {
             studio.insert_plugin_class(
-                PluginInsertTarget { track_id: audio, before: None },
+                PluginInsertTarget::on_track(audio, None),
                 PathBuf::from(format!("/usr/lib/clap/{name}.clap")),
                 &class(class_id, false),
             );
@@ -494,7 +572,7 @@ mod plugins_menu_tests {
             .live_inserts.iter().map(|i| i.class_id.clone()).collect();
         assert_eq!(ids, ["org.a", "org.b"]);
         for class_id in ["org.s1", "org.s2"] {
-            studio.insert_plugin_class(PluginInsertTarget { track_id: midi, before: None }, PathBuf::from("/usr/lib/clap/S.clap"), &class(class_id, true));
+            studio.insert_plugin_class(PluginInsertTarget::on_track(midi, None), PathBuf::from("/usr/lib/clap/S.clap"), &class(class_id, true));
         }
         let synth = studio.project.tracks.iter().find(|t| t.id == midi).unwrap();
         assert_eq!(synth.live_inserts.len(), 1, "a second instrument replaces the first");
@@ -509,7 +587,7 @@ mod plugins_menu_tests {
         studio.plugin_selected = Some(bundle.clone());
         studio.plugin_classes = vec![class("org.a", true), class("org.b", true)];
         studio.request_plugin_insert(bundle);
-        assert_eq!(studio.plugin_windows.class_choice, Some(PluginInsertTarget { track_id: midi, before: None }));
+        assert_eq!(studio.plugin_windows.class_choice, Some(PluginInsertTarget::on_track(midi, None)));
         assert!(studio.project.tracks.iter().find(|t| t.id == midi).unwrap().live_inserts.is_empty());
     }
 
@@ -521,7 +599,7 @@ mod plugins_menu_tests {
         let (sender, receiver) = mpsc::channel();
         studio.plugin_selected = Some(bundle.clone());
         studio.plugin_scan_job = Some((bundle.clone(), receiver));
-        studio.plugin_windows.pending_insert = Some(PluginInsertTarget { track_id: audio, before: None });
+        studio.plugin_windows.pending_insert = Some(PluginInsertTarget::on_track(audio, None));
         sender.send(Ok(vec![class("org.delay", false)])).unwrap();
         studio.poll_plugin_scan();
         let insert = studio.project.tracks.iter().find(|t| t.id == audio).unwrap()

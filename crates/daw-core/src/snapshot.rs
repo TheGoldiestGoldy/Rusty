@@ -169,10 +169,24 @@ impl ProjectSnapshot {
                 snapshot.meta = Arc::clone(replacement);
             }
             for track in &mut snapshot.tracks {
-                if needs_relocation(&track.effects) {
+                let mut needs = needs_relocation(&track.effects);
+                for rack in &track.racks {
+                    rack.visit_audio_effects(&mut |effect| {
+                        needs |= needs_relocation(std::slice::from_ref(effect));
+                    });
+                }
+                if needs {
                     let replacement = tracks.entry(Arc::as_ptr(track)).or_insert_with(|| {
                         let mut track = (**track).clone();
                         crate::spatial_fx::relocate_impulse_paths(&mut track.effects, rewrites);
+                        for rack in &mut track.racks {
+                            rack.visit_audio_effects_mut(&mut |effect| {
+                                crate::spatial_fx::relocate_impulse_paths(
+                                    std::slice::from_mut(effect),
+                                    rewrites,
+                                );
+                            });
+                        }
                         Arc::new(track)
                     });
                     *track = Arc::clone(replacement);
@@ -184,6 +198,11 @@ impl ProjectSnapshot {
     /// Serialize with the current schema version. Safe to call on a
     /// background thread: the snapshot never changes.
     pub fn to_json(&self, pretty: bool) -> Result<Vec<u8>, String> {
+        crate::device_rack::validate_project_racks(
+            self.tracks.iter().map(Arc::as_ref),
+            &self.meta.master,
+        )
+        .map_err(str::to_owned)?;
         // Only the small settings part goes through a JSON tree; tracks
         // stream straight into the output.
         let meta = serde_json::to_value(&*self.meta).map_err(|error| error.to_string())?;
@@ -347,6 +366,15 @@ fn track_change_label(before: &Track, after: &Track) -> String {
     }
     if before.group_id != after.group_id || before.sends != after.sends {
         return "Route track".into();
+    }
+    if before.racks != after.racks {
+        if before.racks.len() < after.racks.len() {
+            return "Group devices".into();
+        }
+        if before.racks.len() > after.racks.len() {
+            return "Ungroup devices".into();
+        }
+        return "Edit rack".into();
     }
     let devices_changed = before.effects != after.effects
         || before.midi_effects != after.midi_effects

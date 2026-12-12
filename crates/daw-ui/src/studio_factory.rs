@@ -406,11 +406,17 @@ impl MultiSampleCache {
 }
 
 fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
-    project
-        .tracks
-        .iter()
-        .filter_map(|track| track.instrument.as_ref()?.multisampler.as_ref()?.sfz.clone())
-        .collect()
+    let mut samples = Vec::new();
+    let mut collect = |device: &BuiltinInstrument| {
+        samples.extend(device.multisampler.as_ref().and_then(|state| state.sfz.clone()));
+    };
+    for track in &project.tracks {
+        track.instrument.iter().for_each(&mut collect);
+        for rack in &track.racks {
+            rack.visit_native_instruments(&mut collect);
+        }
+    }
+    samples
 }
 
 // ------------------------------------------------------------------ browser state
@@ -848,6 +854,9 @@ impl Studio {
             name: name.to_string(),
             ..MultiSamplerState::default()
         };
+        if !self.can_assign_flat_instrument(track_id) {
+            return;
+        }
         if let Some(track) = self.project.track_mut(track_id) {
             track.instrument = Some(BuiltinInstrument::multisampler(state));
             track.name = name.to_string();

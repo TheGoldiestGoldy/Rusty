@@ -26,11 +26,16 @@ impl Studio {
                 TrackKind::Audio | TrackKind::Midi if track.frozen.is_some() => 0,
                 // Native, noninterleaved audio racks run independently on
                 // the input monitor and the Arrangement clip lane.
-                TrackKind::Audio if !track.has_interleaved_effects() => 2,
+                TrackKind::Audio if !track.has_interleaved_effects()
+                    && !rack_uses_expanded_graph(track) => 2,
                 TrackKind::Audio | TrackKind::Midi => 1,
                 TrackKind::Master => 0,
             };
-            bound(&track.effects) * racks
+            let mut frames = bound(&track.effects);
+            for rack in &track.racks {
+                rack.visit_audio_effects(&mut |effect| frames += bound(std::slice::from_ref(effect)));
+            }
+            frames * racks
         }).sum();
         tracks + bound(&self.project.master.effects)
     }

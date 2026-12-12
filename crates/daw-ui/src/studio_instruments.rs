@@ -138,12 +138,25 @@ impl Studio {
         }
     }
 
+    fn project_soundfont_banks(&self) -> std::collections::BTreeSet<String> {
+        let mut banks = std::collections::BTreeSet::new();
+        let mut collect = |device: &BuiltinInstrument| {
+            if device.native_device().is_none() {
+                banks.insert(device.bank.clone());
+            }
+        };
+        for track in &self.project.tracks {
+            track.instrument.iter().for_each(&mut collect);
+            for rack in &track.racks {
+                rack.visit_native_instruments(&mut collect);
+            }
+        }
+        banks
+    }
+
     fn load_project_soundfonts(&mut self) {
-        let banks = self.project.tracks.iter()
-            .filter_map(|track| track.instrument.as_ref().map(|instrument| instrument.bank.clone()))
-            .collect::<std::collections::BTreeSet<_>>();
-        for bank in banks {
-            if self.soundfont_path(&bank).is_some() {
+        for bank in self.project_soundfont_banks() {
+            if self.soundfonts.contains_key(&bank) || self.soundfont_path(&bank).is_some() {
                 self.ensure_soundfont_loaded(&bank);
             } else {
                 self.soundfont_error = Some(format!("missing soundfont bank: {bank}"));
@@ -182,6 +195,9 @@ impl Studio {
     /// needed; once loaded, a running track swaps its synthesizer through the
     /// lock-free handle without rebuilding the graph.
     fn assign_instrument(&mut self, track_id: u64, bank: &str, preset: InstrumentPreset) {
+        if !self.can_assign_flat_instrument(track_id) {
+            return;
+        }
         {
             let Some(track) = self.project.track_mut(track_id) else { return };
             track.instrument = Some(BuiltinInstrument::new(bank, preset.name));

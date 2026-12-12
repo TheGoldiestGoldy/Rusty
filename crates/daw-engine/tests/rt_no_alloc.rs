@@ -3926,6 +3926,182 @@ fn session_mixer_envelope_keeps_mutes_and_manual_values_independent() {
     );
 }
 
+#[test]
+fn instrument_rack_fans_out_split_notes_and_releases_without_heap_calls() {
+    use daw_core::device_rack::{DeviceRack, RackChain, RackInstrument, RackKind};
+
+    let mut low = RackChain::new(4);
+    low.key_zone = Some([0, 60]);
+    low.pan = -1.0;
+    low.instrument = Some(RackInstrument::Sine);
+    let mut high = RackChain::new(5);
+    high.key_zone = Some([61, 127]);
+    high.pan = 1.0;
+    high.instrument = Some(RackInstrument::Sine);
+    let rack = DeviceRack {
+        uid: 3,
+        kind: RackKind::Instrument,
+        selector: 0,
+        chains: vec![low, high],
+        macros: Default::default(),
+    };
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::rack_midi(1))
+        .add_node(NodeSpec::master(2));
+    let prepared = builder
+        .add_instrument_rack(
+            1,
+            &rack,
+            &mut |_, id| Ok(NodeSpec::midi(id)),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+    builder.route(prepared.output, 2, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    control
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    control
+        .immediate(EngineCommand::NoteOn {
+            node: 1,
+            note: 60,
+            velocity: 127,
+        })
+        .unwrap();
+    let mut out = [0.0; 128];
+    assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+    assert!(out.chunks_exact(2).any(|pair| pair[0] != 0.0));
+    assert!(out.chunks_exact(2).all(|pair| pair[1] == 0.0));
+    control
+        .immediate(EngineCommand::AllNotesOff { node: 1 })
+        .unwrap();
+    control
+        .immediate(EngineCommand::NoteOn {
+            node: 1,
+            note: 61,
+            velocity: 127,
+        })
+        .unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+    assert!(out.chunks_exact(2).all(|pair| pair[0] == 0.0));
+    assert!(out.chunks_exact(2).any(|pair| pair[1] != 0.0));
+    control
+        .immediate(EngineCommand::NoteOff { node: 1, note: 61 })
+        .unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+    assert_eq!(out, [0.0; 128]);
+}
+
+#[test]
+fn parallel_rack_macro_callback_matches_export_without_heap_calls() {
+    use daw_core::device_rack::{
+        DeviceRack, MacroMapping, MacroTarget, RackChain, RackDevice, RackKind,
+    };
+    use daw_core::{AutomationSegment, BuiltinEffect, BuiltinEffectKind, EffectParam};
+    use daw_engine::{
+        ArrangementSchedule, ArrangementSequencer, AutomationCurve, AutomationParam,
+        effects::EffectRack,
+    };
+
+    let make_graph = || {
+        let signal = StereoFrame {
+            left: 0.125,
+            right: -0.25,
+        };
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::audio(
+            1,
+            Source::Samples {
+                frames: vec![signal; 1_024].into(),
+                start_frame: 0,
+            },
+        ));
+        let param = EffectParam::UtilityGain as u16;
+        let mut utility = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        utility.uid = 6;
+        let chain = |uid, name: &str, devices| RackChain {
+            uid,
+            name: name.into(),
+            volume: 0.5,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            selector_zone: None,
+            key_zone: None,
+            velocity_zone: None,
+            instrument: None,
+            devices,
+        };
+        let mut rack = DeviceRack {
+            uid: 3,
+            kind: RackKind::Audio,
+            selector: 0,
+            macros: Default::default(),
+            chains: vec![
+                chain(4, "Dry", Vec::new()),
+                chain(5, "Effect", vec![RackDevice::Builtin(Box::new(utility))]),
+            ],
+        };
+        rack.macros[0].mappings.push(MacroMapping {
+            target: MacroTarget::Native { uid: 6, param },
+            min: 0.8,
+            max: 0.4,
+        });
+        let expanded = builder
+            .add_audio_rack(1, 1, &rack, &mut |device, id| {
+                let RackDevice::Builtin(effect) = device else {
+                    unreachable!()
+                };
+                let mut node = NodeSpec::returns(id);
+                node.effects = EffectRack::prepare(std::slice::from_ref(effect), 48_000);
+                Ok(node)
+            })
+            .unwrap();
+        builder
+            .add_node(NodeSpec::master(2))
+            .route(expanded.output, 2, 1.0);
+        let mut graph = builder.build().unwrap();
+        let schedule = ArrangementSchedule::new(
+            Vec::new(),
+            vec![AutomationCurve {
+                node: 1,
+                param: AutomationParam::NativeEffect {
+                    device: rack.uid,
+                    param: 0,
+                },
+                points: vec![(0, 0.1), (270, 0.8), (600, 0.25), (767, 0.9)],
+                segments: vec![
+                    AutomationSegment::Hold,
+                    AutomationSegment::Curve {
+                        bend: 0.5.try_into().unwrap(),
+                    },
+                ],
+            }],
+        );
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        graph
+    };
+
+    let (mut controller, mut engine) = create_engine(make_graph());
+    controller.seek_arrangement(0, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut live = [0.0_f32; 2_048];
+    assert_no_alloc(|| {
+        for block in live.chunks_mut(146) {
+            engine.process_interleaved(block, 2);
+        }
+    });
+    let mut offline = Vec::new();
+    daw_engine::render_offline(make_graph(), 1_024, &[], |samples| {
+        offline.extend_from_slice(samples);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert_eq!(live.as_slice(), offline);
+    assert_ne!(live[0], live[600]);
+}
+
 /// Live graph swaps that carry warped voices. Changed keys build a new voice;
 /// unchanged keys keep the old one. The old graph retires inside the callback
 /// when its fade ends, and that retirement must not deallocate there: this

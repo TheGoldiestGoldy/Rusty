@@ -85,6 +85,9 @@ impl Studio {
                 id
             }
         };
+        if !self.can_assign_flat_instrument(track_id) {
+            return;
+        }
         let preset = &kind.presets()[preset.min(kind.presets().len() - 1)];
         let values = preset.values.to_vec();
         if let Some(track) = self.project.track_mut(track_id) {

@@ -195,6 +195,7 @@ fn full_project() -> Project {
     });
     synth.device_chain = Some(daw_core::TrackDeviceChain {
         instrument: Some(7001),
+        instrument_rack: None,
         effects: Vec::new(),
     });
     let mut cutoff = AutomationLane::new(AutomationTarget::PluginParam {
@@ -376,6 +377,7 @@ fn full_project() -> Project {
     });
     keys.device_chain = Some(daw_core::TrackDeviceChain {
         instrument: None,
+        instrument_rack: None,
         effects: vec![
             daw_core::TrackEffectRef::Plugin(7002),
             daw_core::TrackEffectRef::Builtin(7003),
@@ -411,6 +413,47 @@ fn full_project() -> Project {
     }
     // Schema 11: only the active comparison side is persisted.
     project.set_ab_side(5, daw_core::INSTRUMENT_DEVICE, daw_core::AbSide::B);
+    let mut rack_track = Track::new(199, "Rack fixture", TrackKind::Midi);
+    let mut effect = BuiltinEffect::new(BuiltinEffectKind::Filter);
+    effect.uid = 7120;
+    rack_track.device_chain = Some(
+        serde_json::from_value(serde_json::json!({
+            "instrument_rack": 7100,
+            "effects": [{"rack": 7130}]
+        }))
+        .unwrap(),
+    );
+    rack_track.racks.push(
+        serde_json::from_value(serde_json::json!({
+            "uid": 7100, "kind": "instrument", "selector": 16,
+            "chains": [{
+                "uid": 7101, "name": "Keys", "selector_zone": [8, 24],
+                "key_zone": [24, 84], "velocity_zone": [1, 120],
+                "instrument": "sine",
+                "devices": [{"rack":{
+                    "uid": 7110, "kind": "audio",
+                    "chains": [{"uid": 7111, "name": "Filter", "devices": [{"builtin": effect}]}],
+                    "macros": vec![serde_json::json!({"value": 0.0}); 8]
+                }}]
+            }],
+            "macros": [
+                {"value": 0.5, "mappings": [{"target": {"native": {"uid": 7120, "param": daw_core::params::EffectParam::Cutoff as u16}},
+                                               "min": 0.8, "max": 0.2}]},
+                {"value": 0.0}, {"value": 0.0}, {"value": 0.0}, {"value": 0.0},
+                {"value": 0.0}, {"value": 0.0}, {"value": 0.0}
+            ]
+        }))
+        .unwrap(),
+    );
+    rack_track.racks.push(
+        serde_json::from_value(serde_json::json!({
+            "uid": 7130, "kind": "audio",
+            "chains": [{"uid": 7131, "name": "Dry"}],
+            "macros": vec![serde_json::json!({"value": 0.0}); 8]
+        }))
+        .unwrap(),
+    );
+    project.tracks.push(rack_track);
     project
 }
 
@@ -646,7 +689,7 @@ fn schema_12_envelopes_survive_spatial_migration() {
     let old = std::fs::read(fixtures().join("v12-current.slate.json")).unwrap();
     let loaded = load_project_bytes(&old).unwrap();
     assert_eq!(loaded.file_version, 12);
-    assert_eq!(loaded.project.schema_version, 13);
+    assert_eq!(loaded.project.schema_version, CURRENT_SCHEMA_VERSION);
     let drums = loaded
         .project
         .tracks
@@ -664,6 +707,34 @@ fn schema_12_envelopes_survive_spatial_migration() {
     assert_eq!(envelopes[1].loop_ticks, None);
     let saved = project_to_json(&loaded.project, false).unwrap();
     assert!(!String::from_utf8_lossy(&saved).contains("\"spatial\""));
+}
+
+#[test]
+fn schema_13_spatial_settings_survive_rack_migration() {
+    let bytes = std::fs::read(fixtures().join("v13-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap();
+    assert_eq!(loaded.file_version, 13);
+    assert_eq!(loaded.project.schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(
+        loaded
+            .project
+            .tracks
+            .iter()
+            .all(|track| track.racks.is_empty())
+    );
+    let convolution = loaded.project.tracks[0]
+        .effects
+        .iter()
+        .find(|effect| effect.uid == 7008)
+        .unwrap();
+    assert_eq!(
+        convolution.spatial.response.path(),
+        Some(Path::new("media/impulse.wav"))
+    );
+    assert_eq!(convolution.spatial.width, 0.6);
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("\"racks\""));
+    assert_eq!(load_project_bytes(&saved).unwrap().project, loaded.project);
 }
 
 #[test]

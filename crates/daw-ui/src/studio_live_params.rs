@@ -70,6 +70,9 @@ fn midi_source_state_key(
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     track.id.hash(&mut hasher);
+    if let Some(rack) = Studio::instrument_rack(track) {
+        rack.uid.hash(&mut hasher);
+    }
     track.pitch_bend_range.hash(&mut hasher);
     for effect in &track.midi_effects {
         effect.uid.hash(&mut hasher);
@@ -79,30 +82,41 @@ fn midi_source_state_key(
     match &track.instrument {
         None => "sine".hash(&mut hasher),
         Some(instrument) if instrument.native_device().is_some() => {
-            instrument.uid.hash(&mut hasher);
-            instrument.bank.hash(&mut hasher);
-            let mut sample = |reference: Option<&SampleRef>,
-                              region: Option<daw_core::PadRegion>| {
-                let frames = reference.and_then(|r| samples.frames(r, !enable_live));
-                frames
-                    .map_or(0, |frames| frames.as_ptr() as usize)
-                    .hash(&mut hasher);
-                // A sliced pad plays a span of a shared buffer: moving the
-                // span must replace the running node.
-                region.hash(&mut hasher);
-            };
-            if let Some(rack) = &instrument.drum_rack {
-                for pad in &rack.pads {
-                    sample(pad.sample.as_ref(), pad.region);
-                }
-            }
-            if let Some(sampler) = &instrument.sampler {
-                sample(sampler.sample.as_ref(), None);
-            }
+            hash_native_source(instrument, samples, enable_live, &mut hasher);
         }
         Some(_) => return daw_engine::graph::STATE_KEY_NEVER,
     }
-    match hasher.finish() {
+    nonzero_midi_state_key(hasher.finish())
+}
+
+fn hash_native_source(
+    instrument: &BuiltinInstrument,
+    samples: &mut NativeSampleCache,
+    enable_live: bool,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    instrument.uid.hash(hasher);
+    instrument.bank.hash(hasher);
+    let mut sample = |reference: Option<&SampleRef>, region: Option<daw_core::PadRegion>| {
+        reference.hash(hasher);
+        let frames = reference.and_then(|r| samples.frames(r, !enable_live));
+        frames.map_or(0, |frames| frames.as_ptr() as usize).hash(hasher);
+        // A sliced pad plays a span of a shared buffer.
+        region.hash(hasher);
+    };
+    if let Some(rack) = &instrument.drum_rack {
+        for pad in &rack.pads {
+            sample(pad.sample.as_ref(), pad.region);
+        }
+    }
+    if let Some(sampler) = &instrument.sampler {
+        sample(sampler.sample.as_ref(), None);
+    }
+}
+
+fn nonzero_midi_state_key(key: u64) -> u64 {
+    match key {
         0 | daw_engine::graph::STATE_KEY_NEVER => 1,
         key => key,
     }
@@ -129,6 +143,13 @@ impl Studio {
                 .iter()
                 .map(|effect| (MASTER_CHANNEL_KEY, effect.uid)),
         );
+        for track in &self.project.tracks {
+            for rack in &track.racks {
+                rack.visit_audio_effects(&mut |effect| {
+                    live.insert((track.id, effect.uid));
+                });
+            }
+        }
         self.effect_params.retain(|key, _| live.contains(key));
     }
 
@@ -137,9 +158,15 @@ impl Studio {
         let Some(effects) = self.effect_chain(track_id) else {
             return;
         };
-        for effect in effects {
+        let mut push = |effect: &BuiltinEffect| {
             if let Some(bank) = self.effect_params.get(&(track_id, effect.uid)) {
                 bank.store_effect(effect);
+            }
+        };
+        effects.iter().for_each(&mut push);
+        if let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) {
+            for rack in &track.racks {
+                rack.visit_audio_effects(&mut push);
             }
         }
     }

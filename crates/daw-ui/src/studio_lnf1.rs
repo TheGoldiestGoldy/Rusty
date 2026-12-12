@@ -41,6 +41,9 @@ impl Studio {
             ui.weak("original two-mode piano engine. no gpl source or sample data is bundled.");
             if ui.button("load LNF-1 on selected midi track")
                 .help("LOAD LNF-1", "load the piano on the selected midi track.").clicked() {
+                if !self.can_assign_flat_instrument(track_id) {
+                    return;
+                }
                 if let Some(track) = self.project.track_mut(track_id) {
                     track.instrument = Some(BuiltinInstrument::lnf1(
                         *daw_engine::Lnf1Params::default().values(),

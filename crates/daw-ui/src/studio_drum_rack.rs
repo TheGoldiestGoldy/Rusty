@@ -210,12 +210,18 @@ fn pad_region_frames(
 /// Every sample a project's native devices reference.
 fn project_native_samples(project: &Project) -> Vec<SampleRef> {
     let mut samples = Vec::new();
-    for instrument in project.tracks.iter().filter_map(|track| track.instrument.as_ref()) {
+    let mut collect = |instrument: &BuiltinInstrument| {
         if let Some(rack) = &instrument.drum_rack {
             samples.extend(rack.pads.iter().filter_map(|pad| pad.sample.clone()));
         }
         if let Some(sample) = instrument.sampler.as_ref().and_then(|s| s.sample.clone()) {
             samples.push(sample);
+        }
+    };
+    for track in &project.tracks {
+        track.instrument.iter().for_each(&mut collect);
+        for rack in &track.racks {
+            rack.visit_native_instruments(&mut collect);
         }
     }
     samples
@@ -576,6 +582,9 @@ impl Studio {
             MULTISAMPLER_BANK => BuiltinInstrument::multisampler(MultiSamplerState::default()),
             _ => BuiltinInstrument::lnf1(*daw_engine::Lnf1Params::default().values()),
         };
+        if !self.can_assign_flat_instrument(track_id) {
+            return;
+        }
         if let Some(track) = self.project.track_mut(track_id) {
             track.instrument = Some(instrument);
             // A live CLAP/VST3 instrument would silence the native device.
