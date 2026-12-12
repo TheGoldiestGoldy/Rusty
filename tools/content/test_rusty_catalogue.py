@@ -154,6 +154,32 @@ class Fixture(unittest.TestCase):
         self.assertEqual(rc.main(base + ["--check", str(out)]), 1)
 
 
+class RustParity(unittest.TestCase):
+    """Behaviours the Rust parser has and the first scan lacked (found against rusty-sfz-check)."""
+
+    def make(self, text):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name) / "content"
+        pack = make_pack(root, "toy", [{"name": "p", "sfz": "p.sfz"}])
+        (pack / "p.sfz").write_text(text)
+        write_wav(pack / "one/a.wav")
+        write_wav(pack / "two/b.wav")
+        return rc.build(root, RULES, set(rc.supported_opcodes()), {})["patches"][0]
+
+    def test_default_path_changes_between_regions(self):
+        patch = self.make("<control>\ndefault_path=one\\\n<region> sample=a.wav key=60\n"
+                          "<control>\ndefault_path=two/\n<region> sample=b.wav key=62\n")
+        self.assertEqual((patch["distinct_samples"], patch["missing_samples"]), (2, []))
+
+    def test_regions_for_other_midi_channels_are_not_loaded(self):
+        patch = self.make("<control>\ndefault_path=one/\n<region> sample=a.wav key=60 lochan=2 hichan=2\n"
+                          "<region> sample=a.wav key=61\n")
+        self.assertEqual(patch["regions"], 1)
+        self.assertEqual(patch["regions_not_on_channel_1"], 1)
+        self.assertEqual(patch["pitch_range"], [61, 61])
+
+
 class Parsing(unittest.TestCase):
     def test_note_names_follow_the_rust_parser(self):
         self.assertEqual(rc.parse_note("c4"), 60)

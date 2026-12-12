@@ -103,6 +103,8 @@ def scan_sfz(path: Path) -> dict:
             for lv in ("global", "master", "group"):
                 merged.update(levels[lv])
             merged.update(region)
+            # Like the Rust parser, a region takes the default_path in force when it ends.
+            merged["__default_path"] = control.get("default_path", "")
             regions.append(merged)
             region = None
 
@@ -151,12 +153,13 @@ def analyse_patch(pack_dir: Path, sfz_rel: str, assets: dict, supported: set) ->
     sfz = pack_dir / sfz_rel
     scan = scan_sfz(sfz)
     ctl = scan["control"]
-    default_path = ctl.get("default_path", "").replace("\\", "/")
     base = sfz.parent
     present: dict[str, Path] = {}
     missing: set[str] = set()
     generators = 0
     sound_regions = []
+    missing_regions = []
+    channel_skipped = 0
     for r in scan["regions"]:
         sample = r.get("sample")
         if sample is None:
@@ -165,6 +168,11 @@ def analyse_patch(pack_dir: Path, sfz_rel: str, assets: dict, supported: set) ->
         if sample.startswith("*"):
             generators += 1
             continue
+        # The multisampler plays MIDI channel 1 only (multisample.rs drops the rest).
+        if int(r.get("lochan", 1) or 1) > 1 or int(r.get("hichan", 16) or 16) < 1:
+            channel_skipped += 1
+            continue
+        default_path = r.get("__default_path", "").replace("\\", "/")
         rel = os.path.normpath(os.path.join(default_path, sample.replace("\\", "/"))).replace(os.sep, "/")
         target = base / rel
         if target.is_file():
@@ -172,6 +180,7 @@ def analyse_patch(pack_dir: Path, sfz_rel: str, assets: dict, supported: set) ->
             sound_regions.append(r)
         else:
             missing.add(rel)
+            missing_regions.append(r)
     keys, vel, rr_seq, rr_rand = [], set(), 1, set()
     arts = set()
     sw_last = set()
@@ -229,7 +238,7 @@ def analyse_patch(pack_dir: Path, sfz_rel: str, assets: dict, supported: set) ->
             else:
                 decoded_known = False
     return {
-        "regions": len([r for r in scan["regions"] if "sample" in r]),
+        "regions": len(sound_regions) + len(missing_regions),
         "distinct_samples": len(present),
         "pitch_range": [lo_all, hi_all] if lo_all is not None else None,
         "velocity_layers": len(vel),
@@ -239,6 +248,7 @@ def analyse_patch(pack_dir: Path, sfz_rel: str, assets: dict, supported: set) ->
         "unsupported_opcodes": unsupported,
         "missing_samples": sorted(missing),
         "generator_samples": generators,
+        "regions_not_on_channel_1": channel_skipped,
         "installed_bytes": installed,
         "decoded_bytes": decoded if decoded_known else None,
         "directives_unparsed": scan["directives"],
