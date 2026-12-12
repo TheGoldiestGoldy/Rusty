@@ -390,6 +390,126 @@ fn edit_pad_layers(
     result
 }
 
+#[test]
+fn pad_trim_markers_cannot_cross_or_leave_the_sample() {
+    let mut span = 100..400;
+    trim_pad_boundary(&mut span, 500, 399, false);
+    assert_eq!(span, 100..399);
+    trim_pad_boundary(&mut span, 500, 999, true);
+    assert_eq!(span, 398..399);
+    trim_pad_boundary(&mut span, 500, 0, false);
+    assert_eq!(span, 398..399);
+    trim_pad_boundary(&mut span, 500, 999, false);
+    assert_eq!(span, 398..500);
+}
+
+fn trim_pad_boundary(
+    span: &mut std::ops::Range<usize>,
+    length: usize,
+    frame: usize,
+    start: bool,
+) {
+    if length == 0 {
+        return;
+    }
+    if start {
+        span.start = frame.min(span.end.saturating_sub(1));
+    } else {
+        span.end = frame.clamp((span.start + 1).min(length), length);
+    }
+}
+
+/// Edit the same rate-tagged region used by Slice to Drum Rack. Keep a drag
+/// preview in UI state and commit only when the pointer is released.
+fn draw_pad_trim(
+    ui: &mut egui::Ui,
+    identity: impl std::hash::Hash,
+    sample: &NativeSample,
+    rate: u32,
+    region: Option<daw_core::PadRegion>,
+) -> Option<Option<daw_core::PadRegion>> {
+    let len = sample.frames.len();
+    if len == 0 {
+        return None;
+    }
+    let id = ui.make_persistent_id(identity);
+    let mut result = None;
+    ui.push_id(id, |ui| {
+        ui.collapsing("sample trim", |ui| {
+            let committed = region.map_or(0..len, |span| span.frame_range(rate, len));
+            let original = if committed.is_empty() { 0..len } else { committed };
+            let mut range = ui.data_mut(|data| data.get_temp::<std::ops::Range<usize>>(id))
+                .filter(|range| range.end <= len && range.start < range.end)
+                .unwrap_or_else(|| original.clone());
+            let (wave, _) = ui.allocate_exact_size(Vec2::new(318.0, 60.0), Sense::hover());
+            let x = |frame: usize| wave.left() + wave.width() * (frame as f32 / len as f32);
+            let mut dragging = false;
+            let mut released = false;
+            for (start, name, frame) in [(true, "start", range.start), (false, "end", range.end)] {
+                let half_height = wave.height() * 0.5;
+                let handle_y = if start { wave.top() } else { wave.center().y };
+                let handle = Rect::from_min_size(
+                    Pos2::new(x(frame) - 5.0, handle_y),
+                    Vec2::new(10.0, half_height),
+                );
+                let response = ui.interact(handle, id.with(name), Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                    .help("PAD TRIM", format!("drag the {name} marker to change the playable span."));
+                if (response.dragged() || response.drag_stopped())
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let fraction = ((pos.x - wave.left()) / wave.width()).clamp(0.0, 1.0);
+                    trim_pad_boundary(&mut range, len, (fraction * len as f32).round() as usize, start);
+                }
+                dragging |= response.dragged();
+                released |= response.drag_stopped();
+            }
+            let painter = ui.painter_at(wave);
+            painter.rect_filled(wave, 0.0, EG_VOID);
+            let peaks = &sample.peaks;
+            for (index, &peak) in peaks.iter().enumerate() {
+                let frame = index * len / peaks.len();
+                let xp = x(frame);
+                let height = 0.5 * wave.height() * peak.clamp(0.0, 1.0);
+                let ink = if range.contains(&frame) { EG_EMBER } else { EG_SMOKE };
+                painter.line_segment(
+                    [Pos2::new(xp, wave.center().y - height), Pos2::new(xp, wave.center().y + height)],
+                    Stroke::new(1.0_f32, ink),
+                );
+            }
+            for (frame, flag_y) in [(range.start, wave.top() + 3.0), (range.end, wave.bottom() - 3.0)] {
+                let xp = x(frame);
+                painter.line_segment(
+                    [Pos2::new(xp, wave.top()), Pos2::new(xp, wave.bottom())],
+                    Stroke::new(1.0_f32, EG_BONE),
+                );
+                painter.line_segment(
+                    [Pos2::new(xp - 3.0, flag_y), Pos2::new(xp + 3.0, flag_y)],
+                    Stroke::new(3.0_f32, EG_BONE),
+                );
+            }
+            if released && range != original {
+                result = Some((range != (0..len)).then_some(daw_core::PadRegion {
+                    start_frame: range.start as u64,
+                    end_frame: range.end as u64,
+                    rate,
+                }));
+            }
+            if ui.add_enabled(region.is_some(), egui::Button::new("reset trim")).clicked() {
+                result = Some(None);
+            }
+            ui.data_mut(|data| {
+                if dragging && result.is_none() {
+                    data.insert_temp(id, range);
+                } else {
+                    data.remove::<std::ops::Range<usize>>(id);
+                }
+            });
+        });
+    });
+    result
+}
+
 enum PadOutputChoice {
     Default,
     Track(u64),
@@ -731,6 +851,20 @@ impl Studio {
         if rebuild {
             self.soundfont_rebuild_pending = true;
         }
+    }
+
+    fn set_drum_pad_region(
+        &mut self,
+        track_id: u64,
+        bank: DrumBank,
+        slot: usize,
+        region: Option<daw_core::PadRegion>,
+    ) {
+        self.edit_drum_rack(track_id, true, |rack| {
+            if let Some(pad) = rack.pad_mut(bank, slot) {
+                pad.region = region;
+            }
+        });
     }
 
     fn set_drum_pad_output(&mut self, track_id: u64, bank: DrumBank, slot: usize, choice: PadOutputChoice) {
@@ -1219,6 +1353,17 @@ impl Studio {
                 if bank == DrumBank::A { rack.kit = None; }
             });
         }
+        let pad = &pads[selected];
+        if pad.layers.is_none()
+            && let Some(reference) = &pad.sample
+            && let Some(sample) = self.native_samples.ready(reference)
+            && let Some(region) = draw_pad_trim(
+                ui, ("pad-trim", track_id, bank as usize, selected, reference),
+                sample, self.sample_rate, pad.region,
+            )
+        {
+            self.set_drum_pad_region(track_id, bank, selected, region);
+        }
         let current = rack.output_track(bank, selected);
         let mut output = None;
         let destinations = self.project.tracks.iter().filter(|track| {
@@ -1367,6 +1512,35 @@ mod drum_rack_ui_tests {
         let peak = render_mix_to_wav(graph, &schedule, 24_000, &file, 48_000).unwrap();
         let _ = fs::remove_file(file);
         assert!(peak > 0.1, "kick should be audible, peak {peak}");
+    }
+
+    #[test]
+    fn pad_trim_round_trips_and_undo_leaves_other_banks_intact() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let id = studio.selected_track.unwrap();
+        studio.edit_drum_rack(id, true, |rack| {
+            rack.pad_mut(DrumBank::D, 0).unwrap().sample = Some(SampleRef::Factory {
+                kit: "Boom Kit".into(), voice: "Kick".into(),
+            });
+        });
+        let saved_rack = |studio: &Studio| studio.project.tracks.iter().find(|t| t.id == id)
+            .unwrap().instrument.as_ref().unwrap().drum_rack.clone().unwrap();
+        let before = saved_rack(&studio);
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection.clone(), false);
+        let start = studio.history.undo_len();
+        let region = daw_core::PadRegion { start_frame: 120, end_frame: 1_200, rate: 48_000 };
+        studio.set_drum_pad_region(id, DrumBank::D, 0, Some(region));
+        studio.history.observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), start + 1);
+        let saved = daw_core::migrate::project_to_json(&studio.project, false).unwrap();
+        studio.project = daw_core::migrate::load_project_bytes(&saved).unwrap().project;
+        let reopened = saved_rack(&studio);
+        assert_eq!(reopened.pad(DrumBank::D, 0).unwrap().region, Some(region));
+        assert_eq!(reopened.pads, before.pads);
+        studio.history_step(false);
+        assert_eq!(saved_rack(&studio), before);
     }
 
     #[test]
