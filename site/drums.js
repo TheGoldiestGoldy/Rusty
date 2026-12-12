@@ -485,7 +485,8 @@
   function halfFill(voice, offset) {
     rememberPattern();
     const clear = halfFillMatches(voice, offset);
-    pattern[voice] = Array.from({ length: MAX_STEPS }, (_, s) => !clear && s % 2 === offset);
+    // Only the visible steps change; steps hidden by a shorter meter keep their state.
+    pattern[voice] = Array.from({ length: MAX_STEPS }, (_, s) => (s < steps ? !clear && s % 2 === offset : Boolean(pattern[voice][s])));
     stepEls[voice].forEach((_, s) => renderStep(voice, s));
     renderHalfFill(voice);
     if (!clear && !playing && !starting) audition(voice);

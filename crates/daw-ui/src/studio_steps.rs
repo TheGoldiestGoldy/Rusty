@@ -241,12 +241,22 @@ fn apply_step_op(notes: &mut Vec<MidiNote>, pitch: u8, start: i64, len: i64, cli
 /// even steps (`odd == false`: steps 1, 3, 5...) or the odd ones (steps 2, 4,
 /// 6...), each as one on-grid hit and nothing else.
 fn half_fill_matches(notes: &[MidiNote], pitch: u8, step_ticks: i64, clip_ticks: i64, odd: bool) -> bool {
-    let steps = (clip_ticks - 1) / step_ticks.max(1) + 1;
-    let hits = notes.iter().filter(|n| n.pitch == pitch && n.start.ticks() < clip_ticks).count() as i64;
-    let wanted = (0..steps).filter(|step| (step % 2 == 1) == odd).count() as i64;
-    hits == wanted && (0..steps).filter(|step| (step % 2 == 1) == odd).all(|step| {
-        notes.iter().any(|n| n.pitch == pitch && n.start.ticks() == step * step_ticks)
-    })
+    if step_ticks <= 0 || clip_ticks <= 0 {
+        return false;
+    }
+    let steps = ((clip_ticks - 1) / step_ticks + 1) as usize;
+    // One pass over the notes: count hits per step; any off-grid or doubled
+    // hit inside the clip means the pad is not a clean half fill.
+    let mut hits = vec![0u8; steps];
+    for note in notes.iter().filter(|n| n.pitch == pitch && n.start.ticks() < clip_ticks) {
+        let tick = note.start.ticks();
+        if tick < 0 || tick % step_ticks != 0 {
+            return false;
+        }
+        let slot = &mut hits[(tick / step_ticks) as usize];
+        *slot = slot.saturating_add(1);
+    }
+    hits.iter().enumerate().all(|(step, &count)| count == u8::from((step % 2 == 1) == odd))
 }
 
 /// Half fill: replace the pad's notes in the clip with every other step
