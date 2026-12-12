@@ -662,6 +662,8 @@ impl Studio {
                             "finish recording the session into arrangement."
                         } else if self.playing && self.playback_view == View::Session {
                             "record session launches into arrangement."
+                        } else if !self.playing && self.view == View::Session {
+                            "start arrangement recording, then launch session clips."
                         } else if midi_track_selected {
                             "record your midi keyboard. enable ovr to add to an existing clip."
                         } else {

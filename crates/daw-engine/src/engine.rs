@@ -81,6 +81,9 @@ pub enum EngineCommand {
     BeginSessionTrace {
         ticket: u32,
     },
+    PlayAndBeginSessionTrace {
+        ticket: u32,
+    },
     EndSessionTrace {
         ticket: u32,
     },
@@ -354,6 +357,8 @@ pub struct EngineTelemetry {
     pub session_trace_start: AtomicU64,
     pub session_trace_end: AtomicU64,
     pub session_trace_ticket: AtomicU32,
+    pub session_trace_graph_swaps: AtomicU64,
+    pub session_trace_opening_rejected: std::sync::atomic::AtomicBool,
     pub session_trace_invalid: std::sync::atomic::AtomicBool,
     session_trace_stop_request: AtomicU32,
     pub session_trace_stop_ack: AtomicU32,
@@ -1379,33 +1384,10 @@ impl RenderEngine {
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
             EngineCommand::Play => self.start_playing_with_midi_clock(),
-            EngineCommand::BeginSessionTrace { ticket } => {
-                self.graph.set_session_trace(self.project_frame, true);
-                for ramp in self
-                    .gain_ramps
-                    .iter()
-                    .flatten()
-                    .filter(|ramp| ramp.param == RampParam::Gain)
-                {
-                    self.graph.trace_session_mixer(
-                        self.project_frame,
-                        EngineCommand::RampGain {
-                            node: ramp.node,
-                            target_gain: ramp.target,
-                            duration_frames: ramp.remaining,
-                        },
-                    );
-                }
-                self.telemetry.session_trace_end.store(0, Ordering::Relaxed);
-                self.telemetry
-                    .session_trace_invalid
-                    .store(!self.playing, Ordering::Relaxed);
-                self.telemetry
-                    .session_trace_start
-                    .store(self.project_frame.saturating_add(1), Ordering::Relaxed);
-                self.telemetry
-                    .session_trace_ticket
-                    .store(ticket, Ordering::Release);
+            EngineCommand::BeginSessionTrace { ticket } => self.begin_session_trace(ticket),
+            EngineCommand::PlayAndBeginSessionTrace { ticket } => {
+                self.start_playing_with_midi_clock();
+                self.begin_session_trace(ticket);
             }
             EngineCommand::EndSessionTrace { ticket } => {
                 if self.telemetry.session_trace_ticket.load(Ordering::Relaxed) == ticket {
@@ -1677,6 +1659,55 @@ impl RenderEngine {
                 }
             },
         }
+    }
+
+    fn begin_session_trace(&mut self, ticket: u32) {
+        let start = self.project_frame.saturating_add(1);
+        let invalid = !self.playing;
+        let opening_rejected = !invalid && !self.graph.session_trace_opening_supported();
+        if !opening_rejected && !invalid {
+            self.graph.set_session_trace(self.project_frame, true);
+            for ramp in self
+                .gain_ramps
+                .iter()
+                .flatten()
+                .filter(|ramp| ramp.param == RampParam::Gain)
+            {
+                self.graph.trace_session_mixer(
+                    self.project_frame,
+                    EngineCommand::RampGain {
+                        node: ramp.node,
+                        target_gain: ramp.target,
+                        duration_frames: ramp.remaining,
+                    },
+                );
+            }
+        }
+        let telemetry = &self.telemetry;
+        telemetry
+            .session_trace_opening_rejected
+            .store(opening_rejected, Ordering::Relaxed);
+        telemetry.session_trace_end.store(
+            if invalid || opening_rejected {
+                start
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
+        telemetry
+            .session_trace_invalid
+            .store(invalid, Ordering::Relaxed);
+        telemetry
+            .session_trace_start
+            .store(start, Ordering::Relaxed);
+        telemetry.session_trace_graph_swaps.store(
+            telemetry.graph_swaps.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        telemetry
+            .session_trace_ticket
+            .store(ticket, Ordering::Release);
     }
 
     fn end_session_trace(&mut self) {

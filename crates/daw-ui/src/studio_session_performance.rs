@@ -11,6 +11,7 @@ struct SessionPerformanceCapture {
     ticket: u32,
     telemetry: Arc<daw_engine::engine::EngineTelemetry>,
     graph_swaps: u64,
+    awaiting_fresh_graph: bool,
     tracks: Vec<TracedSessionTrack>,
     mix: Option<SessionMixCapture>,
     ending: bool,
@@ -51,9 +52,20 @@ impl SessionPerformanceCapture {
             })
     }
 
+    fn graph_changed(&self) -> bool {
+        !self.awaiting_fresh_graph && self.telemetry.graph_swaps.load(Ordering::Acquire) != self.graph_swaps
+    }
+
     fn drain(&mut self) -> Result<(), &'static str> {
         let bounds = self.bounds();
-        if self.telemetry.graph_swaps.load(Ordering::Acquire) != self.graph_swaps
+        if bounds.is_some() {
+            self.graph_swaps = self.telemetry.session_trace_graph_swaps.load(Ordering::Relaxed);
+            self.awaiting_fresh_graph = false;
+            if self.telemetry.session_trace_opening_rejected.load(Ordering::Relaxed) {
+                return Err("this performance already has playing notes or effect tails. stop, then press Record in Session to start a new take.");
+            }
+        }
+        if self.graph_changed()
                 && bounds.is_none_or(|(_, end)| end.is_none())
             || bounds.is_some() && self.telemetry.session_trace_invalid.load(Ordering::Acquire)
         {
@@ -249,28 +261,39 @@ impl Studio {
             self.status = "pause and play to record the updated session".into();
             return;
         }
-        let Some(driver) = self.driver.as_mut() else { return };
+        let Some(mut driver) = self.driver.take() else { return };
+        self.prepare_arrangement_performance(&mut driver, false);
+        self.driver = Some(driver);
+    }
+
+    fn prepare_arrangement_performance(&mut self, driver: &mut AudioDriver, fresh: bool) -> bool {
         if self.session_trace_readers.is_empty() || self.session_performance.is_some() {
-            return;
+            self.status = "add a session clip before recording the performance".into();
+            return false;
         }
-        if !driver.controller().graph_swap_settled() {
+        if !fresh && !driver.controller().graph_swap_settled() {
             self.status = "audio graph is loading. retry arrangement record.".into();
-            return;
+            return false;
         }
         let telemetry = Arc::clone(driver.telemetry());
         let Some(ticket) = telemetry.session_trace_ticket.load(Ordering::Acquire).checked_add(1) else {
             self.error = Some("restart playback before another arrangement recording".into());
-            return;
+            return false;
         };
         for (_, reader) in &mut self.session_trace_readers {
             reader.reset();
         }
         let graph_swaps = telemetry.graph_swaps.load(Ordering::Acquire);
         let mix = self.begin_session_mix_capture();
-        if self.driver.as_mut().is_none_or(|driver| driver.controller().immediate(EngineCommand::BeginSessionTrace { ticket }).is_err()) {
+        let start = if fresh {
+            EngineCommand::PlayAndBeginSessionTrace { ticket }
+        } else {
+            EngineCommand::BeginSessionTrace { ticket }
+        };
+        if driver.controller().immediate(start).is_err() {
             self.session_mix_reader = mix.map(|mix| mix.reader);
             self.error = Some("arrangement record queue is full. try again.".into());
-            return;
+            return false;
         }
         let mut tracks = Vec::new();
         for (id, reader) in std::mem::take(&mut self.session_trace_readers) {
@@ -282,8 +305,10 @@ impl Studio {
         }
         self.session_performance = Some(SessionPerformanceCapture {
             ticket, graph_swaps, telemetry, tracks, mix, ending: false, return_to_arrangement: false, failure: None,
+            awaiting_fresh_graph: fresh,
         });
         self.status = "recording session to arrangement".into();
+        true
     }
 
     fn end_arrangement_performance(&mut self) {
@@ -307,7 +332,7 @@ impl Studio {
         if take.failure.is_none() {
             take.failure = take.drain().err();
         }
-        let stopped = take.telemetry.graph_swaps.load(Ordering::Acquire) != take.graph_swaps;
+        let stopped = take.graph_changed();
         if !stopped && !transport_stopped && ended.is_none() {
             let failed = take.failure.is_some();
             self.session_performance = Some(take);
@@ -538,7 +563,7 @@ mod session_performance_tests {
         renderer.process_interleaved(&mut [0.0; 8], 2);
         let [(id, reader)] = std::mem::take(&mut studio.session_trace_readers).try_into().ok().unwrap();
         let mut capture = SessionPerformanceCapture {
-            ticket: 1, telemetry: Arc::clone(control.telemetry()), graph_swaps: 0,
+            ticket: 1, telemetry: Arc::clone(control.telemetry()), graph_swaps: 0, awaiting_fresh_graph: false,
             tracks: vec![TracedSessionTrack {id, reader, material, events: Vec::new()}],
             mix: None, ending: true, return_to_arrangement: false, failure: None,
         };
@@ -570,6 +595,20 @@ mod session_performance_tests {
         };
         assert_recorded_samples(&playback);
 
+        if crossfade {
+            let frame = start + 17;
+            let (mut control, mut renderer) = daw_engine::create_engine(
+                studio.compiled_graph_with_live(false).unwrap(),
+            );
+            control.immediate(EngineCommand::Seek { project_frame: frame }).unwrap();
+            control.immediate(EngineCommand::Play).unwrap();
+            let mut sought = [0.0; 257 * 2];
+            renderer.process_interleaved(&mut sought, 2);
+            let want = &playback[frame as usize * 2..frame as usize * 2 + sought.len()];
+            let mismatch = sought.iter().zip(want).position(|(sought, want)| sought != want);
+            assert_eq!(mismatch.map(|i| (i / 2, sought[i], want[i])), None);
+        }
+
         // Force the normal streamed export reader on the same saved clip
         // material. This must honor both voices' independent loop positions.
         studio.media.clear();
@@ -593,7 +632,7 @@ mod session_performance_tests {
         studio.session_performance = Some(SessionPerformanceCapture {
             ticket: 1,
             telemetry: Arc::clone(control.telemetry()),
-            graph_swaps: 0,
+            graph_swaps: 0, awaiting_fresh_graph: false,
             tracks: Vec::new(),
             mix: None,
             ending: true,
@@ -681,7 +720,7 @@ mod session_performance_tests {
         renderer.process_interleaved(&mut [0.0; 8], 2);
         let mut capture = SessionPerformanceCapture {
             ticket: 1, telemetry: Arc::clone(control.telemetry()),
-            graph_swaps: 0,
+            graph_swaps: 0, awaiting_fresh_graph: false,
             tracks: studio.session_trace_readers.drain(..).map(|(id, reader)| TracedSessionTrack {
                 id, reader,
                 material: studio.project.tracks.iter().find(|track| track.id == id).unwrap()

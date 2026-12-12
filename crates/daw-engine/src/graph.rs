@@ -1916,6 +1916,26 @@ impl AudioGraph {
         }
     }
 
+    /// A loop reader can restore its own PCM position. MIDI instruments and
+    /// racks further down the graph may still hold runtime state from an
+    /// earlier clip, including a tail after the last lane stopped.
+    pub(crate) fn session_trace_opening_supported(&self) -> bool {
+        !self
+            .nodes
+            .iter()
+            .filter_map(|node| node.session.as_ref())
+            .any(|lane| lane.has_midi_history())
+            && !(self
+                .nodes
+                .iter()
+                .any(|node| node.effects.needs_performance_preroll())
+                && self
+                    .nodes
+                    .iter()
+                    .filter_map(|node| node.session.as_ref())
+                    .any(|lane| lane.has_audio_history()))
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }

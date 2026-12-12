@@ -3882,9 +3882,8 @@ fn recording_session_performance_and_changing_scene_clocks_do_not_allocate() {
     let mut mix_trace = graph.enable_session_mix_trace();
     let (mut control, mut renderer) = create_engine(graph);
     let mut out = [0.0; 257 * 2];
-    control.immediate(EngineCommand::Play).unwrap();
     control
-        .immediate(EngineCommand::BeginSessionTrace { ticket: 1 })
+        .immediate(EngineCommand::PlayAndBeginSessionTrace { ticket: 1 })
         .unwrap();
     assert_no_alloc(|| renderer.process_interleaved(&mut out, 2));
 

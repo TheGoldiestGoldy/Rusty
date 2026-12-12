@@ -2929,6 +2929,16 @@ impl Studio {
         capture: Option<TrackCapture>,
         recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
     ) {
+        self.start_playback_inner(select_first_scene, capture, recording, false);
+    }
+
+    fn start_playback_inner(
+        &mut self,
+        select_first_scene: bool,
+        capture: Option<TrackCapture>,
+        recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
+        record_performance: bool,
+    ) {
         if self.session_performance.is_some() {
             self.error = Some("finish the arrangement recording before starting playback".into());
             return;
@@ -3055,7 +3065,12 @@ impl Studio {
         } else {
             EngineCommand::Play
         };
-        if driver.controller().immediate(play).is_err() {
+        if record_performance {
+            if !self.prepare_arrangement_performance(&mut driver, true) {
+                self.playing = false;
+                return;
+            }
+        } else if driver.controller().immediate(play).is_err() {
             self.error = Some("cannot queue playback on the audio engine".into());
             self.playing = false;
             return;
@@ -3069,7 +3084,9 @@ impl Studio {
         self.sync_live_midi();
         self.playing = true;
         self.playback_upkeep();
-        self.status = "playing through the native audio engine".into();
+        if !record_performance {
+            self.status = "playing through the native audio engine".into();
+        }
     }
 
     fn pause_playback(&mut self) {

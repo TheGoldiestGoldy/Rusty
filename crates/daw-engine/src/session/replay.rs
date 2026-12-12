@@ -13,7 +13,7 @@ impl SessionLane {
         let replay = self.replay.as_mut().expect("replay lane");
         if let Some(previous) = replay.position(frame) {
             let tick = self.clock.tick(frame as f64).round() as i64;
-            let mut chase = previous.unwrap_or(SessionReplayCue {
+            let mut chase = previous.main.unwrap_or(SessionReplayCue {
                 frame,
                 tick,
                 clip: None,
@@ -33,35 +33,62 @@ impl SessionLane {
                     .rem_euclid(self.voices[index].duration.max(1));
                 chase.launch_age_ticks = chase.launch_age_ticks.saturating_add(elapsed);
                 // Only the opening pass uses the saved source cursor.
-                if let Some(mut audio) = chase.opening_audio {
-                    let passed = u64::try_from(
-                        (u128::from(frame.saturating_sub(chase.frame))
-                            * u128::from(audio.sample_rate.get())
-                            + u128::from(rate) / 2)
-                            / u128::from(rate),
-                    )
-                    .unwrap_or(u64::MAX);
-                    if passed < audio.frames_to_wrap {
-                        audio.position = ((u128::from(audio.position) + u128::from(passed))
-                            % u128::from(audio.loop_frames.get()))
-                            as u64;
-                        audio.frames_to_wrap -= passed;
-                        audio.voice_gain = GATE_FRAMES;
-                        audio.track_gate = GATE_FRAMES;
-                        chase.opening_audio = Some(audio);
-                    } else {
-                        chase.opening_audio = None;
+                chase.opening_audio = chase.opening_audio.and_then(|audio| {
+                    let elapsed = frame.saturating_sub(chase.frame);
+                    let mut state = Self::advance_opening_audio(audio, elapsed, rate);
+                    if state.frames_to_wrap == 0 {
+                        return None;
                     }
-                }
+                    let steps = elapsed.min(u64::from(GATE_FRAMES)) as u8;
+                    state.voice_gain = state.voice_gain.saturating_add(steps).min(GATE_FRAMES);
+                    state.track_gate = state.track_gate.saturating_add(steps).min(GATE_FRAMES);
+                    Some(state)
+                });
                 chase.tick = tick;
                 chase.frame = frame;
             }
             chase.kind = SessionTransitionKind::Initial;
             self.apply_replay_cue(chase, frame, rate, source, effects, midi_fx);
+            if let Some(mut tail) = previous.tail
+                && let Some(audio) = tail.opening_audio
+            {
+                let elapsed = frame.saturating_sub(tail.frame);
+                let mut state = Self::advance_opening_audio(audio, elapsed, rate);
+                let steps = elapsed.min(u64::from(GATE_FRAMES)) as u8;
+                if state.falling {
+                    state.voice_gain = state.voice_gain.saturating_sub(steps);
+                }
+                state.track_gate = if chase.clip.is_some() {
+                    state.track_gate.saturating_add(steps).min(GATE_FRAMES)
+                } else {
+                    state.track_gate.saturating_sub(steps)
+                };
+                if state.voice_gain > 0 && state.track_gate > 0 {
+                    tail.opening_audio = Some(state);
+                    self.apply_replay_cue(tail, frame, rate, source, effects, midi_fx);
+                }
+            }
         }
         while let Some(cue) = self.replay.as_mut().and_then(|replay| replay.pop(frame)) {
             self.apply_replay_cue(cue, frame, rate, source, effects, midi_fx);
         }
+    }
+
+    fn advance_opening_audio(
+        mut state: CapturedAudioState,
+        elapsed: u64,
+        playback_rate: u32,
+    ) -> CapturedAudioState {
+        let passed = u64::try_from(
+            (u128::from(elapsed) * u128::from(state.sample_rate.get())
+                + u128::from(playback_rate) / 2)
+                / u128::from(playback_rate),
+        )
+        .unwrap_or(u64::MAX);
+        state.position = ((u128::from(state.position) + u128::from(passed))
+            % u128::from(state.loop_frames.get())) as u64;
+        state.frames_to_wrap = state.frames_to_wrap.saturating_sub(passed);
+        state
     }
 
     fn apply_replay_cue(

@@ -2040,6 +2040,10 @@ impl Studio {
             self.end_arrangement_performance();
         } else if self.playing && self.playback_view == View::Session {
             self.begin_arrangement_performance();
+        } else if !self.playing && self.view == View::Session {
+            self.session_active.clear();
+            self.session_scene = None;
+            self.start_playback_inner(false, None, None, true);
         } else {
             // REC captures into the armed track. With nothing armed, the
             // selected track is armed for the user (or a new Audio track is

@@ -279,3 +279,132 @@ fn transport_stop_seals_capture_with_a_full_command_queue() {
     assert!(trace.drain(&mut events, 20));
     assert_eq!(events[1].clip, Some(10));
 }
+
+#[test]
+fn starting_a_capture_with_an_already_playing_midi_note_fails_closed() {
+    use daw_core::{MidiClip, MidiNote};
+    let voice = SessionVoice::new(&Clip {
+        id: 21,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            velocity: 127,
+            muted: false,
+        }])),
+        scale_override: None,
+        groove: None,
+        color: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+    });
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), RATE).unwrap());
+    let mut lane = SessionLane::new(clock, 0, vec![voice], None);
+    let mut trace = lane.enable_performance_trace();
+    let mut node = NodeSpec::midi(1);
+    node.session = Some(lane);
+    let mut builder = GraphBuilder::new(RATE);
+    builder
+        .add_node(node)
+        .add_node(NodeSpec::master(9))
+        .route(1, 9, 1.0);
+    let (mut control, mut renderer) = create_engine(builder.build().unwrap());
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut launch = SessionLaunch::new(0);
+    launch.tracks[0] = TrackLaunch::Clip(21);
+    control.launch_session(launch).unwrap();
+    let mut output = [0.0; 257 * 2];
+    renderer.process_interleaved(&mut output, 2);
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+    control
+        .immediate(EngineCommand::BeginSessionTrace { ticket: 1 })
+        .unwrap();
+    renderer.process_interleaved(&mut output, 2);
+    let telemetry = control.telemetry();
+    assert_eq!(telemetry.session_trace_ticket.load(Ordering::Acquire), 1);
+    assert!(
+        telemetry
+            .session_trace_opening_rejected
+            .load(Ordering::Relaxed)
+    );
+    assert_eq!(
+        telemetry.session_trace_start.load(Ordering::Relaxed),
+        telemetry.session_trace_end.load(Ordering::Acquire)
+    );
+    let mut events = Vec::new();
+    assert!(trace.drain(&mut events, 8));
+    assert!(events.is_empty());
+    assert!(
+        output.iter().any(|sample| sample.abs() > 0.001),
+        "playback continues"
+    );
+}
+
+#[test]
+fn cold_record_starts_before_launch_and_rejects_an_existing_master_tail() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), RATE).unwrap());
+    let mut lane = lane(&clock);
+    let mut reader = lane.enable_performance_trace();
+    let mut node = NodeSpec::audio(1, Source::Silence);
+    node.session = Some(lane);
+    let mut master = NodeSpec::master(9);
+    master.effects = crate::effects::EffectRack::prepare(
+        &[BuiltinEffect::new(BuiltinEffectKind::GuitarReverb)],
+        RATE,
+    );
+    let mut builder = GraphBuilder::new(RATE);
+    builder.add_node(node).add_node(master).route(1, 9, 1.0);
+    let (mut control, mut renderer) = create_engine(builder.build().unwrap());
+    control
+        .immediate(EngineCommand::PlayAndBeginSessionTrace { ticket: 1 })
+        .unwrap();
+    let mut launch = SessionLaunch::new(0);
+    launch.tracks[0] = TrackLaunch::Clip(10);
+    control.launch_session(launch).unwrap();
+    let mut output = [0.0; 257 * 2];
+    renderer.process_interleaved(&mut output, 2);
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+    let telemetry = Arc::clone(control.telemetry());
+    assert_eq!(telemetry.session_trace_start.load(Ordering::Acquire), 1);
+    assert!(
+        !telemetry
+            .session_trace_opening_rejected
+            .load(Ordering::Relaxed)
+    );
+    let mut events = Vec::new();
+    assert!(reader.drain(&mut events, 8));
+    assert_eq!(events[0].clip, None);
+    assert_eq!(events[1].clip, Some(10));
+    assert_eq!(events[1].frame, events[0].frame);
+
+    control
+        .immediate(EngineCommand::EndSessionTrace { ticket: 1 })
+        .unwrap();
+    launch.tracks[0] = TrackLaunch::Stop;
+    control.launch_session(launch).unwrap();
+    renderer.process_interleaved(&mut output, 2);
+    assert!(
+        output[2 * 128..]
+            .iter()
+            .any(|sample| sample.abs() > 0.00001),
+        "reverb continues on the master after the Session lane's gate closed"
+    );
+    control
+        .immediate(EngineCommand::BeginSessionTrace { ticket: 2 })
+        .unwrap();
+    renderer.process_interleaved(&mut output, 2);
+    assert_eq!(telemetry.session_trace_ticket.load(Ordering::Acquire), 2);
+    assert!(
+        telemetry
+            .session_trace_opening_rejected
+            .load(Ordering::Relaxed)
+    );
+    assert_eq!(
+        telemetry.session_trace_start.load(Ordering::Relaxed),
+        telemetry.session_trace_end.load(Ordering::Acquire)
+    );
+}

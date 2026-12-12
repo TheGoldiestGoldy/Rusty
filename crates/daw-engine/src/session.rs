@@ -488,6 +488,7 @@ pub struct SessionLane {
     curve_owner: Option<usize>,
     curve_next: u64,
     trace: Option<SessionTraceWriter>,
+    midi_history: bool,
     replay: Option<SessionReplay>,
     replay_source_clip: u64,
 }
@@ -564,6 +565,7 @@ impl SessionLane {
             curve_owner: None,
             curve_next: u64::MAX,
             trace: None,
+            midi_history: false,
             replay: None,
             replay_source_clip: 0,
         }
@@ -674,6 +676,7 @@ impl SessionLane {
         self.next_frame = old.next_frame;
         self.block = old.block;
         self.rng = old.rng;
+        self.midi_history = old.midi_history;
         self.repeat_next = old.repeat_next;
         self.follow_at = old.follow_at;
         if let (Some(next), Some(old)) = (&mut self.replay, &mut old.replay) {
@@ -776,6 +779,14 @@ impl SessionLane {
                 trace.stop();
             }
         }
+    }
+
+    pub(crate) fn has_midi_history(&self) -> bool {
+        self.midi_history
+    }
+
+    pub(crate) fn has_audio_history(&self) -> bool {
+        self.voices.iter().any(|voice| voice.audio_cycle.is_some())
     }
 
     fn opening_audio_state(
@@ -1217,6 +1228,7 @@ impl SessionLane {
             let Some(event) = self.voices[index].events.get(self.next_event) else {
                 break;
             };
+            self.midi_history = true;
             match event.message {
                 VoiceMessage::NoteOn(pitch, velocity) => {
                     emit_midi_scaled(

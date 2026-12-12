@@ -127,6 +127,11 @@ pub(super) struct SessionReplay {
     last_frame: Option<u64>,
 }
 
+pub(super) struct SessionReplayOpening {
+    pub(super) main: Option<SessionReplayCue>,
+    pub(super) tail: Option<SessionReplayCue>,
+}
+
 impl SessionReplay {
     pub(super) fn new(mut cues: Vec<SessionReplayCue>) -> Self {
         cues.sort_by_key(|cue| cue.frame);
@@ -147,9 +152,9 @@ impl SessionReplay {
     }
 
     /// Reanchor when a seek or loop wrap moves the Arrangement cursor. The
-    /// caller receives the immediately preceding cue to chase its phase,
-    /// or an explicit empty state if seeking before the first cue.
-    pub(super) fn position(&mut self, frame: u64) -> Option<Option<SessionReplayCue>> {
+    /// caller receives the last launch/stop and its captured outgoing voice,
+    /// or an empty state if seeking before the first cue.
+    pub(super) fn position(&mut self, frame: u64) -> Option<SessionReplayOpening> {
         if self.last_frame == Some(frame) {
             return None;
         }
@@ -161,12 +166,17 @@ impl SessionReplay {
             return None;
         }
         self.cursor = self.cues.partition_point(|cue| cue.frame < frame);
-        Some(
-            self.cues[..self.cursor]
+        let earlier = &self.cues[..self.cursor];
+        Some(SessionReplayOpening {
+            main: earlier
                 .iter()
                 .rfind(|cue| cue.kind != SessionTransitionKind::OpeningTail)
                 .copied(),
-        )
+            tail: earlier
+                .last()
+                .filter(|cue| cue.kind == SessionTransitionKind::OpeningTail)
+                .copied(),
+        })
     }
 
     pub(super) fn pop(&mut self, frame: u64) -> Option<SessionReplayCue> {
