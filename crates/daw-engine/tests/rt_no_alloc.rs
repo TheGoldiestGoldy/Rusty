@@ -1841,6 +1841,7 @@ fn saturated_live_plugin_midi_bridge_is_allocation_free() {
     let (mut bridge, _worker) = live_plugin_pair();
     assert_no_alloc(|| {
         for _ in 0..128 {
+            bridge.midi(7, LiveMidiMessage::PolyPressure(60, 93));
             for note in 0..80 {
                 bridge.midi(7, LiveMidiMessage::NoteOn(note, 100));
             }

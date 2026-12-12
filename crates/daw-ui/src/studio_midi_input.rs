@@ -20,6 +20,7 @@ enum MidiInputEvent {
     ControlChange { channel: u8, controller: u8, value: u8 },
     ProgramChange { channel: u8, program: u8 },
     ChannelPressure { channel: u8, value: u8 },
+    PolyPressure { channel: u8, note: u8, value: u8 },
 }
 
 /// No MIDI track selected.
@@ -57,6 +58,7 @@ impl MidiInputEvent {
             Self::Sustain { channel, value } => (channel, LiveMidiMessage::Sustain(value)),
             Self::PitchBend { channel, value } => (channel, LiveMidiMessage::PitchBend(value)),
             Self::ControlChange { channel, controller, value } => (channel, LiveMidiMessage::ControlChange(controller, value)),
+            Self::PolyPressure { channel, note, value } => (channel, LiveMidiMessage::PolyPressure(note,value)),
             Self::ChannelPressure { channel, value } => (channel, LiveMidiMessage::ChannelPressure(value)),
             Self::ProgramChange { .. } => return None,
         };
@@ -258,6 +260,11 @@ impl LiveMidiRouter {
                 routed(None, false),
                 |(node, _)| routed(Some(node), send(node, channel, LiveMidiMessage::PitchBend(value))),
             ),
+            MidiInputEvent::PolyPressure { channel, note, value } => {
+                let owner = self.held[slot(channel,note)];
+                if owner == NO_MIDI_NODE { return routed(None,false); }
+                routed(Some(owner), send(owner,channel,LiveMidiMessage::PolyPressure(note,value)))
+            }
             MidiInputEvent::ChannelPressure { channel, value } => self.target(channel).map_or(
                 routed(None, false),
                 |(node, _)| routed(Some(node), send(node, channel, LiveMidiMessage::ChannelPressure(value))),
@@ -291,6 +298,8 @@ fn decode_midi_message(bytes: &[u8]) -> Option<MidiInputEvent> {
                 Some(MidiInputEvent::NoteOn { channel, note, velocity: bytes[2] })
             }
         }
+        0xa0 if bytes.len() == 3 && note < 128 && bytes[2] < 128 =>
+            Some(MidiInputEvent::PolyPressure { channel, note, value: bytes[2] }),
         0xb0 if bytes.len() >= 3 && (note == 120 || note == 123) =>
             Some(MidiInputEvent::AllNotesOff { channel }),
         0xb0 if bytes.len() >= 3 && note == 64 && bytes[2] < 128 =>
@@ -824,6 +833,11 @@ impl Studio {
                     self.midi_send_to(&port, output_channel, routed.event);
                 }
             }
+            MidiInputEvent::PolyPressure { channel, note, .. } => {
+                if let Some((port, output_channel)) = self.midi_external_held.get(&(Arc::clone(&routed.port), channel, note)).cloned() {
+                    self.midi_send_to(&port, output_channel, routed.event);
+                }
+            }
             MidiInputEvent::AllNotesOff { .. } => {
                 // A controller panic must silence external instruments too.
                 self.midi_close_outputs();
@@ -905,6 +919,8 @@ impl Studio {
                     take.controller(ControllerTarget::PitchBend, value, frame);
                 }
             }
+            // The clip model has no approved note-owned curve field yet.
+            MidiInputEvent::PolyPressure { .. } => {}
             MidiInputEvent::ChannelPressure { value, .. } => {
                 if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.controller(ControllerTarget::ChannelPressure, u16::from(value), frame);
@@ -1278,6 +1294,24 @@ mod live_midi_router_tests {
         // Disabling Track stops notes while Remote keeps its copy.
         enabled.store(false, Ordering::Release);
         assert_eq!(router.route(on, 10).node, None);
+    }
+
+    #[test]
+    fn poly_pressure_follows_the_held_key_after_a_track_change() {
+        let shared = LiveMidiShared::default();
+        *shared.sender.lock().unwrap() = Some(engine_sender());
+        let targets = table(&[(1, 21, 21), (2, 22, 22)]);
+        let mut router = LiveMidiRouter::with_port(shared, "keys".into(), Arc::clone(&targets), Arc::new(AtomicBool::new(true)));
+        for channel in [1, 2] {
+            let on = decode_midi_message(&[0x90 | channel, 60, 100]).unwrap();
+            assert!(router.route(on, 1).delivered);
+            targets.lock().unwrap()[usize::from(channel)] = (99, 99);
+        }
+        for (status,note,owner) in [(0xa1,60,Some(21)), (0xa2,60,Some(22)), (0xa1,61,None)] {
+            let event = decode_midi_message(&[status,note,93]).unwrap();
+            let routed = router.route(event, 37);
+            assert_eq!((routed.node,routed.delivered,routed.time_ns),(owner,owner.is_some(),37));
+        }
     }
 
     #[test]

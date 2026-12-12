@@ -266,7 +266,7 @@ pub struct LiveMidiEvent {
     pub channel: u8,
     /// 0=note off, 1=note on, 2=global panic, 3=sustain, 4=pitch bend,
     /// 5=channel panic, 6=control change (note = controller), 7=channel
-    /// pressure. The two data fields carry MIDI 7-bit values.
+    /// pressure, 8=polyphonic key pressure. The two data fields carry MIDI 7-bit values.
     pub kind: u8,
 }
 impl LiveMidiEvent {
@@ -294,7 +294,7 @@ impl LiveMidiEvent {
             .map(|event| {
                 let [offset, note, velocity, status] = [event[0], event[1], event[2], event[3]];
                 let kind = status & 15;
-                if usize::from(offset) >= LIVE_BLOCK || note > 127 || velocity > 127 || kind > 7 {
+                if usize::from(offset) >= LIVE_BLOCK || note > 127 || velocity > 127 || kind > 8 {
                     return Err("Invalid live MIDI event");
                 }
                 Ok(Self {
@@ -317,6 +317,7 @@ impl LiveMidiEvent {
             5 => LiveMidiMessage::ChannelPanic,
             6 => LiveMidiMessage::ControlChange(self.note, self.velocity),
             7 => LiveMidiMessage::ChannelPressure(self.velocity),
+            8 => LiveMidiMessage::PolyPressure(self.note, self.velocity),
             // Only this module encodes `kind`; an unknown value is treated
             // as all-notes-off rather than a panic on the audio thread.
             _ => LiveMidiMessage::Panic,
@@ -336,6 +337,8 @@ pub enum LiveMidiMessage {
     ControlChange(u8, u8),
     /// Channel aftertouch.
     ChannelPressure(u8),
+    /// Key number and pressure on this member channel.
+    PolyPressure(u8, u8),
 }
 
 pub const LIVE_DELAY: usize = LIVE_BLOCK * 4;
@@ -1002,6 +1005,7 @@ impl LivePluginEffect {
             LiveMidiMessage::ControlChange(controller, value) if controller < 128 => {
                 (6, controller, value.min(127))
             }
+            LiveMidiMessage::PolyPressure(key, value) if key < 128 => (8, key, value.min(127)),
             LiveMidiMessage::ChannelPressure(value) => (7, 0, value.min(127)),
             _ => return,
         };
@@ -1630,6 +1634,7 @@ mod tests {
         audio.midi(6, LiveMidiMessage::NoteOn(50, 100));
         audio.midi(6, LiveMidiMessage::Sustain(127));
         audio.midi(6, LiveMidiMessage::PitchBend(9000));
+        audio.midi(6, LiveMidiMessage::PolyPressure(50, 93));
         for _ in 11..LIVE_BLOCK - 1 {
             audio.process(StereoFrame::ZERO);
         }
@@ -1660,6 +1665,7 @@ mod tests {
                 (11, 6, LiveMidiMessage::NoteOn(50, 100)),
                 (11, 6, LiveMidiMessage::Sustain(127)),
                 (11, 6, LiveMidiMessage::PitchBend(9000)),
+                (11, 6, LiveMidiMessage::PolyPressure(50, 93)),
                 (127, 6, LiveMidiMessage::NoteOff(50)),
                 (127, 6, LiveMidiMessage::Sustain(0)),
             ]

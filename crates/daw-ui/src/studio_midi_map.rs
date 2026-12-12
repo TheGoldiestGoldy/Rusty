@@ -193,6 +193,7 @@ impl Studio {
             MidiInputEvent::PitchBend { value, .. } => {
                 vec![0xe0 | channel, (value & 127) as u8, ((value >> 7) & 127) as u8]
             }
+            MidiInputEvent::PolyPressure { note, value, .. } => vec![0xa0 | channel, note, value],
             MidiInputEvent::ChannelPressure { value, .. } => vec![0xd0 | channel, value & 127],
             MidiInputEvent::Sustain { value, .. } => vec![0xb0 | channel, 64, value & 127],
             MidiInputEvent::AllNotesOff { .. } => vec![0xb0 | channel, 123, 0],
