@@ -334,6 +334,9 @@ impl StreamedFrames {
                         self.start = from;
                         self.len = len;
                     }
+                    // A failed or short read is permanent for this voice: no
+                    // retry in this slice. The voice stays failed (silent in
+                    // realtime, an export error) until the graph is rebuilt.
                     _ => {
                         self.failed = true;
                         self.len = 0;
@@ -2116,5 +2119,92 @@ mod tests {
             assert!(want.iter().any(|f| f.left.abs() > 0.05), "{label} realtime");
             assert_eq!(bits(&got), bits(&want), "{label} realtime pre-roll");
         }
+    }
+
+    /// A streamed read failure after construction fails the voice: the export
+    /// returns an error and realtime plays silence, never unwarped audio.
+    #[test]
+    fn streamed_read_failure_fails_the_voice_and_the_export() {
+        let _serial = serial();
+        let truncate_cache = |fixture: &StreamedFixture| {
+            let cache = std::fs::read_dir(fixture.root.join("cache"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "f32"))
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(cache)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        };
+        let params = WarpParams {
+            speed: 1.3,
+            semitones: 0.0,
+            seed: 5,
+            tonality_hz: 0.0,
+        };
+        // Export: the seeded lead reads fine, later reads fail.
+        let fixture = StreamedFixture::new("failure-export");
+        let voice = WarpedLaneClip::new_streamed(
+            placement(0, 60_000, 0),
+            fixture.streamed(),
+            RATE,
+            params,
+            WarpMode::Offline,
+            0,
+            None,
+        )
+        .unwrap();
+        truncate_cache(&fixture);
+        let mut builder = crate::graph::GraphBuilder::new(RATE);
+        builder
+            .add_node(crate::graph::NodeSpec::audio(
+                1,
+                super::super::Source::prepared_clip_lane(vec![
+                    super::super::LaneClipSource::Warped(Box::new(voice)),
+                ]),
+            ))
+            .add_node(crate::graph::NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let result =
+            crate::offline::render_offline_checked(builder.build().unwrap(), 60_000, &[], |_| {
+                Ok::<_, ()>(())
+            });
+        assert!(
+            matches!(
+                result,
+                Err(crate::offline::OfflineRenderError::WarpWorkerFailed)
+            ),
+            "a streamed read failure must fail the export"
+        );
+
+        // Realtime: once the worker fails, the voice is silent.
+        let fixture = StreamedFixture::new("failure-realtime");
+        let mut voice = WarpedLaneClip::new_streamed(
+            placement(0, 60_000, 0),
+            fixture.streamed(),
+            RATE,
+            params,
+            WarpMode::Realtime,
+            0,
+            None,
+        )
+        .unwrap();
+        truncate_cache(&fixture);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut position = 0;
+        while !voice.worker_failed() && std::time::Instant::now() < deadline {
+            let _ = render(&mut voice, position, 256);
+            position = (position + 256).min(59_000);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            voice.worker_failed(),
+            "the streamed read failure was not seen"
+        );
+        let after = render(&mut voice, 40_000, 4_096);
+        assert!(after.iter().all(|f| *f == StereoFrame::ZERO));
     }
 }
