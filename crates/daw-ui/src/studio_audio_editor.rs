@@ -366,7 +366,11 @@ impl Studio {
                     } else if response.secondary_clicked() {
                         Some(WarpPointer::SecondaryClick(x))
                     } else if response.drag_started_by(primary) {
-                        Some(WarpPointer::DragStart(x))
+                        // A drag is reported only after the pointer has moved past
+                        // the drag threshold, so grab the marker under the press.
+                        let origin = ui.input(|input| input.pointer.press_origin())
+                            .map_or(x, |pos| pos.x);
+                        Some(WarpPointer::DragStart(origin))
                     } else if response.dragged_by(primary) {
                         Some(WarpPointer::DragMove(x))
                     } else if response.clicked() {

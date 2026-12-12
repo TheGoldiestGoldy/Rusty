@@ -23,6 +23,7 @@ Slice 3. Every command materialises the map the clip already plays (the saved ma
 
 - Double-click on the waveform adds a marker at the displayed source position (inverse map), timing unchanged.
 - Dragging a marker previews in transient editor state through the same map the waveform draws from. The project is written once, on release. Escape cancels. Snap uses the project grid in project time; the map then clamps strictly inside the neighbours.
+- The drag grabs the marker under the press point, not under the pointer after the drag threshold (review-bot finding on PR 149, fixed in the egui mapping; that mapping still has no test).
 - Right-click deletes an interior marker. Endpoints are refused.
 - Detected beats without a marker are drawn as short ticks. "apply beats" adds the missing ones as one edit and keeps existing anchors.
 - "set 1.1.1 here" trims the clip's left edge to the selected marker with the existing trim, so that source frame is clip-local tick 0. The audio stays where it was on the timeline; tempo and other clips are untouched.
