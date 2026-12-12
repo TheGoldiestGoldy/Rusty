@@ -340,6 +340,8 @@ def build(content: Path, rules: dict, supported: set, lock: dict, registry: dict
         for item in sorted(manifest.get("skipped_instruments", []), key=lambda i: i["sfz"]):
             skipped.append({"pack_id": pid, "sfz_path": item["sfz"], "reason": item["reason"]})
     patches.sort(key=lambda p: (p["pack_id"], p["sfz_path"]))
+    packs_out.sort(key=lambda p: p["pack_id"])
+    skipped.sort(key=lambda s: (s["pack_id"], s["sfz_path"]))
     for pk in packs_out:
         rows = [p for p in patches if p["pack_id"] == pk["pack_id"]]
         pk["patches"] = len(rows)

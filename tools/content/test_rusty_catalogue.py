@@ -80,6 +80,9 @@ class Fixture(unittest.TestCase):
         (pack / "synth/beta.sfz").write_text("<region> sample=*saw key=60\n")
         write_wav(pack / "keys/Samples/a one.wav")
         make_pack(self.root, "empty", [])
+        early = make_pack(self.root, "aa", [{"name": "Late path", "sfz": "zz/x.sfz"}])
+        (early / "zz").mkdir()
+        (early / "zz/x.sfz").write_text("<region> sample=*saw key=60\n")
         self.supported = set(rc.supported_opcodes())
 
     def tearDown(self):
@@ -93,8 +96,9 @@ class Fixture(unittest.TestCase):
 
     def test_rows_sorted_by_pack_then_path(self):
         rows = [(p["pack_id"], p["sfz_path"]) for p in self.run_build()["patches"]]
-        self.assertEqual(rows, sorted(rows))
-        self.assertEqual(len(rows), 3)
+        # Pack id decides first: "aa" with the latest path still precedes "toy".
+        self.assertEqual(rows, [("aa", "zz/x.sfz"), ("toy", "keys/alpha - soft.sfz"),
+                                ("toy", "keys/zed.sfz"), ("toy", "synth/beta.sfz")])
 
     def test_static_facts_for_a_mapped_patch(self):
         patch = next(p for p in self.run_build()["patches"] if p["sfz_path"] == "keys/zed.sfz")
@@ -133,9 +137,9 @@ class Fixture(unittest.TestCase):
 
     def test_distinct_instruments_not_inflated_by_variants(self):
         s = self.run_build()["summary"]
-        self.assertEqual(s["patches"], 3)
-        self.assertEqual(s["distinct_source_instruments"], 3)  # zed, alpha, toy-synth
-        self.assertEqual(s["distinct_source_instruments_recorded"], 2)
+        self.assertEqual(s["patches"], 4)
+        self.assertEqual(s["distinct_source_instruments"], 4)  # zed, alpha, toy-synth, late path
+        self.assertEqual(s["distinct_source_instruments_recorded"], 2)  # pack "aa" has no rule: unknown
 
     def test_output_has_no_host_or_clock_data(self):
         text = rc.render(self.run_build())

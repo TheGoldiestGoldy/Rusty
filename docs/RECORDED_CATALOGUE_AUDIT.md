@@ -62,7 +62,7 @@ Licence checks performed on this host (read-only): every pack's SPDX id matches 
 | item | reason | evidence |
 |---|---|---|
 | 8 VSCO `*-KS.sfz` keyswitch patches | **not missing.** A first static scan reported 23 to 117 missing samples each; that was a scanner defect (one file-wide `default_path`, but VSCO changes `default_path` per articulation). After the fix the static scan and `rusty-sfz-check` agree on regions, samples and missing for all 284 patches. | `docs/catalogue/sfz-check-evidence.json` |
-| 4 VCSL "Psaltery, Bowed and Plucked" SFZ files | upstream ships no samples (0 of 33 / 11 / 11 / 11 present) | `vcsl/pack.json` `skipped_instruments` |
+| 4 VCSL SFZ files skipped by the pack tool, all under `Chordophones/Zithers/`: `Psaltery, Bowed and Plucked - Keyswitch.sfz` (0 of 33 samples present), `... - LongBow.sfz` (0 of 11), `... - Pluck.sfz` (0 of 11), `... - Spiccato.sfz` (0 of 11) | upstream ships no samples; they are in `skipped_instruments`, not in the patch list | `vcsl/pack.json` `skipped_instruments` |
 | 4 VCSL `Electrophones/TX81Z*` | FM synthesiser, `synthetic`; not recorded acoustic or electric | rule file |
 | VCSL `Siren` | source device not stated, `unknown` | rule file |
 | octal-house-core, oculus-audio-pack-1, phazite-sounds, stargate-sample-pack | no SFZ instruments (electronic kits, foley, loops) | `pack.json` |
