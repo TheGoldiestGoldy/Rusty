@@ -34,3 +34,47 @@ fn midi_clock_offline_jitter_under_half_ms() {
         );
     }
 }
+
+#[test]
+fn midi_clock_input_follows_within_point_one_bpm_and_relocks() {
+    use daw_engine::midi_clock::ClockFollower;
+    let mut follow = ClockFollower::default();
+    let mut now = 1_000_000_000_u64;
+    for bpm in [123.25, 88.125, 172.0] {
+        let start = now;
+        let mut last = None;
+        for i in 0_u32..=96 {
+            let ideal = start + (f64::from(i) * 60e9 / (24. * bpm)).round() as u64;
+            now = ideal + [0, 100_000, 20_000, 80_000][i as usize % 4];
+            last = follow.pulse(now);
+        }
+        let lock = last.unwrap();
+        assert!((lock.bpm - bpm).abs() < 0.1);
+        assert!(lock.phase_ns.abs() < 300_000);
+        now += 1_000_000_000;
+        assert!(follow.pulse(now).is_none());
+    }
+}
+
+#[test]
+fn midi_clock_transport_and_song_position_decode_without_consuming_notes() {
+    use daw_engine::midi_clock::ClockMessage::{self, *};
+    for (bytes, expected) in [
+        (&[0xfa][..], Start),
+        (&[0xfc], Stop),
+        (&[0xfb], Continue),
+        (&[0xf8], Pulse),
+        (&[0xf2, 1, 2], SongPosition(257)),
+    ] {
+        assert_eq!(ClockMessage::from_bytes(bytes), Some(expected));
+    }
+    for bytes in [
+        &[0x90, 60, 90][..],
+        &[0xf2, 2],
+        &[0xf2, 128, 0],
+        &[0xfe],
+        &[],
+    ] {
+        assert_eq!(ClockMessage::from_bytes(bytes), None);
+    }
+}

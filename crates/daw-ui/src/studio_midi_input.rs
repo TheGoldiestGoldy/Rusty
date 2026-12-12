@@ -440,6 +440,10 @@ impl Studio {
     }
 
     fn midi_disconnect_port(&mut self, port: &str, missing: bool) {
+        self.clock_receivers.remove(port);
+        if self.clock_flags.remove(port).is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            self.reset_incoming_clock();
+        }
         self.midi_connections.remove(port);
         self.midi_receivers.retain(|(name, _)| name != port);
         self.midi_port_targets.remove(port);
@@ -463,7 +467,7 @@ impl Studio {
             return;
         }
         let setting = self.midi_port_setting(port_name);
-        if !(setting.track || setting.remote) {
+        if !(setting.track || setting.remote || setting.sync) {
             return;
         }
         let targets = self.midi_port_targets.entry(port_name.to_owned())
@@ -471,6 +475,9 @@ impl Studio {
             .clone();
         let track_enabled = Arc::new(AtomicBool::new(setting.track));
         let (sender, receiver) = mpsc::sync_channel::<RoutedMidi>(2048);
+        let clock_flag = Arc::new(AtomicBool::new(setting.sync));
+        let sync_flag = Arc::clone(&clock_flag);
+        let (clock_tx, clock_rx) = std::sync::mpsc::sync_channel(256);
         let mut router = LiveMidiRouter::with_port(
             self.midi_live.clone(),
             Arc::from(port_name),
@@ -488,6 +495,10 @@ impl Studio {
             input.connect(&port, "Rusty live keyboard", move |_at, bytes, _| {
                 // Stamp first: this is when the key reached the computer.
                 let time_ns = live_clock_ns();
+                if sync_flag.load(Ordering::Acquire) && let Some(message) = daw_engine::midi_clock::ClockMessage::from_bytes(bytes) {
+                    if clock_tx.try_send((message, time_ns)).is_err() { overflow.store(true, Ordering::Release); }
+                    return;
+                }
                 if let Some(message) = decode_midi_message(bytes)
                     && sender.try_send(router.route(message, time_ns)).is_err() {
                         overflow.store(true, Ordering::Release);
@@ -496,6 +507,8 @@ impl Studio {
         })();
         match result {
             Ok(connection) => {
+                self.clock_flags.insert(port_name.to_owned(), clock_flag);
+                self.clock_receivers.insert(port_name.to_owned(), clock_rx);
                 self.midi_connections.insert(port_name.to_owned(), connection);
                 self.midi_receivers.push((port_name.to_owned(), receiver));
                 self.midi_port_track_flags.insert(port_name.to_owned(), track_enabled);
@@ -523,7 +536,7 @@ impl Studio {
         let available = Self::midi_input_ports();
         for port in &available {
             let setting = self.midi_port_setting(port);
-            if (setting.track || setting.remote) && !self.midi_connections.contains_key(port) {
+            if (setting.track || setting.remote || setting.sync) && !self.midi_connections.contains_key(port) {
                 self.midi_connect_port(port);
             }
         }
@@ -588,6 +601,41 @@ impl Studio {
         });
     }
 
+    fn reset_incoming_clock(&mut self) {
+        self.clock_follow = Default::default();
+        self.clock_input_bpm = None;
+        if std::mem::take(&mut self.clock_transport_running) && self.playing { self.pause_playback(); }
+    }
+
+    fn poll_incoming_clock(&mut self) {
+        use daw_engine::midi_clock::ClockMessage;
+        let mut messages = Vec::new();
+        for (name, receiver) in &self.clock_receivers {
+            if self.midi_port_setting(name).sync { messages.extend(receiver.try_iter().take(256)); }
+        }
+        for (message, time) in messages {
+            match message {
+                ClockMessage::Pulse => {
+                    self.clock_input_bpm = self.clock_follow.pulse(time).map(|estimate| estimate.bpm);
+                }
+                ClockMessage::SongPosition(position) => {
+                    self.seek_to_frame(self.tick_to_frame(i64::from(position) * (PPQ / 4)));
+                }
+                ClockMessage::Start | ClockMessage::Continue => {
+                    if message == ClockMessage::Start && self.recorder.is_none() && self.midi_take.is_none() {
+                        self.seek_to_frame(0);
+                    }
+                    if !self.playing { self.start_playback(); }
+                    self.clock_transport_running = self.playing;
+                }
+                ClockMessage::Stop => {
+                    if self.playing { self.pause_playback(); }
+                    self.clock_transport_running = false;
+                }
+            }
+        }
+    }
+
     fn poll_midi_events(&mut self) {
         self.sync_clock_outputs(self.playhead_frame);
         self.midi_sync_connections();
@@ -614,11 +662,14 @@ impl Studio {
                     }
                 }
             }
+            for receiver in self.clock_receivers.values() { for _ in receiver.try_iter().take(256) {} }
+            self.reset_incoming_clock();
             self.finish_midi_take();
             self.midi_release_held_notes();
             self.error = Some("midi input overflow. active notes were released.".into());
             return;
         }
+        self.poll_incoming_clock();
         for routed in events {
             let port = routed.port.clone();
             let event = routed.event;
@@ -891,9 +942,10 @@ impl Studio {
                     .help("MIDI PORT", "stable alsa port name. settings follow the name across reconnects.");
                 let mut track = setting.track;
                 let mut remote = setting.remote;
-                let sync = setting.sync;
+                let mut sync = setting.sync;
                 if ui.checkbox(&mut track, eg_legend("TRACK")).help("TRACK", "play this port's notes on the selected midi track, honouring its port and channel filter.").changed()
-                    || ui.checkbox(&mut remote, eg_legend("REMOTE")).help("REMOTE", "send this port to midi learn and the saved mappings.").changed()
+                    | ui.checkbox(&mut remote, eg_legend("REMOTE")).help("REMOTE", "send this port to midi learn and the saved mappings.").changed()
+                    | ui.checkbox(&mut sync, eg_legend("CLOCK IN")).help("CLOCK IN", "receive start, continue, stop and song position. measures incoming tempo.").changed()
                 {
                     change = Some((name.clone(), track, remote, sync));
                 }
@@ -902,6 +954,7 @@ impl Studio {
         if let Some((name, track, remote, sync)) = change {
             self.midi_set_port_flag(&name, track, remote, sync);
         }
+        if let Some(bpm) = self.clock_input_bpm { ui.small(format!("incoming clock {bpm:.2} BPM")); }
         if ports.is_empty() {
             ui.weak("no alsa midi input ports found. plug a controller in and it appears within a second.");
         }
@@ -1269,5 +1322,31 @@ mod live_midi_router_tests {
         shared.reset.fetch_add(1, Ordering::Release);
         assert_eq!(first.route(off, 3).node, None);
         assert_eq!(second.route(off, 4).node, None);
+    }
+}
+
+#[cfg(test)]
+mod clock_input_route_tests {
+    use super::*;
+    use daw_engine::midi_clock::ClockMessage;
+
+    #[test]
+    fn clock_input_routes_selected_port_timestamps_and_song_position() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let port = String::from("fixture");
+        let (send, receive) = std::sync::mpsc::sync_channel(256);
+        studio.clock_receivers.insert(port.clone(), receive);
+        studio.midi_ports.insert(port.clone(), MidiPortSetting { sync: true, ..Default::default() });
+        let (other, receive) = std::sync::mpsc::sync_channel(4);
+        studio.clock_receivers.insert("inactive".into(), receive);
+        other.send((ClockMessage::SongPosition(99), 0)).unwrap();
+        for pulse in 0..=48 { send.send((ClockMessage::Pulse, pulse * 20_833_333)).unwrap(); }
+        send.send((ClockMessage::SongPosition(8), 1_000_000_000)).unwrap();
+        studio.poll_incoming_clock();
+        assert!((studio.clock_input_bpm.unwrap() - 120.).abs() < 0.1);
+        assert_eq!(studio.playhead_frame, studio.tick_to_frame(2 * PPQ));
+        assert!(!studio.playing);
+        studio.reset_incoming_clock();
+        assert_eq!(studio.clock_input_bpm, None);
     }
 }
