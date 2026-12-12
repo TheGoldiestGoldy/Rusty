@@ -451,12 +451,11 @@ h3 { font-family: var(--body); font-weight: 600; letter-spacing: -.015em; }
 /* Phosphor ink (12 Dec 2026): orange leads, bone steps back. The glow is a tight
    two-layer text-shadow like a lit OLED segment. Boxed readouts clip it, so
    nothing bleeds past a border. Doto is used at 26px and up only. */
-:root { --phos: #ff8040; --glow: 0 0 1px rgba(255,128,64,.55), 0 0 7px rgba(255,90,31,.38); --glow-soft: 0 0 6px rgba(255,90,31,.28); }
+:root { --phos: #ff5a1f; --glow: 0 0 1px rgba(255,90,31,.55), 0 0 7px rgba(255,90,31,.38); --glow-soft: 0 0 6px rgba(255,90,31,.28); }
 .wordmark, h1, h2 { color: var(--phos); text-shadow: var(--glow); }
 .wordmark span, h1 em { color: var(--ember-hi); }
 h3, .device-name, .wordmark.small { color: var(--phos); text-shadow: var(--glow-soft); }
 .topbar nav a, h2 .num, .stats b, .lcd-value, .lcd-value.ember { color: var(--phos); text-shadow: var(--glow); }
 .topbar nav a:hover { color: var(--bone); }
-.btn:not(.ember), .key:not(.ember) { color: var(--phos); text-shadow: var(--glow-soft); }
 .lcd, .stats > *, .btn, .key { overflow: hidden; }
 @media (prefers-reduced-motion: reduce) { * { text-shadow: none !important; } }

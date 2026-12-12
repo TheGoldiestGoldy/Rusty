@@ -21,7 +21,7 @@ const EG_EMBER: Color32 = Color32::from_rgb(255, 90, 31);
 const EG_EMBER_HI: Color32 = Color32::from_rgb(255, 143, 82);
 /// Orange phosphor ink for headings and primary text: the ember lifted just
 /// enough to stay crisp at 13 px on true black.
-const EG_PHOSPHOR: Color32 = Color32::from_rgb(255, 128, 64);
+const EG_PHOSPHOR: Color32 = Color32::from_rgb(255, 90, 31);
 const EG_EMBER_LO: Color32 = Color32::from_rgb(58, 20, 7);
 const EG_AMBER: Color32 = Color32::from_rgb(255, 176, 31);
 const EG_REC: Color32 = Color32::from_rgb(255, 43, 43);
