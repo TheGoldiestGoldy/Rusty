@@ -1524,21 +1524,22 @@ impl Studio {
 
     fn is_spatial_insert(effect: &BuiltinEffect) -> bool {
         effect.enabled
-                && (matches!(
-                    effect.kind,
-                    BuiltinEffectKind::Convolution
-                        | BuiltinEffectKind::PlateHall
-                        | BuiltinEffectKind::Spectrum
-                        | BuiltinEffectKind::Tuner
-                ) || (effect.kind == BuiltinEffectKind::Eq8 && effect.spatial.eq_overlay))
+            && (matches!(
+                effect.kind,
+                BuiltinEffectKind::Convolution
+                    | BuiltinEffectKind::PlateHall
+                    | BuiltinEffectKind::Spectrum
+                    | BuiltinEffectKind::Tuner
+            ) || (effect.kind == BuiltinEffectKind::Eq8 && effect.spatial.eq_overlay))
     }
 
     fn track_uses_spatial_insert(track: &Track) -> bool {
-        Self::audio_uses_spatial_insert(&track.effects) || track.racks.iter().any(|rack| {
-            let mut found = false;
-            rack.visit_audio_effects(&mut |effect| found |= Self::is_spatial_insert(effect));
-            found
-        })
+        Self::audio_uses_spatial_insert(&track.effects)
+            || track.racks.iter().any(|rack| {
+                let mut found = false;
+                rack.visit_audio_effects(&mut |effect| found |= Self::is_spatial_insert(effect));
+                found
+            })
     }
 
     fn audio_uses_insert_bus(track: &Track) -> bool {
@@ -1568,9 +1569,17 @@ impl Studio {
             TrackKind::Audio => nodes.extend(Self::track_audio_node(track.id).ok()),
             TrackKind::Midi => {
                 if session && !track.session_slots.is_empty() {
-                    nodes.extend(Self::session_midi_node(track.id).ok());
+                    nodes.extend(
+                        Self::session_midi_node(track.id)
+                            .ok()
+                            .map(|node| Self::rack_midi_fader_node(track, node)),
+                    );
                 }
-                nodes.extend(Self::track_midi_node(track.id).ok());
+                nodes.extend(
+                    Self::track_midi_node(track.id)
+                        .ok()
+                        .map(|node| Self::rack_midi_fader_node(track, node)),
+                );
             }
             _ => {}
         }
@@ -1651,10 +1660,10 @@ impl Studio {
         self.project.validate_racks().map_err(str::to_owned)?;
         if let Some(track) = self.project.tracks.iter().find(|track| {
             (self.view == View::Session || track.frozen.is_none())
-                && !native_audio_rack_supported(track)
+                && !native_track_racks_supported(track)
         }) {
             return Err(format!(
-                "The rack on '{}' uses an instrument, external plug-in or sidechain. Playback for this rack is unavailable.",
+                "The rack on '{}' uses an unsupported device position, external plug-in or sidechain.",
                 track.name,
             ));
         }
@@ -1845,8 +1854,14 @@ impl Studio {
                 .then(|| flatten_native_rack_chain(group));
             if expanded_rack {
                 let input = compile_native_rack_bus(
-                    &mut builder, group, &mut self.effect_params, self.sample_rate,
-                    rack_tempo, enable_live, node_id, &mut spatial_budget,
+                    &mut builder,
+                    group,
+                    &mut self.effect_params,
+                    self.sample_rate,
+                    rack_tempo,
+                    enable_live,
+                    node_id,
+                    &mut spatial_budget,
                 )?;
                 rack_bus_inputs.insert(node_id, input);
             } else {
@@ -1918,7 +1933,9 @@ impl Studio {
                 }
                 bus.latency_samples = latency;
             }
-            if serial_effects.is_none() && let Some(chain) = &group.device_chain {
+            if serial_effects.is_none()
+                && let Some(chain) = &group.device_chain
+            {
                 bus.effects.reorder_effects(&chain.effects);
             }
             builder.add_node(bus);
@@ -2027,7 +2044,12 @@ impl Studio {
                         // The monitor owns plug-in state capture; the lane's
                         // instances restore the same saved state independently.
                         let primary = session_lane.is_none();
-                        let mut spec = NodeSpec::midi(id);
+                        let rack = Self::instrument_rack(track);
+                        let mut spec = if rack.is_some() {
+                            NodeSpec::rack_midi(id)
+                        } else {
+                            NodeSpec::midi(id)
+                        };
                         if !track.midi_effects.is_empty() {
                             spec.midi_fx = Some(Box::new(
                                 daw_engine::MidiFxChain::from_effects_with_clock_and_scale(
@@ -2044,6 +2066,101 @@ impl Studio {
                         spec.session = session_lane;
                         spec.pan = track.pan;
                         spec.session_fader_audible = self.project.track_audible(track);
+                        let mut sources = InstrumentSources {
+                            sample_rate: self.sample_rate,
+                            soundfonts: &self.soundfonts,
+                            instrument_tones: &self.instrument_tones,
+                            lnf1_handles: if enable_live {
+                                &mut self.lnf1_handles
+                            } else {
+                                &mut offline_lnf1_handles
+                            },
+                            native_handles: if enable_live {
+                                &mut self.native_handles
+                            } else {
+                                &mut offline_native_handles
+                            },
+                            soundfont_handles: &mut self.soundfont_handles,
+                            soundfont_error: &mut self.soundfont_error,
+                            native_samples: &mut self.native_samples,
+                            multi_samples: &mut self.multi_samples,
+                            multi_handles: if enable_live {
+                                &mut self.multi_handles
+                            } else {
+                                &mut offline_multi_handles
+                            },
+                            drum_rack_handles: if enable_live {
+                                &mut self.drum_rack_handles
+                            } else {
+                                &mut offline_drum_handles
+                            },
+                            sampler_handles: if enable_live {
+                                &mut self.sampler_handles
+                            } else {
+                                &mut offline_sampler_handles
+                            },
+                        };
+                        if let Some(rack) = rack {
+                            let mut fader =
+                                NodeSpec::returns(Self::rack_midi_fader_node(track, id));
+                            fader.gain = spec.gain;
+                            fader.pan = spec.pan;
+                            fader.session_fader_audible = spec.session_fader_audible;
+                            spec.state_key =
+                                midi_source_state_key(track, sources.native_samples, enable_live);
+                            builder.add_node(spec);
+                            let expanded = builder.add_instrument_rack(
+                                id,
+                                rack,
+                                &mut |instrument, node_id| {
+                                    sources.build_rack_instrument(
+                                        track,
+                                        instrument,
+                                        node_id,
+                                        enable_live,
+                                    )
+                                },
+                                &mut |device, node_id| {
+                                    let RackDevice::Builtin(effect) = device else {
+                                        return Err(
+                                            "this rack needs the external plug-in adapter".into()
+                                        );
+                                    };
+                                    let mut node = NodeSpec::returns(node_id);
+                                    node.effects = effect_rack(
+                                        &mut self.effect_params,
+                                        enable_live,
+                                        track.id,
+                                        std::slice::from_ref(effect),
+                                        self.sample_rate,
+                                        rack_tempo,
+                                        &mut spatial_budget,
+                                    )?;
+                                    Ok(node)
+                                },
+                            )?;
+                            let output = compile_native_rack_chain(
+                                &mut builder,
+                                track,
+                                &mut self.effect_params,
+                                self.sample_rate,
+                                rack_tempo,
+                                enable_live,
+                                id,
+                                expanded.output,
+                                &mut spatial_budget,
+                            )?;
+                            let fader_id = fader.id;
+                            builder
+                                .add_node(fader)
+                                .route(output, fader_id, 1.0)
+                                .gate_with_midi_rack(id, fader_id);
+                            rack_bus_inputs.insert(fader_id, expanded.output);
+                            key_nodes.entry(track.id).or_default().push(fader_id);
+                            send_nodes.entry(track.id).or_default().push(fader_id);
+                            routes.push((fader_id, destination));
+                            continue;
+                        }
                         spec.effects = effect_rack(
                             &mut self.effect_params,
                             enable_live,
@@ -2180,46 +2297,8 @@ impl Studio {
                         // through lock-free handles without a rebuild.
                         if !uses_live_instrument
                             && let Some(instrument) = track.instrument.as_ref()
-                            && let Some(source) = (InstrumentSources {
-                                sample_rate: self.sample_rate,
-                                soundfonts: &self.soundfonts,
-                                instrument_tones: &self.instrument_tones,
-                                lnf1_handles: if enable_live {
-                                    &mut self.lnf1_handles
-                                } else {
-                                    &mut offline_lnf1_handles
-                                },
-                                native_handles: if enable_live {
-                                    &mut self.native_handles
-                                } else {
-                                    &mut offline_native_handles
-                                },
-                                soundfont_handles: &mut self.soundfont_handles,
-                                soundfont_error: &mut self.soundfont_error,
-                                native_samples: &mut self.native_samples,
-                                multi_samples: &mut self.multi_samples,
-                                multi_handles: if enable_live {
-                                    &mut self.multi_handles
-                                } else {
-                                    &mut offline_multi_handles
-                                },
-                                drum_rack_handles: if enable_live {
-                                    &mut self.drum_rack_handles
-                                } else {
-                                    &mut offline_drum_handles
-                                },
-                                sampler_handles: if enable_live {
-                                    &mut self.sampler_handles
-                                } else {
-                                    &mut offline_sampler_handles
-                                },
-                            })
-                            .build(
-                                track.id,
-                                instrument,
-                                id,
-                                enable_live,
-                            )
+                            && let Some(source) =
+                                sources.build(track.id, instrument, id, enable_live)
                         {
                             spec.source = match source {
                                 Source::SoundFont { instrument: voice }
@@ -2341,15 +2420,23 @@ impl Studio {
                                 }
                             }
                         }
-                        if serial_effects.is_none() && let Some(chain) = &track.device_chain {
+                        if serial_effects.is_none()
+                            && let Some(chain) = &track.device_chain
+                        {
                             bus.effects.reorder_effects(&chain.effects);
                         }
                         builder.add_node(bus);
                         routes.push((node_id, destination));
                         audio_destination = if expanded_rack {
                             compile_native_rack_bus(
-                                &mut builder, track, &mut self.effect_params, self.sample_rate,
-                                rack_tempo, enable_live, node_id, &mut spatial_budget,
+                                &mut builder,
+                                track,
+                                &mut self.effect_params,
+                                self.sample_rate,
+                                rack_tempo,
+                                enable_live,
+                                node_id,
+                                &mut spatial_budget,
                             )?
                         } else {
                             node_id
@@ -2393,7 +2480,9 @@ impl Studio {
                         rack_tempo,
                         &mut spatial_budget,
                     )?;
-                    if serial_effects.is_none() && let Some(chain) = &track.device_chain {
+                    if serial_effects.is_none()
+                        && let Some(chain) = &track.device_chain
+                    {
                         node.effects.reorder_effects(&chain.effects);
                     }
                     builder.add_node(node);
@@ -2460,7 +2549,9 @@ impl Studio {
                             rack_tempo,
                             &mut spatial_budget,
                         )?;
-                        if serial_effects.is_none() && let Some(chain) = &track.device_chain {
+                        if serial_effects.is_none()
+                            && let Some(chain) = &track.device_chain
+                        {
                             spec.effects.reorder_effects(&chain.effects);
                         }
                         builder.add_node(spec);
@@ -2547,7 +2638,9 @@ impl Studio {
                         rack_tempo,
                         &mut spatial_budget,
                     )?;
-                    if serial_effects.is_none() && let Some(chain) = &track.device_chain {
+                    if serial_effects.is_none()
+                        && let Some(chain) = &track.device_chain
+                    {
                         spec.effects.reorder_effects(&chain.effects);
                     }
                     builder.add_node(spec);
@@ -2619,7 +2712,10 @@ impl Studio {
                 continue;
             }
             for &(return_id, destination) in &return_nodes {
-                let destination = rack_bus_inputs.get(&destination).copied().unwrap_or(destination);
+                let destination = rack_bus_inputs
+                    .get(&destination)
+                    .copied()
+                    .unwrap_or(destination);
                 let pre_fader = track
                     .sends
                     .iter()

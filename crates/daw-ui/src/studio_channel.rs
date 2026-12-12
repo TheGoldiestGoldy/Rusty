@@ -14,6 +14,7 @@ enum ChannelCard {
     MidiEffect(usize),
     /// External instrument, at the input of a MIDI channel.
     PluginInstrument(usize),
+    InstrumentRack(u64),
     /// A built-in effect, by index in the track's chain.
     Effect(usize),
     /// A live CLAP/VST3 insert, by index in the track's `live_inserts`.
@@ -29,7 +30,11 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
         TrackKind::Audio => cards.push(ChannelCard::Input),
         TrackKind::Midi => {
             cards.extend((0..track.midi_effects.len()).map(ChannelCard::MidiEffect));
-            cards.push(track.live_instrument_index().map_or(ChannelCard::Instrument, ChannelCard::PluginInstrument));
+            let instrument = Studio::instrument_rack(track)
+                .map(|rack| ChannelCard::InstrumentRack(rack.uid))
+                .or_else(|| track.live_instrument_index().map(ChannelCard::PluginInstrument))
+                .unwrap_or(ChannelCard::Instrument);
+            cards.push(instrument);
         }
         _ => {}
     }
@@ -46,7 +51,7 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
 fn channel_device_count(track: &Track) -> usize {
     channel_cards(track)
         .into_iter()
-        .filter(|card| matches!(card, ChannelCard::MidiEffect(_) | ChannelCard::Effect(_) | ChannelCard::Plugin(_) | ChannelCard::PluginInstrument(_) | ChannelCard::Rack(_)))
+        .filter(|card| matches!(card, ChannelCard::MidiEffect(_) | ChannelCard::Effect(_) | ChannelCard::Plugin(_) | ChannelCard::PluginInstrument(_) | ChannelCard::InstrumentRack(_) | ChannelCard::Rack(_)))
         .count()
 }
 
@@ -148,6 +153,7 @@ impl Studio {
                         }
                     }
                     ChannelCard::Plugin(index) => self.channel_plugin_card(ui, track_id, index),
+                    ChannelCard::InstrumentRack(uid) => self.draw_native_rack_card(ui, track_id, uid),
                     ChannelCard::PluginInstrument(index) => {
                         self.channel_plugin_card(ui, track_id, index);
                         let native_active = self.project.tracks.iter().find(|track| track.id == track_id)

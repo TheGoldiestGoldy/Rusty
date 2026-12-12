@@ -181,7 +181,10 @@ impl ProjectSnapshot {
                         crate::spatial_fx::relocate_impulse_paths(&mut track.effects, rewrites);
                         for rack in &mut track.racks {
                             rack.visit_audio_effects_mut(&mut |effect| {
-                                crate::spatial_fx::relocate_impulse_paths(std::slice::from_mut(effect), rewrites);
+                                crate::spatial_fx::relocate_impulse_paths(
+                                    std::slice::from_mut(effect),
+                                    rewrites,
+                                );
                             });
                         }
                         Arc::new(track)

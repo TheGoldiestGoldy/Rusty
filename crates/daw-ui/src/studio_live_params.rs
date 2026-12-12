@@ -70,6 +70,9 @@ fn midi_source_state_key(
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     track.id.hash(&mut hasher);
+    if let Some(rack) = Studio::instrument_rack(track) {
+        rack.uid.hash(&mut hasher);
+    }
     track.pitch_bend_range.hash(&mut hasher);
     for effect in &track.midi_effects {
         effect.uid.hash(&mut hasher);

@@ -715,9 +715,22 @@ fn schema_13_spatial_settings_survive_rack_migration() {
     let loaded = load_project_bytes(&bytes).unwrap();
     assert_eq!(loaded.file_version, 13);
     assert_eq!(loaded.project.schema_version, CURRENT_SCHEMA_VERSION);
-    assert!(loaded.project.tracks.iter().all(|track| track.racks.is_empty()));
-    let convolution = loaded.project.tracks[0].effects.iter().find(|effect| effect.uid == 7008).unwrap();
-    assert_eq!(convolution.spatial.response.path(), Some(Path::new("media/impulse.wav")));
+    assert!(
+        loaded
+            .project
+            .tracks
+            .iter()
+            .all(|track| track.racks.is_empty())
+    );
+    let convolution = loaded.project.tracks[0]
+        .effects
+        .iter()
+        .find(|effect| effect.uid == 7008)
+        .unwrap();
+    assert_eq!(
+        convolution.spatial.response.path(),
+        Some(Path::new("media/impulse.wav"))
+    );
     assert_eq!(convolution.spatial.width, 0.6);
     let saved = project_to_json(&loaded.project, false).unwrap();
     assert!(!String::from_utf8_lossy(&saved).contains("\"racks\""));

@@ -5,9 +5,9 @@
 
 pub mod beat_fx;
 pub mod commands;
-pub mod device_rack;
 pub mod content;
 pub mod controllers;
+pub mod device_rack;
 pub mod drum_rack;
 pub mod groove;
 pub mod instruments;

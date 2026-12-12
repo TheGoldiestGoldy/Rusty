@@ -3835,6 +3835,73 @@ fn session_mixer_envelope_keeps_mutes_and_manual_values_independent() {
 }
 
 #[test]
+fn instrument_rack_fans_out_split_notes_and_releases_without_heap_calls() {
+    use daw_core::device_rack::{DeviceRack, RackChain, RackInstrument, RackKind};
+
+    let mut low = RackChain::new(4);
+    low.key_zone = Some([0, 60]);
+    low.pan = -1.0;
+    low.instrument = Some(RackInstrument::Sine);
+    let mut high = RackChain::new(5);
+    high.key_zone = Some([61, 127]);
+    high.pan = 1.0;
+    high.instrument = Some(RackInstrument::Sine);
+    let rack = DeviceRack {
+        uid: 3,
+        kind: RackKind::Instrument,
+        selector: 0,
+        chains: vec![low, high],
+        macros: Default::default(),
+    };
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::rack_midi(1))
+        .add_node(NodeSpec::master(2));
+    let prepared = builder
+        .add_instrument_rack(
+            1,
+            &rack,
+            &mut |_, id| Ok(NodeSpec::midi(id)),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+    builder.route(prepared.output, 2, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    control
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    control
+        .immediate(EngineCommand::NoteOn {
+            node: 1,
+            note: 60,
+            velocity: 127,
+        })
+        .unwrap();
+    let mut out = [0.0; 128];
+    assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+    assert!(out.chunks_exact(2).any(|pair| pair[0] != 0.0));
+    assert!(out.chunks_exact(2).all(|pair| pair[1] == 0.0));
+    control
+        .immediate(EngineCommand::AllNotesOff { node: 1 })
+        .unwrap();
+    control
+        .immediate(EngineCommand::NoteOn {
+            node: 1,
+            note: 61,
+            velocity: 127,
+        })
+        .unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+    assert!(out.chunks_exact(2).all(|pair| pair[0] == 0.0));
+    assert!(out.chunks_exact(2).any(|pair| pair[1] != 0.0));
+    control
+        .immediate(EngineCommand::NoteOff { node: 1, note: 61 })
+        .unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+    assert_eq!(out, [0.0; 128]);
+}
+
+#[test]
 fn parallel_rack_macro_callback_matches_export_without_heap_calls() {
     use daw_core::device_rack::{
         DeviceRack, MacroMapping, MacroTarget, RackChain, RackDevice, RackKind,

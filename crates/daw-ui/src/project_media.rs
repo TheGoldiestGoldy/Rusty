@@ -178,24 +178,48 @@ pub(crate) fn verify_candidate(path: &Path, expected: &MediaAsset) -> Result<(),
 pub(crate) fn impulse_paths(project: &Project) -> impl Iterator<Item = &Path> {
     let mut paths = Vec::new();
     for track in &project.tracks {
-        paths.extend(track.effects.iter().filter_map(|effect| effect.spatial.response.path()));
+        paths.extend(
+            track
+                .effects
+                .iter()
+                .filter_map(|effect| effect.spatial.response.path()),
+        );
         for rack in &track.racks {
             rack.visit_audio_effects(&mut |effect| paths.extend(effect.spatial.response.path()));
         }
     }
-    paths.extend(project.master.effects.iter().filter_map(|effect| effect.spatial.response.path()));
+    paths.extend(
+        project
+            .master
+            .effects
+            .iter()
+            .filter_map(|effect| effect.spatial.response.path()),
+    );
     paths.into_iter()
 }
 
 fn impulse_paths_mut(project: &mut Project) -> impl Iterator<Item = &mut PathBuf> {
     let mut paths = Vec::new();
     for track in &mut project.tracks {
-        paths.extend(track.effects.iter_mut().filter_map(|effect| effect.spatial.response.path_mut()));
+        paths.extend(
+            track
+                .effects
+                .iter_mut()
+                .filter_map(|effect| effect.spatial.response.path_mut()),
+        );
         for rack in &mut track.racks {
-            rack.visit_audio_effects_mut(&mut |effect| paths.extend(effect.spatial.response.path_mut()));
+            rack.visit_audio_effects_mut(&mut |effect| {
+                paths.extend(effect.spatial.response.path_mut())
+            });
         }
     }
-    paths.extend(project.master.effects.iter_mut().filter_map(|effect| effect.spatial.response.path_mut()));
+    paths.extend(
+        project
+            .master
+            .effects
+            .iter_mut()
+            .filter_map(|effect| effect.spatial.response.path_mut()),
+    );
     paths.into_iter()
 }
 
@@ -1473,7 +1497,9 @@ mod tests {
             }
         };
         let nested = rack(4, 5, RackDevice::Builtin(Box::new(effect)));
-        track.racks.push(rack(2, 3, RackDevice::Rack(Box::new(nested))));
+        track
+            .racks
+            .push(rack(2, 3, RackDevice::Rack(Box::new(nested))));
         track.device_chain = Some(daw_core::TrackDeviceChain {
             effects: vec![daw_core::TrackEffectRef::Rack(2)],
             ..Default::default()
@@ -1495,7 +1521,10 @@ mod tests {
         ensure_portable_impulses(&project).unwrap();
         let saved = daw_core::project_to_json(&project, false).unwrap();
         let loaded = daw_core::load_project_bytes(&saved).unwrap().project;
-        assert_eq!(impulse_paths(&loaded).collect::<Vec<_>>(), vec![relative.as_path()]);
+        assert_eq!(
+            impulse_paths(&loaded).collect::<Vec<_>>(),
+            vec![relative.as_path()]
+        );
     }
 
     #[test]

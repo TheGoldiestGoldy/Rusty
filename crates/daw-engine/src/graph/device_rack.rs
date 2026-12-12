@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{AudioGraph, GraphBuilder, NodeSpec};
+use super::instrument_rack::{MidiRackRoute, MidiRackZone};
+use super::{AudioGraph, GraphBuilder, NodeKind, NodeSpec, Source};
 use crate::arrangement_schedule::AutomationSpan;
 use daw_core::device_rack::{
-    DeviceRack, MacroMapping, MacroTarget, RackDevice, RackKind, SELECTOR_PARAM,
+    DeviceRack, MacroMapping, MacroTarget, RackChain, RackDevice, RackInstrument, RackKind,
+    SELECTOR_PARAM,
 };
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -21,6 +23,7 @@ enum NodeRole {
     Unit,
     Branch,
     Sum,
+    Instrument,
 }
 
 /// The location of each prepared insert, for existing automation and
@@ -55,7 +58,52 @@ impl GraphBuilder {
     ) -> Result<PreparedRack, String> {
         rack.validate().map_err(str::to_owned)?;
         let mut pending = RackNodes::default();
-        let output = pending.compile(owner, input, rack, prepare)?;
+        let output = pending.compile_audio(owner, input, rack, prepare)?;
+        self.add_prepared_rack(owner, rack, output, pending)
+    }
+
+    /// Expand every instrument and audio-effect branch using one performance
+    /// lane. Key/velocity zones are intersected for nested instruments.
+    pub fn add_instrument_rack(
+        &mut self,
+        input: u32,
+        rack: &DeviceRack,
+        prepare_instrument: &mut impl FnMut(&RackInstrument, u32) -> Result<NodeSpec, String>,
+        prepare_effect: &mut impl FnMut(&RackDevice, u32) -> Result<NodeSpec, String>,
+    ) -> Result<PreparedRack, String> {
+        rack.validate().map_err(str::to_owned)?;
+        if !self
+            .nodes
+            .iter()
+            .any(|node| node.id == input && matches!(node.source, Source::RackMidi(_)))
+        {
+            return Err("instrument rack needs a MIDI rack input node".into());
+        }
+        let mut pending = RackNodes::default();
+        let output = pending.compile_instrument(
+            input,
+            rack,
+            MidiRackZone::default(),
+            prepare_instrument,
+            prepare_effect,
+        )?;
+        self.add_prepared_rack(input, rack, output, pending)
+    }
+
+    /// Apply the Session performance lane's gate after the rack and track inserts.
+    pub fn gate_with_midi_rack(&mut self, input: u32, output: u32) -> &mut Self {
+        self.midi_rack_routes
+            .push((input, output, MidiRackRoute::Gate));
+        self
+    }
+
+    fn add_prepared_rack(
+        &mut self,
+        owner: u32,
+        rack: &DeviceRack,
+        output: u32,
+        pending: RackNodes,
+    ) -> Result<PreparedRack, String> {
         if pending.nodes.len() + self.nodes.len() > super::MAX_NODES {
             return Err("device rack exceeds the audio graph node budget".into());
         }
@@ -70,6 +118,7 @@ impl GraphBuilder {
             self.route(from, to, 1.0);
         }
         self.rack_selectors.extend(pending.selectors);
+        self.midi_rack_routes.extend(pending.midi_routes);
         register_macros(&mut self.rack_macros, owner, rack, &pending.insert_nodes);
         Ok(PreparedRack {
             output,
@@ -152,6 +201,14 @@ impl MacroDestination {
                 };
                 match (mapping.target, change) {
                     (MacroTarget::Native { uid, param }, MacroChange::Value(value, frames)) => {
+                        if let Source::SoundFont { instrument } = &mut spec.source {
+                            instrument.automate_native_parameter(
+                                uid,
+                                param,
+                                mapping.map(value),
+                                frames,
+                            );
+                        }
                         spec.effects
                             .automate_native_effect(uid, param, mapping.map(value), frames);
                     }
@@ -160,11 +217,11 @@ impl MacroDestination {
                             .plugin_param(uid, param, mapping.map(value), frames);
                     }
                     (MacroTarget::Native { uid, param }, MacroChange::Curve(span)) => {
-                        spec.effects.curve_native_parameter(
-                            uid,
-                            param,
-                            span.map_endpoints(|value| mapping.map(value)),
-                        );
+                        let span = span.map_endpoints(|value| mapping.map(value));
+                        if let Source::SoundFont { instrument } = &mut spec.source {
+                            instrument.curve_native_parameter(uid, param, span);
+                        }
+                        spec.effects.curve_native_parameter(uid, param, span);
                     }
                     (MacroTarget::Plugin { uid, param }, MacroChange::Curve(span)) => {
                         spec.effects.curve_plugin_parameter(
@@ -354,10 +411,11 @@ struct RackNodes {
     routes: Vec<(u32, u32)>,
     insert_nodes: Vec<RackInsertNode>,
     selectors: Vec<(u32, u32, RackSelector)>,
+    midi_routes: Vec<(u32, u32, MidiRackRoute)>,
 }
 
 impl RackNodes {
-    fn compile(
+    fn compile_audio(
         &mut self,
         owner: u32,
         input: u32,
@@ -370,47 +428,128 @@ impl RackNodes {
         let sum = rack_node(owner, rack.uid, NodeRole::Sum);
         let any_solo = rack.chains.iter().any(|chain| chain.solo);
         for chain in &rack.chains {
-            let mut last = input;
-            for device in &chain.devices {
-                let (uid, plugin) = match device {
-                    RackDevice::Builtin(effect) => (effect.uid, false),
-                    RackDevice::Plugin(plugin) => (plugin.uid, true),
-                    RackDevice::Rack(nested) => {
-                        last = self.compile(owner, last, nested, prepare)?;
-                        continue;
-                    }
-                };
-                let node = rack_node(owner, uid, NodeRole::Unit);
-                let mut spec = prepare(device, node)?;
-                spec.id = node;
-                self.nodes.push(spec);
-                self.routes.push((last, node));
-                self.insert_nodes.push(RackInsertNode {
-                    node,
-                    device: uid,
-                    plugin,
-                });
-                last = node;
-            }
-            let branch = rack_node(owner, chain.uid, NodeRole::Branch);
-            let mut spec = NodeSpec::returns(branch);
-            spec.gain = if !chain.mute && (!any_solo || chain.solo) {
-                chain.volume
-            } else {
-                0.0
-            };
-            spec.pan = chain.pan;
-            self.nodes.push(spec);
-            self.routes.push((last, branch));
-            self.routes.push((branch, sum));
-            self.selectors.push((
-                branch,
-                sum,
-                RackSelector::new(owner, rack, chain.selector_zone.unwrap_or([0, 127])),
-            ));
+            let last = self.compile_effects(owner, input, &chain.devices, prepare)?;
+            self.add_branch(owner, rack, chain, last, sum, any_solo);
         }
         self.nodes.push(NodeSpec::returns(sum));
         Ok(sum)
+    }
+
+    fn compile_instrument(
+        &mut self,
+        owner: u32,
+        rack: &DeviceRack,
+        zone: MidiRackZone,
+        prepare_instrument: &mut impl FnMut(&RackInstrument, u32) -> Result<NodeSpec, String>,
+        prepare_effect: &mut impl FnMut(&RackDevice, u32) -> Result<NodeSpec, String>,
+    ) -> Result<u32, String> {
+        if rack.kind != RackKind::Instrument {
+            return Err("instrument rack expansion requires an instrument rack".into());
+        }
+        let sum = rack_node(owner, rack.uid, NodeRole::Sum);
+        let any_solo = rack.chains.iter().any(|chain| chain.solo);
+        for chain in &rack.chains {
+            let zone = zone.with_chain(chain);
+            let instrument = chain
+                .instrument
+                .as_ref()
+                .expect("validated instrument rack");
+            let source = if let RackInstrument::Rack(nested) = instrument {
+                self.compile_instrument(owner, nested, zone, prepare_instrument, prepare_effect)?
+            } else {
+                let (uid, plugin) = match instrument {
+                    RackInstrument::Native(device) if device.uid != 0 => (Some(device.uid), false),
+                    RackInstrument::Plugin(device) => (Some(device.uid), true),
+                    _ => (None, false),
+                };
+                let id = uid.map_or_else(
+                    || rack_node(owner, chain.uid, NodeRole::Instrument),
+                    |uid| rack_node(owner, uid, NodeRole::Unit),
+                );
+                let mut node = prepare_instrument(instrument, id)?;
+                if matches!(node.source, Source::RackMidi(_))
+                    || node.session.is_some()
+                    || node.midi_fx.is_some()
+                {
+                    return Err("instrument branches share the rack's MIDI source".into());
+                }
+                node.kind = NodeKind::MidiTrack;
+                node.id = id;
+                self.nodes.push(node);
+                self.midi_routes
+                    .push((owner, id, MidiRackRoute::Instrument(zone)));
+                if let Some(device) = uid {
+                    self.insert_nodes.push(RackInsertNode {
+                        node: id,
+                        device,
+                        plugin,
+                    });
+                }
+                id
+            };
+            let last = self.compile_effects(owner, source, &chain.devices, prepare_effect)?;
+            self.add_branch(owner, rack, chain, last, sum, any_solo);
+        }
+        self.nodes.push(NodeSpec::returns(sum));
+        Ok(sum)
+    }
+
+    fn compile_effects(
+        &mut self,
+        owner: u32,
+        mut last: u32,
+        devices: &[RackDevice],
+        prepare: &mut impl FnMut(&RackDevice, u32) -> Result<NodeSpec, String>,
+    ) -> Result<u32, String> {
+        for device in devices {
+            let (uid, plugin) = match device {
+                RackDevice::Builtin(effect) => (effect.uid, false),
+                RackDevice::Plugin(plugin) => (plugin.uid, true),
+                RackDevice::Rack(nested) => {
+                    last = self.compile_audio(owner, last, nested, prepare)?;
+                    continue;
+                }
+            };
+            let node = rack_node(owner, uid, NodeRole::Unit);
+            let mut spec = prepare(device, node)?;
+            spec.id = node;
+            self.nodes.push(spec);
+            self.routes.push((last, node));
+            self.insert_nodes.push(RackInsertNode {
+                node,
+                device: uid,
+                plugin,
+            });
+            last = node;
+        }
+        Ok(last)
+    }
+
+    fn add_branch(
+        &mut self,
+        owner: u32,
+        rack: &DeviceRack,
+        chain: &RackChain,
+        last: u32,
+        sum: u32,
+        any_solo: bool,
+    ) {
+        let branch = rack_node(owner, chain.uid, NodeRole::Branch);
+        let mut spec = NodeSpec::returns(branch);
+        spec.gain = if !chain.mute && (!any_solo || chain.solo) {
+            chain.volume
+        } else {
+            0.0
+        };
+        spec.pan = chain.pan;
+        self.nodes.push(spec);
+        self.routes.push((last, branch));
+        self.routes.push((branch, sum));
+        self.selectors.push((
+            branch,
+            sum,
+            RackSelector::new(owner, rack, chain.selector_zone.unwrap_or([0, 127])),
+        ));
     }
 }
 

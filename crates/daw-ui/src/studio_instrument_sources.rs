@@ -56,6 +56,35 @@ struct InstrumentSources<'a> {
 }
 
 impl InstrumentSources<'_> {
+    fn build_rack_instrument(
+        &mut self,
+        track: &Track,
+        instrument: &RackInstrument,
+        id: u32,
+        enable_live: bool,
+    ) -> Result<NodeSpec, String> {
+        let mut node = NodeSpec::midi(id);
+        match instrument {
+            RackInstrument::Sine => {}
+            RackInstrument::Native(device) => {
+                let source = self.build(track.id, device, id, enable_live)
+                    .ok_or_else(|| format!("could not prepare an instrument in the rack on '{}'", track.name))?;
+                node.source = match source {
+                    Source::SoundFont { instrument } if device.native_device().is_some() => Source::SoundFont {
+                        instrument: daw_engine::instruments::AutomatedInstrument::wrap(device, instrument),
+                    },
+                    source => source,
+                };
+            }
+            RackInstrument::Plugin(_) => return Err("this rack needs the external plug-in adapter".into()),
+            RackInstrument::Rack(_) => unreachable!("nested racks expand before source preparation"),
+        }
+        if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
+            node.apply_pitch_bend_range(track.pitch_bend_range);
+        }
+        Ok(node)
+    }
+
     /// Build the sound source for one MIDI node of track `track_id`, or `None`
     /// to keep the node's default (the legacy sine voice). `node_id` is the
     /// graph node the source will live in; `enable_live` is false for offline

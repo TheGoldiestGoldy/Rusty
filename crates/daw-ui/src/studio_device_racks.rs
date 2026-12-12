@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use daw_core::device_rack::{MacroTarget, RackDevice, RackKind, SELECTOR_PARAM};
+use daw_core::device_rack::{
+    DeviceRack, MacroTarget, RackDevice, RackInstrument, RackKind, SELECTOR_PARAM,
+};
 
 impl Studio {
     fn rack_audio_input(owner: u32) -> u32 {
@@ -7,11 +9,27 @@ impl Studio {
         0x4000_0000 | owner
     }
 
+    fn instrument_rack(track: &Track) -> Option<&DeviceRack> {
+        let uid = track.device_chain.as_ref()?.instrument_rack?;
+        track.racks.iter().find(|rack| rack.uid == uid)
+    }
+
+    fn rack_midi_fader_node(track: &Track, source: u32) -> u32 {
+        if Self::instrument_rack(track).is_some() {
+            Self::rack_audio_input(source)
+        } else {
+            source
+        }
+    }
+
     fn rack_native_automation_nodes(track: &Track, uid: u64, param: u16) -> Vec<u32> {
         let owner = match track.kind {
             TrackKind::Audio => Self::live_audio_bus_node(track.id),
             TrackKind::Group => Self::group_node(track.id),
             TrackKind::Return => Self::return_node(track.id),
+            TrackKind::Midi if Self::instrument_rack(track).is_some() => {
+                Self::track_midi_node(track.id)
+            }
             _ => return Vec::new(),
         };
         let Ok(owner) = owner else {
@@ -28,6 +46,25 @@ impl Studio {
             } else {
                 Vec::new()
             };
+        }
+        if track.kind == TrackKind::Midi {
+            if track.midi_effects.iter().any(|effect| {
+                effect.uid == uid
+                    && effect.enabled
+                    && daw_core::params::midi_effect_param_info(effect.kind, param).is_some()
+            }) {
+                return vec![owner];
+            }
+            if track.racks.iter().any(|rack| rack.has_target(target))
+                || track.effects.iter().any(|effect| {
+                    effect.uid == uid
+                        && effect.enabled
+                        && daw_core::params::effect_param_info(effect.kind, param).is_some()
+                })
+            {
+                return vec![GraphBuilder::rack_insert_node(owner, uid)];
+            }
+            return Vec::new();
         }
         let effect = track
             .effects
@@ -107,6 +144,33 @@ fn compile_native_rack_bus(
 ) -> Result<u32, String> {
     let source = Studio::rack_audio_input(destination);
     builder.add_node(NodeSpec::returns(source));
+    let output = compile_native_rack_chain(
+        builder,
+        track,
+        banks,
+        sample_rate,
+        tempo,
+        live,
+        destination,
+        source,
+        spatial_budget,
+    )?;
+    builder.route(output, destination, 1.0);
+    Ok(source)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_native_rack_chain(
+    builder: &mut GraphBuilder,
+    track: &Track,
+    banks: &mut HashMap<(u64, u64), Arc<daw_engine::EffectParams>>,
+    sample_rate: u32,
+    tempo: daw_engine::beat_effects::RackTempo,
+    live: bool,
+    owner: u32,
+    source: u32,
+    spatial_budget: &mut SpatialBuildBudget,
+) -> Result<u32, String> {
     let mut prepare_effect = |effect: &BuiltinEffect, id| -> Result<NodeSpec, String> {
         let mut node = NodeSpec::returns(id);
         node.effects = effect_rack(
@@ -125,7 +189,7 @@ fn compile_native_rack_bus(
         match slot {
             daw_core::TrackEffectSlot::Builtin(index) => {
                 let effect = &track.effects[index];
-                let node = GraphBuilder::rack_insert_node(destination, effect.uid);
+                let node = GraphBuilder::rack_insert_node(owner, effect.uid);
                 builder
                     .add_node(prepare_effect(effect, node)?)
                     .route(previous, node, 1.0);
@@ -134,7 +198,7 @@ fn compile_native_rack_bus(
             daw_core::TrackEffectSlot::Rack(index) => {
                 let rack = &track.racks[index];
                 let prepared =
-                    builder.add_audio_rack(destination, previous, rack, &mut |device, id| {
+                    builder.add_audio_rack(owner, previous, rack, &mut |device, id| {
                         let RackDevice::Builtin(effect) = device else {
                             return Err("this rack needs the external plug-in adapter".into());
                         };
@@ -147,32 +211,34 @@ fn compile_native_rack_bus(
             }
         }
     }
-    builder.route(previous, destination, 1.0);
-    Ok(source)
+    Ok(previous)
 }
 
-fn native_audio_rack_supported(track: &Track) -> bool {
+fn native_track_racks_supported(track: &Track) -> bool {
     if track.racks.is_empty() {
         return true;
     }
-    if !matches!(
+    let supports_rack_stage = matches!(
         track.kind,
         TrackKind::Audio | TrackKind::Group | TrackKind::Return
-    ) || !track.live_inserts.is_empty()
-    {
+    ) || Studio::instrument_rack(track).is_some();
+    if !supports_rack_stage || !track.live_inserts.is_empty() {
         return false;
     }
     fn supported(rack: &daw_core::device_rack::DeviceRack) -> bool {
-        rack.kind == RackKind::Audio
-            && rack
-                .chains
-                .iter()
-                .flat_map(|chain| &chain.devices)
-                .all(|device| match device {
+        rack.chains.iter().all(|chain| {
+            let instrument = match &chain.instrument {
+                Some(RackInstrument::Plugin(_)) => false,
+                Some(RackInstrument::Rack(rack)) => supported(rack),
+                _ => true,
+            };
+            instrument
+                && chain.devices.iter().all(|device| match device {
                     RackDevice::Builtin(effect) => effect.sidechain.is_none(),
                     RackDevice::Rack(nested) => supported(nested),
                     RackDevice::Plugin(_) => false,
                 })
+        })
     }
     track
         .effects
@@ -224,7 +290,7 @@ fn track_accepts_native_rack_groups(track: &Track) -> bool {
             .effects
             .iter()
             .all(|effect| effect.sidechain.is_none())
-        && native_audio_rack_supported(track)
+        && native_track_racks_supported(track)
 }
 
 impl Studio {
@@ -270,27 +336,42 @@ impl Studio {
         let mut ungroup = false;
         eg_panel_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
+                let title = if rack.kind == RackKind::Instrument {
+                    "instrument rack"
+                } else {
+                    "rack"
+                };
                 ui.label(
-                    egui::RichText::new("rack")
+                    egui::RichText::new(title)
                         .font(eg_display(13.0))
                         .color(EG_BONE),
                 );
-                ungroup = ui
-                    .add_enabled(can_ungroup, egui::Button::new("ungroup"))
-                    .on_disabled_hover_text(
-                        "ungroup requires one unity-gain chain with no mapped controls.",
-                    )
-                    .clicked();
+                if rack.kind == RackKind::Audio {
+                    ungroup = ui
+                        .add_enabled(can_ungroup, egui::Button::new("ungroup"))
+                        .on_disabled_hover_text(
+                            "ungroup requires one unity-gain chain with no mapped controls.",
+                        )
+                        .clicked();
+                }
             });
             for chain in &rack.chains {
-                let devices = chain
-                    .devices
-                    .iter()
-                    .map(|device| match device {
+                let instrument = chain
+                    .instrument
+                    .as_ref()
+                    .map(|instrument| match instrument {
+                        RackInstrument::Sine => "sine".into(),
+                        RackInstrument::Native(device) => device.preset.clone(),
+                        RackInstrument::Plugin(device) => device.class_id.clone(),
+                        RackInstrument::Rack(_) => "instrument rack".into(),
+                    });
+                let devices = instrument
+                    .into_iter()
+                    .chain(chain.devices.iter().map(|device| match device {
                         RackDevice::Builtin(effect) => effect.kind.label().to_lowercase(),
                         RackDevice::Plugin(plugin) => plugin.class_id.clone(),
                         RackDevice::Rack(_) => "rack".into(),
-                    })
+                    }))
                     .collect::<Vec<_>>()
                     .join(" → ");
                 ui.horizontal(|ui| {
@@ -316,7 +397,7 @@ impl Studio {
 #[cfg(test)]
 mod device_rack_studio_tests {
     use super::*;
-    use daw_core::device_rack::{DeviceRack, MacroMapping, RackChain};
+    use daw_core::device_rack::{MacroMapping, RackChain};
     use daw_core::params::{EffectParam, effect_param_info};
 
     fn audio_fixture(label: &str) -> (Studio, Track, std::path::PathBuf) {
@@ -529,6 +610,114 @@ mod device_rack_studio_tests {
             expanded.spatial_workload_frames()
         );
         assert_eq!(studio.project.tracks[0].racks[0].uid, rack_uid);
+    }
+
+    #[test]
+    fn saved_instrument_rack_plays_arrangement_session_and_monitor_notes() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Key split", Tempo::default());
+        studio.project.session = Some(daw_core::Session {
+            scenes: vec![30],
+            ..Default::default()
+        });
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        track.volume = 0.5;
+        let mut low = RackChain::new(3);
+        low.key_zone = Some([0, 60]);
+        low.pan = -1.0;
+        low.instrument = Some(RackInstrument::Sine);
+        let mut high = RackChain::new(4);
+        high.key_zone = Some([61, 127]);
+        high.velocity_zone = Some([80, 127]);
+        high.pan = 1.0;
+        high.instrument = Some(RackInstrument::Sine);
+        track.racks.push(DeviceRack {
+            uid: 2,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![low, high],
+            macros: Default::default(),
+        });
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            instrument_rack: Some(2),
+            ..Default::default()
+        });
+        let clip = |id, pitch| Clip {
+            id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote {
+                pitch,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ),
+                velocity: 127,
+                muted: false,
+            }])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        track.clips.push(clip(10, 55));
+        track.session_slots.insert(30, clip(20, 72));
+        studio.project.tracks.push(track);
+        studio.project = daw_core::load_project_bytes(
+            &daw_core::project_to_json(&studio.project, false).unwrap(),
+        )
+        .unwrap()
+        .project;
+        assert_eq!(
+            channel_cards(&studio.project.tracks[0]),
+            vec![ChannelCard::InstrumentRack(2)]
+        );
+
+        studio.view = View::Arrangement;
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        let fader = Studio::rack_midi_fader_node(
+            &studio.project.tracks[0],
+            Studio::track_midi_node(1).unwrap(),
+        );
+        assert_eq!(graph.gain_of(fader), Some(0.5));
+        assert!(
+            Studio::track_meter_nodes(&studio.project.tracks[0], View::Arrangement)
+                .contains(&fader)
+        );
+        let schedule = studio.compiled_arrangement_schedule();
+        graph.set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 128];
+        engine.process_interleaved(&mut out, 2);
+        assert!(out.chunks_exact(2).any(|pair| pair[0] != 0.0));
+        assert!(out.chunks_exact(2).all(|pair| pair[1] == 0.0));
+
+        studio.view = View::Session;
+        studio.session_active.insert(1, 20);
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        assert_eq!(graph.session_lanes().count(), 1);
+        graph.render_block(0, &mut [daw_engine::StereoFrame::ZERO; 128]);
+        let mut session = [daw_engine::StereoFrame::ZERO; 128];
+        graph.render_block(128, &mut session);
+        assert!(session.iter().all(|sample| sample.left == 0.0));
+        assert!(session.iter().any(|sample| sample.right != 0.0));
+
+        let (mut controller, mut engine) =
+            daw_engine::create_engine(studio.compiled_graph_with_live(false).unwrap());
+        controller
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        controller
+            .immediate(EngineCommand::NoteOn {
+                node: Studio::track_midi_node(1).unwrap(),
+                note: 55,
+                velocity: 127,
+            })
+            .unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert!(out.chunks_exact(2).any(|pair| pair[0] != 0.0));
+        assert!(out.chunks_exact(2).all(|pair| pair[1] == 0.0));
     }
 
     #[test]

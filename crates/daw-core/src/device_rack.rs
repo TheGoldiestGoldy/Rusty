@@ -315,7 +315,10 @@ impl DeviceRack {
         }
     }
 
-    pub fn visit_audio_effects_mut<'a>(&'a mut self, visit: &mut impl FnMut(&'a mut BuiltinEffect)) {
+    pub fn visit_audio_effects_mut<'a>(
+        &'a mut self,
+        visit: &mut impl FnMut(&'a mut BuiltinEffect),
+    ) {
         for chain in &mut self.chains {
             if let Some(RackInstrument::Rack(rack)) = &mut chain.instrument {
                 rack.visit_audio_effects_mut(visit);
@@ -358,7 +361,7 @@ impl DeviceRack {
         }
     }
 
-    fn has_target(&self, target: MacroTarget) -> bool {
+    pub fn has_target(&self, target: MacroTarget) -> bool {
         use crate::params::{effect_param_info, instrument_param_info};
         if let MacroTarget::Native { uid, param } = target
             && uid == self.uid
