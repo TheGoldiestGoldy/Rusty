@@ -27,7 +27,9 @@ mod streamed_clip;
 mod warped_clip;
 pub use offline_clip::OfflineLaneClip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
-pub use warped_clip::{WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip};
+pub use warped_clip::{
+    MAX_WARP_SPEED, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip,
+};
 
 // A track may need clip and monitor nodes, an insert bus, and a tap
 // bus. The two remaining slots are for the metronome and master.

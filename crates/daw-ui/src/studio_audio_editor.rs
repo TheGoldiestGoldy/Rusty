@@ -169,6 +169,13 @@ impl Studio {
                 warp.stretch_ratio = Some(ratio);
                 changed = true;
             }
+            if warp.map.is_none() && warp.follow_tempo
+                && let Some(source_bpm) = warp.source_bpm.filter(|b| b.is_finite() && *b > 0.0)
+                && bpm / source_bpm > daw_engine::MAX_WARP_SPEED
+            {
+                ui.label(egui::RichText::new("warp unavailable above 2×. lower the project tempo or turn follow off.")
+                    .size(10.0).color(STUDIO_DIM));
+            }
             let mut warp_pitch = warp.pitch_semitones;
             if ui.add(egui::DragValue::new(&mut warp_pitch).range(-24.0..=24.0).speed(0.05).suffix(" st warp pitch"))
                 .help("WARP PITCH", "shift pitch without changing the clip duration.").changed() {
