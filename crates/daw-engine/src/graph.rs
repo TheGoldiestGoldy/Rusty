@@ -1381,14 +1381,9 @@ impl Edge {
     /// call in the frame and block paths keeps them bit-identical.
     #[inline]
     fn next_gain(&mut self) -> f32 {
-        let gated = self.gated
-            || self
-                .rack_selector
-                .as_mut()
-                .is_some_and(|selector| !selector.selected());
         if let Some(span) = &mut self.curve {
             self.gain = span.next();
-            return if gated { 0.0 } else { self.gain };
+            return if self.gated { 0.0 } else { self.gain };
         }
         let gain = self.gain;
         if self.ramp_remaining != 0 {
@@ -1416,7 +1411,7 @@ impl Edge {
                 }
             };
         }
-        if gated { 0.0 } else { gain }
+        if self.gated { 0.0 } else { gain }
     }
 
     fn gain_at(&mut self, frame: u64) -> f32 {
@@ -1428,6 +1423,20 @@ impl Edge {
                 0.0
             }
         })
+    }
+
+    /// Selector branches keep advancing their PDC histories while unselected.
+    /// Every branch responds to a split change at the aligned sum sample.
+    fn select_aligned_rack_branch(&mut self, frame: StereoFrame) -> StereoFrame {
+        if self
+            .rack_selector
+            .as_mut()
+            .is_some_and(|selector| !selector.selected())
+        {
+            StereoFrame::ZERO
+        } else {
+            frame
+        }
     }
 }
 
@@ -1442,6 +1451,8 @@ pub struct AudioGraph {
     midi_rack_blocks: Vec<MidiRackBlock>,
     midi_rack_block_indices: Vec<usize>,
     midi_rack_inputs: Vec<Option<MidiRackLink>>,
+    midi_rack_leaves: Vec<Vec<usize>>,
+    midi_rack_adoption: Vec<bool>,
     session_curve_nodes: Vec<usize>,
     session_curve_actions: Vec<crate::session::SessionEnvelopeAction>,
     edges: Vec<Edge>,
@@ -2332,7 +2343,7 @@ impl AudioGraph {
         for node in self
             .nodes
             .iter_mut()
-            .filter(|n| n.kind == NodeKind::MidiTrack)
+            .filter(|n| n.kind == NodeKind::MidiTrack && !matches!(n.source, Source::RackMidi(_)))
         {
             for message in REST_CONTROLLERS {
                 node.live_midi(0, message, rate);
@@ -2479,7 +2490,7 @@ impl AudioGraph {
             nodes: self.nodes.as_mut_ptr(),
             midi_rack_blocks: self.midi_rack_blocks.as_mut_ptr(),
             midi_rack_block_indices: self.midi_rack_block_indices.as_ptr(),
-            midi_rack_inputs: self.midi_rack_inputs.as_mut_ptr(),
+            midi_rack_inputs: self.midi_rack_inputs.as_ptr(),
             edges: self.edges.as_mut_ptr(),
             incoming: self.incoming.as_ptr(),
             key_incoming: self.key_incoming.as_ptr(),
@@ -2696,6 +2707,49 @@ impl AudioGraph {
             .is_some_and(|index| self.inherited[index])
     }
 
+    fn can_inherit_source(&self, index: usize, old: &Self) -> bool {
+        let from = self.previous_index[index];
+        self.inherit_source[index]
+            && old.nodes.get(from).is_some_and(|previous| {
+                let node = &self.nodes[index];
+                previous.id == node.id
+                    && previous.state_key == node.state_key
+                    && previous.kind == node.kind
+                    && previous.session.is_some() == node.session.is_some()
+                    && matching_midi_fx(node, previous)
+            })
+    }
+
+    /// A shared Arrangement note is chased once through the input. Preserve
+    /// either every instrument voice and the upstream MIDI FX, or none of them.
+    fn prepare_midi_rack_adoption(&mut self, old: &Self) {
+        self.midi_rack_adoption.fill(true);
+        for (root, leaves) in self.midi_rack_leaves.iter().enumerate() {
+            if leaves.is_empty() {
+                continue;
+            }
+            let previous_root = self.previous_index[root];
+            self.midi_rack_adoption[root] = self.can_inherit_source(root, old)
+                && old
+                    .midi_rack_leaves
+                    .get(previous_root)
+                    .is_some_and(|previous| previous.len() == leaves.len())
+                && leaves.iter().all(|&leaf| {
+                    self.can_inherit_source(leaf, old)
+                        && self.midi_rack_inputs[leaf]
+                            .zip(
+                                old.midi_rack_inputs
+                                    .get(self.previous_index[leaf])
+                                    .copied()
+                                    .flatten(),
+                            )
+                            .is_some_and(|(current, previous)| {
+                                previous.from == previous_root && current.route == previous.route
+                            })
+                });
+        }
+    }
+
     /// Take over `old`'s state at a live swap, before the first faded frame
     /// (audio thread; no allocation, no frees). For each node with a
     /// counterpart in `old` (same id): effect units with a surviving uid,
@@ -2705,6 +2759,7 @@ impl AudioGraph {
     /// and `old` plays its frames from here until it retires. Returns the
     /// number of sources taken over.
     pub(crate) fn adopt_state_from(&mut self, old: &mut AudioGraph) -> usize {
+        self.prepare_midi_rack_adoption(old);
         let inherit_timing = old.has_live_latency()
             && self.has_live_latency()
             && self.export_input_latency.is_none()
@@ -2782,27 +2837,17 @@ impl AudioGraph {
             let adopted_live = self.nodes[index]
                 .effects
                 .adopt_live_from(&mut old.nodes[from].effects);
-            let same_midi_fx = match (&self.nodes[index].midi_fx, &old.nodes[from].midi_fx) {
-                (Some(current), Some(previous)) => current.same_layout(previous),
-                (None, None) => true,
-                _ => false,
-            };
-            let midi_rack_input = |graph: &Self, index: usize| {
-                graph.midi_rack_inputs[index].map(|link| (graph.nodes[link.from].id, link.route))
-            };
-            let same_midi_routing = midi_rack_input(self, index) == midi_rack_input(old, from);
-            if (!same_midi_fx || !same_midi_routing) && adopted_live != 0 {
+            let source_owner = self.midi_rack_inputs[index]
+                .filter(|link| matches!(link.route, instrument_rack::MidiRackRoute::Instrument(_)))
+                .map_or(index, |link| link.from);
+            let rack_compatible = self.midi_rack_adoption[source_owner];
+            let same_midi_fx = matching_midi_fx(&self.nodes[index], &old.nodes[from]);
+            if (!same_midi_fx || !rack_compatible) && adopted_live != 0 {
                 // The worker survived the edit, but the new chain cannot
                 // release notes generated by the old one.
                 self.nodes[index].effects.all_notes_off();
             }
-            if self.inherit_source[index]
-                && old.nodes[from].state_key == self.nodes[index].state_key
-                && old.nodes[from].kind == self.nodes[index].kind
-                && old.nodes[from].session.is_some() == self.nodes[index].session.is_some()
-                && same_midi_fx
-                && same_midi_routing
-            {
+            if rack_compatible && self.can_inherit_source(index, old) {
                 std::mem::swap(&mut self.nodes[index].source, &mut old.nodes[from].source);
                 if let (Some(current), Some(previous)) =
                     (&mut self.nodes[index].midi_fx, &old.nodes[from].midi_fx)
@@ -2844,6 +2889,7 @@ impl AudioGraph {
                 }
             }
         }
+        self.restore_rack_values();
         taken
     }
 
@@ -2891,7 +2937,7 @@ impl AudioGraph {
             // Session events can enqueue generated MIDI at this frame, so
             // drain the chain after Session input and before sampling.
             node.process_midi_frame(midi_frame, self.sample_rate);
-            let gate = if let Some(input) = &mut self.midi_rack_inputs[index] {
+            let gate = if let Some(input) = self.midi_rack_inputs[index] {
                 input.deliver(
                     &self.midi_rack_blocks[input.block],
                     node,
@@ -2970,11 +3016,20 @@ impl AudioGraph {
                     RouteTap::PostMixer => result,
                 };
                 let gain = edge.gain_at(project_frame);
-                let signal = edge.delay.process(input.scaled(gain));
+                let aligned = edge.delay.process(input.scaled(gain));
+                let signal = edge.select_aligned_rack_branch(aligned);
                 self.scratch[edge.destination].add(signal);
             }
         }
         self.scratch[self.master]
+    }
+}
+
+fn matching_midi_fx(current: &NodeSpec, previous: &NodeSpec) -> bool {
+    match (&current.midi_fx, &previous.midi_fx) {
+        (Some(current), Some(previous)) => current.same_layout(previous),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -2989,8 +3044,8 @@ const CURVE_PAN: u8 = 2;
 /// rendered by exactly one thread. That thread alone touches the node, its
 /// incoming edges (each edge has one destination), its key and source delay
 /// lines (`key_delays[index]`, `source_delays[index]`), its
-/// `node_out`/`key_out`/`pre_fx_out` block and its peak. Everything else it reads (`incoming`, `key_incoming`,
-/// `keys[..].connected`, other nodes' outputs) is either never written during
+/// `node_out`/`key_out`/`pre_fx_out` block, MIDI block and peak. Everything else it reads (`incoming`, `key_incoming`,
+/// `keys[..].connected`, MIDI links, other nodes' outputs) is either never written during
 /// the job or was written by an earlier level that finished before this
 /// level started (the caller orders levels with acquire/release).
 #[derive(Clone, Copy)]
@@ -2998,7 +3053,7 @@ pub(crate) struct BlockJob {
     nodes: *mut NodeSpec,
     midi_rack_blocks: *mut MidiRackBlock,
     midi_rack_block_indices: *const usize,
-    midi_rack_inputs: *mut Option<MidiRackLink>,
+    midi_rack_inputs: *const Option<MidiRackLink>,
     edges: *mut Edge,
     incoming: *const Vec<usize>,
     key_incoming: *const Vec<(usize, usize)>,
@@ -3043,7 +3098,7 @@ impl BlockJob {
         // ownership rule on `BlockJob`.
         unsafe {
             let node = &mut *self.nodes.add(index);
-            let midi_input = &mut *self.midi_rack_inputs.add(index);
+            let midi_input = *self.midi_rack_inputs.add(index);
             let midi_output = *self.midi_rack_block_indices.add(index);
             let incoming = &*self.incoming.add(index);
             let key_incoming = &*self.key_incoming.add(index);
@@ -3082,7 +3137,8 @@ impl BlockJob {
                         RouteTap::PostMixer => *self.node_out.add(edge.source * MAX_BLOCK + i),
                     };
                     let gain = edge.gain_at(project_frame);
-                    result.add(edge.delay.process_at(input.scaled(gain), i));
+                    let aligned = edge.delay.process_at(input.scaled(gain), i);
+                    result.add(edge.select_aligned_rack_branch(aligned));
                 }
                 let (gate, lane_audio) = if let Some(session) = &mut node.session {
                     if self.with_audio {
@@ -3484,6 +3540,7 @@ impl GraphBuilder {
             .collect();
         let mut midi_rack_inputs = vec![None; count];
         let mut midi_rack_children = vec![Vec::new(); count];
+        let mut midi_rack_leaves = vec![Vec::new(); count];
         for (from, to, route) in self.midi_rack_routes {
             let a = self
                 .nodes
@@ -3505,6 +3562,9 @@ impl GraphBuilder {
                 route,
             });
             midi_rack_children[a].push(b);
+            if matches!(route, instrument_rack::MidiRackRoute::Instrument(_)) {
+                midi_rack_leaves[a].push(b);
+            }
             degrees[b] += 1;
         }
 
@@ -3778,6 +3838,8 @@ impl GraphBuilder {
             midi_rack_inputs,
             midi_rack_blocks,
             midi_rack_block_indices,
+            midi_rack_leaves,
+            midi_rack_adoption: vec![true; count],
             session_curve_nodes,
             session_curve_actions: Vec::with_capacity(session_curve_capacity),
             has_blocking_media,

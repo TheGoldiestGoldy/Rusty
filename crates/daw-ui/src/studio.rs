@@ -2155,7 +2155,24 @@ impl Studio {
                                 .add_node(fader)
                                 .route(output, fader_id, 1.0)
                                 .gate_with_midi_rack(id, fader_id);
-                            rack_bus_inputs.insert(fader_id, expanded.output);
+                            let pre_fx = if session
+                                && self.project.tracks.iter().any(|listener| {
+                                    listener.input_tap
+                                        == Some(AudioInputTap::Track {
+                                            track_id: track.id,
+                                            stage: TrackTapStage::PreFx,
+                                        })
+                                }) {
+                                let tap = GraphBuilder::rack_instrument_pre_fx_node(id, rack.uid);
+                                builder
+                                    .add_node(NodeSpec::returns(tap))
+                                    .route(expanded.output, tap, 1.0)
+                                    .gate_with_midi_rack(id, tap);
+                                tap
+                            } else {
+                                expanded.output
+                            };
+                            rack_bus_inputs.insert(fader_id, pre_fx);
                             key_nodes.entry(track.id).or_default().push(fader_id);
                             send_nodes.entry(track.id).or_default().push(fader_id);
                             routes.push((fader_id, destination));

@@ -67,8 +67,10 @@ impl InstrumentSources<'_> {
         match instrument {
             RackInstrument::Sine => {}
             RackInstrument::Native(device) => {
-                let source = self.build(track.id, device, id, enable_live)
+                // Rack SoundFonts have no flat UI preset handle to repoint.
+                let source = self.build(track.id, device, id, enable_live && device.native_device().is_some())
                     .ok_or_else(|| format!("could not prepare an instrument in the rack on '{}'", track.name))?;
+                node.state_key = self.rack_source_state_key(track, device, enable_live);
                 node.source = match source {
                     Source::SoundFont { instrument } if device.native_device().is_some() => Source::SoundFont {
                         instrument: daw_engine::instruments::AutomatedInstrument::wrap(device, instrument),
@@ -83,6 +85,28 @@ impl InstrumentSources<'_> {
             node.apply_pitch_bend_range(track.pitch_bend_range);
         }
         Ok(node)
+    }
+
+    fn rack_source_state_key(&mut self, track: &Track, device: &BuiltinInstrument, enable_live: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        track.pitch_bend_range.hash(&mut hasher);
+        if device.native_device().is_some() {
+            hash_native_source(device, self.native_samples, enable_live, &mut hasher);
+            if let Some(sfz) = device.multisampler.as_ref().and_then(|state| state.sfz.as_ref()) {
+                sfz.hash(&mut hasher);
+                let set = self.multi_samples.get(sfz, !enable_live);
+                set.map_or(0, |set| Arc::as_ptr(&set) as usize).hash(&mut hasher);
+            }
+        } else {
+            device.bank.hash(&mut hasher);
+            device.preset.hash(&mut hasher);
+            self.soundfonts.get(&device.bank)
+                .map_or(0, |bank| Arc::as_ptr(bank) as usize).hash(&mut hasher);
+            let tone = self.instrument_tones.get(&track.id).copied().unwrap_or_default();
+            [tone.volume, tone.pan, tone.modulation, tone.sustain, tone.reverb, tone.chorus].hash(&mut hasher);
+        }
+        nonzero_midi_state_key(hasher.finish())
     }
 
     /// Build the sound source for one MIDI node of track `track_id`, or `None`

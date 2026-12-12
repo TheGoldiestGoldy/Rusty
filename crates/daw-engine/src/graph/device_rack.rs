@@ -24,6 +24,7 @@ enum NodeRole {
     Branch,
     Sum,
     Instrument,
+    InstrumentPreFx,
 }
 
 /// The location of each prepared insert, for existing automation and
@@ -44,6 +45,10 @@ impl GraphBuilder {
     /// Stable graph address of an effect in an expanded rack chain.
     pub fn rack_insert_node(owner: u32, uid: u64) -> u32 {
         rack_node(owner, uid, NodeRole::Unit)
+    }
+
+    pub fn rack_instrument_pre_fx_node(owner: u32, uid: u64) -> u32 {
+        rack_node(owner, uid, NodeRole::InstrumentPreFx)
     }
 
     /// Expand an audio rack into the existing routing graph. Every branch
@@ -750,6 +755,75 @@ mod tests {
             graph.clear_native_effect_automation();
             assert_eq!(graph.render_frame(8), signal.scaled(2.0));
         });
+    }
+
+    #[test]
+    fn selector_switches_aligned_branches_without_a_gap_or_double_sum() {
+        let dry = StereoFrame {
+            left: 0.125,
+            right: -0.25,
+        };
+        let make_graph = || {
+            let mut rack = two_branches();
+            rack.chains[0].volume = 1.0;
+            rack.chains[0].selector_zone = Some([0, 63]);
+            rack.chains[1].volume = 1.0;
+            rack.chains[1].selector_zone = Some([64, 127]);
+            let mut limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+            limiter.uid = 6;
+            rack.chains[1]
+                .devices
+                .push(RackDevice::Builtin(Box::new(limiter)));
+            let mut builder = GraphBuilder::new(48_000);
+            builder.add_node(NodeSpec::audio(
+                1,
+                Source::Samples {
+                    frames: vec![dry; 4096].into(),
+                    start_frame: 0,
+                },
+            ));
+            let prepared = builder
+                .add_audio_rack(1, 1, &rack, &mut |device, id| {
+                    let RackDevice::Builtin(effect) = device else {
+                        unreachable!()
+                    };
+                    let mut node = NodeSpec::returns(id);
+                    node.effects =
+                        crate::effects::EffectRack::prepare(std::slice::from_ref(effect), 48_000);
+                    Ok(node)
+                })
+                .unwrap();
+            builder
+                .add_node(NodeSpec::master(2))
+                .route(prepared.output, 2, 1.0);
+            builder.build().unwrap()
+        };
+
+        let mut frame = make_graph();
+        let mut block = make_graph();
+        let delay = frame.node_output_latency(2).unwrap();
+        assert!(delay > 0);
+        let mut samples = [StereoFrame::ZERO; super::super::MAX_BLOCK];
+        let mut start = 0;
+        for selected in [0.0, 1.0, 0.0, 1.0] {
+            frame.automate_native_effect(1, 3, SELECTOR_PARAM, selected, 0);
+            block.automate_native_effect(1, 3, SELECTOR_PARAM, selected, 0);
+            let end = if start == 0 { delay + 64 } else { start + 64 };
+            while start < end {
+                let count = (end - start).min(samples.len() as u64) as usize;
+                block.render_block(start, &mut samples[..count]);
+                for (offset, sample) in samples[..count].iter().enumerate() {
+                    let at = start + offset as u64;
+                    assert_eq!(*sample, frame.render_frame(at));
+                    assert_eq!(
+                        *sample,
+                        if at < delay { StereoFrame::ZERO } else { dry },
+                        "frame {at}"
+                    );
+                }
+                start += count as u64;
+            }
+        }
     }
 
     #[test]

@@ -721,6 +721,157 @@ mod device_rack_studio_tests {
     }
 
     #[test]
+    fn a_held_native_child_survives_an_unrelated_live_graph_swap() {
+        let native = daw_engine::NativeKind::Poly;
+        assert_held_rack_child_survives_swap(
+            Studio::with_sample_rate(48_000),
+            BuiltinInstrument::native(native.bank(), "Held", native.default_values()),
+        );
+    }
+
+    #[test]
+    fn a_held_soundfont_child_survives_an_unrelated_live_graph_swap() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let bank = "qa-two-programs.sf2";
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../daw-engine/tests/fixtures")
+            .join(bank);
+        let parsed = daw_engine::instruments::load_sound_font(&fixture).unwrap();
+        studio.soundfonts.insert(bank.into(), parsed);
+        assert_held_rack_child_survives_swap(
+            studio,
+            BuiltinInstrument::new(bank, "Acoustic Grand Piano"),
+        );
+    }
+
+    fn assert_held_rack_child_survives_swap(mut studio: Studio, device: BuiltinInstrument) {
+        studio.project = Project::new("Held rack voice", Tempo::default());
+        let mut chain = RackChain::new(3);
+        chain.instrument = Some(RackInstrument::Native(Box::new(device)));
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        track.racks.push(DeviceRack {
+            uid: 2,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![chain],
+            macros: Default::default(),
+        });
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            instrument_rack: Some(2),
+            ..Default::default()
+        });
+        studio.project.tracks.push(track);
+        let original = studio.compiled_graph_with_live(false).unwrap();
+        let node = Studio::track_midi_node(1).unwrap();
+        let keys = original.node_keys();
+        let (mut control, mut engine) = daw_engine::create_engine(original);
+        control
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        control
+            .immediate(EngineCommand::NoteOn {
+                node,
+                note: 60,
+                velocity: 127,
+            })
+            .unwrap();
+        let mut out = [0.0; 1024];
+        engine.process_interleaved(&mut out, 2);
+        assert!(out.iter().any(|sample| sample.abs() > 0.0001));
+
+        studio.project.tracks[0].name = "Renamed".into();
+        let replacement = studio.compiled_graph_with_live(false).unwrap();
+        assert_eq!(replacement.node_keys(), keys);
+        assert!(control.replace_graph_live(replacement, 1).is_ok());
+        engine.process_interleaved(&mut out, 2);
+        assert!(out[512..].iter().any(|sample| sample.abs() > 0.0001));
+    }
+
+    #[test]
+    fn session_instrument_pre_fx_tap_matches_the_track_gate_during_a_tail() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Session;
+        studio.project = Project::new("Tap a rack", Tempo::default());
+        studio.project.session = Some(daw_core::Session {
+            scenes: vec![30],
+            ..Default::default()
+        });
+        let mut track = Track::new(1, "Instrument", TrackKind::Midi);
+        let mut chain = RackChain::new(3);
+        chain.instrument = Some(RackInstrument::Sine);
+        chain
+            .devices
+            .push(RackDevice::Builtin(Box::new(BuiltinEffect::new(
+                BuiltinEffectKind::VocalReverb,
+            ))));
+        track.racks.push(DeviceRack {
+            uid: 2,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![chain],
+            macros: Default::default(),
+        });
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            instrument_rack: Some(2),
+            ..Default::default()
+        });
+        track.session_slots.insert(
+            30,
+            Clip {
+                id: 20,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ),
+                kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote {
+                    pitch: 60,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(PPQ),
+                    velocity: 127,
+                    muted: false,
+                }])),
+                scale_override: None,
+                envelopes: Vec::new(),
+                take_id: None,
+                groove: None,
+                color: None,
+            },
+        );
+        let mut listener = Track::new(4, "Tap", TrackKind::Audio);
+        listener.armed = true;
+        listener.input_tap = Some(AudioInputTap::Track {
+            track_id: 1,
+            stage: TrackTapStage::PreFx,
+        });
+        studio.project.tracks.extend([track, listener]);
+        studio.session_active.insert(1, 20);
+        let mut make_engine = |target| {
+            let graph = studio
+                .compiled_export_routing(PluginGraphMode::Disabled, false, Some(target))
+                .unwrap();
+            let (mut control, engine) = daw_engine::create_engine(graph);
+            control.immediate(EngineCommand::Play).unwrap();
+            (control, engine)
+        };
+        let (mut source_control, mut source) = make_engine(1);
+        let (mut tap_control, mut tap) = make_engine(4);
+        let (mut expected, mut actual) = ([0.0; 512], [0.0; 512]);
+        for _ in 0..16 {
+            source.process_interleaved(&mut expected, 2);
+            tap.process_interleaved(&mut actual, 2);
+            assert_eq!(expected, actual);
+        }
+        assert!(expected.iter().any(|sample| sample.abs() > 0.0001));
+        let mut stop = daw_engine::session::SessionLaunch::new(0);
+        stop.tracks[0] = daw_engine::session::TrackLaunch::Stop;
+        source_control.launch_session(stop.clone()).unwrap();
+        tap_control.launch_session(stop).unwrap();
+        source.process_interleaved(&mut expected, 2);
+        tap.process_interleaved(&mut actual, 2);
+        assert_eq!(expected, actual);
+        assert!(expected[..252].iter().any(|sample| sample.abs() > 0.0001));
+        assert!(expected[256..].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
     fn saved_audio_rack_and_macro_use_the_normal_studio_compiler() {
         let (mut studio, mut track, path) = audio_fixture("parallel");
         let chain = |uid, name: &str, devices| RackChain {

@@ -212,13 +212,27 @@ mod tests {
     }
 
     fn graph(input: NodeSpec) -> crate::AudioGraph {
+        graph_with_leaf_key(input, None)
+    }
+
+    fn graph_with_leaf_key(input: NodeSpec, last_key: Option<u64>) -> crate::AudioGraph {
         let mut builder = GraphBuilder::new(48_000);
         builder.add_node(input).add_node(NodeSpec::master(20));
+        let mut prepared = 0;
         let rack = builder
             .add_instrument_rack(
                 10,
                 &rack(),
-                &mut |_, id| Ok(NodeSpec::midi(id)),
+                &mut |_, id| {
+                    prepared += 1;
+                    let mut node = NodeSpec::midi(id);
+                    if prepared == 2
+                        && let Some(key) = last_key
+                    {
+                        node.state_key = key;
+                    }
+                    Ok(node)
+                },
                 &mut |_, _| unreachable!(),
             )
             .unwrap();
@@ -348,5 +362,71 @@ mod tests {
             ran |= actual.iter().any(|frame| *frame != StereoFrame::ZERO);
         }
         assert!(ran, "the Session note must run through both racks");
+    }
+
+    #[test]
+    fn replacing_the_upstream_midi_fx_does_not_inherit_stale_transposed_voices() {
+        let mut root = NodeSpec::rack_midi(10);
+        root.state_key = 13;
+        let mut transpose = daw_core::MidiEffect::new(daw_core::MidiEffectKind::Pitch);
+        transpose.params[0] = 12.0;
+        root.midi_fx = Some(Box::new(crate::MidiFxChain::from_effects(&[transpose], 0)));
+        let (mut control, mut engine) = create_engine(graph(root));
+        control
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        control
+            .immediate(EngineCommand::NoteOn {
+                node: 10,
+                note: 55,
+                velocity: 127,
+            })
+            .unwrap();
+        let mut out = [0.0; 1024];
+        engine.process_interleaved(&mut out, 2);
+        assert!(out.chunks_exact(2).all(|pair| pair[0] == 0.0));
+        assert!(out.chunks_exact(2).any(|pair| pair[1] != 0.0));
+        let mut root = NodeSpec::rack_midi(10);
+        root.state_key = 13;
+        assert!(control.replace_graph_live(graph(root), 1).is_ok());
+        control
+            .immediate(EngineCommand::NoteOff { node: 10, note: 55 })
+            .unwrap();
+        assert_no_alloc::assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+        assert!(out[512..].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn replacing_one_leaf_chases_both_arrangement_branches_exactly_once() {
+        let scheduled = |key| {
+            let mut input = NodeSpec::rack_midi(10);
+            input.state_key = 13;
+            let mut graph = graph_with_leaf_key(input, Some(key));
+            let schedule = crate::ArrangementSchedule::new(
+                vec![
+                    (
+                        0,
+                        EngineCommand::NoteOn {
+                            node: 10,
+                            note: 55,
+                            velocity: 127,
+                        },
+                    ),
+                    (2048, EngineCommand::NoteOff { node: 10, note: 55 }),
+                ],
+                Vec::new(),
+            );
+            graph.set_sequencer(crate::ArrangementSequencer::new(&schedule));
+            graph
+        };
+        let (mut control, mut engine) = create_engine(scheduled(14));
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 1024];
+        engine.process_interleaved(&mut out, 2);
+        assert!(out.chunks_exact(2).any(|pair| pair[0] != 0.0));
+        assert!(control.replace_graph_live(scheduled(15), 1).is_ok());
+        assert_no_alloc::assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+        assert!(out[512..].chunks_exact(2).all(|pair| pair[0] == pair[1]));
+        assert!(out[512..].chunks_exact(2).any(|pair| pair[0] != 0.0));
     }
 }
