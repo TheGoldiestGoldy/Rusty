@@ -290,7 +290,7 @@ fn compile_native_rack_chain(
                     rack,
                     &mut |device, id| match device {
                         RackDevice::Builtin(effect) => prepare_effect(effect, id),
-                        RackDevice::Plugin(insert) => plugins.prepare_effect(track, insert, id),
+                        RackDevice::Plugin(insert) => plugins.prepare(track, insert, id, false),
                         RackDevice::Rack(_) => {
                             unreachable!("nested racks expand before insert preparation")
                         }
@@ -335,20 +335,13 @@ fn native_rack_supported(rack: &DeviceRack) -> bool {
     rack_graph_supported(rack, false)
 }
 
-fn rack_graph_supported(rack: &DeviceRack, external_effects: bool) -> bool {
-    rack.chains.iter().all(|chain| {
-        let instrument = match &chain.instrument {
-            Some(RackInstrument::Plugin(_)) => false,
-            Some(RackInstrument::Rack(rack)) => rack_graph_supported(rack, external_effects),
-            _ => true,
-        };
-        instrument
-            && chain.devices.iter().all(|device| match device {
-                RackDevice::Builtin(effect) => effect.sidechain.is_none(),
-                RackDevice::Rack(nested) => rack_graph_supported(nested, external_effects),
-                RackDevice::Plugin(insert) => external_effects && insert.sidechain.is_none(),
-            })
-    })
+fn rack_graph_supported(rack: &DeviceRack, external_devices: bool) -> bool {
+    let mut supported = true;
+    rack.visit_plugins(&mut |insert, _instrument| {
+        supported &= external_devices && insert.sidechain.is_none();
+    });
+    rack.visit_audio_effects(&mut |effect| supported &= effect.sidechain.is_none());
+    supported
 }
 
 fn track_accepts_rack_preset(track: &Track, rack: &DeviceRack) -> bool {

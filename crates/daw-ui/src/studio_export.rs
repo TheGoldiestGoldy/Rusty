@@ -115,28 +115,41 @@ fn rack_plugin_export_span(
     for chain in &rack.chains {
         let mut span = match &chain.instrument {
             Some(RackInstrument::Rack(nested)) => rack_plugin_export_span(track, nested, runtimes)?,
+            Some(RackInstrument::Plugin(insert)) => rack_insert_export_span(track, insert, runtimes)?,
             _ => (0, 0),
         };
         for device in &chain.devices {
             let path = match device {
                 RackDevice::Rack(nested) => rack_plugin_export_span(track, nested, runtimes)?,
-                RackDevice::Plugin(insert) if insert.enabled => {
-                    let runtime = runtimes.values().find(|runtime| {
-                        runtime.track == track.id && runtime.rack_uid == Some(insert.uid)
-                    }).ok_or_else(|| format!("offline export did not create rack plug-in {} on '{}'", insert.uid, track.name))?;
-                    let tail = runtime.control.tail_samples();
-                    if tail >= INFINITE_PLUGIN_TAIL {
-                        return Err(format!("rack plug-in {} on '{}' reports an infinite tail; bypass or print it before export", insert.uid, track.name));
-                    }
-                    (daw_engine::live_plugin::LIVE_DELAY as u64 + u64::from(runtime.control.latency_samples()), u64::from(tail))
-                }
-                _ => continue,
+                RackDevice::Plugin(insert) => rack_insert_export_span(track, insert, runtimes)?,
+                RackDevice::Builtin(_) => continue,
             };
             span = add_plugin_spans(span, path)?;
         }
         longest = (longest.0.max(span.0), longest.1.max(span.1));
     }
     Ok(longest)
+}
+
+fn rack_insert_export_span(
+    track: &Track,
+    insert: &ClapLiveInsert,
+    runtimes: &HashMap<u64, LivePluginRuntime>,
+) -> Result<(u64, u64), String> {
+    if !insert.enabled {
+        return Ok((0, 0));
+    }
+    let runtime = runtimes.values().find(|runtime| {
+        runtime.track == track.id && runtime.rack_uid == Some(insert.uid)
+    }).ok_or_else(|| format!("offline export did not create rack plug-in {} on '{}'", insert.uid, track.name))?;
+    let tail = runtime.control.tail_samples();
+    if tail >= INFINITE_PLUGIN_TAIL {
+        return Err(format!("rack plug-in {} on '{}' reports an infinite tail; bypass or print it before export", insert.uid, track.name));
+    }
+    Ok((
+        daw_engine::live_plugin::LIVE_DELAY as u64 + u64::from(runtime.control.latency_samples()),
+        u64::from(tail),
+    ))
 }
 
 fn finish_offline_plugins(runtimes: HashMap<u64, LivePluginRuntime>) -> Result<(), String> {

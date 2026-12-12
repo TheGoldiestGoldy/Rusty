@@ -16,13 +16,22 @@ struct RackPluginBuild<'a> {
 }
 
 impl RackPluginBuild<'_> {
-    fn prepare_effect(
+    fn prepare(
         &mut self,
         track: &Track,
         insert: &ClapLiveInsert,
         id: u32,
+        instrument: bool,
     ) -> Result<NodeSpec, String> {
-        let mut node = NodeSpec::returns(id);
+        let mut node = if instrument {
+            let mut midi = NodeSpec::midi(id);
+            if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
+                midi.apply_pitch_bend_range(track.pitch_bend_range);
+            }
+            midi
+        } else {
+            NodeSpec::returns(id)
+        };
         if self.mode == PluginGraphMode::Disabled || !insert.enabled {
             return Ok(node);
         }
@@ -35,31 +44,19 @@ impl RackPluginBuild<'_> {
             }
             return Ok(node);
         }
-        let key = rack_live_adoption_key(insert, track.id, id, self.rate, false);
-        let adopting = self.adopt
-            && self
-                .previous
-                .get(&key)
-                .is_some_and(|runtime| !runtime.bridge.is_finished());
-        let prepared = if self.mode == PluginGraphMode::Offline {
-            prepare_offline_plugin(insert, self.rate, false).map_err(PluginActivationFailure::from)
-        } else {
-            Studio::prepare_live_insert_with_key(
-                self.previous,
-                insert,
-                key,
-                false,
-                self.rate,
-                self.adopt,
-            )
-        };
+        let key = rack_live_adoption_key(insert, track.id, id, self.rate, instrument);
+        let prepared = self.prepare_worker(insert, key, instrument);
         match prepared {
-            Ok((mut effect, _, mut runtime)) => {
-                if adopting {
-                    self.planned.push(key);
-                }
+            Ok((mut effect, mut runtime)) => {
                 node.latency_samples = effect.declared_latency_samples();
-                node.effects.add_live(effect);
+                if instrument {
+                    node.source = Source::Silence;
+                    node.state_key = runtime.rack_worker;
+                    node.effects
+                        .set_input_instrument(effect, node.latency_samples);
+                } else {
+                    node.effects.add_live(effect);
+                }
                 runtime.adoption_key = key;
                 runtime.track = track.id;
                 runtime.rack_uid = Some(insert.uid);
@@ -81,6 +78,36 @@ impl RackPluginBuild<'_> {
             }
         }
         Ok(node)
+    }
+
+    fn prepare_worker(
+        &mut self,
+        insert: &ClapLiveInsert,
+        key: u64,
+        instrument: bool,
+    ) -> Result<(LivePluginEffect, LivePluginRuntime), PluginActivationFailure> {
+        if self.adopt
+            && let Some(runtime) = self.previous.remove(&key)
+            && !runtime.bridge.is_finished()
+        {
+            self.planned.push(key);
+            let effect = live_adoption_placeholder(
+                runtime.rack_worker,
+                insert.uid,
+                runtime.control.latency_samples(),
+                runtime.bridge_delay_blocks,
+            );
+            return Ok((effect, runtime));
+        }
+        let offline = self.mode == PluginGraphMode::Offline;
+        let (mut effect, _, mut runtime) =
+            prepare_live_plugin_with_transport(insert, self.rate, instrument, offline, false)?;
+        // The lookup key identifies the saved placement. A different worker
+        // must never inherit an old graph's voice state at that placement.
+        static WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        runtime.rack_worker = WORKERS.fetch_add(1, Ordering::Relaxed);
+        effect.set_runtime_key(runtime.rack_worker);
+        Ok((effect, runtime))
     }
 }
 
@@ -155,5 +182,104 @@ mod rack_plugin_studio_tests {
             assert!(before.iter().all(|sample| sample.abs() < 1e-6));
             assert!(after.iter().all(|sample| *sample > 0.5));
         });
+    }
+
+    #[test]
+    fn external_instrument_rack_filters_notes_and_only_inherits_its_running_worker() {
+        let Some((_worker, bundle)) = super::live_clap_tests::lv2_fixture() else {
+            eprintln!("skipped: the LV2 fixture needs the worker and development headers");
+            return;
+        };
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("External instrument rack", Tempo::default());
+        studio.project.metronome_enabled = false;
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        let mut chain = RackChain::new(11);
+        chain.key_zone = Some([61, 127]);
+        chain.velocity_zone = Some([80, 127]);
+        chain.instrument = Some(RackInstrument::Plugin(Box::new(ClapLiveInsert {
+            uid: 12,
+            bundle,
+            class_id: "urn:rusty:test:lv2:instrument".into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        })));
+        track.racks.push(DeviceRack {
+            uid: 10,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![chain],
+            macros: Default::default(),
+        });
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            instrument_rack: Some(10),
+            ..Default::default()
+        });
+        let spacing = PPQ / 8;
+        let note = |pitch, velocity, index| daw_core::MidiNote {
+            pitch,
+            velocity,
+            start: MusicalTime::from_ticks(spacing * index),
+            duration: MusicalTime::from_ticks(spacing),
+            muted: false,
+        };
+        track.clips.push(Clip {
+            id: 2,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(spacing * 4),
+            kind: ClipKind::Midi(daw_core::MidiClip::new(vec![
+                note(56, 100, 0),
+                note(72, 60, 1),
+                note(74, 100, 2),
+            ])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks.push(track);
+        let compiled = studio.compiled_plugin_export_graph().unwrap();
+        assert_eq!(compiled.runtimes.len(), 1);
+        assert!(compiled.runtimes.values().next().unwrap().instrument);
+        let schedule = studio.compiled_arrangement_schedule();
+        let frames = studio.tick_to_frame(spacing * 4);
+        let mut samples = Vec::new();
+        stream_export(compiled, &schedule, 0, frames, true, |part| {
+            samples.extend_from_slice(part);
+            Ok(())
+        })
+        .unwrap();
+        let at = |i| studio.tick_to_frame(spacing * i) as usize * 2;
+        assert!(samples[..at(2)].iter().all(|sample| sample.abs() < 1e-6));
+        assert!(samples[at(2)..at(3)].iter().all(|sample| *sample > 0.1));
+        assert!(samples[at(3)..].iter().all(|sample| sample.abs() < 1e-6));
+
+        let first = studio.compiled_graph().unwrap();
+        let graph_keys = first.node_keys();
+        let key = studio.live_rack_plugin_controls[&(1, 12)];
+        let instance = studio.live_plugin_runtimes[&key].rack_worker;
+        let successor = studio
+            .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+            .unwrap();
+        assert_eq!(studio.planned_live_adoptions, vec![key]);
+        assert_eq!(studio.live_plugin_runtimes[&key].rack_worker, instance);
+        assert_eq!(successor.node_keys(), graph_keys);
+        let (mut control, mut engine) = daw_engine::create_engine(first);
+        assert!(control.replace_graph_live(successor, 1).is_ok());
+        engine.process_interleaved(&mut [0.0; 1024], 2);
+        assert!(!studio.live_plugin_runtimes[&key].bridge.is_finished());
+
+        let replacement = studio.compiled_graph().unwrap();
+        assert_ne!(studio.live_plugin_runtimes[&key].rack_worker, instance);
+        assert_ne!(replacement.node_keys(), graph_keys);
+        assert!(control.replace_graph_live(replacement, 2).is_ok());
+        engine.process_interleaved(&mut [0.0; 1024], 2);
+        drop(engine);
+        drop(control);
+        let _ = finish_offline_plugins(std::mem::take(&mut studio.live_plugin_runtimes));
     }
 }

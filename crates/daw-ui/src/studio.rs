@@ -1666,7 +1666,7 @@ impl Studio {
                 && !track_rack_graph_supported(track, true)
         }) {
             return Err(format!(
-                "The rack on '{}' uses an unsupported instrument position, flat plug-in or keyed insert.",
+                "The rack on '{}' uses an unsupported device position, flat plug-in or keyed insert.",
                 track.name,
             ));
         }
@@ -2125,35 +2125,39 @@ impl Studio {
                             spec.state_key =
                                 midi_source_state_key(track, sources.native_samples, enable_live);
                             builder.add_node(spec);
-                            let mut rack_plugins = RackPluginBuild {
+                            let rack_plugins = std::cell::RefCell::new(RackPluginBuild {
                                 mode: plugin_mode,
                                 rate: self.sample_rate,
                                 adopt,
-                                primary: primary,
+                                primary,
                                 planned: &mut self.planned_live_adoptions,
                                 previous: &mut previous_runtimes,
                                 runtimes: &mut self.live_plugin_runtimes,
                                 controls: &mut self.live_rack_plugin_controls,
                                 manager: &mut self.plugin_manager,
                                 error: &mut self.error,
-                            };
+                            });
                             let expanded = builder.add_instrument_rack(
                                 id,
                                 rack,
-                                &mut |instrument, node_id| {
-                                    sources.build_rack_instrument(
+                                &mut |instrument, node_id| match instrument {
+                                    RackInstrument::Plugin(insert) => rack_plugins
+                                        .borrow_mut()
+                                        .prepare(track, insert, node_id, true),
+                                    native => sources.build_rack_instrument(
                                         track,
-                                        instrument,
+                                        native,
                                         node_id,
                                         enable_live,
-                                    )
+                                    ),
                                 },
                                 &mut |device, node_id| {
                                     let effect = match device {
                                         RackDevice::Builtin(effect) => effect,
                                         RackDevice::Plugin(insert) => {
                                             return rack_plugins
-                                                .prepare_effect(track, insert, node_id);
+                                                .borrow_mut()
+                                                .prepare(track, insert, node_id, false);
                                         }
                                         RackDevice::Rack(_) => unreachable!(
                                             "nested racks expand before insert preparation"
@@ -2172,6 +2176,7 @@ impl Studio {
                                     Ok(node)
                                 },
                             )?;
+                            let mut rack_plugins = rack_plugins.into_inner();
                             let output = compile_native_rack_chain(
                                 &mut builder,
                                 track,

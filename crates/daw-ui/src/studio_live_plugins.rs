@@ -294,6 +294,7 @@ struct LivePluginRuntime {
     track: u64,
     slot: usize,
     rack_uid: Option<u64>,
+    rack_worker: u64,
     instrument: bool,
 }
 
@@ -1100,6 +1101,7 @@ fn prepare_live_plugin_with_transport(
         track: 0,
         slot: 0,
         rack_uid: None,
+        rack_worker: 0,
         instrument,
     };
     Ok((effect, control, runtime))
@@ -1346,7 +1348,12 @@ mod live_clap_tests {
 
     /// Compile the in-tree LV2 fixture bundle with the system compiler. `None`
     /// (with a printed reason) when the tools or the worker binary are absent.
-    fn lv2_fixture() -> Option<(PathBuf, PathBuf)> {
+    pub(super) fn lv2_fixture() -> Option<(PathBuf, PathBuf)> {
+        static FIXTURE: std::sync::OnceLock<Option<(PathBuf, PathBuf)>> = std::sync::OnceLock::new();
+        FIXTURE.get_or_init(build_lv2_fixture).clone()
+    }
+
+    fn build_lv2_fixture() -> Option<(PathBuf, PathBuf)> {
         let exe = std::env::current_exe().ok()?;
         let worker = exe
             .ancestors()
