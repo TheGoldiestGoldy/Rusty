@@ -610,9 +610,18 @@ const TEXTURE_TONALITY_HZ: f32 = 1500.0;
 /// frames consumed per timeline frame, and the warp's own pitch and cents
 /// shift the output. The seed is the clip id, so a saved clip always renders
 /// the same way.
-fn warp_params(clip_id: u64, warp: &daw_core::WarpSettings) -> daw_engine::WarpParams {
+fn warp_params(
+    clip_id: u64,
+    warp: &daw_core::WarpSettings,
+    project_bpm: f64,
+) -> daw_engine::WarpParams {
     daw_engine::WarpParams {
-        speed: warp.stretch_ratio.unwrap_or(1.0),
+        speed: if warp.follow_tempo {
+            warp.source_bpm
+                .map_or(1.0, |source_bpm| project_bpm / source_bpm)
+        } else {
+            warp.stretch_ratio.unwrap_or(1.0)
+        },
         semitones: warp.pitch_semitones.clamp(-24.0, 24.0)
             + warp.fine_cents.clamp(-50.0, 50.0) / 100.0,
         seed: clip_id as u32,
@@ -624,6 +633,176 @@ fn warp_params(clip_id: u64, warp: &daw_core::WarpSettings) -> daw_engine::WarpP
             0.0
         },
     }
+}
+
+fn resolved_warp_map(
+    warp: &daw_core::WarpSettings,
+    source_offset_frames: u64,
+    duration_ticks: i64,
+    sample_rate: u32,
+) -> Result<Option<daw_core::WarpMap>, String> {
+    if let Some(map) = warp.map.as_ref() {
+        return Ok(Some(map.clone()));
+    }
+    let Some(source_bpm) = warp
+        .follow_tempo
+        .then_some(warp.source_bpm)
+        .flatten()
+        .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+    else {
+        return Ok(None);
+    };
+    if sample_rate == 0 || duration_ticks <= 0 {
+        return Err("follow-tempo map needs a positive rate and duration".to_owned());
+    }
+    let source_advance =
+        f64::from(sample_rate) * 60.0 * duration_ticks as f64 / (daw_core::PPQ as f64 * source_bpm);
+    if !source_advance.is_finite() || source_advance < 1.0 {
+        return Err("follow-tempo source duration is outside the supported range".to_owned());
+    }
+    let source_end = source_offset_frames
+        .checked_add(source_advance.round() as u64)
+        .ok_or_else(|| "follow-tempo source endpoint overflows".to_owned())?;
+    Ok(Some(daw_core::WarpMap {
+        sample_rate,
+        anchors: vec![
+            daw_core::WarpAnchor {
+                source_frame: source_offset_frames,
+                tick: 0,
+            },
+            daw_core::WarpAnchor {
+                source_frame: source_end,
+                tick: duration_ticks,
+            },
+        ],
+    }))
+}
+
+fn compile_warp_map(
+    warp: &daw_core::WarpSettings,
+    clip: &Clip,
+    placement: daw_engine::LaneClipPlacement,
+    source_frames: u64,
+    project: &Project,
+    output_rate: u32,
+) -> Result<Option<Arc<daw_engine::WarpPlaybackMap>>, String> {
+    let Some(map) = resolved_warp_map(
+        warp,
+        placement.source_offset_frames,
+        clip.duration.ticks(),
+        output_rate,
+    )?
+    else {
+        return Ok(None);
+    };
+    if output_rate == 0 || map.sample_rate == 0 {
+        return Err("warp map rates must be positive".to_owned());
+    }
+    let offset_at_map_rate = match &clip.kind {
+        ClipKind::Audio(audio) => audio.source_offset_frames,
+        ClipKind::Midi(_) => return Err("warp maps require audio clips".into()),
+    };
+    let end = map
+        .anchors
+        .last()
+        .map(|anchor| anchor.source_frame)
+        .unwrap_or(0);
+    map.validate(offset_at_map_rate, end, clip.duration.ticks())
+        .map_err(str::to_owned)?;
+    let source_end_at_output_rate = u64::try_from(
+        (u128::from(end) * u128::from(output_rate) + u128::from(map.sample_rate / 2))
+            / u128::from(map.sample_rate),
+    )
+    .map_err(|_| "warp map source endpoint overflows".to_owned())?;
+    if source_end_at_output_rate > source_frames {
+        return Err("warp map endpoint exceeds decoded source media".to_owned());
+    }
+    let timeline = daw_core::time::TempoTimeline::new(&project.tempo_map, output_rate)
+        .map_err(|error| error.to_string())?;
+    let length = placement.end_frame.saturating_sub(placement.start_frame);
+    let mut tick_at_output = BTreeMap::<u64, f64>::new();
+    tick_at_output.insert(0, 0.0);
+    tick_at_output.insert(length, clip.duration.ticks() as f64);
+    let clip_start_tick = clip.start.ticks();
+    let musical_start_frame = timeline.frame_at_tick(clip_start_tick);
+    let clip_end_tick = clip_start_tick
+        .checked_add(clip.duration.ticks())
+        .ok_or_else(|| "warp clip end tick overflows".to_owned())?;
+    let mut authored = Vec::new();
+    for anchor in &map.anchors {
+        let tick = clip
+            .start
+            .ticks()
+            .checked_add(anchor.tick)
+            .ok_or_else(|| "warp map timeline tick overflows".to_owned())?;
+        let frame = timeline.frame_at_tick(tick);
+        let output_frame = frame
+            .checked_sub(musical_start_frame)
+            .ok_or_else(|| "warp map begins before clip placement".to_owned())?;
+        if warp.map.is_some() {
+            authored.push(output_frame);
+        }
+        tick_at_output.insert(output_frame, anchor.tick as f64);
+    }
+    let changes = project.tempo_map.changes().collect::<Vec<_>>();
+    for (index, (at, _)) in changes.iter().enumerate() {
+        let tick = at.ticks();
+        if tick > clip_start_tick && tick < clip_end_tick {
+            let frame = timeline.frame_at_tick(tick);
+            if let Some(relative) = frame
+                .checked_sub(musical_start_frame)
+                .filter(|frame| *frame < length)
+            {
+                tick_at_output.entry(relative).or_insert_with(|| {
+                    timeline.position_at_frame(frame as f64).0 - clip_start_tick as f64
+                });
+            }
+        }
+        if project.tempo_map.is_ramp_start(*at)
+            && let Some((ramp_end, _)) = changes.get(index + 1)
+        {
+            let ramp_start_tick = tick.max(clip_start_tick);
+            let ramp_end_tick = ramp_end.ticks().min(clip_end_tick);
+            if ramp_start_tick < ramp_end_tick {
+                let ramp_start_frame = timeline.frame_at_tick(ramp_start_tick);
+                let ramp_end_frame = timeline.frame_at_tick(ramp_end_tick);
+                let mut frame = ramp_start_frame.saturating_add(daw_engine::WARP_QUANTUM as u64);
+                while frame < ramp_end_frame {
+                    if let Some(relative) = frame
+                        .checked_sub(musical_start_frame)
+                        .filter(|r| *r < length)
+                    {
+                        let local_tick =
+                            timeline.position_at_frame(frame as f64).0 - clip_start_tick as f64;
+                        tick_at_output.entry(relative).or_insert(local_tick);
+                    }
+                    frame = frame.saturating_add(daw_engine::WARP_QUANTUM as u64);
+                }
+            }
+        }
+    }
+    let points = tick_at_output
+        .into_iter()
+        .map(|(output_frame, tick)| {
+            let source = map
+                .source_at_tick(tick, output_rate)
+                .ok_or_else(|| "warp map does not cover the compiled tempo schedule".to_owned())?;
+            if !source.is_finite() || source < 0.0 || source > u64::MAX as f64 {
+                return Err("warp map produced an invalid source frame".to_owned());
+            }
+            Ok(daw_engine::WarpMapPoint {
+                output_frame,
+                source_frame: source.round() as u64,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let result = daw_engine::WarpPlaybackMap::new(points)
+        .and_then(|map| map.with_authored_anchors(&authored))
+        .map_err(|error| error.to_string())?;
+    if result.end_frame() != length {
+        return Err("warp map endpoint does not match rendered clip duration".to_owned());
+    }
+    Ok(Some(Arc::new(result)))
 }
 
 impl Studio {
@@ -2703,19 +2882,69 @@ impl Studio {
                             // the warp voice. Any failure plays it unwarped.
                             let warped = match (prepared.asset.as_ref(), audio.stretch_settings()) {
                                 (AudioAsset::Resident(asset), Some(warp)) => {
-                                    daw_engine::WarpedLaneClip::new(
+                                    let params = warp_params(
+                                        clip.id,
+                                        warp,
+                                        self.project
+                                            .tempo_map
+                                            .tempo_at(clip.start)
+                                            .map_or(120.0, |tempo| tempo.bpm()),
+                                    );
+                                    let mode = if plugin_mode == PluginGraphMode::Offline {
+                                        daw_engine::WarpMode::Offline
+                                    } else {
+                                        daw_engine::WarpMode::Realtime
+                                    };
+                                    let voice = compile_warp_map(
+                                        warp,
+                                        clip,
                                         placement,
-                                        Arc::clone(&asset.frames),
+                                        asset.frames.len() as u64,
+                                        &self.project,
                                         self.sample_rate,
-                                        warp_params(clip.id, warp),
-                                        if plugin_mode == PluginGraphMode::Offline {
-                                            daw_engine::WarpMode::Offline
-                                        } else {
-                                            daw_engine::WarpMode::Realtime
-                                        },
-                                        self.playhead_frame,
                                     )
-                                    .ok()
+                                    .and_then(|map| {
+                                        match map {
+                                            Some(map) => daw_engine::WarpedLaneClip::new_mapped(
+                                                placement,
+                                                Arc::clone(&asset.frames),
+                                                self.sample_rate,
+                                                params,
+                                                mode,
+                                                self.playhead_frame,
+                                                map,
+                                            ),
+                                            None => daw_engine::WarpedLaneClip::new(
+                                                placement,
+                                                Arc::clone(&asset.frames),
+                                                self.sample_rate,
+                                                params,
+                                                mode,
+                                                self.playhead_frame,
+                                            ),
+                                        }
+                                        .map_err(|error| error.to_string())
+                                    });
+                                    match (voice, plugin_mode) {
+                                        (Ok(voice), _) => Some(voice),
+                                        // An export must not silently render a clip
+                                        // that was asked to be warped as unwarped audio.
+                                        (Err(error), PluginGraphMode::Offline) => {
+                                            return Err(format!(
+                                                "{}: warp voice could not be created: {error}",
+                                                audio.source.display()
+                                            ));
+                                        }
+                                        // Realtime plays unwarped; the failure is
+                                        // surfaced by the caller's status message.
+                                        (Err(error), _) => {
+                                            self.error = Some(format!(
+                                                "{}: warp unavailable: {error}",
+                                                audio.source.display()
+                                            ));
+                                            None
+                                        }
+                                    }
                                 }
                                 _ => None,
                             };

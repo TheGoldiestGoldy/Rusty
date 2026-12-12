@@ -11,7 +11,9 @@ impl Studio {
                 audio.source.file_name().unwrap_or_default().to_string_lossy()
             ).size(11.0).color(STUDIO_DIM)).help("SOURCE FILE", audio.source.display().to_string());
         });
-        let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
+        let saved_map = audio.warp.as_ref().and_then(|warp| warp.map.as_ref());
+        let trim_rate = saved_map.map_or(self.sample_rate, |map| map.sample_rate).max(1);
+        let bpm = self.project.tempo_map.tempo_at(clip.start)
             .map_or(120.0, |t| t.bpm());
         ui.horizontal(|ui| {
             let mut start_beats = clip.start.ticks() as f64 / PPQ as f64;
@@ -28,10 +30,14 @@ impl Studio {
             if moved || trimmed {
                 let start_ticks = (start_beats * PPQ as f64).round().max(0.0) as i64;
                 let length_ticks = (duration_beats * PPQ as f64).round().max(1.0) as i64;
-                if let Some(target) = self.project.track_mut(track_id)
+                if trimmed && saved_map.is_some() {
+                    self.apply_clip_trim(clip.id, ClipTrimEdge::Right, length_ticks - clip.duration.ticks());
+                }
+                if (moved || (trimmed && saved_map.is_none())) && self.arrangement_tracks_editable([track_id])
+                    && let Some(target) = self.project.track_mut(track_id)
                     .and_then(|t| t.all_clips_mut().find(|c| c.id == clip.id)) {
                     if moved { target.start = MusicalTime::from_ticks(start_ticks); }
-                    if trimmed { target.duration = MusicalTime::from_ticks(length_ticks); }
+                    if trimmed && saved_map.is_none() { target.duration = MusicalTime::from_ticks(length_ticks); }
                     self.dirty = true;
                     self.restart_for_edit();
                 }
@@ -41,7 +47,7 @@ impl Studio {
             // Left trim is expressed in source frames so split/trim never
             // changes the original WAV or silently shifts audio content.
             let mut trim_in_beats = audio.source_offset_frames as f64
-                / self.sample_rate.max(1) as f64 * bpm / 60.0;
+                / f64::from(trim_rate) * bpm / 60.0;
             let before = trim_in_beats;
             ui.label("trim in").help("TRIM IN", 
                 "skip audio at the start. the file is not changed.");
@@ -58,7 +64,7 @@ impl Studio {
             ui.label(egui::RichText::new(format!(
                 "source in {} frames · {:.3}s",
                 audio.source_offset_frames,
-                audio.source_offset_frames as f64 / self.sample_rate.max(1) as f64
+                audio.source_offset_frames as f64 / f64::from(trim_rate)
             )).size(10.0).color(STUDIO_DIM))
                 .help("SOURCE FRAME", "exact source frame of the clip's first sample.");
         });
@@ -118,6 +124,67 @@ impl Studio {
                     .help("SPEED", "source frames played per output frame.");
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            let mut warp = audio.warp.clone().unwrap_or(daw_core::WarpSettings {
+                mode: daw_core::WarpMode::Off,
+                follow_tempo: false,
+                source_bpm: None,
+                stretch_ratio: Some(1.0),
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
+                formant_preserve: false,
+                map: None,
+                engine_rev: daw_core::WARP_ENGINE_REV,
+            });
+            ui.label("warp").help("WARP", "stretch or repitch this clip without changing its source file.");
+            let old_mode = warp.mode;
+            egui::ComboBox::from_id_salt(("audio_warp_mode", clip.id))
+                .selected_text(format!("{:?}", warp.mode).to_lowercase())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Off, "off");
+                    ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Repitch, "repitch");
+                    ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Tonal, "tonal");
+                    ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Texture, "texture");
+                });
+            let mut changed = warp.mode != old_mode;
+            let stretch_mode = matches!(warp.mode, daw_core::WarpMode::Tonal | daw_core::WarpMode::Texture);
+            ui.add_enabled_ui(stretch_mode, |ui| { ui.horizontal_wrapped(|ui| {
+            let mut follow = warp.follow_tempo;
+            if ui.checkbox(&mut follow, "follow tempo").changed() {
+                warp.follow_tempo = follow;
+                if follow {
+                    warp.source_bpm = Some(warp.source_bpm.unwrap_or(bpm));
+                }
+                changed = true;
+            }
+            let mut source_bpm = warp.source_bpm.unwrap_or(bpm);
+            if ui.add(egui::DragValue::new(&mut source_bpm).range(20.0..=400.0).speed(0.1).suffix(" source bpm"))
+                .help("SOURCE BPM", "the tempo of the unwarped source audio.").changed() {
+                warp.source_bpm = Some(source_bpm);
+                changed = true;
+            }
+            let mut ratio = warp.stretch_ratio.unwrap_or(1.0);
+            if ui.add(egui::DragValue::new(&mut ratio).range(0.25..=4.0).speed(0.01).suffix(" ×"))
+                .help("RATIO", "source frames consumed per output frame when follow tempo is off.").changed() {
+                warp.stretch_ratio = Some(ratio);
+                changed = true;
+            }
+            let mut warp_pitch = warp.pitch_semitones;
+            if ui.add(egui::DragValue::new(&mut warp_pitch).range(-24.0..=24.0).speed(0.05).suffix(" st warp pitch"))
+                .help("WARP PITCH", "shift pitch without changing the clip duration.").changed() {
+                warp.pitch_semitones = warp_pitch;
+                changed = true;
+            }
+            }); });
+            if changed && self.arrangement_tracks_editable([track_id])
+                && let Some(target) = self.project.track_mut(track_id)
+                    .and_then(|t| t.all_clips_mut().find(|c| c.id == clip.id))
+                && let ClipKind::Audio(ref mut settings) = target.kind {
+                settings.warp = Some(warp);
+                self.dirty = true;
+                self.restart_for_edit();
+            }
+        });
         ui.separator();
         let key_zoom = self.take_key_zoom(ZoomTarget::Detail);
         let pending_scroll = self.pending_audio_scroll.take();
@@ -157,14 +224,44 @@ impl Studio {
                     Pos2::new(rect.left(), rect.center().y),
                     Pos2::new(rect.right(), rect.center().y)
                 ], Stroke::new(0.6_f32, STUDIO_BORDER));
-                let clip_frames = self.tick_to_frame(clip.duration.ticks()).max(1);
+                let clip_frames = self.tick_to_frame(clip.start.ticks().saturating_add(clip.duration.ticks()))
+                    .saturating_sub(self.tick_to_frame(clip.start.ticks())).max(1);
                 let rate = audio.playback_rate();
                 let available = prepared.frames().saturating_sub(audio.source_offset_frames);
-                let audible_frames = ((available as f64 / rate).ceil() as u64).min(clip_frames).max(1);
+                let resolved_map = if audio.stretch_settings().is_some()
+                    && matches!(prepared.asset.as_ref(), AudioAsset::Resident(_))
+                {
+                    audio.warp.as_ref().and_then(|warp| {
+                        resolved_warp_map(
+                            warp,
+                            audio.source_offset_frames,
+                            clip.duration.ticks(),
+                            self.sample_rate,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                } else {
+                    None
+                };
+                let mapped = resolved_map.as_ref();
+                let audible_frames = if mapped.is_some() {
+                    clip_frames
+                } else {
+                    ((available as f64 / rate).ceil() as u64).min(clip_frames).max(1)
+                };
                 let frames_per_pixel = audible_frames as f64 / f64::from(rect.width().max(1.0));
                 let visible = visible.intersect(rect);
-                for (px, peak) in clip_waveform_columns(prepared, audio, visible.left()..visible.right(),
-                    rect.left(), frames_per_pixel, clip_frames)
+                let columns = if let Some(map) = mapped {
+                    mapped_clip_waveform_columns(
+                        prepared, map, clip.start, &self.project.tempo_map, self.sample_rate,
+                        WaveformViewport { visible: visible.left()..visible.right(), clip_x: rect.left(), frames_per_pixel, length_frames: clip_frames },
+                    )
+                } else {
+                    clip_waveform_columns(prepared, audio, visible.left()..visible.right(),
+                        rect.left(), frames_per_pixel, clip_frames)
+                };
+                for (px, peak) in columns
                 {
                     let local_frame = (f64::from(px - rect.left()) * frames_per_pixel) as u64;
                     let fade_in_frames = audio.fade_in_ms as u64 * self.sample_rate as u64 / 1000;

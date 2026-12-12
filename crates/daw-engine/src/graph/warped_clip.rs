@@ -108,6 +108,98 @@ pub struct WarpParams {
     pub tonality_hz: f32,
 }
 
+/// A precompiled, clip-local output-frame to absolute source-frame map. The UI
+/// compiles musical ticks through the project's tempo map on the control
+/// thread; this immutable schedule is safe for the worker to evaluate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarpMapPoint {
+    pub output_frame: u64,
+    pub source_frame: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct WarpPlaybackMap {
+    anchors: Arc<[WarpMapPoint]>,
+    points: Arc<[WarpMapPoint]>,
+}
+
+impl WarpPlaybackMap {
+    pub fn new(points: Vec<WarpMapPoint>) -> io::Result<Self> {
+        if points.len() < 2 || points[0].output_frame != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "warp schedule needs clip endpoints",
+            ));
+        }
+        for pair in points.windows(2) {
+            if pair[0].output_frame >= pair[1].output_frame
+                || pair[0].source_frame >= pair[1].source_frame
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "warp schedule anchors must increase strictly",
+                ));
+            }
+            let speed = (pair[1].source_frame - pair[0].source_frame) as f64
+                / (pair[1].output_frame - pair[0].output_frame) as f64;
+            if !speed.is_finite()
+                || !(daw_stretch::MIN_SPEED..=daw_stretch::MAX_SPEED).contains(&speed)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "warp schedule speed is outside the supported range",
+                ));
+            }
+        }
+        Ok(Self {
+            anchors: Arc::from([]),
+            points: points.into(),
+        })
+    }
+
+    /// Identify saved musical anchors among the denser tempo interpolation points.
+    pub fn with_authored_anchors(mut self, frames: &[u64]) -> io::Result<Self> {
+        if frames.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(io::Error::other("authored anchors must increase"));
+        }
+        let mut anchors = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let i = self
+                .points
+                .binary_search_by_key(frame, |p| p.output_frame)
+                .map_err(|_| io::Error::other("authored anchor missing from warp schedule"))?;
+            anchors.push(self.points[i]);
+        }
+        self.anchors = anchors.into();
+        Ok(self)
+    }
+
+    pub fn end_frame(&self) -> u64 {
+        self.points.last().map_or(0, |point| point.output_frame)
+    }
+
+    pub fn points(&self) -> &[WarpMapPoint] {
+        &self.points
+    }
+
+    fn source_at(&self, output_frame: i128) -> f64 {
+        let value = output_frame as f64;
+        let end = self
+            .points
+            .partition_point(|p| i128::from(p.output_frame) < output_frame)
+            .clamp(1, self.points.len() - 1);
+        let (a, b) = (&self.points[end - 1], &self.points[end]);
+        let span = (b.output_frame - a.output_frame) as f64;
+        a.source_frame as f64
+            + (value - a.output_frame as f64) * (b.source_frame - a.source_frame) as f64 / span
+    }
+
+    fn speed_for_quantum(&self, output_frame: i128) -> f64 {
+        (self.source_at(output_frame + daw_stretch::QUANTUM as i128) - self.source_at(output_frame))
+            / daw_stretch::QUANTUM as f64
+    }
+}
+
 fn pack(generation: u64, position: u64) -> u64 {
     ((generation & 0xFFFF) << GENERATION_SHIFT) | (position & POSITION_MASK)
 }
@@ -129,7 +221,7 @@ struct Shared {
     /// Set when the algorithm could not be (re)started; the voice then plays
     /// silence instead of waiting forever.
     failed: AtomicBool,
-    underruns: AtomicU32,
+    underruns: Arc<AtomicU32>,
     /// Seam buffer: output of a standby algorithm started at a prepared jump
     /// target, slot `i` holding clip-relative frame `target + i`.
     seam_ring: Box<[AtomicU64]>,
@@ -144,12 +236,106 @@ struct Geometry {
     source_offset: u64,
     length: u64,
     params: WarpParams,
+    map: Option<Arc<WarpPlaybackMap>>,
+}
+
+/// Isolated percussive onsets can be positioned directly. Sending the same
+/// onset through the spectral windows would produce a second, smeared attack.
+struct Attack {
+    source: usize,
+    output: u64,
+    length: usize,
+}
+
+struct WarpSource {
+    pcm: Arc<[StereoFrame]>,
+    attacks: Vec<Attack>,
+}
+
+impl WarpSource {
+    fn new(pcm: Arc<[StereoFrame]>, map: Option<&WarpPlaybackMap>, rate: u32) -> Self {
+        let mut attacks = Vec::new();
+        if let Some(map) = map {
+            let quiet = |f: &StereoFrame| f.left.abs().max(f.right.abs()) <= 1e-6;
+            // Keep the tonal path for sustained sounds. A direct attack must
+            // begin after silence and return to silence within ten milliseconds.
+            let guard = (rate as usize / 1000).max(1);
+            let limit = guard * 10;
+            for pair in map.anchors.windows(2) {
+                let point = pair[0];
+                let Ok(start) = usize::try_from(point.source_frame) else {
+                    continue;
+                };
+                if start >= pcm.len()
+                    || quiet(&pcm[start])
+                    || !pcm[start.saturating_sub(guard)..start].iter().all(quiet)
+                {
+                    continue;
+                }
+                let stop = pcm.len().min(start.saturating_add(limit + guard));
+                let Some(length) = pcm[start..stop]
+                    .windows(guard)
+                    .position(|w| w.iter().all(quiet))
+                else {
+                    continue;
+                };
+                if pcm[start..start + length]
+                    .iter()
+                    .any(|f| !(f.left.abs() <= 1.0 && f.right.abs() <= 1.0))
+                    || length > limit
+                    || length as u64 > pair[1].source_frame - point.source_frame
+                    || length as u64 > pair[1].output_frame - point.output_frame
+                {
+                    continue;
+                }
+                attacks.push(Attack {
+                    source: start,
+                    output: point.output_frame,
+                    length,
+                });
+            }
+        }
+        Self { pcm, attacks }
+    }
+
+    fn read(&self, start: u64, out: &mut [&mut [f32]]) {
+        read_source(&self.pcm, start, out);
+        let end = start.saturating_add(out[0].len() as u64);
+        let first = self
+            .attacks
+            .partition_point(|a| (a.source + a.length) as u64 <= start);
+        for attack in self.attacks[first..]
+            .iter()
+            .take_while(|a| (a.source as u64) < end)
+        {
+            let from = (attack.source as u64).saturating_sub(start) as usize;
+            let to = ((attack.source + attack.length) as u64).min(end) - start;
+            for channel in out.iter_mut() {
+                channel[from..to as usize].fill(0.0);
+            }
+        }
+    }
+
+    fn mix_attacks(&self, start: u64, left: &mut [f32], right: &mut [f32]) {
+        let end = start.saturating_add(left.len() as u64);
+        let first = self
+            .attacks
+            .partition_point(|a| a.output + a.length as u64 <= start);
+        for a in self.attacks[first..].iter().take_while(|a| a.output < end) {
+            for frame in start.max(a.output)..end.min(a.output + a.length as u64) {
+                let input = self.pcm[a.source + (frame - a.output) as usize];
+                let i = (frame - start) as usize;
+                left[i] += input.left;
+                right[i] += input.right;
+            }
+        }
+    }
 }
 
 /// Worker-owned rendering state, behind the job's mutex.
 struct Work {
     adapter: GridStretcher,
-    source: Arc<[StereoFrame]>,
+    source: WarpSource,
     geometry: Geometry,
     /// Output frames discarded after each (re)start.
     skip: usize,
@@ -166,6 +352,8 @@ struct Work {
     generation: u64,
     /// Next clip-relative frame to render.
     write: u64,
+    /// Output frame at which the next scheduled adapter quantum begins.
+    scheduled_quantum_output: i128,
     failed: bool,
     left: Vec<f32>,
     right: Vec<f32>,
@@ -186,6 +374,7 @@ pub struct WarpedLaneClip {
     pub(super) source_id: usize,
     params: WarpParams,
     mode: WarpMode,
+    map_points: Option<Arc<WarpPlaybackMap>>,
     job: Arc<Job>,
     generation: u64,
     expected_position: u64,
@@ -224,7 +413,39 @@ impl WarpedLaneClip {
             WarpMode::Realtime => playhead,
             WarpMode::Offline => placement.start_frame,
         };
-        Self::build(placement, source, sample_rate, params, mode, playhead)
+        Self::build(placement, source, sample_rate, params, mode, playhead, None)
+    }
+
+    /// Builds a voice using the same precompiled piecewise source/timeline map
+    /// for realtime playback and offline export.
+    pub fn new_mapped(
+        placement: LaneClipPlacement,
+        source: Arc<[StereoFrame]>,
+        sample_rate: u32,
+        params: WarpParams,
+        mode: WarpMode,
+        playhead: u64,
+        map: Arc<WarpPlaybackMap>,
+    ) -> io::Result<Self> {
+        if map.end_frame() != placement.end_frame.saturating_sub(placement.start_frame) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "warp schedule endpoint must match the clip duration",
+            ));
+        }
+        let playhead = match mode {
+            WarpMode::Realtime => playhead,
+            WarpMode::Offline => placement.start_frame,
+        };
+        Self::build(
+            placement,
+            source,
+            sample_rate,
+            params,
+            mode,
+            playhead,
+            Some(map),
+        )
     }
 
     fn build(
@@ -234,6 +455,7 @@ impl WarpedLaneClip {
         params: WarpParams,
         mode: WarpMode,
         playhead: u64,
+        map: Option<Arc<WarpPlaybackMap>>,
     ) -> io::Result<Self> {
         if placement.play.reversed || placement.play.rate != 1.0 {
             return Err(io::Error::new(
@@ -249,7 +471,10 @@ impl WarpedLaneClip {
             .map_err(|error| io::Error::other(error.to_string()))?;
         adapter.set_tonality_hz(params.tonality_hz);
         seam_adapter.set_tonality_hz(params.tonality_hz);
-        let skip = compensation_frames(&adapter, params.speed);
+        let initial_speed = map
+            .as_ref()
+            .map_or(params.speed, |map| map.speed_for_quantum(0));
+        let skip = compensation_frames(&adapter, initial_speed);
         let (expected_position, first) = match playhead.checked_sub(placement.start_frame) {
             Some(relative) if relative < length => (playhead, relative),
             _ => (placement.start_frame, 0),
@@ -261,18 +486,19 @@ impl WarpedLaneClip {
             consumed: AtomicU64::new(first),
             stop: AtomicBool::new(false),
             failed: AtomicBool::new(false),
-            underruns: AtomicU32::new(0),
+            underruns: Arc::new(AtomicU32::new(0)),
             seam_ring: (0..SEAM_FRAMES).map(|_| AtomicU64::new(0)).collect(),
             seam_request: AtomicU64::new(0),
             seam_ready: AtomicU64::new(0),
         });
-        let work = Work {
+        let mut work = Work {
             adapter,
-            source,
+            source: WarpSource::new(source, map.as_deref(), sample_rate),
             geometry: Geometry {
                 source_offset: placement.source_offset_frames,
                 length,
                 params,
+                map,
             },
             skip,
             resets: 0,
@@ -282,10 +508,24 @@ impl WarpedLaneClip {
             current: u64::MAX,
             generation: 0,
             write: first,
+            scheduled_quantum_output: 0,
             failed: false,
             left: vec![0.0; CHUNK],
             right: vec![0.0; CHUNK],
         };
+        // Fill the initial realtime lead before the graph is published. This
+        // is control-thread work: it avoids advancing Play into a silent ring
+        // while the first async prime runs, without adding callback waits.
+        let seed_until = first.saturating_add(LEAD_FRAMES).min(length);
+        let seed_renders = AtomicU64::new(0);
+        while work.write < seed_until {
+            if !work.step(&shared, &seed_renders) && work.write < seed_until {
+                return Err(io::Error::other(
+                    "could not prepare the initial warped audio buffer",
+                ));
+            }
+        }
+        let map_points = work.geometry.map.as_ref().cloned();
         let job = Arc::new(Job {
             shared,
             work: Mutex::new(work),
@@ -307,6 +547,7 @@ impl WarpedLaneClip {
             source_id,
             params,
             mode,
+            map_points,
             job,
             generation: 1,
             expected_position,
@@ -323,6 +564,19 @@ impl WarpedLaneClip {
         self.job.shared.underruns.load(Ordering::Relaxed)
     }
 
+    pub fn underrun_counter(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.job.shared.underruns)
+    }
+
+    pub(crate) fn worker_failed(&self) -> bool {
+        self.job.shared.failed.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_worker_failed_for_test(&self) {
+        self.job.shared.failed.store(true, Ordering::Release);
+    }
+
     pub(super) fn params(&self) -> WarpParams {
         self.params
     }
@@ -335,6 +589,14 @@ impl WarpedLaneClip {
 
     pub(super) fn mode(&self) -> WarpMode {
         self.mode
+    }
+
+    pub(super) fn map_points(&self) -> Option<&[WarpMapPoint]> {
+        self.map_points.as_ref().map(|m| m.points())
+    }
+
+    pub(super) fn authored_anchors(&self) -> &[WarpMapPoint] {
+        self.map_points.as_ref().map_or(&[], |m| &m.anchors[..])
     }
 
     /// Realtime safe: atomic loads and stores only.
@@ -405,6 +667,14 @@ impl WarpedLaneClip {
             pack(self.seam_generation, target.min(self.length())),
             Ordering::Release,
         );
+    }
+
+    /// The target of the seam request most recently stored by
+    /// [`WarpedLaneClip::prepare_jump_to`], or `None` if none is pending (test hook).
+    #[cfg(test)]
+    pub(super) fn requested_seam_target(&self) -> Option<u64> {
+        let request = self.job.shared.seam_request.load(Ordering::Acquire);
+        (request >> GENERATION_SHIFT != 0).then_some(request & POSITION_MASK)
     }
 
     /// Loop-seam partners are not rendered for warped clips (see module docs).
@@ -521,10 +791,23 @@ impl Work {
             return false;
         }
         let n = CHUNK.min((end - self.write) as usize);
-        let _ = self.adapter.render(
-            &mut [&mut self.left[..n], &mut self.right[..n]],
-            |start, out| read_source(&self.source, start, out),
-        );
+        if let Some(map) = self.geometry.map.as_ref() {
+            let output = &mut self.scheduled_quantum_output;
+            let _ = self.adapter.render_scheduled(
+                &mut [&mut self.left[..n], &mut self.right[..n]],
+                |_| {
+                    let speed = map.speed_for_quantum(*output);
+                    *output += daw_stretch::QUANTUM as i128;
+                    speed
+                },
+                |start, out| self.source.read(start, out),
+            );
+        } else {
+            let _ = self.adapter.render(
+                &mut [&mut self.left[..n], &mut self.right[..n]],
+                |start, out| self.source.read(start, out),
+            );
+        }
         if self.adapter.resets() != self.resets {
             // The chunk is damaged: restart at the position the algorithm
             // reports, and publish nothing from it.
@@ -542,6 +825,8 @@ impl Work {
             renders.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        self.source
+            .mix_attacks(self.write, &mut self.left[..n], &mut self.right[..n]);
         for i in 0..n {
             let bits =
                 (u64::from(self.left[i].to_bits()) << 32) | u64::from(self.right[i].to_bits());
@@ -558,6 +843,12 @@ impl Work {
 
     /// Source frame that clip-relative output frame `output` plays from.
     fn timeline_source(&self, output: u64) -> u64 {
+        if let Some(map) = self.geometry.map.as_ref() {
+            return map
+                .source_at(i128::from(output))
+                .round()
+                .clamp(0.0, u64::MAX as f64) as u64;
+        }
         let speed = self
             .geometry
             .params
@@ -568,10 +859,20 @@ impl Work {
 
     /// Starts the algorithm at `source_frame` and discards the start-up part.
     fn prime(&mut self, source_frame: u64) -> bool {
+        let speed = self
+            .geometry
+            .map
+            .as_ref()
+            .map_or(self.geometry.params.speed, |map| {
+                map.speed_for_quantum(i128::from(self.write))
+            });
+        self.skip = compensation_frames(&self.adapter, speed);
+        let mut params = self.geometry.params;
+        params.speed = speed;
         let started = prime_adapter(
             &mut self.adapter,
             &self.source,
-            self.geometry.params,
+            params,
             self.skip,
             source_frame,
             &mut self.left,
@@ -579,6 +880,8 @@ impl Work {
         );
         if started {
             self.resets = self.adapter.resets();
+            self.scheduled_quantum_output =
+                i128::from(self.write) - self.adapter.pending_output_frames() as i128;
         }
         started
     }
@@ -594,11 +897,21 @@ impl Work {
             return;
         }
         let first = self.timeline_source(target);
+        let speed = self
+            .geometry
+            .map
+            .as_ref()
+            .map_or(self.geometry.params.speed, |map| {
+                map.speed_for_quantum(i128::from(target))
+            });
+        let skip = compensation_frames(&self.seam_adapter, speed);
+        let mut params = self.geometry.params;
+        params.speed = speed;
         if !prime_adapter(
             &mut self.seam_adapter,
             &self.source,
-            self.geometry.params,
-            self.skip,
+            params,
+            skip,
             first,
             &mut self.left,
             &mut self.right,
@@ -608,9 +921,30 @@ impl Work {
         let mut done = 0;
         while done < count {
             let n = CHUNK.min(count - done);
-            let _ = self.seam_adapter.render(
-                &mut [&mut self.left[..n], &mut self.right[..n]],
-                |start, out| read_source(&self.source, start, out),
+            if let Some(map) = self.geometry.map.as_ref() {
+                let quantum_output = i128::from(target)
+                    - self.seam_adapter.pending_output_frames() as i128
+                    + done as i128;
+                let mut quantum_output = quantum_output;
+                let _ = self.seam_adapter.render_scheduled(
+                    &mut [&mut self.left[..n], &mut self.right[..n]],
+                    |_| {
+                        let speed = map.speed_for_quantum(quantum_output);
+                        quantum_output += daw_stretch::QUANTUM as i128;
+                        speed
+                    },
+                    |start, out| self.source.read(start, out),
+                );
+            } else {
+                let _ = self.seam_adapter.render(
+                    &mut [&mut self.left[..n], &mut self.right[..n]],
+                    |start, out| self.source.read(start, out),
+                );
+            }
+            self.source.mix_attacks(
+                target + done as u64,
+                &mut self.left[..n],
+                &mut self.right[..n],
             );
             for i in 0..n {
                 let bits =
@@ -634,14 +968,14 @@ impl Work {
 /// Starts `adapter` at `source_frame` and discards `skip` output frames.
 fn prime_adapter(
     adapter: &mut GridStretcher,
-    source: &[StereoFrame],
+    source: &WarpSource,
     params: WarpParams,
     skip: usize,
     source_frame: u64,
     left: &mut [f32],
     right: &mut [f32],
 ) -> bool {
-    let read = |start: u64, out: &mut [&mut [f32]]| read_source(source, start, out);
+    let read = |start: u64, out: &mut [&mut [f32]]| source.read(start, out);
     if adapter
         .start(source_frame, params.speed, params.semitones, read)
         .is_err()
@@ -706,6 +1040,45 @@ mod tests {
     use super::*;
     use crate::graph::ClipPlayback;
     use daw_core::CrossfadeCurve;
+
+    #[test]
+    fn isolated_attacks_use_authored_anchors_and_finite_pcm() {
+        let map = WarpPlaybackMap::new(
+            (0..=16)
+                .map(|i| WarpMapPoint {
+                    source_frame: i * 64,
+                    output_frame: i * 64,
+                })
+                .collect(),
+        )
+        .unwrap()
+        .with_authored_anchors(&[0, 256, 1024])
+        .unwrap();
+        let mut pcm = vec![
+            StereoFrame {
+                left: 0.0,
+                right: 0.0
+            };
+            1024
+        ];
+        pcm[256..400].fill(StereoFrame {
+            left: 0.8,
+            right: -0.5,
+        });
+        pcm[640..650].fill(StereoFrame {
+            left: 0.6,
+            right: 0.4,
+        });
+        let prepared = WarpSource::new(pcm.clone().into(), Some(&map), 48_000);
+        assert_eq!(prepared.attacks.len(), 1);
+        assert_eq!(prepared.attacks[0].length, 144);
+        pcm[270].left = f32::NAN;
+        assert!(
+            WarpSource::new(pcm.into(), Some(&map), 48_000)
+                .attacks
+                .is_empty()
+        );
+    }
 
     const RATE: u32 = 48_000;
 
@@ -787,6 +1160,7 @@ mod tests {
             params,
             mode,
             playhead,
+            None,
         )
         .unwrap()
     }
@@ -906,6 +1280,54 @@ mod tests {
                 assert_eq!(bits(&got), bits(&want), "speed {speed} target {target}");
             }
         }
+    }
+
+    #[test]
+    fn mapped_schedule_seek_reproduces_a_voice_created_at_the_off_quantum_target() {
+        let _serial = serial();
+        let source = burst_source(100_000, 20_000);
+        let map = Arc::new(
+            WarpPlaybackMap::new(vec![
+                WarpMapPoint {
+                    output_frame: 0,
+                    source_frame: 0,
+                },
+                WarpMapPoint {
+                    output_frame: 15_001,
+                    source_frame: 16_001,
+                },
+                WarpMapPoint {
+                    output_frame: 60_000,
+                    source_frame: 76_000,
+                },
+            ])
+            .unwrap(),
+        );
+        let build = |playhead| {
+            WarpedLaneClip::new_mapped(
+                placement(1_000, 60_000, 0),
+                Arc::clone(&source),
+                RATE,
+                WarpParams {
+                    speed: 1.0,
+                    semitones: 0.0,
+                    seed: 3,
+                    tonality_hz: 0.0,
+                },
+                WarpMode::Offline,
+                playhead,
+                Arc::clone(&map),
+            )
+            .unwrap()
+        };
+        let mut jumped = build(1_000);
+        let _ = render(&mut jumped, 1_000, 3_000);
+        let target = 1_000 + 30_077;
+        let got = render(&mut jumped, target, 4_000);
+        let mut fresh = build(target);
+        let want = render(&mut fresh, target, 4_000);
+        assert_eq!(bits(&got), bits(&want));
+        assert_eq!(jumped.underruns(), 0);
     }
 
     /// In realtime mode a jump may play silence while the worker primes, but

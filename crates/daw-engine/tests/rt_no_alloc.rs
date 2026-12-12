@@ -4230,7 +4230,7 @@ fn parallel_rack_macro_callback_matches_export_without_heap_calls() {
 /// when its fade ends, and that retirement must not deallocate there: this
 /// test would fail if the retired graph were dropped in the callback.
 #[test]
-fn live_swaps_with_warped_voices_retire_without_allocating_in_the_callback() {
+fn live_swaps_with_looped_warped_voices_retire_without_allocating_in_the_callback() {
     use daw_engine::{
         AudioGraph, ClipPlayback, EngineCommand, LaneClipPlacement, LaneClipSource, WarpMode,
         WarpParams, WarpedLaneClip,
@@ -4243,7 +4243,9 @@ fn live_swaps_with_warped_voices_retire_without_allocating_in_the_callback() {
         .collect();
     let build = |speed: f64| -> AudioGraph {
         let placement = LaneClipPlacement {
-            start_frame: 0,
+            // Inside the active loop, so graph replacement must carry the
+            // loop-entry preparation hint to every newly built voice.
+            start_frame: 16_000,
             end_frame: 50_000,
             source_offset_frames: 0,
             gain: 1.0,
@@ -4276,6 +4278,13 @@ fn live_swaps_with_warped_voices_retire_without_allocating_in_the_callback() {
         builder.build().unwrap()
     };
     let (mut controller, mut engine) = create_engine(build(1.0));
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 12_000,
+            end: 20_000,
+            enabled: true,
+        })
+        .unwrap();
     controller.immediate(EngineCommand::Play).unwrap();
     let mut pcm = [0.0; 256];
     let mut run = |engine: &mut daw_engine::RenderEngine, blocks: usize| {
@@ -4300,6 +4309,7 @@ fn live_swaps_with_warped_voices_retire_without_allocating_in_the_callback() {
         run(&mut engine, 30);
         controller.collect_retired();
     }
+    run(&mut engine, 200);
     assert_eq!(current, 1.25);
     assert!(
         controller
@@ -4308,6 +4318,14 @@ fn live_swaps_with_warped_voices_retire_without_allocating_in_the_callback() {
             .load(std::sync::atomic::Ordering::Relaxed)
             >= plan.len() as u64,
         "the swaps did not take effect"
+    );
+    assert!(
+        controller
+            .telemetry()
+            .loop_wraps
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0,
+        "the active loop did not wrap while warped graphs were swapped"
     );
 }
 
