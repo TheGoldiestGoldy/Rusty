@@ -788,6 +788,56 @@ const AUDIO_ZOOM: (f32, f32) = (1.0, 64.0);
 /// One Ctrl+= / Ctrl+- step.
 const ZOOM_STEP: f32 = 1.25;
 
+/// Inclusive tick range of the visible timeline: `scroll_x` is the left edge
+/// of the viewport in content coordinates, `time_origin_x` where tick 0 is
+/// (after track headers or keys). Clamped to `0..=end_tick`. Computed in f64.
+fn viewport_tick_range(
+    scroll_x: f32,
+    viewport_width: f32,
+    time_origin_x: f32,
+    px_per_quarter: f32,
+    end_tick: i64,
+) -> (i64, i64) {
+    let px = f64::from(px_per_quarter.max(f32::EPSILON));
+    let to_tick = |x: f32| (f64::from(x) - f64::from(time_origin_x)) / px * PPQ as f64;
+    let end = end_tick.max(0);
+    let first = to_tick(scroll_x).floor().clamp(0.0, end as f64) as i64;
+    let last = to_tick(scroll_x + viewport_width.max(0.0)).ceil().clamp(first as f64, end as f64) as i64;
+    (first, last)
+}
+
+/// Screen x of `tick`, measured from a visible anchor (`visible_left_tick`
+/// drawn at `visible_left_x`). The tick difference is taken in i128 so far
+/// ticks keep full precision; only the viewport-relative offset becomes f32.
+fn tick_x(visible_left_x: f32, visible_left_tick: i64, tick: i64, px_per_quarter: f32) -> f32 {
+    let delta = i128::from(tick) - i128::from(visible_left_tick);
+    visible_left_x + (delta as f64 * f64::from(px_per_quarter) / PPQ as f64) as f32
+}
+
+/// The tick under screen `x`, rounded once and never negative.
+fn x_tick(visible_left_x: f32, visible_left_tick: i64, x: f32, px_per_quarter: f32) -> i64 {
+    let delta = (f64::from(x) - f64::from(visible_left_x)) / f64::from(px_per_quarter.max(f32::EPSILON))
+        * PPQ as f64;
+    (i128::from(visible_left_tick) + delta.round() as i128).clamp(0, i128::from(i64::MAX)) as i64
+}
+
+/// Grid dots for a note grid that has one origin (the Piano roll): every
+/// `stride` cells of `quantum` inside `[first, last]`, starting at the first
+/// multiple at or after `first`. Bounded by the range, not the song length.
+fn grid_ticks_in_range(first: i64, last: i64, quantum: i64, stride: i64) -> Vec<i64> {
+    let step = quantum.max(1).saturating_mul(stride.max(1));
+    let mut tick = (first.max(0).saturating_add(step - 1) / step).saturating_mul(step);
+    let mut out = Vec::new();
+    while tick <= last {
+        out.push(tick);
+        match tick.checked_add(step) {
+            Some(next) => tick = next,
+            None => break,
+        }
+    }
+    out
+}
+
 fn zoom_by(zoom: f32, factor: f32, (min, max): (f32, f32)) -> f32 {
     if !factor.is_finite() || factor <= 0.0 {
         return zoom.clamp(min, max);
@@ -1600,6 +1650,59 @@ mod editing_tests {
         // Domain limit saturates instead of overflowing.
         let (left, right) = arrangement_grid_bounds(initial, &[], ArrangeGrid::Sixteenth, i64::MAX / 2);
         assert!(left <= i64::MAX / 2 && right >= left);
+    }
+
+    #[test]
+    fn precision_viewport_and_drag_stay_local() {
+        let px = 512.0;
+        for left_tick in [0_i64, 4_800_000] {
+            // Anchor the visible left edge at x = 100 for this tick.
+            let left_x = 100.0_f32;
+            let width = 960.0_f32;
+            let last_tick = left_tick + (f64::from(width) / f64::from(px) * PPQ as f64) as i64;
+            assert_eq!(last_tick - left_tick, 1800);
+            let marks = grid_ticks_in_range(left_tick, last_tick, 15, 1);
+            assert_eq!(marks.len(), 121, "left tick {left_tick}");
+            assert!(marks.iter().all(|t| t % 15 == 0 && (left_tick..=last_tick).contains(t)));
+            // Geometry is independent of the song length.
+            assert_eq!(grid_ticks_in_range(left_tick, last_tick, 15, 1), marks);
+            // One-tick round trip at the start and near the right edge.
+            for tick in [left_tick, left_tick + 1, last_tick - 1] {
+                let x = tick_x(left_x, left_tick, tick, px);
+                assert!((x - left_x - (tick - left_tick) as f32 * px / PPQ as f32).abs() < 0.01);
+                assert_eq!(x_tick(left_x, left_tick, x, px), tick);
+            }
+            assert_eq!(x_tick(left_x, left_tick, left_x - 5000.0, px), (left_tick - 9375).max(0));
+        }
+        // Viewport range at a far scroll offset, both editors' zoom limits.
+        let origin = 140.0_f32;
+        assert_eq!(viewport_tick_range(origin, 960.0, origin, 512.0, i64::MAX), (0, 1800));
+        let (a, b) = viewport_tick_range(origin + 2_560_000.0, 960.0, origin, 512.0, 10_000_000);
+        assert_eq!(a, 4_800_000);
+        assert!((b - a - 1800).abs() <= 1, "{a} {b}");
+        // The arrangement dots over a far window equal those at the start
+        // by count and spacing, however long the song is.
+        let initial = TimeSignature::default();
+        let far = |first: i64| {
+            let bars: Vec<_> = daw_core::meter::bars_in_tick_range(&[], initial, first, first + 1800).collect();
+            grid_dot_ticks(&bars, ArrangeGrid::TwoFiftySixth, 512.0, first, first + 1800).len()
+        };
+        assert_eq!(far(0), far(4_800_000));
+        assert!(far(4_800_000) <= 125);
+        // Zoom clamps to the new finite bounds.
+        assert_eq!(zoom_by(300.0, 4.0, ARRANGE_ZOOM), 512.0);
+        assert_eq!(zoom_by(30.0, 100.0, PIANO_ZOOM), 512.0);
+        assert_eq!(zoom_by(30.0, 0.01, PIANO_ZOOM), 20.0);
+        // Anchor stays within one tick through a zoom in each editor.
+        for (old, new, origin_px) in [(56.0_f32, 512.0_f32, 140.0_f32), (92.0, 512.0, 58.0)] {
+            // A long project: the view starts at tick 4,800,000.
+            let scroll = 4_800_000.0_f32 / PPQ as f32 * old;
+            let anchor = 300.0_f32;
+            let before = x_tick(0.0, 0, scroll + anchor - origin_px, old);
+            let next = zoom_anchor_offset(old, new, origin_px, scroll, anchor);
+            let after = x_tick(0.0, 0, next + anchor - origin_px, new);
+            assert!((after - before).abs() <= 1, "{before} {after}");
+        }
     }
 
     #[test]

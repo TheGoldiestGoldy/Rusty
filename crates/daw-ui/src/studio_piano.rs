@@ -716,14 +716,14 @@ impl Studio {
         let bar_beats = bar_ticks as f32 / PPQ as f32;
         let bars = (1 + roll.span.saturating_sub(1) / bar_ticks).max(8);
         let canvas_ticks = bars.saturating_mul(bar_ticks);
-        let steps = canvas_ticks / PPQ + 1;
         // Pixels per beat: Ctrl+scroll or Ctrl+= / Ctrl+- over the editor.
         let px_beat = self.piano_zoom;
         let key_zoom = self.take_key_zoom(ZoomTarget::Detail);
         let mut zoom_result: Option<(f32, f32)> = None;
         let width = PIANO_KEY_W + canvas_ticks as f32 / PPQ as f32 * px_beat;
         let height = PIANO_RULER_H + rows.len() as f32 * PIANO_ROW_H + 4.0;
-        let quantum = self.piano_grid.ticks();
+        let division = self.effective_piano_division();
+        let quantum = division.ticks();
         let ghost_notes = self.piano_ghost_notes(&roll, canvas_ticks);
 
         // Leave room for the lane area (grip, selector row, lane) below.
@@ -788,19 +788,21 @@ impl Studio {
                     zoom_result = Some((new_zoom, zoom_anchor_offset(px_beat, new_zoom,
                         PIANO_KEY_W, scroll_x, anchor_view_x)));
                 }
-                 let cells_per_beat = (PPQ / quantum).max(1);
                  let origin = rect.left() + PIANO_KEY_W;
-                 let x_of = |tick: i64| origin + tick as f32 * px_beat / PPQ as f32;
+                 // Anchor x(tick) on the visible left edge so far ticks keep
+                 // viewport-relative precision.
+                 let view_left = visible.left().max(origin);
+                 let (view_first, view_last) = viewport_tick_range(
+                     visible.left(), visible.width(), origin, px_beat, canvas_ticks);
+                 let anchor_tick = x_tick(origin, 0, view_left, px_beat);
+                 let x_of = |tick: i64| tick_x(view_left, anchor_tick, tick, px_beat);
                  let bar_px = bar_beats * px_beat;
                  let first_bar = ((visible.left() - origin) / bar_px).floor().max(0.0) as i64;
                  let last_bar = ((visible.right() - origin) / bar_px).ceil().max(0.0) as i64;
                  let visible_bars = first_bar..=last_bar.min(bars);
-                let beat_xs = |from: f32, to: f32| {
-                     let first = ((from - origin) / px_beat).floor().max(0.0) as i64;
-                     let last = ((to - origin) / px_beat).ceil().max(0.0) as i64;
-                     (first..=last.min(steps)).map(move |beat| (beat,
-                         origin + beat as f32 * px_beat))
-                };
+                 let paint_stride = grid_paint_stride(quantum, px_beat);
+                 let grid_dots = grid_ticks_in_range(
+                     view_first.saturating_sub(quantum), view_last.saturating_add(quantum), quantum, paint_stride);
                 for (i, &pitch) in rows.iter().enumerate() {
                     let y = rect.top() + PIANO_RULER_H + i as f32 * PIANO_ROW_H;
                     if y + PIANO_ROW_H < visible.top() || y > visible.bottom() {
@@ -868,24 +870,21 @@ impl Studio {
                         Pos2::new(rect.left() + PIANO_KEY_W - 1.0, y + PIANO_ROW_H - 0.5)
                     ], Stroke::new(1.0_f32, Color32::from_rgb(189, 186, 178)));
                     // FX-06 dot grid: grid cells are dots on each row line.
-                    let cell_px = px_beat / cells_per_beat as f32;
-                    for (beat, x) in beat_xs(visible.left(), visible.right()) {
-                        for cell in 0..cells_per_beat {
-                            let cx = x + cell as f32 * cell_px;
-                             if cell == 0 && beat.saturating_mul(PPQ) % bar_ticks == 0 {
-                                continue;
-                            }
-                            painter.circle_filled(Pos2::new(cx, y + PIANO_ROW_H - 0.5),
-                                if cell == 0 { 1.0 } else { 0.6 },
-                                if cell == 0 { EG_SMOKE } else { EG_LINE2 });
+                    for &tick in &grid_dots {
+                        if tick % bar_ticks == 0 {
+                            continue;
                         }
+                        let beat_line = tick % PPQ == 0;
+                        painter.circle_filled(Pos2::new(x_of(tick), y + PIANO_ROW_H - 0.5),
+                            if beat_line { 1.0 } else { 0.6 },
+                            if beat_line { EG_SMOKE } else { EG_LINE2 });
                     }
                 }
                 painter.line_segment([Pos2::new(rect.left() + PIANO_KEY_W - 0.5, rect.top()),
                     Pos2::new(rect.left() + PIANO_KEY_W - 0.5, rect.bottom())],
                     Stroke::new(1.0_f32, EG_LINE2));
                  for bar in visible_bars.clone() {
-                     let x = origin + bar as f32 * bar_px;
+                     let x = x_of(bar * bar_ticks);
                     painter.line_segment([Pos2::new(x, rect.top() + PIANO_RULER_H),
                         Pos2::new(x, rect.bottom())],
                         Stroke::new(1.0_f32, if bar % 4 == 0 { EG_LINE2 } else { EG_LINE }));
@@ -1077,7 +1076,7 @@ impl Studio {
                     Pos2::new(pinned.right(), pinned.bottom() - 0.5),
                 ], Stroke::new(1.0_f32, EG_LINE2));
                  for bar in visible_bars {
-                     let x = origin + bar as f32 * bar_px;
+                     let x = x_of(bar * bar_ticks);
                     if x + 28.0 < ui.clip_rect().left() || x > ui.clip_rect().right() {
                         continue;
                     }
