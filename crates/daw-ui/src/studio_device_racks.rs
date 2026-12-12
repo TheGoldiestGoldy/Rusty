@@ -829,7 +829,10 @@ mod device_rack_studio_tests {
             None,
         );
         assert!(studio.error.is_none(), "{:?}", studio.error);
-        assert_eq!(project_multisamplers(&studio.project), [reference.clone()]);
+        assert_eq!(
+            project_multisamplers(&studio.project),
+            std::slice::from_ref(&reference)
+        );
         assert!(studio.multi_samples.slots.is_empty());
         let fallback = studio.compiled_graph_with_live(true).unwrap();
         assert!(studio.multi_samples.get(&reference, true).is_some());
