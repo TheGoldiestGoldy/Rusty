@@ -426,6 +426,7 @@ fn precision_subdivisions_are_exact() {
 }
 
 /// Snap an absolute tick to the nearest grid line (or leave it when off).
+#[cfg(test)]
 fn snap_to_grid(tick: i64, snap: bool, grid_ticks: i64) -> i64 {
     if !snap {
         return tick.max(0);
@@ -480,12 +481,14 @@ fn arrangement_grid_bounds(
 /// Delta that moves `anchor` (the earliest selected clip) by `raw` ticks and
 /// lands it on the grid, so off-grid clips snap onto it instead of keeping
 /// their offset.
+#[cfg(test)]
 fn grid_move_delta(anchor: i64, raw: i64, snap: bool, grid_ticks: i64) -> i64 {
     snap_to_grid(anchor.saturating_add(raw), snap, grid_ticks) - anchor
 }
 
 /// Next grid line from `tick` in `direction` (-1 or +1). Off-grid clips land
 /// on the adjacent line instead of keeping their offset. Never below zero.
+#[cfg(test)]
 fn next_grid_tick(tick: i64, direction: i64, grid_ticks: i64) -> i64 {
     let q = grid_ticks.max(1);
     let tick = tick.max(0);
@@ -704,6 +707,7 @@ impl Studio {
         true
     }
 
+    #[cfg(test)]
     fn arrange_grid_ticks(&self) -> i64 {
         self.effective_arrange_grid().ticks(self.bar_ticks())
     }
