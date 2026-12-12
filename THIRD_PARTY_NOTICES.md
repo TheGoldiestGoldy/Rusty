@@ -30,7 +30,7 @@ The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.
 
 ## Time stretch and pitch shift: Signalsmith Stretch (MIT)
 
-`crates/daw-stretch` vendors the header-only **Signalsmith Stretch** by Geraint Luff / Signalsmith Audio Ltd (https://github.com/Signalsmith-Audio/signalsmith-stretch, commit `88061fd`) and its **Signalsmith Linear** FFT headers (https://github.com/Signalsmith-Audio/linear, commit `7bb1c8f`), both MIT. The headers are unmodified; the licence texts travel with them in `crates/daw-stretch/vendor/`, and the commit and SHA-256 record is `crates/daw-stretch/vendor/VENDORED.md`. The crate is not yet linked into a shipped binary (brief 240 slice 1); it will use the system C++ runtime (libstdc++) when it is.
+`crates/daw-stretch` vendors the header-only **Signalsmith Stretch** by Geraint Luff / Signalsmith Audio Ltd (https://github.com/Signalsmith-Audio/signalsmith-stretch, commit `88061fd`) and its **Signalsmith Linear** FFT headers (https://github.com/Signalsmith-Audio/linear, commit `7bb1c8f`), both MIT. The headers are unmodified; the licence texts travel with them in `crates/daw-stretch/vendor/`, and the commit and SHA-256 record is `crates/daw-stretch/vendor/VENDORED.md`. The crate is linked into shipped binaries through `daw-engine`; libstdc++ is linked statically (`cpp_link_stdlib_static(true)`), so release binaries need no system libstdc++ at run time. The GCC Runtime Library Exception applies to the linked runtime.
 
 ## Built-in instruments: mda plug-ins (MIT)
 

@@ -57,7 +57,7 @@ Signalsmith Linear (FFT and STFT headers used by Signalsmith Stretch)
 
 GNU C++ standard library (libstdc++)
   Licence: GPL-3.0-or-later WITH GCC-exception-3.1
-  Linkage: System dynamic runtime needed by the C++ stretch shim once it is linked into a shipped binary
+  Linkage: Statically linked into shipped binaries (daw-stretch build.rs, cpp_link_stdlib_static); the GCC Runtime Library Exception permits this without copyleft spread to Rusty code
   Source: https://gcc.gnu.org/
 
 ALSA libasound
