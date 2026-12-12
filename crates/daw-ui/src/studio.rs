@@ -1623,8 +1623,14 @@ impl Studio {
         export_channel: Option<u64>,
     ) -> Result<daw_engine::AudioGraph, String> {
         self.project.validate_racks().map_err(str::to_owned)?;
-        if let Some(track) = self.project.tracks.iter().find(|track| !native_audio_rack_supported(track)) {
-            return Err(format!("rack routing on '{}' needs the unfinished instrument or plug-in adapter", track.name));
+        if let Some(track) = self.project.tracks.iter().find(|track| {
+            (self.view == View::Session || track.frozen.is_none())
+                && !native_audio_rack_supported(track)
+        }) {
+            return Err(format!(
+                "The rack on '{}' uses an instrument, external plug-in or sidechain. Playback for this rack is unavailable.",
+                track.name,
+            ));
         }
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
         let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
@@ -1771,6 +1777,9 @@ impl Studio {
         let mut send_nodes = HashMap::<u64, Vec<u32>>::new();
         // In project order: route order decides the graph's node order.
         let mut return_nodes = Vec::<(u64, u32)>::new();
+        // Keep the original fader ID for sends, meters and selection. Bus
+        // inputs route through the device chain before reaching that fader.
+        let mut rack_bus_inputs = HashMap::<u32, u32>::new();
         // Group buses and return channels compile alike: a bus node with the
         // channel's effects and plug-ins, routed to a parent bus or master.
         for group in self
@@ -1787,14 +1796,22 @@ impl Studio {
             let mut bus = NodeSpec::returns(node_id);
             bus.gain = self.project.source_gain(group);
             bus.pan = group.pan;
-            bus.effects = effect_rack(
-                &mut self.effect_params,
-                enable_live,
-                group.id,
-                &group.effects,
-                self.sample_rate,
-                rack_tempo,
-            );
+            if group.racks.is_empty() {
+                bus.effects = effect_rack(
+                    &mut self.effect_params,
+                    enable_live,
+                    group.id,
+                    &group.effects,
+                    self.sample_rate,
+                    rack_tempo,
+                );
+            } else {
+                let input = compile_native_rack_bus(
+                    &mut builder, group, &mut self.effect_params, self.sample_rate,
+                    rack_tempo, enable_live, node_id,
+                )?;
+                rack_bus_inputs.insert(node_id, input);
+            }
             if enable_plugins {
                 let mut latency = 0;
                 for (index, insert) in group.live_inserts.iter().enumerate() {
@@ -2525,7 +2542,8 @@ impl Studio {
                 }
                 match stage {
                     TrackTapStage::PreFx => {
-                        builder.route_pre_fx(node, tap_node);
+                        let inlet = rack_bus_inputs.get(&node).copied().unwrap_or(node);
+                        builder.route_pre_fx(inlet, tap_node);
                     }
                     TrackTapStage::PostFx => {
                         builder.route_pre_fader(node, tap_node, 1.0);
@@ -2546,6 +2564,7 @@ impl Studio {
                 continue;
             }
             for &(return_id, destination) in &return_nodes {
+                let destination = rack_bus_inputs.get(&destination).copied().unwrap_or(destination);
                 let pre_fader = track
                     .sends
                     .iter()
@@ -2633,7 +2652,8 @@ impl Studio {
                     session_audible: None,
                 });
             }
-            builder.route(from, to, gain);
+            let inlet = rack_bus_inputs.get(&to).copied().unwrap_or(to);
+            builder.route(from, inlet, gain);
         }
         key_nodes.extend(shared_effect_nodes);
         add_sidechain_routes(&mut builder, &self.project, &key_nodes, &plugin_key_nodes);

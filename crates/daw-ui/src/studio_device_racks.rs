@@ -8,7 +8,13 @@ impl Studio {
     }
 
     fn rack_native_automation_node(track: &Track, uid: u64, param: u16) -> Option<u32> {
-        let owner = Self::live_audio_bus_node(track.id).ok()?;
+        let owner = match track.kind {
+            TrackKind::Audio => Self::live_audio_bus_node(track.id),
+            TrackKind::Group => Self::group_node(track.id),
+            TrackKind::Return => Self::return_node(track.id),
+            _ => return None,
+        }
+        .ok()?;
         let target = MacroTarget::Native { uid, param };
         if track.racks.iter().any(|rack| rack.has_mapping(target)) {
             return None;
@@ -86,7 +92,11 @@ fn native_audio_rack_supported(track: &Track) -> bool {
     if track.racks.is_empty() {
         return true;
     }
-    if track.kind != TrackKind::Audio || !track.live_inserts.is_empty() {
+    if !matches!(
+        track.kind,
+        TrackKind::Audio | TrackKind::Group | TrackKind::Return
+    ) || !track.live_inserts.is_empty()
+    {
         return false;
     }
     fn supported(rack: &daw_core::device_rack::DeviceRack) -> bool {
@@ -142,6 +152,7 @@ mod device_rack_studio_tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(daw_core::time::PPQ),
             scale_override: None,
+            envelopes: Vec::new(),
             groove: None,
             take_id: None,
             color: None,
@@ -210,19 +221,55 @@ mod device_rack_studio_tests {
         .unwrap();
         studio.project = reopened.project;
 
-        let mut graph = studio.compiled_graph_with_live(false).unwrap();
-        let schedule = studio.compiled_arrangement_schedule();
-        graph.set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
-        let (mut controller, mut engine) = daw_engine::create_engine(graph);
-        controller.seek_arrangement(0, 1).unwrap();
-        controller.immediate(EngineCommand::Play).unwrap();
-        let mut samples = [0.0; 128];
-        engine.process_interleaved(&mut samples, 2);
+        let render = |studio: &mut Studio| {
+            let mut graph = studio.compiled_graph_with_live(false).unwrap();
+            let schedule = studio.compiled_arrangement_schedule();
+            graph.set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut samples = [0.0; 128];
+            engine.process_interleaved(&mut samples, 2);
+            samples
+        };
         let expected = 0.125 * (0.5 + 0.5 * 10_f32.powf(-12.0 / 20.0));
         assert!(
-            samples
+            render(&mut studio)
                 .iter()
                 .all(|sample| (*sample - expected).abs() < 1e-6)
+        );
+
+        studio.project.tracks[0].group_id = Some(7);
+        studio.project.tracks[0].sends.push(daw_core::TrackSend {
+            return_id: 8,
+            level: 0.4,
+            pre_fader: true,
+        });
+        for (track_id, kind, gain) in [(7, TrackKind::Group, 0.5), (8, TrackKind::Return, 0.25)] {
+            let mut track = Track::new(track_id, "Route rack", kind);
+            let mut branch = chain(track_id * 100 + 1, "Dry", Vec::new());
+            branch.volume = gain;
+            let uid = track_id * 100;
+            track.racks.push(DeviceRack {
+                uid,
+                kind: RackKind::Audio,
+                selector: 0,
+                chains: vec![branch],
+                macros: Default::default(),
+            });
+            track.device_chain = Some(daw_core::TrackDeviceChain {
+                effects: vec![TrackEffectRef::Rack(uid)],
+                ..Default::default()
+            });
+            studio.project.tracks.push(track);
+        }
+        let routed = render(&mut studio);
+        let expected = expected * (0.5 + 0.4 * 0.25);
+        assert!(
+            routed
+                .iter()
+                .all(|sample| (*sample - expected).abs() < 1e-6),
+            "{routed:?}"
         );
         std::fs::remove_file(path).unwrap();
     }
