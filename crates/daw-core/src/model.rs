@@ -407,7 +407,17 @@ impl Project {
             .chain(
                 self.tracks
                     .iter()
-                    .flat_map(|track| &track.automation)
+                    .flat_map(|track| {
+                        track.automation.iter().chain(
+                            track
+                                .clips
+                                .iter()
+                                .chain(track.session_slots.values())
+                                .flat_map(|clip| {
+                                    clip.envelopes.iter().map(|envelope| &envelope.lane)
+                                }),
+                        )
+                    })
                     .chain(&self.master.automation)
                     .filter_map(|lane| lane.target.device_uid()),
             )
@@ -479,7 +489,12 @@ impl Project {
                 TrackEffectRef::Plugin(_) => true,
             });
         }
-        for lane in &mut copy.automation {
+        let clip_lanes = copy
+            .clips
+            .iter_mut()
+            .chain(copy.session_slots.values_mut())
+            .flat_map(|clip| clip.envelopes.iter_mut().map(|envelope| &mut envelope.lane));
+        for lane in copy.automation.iter_mut().chain(clip_lanes) {
             if let AutomationTarget::DeviceParam { device_uid, .. } = &mut lane.target
                 && *device_uid != 0
                 && let Some(Some(fresh)) = remap.get(device_uid)
@@ -2068,6 +2083,22 @@ impl BuiltinEffect {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipEnvelope {
+    pub lane: AutomationLane,
+    /// Omitted for a curve linked to the length of its clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_ticks: Option<std::num::NonZeroU64>,
+}
+
+impl ClipEnvelope {
+    pub fn length(&self, clip_ticks: i64) -> i64 {
+        self.loop_ticks.map_or(clip_ticks.max(1), |ticks| {
+            i64::try_from(ticks.get()).unwrap_or(i64::MAX)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: u64,
     pub start: MusicalTime,
@@ -2080,6 +2111,9 @@ pub struct Clip {
     /// Per-clip colour override. `None` follows the track colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<TimelineColor>,
+    /// Clip-local automation, copied along with this clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub envelopes: Vec<ClipEnvelope>,
     /// The take lane this comp segment was cut from (schema 10). `None` for
     /// every other clip, including a flattened comp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2905,6 +2939,7 @@ mod controller_persistence_tests {
             duration: MusicalTime::from_ticks(3840),
             kind: ClipKind::Midi(midi),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

@@ -409,6 +409,7 @@ mod export_tests {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -541,6 +542,7 @@ mod export_tests {
                 ..Default::default()
             }),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1836,6 +1838,7 @@ mod export_tests {
                 ..Default::default()
             }),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

@@ -25,6 +25,7 @@ typedef struct {
     LV2_URID atom_path;
     float restored;
     int has_restored;
+    uint32_t inverted;
 } FileState;
 
 static LV2_Handle instantiate(const LV2_Descriptor* descriptor,
@@ -65,10 +66,14 @@ static void connect_port(LV2_Handle handle, uint32_t port, void* data)
 
 static void run(LV2_Handle handle, uint32_t frames)
 {
-    const FileState* self = handle;
+    FileState* self = handle;
+    if (self->has_restored && *self->gain != self->restored) {
+        self->has_restored = 0;
+    }
     const float gain = self->has_restored ? self->restored : *self->gain;
     for (uint32_t i = 0; i < frames; ++i) {
-        self->out[i] = self->in[i] * gain;
+        if (self->in[i] > 0.9f) self->inverted = 1;
+        self->out[i] = self->in[i] * (self->inverted ? -gain : gain);
     }
 }
 
@@ -94,8 +99,10 @@ static LV2_State_Status save(LV2_Handle handle,
     if (!absolute) return LV2_STATE_ERR_UNKNOWN;
     FILE* file = fopen(absolute, "wb");
     if (!file) { free(absolute); return LV2_STATE_ERR_UNKNOWN; }
-    fwrite(&gain, sizeof gain, 1, file);
+    const int written = fwrite(&gain, sizeof gain, 1, file) == 1
+        && fwrite(&self->inverted, sizeof self->inverted, 1, file) == 1;
     fclose(file);
+    if (!written) { free(absolute); return LV2_STATE_ERR_UNKNOWN; }
     char* abstract = map->abstract_path(map->handle, absolute);
     free(absolute);
     if (!abstract) return LV2_STATE_ERR_UNKNOWN;
@@ -131,10 +138,15 @@ static LV2_State_Status restore(LV2_Handle handle,
     if (!file) return LV2_STATE_ERR_UNKNOWN;
     float gain = 0.0f;
     const size_t read = fread(&gain, sizeof gain, 1, file);
+    uint32_t inverted = 0;
+    // Older fixture state stores only the gain.
+    if (fread(&inverted, sizeof inverted, 1, file) != 1) inverted = 0;
+    const int io_error = ferror(file);
     fclose(file);
-    if (read != 1) return LV2_STATE_ERR_UNKNOWN;
+    if (read != 1 || io_error) return LV2_STATE_ERR_UNKNOWN;
     self->restored = gain;
     self->has_restored = 1;
+    self->inverted = inverted;
     return LV2_STATE_SUCCESS;
 }
 

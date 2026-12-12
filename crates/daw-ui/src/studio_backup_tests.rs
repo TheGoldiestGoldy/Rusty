@@ -39,6 +39,7 @@ mod backup_tests {
             take_id: None,
             groove: None,
             color: None,
+            envelopes: Vec::new(),
         }
     }
 

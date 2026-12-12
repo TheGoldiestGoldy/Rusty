@@ -291,6 +291,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(duration.max(1)),
             kind,
             scale_override: self.project.global_scale,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

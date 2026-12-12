@@ -10,12 +10,12 @@ use daw_core::plugin_state::PluginStateBlob;
 use daw_core::sampler::SamplerState;
 use daw_core::{
     ArrangementLoop, AudioClip, AutomationLane, AutomationSegment, AutomationTarget, BuiltinEffect,
-    BuiltinEffectKind, BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip, ClipKind,
-    ControllerLane, ControllerPoint, ControllerTarget, CrossfadeCurve, MidiClip, MidiEffect,
-    MidiEffectKind, MidiNote, MusicalTime, PitchClass, Project, ProjectSnapshot,
-    RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo, TimeSignature,
-    TimelineColor, Track, TrackKind, TrackSend, UtilityParams, UtilityPhase, load_project_bytes,
-    project_to_json,
+    BuiltinEffectKind, BuiltinInstrument, CURRENT_SCHEMA_VERSION, ClapLiveInsert, Clip,
+    ClipEnvelope, ClipKind, ControllerLane, ControllerPoint, ControllerTarget, CrossfadeCurve,
+    MidiClip, MidiEffect, MidiEffectKind, MidiNote, MusicalTime, PitchClass, Project,
+    ProjectSnapshot, RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo,
+    TimeSignature, TimelineColor, Track, TrackKind, TrackSend, UtilityParams, UtilityPhase,
+    load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -127,8 +127,14 @@ fn full_project() -> Project {
         )),
         groove: Some(ClipGroove::new(GrooveTemplate::Swing16, 70.0, 7)),
         color: None,
+        envelopes: Vec::new(),
         take_id: None,
     });
+    let mut local_pan = AutomationLane::new(AutomationTarget::Pan);
+    local_pan.set_point(ticks(0), -0.5);
+    local_pan.set_point(ticks(960), 0.5);
+    let mut local_volume = AutomationLane::new(AutomationTarget::Volume);
+    local_volume.set_point(ticks(0), 0.7);
     drums.session_slots.insert(
         1,
         Clip {
@@ -137,6 +143,16 @@ fn full_project() -> Project {
             duration: ticks(960 * 4),
             kind: ClipKind::Midi(notes),
             scale_override: None,
+            envelopes: vec![
+                ClipEnvelope {
+                    lane: local_pan,
+                    loop_ticks: std::num::NonZeroU64::new(1920),
+                },
+                ClipEnvelope {
+                    lane: local_volume,
+                    loop_ticks: None,
+                },
+            ],
             take_id: None,
             groove: None,
             color: None,
@@ -255,6 +271,7 @@ fn full_project() -> Project {
             crossfade_curve: CrossfadeCurve::EqualPower,
         }),
         scale_override: None,
+        envelopes: Vec::new(),
         take_id: None,
         groove: None,
         color: None,
@@ -300,6 +317,7 @@ fn full_project() -> Project {
         scale_override: None,
         groove: None,
         color: None,
+        envelopes: Vec::new(),
         take_id: None,
     };
     for pass in 1..=3_u64 {
@@ -601,6 +619,51 @@ fn schema_9_projects_load_with_every_side_on_a() {
         !String::from_utf8_lossy(&saved).contains("ab_sides"),
         "an untouched project writes no ab_sides key"
     );
+}
+
+#[test]
+fn schema_11_projects_load_without_materializing_empty_clip_envelopes() {
+    let old = std::fs::read(fixtures().join("v11-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&old).unwrap();
+    assert_eq!(loaded.file_version, 11);
+    assert_eq!(loaded.project.schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(
+        loaded
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| track.session_slots.values())
+            .all(|clip| clip.envelopes.is_empty())
+    );
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("\"envelopes\""));
+    let reopened = load_project_bytes(&saved).unwrap();
+    assert_eq!(reopened.project, loaded.project);
+}
+
+#[test]
+fn schema_12_envelopes_survive_spatial_migration() {
+    let old = std::fs::read(fixtures().join("v12-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&old).unwrap();
+    assert_eq!(loaded.file_version, 12);
+    assert_eq!(loaded.project.schema_version, 13);
+    let drums = loaded
+        .project
+        .tracks
+        .iter()
+        .find(|track| track.id == 2)
+        .unwrap();
+    let envelopes = &drums.session_slots[&1].envelopes;
+    assert_eq!(envelopes.len(), 2);
+    assert_eq!(envelopes[0].lane.target, AutomationTarget::Pan);
+    assert_eq!(
+        envelopes[0].loop_ticks.map(std::num::NonZeroU64::get),
+        Some(1920)
+    );
+    assert_eq!(envelopes[1].lane.target, AutomationTarget::Volume);
+    assert_eq!(envelopes[1].loop_ticks, None);
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("\"spatial\""));
 }
 
 #[test]

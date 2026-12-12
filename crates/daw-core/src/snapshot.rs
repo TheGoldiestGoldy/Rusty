@@ -590,6 +590,14 @@ pub fn track_bytes(track: &Track) -> usize {
     use std::mem::size_of;
     let clip_bytes = |clip: &crate::Clip| {
         size_of::<crate::Clip>()
+            + clip
+                .envelopes
+                .iter()
+                .map(|envelope| {
+                    size_of::<crate::ClipEnvelope>()
+                        + envelope.lane.points.len() * size_of::<crate::AutomationPoint>()
+                })
+                .sum::<usize>()
             + match &clip.kind {
                 ClipKind::Midi(midi) => {
                     midi.notes.len() * size_of::<crate::MidiNote>()

@@ -482,8 +482,10 @@ pub struct Studio {
     /// Focused Session cell `(track id, scene id)` for keyboard launching.
     session_slot: Option<(u64, u64)>,
     session_record_bars: Option<u8>,
+    show_clip_envelopes: bool,
     session_record_target: Option<SessionRecordTarget>,
     session_record_ticket: u32,
+    session_mixer_pending: bool,
     session_uncompiled_clips: HashSet<u64>,
     /// Track whose Gate-mode clip is playing while its launch key is held.
     session_gate: Option<u64>,
@@ -777,6 +779,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -804,6 +807,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(bass_notes)),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -835,6 +839,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(chord_notes)),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1061,8 +1066,10 @@ impl Studio {
             session_active: HashMap::new(),
             session_slot: None,
             session_record_bars: None,
+            show_clip_envelopes: false,
             session_record_target: None,
             session_record_ticket: 0,
+            session_mixer_pending: false,
             session_uncompiled_clips: HashSet::new(),
             session_gate: None,
             session_scene: None,
@@ -1327,6 +1334,7 @@ impl Studio {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1413,6 +1421,7 @@ impl Studio {
             duration: MusicalTime::from_ticks(16 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1964,6 +1973,7 @@ impl Studio {
                                     &self.project.tempo_map,
                                 )
                                 .with_launch(launch, row, scene)
+                                .with_envelopes(self.session_clip_envelopes(track, clip))
                             })
                             .collect();
                         let session_lane = Self::session_lane(
@@ -1998,6 +2008,7 @@ impl Studio {
                         spec.gain = self.project.source_gain(track);
                         spec.session = session_lane;
                         spec.pan = track.pan;
+                        spec.session_fader_audible = self.project.track_audible(track);
                         spec.effects = effect_rack(
                             &mut self.effect_params,
                             enable_live,
@@ -2220,6 +2231,7 @@ impl Studio {
                         let mut bus = NodeSpec::returns(node_id);
                         bus.gain = self.project.source_gain(track);
                         bus.pan = track.pan;
+                        bus.session_fader_audible = self.project.track_audible(track);
                         if mixed_rack {
                             bus.effects = effect_rack(
                                 &mut self.effect_params,
@@ -2458,10 +2470,15 @@ impl Studio {
                             ),
                         };
                         let (launch, row, scene) = self.session_launch_of(clip, scene);
-                        voices.push(voice.with_launch(launch, row, scene));
+                        voices.push(
+                            voice
+                                .with_launch(launch, row, scene)
+                                .with_envelopes(self.session_clip_envelopes(track, clip)),
+                        );
                     }
                     let id = Self::track_audio_node(track.id)?;
                     let mut spec = NodeSpec::audio(id, Source::Silence);
+                    spec.session_fader_audible = self.project.track_audible(track);
                     if post_fader_bus.is_none() {
                         spec.gain = self.project.source_gain(track);
                         spec.pan = track.pan;
@@ -2576,6 +2593,7 @@ impl Studio {
                         gain,
                         pre_fader,
                         automation_audible: None,
+                        session_audible: None,
                     });
                     if pre_fader {
                         builder.route_pre_fader(source, destination, gain);
@@ -2640,6 +2658,7 @@ impl Studio {
                     gain,
                     pre_fader: false,
                     automation_audible: None,
+                    session_audible: None,
                 });
             }
             builder.route(from, to, gain);
@@ -2649,6 +2668,15 @@ impl Studio {
         let mut graph = builder
             .build()
             .map_err(|err| format!("cannot compile audio graph: {err:?}"))?;
+        if session {
+            for route in &mut live_routes {
+                if route.send.is_some() && route.pre_fader {
+                    let audible = route.send_audible(&self.project);
+                    graph.set_session_send_audible(route.from, route.to, audible);
+                    route.session_audible = Some(audible);
+                }
+            }
+        }
         if self.view == View::Arrangement {
             for route in &mut live_routes {
                 if route.send_lane(&self.project).is_some() {
@@ -3035,6 +3063,7 @@ impl Studio {
     fn playback_upkeep(&mut self) {
         self.automation_write_frame();
         if self.playing && self.playback_view == View::Session {
+            self.flush_session_mixer();
             self.sync_session_active();
             self.scene_follow_upkeep();
         }
@@ -3073,6 +3102,9 @@ impl Studio {
     }
 
     fn update_mixer_faders(&mut self) {
+        if self.defer_session_mixer_update() {
+            return;
+        }
         if self.driver.is_some() {
             let commands = self.mixer_fader_commands();
             if let Some(driver) = self.driver.as_mut() {
@@ -3170,6 +3202,9 @@ impl Studio {
                     (node, monitor_gain, monitor_pan)
                 });
             for node in ids {
+                if session {
+                    commands.push(EngineCommand::SetSessionFaderAudible { node, audible });
+                }
                 if !audible || !preserve_automation || automated_gain.is_none() {
                     commands.push(EngineCommand::RampGain {
                         node,
@@ -3321,7 +3356,8 @@ impl Studio {
                 };
                 // Values moved before this capture are in the blob it returns.
                 control.take_params_dirty();
-                match control.capture_state(Duration::from_millis(1_200)) {
+                match capture_project_insert_state(insert, rate, control, format, &runtime.class_id)
+                {
                     Ok(bytes) if bytes.is_empty() => {
                         // A plugin without opaque state is valid; keep the
                         // persisted identity but do not claim a state blob.
@@ -3763,9 +3799,17 @@ impl Studio {
                     // CHANNEL names its track with the picker's own legend.
                     if self.detail == Detail::Channel {
                     } else if let Some((track, _)) = self.selected_clip_pair() {
+                        let editable = self.view == View::Session || track.frozen.is_none();
                         ui.label(&track.name).help("CLIP TRACK", "the track that holds the clip being edited.");
-                        if self.detail == Detail::Clip
-                            && (self.view == View::Session || track.frozen.is_none())
+                        if self.detail == Detail::Clip && self.view == View::Session &&
+                            ui.selectable_label(self.show_clip_envelopes, "envelopes")
+                                .help("envelopes", "edit the selected slot's looping automation.")
+                                .clicked()
+                        {
+                            self.show_clip_envelopes = !self.show_clip_envelopes;
+                        }
+                        if self.detail == Detail::Clip && editable
+                            && !(self.view == View::Session && self.show_clip_envelopes)
                         {
                             self.step_view_switch(ui);
                         }
@@ -3789,6 +3833,9 @@ impl Studio {
                     track.id, track.name.clone(), clip.clone(), track.frozen.is_some()
                 ));
                 match selection {
+                    Some((track_id, _, clip, _)) if self.view == View::Session && self.show_clip_envelopes => {
+                        self.session_envelope_editor(ui, track_id, &clip);
+                    }
                     Some((_, _, clip, frozen)) if self.view == View::Arrangement
                         && (frozen || (matches!(clip.kind, ClipKind::Midi(_))
                             && self.selected_arrangement_clips().any(|(track, clip)| {
@@ -4527,6 +4574,7 @@ include!("studio_sampler.rs");
 include!("studio_output.rs");
 include!("studio_meters.rs");
 include!("studio_automation.rs");
+include!("studio_clip_envelopes.rs");
 include!("studio_automation_gestures.rs");
 include!("studio_plugin_params.rs");
 include!("studio_plugin_editors.rs");
