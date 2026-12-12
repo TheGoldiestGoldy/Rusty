@@ -376,6 +376,8 @@ impl Studio {
         lanes.dedup();
         let tick = self.tick_at_frame(self.playhead_frame).max(0);
         for (track, lane) in lanes {
+            let tick = self.selected_envelope(track, lane)
+                .map_or(tick, |(clip, envelope)| self.session_envelope_phase(clip, envelope));
             self.apply_automation_edit(AutomationEdit::PastePoints { track, lane, tick });
         }
     }
@@ -703,6 +705,7 @@ mod automation_gesture_tests {
                 muted: false,
             }])),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -813,6 +816,7 @@ mod automation_gesture_tests {
                 muted: false,
             }])),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

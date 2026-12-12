@@ -45,6 +45,7 @@ pub trait Instrument: Send + fmt::Debug {
     /// Non-native sources deliberately have no matching automation target.
     fn automate_native_parameter(&mut self, _device: u64, _param: u16, _value: f32, _frames: u32) {}
     fn clear_native_automation(&mut self) {}
+    fn release_native_parameter(&mut self, _device: u64, _param: u16) {}
     fn curve_native_parameter(&mut self, _device: u64, _param: u16, _span: AutomationSpan) {}
     #[cfg(test)]
     fn effective_native_parameter(&self, _param: usize) -> Option<f32> {
@@ -206,6 +207,14 @@ impl Instrument for AutomatedInstrument {
         self.ramps.fill(None);
         self.curves.fill(None);
         self.publish(false);
+    }
+    fn release_native_parameter(&mut self, device: u64, param: u16) {
+        let index = usize::from(param);
+        if device == self.uid && index < self.ramps.len() {
+            self.ramps[index] = None;
+            self.curves[index] = None;
+            self.publish(false);
+        }
     }
     fn note_on(&mut self, note: u8, velocity: u8) {
         // MIDI is dispatched before audio for this frame. Some instruments

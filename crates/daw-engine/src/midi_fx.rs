@@ -456,6 +456,19 @@ impl MidiFxChain {
         }
     }
 
+    pub(crate) fn release_param(&mut self, uid: u64, param: u16) {
+        if let Some(device) = self.devices[..self.len]
+            .iter_mut()
+            .flatten()
+            .find(|device| device.uid == uid)
+        {
+            let index = usize::from(param);
+            if let Some(&value) = device.base_params.get(index) {
+                device.set_param(index, value, 0);
+            }
+        }
+    }
+
     /// Carry voices' matching MIDI state across a graph rebuild. The caller
     /// has checked that the layouts match, so all destinations of queued
     /// events still exist, including the instrument at the end of the chain.

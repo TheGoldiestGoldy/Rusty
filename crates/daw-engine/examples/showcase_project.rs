@@ -45,6 +45,7 @@ fn midi_clip(id: u64, start_bar: f64, bars: f64, notes: &[Note]) -> Clip {
                 .collect(),
         )),
         scale_override: None,
+        envelopes: Vec::new(),
         take_id: None,
         groove: None,
         color: None,

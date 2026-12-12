@@ -98,6 +98,15 @@ pub enum EngineCommand {
         node: u32,
         pan: f32,
     },
+    SetSessionFaderAudible {
+        node: u32,
+        audible: bool,
+    },
+    SetSessionSendAudible {
+        from: u32,
+        to: u32,
+        audible: bool,
+    },
     SetRouteGain {
         from: u32,
         to: u32,
@@ -121,6 +130,11 @@ pub enum EngineCommand {
         param: u16,
         value: f32,
         frames: u32,
+    },
+    ReleaseNativeEffect {
+        node: u32,
+        device: u64,
+        param: u16,
     },
     NoteOn {
         node: u32,
@@ -190,6 +204,11 @@ pub enum EngineCommand {
         insert: u64,
         param: u32,
         value: f32,
+    },
+    ReleasePluginParam {
+        node: u32,
+        insert: u64,
+        param: u32,
     },
     /// Ramp a plug-in parameter linearly to `target` over duration_frames.
     RampPluginParam {
@@ -448,6 +467,8 @@ pub struct Controller {
     queue: Producer<(u64, QueuedCommand)>,
     epoch: u64,
     sessions: Producer<crate::session::SessionLaunch>,
+    session_mix: Producer<SessionMixerUpdate>,
+    retired_session_mix: Consumer<SessionMixerUpdate>,
     /// Replacement graphs travel to the callback boxed, so the swap is a pointer move.
     graphs: Producer<Box<AudioGraph>>,
     /// Graphs the callback swapped out. Dropped here, never on the audio thread.
@@ -482,6 +503,11 @@ struct PendingTrackCapture {
     begin: Option<(u32, u64, Option<CountIn>)>,
 }
 
+struct SessionMixerUpdate {
+    epoch: u64,
+    commands: Vec<EngineCommand>,
+}
+
 #[derive(Clone, Copy)]
 struct PendingCommand {
     event: ScheduledCommand,
@@ -494,6 +520,25 @@ pub enum QueueError {
 }
 
 impl Controller {
+    /// Deliver all fader, mute and route changes together at one callback
+    /// boundary. A busy renderer rejects the whole update so the editor can
+    /// recalculate it from the latest mixer state.
+    pub fn update_session_mixer(&mut self, commands: Vec<EngineCommand>) -> Result<(), QueueError> {
+        // A node can have a gain, a pan, an audibility control, a direct
+        // output and a gain plus an audibility control per return.
+        const MAX_MIXER_COMMANDS: usize = crate::graph::MAX_NODES * (4 + 2 * daw_core::MAX_RETURNS);
+        if commands.len() > MAX_MIXER_COMMANDS {
+            return Err(QueueError::Full);
+        }
+        while self.retired_session_mix.pop().is_ok() {}
+        self.session_mix
+            .push(SessionMixerUpdate {
+                epoch: self.epoch,
+                commands,
+            })
+            .map_err(|_| QueueError::Full)
+    }
+
     pub fn start_track_capture(&mut self, capture: TrackCapture) -> Result<(), QueueError> {
         self.enqueue_track_capture(PendingTrackCapture {
             capture,
@@ -651,6 +696,7 @@ impl Controller {
         while let Ok(sequencer) = self.retired_sequencers.pop() {
             drop(sequencer);
         }
+        while self.retired_session_mix.pop().is_ok() {}
         while let Ok(graph) = self.retired.pop() {
             drop(graph);
             dropped += 1;
@@ -732,6 +778,8 @@ pub struct RenderEngine {
     commands: Consumer<(u64, QueuedCommand)>,
     epoch: u64,
     sessions: Consumer<crate::session::SessionLaunch>,
+    session_mix: Consumer<SessionMixerUpdate>,
+    retired_session_mix: Producer<SessionMixerUpdate>,
     graphs: Consumer<Box<AudioGraph>>,
     retired: Producer<Box<AudioGraph>>,
     sequencers: Consumer<Box<ArrangementSequencer>>,
@@ -800,6 +848,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let sample_rate = graph.sample_rate();
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);
+    let (session_mix_queue, session_mix) = RingBuffer::new(1);
+    let (retired_session_mix_queue, retired_session_mix) = RingBuffer::new(2);
     let (graph_queue, graphs) = RingBuffer::new(GRAPH_SWAP_CAPACITY);
     // Room for every in-flight replacement plus the current graph, so the
     // callback can always retire without dropping.
@@ -822,6 +872,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         live_midi: LiveMidiSender::new(live_midi_queue, Arc::clone(&telemetry)),
         queue,
         sessions: session_queue,
+        session_mix: session_mix_queue,
+        retired_session_mix,
         graphs: graph_queue,
         retired,
         sequencers: sequencer_queue,
@@ -835,6 +887,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         graph: Box::new(graph),
         commands,
         sessions,
+        session_mix,
+        retired_session_mix: retired_session_mix_queue,
         graphs,
         retired: retired_queue,
         sequencers,
@@ -1130,6 +1184,24 @@ impl RenderEngine {
         }
     }
 
+    fn apply_session_mixer_update(&mut self) {
+        if self.retired_session_mix.is_full() {
+            return;
+        }
+        let Ok(update) = self.session_mix.pop() else {
+            return;
+        };
+        if update.epoch == self.epoch {
+            for &command in &update.commands {
+                self.apply_command(command);
+            }
+        }
+        if let Err(rtrb::PushError::Full(update)) = self.retired_session_mix.push(update) {
+            // The producer reserved capacity before adopting the update.
+            std::mem::forget(update);
+        }
+    }
+
     /// Add a command to the time-ordered pending store (stable for equal
     /// frames). A full store counts an overflow and drops the command.
     fn insert_pending(&mut self, event: ScheduledCommand, arrangement: bool) {
@@ -1282,6 +1354,7 @@ impl RenderEngine {
                 self.playing = false;
                 self.graph.clear_native_effect_automation();
                 self.graph.retain_plugin_automation(None);
+                self.graph.release_session_mixer();
                 self.graph.reset();
                 if let Some(old) = &mut self.fading {
                     old.release_midi_fx_notes();
@@ -1308,6 +1381,12 @@ impl RenderEngine {
                 self.cancel_ramp(node, RampParam::Pan);
                 self.graph.set_pan(node, pan);
             }
+            EngineCommand::SetSessionFaderAudible { node, audible } => {
+                self.graph.set_session_fader_audible(node, audible);
+            }
+            EngineCommand::SetSessionSendAudible { from, to, audible } => {
+                self.graph.set_session_send_audible(from, to, audible);
+            }
             EngineCommand::RampPan {
                 node,
                 target_pan,
@@ -1321,6 +1400,13 @@ impl RenderEngine {
                 param,
                 value,
             } => self.graph.plugin_param(node, insert, param, value, 0),
+            EngineCommand::ReleasePluginParam {
+                node,
+                insert,
+                param,
+            } => {
+                self.graph.release_plugin_parameter(node, insert, param);
+            }
             EngineCommand::RampPluginParam {
                 node,
                 insert,
@@ -1367,6 +1453,14 @@ impl RenderEngine {
             } => {
                 self.graph
                     .automate_native_effect(node, device, param, value, frames);
+            }
+            EngineCommand::ReleaseNativeEffect {
+                node,
+                device,
+                param,
+            } => {
+                self.graph
+                    .release_session_native_parameter(node, device, param);
             }
             EngineCommand::NoteOn {
                 node,
@@ -1707,6 +1801,13 @@ impl RenderEngine {
         {
             len = len.min(next.saturating_sub(self.project_frame));
         }
+        if self.playing {
+            len = len.min(
+                self.graph
+                    .session_curve_boundary()
+                    .saturating_sub(self.project_frame),
+            );
+        }
         self.graph.limit_latency_span(len.max(1) as usize)
     }
 
@@ -1837,6 +1938,38 @@ impl RenderEngine {
             self.graph.set_gain(metronome, 0.0);
         }
         self.run_sequencer();
+        if self.playing
+            && let Some(actions) = self.graph.take_session_curve_actions(self.project_frame)
+        {
+            for &action in &actions {
+                use crate::session::SessionEnvelopeAction;
+                match action {
+                    SessionEnvelopeAction::Fader { node, pan, value } => {
+                        self.graph.set_session_fader(node, pan, value)
+                    }
+                    SessionEnvelopeAction::Send { from, to, value } => {
+                        self.graph.set_session_send(from, to, value)
+                    }
+                    SessionEnvelopeAction::Arrangement(action) => {
+                        if let ArrangementAction::Command(EngineCommand::SetPluginParam {
+                            node,
+                            insert,
+                            ..
+                        })
+                        | ArrangementAction::Curve {
+                            node,
+                            param: AutomationParam::Plugin { insert, .. },
+                            ..
+                        } = action
+                        {
+                            self.graph.mark_session_plugin_automation(node, insert);
+                        }
+                        self.apply_arrangement_action(action);
+                    }
+                }
+            }
+            self.graph.put_session_curve_actions(actions);
+        }
         let len = self.block_len(limit);
         if len == 1 {
             self.block[0] = self.next_stereo_frame();
@@ -1955,6 +2088,7 @@ impl RenderEngine {
             return;
         }
         self.drain_inbox();
+        self.apply_session_mixer_update();
         self.update_track_capture();
         for _ in 0..16 {
             let Ok(launch) = self.sessions.pop() else {

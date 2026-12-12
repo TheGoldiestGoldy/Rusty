@@ -5,14 +5,23 @@
 //! decide how a host drives it: the qualification (see the brief 240 handoff)
 //! showed that raw `process()` output depends on how the host slices calls, so
 //! the fixed-grid adapter that makes output independent of the callback size is
-//! the next slice. Until then treat [`Stretcher::process`] as a primitive and
-//! always call it with the same quantum sequence for the same clip.
+//! [`GridStretcher`]. Treat [`Stretcher::process`] as a primitive and drive it
+//! through the adapter.
 //!
 //! Realtime rules: every allocation happens in [`Stretcher::new`]. `process`,
 //! `seek`, `reset` and the setters never allocate or lock. Create and drop
 //! instances off the audio thread.
 
 use std::ptr::NonNull;
+
+mod adapter;
+
+pub use adapter::{GridStretcher, MAX_SPEED, MIN_SPEED, QUANTUM};
+
+/// Largest pitch shift, in semitones either way, that the model allows. Larger
+/// values (or non-finite ones) are clamped: absurd ratios such as `1e9` poison
+/// the algorithm's state with permanent NaN.
+pub const MAX_TRANSPOSE_SEMITONES: f32 = 24.0;
 
 /// Channel counts the shim supports (mono and stereo, matching the engine).
 pub const MAX_CHANNELS: usize = 2;
@@ -26,6 +35,7 @@ unsafe extern "C" {
     fn ss_create(channels: i32, sample_rate: i32, preset: i32, seed: u32) -> *mut Raw;
     fn ss_destroy(handle: *mut Raw);
     fn ss_reset(handle: *mut Raw);
+    fn ss_restart(handle: *mut Raw) -> i32;
     fn ss_input_latency(handle: *const Raw) -> i32;
     fn ss_output_latency(handle: *const Raw) -> i32;
     fn ss_block_samples(handle: *const Raw) -> i32;
@@ -154,10 +164,24 @@ impl Stretcher {
         unsafe { ss_reset(self.raw.as_ptr()) }
     }
 
+    /// Rebuilds the algorithm as `new` made it, including the seeded random
+    /// stream, so a clip restart reproduces a fresh instance bit for bit (plain
+    /// [`Self::reset`] keeps the stream position, which matters beyond a 2x
+    /// slow-down). Allocates: not realtime safe. On `Err` the previous state is
+    /// kept. Pitch must be set again afterwards.
+    pub fn restart(&mut self) -> Result<(), StretchError> {
+        // SAFETY: exclusive access through `&mut self`.
+        if unsafe { ss_restart(self.raw.as_ptr()) } == 1 {
+            Ok(())
+        } else {
+            Err(StretchError::Create)
+        }
+    }
+
     /// Pitch shift in semitones, independent of the time ratio.
     pub fn set_transpose_semitones(&mut self, semitones: f32) {
         let semitones = if semitones.is_finite() {
-            semitones
+            semitones.clamp(-MAX_TRANSPOSE_SEMITONES, MAX_TRANSPOSE_SEMITONES)
         } else {
             0.0
         };
