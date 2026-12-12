@@ -48,7 +48,8 @@ enum StepOp {
 struct StepPaint {
     clip: u64,
     op: StepOp,
-    visited: BTreeSet<(usize, i64)>,
+    visited: BTreeSet<(usize, usize)>,
+    last_cell: (usize, usize),
     changed: bool,
 }
 
@@ -700,27 +701,37 @@ impl Studio {
                         self.step_ui.selected_row = row;
                         let changed = self.step_edit(clip.id, pitch, start, step_ticks, op);
                         self.step_ui.paint = Some(StepPaint {
-                            clip: clip.id, op, visited: [(row, step as i64)].into_iter().collect(), changed,
+                            clip: clip.id, op, visited: [(row, step)].into_iter().collect(),
+                            last_cell: (row, step), changed,
                         });
                     } else if pos.y >= geometry.vel_top {
                         self.step_ui.vel_drag = Some((clip.id, false));
                     }
                 }
-                if response.is_pointer_button_down_on() && let Some(pos) = pointer {
-                    // Paint: every new cell the pointer crosses on the first row's mode.
-                    let paint_cell = self.step_ui.paint.as_ref()
-                        .filter(|paint| paint.clip == clip.id && paint.op != StepOp::Accent)
-                        .and_then(|paint| geometry.cell_at(pos)
-                            .filter(|(row, step)| !paint.visited.contains(&(*row, *step as i64)))
-                            .map(|cell| (cell, paint.op)));
-                    if let Some(((row, step), op)) = paint_cell {
-                        let changed = self.step_edit(clip.id, pads[row].0, step as i64 * step_ticks, step_ticks, op);
+                let released = ui.input(|input| input.pointer.primary_released());
+                if (response.is_pointer_button_down_on() || released) && let Some(pos) = pointer {
+                    let paint_cell = geometry.cell_at(pos);
+                    if let Some((row, step)) = paint_cell
+                        && let Some(paint) = self.step_ui.paint.as_mut()
+                            .filter(|paint| paint.clip == clip.id && paint.op != StepOp::Accent)
+                    {
+                        let (last_row, last_step) = paint.last_cell;
+                        let from = if row == last_row { last_step } else { step };
+                        let op = paint.op;
+                        paint.last_cell = (row, step);
+                        let crossed = (from.min(step).max(first)..=from.max(step).min(last.saturating_sub(1)))
+                            .filter(|step| paint.visited.insert((row, *step)))
+                            .collect::<Vec<_>>();
+                        let mut changed = false;
+                        for step in crossed {
+                            changed |= self.step_edit(clip.id, pads[row].0, step as i64 * step_ticks, step_ticks, op);
+                        }
                         if let Some(paint) = self.step_ui.paint.as_mut() {
-                            paint.visited.insert((row, step as i64));
                             paint.changed |= changed;
                         }
                     }
-                    if self.step_ui.vel_drag.is_some_and(|(id, _)| id == clip.id)
+                    if response.is_pointer_button_down_on()
+                        && self.step_ui.vel_drag.is_some_and(|(id, _)| id == clip.id)
                         && let Some(step) = geometry.vel_step_at(pos.x) {
                         let velocity = velocity_from_lane_y(pos.y, strip.top() + 3.0, strip.bottom() - 3.0);
                         let changed = self.step_set_velocity(clip.id, pitch, step as i64 * step_ticks, step_ticks, velocity);
@@ -892,10 +903,10 @@ mod step_sequencer_tests {
         // Paint kick (row 0) over steps 0..8 in one drag.
         frame(&ctx, &mut studio, vec![Event::PointerMoved(geometry.cell_center(0, 0))], none);
         frame(&ctx, &mut studio, vec![button(geometry.cell_center(0, 0), true, none)], none);
-        for step in 1..8 {
-            frame(&ctx, &mut studio, vec![Event::PointerMoved(geometry.cell_center(0, step))], none);
-        }
-        frame(&ctx, &mut studio, vec![button(geometry.cell_center(0, 7), false, none)], none);
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(geometry.cell_center(0, 7))], none);
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(geometry.cell_center(0, 3))], none);
+        let outside = geometry.cell_center(0, 7) - Vec2::new(0.0, geometry.row_h * 2.0);
+        frame(&ctx, &mut studio, vec![button(outside, false, none)], none);
         frame(&ctx, &mut studio, vec![], none);
         let painted = notes(&studio, clip_id);
         assert_eq!(painted.len(), 8);
@@ -1092,6 +1103,40 @@ mod step_sequencer_tests {
         assert_eq!(timeline.bar_at_tick(origin + 12 * step).2, seven_eight);
         frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
         assert_eq!(studio.step_ui.geometry.steps, 26);
+    }
+
+    #[test]
+    fn fast_reverse_erase_preserves_other_banks_and_untouched_step_settings() {
+        let (mut studio, ctx, _, clip) = drum_studio();
+        studio.drum_ui.bank = DrumBank::D;
+        let bank_d = DrumBank::D.note(0).unwrap();
+        let other_bank = DrumBank::A.note(0).unwrap();
+        let step = StepDivision::Sixteenth.ticks();
+        for index in 0..=7 {
+            let at = index * step;
+            assert!(studio.step_edit(clip, bank_d, at, step, StepOp::Set(70)));
+            studio.set_step_performance(clip, bank_d, at, daw_core::StepPerformance {
+                probability: 64, offset_ticks: -19,
+            });
+        }
+        assert!(studio.step_edit(clip, other_bank, 3 * step, step, StepOp::Set(113)));
+        observe(&mut studio);
+        let before = notes(&studio, clip);
+        let none = egui::Modifiers::NONE;
+        frame(&ctx, &mut studio, vec![], none);
+        let geometry = studio.step_ui.geometry;
+        let end = geometry.cell_center(0, 6);
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(end), button(end, true, none)], none);
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(geometry.cell_center(0, 1))], none);
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(geometry.cell_center(0, 4))], none);
+        let outside = end - Vec2::new(0.0, geometry.row_h * 2.0);
+        frame(&ctx, &mut studio, vec![button(outside, false, none)], none);
+        observe(&mut studio);
+        let expected = before.iter().filter(|note| note.pitch != bank_d ||
+            !(step..=6 * step).contains(&note.start.ticks())).copied().collect::<Vec<_>>();
+        assert_eq!(notes(&studio, clip), expected);
+        studio.history.undo(&mut studio.project, EditorSelection::default());
+        assert_eq!(notes(&studio, clip), before);
     }
 
     #[test]
