@@ -95,6 +95,7 @@ impl StepGeometry {
 
 #[derive(Debug)]
 struct StepUi {
+    duration: StepDivision,
     selected_row: usize,
     /// Bars that fit the view: the 1-4 page keys.
     page_bars: u32,
@@ -109,6 +110,7 @@ struct StepUi {
 impl Default for StepUi {
     fn default() -> Self {
         Self {
+            duration: StepDivision::default(),
             selected_row: 0,
             page_bars: 2,
             paint: None,
@@ -119,22 +121,60 @@ impl Default for StepUi {
     }
 }
 
-/// Step length for the arrangement GRID choice: 1/4 to 1/32 as chosen;
-/// bar-sized choices fall back to 1/16, the drum default.
-fn step_grid_ticks(grid: ArrangeGrid, bar_ticks: i64) -> i64 {
-    match grid {
-        ArrangeGrid::Quarter | ArrangeGrid::Eighth | ArrangeGrid::Sixteenth
-        | ArrangeGrid::ThirtySecond => grid.ticks(bar_ticks),
-        _ => PPQ / 4,
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StepDivision {
+    Quarter,
+    Eighth,
+    #[default]
+    Sixteenth,
+    ThirtySecond,
 }
 
-fn step_grid_label(step_ticks: i64) -> &'static str {
-    match step_ticks {
-        t if t == PPQ => "1/4",
-        t if t == PPQ / 2 => "1/8",
-        t if t == PPQ / 8 => "1/32",
-        _ => "1/16",
+impl StepDivision {
+    const FILE: &str = "drum-step-grid";
+    const ALL: [Self; 4] = [Self::Quarter, Self::Eighth, Self::Sixteenth, Self::ThirtySecond];
+
+    fn edit_division(self) -> EditDivision {
+        match self {
+            Self::Quarter => EditDivision::Quarter,
+            Self::Eighth => EditDivision::Eighth,
+            Self::Sixteenth => EditDivision::Sixteenth,
+            Self::ThirtySecond => EditDivision::ThirtySecond,
+        }
+    }
+
+    fn from_legacy_arrange_grid(grid: ArrangeGrid) -> Self {
+        match grid {
+            ArrangeGrid::Quarter => Self::Quarter,
+            ArrangeGrid::Eighth => Self::Eighth,
+            ArrangeGrid::ThirtySecond => Self::ThirtySecond,
+            _ => Self::Sixteenth,
+        }
+    }
+
+    fn ticks(self) -> i64 {
+        self.edit_division().ticks()
+    }
+
+    fn label(self) -> &'static str {
+        self.edit_division().label()
+    }
+
+    fn load(settings: &AppSettings, legacy: ArrangeGrid) -> (Self, Result<(), String>) {
+        if let Some(text) = read_pref(settings.config_dir.as_deref(), Self::FILE) {
+            let division = EditDivision::parse(text.trim());
+            let step = Self::ALL.into_iter()
+                .find(|step| Some(step.edit_division()) == division)
+                .unwrap_or_default();
+            (step, Ok(()))
+        } else {
+            let step = Self::from_legacy_arrange_grid(legacy);
+            (step, step.save(settings))
+        }
+    }
+
+    fn save(self, settings: &AppSettings) -> Result<(), String> {
+        settings.save(Self::FILE, self.label())
     }
 }
 
@@ -301,6 +341,13 @@ impl Studio {
         (0..clip_ticks).contains(&tick).then_some(tick)
     }
 
+    fn set_step_division(&mut self, duration: StepDivision) {
+        self.step_ui.duration = duration;
+        if let Err(error) = duration.save(&self.settings) {
+            self.error = Some(format!("could not remember step size: {error}"));
+        }
+    }
+
     /// The step grid for a MIDI clip on a DRUM RACK track.
     fn step_editor(&mut self, ui: &mut egui::Ui, track_id: u64, clip: &Clip) {
         let ClipKind::Midi(midi) = &clip.kind else { return };
@@ -319,9 +366,8 @@ impl Studio {
         }
         self.step_ui.selected_row = self.step_ui.selected_row.min(rows - 1);
         let bar_ticks = self.bar_ticks().max(1);
-        let step_ticks = step_grid_ticks(self.grid, bar_ticks).max(1);
-        let steps = ((clip_ticks + step_ticks - 1) / step_ticks).max(1) as usize;
-        let steps_per_beat = (PPQ / step_ticks).max(1) as usize;
+        let mut duration = self.step_ui.duration;
+        let editing = self.step_ui.paint.is_some() || self.step_ui.vel_drag.is_some();
         let mut mute_pad: Option<usize> = None;
 
         // ---- toolbar
@@ -331,9 +377,17 @@ impl Studio {
             ui.label(egui::RichText::new(format!("{count:02} NOTES")).font(eg_mono(9.5)).color(EG_ASH))
                 .help("NOTES", "number of notes in this clip.");
             ui.add_space(EG_GRID);
-            ui.label(egui::RichText::new("STEP").font(eg_mono(9.0)).color(EG_ASH));
-            ui.label(egui::RichText::new(step_grid_label(step_ticks)).font(eg_mono(11.0)).color(EG_EMBER))
-                .help("STEP SIZE", "one column per step of the top bar grid (1/4 to 1/32). bar-sized grids use 1/16.");
+            ui.add_enabled_ui(!editing, |ui| {
+                egui::ComboBox::from_label("STEP")
+                    .selected_text(duration.label())
+                    .show_ui(ui, |ui| {
+                        for step in StepDivision::ALL {
+                            ui.selectable_value(&mut duration, step, step.label());
+                        }
+                    })
+                    .response
+                    .help("STEP SIZE", "choose the length of one drum step.");
+            });
             ui.add_space(EG_GRID);
             ui.label(egui::RichText::new("VIEW").font(eg_mono(9.0)).color(EG_ASH));
             for bars in 1..=4_u32 {
@@ -350,6 +404,13 @@ impl Studio {
         });
         ui.label(egui::RichText::new("CLICK TO TOGGLE · DRAG TO PAINT · SHIFT-CLICK ACCENTS · CLICK A PAD NAME TO HEAR IT · DRAG THE VELOCITY BARS")
             .font(eg_mono(8.5)).color(EG_SMOKE));
+
+        if duration != self.step_ui.duration {
+            self.set_step_division(duration);
+        }
+        let step_ticks = self.step_ui.duration.ticks();
+        let steps = ((clip_ticks - 1) / step_ticks + 1) as usize;
+        let steps_per_beat = (PPQ / step_ticks).max(1) as usize;
 
         // ---- sizes
         let grid_h = (ui.available_height() - STEP_VEL_H - STEP_VEL_GAP - 14.0).max(rows as f32 * 12.0);
@@ -768,9 +829,9 @@ mod step_sequencer_tests {
 
     #[test]
     fn grid_1_32_and_1_8_map_clicks_to_the_right_ticks() {
-        for (grid, step_ticks, steps) in [(ArrangeGrid::ThirtySecond, PPQ / 8, 64), (ArrangeGrid::Eighth, PPQ / 2, 16)] {
+        for (grid, step_ticks, steps) in [(StepDivision::ThirtySecond, PPQ / 8, 64), (StepDivision::Eighth, PPQ / 2, 16)] {
             let (mut studio, ctx, _, clip_id) = drum_studio();
-            studio.grid = grid;
+            studio.set_step_division(grid);
             let none = egui::Modifiers::NONE;
             frame(&ctx, &mut studio, vec![], none);
             let geometry = studio.step_ui.geometry;
@@ -783,9 +844,48 @@ mod step_sequencer_tests {
             assert_eq!(added[0].duration.ticks(), step_ticks, "{grid:?}");
             assert_eq!(added[0].pitch, 37);
         }
-        // Bar-sized grids fall back to 1/16 steps.
-        assert_eq!(step_grid_ticks(ArrangeGrid::Bar, 4 * PPQ), PPQ / 4);
-        assert_eq!(step_grid_ticks(ArrangeGrid::Quarter, 4 * PPQ), PPQ);
+    }
+
+    #[test]
+    fn step_density_is_independent_of_arrangement_grid() {
+        let dir = std::env::temp_dir().join(format!("rusty-step-density-{}", std::process::id()));
+        let (mut studio, ctx, track_id, clip_id) = drum_studio();
+        studio.settings = AppSettings::load(Some(dir.clone()));
+        let (migrated, result) = StepDivision::load(&studio.settings, ArrangeGrid::ThirtySecond);
+        result.unwrap();
+        assert_eq!(migrated, StepDivision::ThirtySecond);
+
+        let clip = studio.project.track_mut(track_id).unwrap().clips.iter_mut()
+            .find(|clip| clip.id == clip_id).unwrap();
+        clip.duration = MusicalTime::from_ticks(4 * PPQ);
+        let before = serde_json::to_vec(&studio.project).unwrap();
+        let undo_len = studio.history.undo_len();
+        studio.set_step_division(migrated);
+        for grid in [ArrangeGrid::Bar, ArrangeGrid::Quarter] {
+            studio.grid = grid;
+            frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+            assert_eq!(studio.step_ui.geometry.step_ticks, 120);
+            assert_eq!(studio.step_ui.geometry.steps, 32);
+        }
+        let reopened = AppSettings::load(Some(dir.clone()));
+        assert_eq!(StepDivision::load(&reopened, ArrangeGrid::Quarter).0, migrated);
+        assert_eq!(serde_json::to_vec(&studio.project).unwrap(), before);
+        assert_eq!(studio.history.undo_len(), undo_len);
+
+        studio.set_step_division(StepDivision::Sixteenth);
+        for (numerator, denominator, columns) in [(4, 4, 16), (6, 8, 12), (7, 8, 14)] {
+            let meter = TimeSignature::new(numerator, denominator).unwrap();
+            let clip = studio.project.track_mut(track_id).unwrap().clips.iter_mut()
+                .find(|clip| clip.id == clip_id).unwrap();
+            clip.duration = MusicalTime::from_ticks(bar_ticks_for(meter));
+            frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+            assert_eq!(studio.step_ui.geometry.steps, columns);
+        }
+
+        write_pref(Some(&dir), StepDivision::FILE, "invalid").unwrap();
+        assert_eq!(StepDivision::load(&reopened, ArrangeGrid::Quarter).0, StepDivision::Sixteenth);
+        assert_eq!(StepDivision::from_legacy_arrange_grid(ArrangeGrid::Half), StepDivision::Sixteenth);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
