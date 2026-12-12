@@ -124,12 +124,39 @@ with sync_playwright() as pw:
     page.locator("#seqLanes").click()
     expect(page.locator("#seq .row-name")).to_have_count(8)
     selector = page.locator("#kitSelect")
-    expect(selector.locator("option")).to_have_count(9)
+    expect(selector.locator("option")).to_have_count(11)
     for name in ("Studio Rock", "Tape Room", "Dry Break", "Live House"):
         with page.expect_response(lambda response: response.url.endswith("-kit/ride.mp3") and response.ok):
             selector.select_option(name)
         expect(page.locator("#kitStatus")).to_have_text("")
         expect(page.locator("#padDuration")).to_contain_text(" ms")
+    print("PASS mouse paint/erase, undo, keyboard, selected pad controls, lanes and four synthesized kits")
+
+    clap = page.get_by_role("button", name="Clap step 1", exact=True)
+    clap.press("Space")
+    expect(clap).to_have_attribute("aria-pressed", "true")
+    expect(selector.locator('optgroup[label="Recorded kits"] option')).to_have_count(2)
+    responses = []
+    page.on("response", lambda response: responses.append(response))
+    for kit, slug, articulation in (
+        ("Big Rusty Drums", "big-rusty-drums-kit", "Rimshot"),
+        ("Virtuosity Drums", "virtuosity-drums-kit", "Stickshot"),
+    ):
+        selector.select_option(kit)
+        expect(page.locator("#kitStatus")).to_have_text("")
+        mp3s = {response.url for response in responses if response.ok and f"/{slug}/" in response.url}
+        assert len(mp3s) == 16, (kit, mp3s)
+        expect(page.get_by_role("button", name=f"{articulation} step 1", exact=True)).to_have_attribute("aria-pressed", "true")
+        page.get_by_role("button", name=f"{articulation} pad", exact=True).click()
+        expect(page.locator("#padName")).to_have_text(articulation.lower())
+        expect(page.locator("#padDuration")).to_contain_text(" ms")
+        page.locator("#playBtn").click()
+        expect(page.locator("#rackPosition")).to_contain_text("/ 16")
+        page.locator("#playBtn").click()
+    page.set_viewport_size({"width": 320, "height": 568})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+    selector.select_option("Boom")
+    expect(clap).to_have_attribute("aria-pressed", "true")
     assert not errors, errors
-    print("PASS mouse paint/erase, undo, keyboard, selected pad controls, lanes and four new kits")
+    print("PASS 32 recorded sample responses, decoded waveforms, kit labels, stable patterns and playback")
     browser.close()
