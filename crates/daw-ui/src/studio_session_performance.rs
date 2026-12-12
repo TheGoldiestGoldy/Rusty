@@ -349,7 +349,7 @@ impl Studio {
         } else if let Some((start, end)) = ended {
             match self.publish_arrangement_performance(&take, start, end) {
                 Ok(count) => self.status = format!("recorded {count} performance clips to arrangement"),
-                Err(error) => self.error = Some(error.into()),
+                Err(error) => self.error = Some(error),
             }
         } else {
             self.error = Some("arrangement recording ended before the audio callback confirmed it".into());
@@ -370,9 +370,9 @@ impl Studio {
         take: &SessionPerformanceCapture,
         start: u64,
         end: u64,
-    ) -> Result<usize, &'static str> {
+    ) -> Result<usize, String> {
         if end <= start {
-            return Err("empty arrangement recording");
+            return Err("empty arrangement recording".into());
         }
         let end_tick = self.tick_at_frame(end);
         let mut count = 0;
@@ -382,14 +382,22 @@ impl Studio {
         let mut next = self.next_id;
         let mut compiled = Vec::new();
         for track in &take.tracks {
-            let Some(index) = self.project.tracks.iter().position(|source| source.id == track.id) else {
-                return Err("a recorded session track was removed during capture");
+            let Some((index, destination)) = self.project.tracks.iter().enumerate()
+                .find(|(_, source)| source.id == track.id) else {
+                return Err("a recorded session track was removed during capture".into());
             };
+            let placements = track.placements((end, end_tick));
+            if placements.is_empty() {
+                continue;
+            }
+            if destination.frozen.is_some() {
+                return Err(format!("unfreeze '{}' before recording its session clips to arrangement", destination.name));
+            }
             let mut clips = Vec::new();
-            for placement in track.placements((end, end_tick)) {
+            for placement in placements {
                 count += 1;
                 if count > remaining {
-                    return Err("arrangement clip limit reached");
+                    return Err("arrangement clip limit reached".into());
                 }
                 let mut clip = track.material[&placement.clip].clone();
                 let tick = placement.cue.tick.max(0);
@@ -401,7 +409,7 @@ impl Studio {
                     SessionTransitionKind::Launch => CapturedSessionCue::Launch,
                     SessionTransitionKind::Follow => CapturedSessionCue::Follow,
                     SessionTransitionKind::Repeat => CapturedSessionCue::Repeat,
-                    SessionTransitionKind::Stop => return Err("invalid arrangement recording event"),
+                    SessionTransitionKind::Stop => return Err("invalid arrangement recording event".into()),
                 };
                 clip.session_capture = Some(CapturedSessionClip {
                     loop_ticks,
@@ -424,7 +432,7 @@ impl Studio {
             compiled.push((index, clips));
         }
         if count == 0 {
-            return Err("no session clips played during arrangement recording");
+            return Err("no session clips played during arrangement recording".into());
         }
         if let Some(trace) = &take.mix {
             let ids = compiled.iter().flat_map(|(_, clips)| clips.iter().map(|clip| clip.id)).collect();
@@ -745,6 +753,10 @@ mod session_performance_tests {
             kind: ClipKind::Audio(source), scale_override: None, groove: None, color: None,
             envelopes: Vec::new(), session_capture: None, take_id: None,
         });
+        audio.frozen = Some(daw_core::FrozenRender { path: path.clone(), frames: 24_000 });
+        let mut unplayed = Track::new(6, "Unplayed frozen track", TrackKind::Audio);
+        unplayed.frozen = Some(daw_core::FrozenRender { path: path.with_extension("missing"), frames: 1 });
+        unplayed.session_slots.insert(1, Clip { id: 7, ..audio.session_slots[&1].clone() });
         for (scene, pitch) in [(1, 60), (2, 67)] {
             let duration = MusicalTime::from_ticks(PPQ);
             let mut envelope = AutomationLane::new(AutomationTarget::Volume);
@@ -764,7 +776,9 @@ mod session_performance_tests {
         }
         studio.project.tracks.push(track);
         studio.project.tracks.push(audio);
-        studio.next_id = 6;
+        studio.project.tracks.push(unplayed);
+        studio.selected_track = Some(6);
+        studio.next_id = 8;
         studio.view = View::Session;
         studio.playback_view = View::Session;
         studio.playing = true;
@@ -805,7 +819,17 @@ mod session_performance_tests {
         };
         let (start, end) = capture.bounds().unwrap();
         capture.drain().unwrap();
-        assert_eq!(studio.publish_arrangement_performance(&capture, start, end.unwrap()).unwrap(), 3);
+        let end = end.unwrap();
+        let before = studio.project.clone();
+        assert_eq!(
+            studio.publish_arrangement_performance(&capture, start, end).unwrap_err(),
+            "unfreeze 'Audio' before recording its session clips to arrangement",
+        );
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.next_id, 8);
+        studio.project.tracks[1].frozen = None;
+        assert_eq!(studio.publish_arrangement_performance(&capture, start, end).unwrap(), 3);
+        assert!(studio.project.tracks[2].frozen.is_some() && studio.project.tracks[2].clips.is_empty());
         assert!(studio.project.session_mixes[0].events.iter().any(|event| matches!(
             event.action, CapturedMixerAction::Pan(-0.5)
         )));
