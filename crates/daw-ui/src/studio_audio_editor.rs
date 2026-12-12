@@ -145,10 +145,13 @@ impl Studio {
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Repitch, "repitch");
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Tonal, "tonal");
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Texture, "texture");
+                    ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Beats, "beats")
+                        .help("BEATS", "cut the clip at its hits and play each slice at its own speed and pitch.");
                 });
             let mut changed = warp.mode != old_mode;
             let stretch_mode = matches!(warp.mode, daw_core::WarpMode::Tonal | daw_core::WarpMode::Texture);
-            ui.add_enabled_ui(stretch_mode, |ui| { ui.horizontal_wrapped(|ui| {
+            let timing_mode = stretch_mode || warp.mode == daw_core::WarpMode::Beats;
+            ui.add_enabled_ui(timing_mode, |ui| { ui.horizontal_wrapped(|ui| {
             let mut follow = warp.follow_tempo;
             if ui.checkbox(&mut follow, "follow tempo").changed() {
                 warp.follow_tempo = follow;
@@ -170,7 +173,8 @@ impl Studio {
                 changed = true;
             }
             let mut warp_pitch = warp.pitch_semitones;
-            if ui.add(egui::DragValue::new(&mut warp_pitch).range(-24.0..=24.0).speed(0.05).suffix(" st warp pitch"))
+            // Beats keeps every slice at its source pitch.
+            if ui.add_enabled(stretch_mode, egui::DragValue::new(&mut warp_pitch).range(-24.0..=24.0).speed(0.05).suffix(" st warp pitch"))
                 .help("WARP PITCH", "shift pitch without changing the clip duration.").changed() {
                 warp.pitch_semitones = warp_pitch;
                 changed = true;
@@ -228,7 +232,7 @@ impl Studio {
                     .saturating_sub(self.tick_to_frame(clip.start.ticks())).max(1);
                 let rate = audio.playback_rate();
                 let available = prepared.frames().saturating_sub(audio.source_offset_frames);
-                let resolved_map = if audio.stretch_settings().is_some()
+                let resolved_map = if audio.timing_warp_settings().is_some()
                     && matches!(prepared.asset.as_ref(), AudioAsset::Resident(_))
                 {
                     audio.warp.as_ref().and_then(|warp| {

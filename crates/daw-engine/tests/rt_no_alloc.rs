@@ -3541,6 +3541,77 @@ fn warped_clip_play_and_seek_do_not_allocate_in_the_callback() {
     until_audible(&mut engine, "after seek to 200");
 }
 
+/// A Beats clip (transient slices at original speed) renders in the callback
+/// from a slice table prepared before publication. Play, seek and an
+/// Arrangement loop wrap must not allocate, and audio is heard at once after
+/// a seek: Beats needs no worker or pre-roll.
+#[test]
+fn beats_clip_play_seek_and_loop_do_not_allocate_in_the_callback() {
+    use daw_engine::{BeatsLaneClip, ClipPlayback, LaneClipPlacement, LaneClipSource};
+    let source: std::sync::Arc<[StereoFrame]> = (0..96_000_u32)
+        .map(|i| {
+            let age = (i % 12_000) as f32 / 48_000.0;
+            let v = 0.05 * (std::f32::consts::TAU * 110.0 * i as f32 / 48_000.0).sin()
+                + 0.7 * (std::f32::consts::TAU * 1_500.0 * age).sin() * (-age * 200.0).exp();
+            StereoFrame { left: v, right: v }
+        })
+        .collect();
+    let placement = LaneClipPlacement {
+        start_frame: 0,
+        end_frame: 120_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        play: ClipPlayback::NORMAL,
+        crossfade_frames: 0,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+    };
+    let voice = BeatsLaneClip::new(placement, source, 48_000, 0.75, None).unwrap();
+    assert!(voice.slices().len() >= 7);
+    let source = Source::prepared_clip_lane(vec![LaneClipSource::Beats(Box::new(voice))]);
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, source))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut pcm = [0.0_f32; 256];
+    let mut heard = |engine: &mut daw_engine::RenderEngine, phase: &str| {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        assert!(
+            pcm.iter().any(|sample| sample.abs() > 0.01),
+            "{phase}: no Beats audio in the first callback"
+        );
+    };
+    heard(&mut engine, "after start");
+    controller
+        .immediate(EngineCommand::Seek {
+            project_frame: 40_000,
+        })
+        .unwrap();
+    heard(&mut engine, "after seek to 40000");
+    controller
+        .immediate(EngineCommand::SetArrangementLoop {
+            start: 16_000,
+            end: 20_000,
+            enabled: true,
+        })
+        .unwrap();
+    controller
+        .immediate(EngineCommand::Seek {
+            project_frame: 16_000,
+        })
+        .unwrap();
+    assert_no_alloc(|| {
+        for _ in 0..200 {
+            engine.process_interleaved(&mut pcm, 2);
+        }
+    });
+    assert!(pcm.iter().any(|sample| sample.abs() > 0.001));
+}
+
 #[test]
 fn spatial_convolution_fdn_spectrum_and_tuner_remain_allocation_free_through_a_live_swap() {
     use daw_core::{BuiltinEffect, BuiltinEffectKind};

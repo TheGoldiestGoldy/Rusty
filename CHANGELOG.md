@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 12 December 2026: Beats warp mode (brief 240 slice 7)
+
+- Audio clips gain a `beats` warp mode. It cuts the clip at its transients and plays every slice at its original speed and pitch from its warped position, with 5 ms fades between cut slices and a looped, fading tail where a slice has time to spare. It follows the stretch ratio, follow tempo and saved warp maps. At ratio 1 it renders exactly like the unwarped clip.
+- Slices are prepared before the graph is published. The callback reads a slice table without allocating; seek and loop need no pre-roll, and export equals playback.
+- Project schema 18 adds the `Beats` mode value. The migration is an identity and the legacy `warped` flag is not converted. Beats plays on resident Arrangement clips; streamed and Session clips play it unwarped and say so.
+
 ## 11 December 2026: Mixer utility, meters and track colour (brief 270)
 
 - Add the native UTILITY insert: gain, balance, stereo width, mono, bass mono, phase invert L/R/both, L/R swap and a DC filter. Every control is live and automatable, and defaults stay out of the project file.
