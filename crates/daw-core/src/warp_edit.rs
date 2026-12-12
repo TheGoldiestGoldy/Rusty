@@ -150,11 +150,14 @@ impl WarpMap {
         source_frames: &[u64],
     ) -> Result<usize, WarpEditError> {
         self.checked()?;
-        // Ticks come from the map as it stood, so the result does not depend
-        // on the order of the proposals.
+        // Ticks come from the original map. If two proposals round to the
+        // same tick, prefer the earlier source frame.
         let original = self.clone();
+        let mut ordered = source_frames.to_vec();
+        ordered.sort_unstable();
+        ordered.dedup();
         let mut added = 0;
-        for &source_frame in source_frames {
+        for source_frame in ordered {
             let Some(tick) = original.source_to_tick(source_frame, original.sample_rate) else {
                 continue;
             };
@@ -391,6 +394,19 @@ mod tests {
         let applied = map.clone();
         assert_eq!(map.insert_missing_markers(&beats), Ok(0));
         assert_eq!(map, applied);
+    }
+
+    #[test]
+    fn proposals_that_round_to_the_same_tick_keep_the_earliest_frame() {
+        let map = WarpMap {
+            sample_rate: RATE,
+            anchors: vec![anchor(0, 0), anchor(1_000, 10)],
+        };
+        for proposals in [[145, 115], [115, 145]] {
+            let mut edited = map.clone();
+            assert_eq!(edited.insert_missing_markers(&proposals), Ok(1));
+            assert_eq!(edited.anchors[1], anchor(115, 1));
+        }
     }
 
     #[test]

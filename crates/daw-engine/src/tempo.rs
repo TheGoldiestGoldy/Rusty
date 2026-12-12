@@ -249,8 +249,12 @@ impl Periodicity {
 
     /// The best-supported period within half a hop of `period`.
     fn refine(&self, period: f64) -> (f64, f64) {
+        self.refine_in_range(period, 0.0, self.max_lag() as f64)
+    }
+
+    fn refine_in_range(&self, period: f64, min: f64, max: f64) -> (f64, f64) {
         (-10..=10)
-            .map(|step| period + f64::from(step) * 0.05)
+            .map(|step| (period + f64::from(step) * 0.05).clamp(min, max))
             .filter_map(|p| Some((p, self.comb(p)?)))
             .fold(
                 (period, 0.0),
@@ -390,7 +394,7 @@ fn fit_grid(onsets: &[Onset], period: f64, hop: f64) -> (f64, f64, f64) {
 pub fn estimate_tempo(of: &OnsetFlux) -> Option<TempoEstimate> {
     let n = of.flux.len();
     let peak = of.flux.iter().copied().fold(0.0_f32, f32::max);
-    if n < 8 || of.hop == 0 || !(peak.is_finite() && peak >= SILENCE_FLUX) {
+    if n < 8 || of.rate == 0 || of.hop == 0 || !(peak.is_finite() && peak >= SILENCE_FLUX) {
         return None;
     }
     let hop = of.hop as f64;
@@ -409,21 +413,24 @@ pub fn estimate_tempo(of: &OnsetFlux) -> Option<TempoEstimate> {
     let steps = ((top - lag_min) * 4.0).floor() as usize;
     let (coarse, _) = (0..=steps)
         .map(|step| lag_min + step as f64 * 0.25)
+        .chain(std::iter::once(top))
         .filter_map(|p| Some((p, periodicity.comb(p)? * tempo_prior(bpm_of(p)))))
         .fold(
             (lag_min, -1.0),
             |best, item| if item.1 > best.1 { item } else { best },
         );
-    let (mut period, mut score) = periodicity.refine(coarse);
+    let (mut period, mut score) = periodicity.refine_in_range(coarse, lag_min, top);
     if score < MIN_SUPPORT {
         return None;
     }
     // Hits on every half beat as strong as those on the beat: the pulse is
     // really twice as fast.
-    while period / 2.0 >= lag_min {
+    // Refinement spans half a hop. Include the boundary when the estimated
+    // half-period misses it by less than that resolution.
+    while period / 2.0 + 0.5 >= lag_min {
         let offbeat = periodicity.offbeat(period).unwrap_or(0.0);
-        let (faster, faster_score) = periodicity.refine(period / 2.0);
-        if faster < lag_min || offbeat < DOUBLE_TAKEOVER * score {
+        let (faster, faster_score) = periodicity.refine_in_range(period / 2.0, lag_min, top);
+        if faster >= period || faster_score < MIN_SUPPORT || offbeat < DOUBLE_TAKEOVER * score {
             break;
         }
         (period, score) = (faster, faster_score);
@@ -543,6 +550,19 @@ mod tests {
                     "{rate} Hz {bpm} BPM confidence {}",
                     estimate.confidence
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn even_clicks_at_the_tempo_boundaries_keep_all_beats() {
+        for rate in [44_100, 48_000] {
+            for bpm in [MIN_BPM, MAX_BPM] {
+                let frames = click_loop(rate, bpm, 8, 0, |_| 0.8);
+                let estimate = detect_tempo(&frames, rate).unwrap();
+                assert!((estimate.bpm - bpm).abs() <= 1.0, "{rate}: {estimate:?}");
+                assert_beat_phase(&estimate, 0.0, &format!("{rate} Hz {bpm} BPM"));
+                assert_eq!(estimate.beat_frames(0, frames.len() as u64).len(), 8);
             }
         }
     }

@@ -77,7 +77,13 @@ impl FluxStream {
     /// than one window.
     pub fn push(&mut self, chunk: &[StereoFrame]) {
         self.frames += chunk.len() as u64;
-        self.pending.extend(chunk.iter().map(|frame| mono(*frame)));
+        for block in chunk.chunks(self.window) {
+            self.pending.extend(block.iter().map(|frame| mono(*frame)));
+            self.consume_windows();
+        }
+    }
+
+    fn consume_windows(&mut self) {
         let mut at = 0;
         while self.pending.len() - at >= self.window {
             let block = &self.pending[at..at + self.window];
@@ -150,6 +156,15 @@ mod tests {
                 assert_eq!(stream.finish(), whole, "rate {rate} chunk {chunk}");
             }
         }
+    }
+
+    #[test]
+    fn a_large_input_preserves_bounded_mono_scratch() {
+        let mut stream = FluxStream::new(48_000);
+        let initial_capacity = stream.pending.capacity();
+        stream.push(&noise_bursts(40_000));
+        assert_eq!(stream.pending.capacity(), initial_capacity);
+        assert!(stream.pending.len() < stream.window());
     }
 
     #[test]

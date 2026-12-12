@@ -248,12 +248,15 @@ impl Studio {
     fn commit_warp_map(&mut self, track: u64, clip_id: u64, map: daw_core::WarpMap) -> bool {
         let Some(target) = self
             .project
-            .track_mut(track)
-            .and_then(|t| t.all_clips_mut().find(|c| c.id == clip_id))
+            .tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .and_then(|track| track.all_clips().find(|clip| clip.id == clip_id))
         else {
             return false;
         };
-        let ClipKind::Audio(audio) = &mut target.kind else {
+        let mut candidate = target.clone();
+        let ClipKind::Audio(audio) = &mut candidate.kind else {
             return false;
         };
         let Some(warp) = audio.warp.as_mut() else {
@@ -263,6 +266,30 @@ impl Studio {
             return false;
         }
         warp.map = Some(map);
+        let ClipKind::Audio(audio) = &candidate.kind else {
+            unreachable!();
+        };
+        let source_frames = self.media.get(&audio.source).map_or(0, |media| media.frames());
+        let validation = self.arrangement_audio_placement(&candidate, audio).and_then(|placement| {
+            compile_warp_map(
+                audio.warp.as_ref().expect("candidate has warp settings"),
+                &candidate,
+                placement,
+                source_frames,
+                &self.project,
+                self.sample_rate,
+            )
+        });
+        if let Err(error) = validation {
+            self.error = Some(error);
+            return false;
+        }
+        let target = self
+            .project
+            .track_mut(track)
+            .and_then(|track| track.all_clips_mut().find(|clip| clip.id == clip_id))
+            .expect("validated clip still exists");
+        target.kind = candidate.kind;
         self.dirty = true;
         self.restart_for_edit();
         true
@@ -355,7 +382,11 @@ impl Studio {
         let before = start_of(self);
         // The trim works on the saved map, so a map that was only implied by
         // follow tempo is stored first. Both land in the same undo step.
-        self.commit_warp_map(track, clip_id, map);
+        if self.warp_saved_map(clip_id).as_ref() != Some(&map)
+            && !self.commit_warp_map(track, clip_id, map)
+        {
+            return false;
+        }
         self.apply_clip_trim(clip_id, ClipTrimEdge::Left, tick);
         let moved = start_of(self) != before;
         if moved {
@@ -777,18 +808,17 @@ mod warp_marker_tests {
         studio.error = None;
         step(&mut studio, 2, "no-ops");
 
-        // Move: one step. A crossing clamps strictly inside the neighbour.
+        // A legal move adds one step. A move whose clamped position would
+        // exceed the renderable speed leaves both the map and history intact.
         assert!(studio.warp_move_marker(clip, 64_000, 2_880));
         step(&mut studio, 3, "move");
-        assert!(studio.warp_move_marker(clip, 64_000, 9_999));
-        step(&mut studio, 4, "crossing move");
-        assert_eq!(ticks(&studio, clip)[1], (64_000, 3_839));
-        studio.history_step(false);
-        assert_eq!(
-            ticks(&studio, clip)[1],
-            (64_000, 2_880),
-            "undo the crossing"
-        );
+        let before = ticks(&studio, clip);
+        for tick in [0, 9_999] {
+            assert!(!studio.warp_move_marker(clip, 64_000, tick));
+            assert!(studio.error.as_deref().unwrap().contains("supported range"));
+            assert_eq!(ticks(&studio, clip), before);
+            step(&mut studio, 3, "unrenderable drag");
+        }
         studio.history_step(false);
         assert_eq!(ticks(&studio, clip)[1], (64_000, 1_920), "undo the move");
         studio.history_step(true);
