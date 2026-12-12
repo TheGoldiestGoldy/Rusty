@@ -67,6 +67,7 @@
   let countEls = [];
   let stepEls = [];
   let gesture = null;
+  let mousePainted = false;
   let step = 0;
   let shown = -1;
   let nextTime = 0;
@@ -389,7 +390,8 @@
         button.dataset.step = s;
         button.setAttribute("aria-label", `${VOICES[voice]} step ${s + 1}`);
         button.addEventListener("click", (event) => {
-          if (event.detail && event.pointerType === "mouse") return;
+          // A painted mouse stroke already applied the edit on pointerdown.
+          if (event.detail && mousePainted) return;
           rememberPattern();
           const on = !pattern[voice][s];
           setStep(button, on);
@@ -404,9 +406,12 @@
   }
 
   seq.addEventListener("pointerdown", (event) => {
-    if (event.pointerType !== "mouse" || event.button !== 0 || gesture) return;
+    if (gesture) return;
+    mousePainted = false;
+    if (event.pointerType !== "mouse" || event.button !== 0) return;
     const button = event.target.closest(".step");
     if (!button) return;
+    mousePainted = true;
     event.preventDefault();
     button.focus({ preventScroll: true });
     const voice = Number(button.dataset.voice);

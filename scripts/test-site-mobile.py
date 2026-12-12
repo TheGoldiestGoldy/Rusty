@@ -94,6 +94,9 @@ with sync_playwright() as pw:
 
     drag_steps(0, 7)
     expect(row.and_(page.locator('[aria-pressed="true"]'))).to_have_count(8)
+    # Older browsers can dispatch a mouse click without a pointerType.
+    row.nth(7).dispatch_event("click", {"detail": 1})
+    expect(row.and_(page.locator('[aria-pressed="true"]'))).to_have_count(8)
     drag_steps(7, 0)
     expect(row.and_(page.locator('[aria-pressed="true"]'))).to_have_count(0)
     page.locator("#undoBtn").click()
