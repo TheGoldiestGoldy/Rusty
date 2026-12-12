@@ -487,9 +487,12 @@ impl Studio {
                 .instrument
                 .as_ref()
                 .map(|instrument| daw_core::instrument_preset(instrument, "snapshot")),
-            PresetTarget::Rack { track, uid } => self.project.tracks.iter()
-                .find(|candidate| candidate.id == track)?.racks.iter().find(|rack| rack.uid == uid)
-                .map(|rack| daw_core::preset::rack_preset(rack, "snapshot")),
+            PresetTarget::Rack { track, uid } => {
+                self.capture_live_plugin_state(track);
+                self.project.tracks.iter()
+                    .find(|candidate| candidate.id == track)?.racks.iter().find(|rack| rack.uid == uid)
+                    .map(|rack| daw_core::preset::rack_preset(rack, "snapshot"))
+            }
             PresetTarget::Plugin { track, index } => {
                 self.capture_live_plugin_state(track);
                 let params = self
@@ -1040,7 +1043,7 @@ impl Studio {
         let track = self.project.tracks.iter().find(|track| track.id == track_id)
             .ok_or("the selected track is unavailable")?;
         if !track_accepts_rack_preset(track, payload) {
-            return Err("the rack preset needs a compatible track and native devices without sidechains".into());
+            return Err("the rack preset needs a compatible track and devices without sidechains".into());
         }
         let mut missing = None;
         let mut banks = std::collections::BTreeSet::new();
@@ -1059,6 +1062,18 @@ impl Studio {
                     .and_then(sfz_location).is_none_or(|(path, _)| !path.is_file())
             {
                 missing.get_or_insert_with(|| format!("rack preset needs the MULTI-SAMPLER instrument file for {}", device.preset));
+            }
+        });
+        payload.visit_plugins(&mut |insert, _instrument| {
+            if !insert.enabled || missing.is_some() {
+                return;
+            }
+            if !insert.bundle.exists()
+                || !matches!(plugin_format(&insert.bundle), Some("CLAP" | "VST3" | "LV2"))
+            {
+                missing = Some(format!("rack preset needs the plug-in {}", insert.bundle.display()));
+            } else if let Some(reason) = self.plugin_manager.blocked_reason(&insert.bundle) {
+                missing = Some(format!("rack preset plug-in {} is unavailable ({reason})", insert.bundle.display()));
             }
         });
         if let Some(error) = missing {

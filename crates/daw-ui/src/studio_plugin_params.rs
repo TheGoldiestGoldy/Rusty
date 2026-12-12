@@ -43,6 +43,22 @@ impl Studio {
                 touches.push((sequence, track, index, id));
             }
         }
+        for (&(track, uid), key) in &self.live_rack_plugin_controls {
+            let Some(runtime) = self.live_plugin_runtimes.get(key) else { continue; };
+            if !runtime.control.take_dirty_notice() {
+                continue;
+            }
+            self.dirty = true;
+            if let Some(track_model) = self.project.tracks.iter().find(|model| model.id == track) {
+                for rack in &track_model.racks {
+                    let mut contains = false;
+                    rack.visit_plugins(&mut |insert, _instrument| contains |= insert.uid == uid);
+                    if contains {
+                        self.presets.current.remove(&PresetTarget::Rack { track, uid: rack.uid }.key());
+                    }
+                }
+            }
+        }
         for (sequence, track, index, id) in touches {
             self.record_plugin_touch(track, index, sequence, id);
         }

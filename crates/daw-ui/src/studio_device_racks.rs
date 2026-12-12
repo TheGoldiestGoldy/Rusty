@@ -365,8 +365,11 @@ fn track_accepts_rack_preset(track: &Track, rack: &DeviceRack) -> bool {
             .effects
             .iter()
             .all(|effect| effect.sidechain.is_none())
-        && track.racks.iter().all(native_rack_supported)
-        && native_rack_supported(rack)
+        && track
+            .racks
+            .iter()
+            .all(|rack| rack_graph_supported(rack, true))
+        && rack_graph_supported(rack, true)
 }
 
 #[derive(Clone, Default)]

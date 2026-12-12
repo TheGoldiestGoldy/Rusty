@@ -282,4 +282,102 @@ mod rack_plugin_studio_tests {
         drop(control);
         let _ = finish_offline_plugins(std::mem::take(&mut studio.live_plugin_runtimes));
     }
+
+    #[test]
+    fn external_rack_preset_restores_state_and_missing_bundle_recall_is_atomic() {
+        super::plugin_param_tests::with_fixture(|bundle| {
+            let mut insert = super::plugin_param_tests::fixture_insert(bundle.clone());
+            insert.uid = 12;
+            let (mut effect, control, runtime) =
+                prepare_offline_plugin(&insert, 48_000, false).unwrap();
+            let bytes = capture_after_parameter_replay(
+                &mut effect,
+                &control,
+                runtime.bridge_delay_blocks,
+                &[(7, 1.0)],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            drop(effect);
+            runtime.bridge.join().unwrap();
+            let state = daw_core::plugin_state::PluginStateBlob::from_bytes(
+                FORMAT_CLAP,
+                insert.class_id.clone(),
+                48_000,
+                &bytes,
+            )
+            .unwrap();
+            insert.state = Some(state.clone());
+            let mut chain = RackChain::new(11);
+            chain.devices.push(RackDevice::Plugin(Box::new(insert)));
+            let rack = DeviceRack {
+                uid: 10,
+                kind: RackKind::Audio,
+                selector: 0,
+                chains: vec![chain],
+                macros: Default::default(),
+            };
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.view = View::Arrangement;
+            studio.project = Project::new("External rack preset", Tempo::default());
+            studio.project.metronome_enabled = false;
+            studio
+                .project
+                .tracks
+                .push(Track::new(1, "Audio", TrackKind::Audio));
+            studio.selected_track = Some(1);
+            studio
+                .insert_rack_from_library(
+                    &daw_core::preset::rack_preset(&rack, "Saved plug-in"),
+                    "worker preset".into(),
+                    None,
+                )
+                .unwrap();
+            let recalled = &studio.project.tracks[0].racks[0];
+            let rack_uid = recalled.uid;
+            let RackDevice::Plugin(child) = &recalled.chains[0].devices[0] else {
+                panic!("a recalled plug-in")
+            };
+            assert_ne!(child.uid, 12);
+            assert_eq!(child.state.as_ref(), Some(&state));
+            let compiled = studio.compiled_plugin_export_graph().unwrap();
+            let schedule = studio.compiled_arrangement_schedule();
+            stream_export(compiled, &schedule, 0, 256, true, |samples| {
+                assert!(samples.iter().all(|sample| *sample > 0.5));
+                Ok(())
+            })
+            .unwrap();
+
+            let before = daw_core::project_to_json(&studio.project, false).unwrap();
+            let mut unresolved = rack;
+            let RackDevice::Plugin(child) = &mut unresolved.chains[0].devices[0] else {
+                panic!("a saved plug-in")
+            };
+            child.bundle = bundle.with_extension("missing.clap");
+            studio.dirty = false;
+            studio.fx_rebuild_pending = false;
+            let error = studio
+                .insert_rack_from_library(
+                    &daw_core::preset::rack_preset(&unresolved, "Missing plug-in"),
+                    "missing worker preset".into(),
+                    None,
+                )
+                .unwrap_err();
+            assert!(error.contains("rack preset needs the plug-in"), "{error}");
+            assert_eq!(
+                daw_core::project_to_json(&studio.project, false).unwrap(),
+                before
+            );
+            assert_eq!(
+                studio.presets.current[&PresetTarget::Rack {
+                    track: 1,
+                    uid: rack_uid
+                }
+                .key()]
+                    .id,
+                "worker preset"
+            );
+            assert!(!studio.dirty && !studio.fx_rebuild_pending);
+        });
+    }
 }
