@@ -1901,6 +1901,22 @@ impl AudioGraph {
         })
     }
 
+    /// Realtime frames missed by resident Arrangement warp voices.
+    pub fn warp_underrun_frames(&self) -> u64 {
+        self.nodes
+            .iter()
+            .filter_map(|node| match &node.source {
+                Source::ClipLane(lane) => Some(lane.clips.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|clip| match clip {
+                LaneClipSource::Warped(voice) => Some(u64::from(voice.underruns())),
+                _ => None,
+            })
+            .sum()
+    }
+
     fn offline_media_sources(&self) -> impl Iterator<Item = &OfflineLaneClip> {
         self.nodes.iter().flat_map(|node| {
             node.source.offline_lane_clips().chain(

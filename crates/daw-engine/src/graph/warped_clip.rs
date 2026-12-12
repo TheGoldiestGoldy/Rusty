@@ -16,24 +16,19 @@
 //!   Registration wakes them from the control thread; the callback never
 //!   signals anything.
 //! * **Seek / loop wrap / restart**: the callback bumps a generation and posts
-//!   the new clip-relative position. Until the worker has primed there (pre-roll
-//!   plus discarding the start-up part, off the callback) the voice outputs
-//!   silence rather than stale audio. Realtime playback therefore has a short
-//!   dropout after a jump; offline rendering waits instead.
-//! * **Adapter resets**: when the algorithm reports a reset (non-finite or
-//!   runaway output), the worker restarts it at the source position the
-//!   algorithm reports and does not publish the damaged chunk. That is a
-//!   dropout, like a jump.
+//!   the new clip-relative position. A prepared loop wrap reads the seam ring
+//!   while the worker primes the main ring. An unprepared jump plays silence
+//!   until ready in realtime, and waits in offline rendering.
+//! * **Adapter resets**: the worker discards damaged output and restarts at
+//!   the mapped position of the unwritten chunk.
 //! * **Export start convention**: [`WarpMode::Offline`] always starts the voice
 //!   at the clip's first frame, whatever the playhead. A jump during export is
 //!   honoured, and gives the same bits as a voice created at that position.
 //! * **Determinism**: the worker's output for a given start position and
 //!   parameters is a pure function of the source (see `GridStretcher`), so an
 //!   offline render never depends on thread timing.
-//! * **Not supported yet**: reversed playback, loop-seam crossfades (the seam
-//!   partner is silent), streamed or disk-backed sources and mid-clip tempo
-//!   ramps (slice 5). Resident sources only. Loop wrap still plays a short
-//!   silent priming gap (see the slice-4 handoff).
+//! * **Source support**: warped voices read resident, forward sources.
+//!   The regular lane overlap fade has a silent partner for warped clips.
 //!
 //! Construction allocates and takes locks; build and drop on the control
 //! thread. Dropping never blocks on a worker.
@@ -229,7 +224,32 @@ struct Geometry {
     map: Option<Arc<WarpPlaybackMap>>,
 }
 
-/// Worker-owned rendering state, behind the job's mutex.
+impl Geometry {
+    fn source_at(&self, output: u64) -> u64 {
+        if let Some(map) = self.map.as_ref() {
+            return map
+                .source_at(i128::from(output))
+                .round()
+                .clamp(0.0, u64::MAX as f64) as u64;
+        }
+        let speed = self
+            .params
+            .speed
+            .clamp(daw_stretch::MIN_SPEED, daw_stretch::MAX_SPEED);
+        self.source_offset + (output as f64 * speed).round() as u64
+    }
+
+    fn bounded_source<'a>(&self, source: &'a [StereoFrame]) -> &'a [StereoFrame] {
+        let end = self
+            .map
+            .as_ref()
+            .and_then(|map| map.points.last())
+            .and_then(|anchor| usize::try_from(anchor.source_frame).ok())
+            .unwrap_or(source.len());
+        &source[..source.len().min(end)]
+    }
+}
+
 /// A crossfade in progress: the standby stretcher's next scheduled quantum
 /// and the speed it was primed at.
 #[derive(Clone, Copy)]
@@ -246,38 +266,35 @@ enum MappedRender {
     Failed,
 }
 
-struct Work {
+/// The same renderer supplies both the main ring and a prepared loop seam.
+struct WarpRenderer {
     adapter: GridStretcher,
-    source: Arc<[StereoFrame]>,
-    geometry: Geometry,
-    /// Output frames discarded after each (re)start.
-    skip: usize,
-    /// Adapter reset count seen at the last (re)start.
+    standby: GridStretcher,
     resets: u32,
-    /// Resets since the last chunk was published.
-    reset_streak: u32,
-    /// Standby algorithm for the seam buffer (own state, same seed).
-    seam_adapter: GridStretcher,
-    /// Seam request generation already handled.
-    seam_generation: u64,
-    /// Last request handled.
-    current: u64,
-    generation: u64,
-    /// Next clip-relative frame to render.
-    write: u64,
-    /// Output frame at which the next scheduled adapter quantum begins.
     scheduled_quantum_output: i128,
-    /// Map speed the current stream was primed at.
     primed_speed: f64,
-    /// Active crossfade into the re-primed stream held in `seam_adapter`.
     fade: Option<Fade>,
     fade_old: [Vec<f32>; 2],
     fade_new: [Vec<f32>; 2],
-    /// Discarded start-up output of a standby prime; never published.
     prime_scratch: [Vec<f32>; 2],
-    failed: bool,
     left: Vec<f32>,
     right: Vec<f32>,
+}
+
+/// Worker-owned state, behind the job's mutex.
+struct Work {
+    source: Arc<[StereoFrame]>,
+    geometry: Geometry,
+    sample_rate: u32,
+    renderer: WarpRenderer,
+    // Allocated by the worker on the first seam request, then reused.
+    seam_renderer: Option<WarpRenderer>,
+    reset_streak: u32,
+    seam_generation: u64,
+    current: u64,
+    generation: u64,
+    write: u64,
+    failed: bool,
 }
 
 /// One live voice as seen by the pool.
@@ -386,16 +403,6 @@ impl WarpedLaneClip {
         }
         let source_id = source.as_ptr() as usize;
         let length = placement.end_frame.saturating_sub(placement.start_frame);
-        let mut adapter = GridStretcher::new(2, sample_rate, params.seed)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let mut seam_adapter = GridStretcher::new(2, sample_rate, params.seed)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        adapter.set_tonality_hz(params.tonality_hz);
-        seam_adapter.set_tonality_hz(params.tonality_hz);
-        let initial_speed = map
-            .as_ref()
-            .map_or(params.speed, |map| map.speed_for_quantum(0));
-        let skip = compensation_frames(&adapter, initial_speed);
         let (expected_position, first) = match playhead.checked_sub(placement.start_frame) {
             Some(relative) if relative < length => (playhead, relative),
             _ => (placement.start_frame, 0),
@@ -413,7 +420,6 @@ impl WarpedLaneClip {
             seam_ready: AtomicU64::new(0),
         });
         let mut work = Work {
-            adapter,
             source,
             geometry: Geometry {
                 source_offset: placement.source_offset_frames,
@@ -421,29 +427,15 @@ impl WarpedLaneClip {
                 params,
                 map,
             },
-            skip,
-            resets: 0,
+            sample_rate,
+            renderer: WarpRenderer::new(sample_rate, params)?,
+            seam_renderer: None,
             reset_streak: 0,
-            seam_adapter,
             seam_generation: 0,
             current: u64::MAX,
             generation: 0,
             write: first,
-            scheduled_quantum_output: 0,
-            primed_speed: initial_speed,
-            fade: None,
-            fade_old: [
-                vec![0.0; daw_stretch::QUANTUM],
-                vec![0.0; daw_stretch::QUANTUM],
-            ],
-            fade_new: [
-                vec![0.0; daw_stretch::QUANTUM],
-                vec![0.0; daw_stretch::QUANTUM],
-            ],
-            prime_scratch: [vec![0.0; CHUNK], vec![0.0; CHUNK]],
             failed: false,
-            left: vec![0.0; CHUNK],
-            right: vec![0.0; CHUNK],
         };
         // Fill the initial realtime lead before the graph is published. This
         // is control-thread work: it avoids advancing Play into a silent ring
@@ -635,7 +627,7 @@ impl WarpedLaneClip {
     /// Adapter resets seen by this voice.
     #[cfg(test)]
     fn resets_seen(&self) -> u32 {
-        lock(&self.job.work).resets
+        lock(&self.job.work).renderer.resets
     }
 }
 
@@ -698,8 +690,10 @@ impl Work {
             self.current = request;
             self.generation = request >> GENERATION_SHIFT;
             self.write = request & POSITION_MASK;
-            let first = self.timeline_source(self.write);
-            if !self.prime(first) {
+            if !self
+                .renderer
+                .prime(&self.geometry, &self.source, self.write)
+            {
                 return self.fail(shared);
             }
             shared
@@ -709,8 +703,7 @@ impl Work {
             return true;
         }
         let seam = shared.seam_request.load(Ordering::Acquire);
-        // The standby stretcher belongs to the fade until it completes.
-        if self.fade.is_none() && seam >> GENERATION_SHIFT != self.seam_generation {
+        if seam >> GENERATION_SHIFT != self.seam_generation {
             self.seam_generation = seam >> GENERATION_SHIFT;
             self.prime_seam(shared, self.seam_generation, seam & POSITION_MASK);
             renders.fetch_add(1, Ordering::Relaxed);
@@ -724,38 +717,29 @@ impl Work {
             return false;
         }
         let n = CHUNK.min((end - self.write) as usize);
-        let fade_reset = if let Some(map) = self.geometry.map.clone() {
-            match self.render_mapped(&map, n) {
-                MappedRender::Complete => false,
-                MappedRender::Reset => true,
-                MappedRender::Failed => return self.fail(shared),
+        match self
+            .renderer
+            .render(&self.geometry, &self.source, self.write, n)
+        {
+            MappedRender::Complete => {}
+            MappedRender::Reset => {
+                // Restart the unwritten chunk without publishing damaged audio.
+                self.reset_streak += 1;
+                if self.reset_streak > MAX_RESET_RESTARTS
+                    || !self
+                        .renderer
+                        .prime(&self.geometry, &self.source, self.write)
+                {
+                    return self.fail(shared);
+                }
+                renders.fetch_add(1, Ordering::Relaxed);
+                return true;
             }
-        } else {
-            let _ = self.adapter.render(
-                &mut [&mut self.left[..n], &mut self.right[..n]],
-                |start, out| read_source(&self.source, start, out),
-            );
-            false
-        };
-        if fade_reset || self.adapter.resets() != self.resets {
-            // The chunk is damaged. Restart without publishing its contents.
-            self.reset_streak += 1;
-            if self.reset_streak > MAX_RESET_RESTARTS {
-                return self.fail(shared);
-            }
-            // Restart where a jump to the unwritten output frame would start:
-            // the adapter's own read position is ahead of the output by its
-            // latency, so it would shift the timeline.
-            let at = self.timeline_source(self.write);
-            if !self.prime(at) {
-                return self.fail(shared);
-            }
-            renders.fetch_add(1, Ordering::Relaxed);
-            return true;
+            MappedRender::Failed => return self.fail(shared),
         }
         for i in 0..n {
-            let bits =
-                (u64::from(self.left[i].to_bits()) << 32) | u64::from(self.right[i].to_bits());
+            let bits = (u64::from(self.renderer.left[i].to_bits()) << 32)
+                | u64::from(self.renderer.right[i].to_bits());
             shared.ring[(self.write as usize + i) % RING_FRAMES].store(bits, Ordering::Relaxed);
         }
         self.write += n as u64;
@@ -767,69 +751,154 @@ impl Work {
         true
     }
 
-    /// Source frame that clip-relative output frame `output` plays from.
-    fn timeline_source(&self, output: u64) -> u64 {
-        if let Some(map) = self.geometry.map.as_ref() {
-            return map
-                .source_at(i128::from(output))
-                .round()
-                .clamp(0.0, u64::MAX as f64) as u64;
+    /// Fills the seam buffer for `target` (clip-relative). Leaves it not ready
+    /// when the target is past the clip or the standby cannot start.
+    fn prime_seam(&mut self, shared: &Shared, generation: u64, target: u64) {
+        shared
+            .seam_ready
+            .store(pack(generation, 0), Ordering::Release);
+        let count = (SEAM_FRAMES as u64).min(self.geometry.length.saturating_sub(target)) as usize;
+        if count == 0 {
+            return;
         }
-        let speed = self
-            .geometry
-            .params
-            .speed
-            .clamp(daw_stretch::MIN_SPEED, daw_stretch::MAX_SPEED);
-        self.geometry.source_offset + (output as f64 * speed).round() as u64
+        if self.seam_renderer.is_none() {
+            self.seam_renderer = WarpRenderer::new(self.sample_rate, self.geometry.params).ok();
+        }
+        let Some(renderer) = self.seam_renderer.as_mut() else {
+            return;
+        };
+        if !renderer.prime(&self.geometry, &self.source, target) {
+            return;
+        }
+        let mut done = 0;
+        while done < count {
+            let n = CHUNK.min(count - done);
+            if !matches!(
+                renderer.render(&self.geometry, &self.source, target + done as u64, n),
+                MappedRender::Complete
+            ) {
+                return;
+            }
+            for i in 0..n {
+                let bits = (u64::from(renderer.left[i].to_bits()) << 32)
+                    | u64::from(renderer.right[i].to_bits());
+                shared.seam_ring[done + i].store(bits, Ordering::Relaxed);
+            }
+            done += n;
+        }
+        shared
+            .seam_ready
+            .store(pack(generation, count as u64), Ordering::Release);
     }
 
-    /// Starts the algorithm at `source_frame` and discards the start-up part.
-    fn prime(&mut self, source_frame: u64) -> bool {
+    fn fail(&mut self, shared: &Shared) -> bool {
+        self.failed = true;
+        shared.failed.store(true, Ordering::Release);
+        false
+    }
+}
+
+impl WarpRenderer {
+    fn new(sample_rate: u32, params: WarpParams) -> io::Result<Self> {
+        let make_adapter = || {
+            let mut adapter = GridStretcher::new(2, sample_rate, params.seed)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            adapter.set_tonality_hz(params.tonality_hz);
+            Ok::<_, io::Error>(adapter)
+        };
+        Ok(Self {
+            adapter: make_adapter()?,
+            standby: make_adapter()?,
+            resets: 0,
+            scheduled_quantum_output: 0,
+            primed_speed: 1.0,
+            fade: None,
+            fade_old: std::array::from_fn(|_| vec![0.0; daw_stretch::QUANTUM]),
+            fade_new: std::array::from_fn(|_| vec![0.0; daw_stretch::QUANTUM]),
+            prime_scratch: std::array::from_fn(|_| vec![0.0; CHUNK]),
+            left: vec![0.0; CHUNK],
+            right: vec![0.0; CHUNK],
+        })
+    }
+
+    fn prime(&mut self, geometry: &Geometry, source: &[StereoFrame], at: u64) -> bool {
         self.fade = None;
-        let speed = self
-            .geometry
-            .map
-            .as_ref()
-            .map_or(self.geometry.params.speed, |map| {
-                map.speed_for_quantum(i128::from(self.write))
-            });
-        self.skip = compensation_frames(&self.adapter, speed);
-        let mut params = self.geometry.params;
-        params.speed = speed;
+        let mut params = geometry.params;
+        if let Some(map) = &geometry.map {
+            params.speed = map.speed_for_quantum(i128::from(at));
+        }
+        let skip = compensation_frames(&self.adapter, params.speed);
         let started = prime_adapter(
             &mut self.adapter,
-            &self.source,
+            geometry.bounded_source(source),
             params,
-            self.skip,
-            source_frame,
+            skip,
+            geometry.source_at(at),
             &mut self.left,
             &mut self.right,
         );
         self.resets = self.adapter.resets();
         if started {
-            self.primed_speed = speed;
+            self.primed_speed = params.speed;
             self.scheduled_quantum_output =
-                i128::from(self.write) + self.adapter.pending_output_frames() as i128;
+                i128::from(at) + self.adapter.pending_output_frames() as i128;
         }
         started
+    }
+
+    fn render(
+        &mut self,
+        geometry: &Geometry,
+        source: &[StereoFrame],
+        at: u64,
+        n: usize,
+    ) -> MappedRender {
+        let source = geometry.bounded_source(source);
+        if let Some(map) = &geometry.map {
+            let outcome = self.render_mapped(geometry, source, map, at, n);
+            if !matches!(outcome, MappedRender::Complete) {
+                return outcome;
+            }
+        } else if self
+            .adapter
+            .render(
+                &mut [&mut self.left[..n], &mut self.right[..n]],
+                |start, out| {
+                    read_source(source, start, out);
+                },
+            )
+            .is_err()
+        {
+            return MappedRender::Failed;
+        }
+        if self.adapter.resets() == self.resets {
+            MappedRender::Complete
+        } else {
+            MappedRender::Reset
+        }
     }
 
     /// Re-primes the standby stretcher at output frame `at` (speed `speed`)
     /// and starts the crossfade. Its skip uses the new speed, which removes the
     /// start-up error that a fixed skip leaves after a speed change.
-    fn begin_fade(&mut self, at: u64, speed: f64) -> bool {
-        let source = self.timeline_source(at);
-        let skip = compensation_frames(&self.seam_adapter, speed);
-        let mut params = self.geometry.params;
+    fn begin_fade(
+        &mut self,
+        geometry: &Geometry,
+        source: &[StereoFrame],
+        at: u64,
+        speed: f64,
+    ) -> bool {
+        let skip = compensation_frames(&self.standby, speed);
+        let mut params = geometry.params;
         params.speed = speed;
         // Own scratch: the chunk buffers already hold this chunk's pre-knot output.
         let [scratch_left, scratch_right] = &mut self.prime_scratch;
         if !prime_adapter(
-            &mut self.seam_adapter,
-            &self.source,
+            &mut self.standby,
+            source,
             params,
             skip,
-            source,
+            geometry.source_at(at),
             scratch_left,
             scratch_right,
         ) {
@@ -837,18 +906,24 @@ impl Work {
         }
         self.fade = Some(Fade {
             knot: at,
-            quantum: i128::from(at) + self.seam_adapter.pending_output_frames() as i128,
+            quantum: i128::from(at) + self.standby.pending_output_frames() as i128,
             speed,
-            resets: self.seam_adapter.resets(),
+            resets: self.standby.resets(),
         });
         true
     }
 
-    /// Renders `n` output frames from `self.write` on the mapped schedule,
+    /// Renders `n` output frames from `base` on the mapped schedule,
     /// crossfading at speed knots. Fade boundaries are absolute output frames,
     /// so the output does not depend on how the worker chunks the render.
-    fn render_mapped(&mut self, map: &WarpPlaybackMap, n: usize) -> MappedRender {
-        let base = self.write;
+    fn render_mapped(
+        &mut self,
+        geometry: &Geometry,
+        source: &[StereoFrame],
+        map: &WarpPlaybackMap,
+        base: u64,
+        n: usize,
+    ) -> MappedRender {
         let mut done = 0usize;
         while done < n {
             let at = base + done as u64;
@@ -857,7 +932,7 @@ impl Work {
             if self.fade.is_none() && at.is_multiple_of(daw_stretch::QUANTUM as u64) {
                 let speed = map.speed_for_quantum(i128::from(at));
                 if (speed / self.primed_speed - 1.0).abs() > KNOT_RATIO
-                    && !self.begin_fade(at, speed)
+                    && !self.begin_fade(geometry, source, at, speed)
                 {
                     return MappedRender::Failed;
                 }
@@ -879,7 +954,7 @@ impl Work {
                             *output += daw_stretch::QUANTUM as i128;
                             speed
                         },
-                        |start, out| read_source(&self.source, start, out),
+                        |start, out| read_source(source, start, out),
                     );
                     done += piece;
                 }
@@ -894,20 +969,19 @@ impl Work {
                             *output += daw_stretch::QUANTUM as i128;
                             speed
                         },
-                        |start, out| read_source(&self.source, start, out),
+                        |start, out| read_source(source, start, out),
                     );
                     let [new_left, new_right] = &mut self.fade_new;
-                    let _ = self.seam_adapter.render_scheduled(
+                    let _ = self.standby.render_scheduled(
                         &mut [&mut new_left[..piece], &mut new_right[..piece]],
                         |_| {
                             let speed = map.speed_for_quantum(fade.quantum);
                             fade.quantum += daw_stretch::QUANTUM as i128;
                             speed
                         },
-                        |start, out| read_source(&self.source, start, out),
+                        |start, out| read_source(source, start, out),
                     );
-                    if self.adapter.resets() != self.resets
-                        || self.seam_adapter.resets() != fade.resets
+                    if self.adapter.resets() != self.resets || self.standby.resets() != fade.resets
                     {
                         return MappedRender::Reset;
                     }
@@ -923,7 +997,7 @@ impl Work {
                     done += piece;
                     if at + piece as u64 == fade.knot + KNOT_FADE {
                         // The re-primed stream becomes the voice's stream.
-                        std::mem::swap(&mut self.adapter, &mut self.seam_adapter);
+                        std::mem::swap(&mut self.adapter, &mut self.standby);
                         self.fade = None;
                         self.scheduled_quantum_output = fade.quantum;
                         self.primed_speed = fade.speed;
@@ -935,83 +1009,6 @@ impl Work {
             }
         }
         MappedRender::Complete
-    }
-
-    /// Fills the seam buffer for `target` (clip-relative). Leaves it not ready
-    /// when the target is past the clip or the standby cannot start.
-    fn prime_seam(&mut self, shared: &Shared, generation: u64, target: u64) {
-        shared
-            .seam_ready
-            .store(pack(generation, 0), Ordering::Release);
-        let count = (SEAM_FRAMES as u64).min(self.geometry.length.saturating_sub(target)) as usize;
-        if count == 0 {
-            return;
-        }
-        let first = self.timeline_source(target);
-        let speed = self
-            .geometry
-            .map
-            .as_ref()
-            .map_or(self.geometry.params.speed, |map| {
-                map.speed_for_quantum(i128::from(target))
-            });
-        let skip = compensation_frames(&self.seam_adapter, speed);
-        let mut params = self.geometry.params;
-        params.speed = speed;
-        if !prime_adapter(
-            &mut self.seam_adapter,
-            &self.source,
-            params,
-            skip,
-            first,
-            &mut self.left,
-            &mut self.right,
-        ) {
-            return;
-        }
-        let resets = self.seam_adapter.resets();
-        let mut done = 0;
-        while done < count {
-            let n = CHUNK.min(count - done);
-            if let Some(map) = self.geometry.map.as_ref() {
-                let quantum_output = i128::from(target)
-                    + self.seam_adapter.pending_output_frames() as i128
-                    + done as i128;
-                let mut quantum_output = quantum_output;
-                let _ = self.seam_adapter.render_scheduled(
-                    &mut [&mut self.left[..n], &mut self.right[..n]],
-                    |_| {
-                        let speed = map.speed_for_quantum(quantum_output);
-                        quantum_output += daw_stretch::QUANTUM as i128;
-                        speed
-                    },
-                    |start, out| read_source(&self.source, start, out),
-                );
-            } else {
-                let _ = self.seam_adapter.render(
-                    &mut [&mut self.left[..n], &mut self.right[..n]],
-                    |start, out| read_source(&self.source, start, out),
-                );
-            }
-            if self.seam_adapter.resets() != resets {
-                return;
-            }
-            for i in 0..n {
-                let bits =
-                    (u64::from(self.left[i].to_bits()) << 32) | u64::from(self.right[i].to_bits());
-                shared.seam_ring[done + i].store(bits, Ordering::Relaxed);
-            }
-            done += n;
-        }
-        shared
-            .seam_ready
-            .store(pack(generation, count as u64), Ordering::Release);
-    }
-
-    fn fail(&mut self, shared: &Shared) -> bool {
-        self.failed = true;
-        shared.failed.store(true, Ordering::Release);
-        false
     }
 }
 
@@ -1255,16 +1252,25 @@ mod tests {
         let source = burst_source(100_000, 30_000);
         let voice = voice_at(&source, 3.0, 0.0, WarpMode::Offline, 1_000, 1_000);
         let mut work = lock(&voice.job.work);
-        work.write = 8_000;
-        let source_frame = work.timeline_source(work.write);
+        let Work {
+            renderer,
+            geometry,
+            source,
+            ..
+        } = &mut *work;
+        let at = 8_000;
+        let source_frame = geometry.source_at(at);
         assert_eq!(source_frame, 24_000);
-        assert!(work.prime(source_frame));
-        let expected_skip = (work.adapter.input_latency() as f64 / 3.0
-            + work.adapter.output_latency() as f64)
-            .round() as usize;
-        assert_eq!(work.skip, expected_skip);
-        let advanced = work.adapter.quantum_index() * daw_stretch::QUANTUM as u64 * 3;
-        assert_eq!(work.adapter.source_position(), source_frame + advanced);
+        assert!(renderer.prime(geometry, source, at));
+        let adapter = &renderer.adapter;
+        let expected_skip =
+            (adapter.input_latency() as f64 / 3.0 + adapter.output_latency() as f64).round() as u64;
+        let quanta = expected_skip.div_ceil(daw_stretch::QUANTUM as u64);
+        assert_eq!(adapter.quantum_index(), quanta);
+        assert_eq!(
+            adapter.source_position(),
+            source_frame + quanta * daw_stretch::QUANTUM as u64 * 3
+        );
     }
 
     /// Export convention: an offline voice renders from its clip start, so
@@ -1492,17 +1498,22 @@ mod tests {
         )
         .unwrap();
         let mut work = lock(&voice.job.work);
-        let write = work.write;
-        let timeline = work.timeline_source(write);
-        assert!(work.prime(timeline));
-        let pending = work.adapter.pending_output_frames() as i128;
+        let Work {
+            renderer,
+            geometry,
+            source,
+            write,
+            ..
+        } = &mut *work;
+        assert!(renderer.prime(geometry, source, *write));
+        let pending = renderer.adapter.pending_output_frames() as i128;
         assert!(
             pending > 0,
             "priming left nothing buffered; the test would be vacuous"
         );
         assert_eq!(
-            work.scheduled_quantum_output,
-            i128::from(write) + pending,
+            renderer.scheduled_quantum_output,
+            i128::from(*write) + pending,
             "the next quantum must start after the buffered output"
         );
     }
@@ -1741,6 +1752,116 @@ mod tests {
         let got = render(&mut voice, target, 4000);
         assert_eq!(voice.underruns(), before, "a prepared jump underran");
         assert_eq!(bits(&got), bits(&want));
+    }
+
+    #[test]
+    fn prepared_mapped_jump_matches_restart_across_a_speed_knot() {
+        let _serial = serial();
+        let target = 11_037;
+        let mut samples = burst_source(90_000, 12_500).to_vec();
+        for (frame, other) in samples.iter_mut().zip(burst_source(90_000, 17_000).iter()) {
+            frame.left += other.left;
+            frame.right += other.right;
+        }
+        let source: Arc<[StereoFrame]> = samples.into();
+        let map = Arc::new(
+            WarpPlaybackMap::new(vec![
+                WarpMapPoint {
+                    output_frame: 0,
+                    source_frame: 0,
+                },
+                WarpMapPoint {
+                    output_frame: 12_000,
+                    source_frame: 12_000,
+                },
+                WarpMapPoint {
+                    output_frame: 60_000,
+                    source_frame: 84_000,
+                },
+            ])
+            .unwrap(),
+        );
+        let build = |mode| {
+            WarpedLaneClip::new_mapped(
+                placement(0, 60_000, 0),
+                Arc::clone(&source),
+                RATE,
+                WarpParams {
+                    speed: 1.0,
+                    semitones: 2.0,
+                    seed: 3,
+                    tonality_hz: 0.0,
+                },
+                mode,
+                0,
+                Arc::clone(&map),
+            )
+            .unwrap()
+        };
+        let mut reference = build(WarpMode::Offline);
+        let _ = render(&mut reference, 0, 128);
+        let want = render(&mut reference, target, 4_000);
+        assert!(want.iter().any(|frame| frame.left.abs() > 0.05));
+
+        let mut voice = build(WarpMode::Realtime);
+        voice.prepare_jump_to(target);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while voice.seam_frames_ready() < 4_000 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(voice.seam_frames_ready() >= 4_000);
+        let _ = render(&mut voice, 0, 128);
+        let got = render(&mut voice, target, 4_000);
+        assert_eq!(voice.underruns(), 0);
+        assert_eq!(bits(&got), bits(&want));
+    }
+
+    #[test]
+    fn mapped_source_end_hides_unrelated_audio_that_follows_it() {
+        let _serial = serial();
+        let end = 20_000;
+        let dry = burst_source(40_000, 19_900);
+        let mut loud = dry.to_vec();
+        for frame in &mut loud[end..] {
+            *frame = StereoFrame {
+                left: 0.75,
+                right: -0.75,
+            };
+        }
+        let map = Arc::new(
+            WarpPlaybackMap::new(vec![
+                WarpMapPoint {
+                    output_frame: 0,
+                    source_frame: 0,
+                },
+                WarpMapPoint {
+                    output_frame: end as u64,
+                    source_frame: end as u64,
+                },
+            ])
+            .unwrap(),
+        );
+        let build = |source| {
+            WarpedLaneClip::new_mapped(
+                placement(0, end as u64, 0),
+                source,
+                RATE,
+                WarpParams {
+                    speed: 1.0,
+                    semitones: 3.0,
+                    seed: 3,
+                    tonality_hz: 0.0,
+                },
+                WarpMode::Offline,
+                0,
+                Arc::clone(&map),
+            )
+            .unwrap()
+        };
+        let quiet_only = render(&mut build(dry), 0, end as u64);
+        let loud_tail = render(&mut build(loud.into()), 0, end as u64);
+        assert!(quiet_only.iter().any(|frame| frame.left.abs() > 0.05));
+        assert_eq!(bits(&quiet_only), bits(&loud_tail));
     }
 
     #[test]

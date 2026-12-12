@@ -2070,7 +2070,6 @@ mod export_tests {
         graph.set_sequencer(ArrangementSequencer::new(&schedule));
         let (mut controller, mut engine) = daw_engine::create_engine(graph);
         controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
-        controller.seek_arrangement(0, 1).unwrap();
         controller.immediate(EngineCommand::Play).unwrap();
         let mut played = Vec::new();
         let mut buffer = vec![0.0_f32; 441 * 2];
@@ -2080,7 +2079,8 @@ mod export_tests {
             std::thread::sleep(std::time::Duration::from_micros(9_188));
         }
         played.truncate(exported.len());
-        assert!(exported.iter().any(|s| s.abs() > 1e-4), "the Tonal clip is silent");
+        assert!(window_peak(0..512) > 0.01, "the first transient is missing");
+        assert_eq!(engine.graph().warp_underrun_frames(), 0);
         let first = exported.iter().zip(&played).position(|(a, b)| a != b);
         assert_eq!(first, None, "Tonal export and playback differ");
         let _ = fs::remove_dir_all(dir);
