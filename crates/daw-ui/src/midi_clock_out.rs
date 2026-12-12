@@ -287,3 +287,71 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod alsa_clock_test {
+    use super::*;
+    use daw_engine::{EngineCommand, GraphBuilder, NodeSpec};
+    use midir::{Ignore, MidiInput, os::unix::VirtualInput};
+
+    #[test]
+    #[ignore = "requires a working ALSA sequencer; creates only a private virtual destination"]
+    fn virtual_alsa_clock_port_receives_start_pulses_and_stop() {
+        let marker = format!("rusty-clock-test-{}", std::process::id());
+        let mut input = MidiInput::new(&marker).unwrap();
+        input.ignore(Ignore::None);
+        let (tx, rx) = mpsc::channel();
+        let _port = input
+            .create_virtual(
+                &marker,
+                move |_, bytes, _| {
+                    let _ = tx.send(bytes.to_vec());
+                },
+                (),
+            )
+            .unwrap();
+        let list = MidiOutput::new("rusty-clock-test-list").unwrap();
+        let name = list
+            .ports()
+            .iter()
+            .filter_map(|p| list.port_name(p).ok())
+            .find(|name| name.contains(&marker))
+            .unwrap();
+        let mut output = ClockPort::open(name).unwrap();
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::master(9));
+        let (mut controller, mut engine) = daw_engine::create_engine(builder.build().unwrap());
+        let map = TempoMap::default();
+        output
+            .sync(Some(controller.telemetry()), &map, 48_000, 0)
+            .unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut samples = [0.; 960];
+        let start = std::time::Instant::now();
+        for index in 0..24 {
+            engine.process_interleaved_at(&mut samples, 2, live_clock_ns());
+            thread::sleep(
+                (Duration::from_millis((index + 1) * 10)).saturating_sub(start.elapsed()),
+            );
+        }
+        controller.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved_at(&mut samples, 2, live_clock_ns());
+        drop(output);
+        let mut messages = Vec::new();
+        loop {
+            let msg = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let stopped = msg == [0xfc];
+            messages.push(msg);
+            if stopped {
+                break;
+            }
+        }
+        assert_eq!(messages.first().unwrap(), &[0xfa]);
+        let pulses = messages
+            .iter()
+            .filter(|msg| msg.as_slice() == [0xf8])
+            .count();
+        assert!(pulses >= 2, "{messages:?}");
+        eprintln!("private ALSA destination received Start, {pulses} timing clocks, Stop");
+    }
+}

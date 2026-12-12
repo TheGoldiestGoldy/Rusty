@@ -542,6 +542,16 @@ impl Studio {
             return;
         }
         self.midi_last_scan = Some(now);
+        // ALSA may accept a send after its subscriber disappears. Reconcile
+        // explicitly so a replug starts from a fresh transport position.
+        if !self.midi_clock_outputs.is_empty() {
+            let outputs = Self::midi_output_ports();
+            self.midi_clock_outputs.retain(|name, _| {
+                let present = outputs.contains(name);
+                if !present { self.error = Some(format!("MIDI clock output disconnected: {name}")); }
+                present
+            });
+        }
         let available = Self::midi_input_ports();
         for port in &available {
             let setting = self.midi_port_setting(port);
