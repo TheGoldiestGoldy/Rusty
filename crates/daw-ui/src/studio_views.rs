@@ -28,6 +28,9 @@ enum TempoLaneEdit {
     Meter(u32, TimeSignature),
 }
 
+/// ctx-memory key of the frozen snap while a tempo point is being dragged.
+const TEMPO_DRAG_FROZEN: &str = "arrangement_tempo_drag_frozen";
+
 fn tempo_lane_ui(
     ui: &mut egui::Ui,
     lane: Rect,
@@ -38,6 +41,11 @@ fn tempo_lane_ui(
     editable: bool,
 ) -> Option<TempoLaneEdit> {
     let left = lane.left() + TRACK_HEADER_W;
+    // A point drag freezes the snap and scale it started with; zoom waits.
+    let frozen_key = egui::Id::new(TEMPO_DRAG_FROZEN);
+    let live = EditGestureSnap { grid, enabled: snap, px_per_quarter: zoom, scroll_x: 0.0, time_origin_x: left };
+    let frozen = ui.ctx().data(|data| data.get_temp::<EditGestureSnap<ArrangeGrid>>(frozen_key));
+    let (grid, snap, point_zoom) = frozen.map_or((grid, snap, zoom), |f| (f.grid, f.enabled, f.px_per_quarter));
     let graph = Rect::from_min_max(Pos2::new(left, lane.top()), lane.max);
     let painter = ui.painter_at(lane);
     painter.rect_filled(lane, 0.0, EG_CARBON);
@@ -58,7 +66,7 @@ fn tempo_lane_ui(
         lane.bottom() - 9.0 - (lane.height() - 18.0) * ((bpm - 20.0) / 280.0).clamp(0.0, 1.0) as f32
     };
     let point_at = |pos: Pos2| {
-        let raw_tick = ((pos.x - left) * PPQ as f32 / zoom).round() as i64;
+        let raw_tick = ((pos.x - left) * PPQ as f32 / point_zoom).round() as i64;
         let tick = snap_timeline_tick(meters.0, meters.1, grid, snap, raw_tick);
         let bpm = (20.0
             + 280.0 * f64::from((lane.bottom() - 9.0 - pos.y) / (lane.height() - 18.0)))
@@ -209,6 +217,19 @@ fn tempo_lane_ui(
                 });
             }
         });
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().data_mut(|data| data.insert_temp(frozen_key, live));
+        }
+        if response.dragged_by(egui::PointerButton::Primary)
+            && ui.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            ui.ctx().data_mut(|data| {
+                data.remove_temp::<(MusicalTime, f64)>(id);
+                data.remove::<EditGestureSnap<ArrangeGrid>>(frozen_key);
+            });
+            ui.ctx().stop_dragging();
+            continue;
+        }
         if response.dragged_by(egui::PointerButton::Primary)
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -221,6 +242,9 @@ fn tempo_lane_ui(
             );
             ui.ctx()
                 .data_mut(|data| data.insert_temp(id, (target, bpm)));
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            ui.ctx().data_mut(|data| data.remove::<EditGestureSnap<ArrangeGrid>>(frozen_key));
         }
         if response.drag_stopped_by(egui::PointerButton::Primary)
             && let Some((target, bpm)) = ui
@@ -1412,7 +1436,6 @@ impl Studio {
         let mut gesture_done: Option<GestureDone> = None;
         let gesture = self.arrange_gesture.clone();
         let (grid_now, snap_now) = (self.effective_arrange_grid(), self.snap);
-        let grid_now_ticks = self.arrange_grid_ticks();
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
         let master_meter = self.master_meter_mono();
@@ -1446,6 +1469,10 @@ impl Studio {
         let effective_grid = self.effective_arrange_grid();
         let live_clap_controls = &self.live_clap_controls;
         let live_plugin_runtimes = &self.live_plugin_runtimes;
+        let ruler_before = (self.project.arrangement_loop, self.project.punch_range);
+        let ruler_snap = self.ruler_gesture.map_or_else(
+            || self.arrange_gesture_snap(0.0, 0.0), |gesture| gesture.snap);
+        let ruler_bar_ticks = self.bar_ticks();
         let mut loop_edit = None;
         let mut punch_edit = None;
         let mut loop_finished = false;
@@ -2559,36 +2586,42 @@ impl Studio {
                         ui.close();
                     }
                 });
-                let beat_grid = if snap_now {
-                    grid_now_ticks as f32 / PPQ as f32
+                let beat_grid = if ruler_snap.enabled {
+                    ruler_snap.grid.ticks(ruler_bar_ticks) as f32 / PPQ as f32
                 } else { 0.25 / 8.0 };
                 let snap_beat = |beat: f32| {
-                    if !snap_now {
+                    if !ruler_snap.enabled {
                         (beat / beat_grid).round() * beat_grid
                     } else {
-                        snap_timeline_tick(initial_meter, meter_changes, grid_now, true, (beat * PPQ as f32).round() as i64)
+                        snap_timeline_tick(initial_meter, meter_changes, ruler_snap.grid, true, (beat * PPQ as f32).round() as i64)
                             as f32 / PPQ as f32
                     }
                 };
                 let adjacent_beat = |beat: f32, direction: i64| {
-                    if !snap_now {
+                    if !ruler_snap.enabled {
                         return beat + direction as f32 * beat_grid.max(0.25);
                     }
                     let tick = (beat * PPQ as f32).round() as i64;
                     let query = if direction < 0 { tick.saturating_sub(1).max(0) } else { tick };
-                    let (left, right) = arrangement_grid_bounds(initial_meter, meter_changes, grid_now, query);
+                    let (left, right) = arrangement_grid_bounds(initial_meter, meter_changes, ruler_snap.grid, query);
                     let adjacent = if direction < 0 { left } else { right };
                     adjacent as f32 / PPQ as f32
                 };
                 let (next_loop, finished) = loop_bracket_ui(ui, &ruler_painter,
-                    self.project.arrangement_loop, ruler_rect, lanes_left, self.zoom,
+                    self.project.arrangement_loop, ruler_rect, lanes_left, ruler_snap.px_per_quarter,
                     snap_beat, adjacent_beat, &mut self.loop_drag, false, !recording);
                 loop_edit = next_loop;
                 loop_finished = finished;
                 let punch_ruler = ruler_rect.translate(Vec2::new(0.0, TIMELINE_TOP - LOOP_ZONE_H));
                 (punch_edit, _) = loop_bracket_ui(ui, &ruler_painter,
-                    self.project.punch_range, punch_ruler, lanes_left, self.zoom,
+                    self.project.punch_range, punch_ruler, lanes_left, ruler_snap.px_per_quarter,
                     snap_beat, adjacent_beat, &mut self.punch_drag, true, !recording);
+                // Freeze the snap from the frame a bracket drag begins until it ends.
+                if self.loop_drag.is_some() || self.punch_drag.is_some() {
+                    self.ruler_gesture.get_or_insert(RulerGesture { snap: ruler_snap, before: ruler_before });
+                } else {
+                    self.ruler_gesture = None;
+                }
                 if show_tempo {
                     let lane = Rect::from_min_size(
                         Pos2::new(canvas.left(), ruler_y + TIMELINE_TOP),
@@ -2622,6 +2655,17 @@ impl Studio {
         }
         if run_delete_time {
             self.delete_time_selection();
+        }
+        if self.ruler_gesture.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if let Some(gesture) = self.ruler_gesture.take() {
+                (self.project.arrangement_loop, self.project.punch_range) = gesture.before;
+            }
+            self.loop_drag = None;
+            self.punch_drag = None;
+            loop_edit = None;
+            punch_edit = None;
+            loop_finished = false;
+            self.refresh_arrangement_schedule();
         }
         if let Some(edit) = tempo_edit {
             self.apply_tempo_lane_edit(edit);
@@ -2658,7 +2702,8 @@ impl Studio {
             self.apply_grid_choice(choice);
         }
         // A zoom that arrives during a clip drag waits until the drag ends.
-        let zoom_result = if self.clip_gesture_snap.is_some() {
+        let tempo_dragging = ui.ctx().data(|data| data.get_temp::<EditGestureSnap<ArrangeGrid>>(egui::Id::new(TEMPO_DRAG_FROZEN)).is_some());
+        let zoom_result = if self.clip_gesture_snap.is_some() || self.ruler_gesture.is_some() || tempo_dragging {
             if zoom_result.is_some() {
                 self.queued_arrange_zoom = zoom_result;
             }

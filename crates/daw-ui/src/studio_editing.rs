@@ -825,6 +825,14 @@ struct EditGestureSnap<G> {
     time_origin_x: f32,
 }
 
+/// A loop or punch bracket drag in progress: the frozen snap and the
+/// brackets as they were, restored on Escape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RulerGesture {
+    snap: EditGestureSnap<ArrangeGrid>,
+    before: (Option<ArrangementLoop>, Option<ArrangementLoop>),
+}
+
 impl<G> EditGestureSnap<G> {
     /// Raw tick displacement for a pixel displacement at the frozen scale.
     fn raw_ticks(&self, pixels: f32) -> i64 {

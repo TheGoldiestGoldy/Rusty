@@ -546,6 +546,8 @@ pub struct Studio {
     clip_gesture_snap: Option<EditGestureSnap<ArrangeGrid>>,
     /// A wheel or key zoom that arrived during a timing drag, applied after it.
     queued_arrange_zoom: Option<(f32, f32)>,
+    /// Loop or punch bracket drag in progress (frozen snap, original brackets).
+    ruler_gesture: Option<RulerGesture>,
     clip_resize_drag: Option<ClipTrimEdge>,
     clip_resize_preview: Option<(u64, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
@@ -1166,6 +1168,7 @@ impl Studio {
             clip_drag_origin_x: None,
             clip_gesture_snap: None,
             queued_arrange_zoom: None,
+            ruler_gesture: None,
             clip_resize_drag: None,
             clip_resize_preview: None,
             clip_clipboard: Vec::new(),
