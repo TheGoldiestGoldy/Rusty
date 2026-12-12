@@ -45,7 +45,7 @@ impl ArrangementAction {
 }
 
 /// Graph parameter driven by an automation curve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AutomationParam {
     Gain,
     Pan,
@@ -65,6 +65,36 @@ pub enum AutomationParam {
     },
 }
 
+impl AutomationParam {
+    pub(crate) fn set_command(self, node: u32, value: f32) -> EngineCommand {
+        match self {
+            AutomationParam::Gain => EngineCommand::SetGain { node, gain: value },
+            AutomationParam::Pan => EngineCommand::SetPan { node, pan: value },
+            AutomationParam::Send { to } => EngineCommand::AutomateRouteGain {
+                from: node,
+                to,
+                gain: value,
+                frames: 0,
+            },
+            AutomationParam::NativeEffect { device, param } => {
+                EngineCommand::AutomateNativeEffect {
+                    node,
+                    device,
+                    param,
+                    value,
+                    frames: 0,
+                }
+            }
+            AutomationParam::Plugin { insert, param } => EngineCommand::SetPluginParam {
+                node,
+                insert,
+                param,
+                value,
+            },
+        }
+    }
+}
+
 /// Copyable curve state installed by one command. Its phase remains relative
 /// to the original segment even when playback starts or loops into its middle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +107,22 @@ pub struct AutomationSpan {
 }
 
 impl AutomationSpan {
+    pub(crate) fn new(
+        left: f32,
+        right: f32,
+        shape: AutomationSegment,
+        frames: u64,
+        offset: u64,
+    ) -> Self {
+        Self {
+            left,
+            right,
+            shape,
+            frames,
+            offset,
+        }
+    }
+
     pub(crate) fn value_at(self, additional_frames: u64) -> f32 {
         let at = self.offset.saturating_add(additional_frames);
         if at >= self.frames {
@@ -209,37 +255,7 @@ impl AutomationCurve {
     }
 
     fn set(&self, value: f32) -> EngineCommand {
-        match self.param {
-            AutomationParam::Gain => EngineCommand::SetGain {
-                node: self.node,
-                gain: value,
-            },
-            AutomationParam::Pan => EngineCommand::SetPan {
-                node: self.node,
-                pan: value,
-            },
-            AutomationParam::Send { to } => EngineCommand::AutomateRouteGain {
-                from: self.node,
-                to,
-                gain: value,
-                frames: 0,
-            },
-            AutomationParam::NativeEffect { device, param } => {
-                EngineCommand::AutomateNativeEffect {
-                    node: self.node,
-                    device,
-                    param,
-                    value,
-                    frames: 0,
-                }
-            }
-            AutomationParam::Plugin { insert, param } => EngineCommand::SetPluginParam {
-                node: self.node,
-                insert,
-                param,
-                value,
-            },
-        }
+        self.param.set_command(self.node, value)
     }
 
     fn ramp(&self, value: f32, frames: u64) -> EngineCommand {

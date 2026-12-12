@@ -17,6 +17,9 @@ use std::sync::{
 
 mod streamed;
 use streamed::StreamedLoop;
+mod envelopes;
+pub use envelopes::SessionEnvelope;
+pub(crate) use envelopes::{SessionEnvelopeAction, SessionFaderValue};
 
 /// Lane actions per launch, one per track position (the project's track limit).
 pub const SESSION_TRACKS: usize = daw_core::session::MAX_TRACKS;
@@ -234,6 +237,7 @@ pub struct SessionVoice {
     slot: u32,
     /// Session scene id, for Jump to scene.
     scene: u64,
+    envelopes: Vec<SessionEnvelope>,
 }
 
 #[derive(Debug)]
@@ -316,6 +320,7 @@ impl SessionVoice {
             },
             slot: 0,
             scene: 0,
+            envelopes: Vec::new(),
         }
     }
 
@@ -336,6 +341,11 @@ impl SessionVoice {
     /// every cycle start.
     pub fn with_audio(mut self, source: Source) -> Self {
         self.audio = Some(SessionAudio::Resident(source));
+        self
+    }
+
+    pub fn with_envelopes(mut self, envelopes: Vec<SessionEnvelope>) -> Self {
+        self.envelopes = envelopes;
         self
     }
 
@@ -398,6 +408,11 @@ pub struct SessionLane {
     repeat_next: i64,
     /// Tick where the playing clip's follow action fires (`i64::MAX` = none).
     follow_at: i64,
+    launch_anchor: i64,
+    /// Boundary already processed by the graph before it applies automation.
+    prepared_frame: Option<u64>,
+    curve_owner: Option<usize>,
+    curve_next: u64,
 }
 
 /// Length of every Session gain ramp.
@@ -460,6 +475,10 @@ impl SessionLane {
             rng: 1,
             repeat_next: i64::MAX,
             follow_at: i64::MAX,
+            launch_anchor: cycle_tick,
+            prepared_frame: None,
+            curve_owner: None,
+            curve_next: u64::MAX,
         }
     }
 
@@ -493,6 +512,9 @@ impl SessionLane {
             voice.slot.hash(&mut h);
             voice.scene.hash(&mut h);
             voice.launch.hash(&mut h);
+            for envelope in &voice.envelopes {
+                envelope.hash(&mut h);
+            }
             match &voice.audio {
                 Some(SessionAudio::Resident(Source::LoopedSamples {
                     frames,
@@ -545,6 +567,10 @@ impl SessionLane {
         self.rng = old.rng;
         self.repeat_next = old.repeat_next;
         self.follow_at = old.follow_at;
+        self.launch_anchor = old.launch_anchor;
+        self.prepared_frame = None;
+        self.curve_owner = None;
+        self.curve_next = 0;
         for (new, old) in self.voices.iter_mut().zip(&mut old.voices) {
             match (&mut new.audio, &mut old.audio) {
                 (
@@ -794,6 +820,7 @@ impl SessionLane {
                 .map_or(0, |anchor| (tick - anchor).max(0))
                 .min(duration.saturating_sub(1));
             self.cycle_tick = if skip > 0 { tick - skip } else { tick };
+            self.launch_anchor = tick;
             self.cycle_end = 0;
             self.voices[new].meter.origin.store(at, Ordering::Relaxed);
             // Fade in only against a clip that is still sounding; from
@@ -1024,17 +1051,15 @@ impl SessionLane {
         }
     }
 
-    /// Advance one frame: apply a due launch, emit the active clip's MIDI and
-    /// mix its audio. Returns the track gate (applied after the effects) and
-    /// the lane's audio for this frame (added to the node's source).
-    pub(crate) fn advance(
+    pub(crate) fn prepare_events(
         &mut self,
         frame: u64,
         rate: u32,
         source: &mut Source,
         effects: &mut crate::effects::EffectRack,
         midi_fx: &mut Option<Box<MidiFxChain>>,
-    ) -> (f32, StereoFrame) {
+        defer_midi: bool,
+    ) {
         if let Some((at, tick, target)) = self.pending
             && frame >= at
         {
@@ -1043,16 +1068,18 @@ impl SessionLane {
                 at, tick, target, true, frame, rate, source, effects, midi_fx,
             );
         }
-        let mut audio = StereoFrame::ZERO;
         if let Some(index) = self.active {
             if self.cycle_end == 0 {
                 self.begin_cycle(index, frame);
                 self.schedule_repeat(index);
             }
-            self.emit_due(index, frame, rate, source, effects, midi_fx);
             // A follow action fires at its own boundary, which may fall part
             // way through a pass longer than the follow interval.
-            if self.follow_due(frame) {
+            let followed = self.follow_due(frame);
+            if !defer_midi || followed || frame >= self.cycle_end || self.repeat_due(frame) {
+                self.emit_due(index, frame, rate, source, effects, midi_fx);
+            }
+            if followed {
                 let at = self.follow_at;
                 self.apply_follow(at, frame, rate, source, effects, midi_fx);
             }
@@ -1075,7 +1102,9 @@ impl SessionLane {
                 self.cycle_tick = anchor;
                 self.begin_cycle(index, frame);
                 self.schedule_repeat(index);
-                self.emit_due(index, frame, rate, source, effects, midi_fx);
+                if !defer_midi {
+                    self.emit_due(index, frame, rate, source, effects, midi_fx);
+                }
                 if repeated {
                     self.voices[index]
                         .meter
@@ -1084,6 +1113,90 @@ impl SessionLane {
                 }
             }
         }
+    }
+
+    pub(crate) fn envelope_capacity(&self) -> usize {
+        self.voices
+            .iter()
+            .map(|voice| voice.envelopes.len())
+            .max()
+            .unwrap_or(0)
+            * 3
+    }
+
+    pub(crate) fn envelope_boundary(&self) -> u64 {
+        let tick_frame = |tick| {
+            if tick == i64::MAX {
+                u64::MAX
+            } else {
+                self.clock.frame(tick)
+            }
+        };
+        let active = self.active.is_some();
+        let cycle = if active { self.cycle_end } else { u64::MAX };
+        self.curve_next
+            .min(cycle)
+            .min(self.pending.map_or(u64::MAX, |(frame, _, _)| frame))
+            .min(tick_frame(self.follow_at))
+            .min(tick_frame(self.repeat_next))
+    }
+
+    pub(crate) fn restore_envelopes(
+        &mut self,
+        frame: u64,
+        actions: &mut Vec<SessionEnvelopeAction>,
+    ) {
+        self.prepared_frame = Some(frame);
+        if self.curve_owner != self.active {
+            if let Some(previous) = self.curve_owner {
+                actions.extend(
+                    self.voices[previous]
+                        .envelopes
+                        .iter()
+                        .map(SessionEnvelope::reset),
+                );
+            }
+            self.curve_owner = self.active;
+        }
+    }
+
+    pub(crate) fn chase_envelopes(&mut self, frame: u64, actions: &mut Vec<SessionEnvelopeAction>) {
+        self.curve_next = u64::MAX;
+        if let Some(voice) = self.active.map(|index| &self.voices[index]) {
+            for curve in &voice.envelopes {
+                let cut = curve.chase(
+                    frame,
+                    &self.clock,
+                    self.cycle_tick,
+                    self.launch_anchor,
+                    voice.duration,
+                    |action| {
+                        actions.push(action);
+                    },
+                );
+                self.curve_next = self.curve_next.min(cut);
+            }
+        }
+    }
+
+    /// Render the track's clip and gate. Enveloped lanes prepare the first
+    /// frame of a block before the engine applies new curve commands.
+    pub(crate) fn advance(
+        &mut self,
+        frame: u64,
+        rate: u32,
+        source: &mut Source,
+        effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut Option<Box<MidiFxChain>>,
+    ) -> (f32, StereoFrame) {
+        if self.prepared_frame.take() == Some(frame) {
+            if let Some(index) = self.active {
+                self.emit_due(index, frame, rate, source, effects, midi_fx);
+            }
+        } else {
+            self.prepare_events(frame, rate, source, effects, midi_fx, false);
+        }
+        let mut audio = StereoFrame::ZERO;
         if let Some(index) = self.active {
             self.envelope = self.envelope.saturating_add(1).min(GATE_FRAMES);
             if let Some(looped) = &mut self.voices[index].audio {
@@ -1226,6 +1339,7 @@ mod tests {
             duration: MusicalTime::from_ticks(4 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1280,6 +1394,7 @@ mod tests {
             duration: MusicalTime::from_ticks(2 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(notes)),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1331,6 +1446,7 @@ mod tests {
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(midi),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1380,6 +1496,7 @@ mod tests {
                 crossfade_curve: CrossfadeCurve::EqualPower,
             }),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1545,6 +1662,7 @@ mod tests {
             duration: MusicalTime::from_ticks(bars * 4 * PPQ),
             kind: ClipKind::Audio(daw_core::AudioClip::new("dc".into())),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1740,6 +1858,7 @@ mod tests {
                     .collect(),
             )),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -1984,6 +2103,7 @@ mod tests {
             duration: MusicalTime::from_ticks(4 * PPQ),
             kind: ClipKind::Midi(midi),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,

@@ -806,6 +806,7 @@ mod tests {
                     duration: MusicalTime::from_ticks(PPQ),
                     kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
                     scale_override: None,
+                    envelopes: Vec::new(),
                     take_id: None,
                     groove: None,
                     color: None,
@@ -820,6 +821,7 @@ mod tests {
                 duration: MusicalTime::from_ticks(PPQ),
                 kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
                 scale_override: None,
+                envelopes: Vec::new(),
                 take_id: Some(take),
                 groove: None,
                 color: None,
@@ -863,6 +865,7 @@ mod tests {
                 duration: MusicalTime::from_ticks(PPQ),
                 kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
                 scale_override: None,
+                envelopes: Vec::new(),
                 take_id: Some(4242),
                 groove: None,
                 color: None,
@@ -895,6 +898,7 @@ mod tests {
             duration: MusicalTime::from_ticks(2 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            envelopes: Vec::new(),
             take_id: None,
             groove: None,
             color: None,
@@ -959,6 +963,7 @@ mod tests {
                     duration: MusicalTime::from_ticks(4 * PPQ),
                     kind: ClipKind::Midi(MidiClip::default()),
                     scale_override: None,
+                    envelopes: Vec::new(),
                     take_id: None,
                     groove: None,
                     color: None,
@@ -1184,6 +1189,7 @@ mod tests {
                 take_id: Some(40),
                 groove: None,
                 color: None,
+                envelopes: Vec::new(),
             },
             partial: false,
         });
@@ -1196,6 +1202,7 @@ mod tests {
             take_id: Some(40),
             groove: None,
             color: None,
+            envelopes: Vec::new(),
         });
         let mut comp =
             crate::model::BuiltinEffect::new(crate::model::BuiltinEffectKind::Compressor);
