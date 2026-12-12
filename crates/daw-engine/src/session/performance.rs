@@ -3,6 +3,7 @@
 //! one producer, including when lanes render in parallel. The controller
 //! drains their consumers and refuses a take whose trace lost any event.
 
+use daw_core::session_capture::CapturedAudioState;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc,
@@ -14,6 +15,7 @@ const TRACE_CAPACITY: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionTransitionKind {
     Initial,
+    OpeningTail,
     Launch,
     Follow,
     Repeat,
@@ -30,6 +32,7 @@ pub struct SessionTransition {
     pub anchor_tick: i64,
     pub launch_tick: i64,
     pub kind: SessionTransitionKind,
+    pub opening_audio: Option<CapturedAudioState>,
 }
 
 pub struct SessionTraceReader {
@@ -114,6 +117,7 @@ pub struct SessionReplayCue {
     pub phase_ticks: i64,
     pub launch_age_ticks: i64,
     pub kind: SessionTransitionKind,
+    pub opening_audio: Option<CapturedAudioState>,
 }
 
 #[derive(Debug)]
@@ -158,9 +162,10 @@ impl SessionReplay {
         }
         self.cursor = self.cues.partition_point(|cue| cue.frame < frame);
         Some(
-            self.cursor
-                .checked_sub(1)
-                .map(|previous| self.cues[previous]),
+            self.cues[..self.cursor]
+                .iter()
+                .rfind(|cue| cue.kind != SessionTransitionKind::OpeningTail)
+                .copied(),
         )
     }
 
@@ -188,6 +193,7 @@ mod tests {
             anchor_tick: 0,
             launch_tick: 0,
             kind: SessionTransitionKind::Initial,
+            opening_audio: None,
         };
         writer.start(initial);
         for frame in 1..=TRACE_CAPACITY as u64 {

@@ -426,8 +426,17 @@ fn full_project() -> Project {
         launch_age_ticks: 240,
         start_offset_ns: 1500,
         end_offset_ns: -800,
-        cue: CapturedSessionCue::Launch,
+        cue: CapturedSessionCue::Initial,
         follow_stop: true,
+        opening_audio: Some(daw_core::session_capture::CapturedAudioState {
+            sample_rate: 48_000.try_into().unwrap(),
+            position: 100,
+            frames_to_wrap: 23_900,
+            loop_frames: 24_000.try_into().unwrap(),
+            voice_gain: 32,
+            track_gate: 128,
+            falling: false,
+        }),
         source_clip: 10001,
     });
     let clip = clip.id;

@@ -393,11 +393,19 @@
             "root": 0
           },
           "session_capture": {
-            "cue": "launch",
+            "cue": "initial",
             "end_offset_ns": -800,
             "follow_stop": true,
             "launch_age_ticks": 240,
             "loop_ticks": 1920,
+            "opening_audio": {
+              "frames_to_wrap": 23900,
+              "loop_frames": 24000,
+              "position": 100,
+              "sample_rate": 48000,
+              "track_gate": 128,
+              "voice_gain": 32
+            },
             "phase_ticks": 240,
             "source_clip": 10001,
             "start_offset_ns": 1500

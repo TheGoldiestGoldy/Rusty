@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::MusicalTime;
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 /// Timing of a performed Session clip, whose independent contents travel in
 /// the enclosing Arrangement clip. Its Arrangement duration marks the end
@@ -22,6 +22,35 @@ pub struct CapturedSessionClip {
     /// Equal for successive cues of the same original clip. A real relaunch
     /// of that clip cancels its own outgoing crossfade.
     pub source_clip: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_audio: Option<CapturedAudioState>,
+}
+
+/// Audio loop and gain state immediately before the first captured sample.
+/// Keep positions in source-clock frames so same-rate replay is exact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CapturedAudioState {
+    pub sample_rate: NonZeroU32,
+    pub position: u64,
+    pub frames_to_wrap: u64,
+    pub loop_frames: NonZeroU64,
+    pub voice_gain: u8,
+    pub track_gate: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub falling: bool,
+}
+
+impl CapturedAudioState {
+    pub fn playback_position(self, rate: u32) -> (u64, u64) {
+        let length = self.rescale(self.loop_frames.get(), rate).max(1);
+        (self.rescale(self.position, rate).min(length - 1), length)
+    }
+
+    pub fn rescale(self, frames: u64, rate: u32) -> u64 {
+        let saved_rate = u128::from(self.sample_rate.get());
+        let scaled = (u128::from(frames) * u128::from(rate) + saved_rate / 2) / saved_rate;
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    }
 }
 
 /// Gates, audio crossfades and repeat retriggers differ in the Session lane.
@@ -29,6 +58,7 @@ pub struct CapturedSessionClip {
 #[serde(rename_all = "snake_case")]
 pub enum CapturedSessionCue {
     Initial,
+    OpeningTail,
     Launch,
     Follow,
     Repeat,
@@ -100,7 +130,17 @@ pub const MAX_MIXER_EVENTS: usize = 131_072;
 
 impl CapturedSessionClip {
     pub(crate) fn is_valid(&self) -> bool {
-        self.source_clip > 0
+        let valid_opening = self.opening_audio.is_none_or(|audio| {
+            matches!(
+                self.cue,
+                CapturedSessionCue::Initial | CapturedSessionCue::OpeningTail
+            ) && audio.position < audio.loop_frames.get()
+                && audio.track_gate <= 128
+                && audio.voice_gain <= 128
+        }) && (self.cue != CapturedSessionCue::OpeningTail
+            || self.opening_audio.is_some());
+        valid_opening
+            && self.source_clip > 0
             && self.loop_ticks.get() <= i64::MAX as u64
             && self.phase_ticks <= self.loop_ticks.get()
             && self.launch_age_ticks <= i64::MAX as u64

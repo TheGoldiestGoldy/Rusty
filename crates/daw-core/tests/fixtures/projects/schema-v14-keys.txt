@@ -152,6 +152,13 @@
 .tracks[].clips[].session_capture.follow_stop
 .tracks[].clips[].session_capture.launch_age_ticks
 .tracks[].clips[].session_capture.loop_ticks
+.tracks[].clips[].session_capture.opening_audio
+.tracks[].clips[].session_capture.opening_audio.frames_to_wrap
+.tracks[].clips[].session_capture.opening_audio.loop_frames
+.tracks[].clips[].session_capture.opening_audio.position
+.tracks[].clips[].session_capture.opening_audio.sample_rate
+.tracks[].clips[].session_capture.opening_audio.track_gate
+.tracks[].clips[].session_capture.opening_audio.voice_gain
 .tracks[].clips[].session_capture.phase_ticks
 .tracks[].clips[].session_capture.source_clip
 .tracks[].clips[].session_capture.start_offset_ns

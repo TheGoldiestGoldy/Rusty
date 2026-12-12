@@ -21,6 +21,7 @@ impl SessionLane {
                 phase_ticks: 0,
                 launch_age_ticks: 0,
                 kind: SessionTransitionKind::Initial,
+                opening_audio: None,
             });
             // Chase the last cue on a seek or loop wrap. Advances within a
             // pass keep its musical phase, not a cursor from the old clock.
@@ -31,6 +32,27 @@ impl SessionLane {
                 chase.phase_ticks = (chase.phase_ticks.saturating_add(elapsed))
                     .rem_euclid(self.voices[index].duration.max(1));
                 chase.launch_age_ticks = chase.launch_age_ticks.saturating_add(elapsed);
+                // Only the opening pass uses the saved source cursor.
+                if let Some(mut audio) = chase.opening_audio {
+                    let passed = u64::try_from(
+                        (u128::from(frame.saturating_sub(chase.frame))
+                            * u128::from(audio.sample_rate.get())
+                            + u128::from(rate) / 2)
+                            / u128::from(rate),
+                    )
+                    .unwrap_or(u64::MAX);
+                    if passed < audio.frames_to_wrap {
+                        audio.position = ((u128::from(audio.position) + u128::from(passed))
+                            % u128::from(audio.loop_frames.get()))
+                            as u64;
+                        audio.frames_to_wrap -= passed;
+                        audio.voice_gain = GATE_FRAMES;
+                        audio.track_gate = GATE_FRAMES;
+                        chase.opening_audio = Some(audio);
+                    } else {
+                        chase.opening_audio = None;
+                    }
+                }
                 chase.tick = tick;
                 chase.frame = frame;
             }
@@ -56,6 +78,14 @@ impl SessionLane {
                 .binary_search_by_key(&clip, |voice| voice.clip)
                 .ok()
         });
+        if cue.kind == SessionTransitionKind::OpeningTail {
+            if let (Some(index), Some(audio)) = (target, cue.opening_audio) {
+                Self::restore_opening_audio(&mut self.voices[index], audio, frame, rate);
+                self.outgoing = Some((index, audio.voice_gain, audio.falling));
+                self.envelope = audio.track_gate;
+            }
+            return;
+        }
         let previous = self.active;
         if matches!(
             cue.kind,
@@ -90,11 +120,36 @@ impl SessionLane {
             self.cycle_tick = cue.tick.saturating_sub(cue.phase_ticks);
             self.launch_anchor = cue.tick.saturating_sub(cue.launch_age_ticks);
             self.begin_cycle_from(index, frame, cue.phase_ticks);
+            if let Some(audio) = cue.opening_audio {
+                self.outgoing = None;
+                Self::restore_opening_audio(&mut self.voices[index], audio, frame, rate);
+                self.cycle_end = frame.saturating_add(audio.rescale(audio.frames_to_wrap, rate));
+                self.fade_in = audio.voice_gain;
+                self.envelope = audio.track_gate;
+            }
         } else if cue.kind == SessionTransitionKind::Initial {
             self.outgoing = None;
             self.envelope = 0;
         }
         self.repeat_next = i64::MAX;
         self.follow_at = i64::MAX;
+    }
+
+    fn restore_opening_audio(
+        voice: &mut SessionVoice,
+        state: CapturedAudioState,
+        frame: u64,
+        rate: u32,
+    ) {
+        if let Some(audio) = &mut voice.audio {
+            let (position, length) = state.playback_position(rate);
+            audio.set_cycle(0, length);
+            voice.audio_cycle = Some(SessionAudioCycle {
+                project_anchor: frame,
+                reader_anchor: position,
+                length: NonZeroU64::new(length).unwrap(),
+                resumed: true,
+            });
+        }
     }
 }

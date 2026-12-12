@@ -164,6 +164,7 @@ fn realized_launches_repeat_follow_and_stops_render_identically() {
             phase_ticks: event.tick.saturating_sub(event.anchor_tick).max(0),
             launch_age_ticks: event.tick.saturating_sub(event.launch_tick).max(0),
             kind: event.kind,
+            opening_audio: event.opening_audio,
         })
         .collect();
     let (mut control, mut renderer) = engine(lane(&clock).with_performance_replay(cues));

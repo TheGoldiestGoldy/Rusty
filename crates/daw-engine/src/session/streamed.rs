@@ -75,9 +75,13 @@ impl StreamedLoop {
     /// tempo and position are known. This also covers a reverse clip whose
     /// source start varies with the cycle's tempo.
     pub(super) fn prime(&mut self, length: u64) {
+        self.prime_at(0, length);
+    }
+
+    pub(super) fn prime_at(&mut self, local: u64, length: u64) {
         let frames = self.voice.source_frames();
-        let position =
-            source_position(self.placement, frames, 0, length).map_or(frames, |frame| frame as u64);
+        let position = source_position(self.placement, frames, local, length)
+            .map_or(frames, |frame| frame as u64);
         if self.primed != Some(position) {
             self.voice.restart(position, self.direction);
             self.primed = Some(position);

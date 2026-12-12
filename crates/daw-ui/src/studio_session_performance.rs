@@ -84,6 +84,16 @@ impl TracedSessionTrack {
         let mut placements = Vec::new();
         let mut pending = None;
         for &event in self.events.iter().filter(|event| event.frame < end.0) {
+            if event.kind == SessionTransitionKind::OpeningTail {
+                if let (Some(clip), Some(audio)) = (event.clip, event.opening_audio) {
+                    let fade_frames = if audio.falling { audio.voice_gain } else { audio.track_gate };
+                    let end_frame = event.frame.saturating_add(u64::from(fade_frames)).min(end.0);
+                    placements.push(PerformedClip {
+                        clip, cue: event, end: (end_frame, event.tick), follow_stop: false,
+                    });
+                }
+                continue;
+            }
             if let Some((clip, cue)) = pending.take() {
                 placements.push(PerformedClip {
                     clip,
@@ -180,7 +190,12 @@ impl Studio {
         let mut clips = track.clips.iter().filter(|clip| clip.session_capture.is_some()).collect::<Vec<_>>();
         clips.sort_by_key(|clip| {
             let capture = clip.session_capture.as_ref().unwrap();
-            (self.performance_frame_at(clip.start.ticks(), capture.start_offset_ns), clip.id)
+            let order = match capture.cue {
+                CapturedSessionCue::Initial => 0,
+                CapturedSessionCue::OpeningTail => 1,
+                _ => 2,
+            };
+            (self.performance_frame_at(clip.start.ticks(), capture.start_offset_ns), order, clip.id)
         });
         clips
     }
@@ -354,6 +369,7 @@ impl Studio {
                 let loop_ticks = NonZeroU64::new(clip.session_loop_ticks() as u64).unwrap();
                 let cue = match placement.cue.kind {
                     SessionTransitionKind::Initial => CapturedSessionCue::Initial,
+                    SessionTransitionKind::OpeningTail => CapturedSessionCue::OpeningTail,
                     SessionTransitionKind::Launch => CapturedSessionCue::Launch,
                     SessionTransitionKind::Follow => CapturedSessionCue::Follow,
                     SessionTransitionKind::Repeat => CapturedSessionCue::Repeat,
@@ -368,6 +384,7 @@ impl Studio {
                     cue,
                     follow_stop: placement.follow_stop,
                     source_clip: placement.clip,
+                    opening_audio: placement.cue.opening_audio,
                 });
                 clip.id = next;
                 clip.start = MusicalTime::from_ticks(tick);
@@ -418,21 +435,28 @@ impl Studio {
             cues.push(SessionReplayCue {
                 frame, tick, clip: Some(clip.id), source_clip: capture.source_clip,
                 phase_ticks: capture.phase(), launch_age_ticks: capture.launch_age(),
+                opening_audio: capture.opening_audio,
                 kind: match capture.cue {
                     CapturedSessionCue::Initial => SessionTransitionKind::Initial,
+                    CapturedSessionCue::OpeningTail => SessionTransitionKind::OpeningTail,
                     CapturedSessionCue::Launch => SessionTransitionKind::Launch,
                     CapturedSessionCue::Follow => SessionTransitionKind::Follow,
                     CapturedSessionCue::Repeat => SessionTransitionKind::Repeat,
                 },
             });
-            let continues = clips.get(index + 1).is_some_and(|next| {
-                let next_capture = next.session_capture.as_ref().expect("only captured clips");
+            if capture.cue == CapturedSessionCue::OpeningTail {
+                continue;
+            }
+            let continues = clips[index + 1..].iter().find(|next| {
+                next.session_capture.as_ref().unwrap().cue != CapturedSessionCue::OpeningTail
+            }).is_some_and(|next| {
+                let next_capture = next.session_capture.as_ref().unwrap();
                 self.performance_frame_at(next.start.ticks(), next_capture.start_offset_ns) == stop
             });
             if capture.follow_stop || !continues {
                 cues.push(SessionReplayCue {
                     frame: stop, tick: stop_tick, clip: None, source_clip: 0,
-                    phase_ticks: 0, launch_age_ticks: 0,
+                    phase_ticks: 0, launch_age_ticks: 0, opening_audio: None,
                     kind: if capture.follow_stop { SessionTransitionKind::Follow } else { SessionTransitionKind::Stop },
                 });
             }
@@ -446,6 +470,121 @@ mod session_performance_tests {
     use super::*;
     use daw_core::{load_project_bytes, project_to_json};
     use daw_engine::session::{SessionLaunch, TrackLaunch};
+
+    #[test]
+    fn arrangement_capture_started_mid_clip_reopens_and_exports_exact_samples() {
+        assert_opening_audio_replays(false);
+    }
+
+    #[test]
+    fn arrangement_capture_started_mid_crossfade_reopens_and_exports_both_voices() {
+        assert_opening_audio_replays(true);
+    }
+
+    fn assert_opening_audio_replays(crossfade: bool) {
+        const RATE: u32 = 48_000;
+        let temp = std::env::temp_dir().join(format!(
+            "rusty-opening-capture-{}-{crossfade}", std::process::id(),
+        ));
+        fs::create_dir(&temp).unwrap();
+        let mut studio = Studio::with_sample_rate(RATE);
+        studio.media_loader = MediaLoader::new(temp.join("cache"), false);
+        studio.project = Project::new("Live capture", Tempo::default());
+        let mut track = Track::new(1, "Audio", TrackKind::Audio);
+        for (scene, sign) in [(1, 1_i16), (2, -1_i16)] {
+            let path = temp.join(format!("scene-{scene}.wav"));
+            let mut wav = hound::WavWriter::create(&path, hound::WavSpec {
+                channels: 1, sample_rate: RATE, bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            }).unwrap();
+            for frame in 0..24_000 {
+                wav.write_sample(sign * (6000 + (frame % 227) as i16 * 45)).unwrap();
+            }
+            wav.finalize().unwrap();
+            let mut audio = AudioClip::new(path);
+            audio.fade_in_ms = 3;
+            audio.fade_out_ms = 5;
+            track.session_slots.insert(scene, Clip {
+                id: scene + 1, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+                kind: ClipKind::Audio(audio), scale_override: None, groove: None, color: None,
+                envelopes: Vec::new(), session_capture: None, take_id: None,
+            });
+        }
+        studio.project.tracks.push(track);
+        studio.next_id = 4;
+        studio.view = View::Session;
+        studio.playback_view = View::Session;
+        studio.playing = true;
+        let graph = studio.compiled_graph().unwrap();
+        let material = studio.project.tracks[0].session_slots.values()
+            .map(|clip| (clip.id, clip.clone())).collect();
+        let (mut control, mut renderer) = daw_engine::create_engine(graph);
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(2);
+        control.launch_session(launch).unwrap();
+        // Begin the take at a sub-tick sample. The longer pre-roll also
+        // puts the first clip near the end of its original loop.
+        renderer.process_interleaved(&mut vec![0.0; 23_731 * 2], 2);
+        if crossfade {
+            launch.tracks[0] = TrackLaunch::Clip(3);
+            control.launch_session(launch).unwrap();
+            renderer.process_interleaved(&mut [0.0; 31 * 2], 2);
+        }
+        control.immediate(EngineCommand::BeginSessionTrace { ticket: 1 }).unwrap();
+        let mut live = vec![0.0; 800 * 2];
+        renderer.process_interleaved(&mut live, 2);
+        control.immediate(EngineCommand::EndSessionTrace { ticket: 1 }).unwrap();
+        renderer.process_interleaved(&mut [0.0; 8], 2);
+        let [(id, reader)] = std::mem::take(&mut studio.session_trace_readers).try_into().ok().unwrap();
+        let mut capture = SessionPerformanceCapture {
+            ticket: 1, telemetry: Arc::clone(control.telemetry()), graph_swaps: 0,
+            tracks: vec![TracedSessionTrack {id, reader, material, events: Vec::new()}],
+            mix: None, ending: true, return_to_arrangement: false, failure: None,
+        };
+        let (start, end) = capture.bounds().unwrap();
+        let end = end.unwrap();
+        capture.drain().unwrap();
+        assert_eq!(
+            studio.publish_arrangement_performance(&capture, start, end).unwrap(),
+            1 + usize::from(crossfade),
+        );
+        studio.project.tracks[0].session_slots.clear();
+        let bytes = project_to_json(&studio.project, true).unwrap();
+        studio.project = load_project_bytes(&bytes).unwrap().project;
+        studio.view = View::Arrangement;
+        studio.playback_view = View::Arrangement;
+        let (mut control, mut renderer) = daw_engine::create_engine(
+            studio.compiled_graph_with_live(false).unwrap(),
+        );
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut playback = vec![0.0; end as usize * 2];
+        for block in playback.chunks_mut(131 * 2) {
+            renderer.process_interleaved(block, 2);
+        }
+        assert!(live[0].abs() > 0.001);
+        let assert_recorded_samples = |output: &[f32]| {
+            let replayed = &output[start as usize * 2..end as usize * 2];
+            let mismatch = live.iter().zip(replayed).position(|(live, replayed)| live != replayed);
+            assert_eq!(mismatch.map(|i| (i / 2, live[i], replayed[i])), None);
+        };
+        assert_recorded_samples(&playback);
+
+        // Force the normal streamed export reader on the same saved clip
+        // material. This must honor both voices' independent loop positions.
+        studio.media.clear();
+        studio.media_loader = MediaLoader::new(temp.join("cache"), true).with_resident_threshold(0);
+        let compiled = studio.compiled_plugin_export_graph().unwrap();
+        assert!(studio.media.values().all(|asset| matches!(asset.asset.as_ref(), AudioAsset::Streamed(_))));
+        let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
+        let mut output = Vec::new();
+        stream_export(compiled, &schedule, 0, end, false, |block| {
+            output.extend_from_slice(block);
+            Ok(())
+        }).unwrap();
+        assert_recorded_samples(&output);
+        fs::remove_dir_all(temp).unwrap();
+    }
 
     #[test]
     fn stopped_monitor_keeps_the_driver_parked_until_arrangement_capture_finishes() {
