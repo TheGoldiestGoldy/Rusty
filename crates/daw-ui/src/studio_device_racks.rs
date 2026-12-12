@@ -181,6 +181,138 @@ fn native_audio_rack_supported(track: &Track) -> bool {
         && track.racks.iter().all(supported)
 }
 
+#[derive(Clone, Default)]
+struct RackCardSelection {
+    anchor: Option<TrackEffectRef>,
+    devices: Vec<TrackEffectRef>,
+}
+
+impl RackCardSelection {
+    fn select(&mut self, device: TrackEffectRef, order: &[TrackEffectRef], extend: bool) {
+        let start = self
+            .anchor
+            .and_then(|anchor| order.iter().position(|key| *key == anchor));
+        let end = order.iter().position(|key| *key == device);
+        if extend && let (Some(a), Some(b)) = (start, end) {
+            self.devices = order[a.min(b)..=a.max(b)].to_vec();
+        } else {
+            self.anchor = Some(device);
+            self.devices = vec![device];
+        }
+    }
+
+    fn key(track: u64) -> egui::Id {
+        egui::Id::new(("group_devices", track))
+    }
+
+    fn read(ctx: &egui::Context, track: u64) -> Self {
+        ctx.data(|data| data.get_temp(Self::key(track)))
+            .unwrap_or_default()
+    }
+
+    fn write(self, ctx: &egui::Context, track: u64) {
+        ctx.data_mut(|data| data.insert_temp(Self::key(track), self));
+    }
+}
+
+fn track_accepts_native_rack_groups(track: &Track) -> bool {
+    matches!(
+        track.kind,
+        TrackKind::Audio | TrackKind::Group | TrackKind::Return
+    ) && track.live_inserts.is_empty()
+        && track
+            .effects
+            .iter()
+            .all(|effect| effect.sidechain.is_none())
+        && native_audio_rack_supported(track)
+}
+
+impl Studio {
+    fn group_selected_native_devices(&mut self, ctx: &egui::Context, track_id: u64) {
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
+            return;
+        };
+        if !track_accepts_native_rack_groups(track)
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+        {
+            return;
+        }
+        let selection = RackCardSelection::read(ctx, track_id);
+        match self.project.group_effects(track_id, &selection.devices) {
+            Ok(_) => {
+                RackCardSelection::default().write(ctx, track_id);
+                self.dirty = true;
+                self.fx_rebuild_pending = true;
+            }
+            Err(error) => self.error = Some(error.into()),
+        }
+    }
+
+    fn draw_native_rack_card(&mut self, ui: &mut egui::Ui, track_id: u64, rack_uid: u64) {
+        let Some(rack) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.racks.iter().find(|rack| rack.uid == rack_uid))
+        else {
+            return;
+        };
+        let can_ungroup = rack.transparent_audio_chain().is_some()
+            && self.recorder.is_none()
+            && self.midi_take.is_none();
+        let mut ungroup = false;
+        eg_panel_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("rack")
+                        .font(eg_display(13.0))
+                        .color(EG_BONE),
+                );
+                ungroup = ui
+                    .add_enabled(can_ungroup, egui::Button::new("ungroup"))
+                    .on_disabled_hover_text(
+                        "ungroup requires one unity-gain chain with no mapped controls.",
+                    )
+                    .clicked();
+            });
+            for chain in &rack.chains {
+                let devices = chain
+                    .devices
+                    .iter()
+                    .map(|device| match device {
+                        RackDevice::Builtin(effect) => effect.kind.label().to_lowercase(),
+                        RackDevice::Plugin(plugin) => plugin.class_id.clone(),
+                        RackDevice::Rack(_) => "rack".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                ui.horizontal(|ui| {
+                    ui.label(&chain.name);
+                    if !devices.is_empty() {
+                        ui.weak(devices);
+                    }
+                });
+            }
+        });
+        if ungroup {
+            match self.project.ungroup_effect_rack(track_id, rack_uid) {
+                Ok(()) => {
+                    self.dirty = true;
+                    self.fx_rebuild_pending = true;
+                }
+                Err(error) => self.error = Some(error.into()),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod device_rack_studio_tests {
     use super::*;
@@ -234,6 +366,72 @@ mod device_rack_studio_tests {
             }),
         });
         (studio, track, path)
+    }
+
+    #[test]
+    fn native_channel_groups_a_selected_range_as_one_undo_step() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Grouping", Tempo::default());
+        let mut track = Track::new(1, "Audio", TrackKind::Audio);
+        for (uid, kind) in [
+            (3, BuiltinEffectKind::Utility),
+            (4, BuiltinEffectKind::VocalReverb),
+            (5, BuiltinEffectKind::Filter),
+        ] {
+            let mut effect = BuiltinEffect::new(kind);
+            effect.uid = uid;
+            track.effects.push(effect);
+        }
+        let order = track.resolved_device_chain().effects;
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(1);
+        studio.history = ProjectHistory::new(&studio.project);
+        let before = studio.project.clone();
+
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut selection = RackCardSelection::default();
+        selection.select(order[0], &order, false);
+        selection.select(order[2], &order, true);
+        assert_eq!(selection.devices, order);
+        selection.write(&ctx, 1);
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key: egui::Key::G,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.channel_panel(ui));
+        });
+        let mut cards = channel_cards(&studio.project.tracks[0]).into_iter();
+        assert_eq!(cards.next(), Some(ChannelCard::Input));
+        assert_eq!(cards.next(), Some(ChannelCard::Rack(0)));
+        assert_eq!(cards.next(), None);
+        assert!(studio.fx_rebuild_pending);
+
+        let selection = EditorSelection::default();
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
+        assert_eq!(studio.history.undo_len(), 1);
+        assert!(
+            studio
+                .history
+                .undo(&mut studio.project, selection)
+                .is_some()
+        );
+        assert_eq!(studio.project, before);
     }
 
     #[test]
@@ -291,6 +489,7 @@ mod device_rack_studio_tests {
     fn convolution_keeps_serial_reservation_and_counts_once_in_expanded_graph() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
+        studio.project = Project::new("Convolution rack", Tempo::default());
         let mut track = Track::new(1, "Audio", TrackKind::Audio);
         let effect = BuiltinEffect::new(BuiltinEffectKind::Convolution);
         let effect_uid = effect.uid;
@@ -301,9 +500,15 @@ mod device_rack_studio_tests {
         let frames = flat.spatial_workload_frames();
         let reserved = flat.spatial_reservation();
         assert!(frames > 0 && reserved > 0);
-        let rack_uid = studio.project.group_effects(1, &[TrackEffectRef::Builtin(effect_uid)]).unwrap();
+        let rack_uid = studio
+            .project
+            .group_effects(1, &[TrackEffectRef::Builtin(effect_uid)])
+            .unwrap();
         let serial = studio.compiled_graph_with_live(false).unwrap();
-        assert_eq!(serial.node_ids().collect::<Vec<_>>(), flat.node_ids().collect::<Vec<_>>());
+        assert_eq!(
+            serial.node_ids().collect::<Vec<_>>(),
+            flat.node_ids().collect::<Vec<_>>()
+        );
         assert_eq!(serial.spatial_workload_frames(), frames);
         assert_eq!(serial.spatial_reservation(), reserved);
         assert_eq!(studio.arrangement_convolution_workload_bound(), frames);
@@ -312,11 +517,17 @@ mod device_rack_studio_tests {
         rack.chains.push(RackChain::new(9));
         let expanded = studio.compiled_graph_with_live(false).unwrap();
         assert!(expanded.node_ids().any(|id| {
-            id == GraphBuilder::rack_insert_node(Studio::live_audio_bus_node(1).unwrap(), effect_uid)
+            id == GraphBuilder::rack_insert_node(
+                Studio::live_audio_bus_node(1).unwrap(),
+                effect_uid,
+            )
         }));
         assert_eq!(expanded.spatial_workload_frames() * 2, frames);
         assert_eq!(expanded.spatial_reservation() * 2, reserved);
-        assert_eq!(studio.arrangement_convolution_workload_bound(), expanded.spatial_workload_frames());
+        assert_eq!(
+            studio.arrangement_convolution_workload_bound(),
+            expanded.spatial_workload_frames()
+        );
         assert_eq!(studio.project.tracks[0].racks[0].uid, rack_uid);
     }
 

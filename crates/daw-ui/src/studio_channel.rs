@@ -18,6 +18,7 @@ enum ChannelCard {
     Effect(usize),
     /// A live CLAP/VST3 insert, by index in the track's `live_inserts`.
     Plugin(usize),
+    Rack(usize),
 }
 
 /// The cards the CHANNEL tab shows for a track. Group buses have neither an
@@ -32,10 +33,10 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
         }
         _ => {}
     }
-    cards.extend(track.effect_slots().into_iter().filter_map(|slot| match slot {
-        TrackEffectSlot::Builtin(index) => Some(ChannelCard::Effect(index)),
-        TrackEffectSlot::Plugin(index) => Some(ChannelCard::Plugin(index)),
-        TrackEffectSlot::Rack(_) => None,
+    cards.extend(track.effect_slots().into_iter().map(|slot| match slot {
+        TrackEffectSlot::Builtin(index) => ChannelCard::Effect(index),
+        TrackEffectSlot::Plugin(index) => ChannelCard::Plugin(index),
+        TrackEffectSlot::Rack(index) => ChannelCard::Rack(index),
     }));
     cards
 }
@@ -45,7 +46,7 @@ fn channel_cards(track: &Track) -> Vec<ChannelCard> {
 fn channel_device_count(track: &Track) -> usize {
     channel_cards(track)
         .into_iter()
-        .filter(|card| matches!(card, ChannelCard::MidiEffect(_) | ChannelCard::Effect(_) | ChannelCard::Plugin(_) | ChannelCard::PluginInstrument(_)))
+        .filter(|card| matches!(card, ChannelCard::MidiEffect(_) | ChannelCard::Effect(_) | ChannelCard::Plugin(_) | ChannelCard::PluginInstrument(_) | ChannelCard::Rack(_)))
         .count()
 }
 
@@ -80,6 +81,7 @@ impl Studio {
                         let before = match card {
                             ChannelCard::Effect(index) => Some(track.effect_ref(TrackEffectSlot::Builtin(index))),
                             ChannelCard::Plugin(index) => Some(track.effect_ref(TrackEffectSlot::Plugin(index))),
+                            ChannelCard::Rack(index) => Some(track.effect_ref(TrackEffectSlot::Rack(index))),
                             _ => None,
                         };
                         (card, before)
@@ -101,6 +103,17 @@ impl Studio {
             {
                 self.error = Some(error);
             }
+            return;
+        }
+        let can_group = self.project.tracks.iter().find(|track| track.id == track_id)
+            .is_some_and(track_accepts_native_rack_groups)
+            && !RackCardSelection::read(ui.ctx(), track_id).devices.is_empty()
+            && self.recorder.is_none() && self.midi_take.is_none();
+        let group_shortcut = can_group && !ui.ctx().wants_keyboard_input()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::G));
+        let group_button = can_group && ui.button("group").on_hover_text("group the selected devices (ctrl+g)").clicked();
+        if group_shortcut || group_button {
+            self.group_selected_native_devices(ui.ctx(), track_id);
             return;
         }
         let zone = ui.available_rect_before_wrap();
@@ -149,6 +162,11 @@ impl Studio {
                                 .id_salt(("channel_native_fallback", track_id)).show(ui, |ui| {
                                     self.channel_instrument_card(ui, track_id, has_instrument);
                                 });
+                        }
+                    }
+                    ChannelCard::Rack(_) => {
+                        if let Some(TrackEffectRef::Rack(uid)) = before {
+                            self.draw_native_rack_card(ui, track_id, uid);
                         }
                     }
                     ChannelCard::Effect(index) => {
