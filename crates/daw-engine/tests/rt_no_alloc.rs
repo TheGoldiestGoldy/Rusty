@@ -4307,3 +4307,147 @@ fn live_swaps_with_warped_voices_retire_without_allocating_in_the_callback() {
         "the swaps did not take effect"
     );
 }
+
+#[test]
+fn arrangement_replay_lanes_prepare_launch_stop_and_seek_without_allocating() {
+    use daw_core::session_capture::CapturedAudioState;
+    use daw_core::{AudioClip, Clip, ClipKind, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap};
+    use daw_engine::session::{
+        SessionClock, SessionLane, SessionReplayCue, SessionTransitionKind, SessionVoice,
+    };
+    use std::sync::Arc;
+
+    let rate = 48_000;
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), rate).unwrap());
+    let audio_voice = |id: u64| {
+        let clip = Clip {
+            id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(AudioClip::new("synthetic".into())),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        SessionVoice::new(&clip).with_audio(Source::LoopedSamples {
+            frames: vec![
+                StereoFrame {
+                    left: 0.05,
+                    right: 0.05
+                };
+                24_000
+            ]
+            .into(),
+            start_frame: 0,
+            loop_frames: 24_000,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 16,
+            fade_out_frames: 16,
+            play: daw_engine::ClipPlayback::NORMAL,
+        })
+    };
+    let midi_voice = |id: u64| {
+        let clip = Clip {
+            id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 60,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ / 2),
+                velocity: 100,
+                muted: false,
+            }])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        SessionVoice::new(&clip)
+    };
+    let state = CapturedAudioState {
+        sample_rate: 48_000.try_into().unwrap(),
+        position: 100,
+        frames_to_wrap: 23_900,
+        loop_frames: 24_000.try_into().unwrap(),
+        voice_gain: 64,
+        track_gate: 100,
+        falling: false,
+    };
+    let cue = |frame, tick, clip: Option<u64>, kind, opening| SessionReplayCue {
+        frame,
+        tick,
+        clip,
+        source_clip: clip.unwrap_or(0),
+        phase_ticks: 0,
+        launch_age_ticks: 0,
+        kind,
+        opening_audio: opening,
+    };
+    let make_cues = |first: u64, second: u64, opening| {
+        vec![
+            cue(0, 0, Some(first), SessionTransitionKind::Initial, opening),
+            cue(400, 1, Some(second), SessionTransitionKind::Launch, None),
+            cue(900, 2, None, SessionTransitionKind::Stop, None),
+        ]
+    };
+    let audio_lane = SessionLane::new(
+        Arc::clone(&clock),
+        0,
+        vec![audio_voice(8), audio_voice(9)],
+        None,
+    )
+    .with_performance_replay(make_cues(8, 9, Some(state)));
+    let midi_lane = SessionLane::new(clock, 0, vec![midi_voice(18), midi_voice(19)], None)
+        .with_performance_replay(make_cues(18, 19, None));
+    let mut audio = NodeSpec::audio(1, Source::Silence);
+    audio.session = Some(audio_lane);
+    let mut midi = NodeSpec::midi(3);
+    midi.session = Some(midi_lane);
+    let mut builder = GraphBuilder::new(rate);
+    builder
+        .add_node(audio)
+        .add_node(midi)
+        .add_node(NodeSpec::master(2))
+        .route(1, 2, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut out = [0.0f32; 128 * 2];
+    let mut peak = 0.0f32;
+    // Initial, Launch and Stop cues all fall inside these 12 blocks.
+    assert_no_alloc(|| {
+        for _ in 0..12 {
+            engine.process_interleaved(&mut out, 2);
+            peak = out.iter().fold(peak, |p, s| p.max(s.abs()));
+        }
+    });
+    assert!(peak > 0.001, "replay produced audio");
+    // A seek between cues re-prepares the replay (chase) in the callback.
+    control
+        .immediate(EngineCommand::Seek { project_frame: 450 })
+        .unwrap();
+    control.immediate(EngineCommand::Play).unwrap();
+    let mut after_seek = 0.0f32;
+    assert_no_alloc(|| {
+        for _ in 0..4 {
+            engine.process_interleaved(&mut out, 2);
+            after_seek = out.iter().fold(after_seek, |p, s| p.max(s.abs()));
+        }
+    });
+    assert!(after_seek > 0.001, "seeked replay chased the launched clip");
+    control
+        .immediate(EngineCommand::Seek { project_frame: 0 })
+        .unwrap();
+    control.immediate(EngineCommand::Play).unwrap();
+    assert_no_alloc(|| {
+        for _ in 0..12 {
+            engine.process_interleaved(&mut out, 2);
+        }
+    });
+}

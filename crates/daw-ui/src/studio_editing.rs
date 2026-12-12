@@ -802,6 +802,9 @@ impl Studio {
             self.error = Some("the selected range is too long".into());
             return false;
         }
+        if self.captured_time_edit_blocked("inserted", at) {
+            return false;
+        }
         let rate = self.sample_rate;
         if self.project.tempo_map.shift_for_insert(at, length).is_err() {
             self.error = Some("the tempo map could not be shifted".into());
@@ -877,6 +880,9 @@ impl Studio {
         if let Some(track) = frozen {
             self.error = Some(format!(
                 "unfreeze '{}' before deleting time", track.name));
+            return false;
+        }
+        if self.captured_time_edit_blocked("deleted", start) {
             return false;
         }
         let length = end - start;

@@ -86,7 +86,7 @@ impl SessionPerformanceCapture {
             total += track.events.len() - from;
             for clip in track.events[from..].iter().filter_map(|event| event.clip) {
                 if !track.material.contains_key(&clip) {
-                    return Err("a recorded session clip has no saved material");
+                    return Err("a recorded session clip was removed or replaced during capture");
                 }
             }
         }
@@ -127,6 +127,73 @@ impl TracedSessionTrack {
 }
 
 impl Studio {
+    /// Tracks that can receive a Session performance: those with slot clips.
+    /// The exact set is only known once the performance has played.
+    fn performance_overlap_message(
+        &self,
+        track: &Track,
+        from_tick: i64,
+        to_tick: Option<i64>,
+    ) -> Option<String> {
+        let clip = track.clips.iter().filter(|clip| {
+            let start = clip.start.ticks();
+            let end = start.saturating_add(clip.duration.ticks());
+            end > from_tick && to_tick.is_none_or(|to| start < to)
+        }).min_by_key(|clip| clip.start.ticks())?;
+        let (bar, _) = daw_core::meter::bar_and_offset_of_tick(
+            &self.project.meter_changes,
+            self.project.time_signature,
+            clip.start.ticks().max(from_tick),
+        );
+        Some(format!(
+            "'{}' already has arrangement clips at bar {}. clear them or choose another range before recording the session.",
+            track.name,
+            bar + 1,
+        ))
+    }
+
+    /// Refuse a performance that would layer over existing Arrangement clips
+    /// (the replay would then no longer equal the Session output).
+    fn performance_start_blocked(&mut self, start_frame: u64) -> bool {
+        let from = self.tick_at_frame(start_frame);
+        let message = self.project.tracks.iter()
+            .filter(|track| !track.session_slots.is_empty())
+            .find_map(|track| self.performance_overlap_message(track, from, None));
+        if let Some(message) = message {
+            self.error = Some(message);
+            return true;
+        }
+        false
+    }
+
+    /// Recorded Session clips carry loop phase, fade state and mixer events
+    /// tied to the take. Editing them would replay something that was never
+    /// performed, so the edit is refused with a plain message.
+    fn captured_clip_edit_blocked(&mut self, action: &str, ids: impl IntoIterator<Item = u64>) -> bool {
+        let ids: HashSet<u64> = ids.into_iter().collect();
+        let hit = self.project.tracks.iter().flat_map(|track| &track.clips)
+            .any(|clip| ids.contains(&clip.id) && clip.session_capture.is_some());
+        if hit {
+            self.error = Some(format!(
+                "recorded session clips can't be {action} yet. delete the clip and record the performance again."
+            ));
+        }
+        hit
+    }
+
+    fn captured_time_edit_blocked(&mut self, action: &str, from_tick: i64) -> bool {
+        let hit = self.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| {
+            clip.session_capture.is_some()
+                && clip.start.ticks().saturating_add(clip.duration.ticks()) > from_tick
+        });
+        if hit {
+            self.error = Some(format!(
+                "recorded session clips are in the way, so time can't be {action} there yet. delete them and record the performance again."
+            ));
+        }
+        hit
+    }
+
     fn queue_performance_scene(&mut self, scene: Option<u64>, boundary: Option<u64>) {
         use daw_engine::session::{SessionClock, SessionLaunch, SessionSceneClockUpdate, TrackLaunch};
         if self.pending_performance_scene.is_some() {
@@ -260,6 +327,10 @@ impl Studio {
     }
 
     fn begin_arrangement_performance(&mut self) {
+        let start = self.midi_transport_frame();
+        if self.performance_start_blocked(start) {
+            return;
+        }
         if !self.session_uncompiled_clips.is_empty() {
             self.status = "pause and play to record the updated session".into();
             return;
@@ -392,6 +463,16 @@ impl Studio {
             }
             if destination.frozen.is_some() {
                 return Err(format!("unfreeze '{}' before recording its session clips to arrangement", destination.name));
+            }
+            if let Some(message) = placements.iter().find_map(|placement| {
+                let tick = placement.cue.tick.max(0);
+                self.performance_overlap_message(
+                    destination,
+                    tick,
+                    Some(placement.end.1.max(tick.saturating_add(1))),
+                )
+            }) {
+                return Err(message);
             }
             let mut clips = Vec::new();
             for placement in placements {
@@ -707,6 +788,101 @@ mod session_performance_tests {
         fs::remove_dir_all(temp).unwrap();
     }
 
+    fn captured_midi_clip(id: u64, start: i64, duration: i64) -> Clip {
+        Clip {
+            id,
+            start: MusicalTime::from_ticks(start),
+            duration: MusicalTime::from_ticks(duration),
+            kind: ClipKind::Midi(MidiClip::default()),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: Some(CapturedSessionClip {
+                loop_ticks: NonZeroU64::new(duration as u64).unwrap(),
+                phase_ticks: 0,
+                launch_age_ticks: 0,
+                start_offset_ns: 0,
+                end_offset_ns: 0,
+                cue: CapturedSessionCue::Initial,
+                follow_stop: false,
+                source_clip: 99,
+                opening_audio: None,
+            }),
+            take_id: None,
+            groove: None,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn capture_start_is_refused_over_existing_arrangement_clips_and_names_the_bar() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Overlap", Tempo::default());
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        track.session_slots.insert(1, captured_midi_clip(2, 0, PPQ));
+        let mut plain = captured_midi_clip(3, 4 * PPQ, 4 * PPQ);
+        plain.session_capture = None;
+        track.clips.push(plain);
+        let mut other = Track::new(5, "No slots", TrackKind::Midi);
+        let mut blocker = captured_midi_clip(6, 0, 8 * PPQ);
+        blocker.session_capture = None;
+        other.clips.push(blocker);
+        studio.project.tracks = vec![track, other];
+        let before = studio.project.clone();
+
+        // The clip at bar 2 is after the start: refused, naming bar 2.
+        assert!(studio.performance_start_blocked(0));
+        assert_eq!(
+            studio.error.as_deref(),
+            Some("'Keys' already has arrangement clips at bar 2. clear them or choose another range before recording the session.")
+        );
+        // Starting at or after the clip's end is allowed.
+        studio.error = None;
+        let after = studio.tick_to_frame(8 * PPQ);
+        assert!(!studio.performance_start_blocked(after));
+        assert!(studio.error.is_none());
+        assert_eq!(studio.project, before);
+    }
+
+    #[test]
+    fn recorded_session_clips_refuse_edits_that_would_replay_something_unperformed() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Captured edits", Tempo::default());
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        track.clips.push(captured_midi_clip(2, PPQ, 4 * PPQ));
+        studio.project.tracks = vec![track];
+        let before = studio.project.clone();
+        let captured = studio.project.tracks[0].clips[0].clone();
+        let refused = |studio: &Studio, word: &str| {
+            assert!(
+                studio.error.as_deref().is_some_and(|error| error.contains(word)
+                    && error.contains("record the performance again")),
+                "{:?}",
+                studio.error
+            );
+            assert_eq!(studio.project, before);
+        };
+
+        studio.apply_clip_trim(2, ClipTrimEdge::Right, -PPQ);
+        refused(&studio, "trimmed");
+        studio.error = None;
+        studio.insert_clip_copies(vec![(1, captured)], 4 * PPQ, true);
+        refused(&studio, "copied or pasted");
+        studio.error = None;
+        assert!(studio.captured_clip_edit_blocked("split", [2]));
+        refused(&studio, "split");
+        studio.error = None;
+        studio.time_selection = Some((2 * PPQ, 3 * PPQ));
+        assert!(!studio.insert_time_selection());
+        refused(&studio, "inserted");
+        studio.error = None;
+        assert!(!studio.delete_time_selection());
+        refused(&studio, "deleted");
+        // A range entirely after the captured clip is still editable.
+        studio.error = None;
+        assert!(!studio.captured_time_edit_blocked("inserted", 5 * PPQ));
+        assert!(studio.error.is_none());
+    }
+
     #[test]
     fn stopped_monitor_keeps_the_driver_parked_until_arrangement_capture_finishes() {
         let mut studio = Studio::with_sample_rate(48_000);
@@ -829,6 +1005,22 @@ mod session_performance_tests {
         assert_eq!(studio.next_id, 8);
         studio.project.tracks[1].frozen = None;
         assert_eq!(studio.publish_arrangement_performance(&capture, start, end).unwrap(), 3);
+        // A second take over the same span (identical or different) layers
+        // clips and breaks replay equality, so it is refused with nothing
+        // written; the same holds for each destination kind on its own.
+        let published = studio.project.clone();
+        let next = studio.next_id;
+        let message = studio.publish_arrangement_performance(&capture, start, end).unwrap_err();
+        assert!(
+            message.starts_with("'Instrument' already has arrangement clips at bar 1. clear them"),
+            "{message}"
+        );
+        assert_eq!((&studio.project, studio.next_id), (&published, next));
+        let midi_clips = std::mem::take(&mut studio.project.tracks[0].clips);
+        let message = studio.publish_arrangement_performance(&capture, start, end).unwrap_err();
+        assert!(message.starts_with("'Audio' already has arrangement clips"), "{message}");
+        studio.project.tracks[0].clips = midi_clips;
+        assert_eq!((&studio.project, studio.next_id), (&published, next));
         assert!(studio.project.tracks[2].frozen.is_some() && studio.project.tracks[2].clips.is_empty());
         assert!(studio.project.session_mixes[0].events.iter().any(|event| matches!(
             event.action, CapturedMixerAction::Pan(-0.5)

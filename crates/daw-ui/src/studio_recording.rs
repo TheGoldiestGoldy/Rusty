@@ -2058,6 +2058,9 @@ impl Studio {
         } else if self.playing && self.playback_view == View::Session {
             self.begin_arrangement_performance();
         } else if !self.playing && self.view == View::Session {
+            if self.performance_start_blocked(self.playhead_frame) {
+                return;
+            }
             self.session_active.clear();
             self.session_scene = None;
             self.start_playback_inner(false, None, None, true);
@@ -2240,6 +2243,36 @@ mod recorder_tests {
         assert!(studio.recorder.is_none());
         assert!(studio.view == View::Session);
         assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
+    }
+
+    #[test]
+    fn brief201_stopped_session_record_never_arms_or_records_into_a_frozen_arrangement_target() {
+        // With the transport stopped and Session visible, global Record now
+        // starts a Session performance capture (brief 440) instead of an
+        // Arrangement audio take, so the original brief 201 scenario maps to
+        // this one: the frozen target is never armed and no take is opened.
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Session;
+        let mut track = Track::new(1, "Frozen Audio", TrackKind::Audio);
+        track.input_tap = Some(AudioInputTap::Track {
+            track_id: 99,
+            stage: TrackTapStage::PostMixer,
+        });
+        track.frozen = Some(daw_core::FrozenRender {
+            path: "unused.wav".into(),
+            frames: 1,
+        });
+        studio.project.tracks = vec![track];
+        studio.selected_track = Some(1);
+        let before = studio.project.clone();
+
+        studio.toggle_recording();
+
+        assert_eq!(studio.project, before);
+        assert!(!studio.project.tracks[0].armed);
+        assert!(studio.recorder.is_none() && studio.midi_take.is_none());
+        assert!(studio.session_performance.is_none());
+        assert!(studio.view == View::Session);
     }
 
     #[test]

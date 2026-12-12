@@ -496,6 +496,9 @@ impl Studio {
         if !self.arrangement_tracks_editable(track) {
             return;
         }
+        if self.captured_clip_edit_blocked("trimmed", [clip_id]) {
+            return;
+        }
         let sample_rate = self.sample_rate;
         let tempo_map = &self.project.tempo_map;
         // All audio offsets are in decoded PCM frames; use the real tempo map
@@ -739,6 +742,12 @@ impl Studio {
     }
 
     fn insert_clip_copies(&mut self, mut clips: Vec<(u64, Clip)>, delta: i64, duplicate: bool) {
+        if clips.iter().any(|(_, clip)| clip.session_capture.is_some()) {
+            self.error = Some(
+                "recorded session clips can't be copied or pasted yet. delete the clip and record the performance again.".into(),
+            );
+            return;
+        }
         if !self.arrangement_tracks_editable(clips.iter().map(|(track, _)| *track))
             || !self.can_add_arrangement_clips(clips.len())
         {
@@ -891,6 +900,9 @@ impl Studio {
             self.error = Some("place the playhead inside a selected clip to split it".into());
             return;
         }
+        if self.captured_clip_edit_blocked("split", splits.iter().map(|split| split.clip)) {
+            return;
+        }
         if !self.arrangement_tracks_editable(splits.iter().map(|split| split.track))
             || !self.can_add_arrangement_clips(splits.len())
         {
@@ -981,6 +993,9 @@ impl Studio {
             .collect();
         if clips.is_empty() {
             return Err("select the midi clips to consolidate".into());
+        }
+        if clips.iter().any(|clip| clip.session_capture.is_some()) {
+            return Err("recorded session clips can't be consolidated yet. delete the clip and record the performance again.".into());
         }
         if clips.iter().any(|clip| !matches!(clip.kind, ClipKind::Midi(_))) {
             return Err("select only clips of the same kind".into());

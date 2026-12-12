@@ -1,6 +1,6 @@
 # Brief 440 · Arrangement capture resumption · 12 December 2026
 
-**Status** · Stop and Pause queue repair implemented. Arrangement capture has an open replay defect and remains in draft PR #132.
+**Status** · Stop and Pause queue repair implemented. The mid-clip and crossfade replay defect described below was fixed later the same day; see [the overlap and replay hardening report](2026-12-12-launch-440-capture-overlap-and-replay-hardening.md). This file records the state at the resumption checkpoint and remains in PR #132.
 
 ## What I implemented
 
@@ -29,7 +29,7 @@ The local wrapper ran with Rust 1.97.0 and the shared Cargo target.
 | `python3 -m unittest discover -s scripts/tests` | 25 passed |
 | License compliance and notice generator check | Passed |
 
-## Known issues
+## Known issues at this checkpoint (since fixed)
 
 GPT-6 Luna independently reviewed `132d49e` and requested changes. During a crossfade, the initial trace captures only the active clip. The engine is also rendering the outgoing clip, and Arrangement replay omits its contribution. A separate local diagnostic captured a sustained audio clip after 320 frames and compared the first 150 captured frames with Arrangement replay. The first captured sample was 0.080000006 and reopened replay produced 0.0. The source checkpoint's test starts the trace before the first clip launch and passes that narrower case.
 

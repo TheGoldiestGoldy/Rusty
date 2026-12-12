@@ -3893,7 +3893,10 @@ impl Studio {
         crate::project_media::resolve_project_references(&mut project, path)?;
         project
             .prepare_session()
-            .map_err(|error| format!("invalid session project: {error}"))?;
+            .map_err(|error| match project.captured_clip_problem() {
+                Some(problem) => format!("invalid session project: {problem}"),
+                None => format!("invalid session project: {error}"),
+            })?;
         project
             .validate_groups()
             .map_err(|error| format!("invalid project routing: {error}"))?;

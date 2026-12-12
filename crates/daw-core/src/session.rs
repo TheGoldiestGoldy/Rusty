@@ -589,6 +589,31 @@ impl Project {
         self.prepare_session()
     }
 
+    /// Names the first captured Session clip that fails validation, so a
+    /// load error can say which one instead of only that one is invalid.
+    pub fn captured_clip_problem(&self) -> Option<String> {
+        self.tracks.iter().find_map(|track| {
+            track.clips.iter().find_map(|clip| {
+                let capture = clip.session_capture.as_ref()?;
+                let reason = if clip.start.ticks() < 0 {
+                    "it starts before the project"
+                } else if clip.duration.ticks() <= 0 {
+                    "it has no length"
+                } else if clip.take_id.is_some() {
+                    "it also belongs to a take lane"
+                } else if !capture.is_valid() {
+                    "its recorded timing is out of range"
+                } else {
+                    return None;
+                };
+                Some(format!(
+                    "captured session clip {} on track '{}' is invalid: {reason}",
+                    clip.id, track.name
+                ))
+            })
+        })
+    }
+
     /// Called before installing a deserialized project or decoding its assets.
     pub fn prepare_session(&mut self) -> Result<(), &'static str> {
         let mut ids = HashSet::new();
@@ -1372,6 +1397,48 @@ mod tests {
         assert_eq!(
             p.meter_changes,
             vec![(1, TimeSignature::new(3, 4).unwrap())]
+        );
+    }
+
+    #[test]
+    fn captured_clip_problem_names_the_clip_and_track() {
+        use crate::session_capture::{CapturedSessionClip, CapturedSessionCue};
+        let mut project = Project::new("Captured", crate::Tempo::default());
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        let mut clip = Clip {
+            id: 7,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::default()),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: Some(CapturedSessionClip {
+                loop_ticks: std::num::NonZeroU64::new(PPQ as u64).unwrap(),
+                phase_ticks: 0,
+                launch_age_ticks: 0,
+                start_offset_ns: 0,
+                end_offset_ns: 0,
+                cue: CapturedSessionCue::Initial,
+                follow_stop: false,
+                source_clip: 9,
+                opening_audio: None,
+            }),
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        track.clips.push(clip.clone());
+        project.tracks.push(track);
+        assert_eq!(project.captured_clip_problem(), None);
+        clip.duration = MusicalTime::from_ticks(0);
+        project.tracks[0].clips[0] = clip;
+        assert_eq!(
+            project.prepare_session(),
+            Err("invalid captured Session clip")
+        );
+        assert_eq!(
+            project.captured_clip_problem().as_deref(),
+            Some("captured session clip 7 on track 'Keys' is invalid: it has no length")
         );
     }
 }
