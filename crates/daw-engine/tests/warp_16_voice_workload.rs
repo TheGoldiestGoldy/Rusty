@@ -56,8 +56,14 @@ fn sixteen_mapped_warps_meet_a_paced_48khz_callback() {
 }
 
 /// The same paced workload with every voice reading a streamed media cache
-/// (disk reads on the warp workers).
+/// (disk reads on the warp workers). Unoptimized builds cannot verify the
+/// per-block media checksums fast enough for 16 paced voices, so this runs as
+/// a release gate (`cargo test --release`).
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "paced streamed workload needs an optimized build"
+)]
 fn sixteen_streamed_mapped_warps_meet_a_paced_48khz_callback() {
     let dir = std::env::temp_dir().join(format!("rusty-warp16-stream-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
