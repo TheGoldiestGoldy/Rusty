@@ -46,13 +46,33 @@
       "license": "GPL-3.0-or-later",
       "status": "ships",
       "files": [
-        "site/media/kits/**/*.mp3"
+        "site/media/kits/boom-kit/*.mp3",
+        "site/media/kits/dust-kit/*.mp3",
+        "site/media/kits/punch-kit/*.mp3",
+        "site/media/kits/steel-kit/*.mp3",
+        "site/media/kits/tight-kit/*.mp3"
       ],
       "source_files": [
         "crates/daw-engine/src/native/drums.rs",
         "crates/daw-engine/examples/native_demo.rs"
       ],
       "notes": "Original deterministic synthesis rendered by native_demo; no third-party sample recordings are used."
+    },
+    {
+      "id": "original-web-acoustic-inspired-kits",
+      "name": "Studio Rock, Tape Room, Dry Break and Live House kits",
+      "author": "Rusty contributors",
+      "source": "Rusty Drum Kit Creator alpha.v2",
+      "license": "GPL-3.0-or-later",
+      "status": "ships",
+      "files": [
+        "site/media/kits/dry-break-kit/*.mp3",
+        "site/media/kits/live-house-kit/*.mp3",
+        "site/media/kits/studio-rock-kit/*.mp3",
+        "site/media/kits/tape-room-kit/*.mp3"
+      ],
+      "source_files": ["site/media/kits/README.md"],
+      "notes": "Original procedural, acoustic-inspired one-shots. The recipe records the engine fingerprint, settings and voice mapping."
     },
     {
       "id": "original-showcase-audio",

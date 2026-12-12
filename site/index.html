@@ -10,7 +10,7 @@
 <meta property="og:image" content="media/og.png">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="media/icon.png">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=drum-rack-20261212">
 </head>
 <body>
 
@@ -76,38 +76,62 @@
 <!-- PLAY -->
 <section id="play" class="play">
   <h2><span class="idx">02</span> PLAY</h2>
-  <p class="section-lede">These are Rusty's factory drum voices. Rusty's engine synthesised them; your browser just plays them back. Tap the pads, or program a beat.</p>
+  <p class="section-lede">Play Rusty's factory drums and four acoustic-inspired kits. Tap the pads or write a beat below.</p>
 
   <div class="device">
     <div class="device-head">
-      <span class="device-name">DRUM RACK</span>
-      <div class="kit-keys" id="kitKeys"></div>
-      <div class="lcd small"><span class="lcd-label">TEMPO</span><span class="lcd-value" id="bpmOut">112</span></div>
+      <span class="device-name">drum rack</span>
+      <label class="rack-kit">kit <select id="kitSelect" aria-label="Drum kit"></select></label>
+      <div class="rack-timing">
+        <label class="knob-label"><span>tempo</span><input type="range" id="bpm" aria-label="Tempo" min="50" max="240" value="112"><output id="bpmOut">112 bpm</output></label>
+        <label class="knob-label"><span>swing</span><input type="range" id="swing" aria-label="Swing" min="50" max="75" value="54"><output id="swingOut">54%</output></label>
+        <label class="rack-meter">meter
+          <select id="meter" aria-label="Time signature">
+            <option>2/4</option><option>3/4</option><option selected>4/4</option><option>5/4</option><option>7/4</option>
+            <option>3/8</option><option>5/8</option><option>6/8</option><option>7/8</option><option>9/8</option><option>12/8</option>
+          </select>
+        </label>
+      </div>
     </div>
     <div class="device-body">
-      <div class="pads" id="pads"></div>
+      <div class="rack-panel">
+        <div class="pads" id="pads" aria-label="Drum pads" role="group"></div>
+        <div class="pad-editor">
+          <div class="rack-screen">
+            <div class="rack-screen-head"><span id="padName">kick</span><span id="rackPosition">step —</span></div>
+            <canvas id="padWave" aria-label="Selected pad waveform" role="img"></canvas>
+            <div class="rack-screen-foot"><span id="kitStatus" role="status"></span><span id="padDuration"></span></div>
+          </div>
+          <div class="pad-controls" aria-label="Selected pad controls" role="group">
+            <label class="knob-label"><span>level</span><output id="padLevelOut">100%</output><input type="range" id="padLevel" aria-label="Pad level" min="0" max="100" value="100"></label>
+            <label class="knob-label"><span>pan</span><output id="padPanOut">center</output><input type="range" id="padPan" aria-label="Pad pan" min="-100" max="100" value="0"></label>
+            <label class="knob-label"><span>tune</span><output id="padTuneOut">0 st</output><input type="range" id="padTune" aria-label="Pad tune" min="-12" max="12" value="0"></label>
+            <label class="knob-label"><span>repeat</span><output id="padRepeatOut">1×</output><input type="range" id="padRepeat" aria-label="Hits per active step" min="1" max="4" value="1" title="Hits per active step for this pad"></label>
+          </div>
+        </div>
+      </div>
       <div class="seq-wrap">
         <div class="seq-controls">
-          <button class="key ember" id="playBtn">▶ PLAY</button>
-          <button class="key" id="clearBtn">CLEAR</button>
-          <button class="key" id="presetBtn">GROOVE</button>
-          <label class="knob-label">SWING <input type="range" id="swing" min="50" max="75" value="54"><output id="swingOut">54%</output></label>
-          <label class="knob-label">TEMPO <input type="range" id="bpm" min="70" max="160" value="112"></label>
+          <button type="button" class="key ember" id="playBtn">▶ play</button>
+          <button type="button" class="key" id="presetBtn">groove</button>
+          <button type="button" class="key" id="clearBtn">clear</button>
+          <button type="button" class="key" id="undoBtn" disabled>undo</button>
         </div>
         <div class="seq-guide">
-          <span>16-step pattern · swipe sideways to see every step</span>
+          <span><span id="stepCount">16 steps</span><span class="mouse-guide"> · drag to paint or erase</span><span class="touch-guide"> · swipe for more steps</span></span>
           <div class="seq-scroll-keys">
-            <button type="button" class="key small" id="seqFollow" aria-pressed="false" aria-label="Follow the playhead">FOLLOW</button>
+            <button type="button" class="key small" id="seqLanes" aria-pressed="false">all voices</button>
+            <button type="button" class="key small" id="seqFollow" aria-pressed="false" aria-label="Follow the playhead">follow</button>
             <button type="button" class="key small" id="seqLeft" aria-label="Scroll to earlier steps">←</button>
             <button type="button" class="key small" id="seqRight" aria-label="Scroll to later steps">→</button>
           </div>
         </div>
-        <div class="seq-scroll" id="seqScroll" tabindex="0" role="region" aria-label="Scrollable horizontal drum timeline">
-          <div class="seq" id="seq" aria-label="16-step drum sequencer"></div>
+        <div class="seq-scroll" id="seqScroll" tabindex="0" role="region" aria-label="Scrollable drum timeline">
+          <div class="seq" id="seq" role="group" aria-label="Drum sequencer"></div>
         </div>
       </div>
     </div>
-    <p class="device-foot">Keys <kbd>1</kbd>–<kbd>4</kbd>, <kbd>Q</kbd>–<kbd>R</kbd>, <kbd>A</kbd>–<kbd>F</kbd>, <kbd>Z</kbd>–<kbd>V</kbd> hit the pads. In Rusty the same rack takes your own samples per pad, with tune, decay, pan and choke groups.</p>
+    <p class="device-foot">Play the marked pads with numpad <kbd>1</kbd>–<kbd>9</kbd> or <kbd>Q W E</kbd> <kbd>A S D</kbd> <kbd>Z X C</kbd>. All 16 pads work with a click, tap or keyboard focus.</p>
   </div>
 </section>
 
@@ -243,7 +267,7 @@
 </footer>
 
 <script src="tour.js"></script>
-<script src="drums.js"></script>
+<script src="drums.js?v=drum-rack-20261212"></script>
 <script src="site.js"></script>
 </body>
 </html>
