@@ -118,9 +118,15 @@ fn add_sidechain_routes(
     // A source with external inserts renders its plug-ins on the bus node;
     // tapping the monitor node would key from a pre-plug-in signal.
     let sources_for = |id: &u64| {
-        plugin_nodes.get(id).filter(|nodes| !nodes.is_empty()).or_else(|| nodes.get(id))
+        plugin_nodes
+            .get(id)
+            .filter(|nodes| !nodes.is_empty())
+            .or_else(|| nodes.get(id))
     };
-    let mut accepted: Vec<_> = flat.iter().map(|&(track, _, source)| (source, track)).collect();
+    let mut accepted: Vec<_> = flat
+        .iter()
+        .map(|&(track, _, source)| (source, track))
+        .collect();
     for (keyed, slot, source) in flat {
         // Native COMP keys land on the node holding the built-in rack; plug-in
         // keys land on the node holding that track's external insert rack.
@@ -141,10 +147,16 @@ fn add_sidechain_routes(
         }
     }
     for key in rack_keys {
-        if !project.tracks.iter().any(|track| track.id == key.source && sidechain_source_kind(track.kind)) {
+        if !project
+            .tracks
+            .iter()
+            .any(|track| track.id == key.source && sidechain_source_kind(track.kind))
+        {
             continue;
         }
-        let Some(sources) = sources_for(&key.source) else { continue };
+        let Some(sources) = sources_for(&key.source) else {
+            continue;
+        };
         let pair = (key.source, key.track);
         if !accepted.contains(&pair) {
             if sidechain_would_cycle(project, &accepted, key.source, key.track) {
@@ -156,11 +168,9 @@ fn add_sidechain_routes(
             builder.sidechain_slot(source, key.node, key.slot);
         }
     }
-
 }
 
-const KEY_HPF_HELP: &str =
-    "cuts lows from the key so only punches duck. double-click: off.";
+const KEY_HPF_HELP: &str = "cuts lows from the key so only punches duck. double-click: off.";
 const LISTEN_HELP: &str = "hear the filtered key instead, to tune the hpf.";
 const KEY_SOURCE_HELP: &str = "track that drives this COMP. none uses itself.";
 const KEY_GAIN_HELP: &str = "key level into the detector. double-click resets.";
@@ -240,8 +250,10 @@ impl Studio {
                     let title = egui::RichText::new("SIDECHAIN KEY")
                         .font(eg_mono(9.0))
                         .color(EG_ASH);
-                    ui.label(title)
-                        .help("SIDECHAIN KEY", "which track's signal drives this compressor.");
+                    ui.label(title).help(
+                        "SIDECHAIN KEY",
+                        "which track's signal drives this compressor.",
+                    );
                     // Key LED: lit when key signal reaches the detector.
                     let lit = enabled && current.is_some() && key_level > 0.003;
                     let (led, led_response) =
@@ -331,7 +343,13 @@ impl Studio {
                     &mut key.hpf_hz,
                     0.0..=500.0,
                     0.0,
-                    |v| if v < 30.0 { "OFF".to_owned() } else { format!("{v:.0} Hz") },
+                    |v| {
+                        if v < 30.0 {
+                            "OFF".to_owned()
+                        } else {
+                            format!("{v:.0} Hz")
+                        }
+                    },
                     KEY_HPF_HELP,
                 );
                 if key.hpf_hz > 0.0 && key.hpf_hz < 30.0 {
@@ -467,8 +485,14 @@ mod sidechain_tests {
         group.effects.push(comp_keyed_by(2));
         project.tracks.extend([kick, bass, pad, group]);
         assert!(!sidechain_would_cycle(&project, &[], 1, 2));
-        assert!(sidechain_would_cycle(&project, &[], 10, 2), "child keyed from its own bus");
-        assert!(!sidechain_would_cycle(&project, &[], 2, 10), "bus keyed from its child");
+        assert!(
+            sidechain_would_cycle(&project, &[], 10, 2),
+            "child keyed from its own bus"
+        );
+        assert!(
+            !sidechain_would_cycle(&project, &[], 2, 10),
+            "bus keyed from its child"
+        );
         assert!(sidechain_would_cycle(&project, &[(1, 2)], 2, 1));
         assert_eq!(
             resolved_sidechains(&project),
@@ -480,8 +504,16 @@ mod sidechain_tests {
         // key stands and the later one self-keys. Never a graph error.
         project.tracks[0].effects.push(comp_keyed_by(2));
         assert_eq!(resolved_sidechains(&project), vec![(1, 0, 2), (10, 0, 2)]);
-        assert!(sidechain_choices(&project, 2, 0).iter().any(|c| c.track_id == 1 && c.loops));
-        assert!(sidechain_choices(&project, 2, 0).iter().all(|c| c.track_id != 2));
+        assert!(
+            sidechain_choices(&project, 2, 0)
+                .iter()
+                .any(|c| c.track_id == 1 && c.loops)
+        );
+        assert!(
+            sidechain_choices(&project, 2, 0)
+                .iter()
+                .all(|c| c.track_id != 2)
+        );
     }
 
     fn keyed_insert(source: u64) -> daw_core::ClapLiveInsert {
@@ -522,10 +554,12 @@ mod sidechain_tests {
 
         // Both inserts key each other: the choice is disabled as a feedback
         // loop, and the later key is dropped rather than closing a cycle.
-        assert!(sidechain_choices(&studio.project, 10, daw_engine::effects::BUILTIN_KEY_SLOTS)
-            .iter()
-            .find(|choice| choice.track_id == 2)
-            .is_some_and(|choice| choice.loops));
+        assert!(
+            sidechain_choices(&studio.project, 10, daw_engine::effects::BUILTIN_KEY_SLOTS)
+                .iter()
+                .find(|choice| choice.track_id == 2)
+                .is_some_and(|choice| choice.loops)
+        );
 
         // Removing the source is the dry/reload case: the graph still builds,
         // but no key route remains.
@@ -543,7 +577,8 @@ mod sidechain_tests {
         super::plugin_param_tests::with_fixture(|bundle| {
             let mut studio = Studio::with_sample_rate(48_000);
             studio.view = View::Arrangement;
-            let mut project = daw_core::Project::new("keyed swap", daw_core::time::Tempo::default());
+            let mut project =
+                daw_core::Project::new("keyed swap", daw_core::time::Tempo::default());
             let mut first = keyed_insert(10);
             first.bundle = bundle;
             first.class_id = "org.rusty.test.dc-param".into();
@@ -640,7 +675,10 @@ mod sidechain_tests {
                 placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
-                fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                fade_out_ms: 0,
+                reversed: false,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
                 crossfade_in_ms: None,
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
