@@ -1988,7 +1988,7 @@ impl Studio {
                                         .round().max(1.0) as u64;
                                     let f_in = u64::from(a.fade_in_ms) * u64::from(self.sample_rate) / 1000;
                                     let f_out = u64::from(a.fade_out_ms) * u64::from(self.sample_rate) / 1000;
-                                    let resolved_map = if a.stretch_settings().is_some()
+                                    let resolved_map = if a.timing_warp_settings().is_some()
                                         && matches!(audio.asset.as_ref(), AudioAsset::Resident(_))
                                     {
                                         a.warp.as_ref().and_then(|warp| {

@@ -15,6 +15,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod beats_clip;
 mod device_rack;
 mod instrument_rack;
 pub use device_rack::{PreparedRack, RackInsertNode};
@@ -25,6 +26,7 @@ pub(crate) mod pdc;
 mod spatial;
 mod streamed_clip;
 mod warped_clip;
+pub use beats_clip::{BeatSlice, BeatsLaneClip, detect_onsets as detect_beat_onsets};
 pub use offline_clip::OfflineLaneClip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
 pub use warped_clip::{WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip};
@@ -236,6 +238,8 @@ pub enum LaneClipSource {
     Offline(Box<OfflineLaneClip>),
     /// Time-stretched and/or pitch-shifted by a worker thread (brief 240).
     Warped(Box<WarpedLaneClip>),
+    /// Beats warp: transient slices at original speed (brief 240 slice 7).
+    Beats(Box<BeatsLaneClip>),
 }
 
 impl LaneClipSource {
@@ -259,6 +263,7 @@ impl LaneClipSource {
             Self::Streamed(clip) => clip.placement,
             Self::Offline(clip) => clip.placement,
             Self::Warped(clip) => clip.placement,
+            Self::Beats(clip) => clip.placement,
         }
     }
 
@@ -268,6 +273,7 @@ impl LaneClipSource {
             Self::Streamed(clip) => clip.sample(position, block, wrapped),
             Self::Offline(clip) => clip.sample(position, false),
             Self::Warped(clip) => clip.sample(position, block),
+            Self::Beats(clip) => clip.sample(position),
         }
     }
 
@@ -277,6 +283,7 @@ impl LaneClipSource {
             Self::Streamed(clip) => clip.seam_sample(position),
             Self::Offline(clip) => clip.sample(position, true),
             Self::Warped(clip) => clip.seam_sample(position),
+            Self::Beats(clip) => clip.sample(position),
         }
     }
 }
@@ -1110,6 +1117,17 @@ impl Source {
                                 }
                             } else {
                                 0_usize.hash(h);
+                            }
+                        }
+                        LaneClipSource::Beats(clip) => {
+                            4_u8.hash(h);
+                            clip.source_id.hash(h);
+                            clip.slices().len().hash(h);
+                            for slice in clip.slices() {
+                                slice.source_start.hash(h);
+                                slice.source_len.hash(h);
+                                slice.output_start.hash(h);
+                                slice.output_len.hash(h);
                             }
                         }
                     }

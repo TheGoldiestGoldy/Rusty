@@ -2898,6 +2898,19 @@ impl Studio {
                                 continue;
                             };
                             let placement = self.arrangement_audio_placement(clip, audio)?;
+                            if let Some(voice) = beats_lane_clip(
+                                &self.project,
+                                self.sample_rate,
+                                clip,
+                                audio,
+                                prepared,
+                                placement,
+                                plugin_mode,
+                                &mut self.error,
+                            )? {
+                                lane.push(daw_engine::LaneClipSource::Beats(Box::new(voice)));
+                                continue;
+                            }
                             // A stretch clip on a resident source renders through
                             // the warp voice. Any failure plays it unwarped.
                             let warped = match (prepared.asset.as_ref(), audio.stretch_settings()) {
@@ -5305,6 +5318,7 @@ include!("studio_settings.rs");
 include!("studio_media.rs");
 include!("studio_media_tests.rs");
 include!("studio_tap_tempo.rs");
+include!("studio_beats.rs");
 include!("studio_steps.rs");
 include!("studio_sends.rs");
 include!("studio_take_lanes.rs");
