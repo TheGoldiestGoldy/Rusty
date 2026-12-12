@@ -2222,6 +2222,54 @@ pub enum ClipKind {
     Midi(MidiClip),
 }
 
+/// Time-stretch mode for an Audio clip. `Off` and `Repitch` keep the
+/// varispeed path, bit-identical to before warp existed. `Tonal` and
+/// `Texture` (a preset of the same stretcher) change length only through
+/// the stretch ratio. Beats has no transient engine yet and is not offered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WarpMode {
+    #[default]
+    Off,
+    Repitch,
+    Tonal,
+    Texture,
+}
+
+/// Optional per-clip warp block, omitted when absent. Older builds ignore
+/// it and play the clip unstretched, so a project with warp settings must
+/// not be opened and saved by them without losing the block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WarpSettings {
+    pub mode: WarpMode,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow_tempo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bpm: Option<f64>,
+    /// Source frames consumed per timeline frame, used when not following
+    /// tempo. The clip's saved timeline length does not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch_ratio: Option<f64>,
+    /// Warp-owned pitch shift. Kept separate from the varispeed
+    /// `AudioClip::pitch_semitones`, which keeps its meaning.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub pitch_semitones: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub fine_cents: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub formant_preserve: bool,
+    /// Ties a saved warp to the frozen algorithm, preset, quantum and seed.
+    /// A newer engine revision must never silently change saved output.
+    #[serde(default = "default_warp_engine_rev")]
+    pub engine_rev: u32,
+}
+
+/// Engine revision that saved warp settings were written against.
+pub const WARP_ENGINE_REV: u32 = 1;
+
+fn default_warp_engine_rev() -> u32 {
+    WARP_ENGINE_REV
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioClip {
     pub source: PathBuf,
@@ -2261,6 +2309,9 @@ pub struct AudioClip {
     pub crossfade_in_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "is_equal_power")]
     pub crossfade_curve: CrossfadeCurve,
+    /// Time-stretch settings. Omitted for ordinary clips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<WarpSettings>,
 }
 
 fn is_equal_power(curve: &CrossfadeCurve) -> bool {
@@ -2284,6 +2335,7 @@ impl AudioClip {
         Self {
             source,
             warped: false,
+            warp: None,
             source_offset_frames: 0,
             placement_offset_ns: 0,
             gain: 1.0,

@@ -28,6 +28,7 @@ mod track_node_tests {
             kind: ClipKind::Audio(AudioClip {
                 source: source.to_path_buf(),
                 warped: false,
+                warp: None,
                 source_offset_frames: 0,
                 placement_offset_ns: 0,
                 gain: 1.0,
@@ -242,6 +243,7 @@ mod session_golden_tests {
                 kind: ClipKind::Audio(AudioClip {
                     source: wav.clone(),
                     warped: false,
+                    warp: None,
                     source_offset_frames: 0,
                     placement_offset_ns: 0,
                     gain: 0.8,

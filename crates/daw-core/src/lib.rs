@@ -67,7 +67,8 @@ pub use model::{
     ClipEnvelope, ClipKind, CrossfadeCurve, DeviceAbSide, FrozenRender, MAX_RETURNS, Marker,
     MasterChannel, MidiClip, MidiEffect, MidiEffectKind, MidiNote, Project, RecordInputChannels,
     SidechainConfig, TakeLane, TimelineColor, Track, TrackDeviceChain, TrackEffectRef,
-    TrackEffectSlot, TrackKind, TrackSend, thinned_envelope_points,
+    TrackEffectSlot, TrackKind, TrackSend, WARP_ENGINE_REV, WarpMode, WarpSettings,
+    thinned_envelope_points,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use note_tools::{

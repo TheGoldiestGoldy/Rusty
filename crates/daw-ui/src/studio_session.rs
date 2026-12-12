@@ -226,6 +226,7 @@ impl Studio {
             kind: ClipKind::Audio(AudioClip {
                 source: path,
                 warped: false,
+                warp: None,
                 source_offset_frames: 0,
                 placement_offset_ns: 0,
                 gain: 1.0,

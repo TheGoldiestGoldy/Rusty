@@ -1767,6 +1767,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
         kind: ClipKind::Audio(AudioClip {
             source: "synthetic".into(),
             warped: false,
+            warp: None,
             source_offset_frames: 1,
             placement_offset_ns: 0,
             gain: 1.0,

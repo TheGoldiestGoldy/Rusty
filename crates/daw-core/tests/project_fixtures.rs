@@ -15,7 +15,7 @@ use daw_core::{
     MidiClip, MidiEffect, MidiEffectKind, MidiNote, MusicalTime, PitchClass, Project,
     ProjectSnapshot, RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo,
     TimeSignature, TimelineColor, Track, TrackKind, TrackSend, UtilityParams, UtilityPhase,
-    load_project_bytes, project_to_json,
+    WarpMode, WarpSettings, load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -260,6 +260,16 @@ fn full_project() -> Project {
         kind: ClipKind::Audio(AudioClip {
             source: PathBuf::from("Recordings/take-1.wav"),
             warped: false,
+            warp: Some(WarpSettings {
+                mode: WarpMode::Tonal,
+                follow_tempo: false,
+                source_bpm: Some(120.0),
+                stretch_ratio: Some(1.25),
+                pitch_semitones: 2.0,
+                fine_cents: 15.0,
+                formant_preserve: true,
+                engine_rev: daw_core::WARP_ENGINE_REV,
+            }),
             source_offset_frames: 4410,
             placement_offset_ns: 0,
             gain: 0.9,
@@ -814,6 +824,20 @@ fn schema_13_reopens_without_captured_performance_fields() {
     assert_eq!(load_project_bytes(&saved).unwrap().project, loaded.project);
 }
 
+/// Version 16 adds the optional clip warp block. A version 15 file has none:
+/// it loads with every clip on the varispeed path and saves without a
+/// `warp` key.
+#[test]
+fn schema_15_clips_load_without_warp_and_save_without_the_block() {
+    let old = std::fs::read(fixtures().join("v15-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&old).unwrap();
+    assert_eq!(loaded.file_version, 15);
+    assert_eq!(loaded.project.schema_version, CURRENT_SCHEMA_VERSION);
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("\"warp\""));
+    assert_eq!(load_project_bytes(&saved).unwrap().project, loaded.project);
+}
+
 #[test]
 fn schema_14_racks_reopen_without_captured_performance_fields() {
     let old = std::fs::read(fixtures().join("v14-current.slate.json")).unwrap();
@@ -1134,7 +1158,18 @@ fn utility_and_track_colour_are_additive_and_round_trip() {
 /// not writes none of the new keys (so existing fixtures stay byte-stable).
 #[test]
 fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
-    let plain = String::from_utf8(project_to_json(&full_project(), false).unwrap()).unwrap();
+    // The fixture carries a warp block, whose own pitch key is not varispeed.
+    let mut unwarped = full_project();
+    for clip in unwarped
+        .tracks
+        .iter_mut()
+        .flat_map(|track| track.clips.iter_mut())
+    {
+        if let ClipKind::Audio(audio) = &mut clip.kind {
+            audio.warp = None;
+        }
+    }
+    let plain = String::from_utf8(project_to_json(&unwarped, false).unwrap()).unwrap();
     for key in ["reversed", "pitch_semitones", "fine_cents", "\"region\""] {
         assert!(!plain.contains(key), "{key} must be omitted at its default");
     }
