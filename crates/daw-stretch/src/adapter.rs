@@ -42,6 +42,8 @@ pub struct GridStretcher {
     channels: usize,
     speed: f64,
     semitones: f32,
+    /// Tonal content above this is not pitch-shifted; 0 shifts everything.
+    tonality_hz: f32,
     carry: f64,
     /// Next source frame (clip-relative) the grid will consume.
     position: u64,
@@ -68,6 +70,7 @@ impl GridStretcher {
             channels,
             speed: 1.0,
             semitones: 0.0,
+            tonality_hz: 0.0,
             carry: 0.0,
             position: 0,
             quanta: 0,
@@ -116,6 +119,12 @@ impl GridStretcher {
         self.sanitised
     }
 
+    /// Sets the tonality limit (Hz) used by later `start` calls. 0 is the plain
+    /// shift; non-finite or negative values count as 0.
+    pub fn set_tonality_hz(&mut self, hz: f32) {
+        self.tonality_hz = if hz.is_finite() && hz > 0.0 { hz } else { 0.0 };
+    }
+
     /// Positions the grid at clip-relative `source_frame` with a fixed `speed`
     /// (clamped to [`MIN_SPEED`], [`MAX_SPEED`]) and pitch `semitones` (clamped
     /// by [`Stretcher::set_transpose_semitones`]), feeding pre-roll from
@@ -147,7 +156,8 @@ impl GridStretcher {
             speed.clamp(MIN_SPEED, MAX_SPEED)
         };
         self.semitones = semitones;
-        self.stretcher.set_transpose_semitones(semitones);
+        self.stretcher
+            .set_transpose_tonal(semitones, self.tonality_hz);
         self.carry = 0.0;
         self.position = source_frame;
         self.quanta = 0;
@@ -250,7 +260,8 @@ impl GridStretcher {
             // kHz, not a seamless restart. `resets()` counts it so the caller
             // can schedule a proper off-callback `start` at `source_position()`.
             self.stretcher.reset();
-            self.stretcher.set_transpose_semitones(self.semitones);
+            self.stretcher
+                .set_transpose_tonal(self.semitones, self.tonality_hz);
             for channel in &mut self.quantum_out {
                 channel.fill(0.0);
             }

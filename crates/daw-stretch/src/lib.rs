@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn ss_block_samples(handle: *const Raw) -> i32;
     fn ss_interval_samples(handle: *const Raw) -> i32;
     fn ss_set_transpose_semitones(handle: *mut Raw, semitones: f32);
+    fn ss_set_transpose_tonal(handle: *mut Raw, semitones: f32, tonality_hz: f32);
     fn ss_seek(handle: *mut Raw, preroll: *const *const f32, frames: i32, playback_rate: f64);
     fn ss_process(
         handle: *mut Raw,
@@ -186,6 +187,20 @@ impl Stretcher {
             0.0
         };
         unsafe { ss_set_transpose_semitones(self.raw.as_ptr(), semitones) }
+    }
+
+    /// Pitch shift that only moves content below `tonality_hz`. A non-positive
+    /// limit is the plain shift, so Tonal output never changes.
+    pub fn set_transpose_tonal(&mut self, semitones: f32, tonality_hz: f32) {
+        if !tonality_hz.is_finite() || tonality_hz <= 0.0 {
+            return self.set_transpose_semitones(semitones);
+        }
+        let semitones = if semitones.is_finite() {
+            semitones.clamp(-MAX_TRANSPOSE_SEMITONES, MAX_TRANSPOSE_SEMITONES)
+        } else {
+            0.0
+        };
+        unsafe { ss_set_transpose_tonal(self.raw.as_ptr(), semitones, tonality_hz) }
     }
 
     /// Feeds pre-roll (the audio immediately before the position about to be

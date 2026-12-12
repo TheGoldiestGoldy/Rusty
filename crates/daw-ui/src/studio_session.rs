@@ -226,6 +226,7 @@ impl Studio {
             kind: ClipKind::Audio(AudioClip {
                 source: path,
                 warped: false,
+                warp: None,
                 source_offset_frames: 0,
                 placement_offset_ns: 0,
                 gain: 1.0,
@@ -1274,6 +1275,14 @@ impl Studio {
                             painter.text(slot.min + Vec2::new(6.0, 7.5),
                                 egui::Align2::LEFT_CENTER, label.to_uppercase(),
                                 eg_mono(9.5), EG_VOID);
+                            // Session clips never run the warp voice; say so on the clip.
+                            if matches!(&clip.kind, ClipKind::Audio(audio) if audio.warp_requested()) {
+                                painter.with_clip_rect(slot).text(
+                                    slot.left_bottom() + Vec2::new(6.0, -6.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                    "warp not available for this clip",
+                                    eg_mono(7.5), EG_EMBER);
+                            }
                             let status = if taking && recording_waiting { "waiting" }
                                 else if taking { "recording" }
                                 else if uncompiled_clips.contains(&clip.id) { "pause to update" }

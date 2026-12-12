@@ -646,6 +646,7 @@ mod device_rack_studio_tests {
             kind: ClipKind::Audio(AudioClip {
                 source: path.clone(),
                 warped: false,
+                warp: None,
                 reversed: false,
                 placement_offset_ns: 0,
                 source_offset_frames: 0,

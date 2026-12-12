@@ -89,6 +89,7 @@ mod studio_stress_tests {
                     ClipKind::Audio(AudioClip {
                         source: wav.to_path_buf(),
                         warped: false,
+                        warp: None,
                         source_offset_frames: 0,
                         placement_offset_ns: 0,
                         gain: 1.0,
