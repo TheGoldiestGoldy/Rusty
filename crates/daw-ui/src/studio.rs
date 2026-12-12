@@ -4354,6 +4354,7 @@ impl eframe::App for Studio {
             || self.export_job.is_some()
             || self.track_print_job.is_some()
             || self.recorder.is_some()
+            || self.session_performance.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

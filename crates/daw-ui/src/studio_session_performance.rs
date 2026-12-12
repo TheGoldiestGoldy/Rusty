@@ -448,6 +448,29 @@ mod session_performance_tests {
     use daw_engine::session::{SessionLaunch, TrackLaunch};
 
     #[test]
+    fn stopped_monitor_keeps_the_driver_parked_until_arrangement_capture_finishes() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let (control, _) = daw_engine::create_engine(studio.compiled_graph().unwrap());
+        studio.session_performance = Some(SessionPerformanceCapture {
+            ticket: 1,
+            telemetry: Arc::clone(control.telemetry()),
+            graph_swaps: 0,
+            tracks: Vec::new(),
+            mix: None,
+            ending: true,
+            return_to_arrangement: false,
+            failure: None,
+        });
+        // Acquiring a monitor graph resets MIDI routing before touching the
+        // device, so the sentinel detects entry without a hardware stream.
+        studio.computer_keyboard_held.insert(egui::Key::A, (60, 100, 1));
+        studio.start_monitor_driver();
+        assert_eq!(studio.computer_keyboard_held.get(&egui::Key::A), Some(&(60, 100, 1)));
+        assert!(studio.driver.is_none());
+        assert!(studio.session_performance.is_some());
+    }
+
+    #[test]
     fn arrangement_reopens_with_the_performed_slot_material_and_exact_samples() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = Project::new("Performance", Tempo::default());

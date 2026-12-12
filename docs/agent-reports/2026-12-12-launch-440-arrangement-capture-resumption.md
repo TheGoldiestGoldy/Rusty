@@ -7,6 +7,7 @@
 - Resumed `codex/440-session-recording` from the usage-limited agent's clean checkpoint `132d49e91865765d239893b1448b0d30975db0a2`, based on `b78bbf9492f0b94aa81b6443030a72c66a088106`.
 - `crates/daw-engine/src/engine.rs` delivers transport Stop for an active Arrangement capture through a dedicated request and acknowledgement. Stop finalizes capture bounds even if the ordinary engine command queue is full.
 - `crates/daw-ui/src/studio_output.rs`, `crates/daw-ui/src/studio.rs` and `crates/daw-ui/src/studio_session_performance.rs` use the acknowledged stop when parking the driver and guard playback restart while the take is settling.
+- `crates/daw-ui/src/studio_instruments.rs` prevents stopped MIDI audition from replacing the parked graph before the capture closes. The UI continues polling the acknowledgement while stopped.
 - `crates/daw-engine/src/session/performance_tests.rs` reproduces a full command queue and verifies the new path stops playback and seals the trace. `crates/daw-engine/tests/rt_no_alloc.rs` exercises the new stop inside the allocation guard.
 
 ## Current state
@@ -21,7 +22,7 @@ The local wrapper ran with Rust 1.97.0 and the shared Cargo target.
 | --- | --- |
 | `cargo +1.97.0 fmt --all -- --check` and `git diff --check` | Passed |
 | `rusty-cargo +1.97.0 test --locked -p daw-engine --lib session::performance_tests` | 3 passed |
-| `xvfb-run -a rusty-cargo +1.97.0 test --locked -p daw-ui session_performance_tests` | 1 passed. MIDI, audio and mixer movement reopened and rendered sample-identically when capture began before the first launch |
+| `xvfb-run -a rusty-cargo +1.97.0 test --locked -p daw-ui session_performance_tests` | 2 passed. The monitor guard regression passed. MIDI, audio and mixer movement reopened and rendered sample-identically when capture began before the first launch |
 | `rusty-cargo +1.97.0 test --locked -p daw-core --test project_fixtures` | 23 passed, 1 ignored. Persistence source is identical to the stop repair's base |
 | `rusty-cargo +1.97.0 test --locked --release -p daw-engine --test rt_no_alloc` | 62 passed, 1 ignored |
 | `rusty-cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
@@ -39,7 +40,7 @@ Preserve the audio phase and the outgoing fade at the capture boundary. Evaluate
 ## Git and evidence
 
 - The interrupted implementation and transport stop follow-up are committed and pushed on `codex/440-session-recording`. Draft [PR #132](https://github.com/TheGoldiestGoldy/Rusty/pull/132) remains open. No merge or install of Arrangement capture occurred.
-- Evidence and the diagnostic patch are in the launch plan's `evidence/440-arrangement-capture-2026-12-12` directory. Only the six product and test files above and this report are part of the stop follow-up. No private media or credentials are included.
+- Evidence and the diagnostic patch are in the launch plan's `evidence/440-arrangement-capture-2026-12-12` directory. The stop follow-ups contain only the source and test files above and this report. No private media or credentials are included.
 
 ## Next-agent handoff
 
