@@ -1,6 +1,6 @@
 # Rusty — Architecture Explainer
 
-**Edition 02 · 3 December 2026 · 49-page baseline, plus 2-page supplement dated 8 December**
+**Edition 02 · 3 December 2026 · 49-page baseline, plus 2-page supplement dated 12 December**
 
 [Read the current PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf) · [Archived 49-page PDF](rusty-architecture-explainer.pdf) ·
 [HTML source and build notes](explainer/README.md)
@@ -11,21 +11,11 @@ live edits, project persistence, plug-in isolation and parameters, mixing,
 recording, devices, export, testing evidence, the launch plan, a screen tour,
 a glossary and contributor rules.
 
-## Development update — 8 December 2026
+## Development update — 12 December 2026
 
-**Development preview; release acceptance remains open.** Evidence baseline: merged main `b5ea582` (7 December). The numbers below are reported by the cited test runs, not a new benchmark on the release build.
+The two-page supplement covers merged recording, Arrangement, Session, plug-in, preset and project-recovery workflows. It also tracks audio stretch and pitch, Session performance capture, native PipeWire and the remaining Beta 1 checks.
 
-| Workstream | Merged implementation and evidence | Still open |
-|---|---|---|
-| Direct ALSA and JACK | [#82](https://github.com/TheGoldiestGoldy/Rusty/pull/82), [#86](https://github.com/TheGoldiestGoldy/Rusty/pull/86): AIR 192\|6 stereo capture at 48 kHz/128 frames; standalone JACK recording fixture | Physical listening, timing and backend acceptance |
-| Disk streaming | [#83](https://github.com/TheGoldiestGoldy/Rusty/pull/83)–[#87](https://github.com/TheGoldiestGoldy/Rusty/pull/87): 20-minute PCM parity; 30-minute take; cached peaks; bounded export; 32-track, 60-second run with no steady disk starvation | Sustained hardware stress and listening |
-| Recording calibration and recovery | [#89](https://github.com/TheGoldiestGoldy/Rusty/pull/89), [#90](https://github.com/TheGoldiestGoldy/Rusty/pull/90): measured/manual per-route offset, monitor drift handling, preservation of interrupted takes | Analogue loopback, audible alignment and recovery |
-| Physical routing | [#91](https://github.com/TheGoldiestGoldy/Rusty/pull/91): selectable mono inputs and stereo output pairs; five-channel fixtures | Physical interface routing and listening |
-| Plug-ins | [#55](https://github.com/TheGoldiestGoldy/Rusty/pull/55), [#80](https://github.com/TheGoldiestGoldy/Rusty/pull/80): VST3 editor/processor split, transport block timing, CLAP shared memory; 941 workspace tests and 48 allocation checks at the [reported checkpoint](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-07-vst3-live-host-split.md) | Production VST3 listening, dynamic latency, VST3 shared memory and soak |
-| Export | [#70](https://github.com/TheGoldiestGoldy/Rusty/pull/70): Arrangement bounce/freeze, aligned stems, WAV, FLAC, optional system LAME MP3, MIDI | Listening and documented freeze/sidechain restrictions |
-| Project safety | [#88](https://github.com/TheGoldiestGoldy/Rusty/pull/88): Save As protects a read-only original even through equivalent paths | Desktop acceptance |
-
-Next: close the physical audio and plug-in acceptance gates, then complete plug-in management, native automation, tempo/meter maps, comping and warping. Device racks, sampler/drum rack, instruments and effects, Session workflows, library improvements, accessibility, packaging and release qualification follow. No date or feature-completion percentage is promised. Native PipeWire desktop integration [#81](https://github.com/TheGoldiestGoldy/Rusty/pull/81) remains open.
+[Read the online supplement](https://thegoldiestgoldy.github.io/Rusty/manual/#dec08-progress) · [See the latest changes and evidence](../README.md#development-update--12-december-2026) · [Roadmap](ROADMAP.md)
 
 ## What changed since Edition 01
 
