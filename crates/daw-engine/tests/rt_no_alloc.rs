@@ -3430,3 +3430,76 @@ fn live_session_take_begin_cancel_replacement_and_retirement_do_not_allocate() {
     assert_eq!(second_frames.slots(), 20);
     assert!(second_frames.pop().unwrap().left.abs() > 0.0001);
 }
+
+/// A warped (time-stretched, pitch-shifted) clip renders on a worker thread; the
+/// callback only reads its ring. Playing, seeking and wrapping must not allocate
+/// in the callback, and the worker's audio must arrive.
+#[test]
+fn warped_clip_playback_seek_and_wrap_do_not_allocate_in_the_callback() {
+    use daw_engine::{
+        ClipPlayback, LaneClipPlacement, LaneClipSource, WarpMode, WarpParams, WarpedLaneClip,
+    };
+    let source: std::sync::Arc<[StereoFrame]> = (0..60_000)
+        .map(|i| {
+            let v = (std::f32::consts::TAU * 330.0 * i as f32 / 48_000.0).sin() * 0.4;
+            StereoFrame { left: v, right: v }
+        })
+        .collect();
+    let placement = LaneClipPlacement {
+        start_frame: 0,
+        end_frame: 30_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        play: ClipPlayback::NORMAL,
+        crossfade_frames: 0,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+    };
+    let voice = WarpedLaneClip::new(
+        placement,
+        source,
+        48_000,
+        WarpParams {
+            speed: 1.0,
+            semitones: 4.0,
+            seed: 5,
+        },
+        WarpMode::Realtime,
+        0,
+    )
+    .unwrap();
+    let source = Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]);
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, source))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut pcm = [0.0; 256];
+    let mut heard = false;
+    let mut step = |engine: &mut daw_engine::RenderEngine, heard: &mut bool| {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        *heard |= pcm.iter().any(|sample| sample.abs() > 0.01);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    for _ in 0..60 {
+        step(&mut engine, &mut heard);
+    }
+    controller
+        .immediate(EngineCommand::Seek {
+            project_frame: 12_000,
+        })
+        .unwrap();
+    for _ in 0..60 {
+        step(&mut engine, &mut heard);
+    }
+    controller
+        .immediate(EngineCommand::Seek { project_frame: 200 })
+        .unwrap();
+    for _ in 0..60 {
+        step(&mut engine, &mut heard);
+    }
+    assert!(heard, "the worker's audio never reached the callback");
+}

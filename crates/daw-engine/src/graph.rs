@@ -19,8 +19,10 @@ mod offline_clip;
 #[path = "graph_pdc.rs"]
 pub(crate) mod pdc;
 mod streamed_clip;
+mod warped_clip;
 pub use offline_clip::OfflineLaneClip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
+pub use warped_clip::{WarpMode, WarpParams, WarpedLaneClip};
 
 // A track may need clip and monitor nodes, an insert bus, and a tap
 // bus. The two remaining slots are for the metronome and master.
@@ -225,6 +227,8 @@ pub enum LaneClipSource {
     Resident(LaneClip),
     Streamed(Box<StreamedLaneClip>),
     Offline(Box<OfflineLaneClip>),
+    /// Time-stretched and/or pitch-shifted by a worker thread (brief 240).
+    Warped(Box<WarpedLaneClip>),
 }
 
 impl LaneClipSource {
@@ -243,6 +247,7 @@ impl LaneClipSource {
             },
             Self::Streamed(clip) => clip.placement,
             Self::Offline(clip) => clip.placement,
+            Self::Warped(clip) => clip.placement,
         }
     }
 
@@ -251,6 +256,7 @@ impl LaneClipSource {
             Self::Resident(clip) => clip.sample(position),
             Self::Streamed(clip) => clip.sample(position, block, wrapped),
             Self::Offline(clip) => clip.sample(position, false),
+            Self::Warped(clip) => clip.sample(position, block),
         }
     }
 
@@ -259,6 +265,7 @@ impl LaneClipSource {
             Self::Resident(clip) => clip.sample(position),
             Self::Streamed(clip) => clip.seam_sample(position),
             Self::Offline(clip) => clip.sample(position, true),
+            Self::Warped(clip) => clip.seam_sample(position),
         }
     }
 }
@@ -1035,6 +1042,14 @@ impl Source {
                         LaneClipSource::Offline(clip) => {
                             2_u8.hash(h);
                             clip.asset_id.hash(h);
+                        }
+                        LaneClipSource::Warped(clip) => {
+                            3_u8.hash(h);
+                            clip.source_id.hash(h);
+                            let params = clip.params();
+                            params.speed.to_bits().hash(h);
+                            params.semitones.to_bits().hash(h);
+                            params.seed.hash(h);
                         }
                     }
                     let clip = clip.placement();
