@@ -4690,6 +4690,7 @@ include!("studio_history.rs");
 include!("studio_live_edit.rs");
 include!("studio_live_params.rs");
 include!("studio_device_racks.rs");
+include!("studio_rack_editor.rs");
 include!("studio_durability_tests.rs");
 include!("studio_backup_tests.rs");
 include!("studio_audio_health.rs");

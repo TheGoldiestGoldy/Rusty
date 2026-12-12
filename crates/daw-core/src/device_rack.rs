@@ -680,6 +680,115 @@ impl Project {
         )
     }
 
+    /// Validate a structural rack edit before changing the project.
+    pub fn edit_rack(
+        &mut self,
+        track_id: u64,
+        rack_uid: u64,
+        edit: impl FnOnce(&mut DeviceRack) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let track = self
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .ok_or("track not found")?;
+        if track.frozen.is_some() {
+            return Err("unfreeze the track before editing its rack");
+        }
+        let mut candidate = track.clone();
+        let rack = candidate
+            .racks
+            .iter_mut()
+            .find_map(|rack| rack.rack_mut(rack_uid))
+            .ok_or("rack not found")?;
+        edit(rack)?;
+        self.validate_rack_edit(&candidate)?;
+        *self.track_mut(track_id).expect("existing track") = candidate;
+        Ok(())
+    }
+
+    pub fn add_rack_chain(&mut self, track_id: u64, rack_uid: u64) -> Result<(), &'static str> {
+        let uid = self.fresh_rack_uid(&[]);
+        self.edit_rack(track_id, rack_uid, |rack| {
+            let mut chain = RackChain::new(uid);
+            chain.name = format!("Chain {}", rack.chains.len() + 1);
+            if rack.kind == RackKind::Instrument {
+                chain.instrument = Some(RackInstrument::Sine);
+            }
+            rack.chains.push(chain);
+            Ok(())
+        })
+    }
+
+    /// Assign a destination to one macro. Reassigning it within this rack keeps
+    /// the endpoints, and the complete edit is rejected if the target is invalid.
+    pub fn map_rack_parameter(
+        &mut self,
+        track: u64,
+        rack: u64,
+        param: usize,
+        target: MacroTarget,
+    ) -> Result<(), &'static str> {
+        if param >= MACRO_COUNT {
+            return Err("macro not found");
+        }
+        use crate::model::AutomationTarget;
+        let lane = match target {
+            MacroTarget::Native { uid, param } => AutomationTarget::DeviceParam {
+                device_uid: uid,
+                param,
+            },
+            MacroTarget::Plugin { uid, param } => AutomationTarget::PluginParam {
+                insert_uid: uid,
+                param_id: param,
+            },
+        };
+        let track_has_lane = self
+            .tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .is_some_and(|track| {
+                track.automation.iter().any(|entry| entry.target == lane)
+                    || track
+                        .all_clips()
+                        .any(|clip| clip.envelopes.iter().any(|entry| entry.lane.target == lane))
+            });
+        if track_has_lane
+            || self
+                .midi_mappings
+                .iter()
+                .any(|mapping| mapping.target == crate::midi_map::MidiTarget::Param(lane))
+        {
+            return Err(
+                "remove the parameter's automation or MIDI mapping before assigning a macro",
+            );
+        }
+        self.edit_rack(track, rack, |rack| {
+            if rack.macros[param]
+                .mappings
+                .iter()
+                .any(|mapping| mapping.target == target)
+            {
+                return Ok(());
+            }
+            let previous = rack.macros.iter_mut().find_map(|control| {
+                let at = control
+                    .mappings
+                    .iter()
+                    .position(|mapping| mapping.target == target)?;
+                Some(control.mappings.remove(at))
+            });
+            rack.macros[param]
+                .mappings
+                .push(previous.unwrap_or(MacroMapping {
+                    target,
+                    min: 0.0,
+                    max: 1.0,
+                }));
+            Ok(())
+        })
+    }
+
     /// Move a contiguous range in the effective device order into a unity branch.
     pub fn group_effects(
         &mut self,

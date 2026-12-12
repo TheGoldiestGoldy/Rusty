@@ -461,6 +461,7 @@ impl Studio {
         let mut edited = None;
         let mut automate = None;
         let mut learn = None;
+        let mut structural = None;
         eg_panel_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let title = if rack.kind == RackKind::Instrument {
@@ -550,33 +551,13 @@ impl Studio {
             if selector_enabled {
                 draw_control_menu(SELECTOR_PARAM, response);
             }
-            for chain in &rack.chains {
-                let instrument = chain
-                    .instrument
-                    .as_ref()
-                    .map(|instrument| match instrument {
-                        RackInstrument::Sine => "sine".into(),
-                        RackInstrument::Native(device) => device.preset.clone(),
-                        RackInstrument::Plugin(device) => device.class_id.clone(),
-                        RackInstrument::Rack(_) => "instrument rack".into(),
-                    });
-                let devices = instrument
-                    .into_iter()
-                    .chain(chain.devices.iter().map(|device| match device {
-                        RackDevice::Builtin(effect) => effect.kind.label().to_lowercase(),
-                        RackDevice::Plugin(plugin) => plugin.class_id.clone(),
-                        RackDevice::Rack(_) => "rack".into(),
-                    }))
-                    .collect::<Vec<_>>()
-                    .join(" → ");
-                ui.horizontal(|ui| {
-                    ui.label(&chain.name);
-                    if !devices.is_empty() {
-                        ui.weak(devices);
-                    }
-                });
-            }
+            structural = rack_editor(ui, rack, controls_enabled);
         });
+        if let Some(edit) = structural
+            && let Err(error) = self.apply_rack_edit(track_id, rack_uid, edit)
+        {
+            self.error = Some(error.into());
+        }
         if let Some((param, value)) = edited {
             self.set_rack_control(track_id, rack_uid, param, value);
         }
@@ -1065,6 +1046,117 @@ mod device_rack_studio_tests {
             }
         );
         assert_eq!(value, 0.6);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rack_editor_maps_two_grouped_devices_and_adds_a_parallel_branch() {
+        let (mut studio, mut track, path) = audio_fixture("macro-editor");
+        for (uid, kind) in [
+            (3, BuiltinEffectKind::Saturator),
+            (4, BuiltinEffectKind::Filter),
+        ] {
+            let mut effect = BuiltinEffect::new(kind);
+            effect.uid = uid;
+            track.effects.push(effect);
+        }
+        studio.project.tracks.push(track);
+        let rack_uid = studio
+            .project
+            .group_effects(1, &[TrackEffectRef::Builtin(3), TrackEffectRef::Builtin(4)])
+            .unwrap();
+        let drive = MacroTarget::Native {
+            uid: 3,
+            param: EffectParam::SatDrive as u16,
+        };
+        let cutoff = MacroTarget::Native {
+            uid: 4,
+            param: EffectParam::Cutoff as u16,
+        };
+        for target in [drive, cutoff] {
+            studio
+                .apply_rack_edit(1, rack_uid, RackEdit::Assign { control: 0, target })
+                .unwrap();
+        }
+        let endpoint = MacroMapping {
+            target: cutoff,
+            min: 0.8,
+            max: 0.25,
+        };
+        studio
+            .apply_rack_edit(
+                1,
+                rack_uid,
+                RackEdit::Range {
+                    control: 0,
+                    mapping: endpoint,
+                },
+            )
+            .unwrap();
+        studio
+            .apply_rack_edit(
+                1,
+                rack_uid,
+                RackEdit::Assign {
+                    control: 2,
+                    target: cutoff,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            studio.project.tracks[0].racks[0].macros[2].mappings,
+            [endpoint]
+        );
+        studio
+            .apply_rack_edit(
+                1,
+                rack_uid,
+                RackEdit::Assign {
+                    control: 0,
+                    target: cutoff,
+                },
+            )
+            .unwrap();
+
+        studio
+            .apply_rack_edit(1, rack_uid, RackEdit::AddChain)
+            .unwrap();
+        let parallel = studio.project.tracks[0].racks[0].chains[1].uid;
+        studio
+            .apply_rack_edit(
+                1,
+                rack_uid,
+                RackEdit::AddEffect {
+                    chain: parallel,
+                    kind: BuiltinEffectKind::VocalReverb,
+                },
+            )
+            .unwrap();
+        studio
+            .apply_rack_edit(
+                1,
+                rack_uid,
+                RackEdit::Mix {
+                    chain: parallel,
+                    level: 0.4,
+                    pan: 0.0,
+                    mute: false,
+                    solo: false,
+                },
+            )
+            .unwrap();
+        assert!(studio.fx_rebuild_pending);
+        let project_json = daw_core::project_to_json(&studio.project, false).unwrap();
+        let project = daw_core::load_project_bytes(&project_json).unwrap().project;
+        let rack = &project.tracks[0].racks[0];
+        assert_eq!(rack.macros[0].mappings.len(), 2);
+        assert!(rack.macros[0].mappings.contains(&endpoint));
+        assert_eq!(rack.chains[1].volume, 0.4);
+        assert!(
+            matches!(&rack.chains[1].devices[0], RackDevice::Builtin(effect) if effect.kind == BuiltinEffectKind::VocalReverb)
+        );
+        studio.project = project;
+        studio.compiled_graph_with_live(false).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
