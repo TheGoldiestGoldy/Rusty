@@ -2,7 +2,7 @@
 
 This directory is the editable source for
 [`docs/rusty-architecture-explainer.pdf`](../rusty-architecture-explainer.pdf),
-the archived 49-page A4 landscape booklet. The canonical HTML now includes a dated two-page December 9 development supplement (51 pages total). The GitHub Pages build renders the updated PDF, checks its page count and text, and uploads it as an artifact.
+the archived 49-page A4 landscape booklet. The canonical HTML now includes a dated two-page 12 December development supplement (51 pages total). The GitHub Pages build renders the updated PDF, checks its page count and text, and uploads it as an artifact.
 
 | Path | What it is |
 |---|---|

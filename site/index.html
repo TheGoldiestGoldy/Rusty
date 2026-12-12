@@ -240,23 +240,29 @@
     <li><time>1 DEC</time><div><h3>Engine 2.0</h3><p>Block-based multi-core rendering, exact-frame Arrangement sequencing, live graph edits and shared offline rendering.</p></div></li>
     <li><time>5–6 DEC</time><div><h3>Long sessions and direct audio</h3><p>Direct ALSA and standalone JACK recording, disk-backed Arrangement and Session clips, cached waveforms and bounded offline reads.</p></div></li>
     <li><time>7 DEC</time><div><h3>Recording, routing and plug-ins</h3><p>Input latency calibration, interrupted take recovery, physical channel routing, bounce/freeze/stems and the isolated VST3 editor split merged. Hardware listening and dynamic latency qualification remain.</p></div></li>
-    <li class="now"><time>8–9 DEC</time><div><h3>Plug-in timing and reliability</h3><p>Dynamic latency compensation, VST3 shared-memory audio and reduced live bridge padding merged (#94–96). Separate 16-worker, ten-minute tests at 48 kHz / 256 frames reported zero plug-in misses, with render overruns. Physical listening remains open. Press kit linked (#97).</p></div></li>
+    <li><time>8–9 DEC</time><div><h3>Plug-in timing and MIDI effects</h3><p>Plug-ins follow the song clock and report changing latency. CLAP and VST3 move audio through shared memory. The Plug-in Manager and seven MIDI effects landed.</p></div></li>
+    <li><time>10 DEC</time><div><h3>Edit the whole song</h3><p>Set tempo ramps and time signatures, add markers, blend overlapping clips, and insert or remove time across tracks. Bounce and freeze timing fixes landed alongside a built-in chorus.</p></div></li>
+    <li><time>11 DEC</time><div><h3>Record, perform and recover</h3><p>Keep every loop pass and combine the best parts. Record knob moves, map hardware controllers, launch Session clips on the beat, and save sounds with presets and A/B comparison. Use supported LV2 plug-ins, collect project audio and recover from a backup.</p></div></li>
+    <li class="now"><time datetime="2026-12-12">12 DEC</time><div><h3>Shape clips and hear the mix</h3><p>Session can record into slots and edit clip envelopes. Rusty adds spatial reverbs, a spectrum display and a tuner. The browser drum sequencer gained step editing with undo, per-pad controls and two recorded kits.</p></div></li>
   </ol>
 </section>
 
 <!-- HONEST -->
 <section class="honest">
   <h2><span class="idx">06</span> WHERE IT STANDS</h2>
-  <p class="section-lede">Rusty is a development preview. Here is what it can't do yet, so nobody is surprised.</p>
+  <p class="section-lede">Rusty is a free Linux development preview. Record and edit audio or MIDI, mix with built-in devices or supported plug-ins, then save, reopen and export a song.</p>
   <ul class="limits" id="limits">
-    <li>Arrangement supports 128 tracks and 4,096 clips; Session supports 1,024 scenes and 8,192 slots. Long audio now streams from disk; sustained physical-device qualification remains.</li>
-    <li>CLAP/VST3 editor and parameter infrastructure is merged for tested combinations. Dynamic delay compensation and VST3 shared-memory audio are merged; physical listening and low-buffer qualification remain open.</li>
-    <li>Arrangement bounce, freeze, stems, WAV, FLAC and optional system LAME MP3 export are merged; freeze is Arrangement-only and some external sidechain and post-fader combinations are restricted.</li>
-    <li>Linux only for now. Beta 1 is still waiting on hardware listening tests.</li>
+    <li>Long clips and takes stream from disk. Sustained testing on physical audio devices remains open.</li>
+    <li>CLAP, VST3 and LV2 support covers tested combinations. LV2 uses Rusty’s parameter card. Low-buffer performance and broader plug-in listening still need verification.</li>
+    <li>Arrangement supports bounce, freeze, flatten and stem export. Mix to WAV, FLAC or optional MP3. MIDI export is also available. Some freeze and external-sidechain combinations have limits.</li>
   </ul>
   <h3 style="margin-top:24px">Coming next</h3>
-  <p class="section-lede">Physical loopback, click-free tracking, bridge latency and plug-in reliability first. Then complete native automation (draft PR #98), tempo/meter maps, clip warping and comping, device racks, sampler, instruments and effects, Session workflows, accessibility and Linux packaging. No release date is promised.</p>
-  <p><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">Roadmap</a> · <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-07-vst3-live-host-split.md">7 December verification</a> · <a href="manual/">Architecture manual</a></p>
+  <ul class="limits">
+    <li>Fit audio to a new tempo or pitch without changing the source. The stretch engine is in review, with clip settings and controls still ahead.</li>
+    <li>Turn a live Session performance into an editable Arrangement. Capture is in review, with playback matching still to verify at clip starts and crossfades.</li>
+    <li>Test opt-in native PipeWire and finish Beta 1 hardware listening, recording-to-export, recovery and Linux packaging checks.</li>
+  </ul>
+  <p><a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">Roadmap</a> · <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/BETA1_RELEASE_DECISION.md">Beta 1 checks</a> · <a href="manual/#dec08-progress">Latest manual update</a></p>
 </section>
 
 <!-- FREE -->

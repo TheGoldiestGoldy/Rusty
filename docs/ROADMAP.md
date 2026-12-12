@@ -9,33 +9,23 @@ The roadmap has acceptance gates, not a promised v1 date. Rusty does not need co
 | v1 — usable production release | A documented, supportable workflow for real music projects | Automation, practical warp/time stretch, sends/returns and usable PDC, MIDI/stem interchange, migrations/recovery, versioned packages and compatibility evidence |
 | Research alongside the DAW | Determine whether Autonatural earns an integrated role | Real-vocal listening and quality gates, reversible workflow testing and measured time-to-result |
 
-## Development update — 8 December 2026
+## Development update — 12 December 2026
 
-**Development preview; release acceptance remains open.** Evidence baseline: merged main `b5ea582` (7 December). The numbers below are reported by the cited test runs, not a new benchmark on the release build.
-
-| Workstream | Merged implementation and evidence | Still open |
-|---|---|---|
-| Direct ALSA and JACK | [#82](https://github.com/TheGoldiestGoldy/Rusty/pull/82), [#86](https://github.com/TheGoldiestGoldy/Rusty/pull/86): AIR 192\|6 stereo capture at 48 kHz/128 frames; standalone JACK recording fixture | Physical listening, timing and backend acceptance |
-| Disk streaming | [#83](https://github.com/TheGoldiestGoldy/Rusty/pull/83)–[#87](https://github.com/TheGoldiestGoldy/Rusty/pull/87): 20-minute PCM parity; 30-minute take; cached peaks; bounded export; 32-track, 60-second run with no steady disk starvation | Sustained hardware stress and listening |
-| Recording calibration and recovery | [#89](https://github.com/TheGoldiestGoldy/Rusty/pull/89), [#90](https://github.com/TheGoldiestGoldy/Rusty/pull/90): measured/manual per-route offset, monitor drift handling, preservation of interrupted takes | Analogue loopback, audible alignment and recovery |
-| Physical routing | [#91](https://github.com/TheGoldiestGoldy/Rusty/pull/91): selectable mono inputs and stereo output pairs; five-channel fixtures | Physical interface routing and listening |
-| Plug-ins | [#55](https://github.com/TheGoldiestGoldy/Rusty/pull/55), [#80](https://github.com/TheGoldiestGoldy/Rusty/pull/80): VST3 editor/processor split, transport block timing, CLAP shared memory; 941 workspace tests and 48 allocation checks at the [reported checkpoint](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-07-vst3-live-host-split.md) | Production VST3 listening, dynamic latency, VST3 shared memory and soak |
-| Export | [#70](https://github.com/TheGoldiestGoldy/Rusty/pull/70): Arrangement bounce/freeze, aligned stems, WAV, FLAC, optional system LAME MP3, MIDI | Listening and documented freeze/sidechain restrictions |
-| Project safety | [#88](https://github.com/TheGoldiestGoldy/Rusty/pull/88): Save As protects a read-only original even through equivalent paths | Desktop acceptance |
-
-Next: close the physical audio and plug-in acceptance gates, then complete plug-in management, native automation, tempo/meter maps, comping and warping. Device racks, sampler/drum rack, instruments and effects, Session workflows, library improvements, accessibility, packaging and release qualification follow. No date or feature-completion percentage is promised. Native PipeWire desktop integration [#81](https://github.com/TheGoldiestGoldy/Rusty/pull/81) remains open.
+Rusty is a Linux development preview. Disk streaming, recording calibration and recovery, physical routing, plug-in management and delay compensation, Arrangement bounce and stems, tempo and meter maps, loop takes, project media collection, device presets, LV2 hosting and export, Session slot recording, and clip envelopes have merged. The [development update](../README.md#development-update--12-december-2026) links the implementation and test evidence.
 
 ## Immediate priorities
 
-1. Qualify ALSA/JACK physical routing, tracking clicks, input calibration and interrupted-take recovery.
-2. Exercise long Arrangement/Session audio, memory budgets and offline export on real hardware.
-3. Finish dynamic plug-in latency, VST3 shared memory, measured bridge delay and production editor/soak acceptance.
-4. Verify bounce, freeze, stems, save/reopen and real recording-to-export workflows.
-5. Advance core editing, devices and Session work before final packaging, licensing and release acceptance.
+1. **Qualify physical recording and playback.** Verify ALSA/JACK routing, analogue loopback, click-free tracking, interrupted-take recovery, long-session streaming and low-buffer operation with production plug-ins.
+2. **Finish audio stretch and pitch.** The processing foundation has merged. Review the [playback engine](https://github.com/TheGoldiestGoldy/Rusty/pull/134), then add project persistence and clip controls.
+3. **Finish Session performance capture.** Verify [playback parity](https://github.com/TheGoldiestGoldy/Rusty/pull/132) when capture starts mid-clip or during a crossfade before merging.
+4. **Qualify native PipeWire.** Review the [opt-in stereo backend and fallback](https://github.com/TheGoldiestGoldy/Rusty/pull/81).
+5. **Validate the Beta 1 workflow and packages.** Record, edit, mix, save, reopen and export on hardware. Check paired app and worker packages and their licence notices. [Release decision](BETA1_RELEASE_DECISION.md)
+
+Later work includes device racks, expanded sampler and drum workflows, MIDI clock, Library search and accessibility. Beta 2 also calls for long-session and cross-distribution testing.
 
 ## Follow-ups noted by the maturity plan
 
-- Portable projects: collect referenced media into the project folder, relative paths with checksums and relinking (see [project format](PROJECT_FORMAT.md)). Not part of maturity brief 5.
+- Portable projects have landed. See the [project format](PROJECT_FORMAT.md) for collection, checksums and relinking, and verify moving and reopening a complete project during Beta 1 acceptance.
 - Command-based undo with minimal live graph edits, once the engine's live-edit API exists (maturity brief 1).
 
 ## v1 release test
