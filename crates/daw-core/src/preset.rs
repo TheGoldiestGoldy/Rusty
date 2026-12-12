@@ -414,6 +414,10 @@ pub fn effect_kind_slug(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Bitcrusher => "bitcrusher",
         BuiltinEffectKind::Chorus => "chorus",
         BuiltinEffectKind::Utility => "utility",
+        BuiltinEffectKind::Convolution => "convolution",
+        BuiltinEffectKind::PlateHall => "plate_hall",
+        BuiltinEffectKind::Spectrum => "spectrum",
+        BuiltinEffectKind::Tuner => "tuner",
     }
 }
 
@@ -431,6 +435,10 @@ pub fn effect_kind_from_slug(slug: &str) -> Option<BuiltinEffectKind> {
         "bitcrusher" => BuiltinEffectKind::Bitcrusher,
         "chorus" => BuiltinEffectKind::Chorus,
         "utility" => BuiltinEffectKind::Utility,
+        "convolution" => BuiltinEffectKind::Convolution,
+        "plate_hall" => BuiltinEffectKind::PlateHall,
+        "spectrum" => BuiltinEffectKind::Spectrum,
+        "tuner" => BuiltinEffectKind::Tuner,
         _ => return None,
     })
 }
@@ -1149,6 +1157,10 @@ pub fn factory_effect_presets(kind: BuiltinEffectKind) -> &'static [FactoryPrese
                 ],
             },
         ],
+        BuiltinEffectKind::Convolution
+        | BuiltinEffectKind::PlateHall
+        | BuiltinEffectKind::Spectrum
+        | BuiltinEffectKind::Tuner => &[],
         BuiltinEffectKind::Utility => &[
             FactoryPreset {
                 name: "Clean",

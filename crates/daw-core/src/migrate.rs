@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_SCHEMA_VERSION: u32 = 14;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -65,6 +65,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             10 => v10_to_v11(value),
             11 => v11_to_v12(value),
             12 => v12_to_v13(value),
+            13 => v13_to_v14(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -74,8 +75,14 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
     Ok(value)
 }
 
-/// Version 13 adds optional rack definitions and device-chain positions.
+/// Version 13 adds native spatial processors and analyzer settings. Older
+/// effects omit this settings group and retain their existing signal path.
 fn v12_to_v13(value: Value) -> Value {
+    value
+}
+
+/// Version 14 adds optional rack definitions and device-chain positions.
+fn v13_to_v14(value: Value) -> Value {
     value
 }
 

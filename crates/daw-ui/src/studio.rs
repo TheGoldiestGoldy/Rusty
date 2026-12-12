@@ -281,6 +281,7 @@ pub struct Studio {
     session_input_channels: HashMap<u64, InputChannelMap>,
     hardware_outputs: HardwareOutputRouting,
     fx_rebuild_pending: bool,
+    spatial_ui: SpatialUi,
     /// The MASTER strip is selected (its chain shows in the CHANNEL tab).
     /// Holds the track selection at that moment: selecting any track
     /// (a different one, or the same one again) hands the focus back.
@@ -915,6 +916,7 @@ impl Studio {
             session_input_channels: HashMap::new(),
             hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
+            spatial_ui: SpatialUi::default(),
             master_focus: None,
             live_routes: Vec::new(),
             offline_routes: Vec::new(),
@@ -1516,10 +1518,34 @@ impl Studio {
             .ok_or("live clap audio bus id out of range".into())
     }
 
+    fn audio_uses_spatial_insert(effects: &[BuiltinEffect]) -> bool {
+        effects.iter().any(Self::is_spatial_insert)
+    }
+
+    fn is_spatial_insert(effect: &BuiltinEffect) -> bool {
+        effect.enabled
+                && (matches!(
+                    effect.kind,
+                    BuiltinEffectKind::Convolution
+                        | BuiltinEffectKind::PlateHall
+                        | BuiltinEffectKind::Spectrum
+                        | BuiltinEffectKind::Tuner
+                ) || (effect.kind == BuiltinEffectKind::Eq8 && effect.spatial.eq_overlay))
+    }
+
+    fn track_uses_spatial_insert(track: &Track) -> bool {
+        Self::audio_uses_spatial_insert(&track.effects) || track.racks.iter().any(|rack| {
+            let mut found = false;
+            rack.visit_audio_effects(&mut |effect| found |= Self::is_spatial_insert(effect));
+            found
+        })
+    }
+
     fn audio_uses_insert_bus(track: &Track) -> bool {
         track.live_inserts.iter().any(|insert| insert.enabled)
             || track.has_interleaved_effects()
             || rack_uses_expanded_graph(track)
+            || Self::track_uses_spatial_insert(track)
     }
 
     fn tap_input_node(id: u64) -> Result<u32, String> {
@@ -1635,6 +1661,24 @@ impl Studio {
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
         let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
         let adopt = allow_adoption && enable_live;
+        let spatial = Self::audio_uses_spatial_insert(&self.project.master.effects)
+            || self
+                .project
+                .tracks
+                .iter()
+                .any(Self::track_uses_spatial_insert);
+        let media = if spatial {
+            self.media_retained_bytes()
+                .map_err(|error| error.to_string())?
+        } else {
+            0
+        };
+        let available = self
+            .settings
+            .media_budget_bytes()
+            .saturating_sub(media)
+            .saturating_sub(self.spatial_ui.held_graph_bytes());
+        let mut spatial_budget = SpatialBuildBudget::new(available);
         // Offline nodes for a track share a graph-private parameter bank.
         // They must never publish into the live UI/audio handles.
         let mut offline_lnf1_handles = HashMap::new();
@@ -1802,7 +1846,7 @@ impl Studio {
             if expanded_rack {
                 let input = compile_native_rack_bus(
                     &mut builder, group, &mut self.effect_params, self.sample_rate,
-                    rack_tempo, enable_live, node_id,
+                    rack_tempo, enable_live, node_id, &mut spatial_budget,
                 )?;
                 rack_bus_inputs.insert(node_id, input);
             } else {
@@ -1813,7 +1857,8 @@ impl Studio {
                     serial_effects.as_deref().unwrap_or(&group.effects),
                     self.sample_rate,
                     rack_tempo,
-                );
+                    &mut spatial_budget,
+                )?;
             }
             if enable_plugins {
                 let mut latency = 0;
@@ -2006,7 +2051,8 @@ impl Studio {
                             &track.effects,
                             self.sample_rate,
                             rack_tempo,
-                        );
+                            &mut spatial_budget,
+                        )?;
                         let mut uses_live_instrument = false;
                         let instrument_index = track.live_instrument_index();
                         if enable_plugins
@@ -2232,7 +2278,8 @@ impl Studio {
                                 &track.effects,
                                 self.sample_rate,
                                 rack_tempo,
-                            );
+                                &mut spatial_budget,
+                            )?;
                             shared_effect_nodes.insert(track.id, vec![node_id]);
                         }
                         for (index, insert) in track
@@ -2302,7 +2349,7 @@ impl Studio {
                         audio_destination = if expanded_rack {
                             compile_native_rack_bus(
                                 &mut builder, track, &mut self.effect_params, self.sample_rate,
-                                rack_tempo, enable_live, node_id,
+                                rack_tempo, enable_live, node_id, &mut spatial_budget,
                             )?
                         } else {
                             node_id
@@ -2344,7 +2391,8 @@ impl Studio {
                         source_effects,
                         self.sample_rate,
                         rack_tempo,
-                    );
+                        &mut spatial_budget,
+                    )?;
                     if serial_effects.is_none() && let Some(chain) = &track.device_chain {
                         node.effects.reorder_effects(&chain.effects);
                     }
@@ -2410,7 +2458,8 @@ impl Studio {
                             source_effects,
                             self.sample_rate,
                             rack_tempo,
-                        );
+                            &mut spatial_budget,
+                        )?;
                         if serial_effects.is_none() && let Some(chain) = &track.device_chain {
                             spec.effects.reorder_effects(&chain.effects);
                         }
@@ -2496,7 +2545,8 @@ impl Studio {
                         source_effects,
                         self.sample_rate,
                         rack_tempo,
-                    );
+                        &mut spatial_budget,
+                    )?;
                     if serial_effects.is_none() && let Some(chain) = &track.device_chain {
                         spec.effects.reorder_effects(&chain.effects);
                     }
@@ -2609,7 +2659,8 @@ impl Studio {
             &self.project.master.effects,
             self.sample_rate,
             rack_tempo,
-        );
+            &mut spatial_budget,
+        )?;
         builder.add_node(master);
         let hardware_nodes = if enable_live {
             self.hardware_outputs
@@ -2683,6 +2734,15 @@ impl Studio {
                 }
             }
         }
+        if let Some((_, error)) = graph.impulse_response_error() {
+            if plugin_mode == PluginGraphMode::Offline {
+                return Err(error.to_string());
+            }
+            if enable_live {
+                self.error = Some(error.to_string());
+            }
+        }
+        graph.set_spatial_reservation(spatial_budget.reserved);
         if enable_live {
             self.live_routes = live_routes;
         } else {
@@ -3460,18 +3520,21 @@ impl Studio {
         // A damaged manifest must never stop a project from opening.
         let manifest = crate::project_media::read_manifest(&path).unwrap_or_default();
         let mut media = HashMap::new();
-        let mut missing = Vec::new();
+        let mut missing = crate::project_media::missing_impulses(&project, &path, &manifest);
         for source in Self::project_audio_sources(&project) {
             let expected = crate::project_media::expected_asset(&manifest, &path, &source);
             match Self::prepare_audio_file(&mut self.media_loader, &source, self.sample_rate) {
                 Ok(prepared) => {
                     media.insert(source, prepared);
                 }
-                Err(reason) => missing.push(crate::project_media::MissingMedia {
-                    path: source,
-                    reason,
-                    expected,
-                }),
+                Err(reason) if !missing.iter().any(|entry| entry.path == source) => {
+                    missing.push(crate::project_media::MissingMedia {
+                        path: source,
+                        reason,
+                        expected,
+                    })
+                }
+                Err(_) => {}
             }
         }
         self.install_project(path, project, media, missing);
@@ -4185,6 +4248,7 @@ impl eframe::App for Studio {
             }
         }
         self.poll_soundfont_loads();
+        self.poll_impulse_load(ctx);
         for handle in self.soundfont_handles.values_mut() {
             handle.reclaim_retired();
         }
@@ -4535,6 +4599,7 @@ include!("studio_midi_recording.rs");
 include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
+include!("studio_spatial_devices.rs");
 include!("studio_presets.rs");
 include!("studio_midi_fx_editor.rs");
 include!("studio_midi_fx_preview.rs");

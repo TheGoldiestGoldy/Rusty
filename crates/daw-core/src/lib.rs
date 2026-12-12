@@ -32,6 +32,7 @@ pub mod session;
 pub mod sfz;
 
 pub mod snapshot;
+pub mod spatial_fx;
 pub mod time;
 pub mod utility;
 

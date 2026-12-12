@@ -115,7 +115,7 @@ pub enum MacroTarget {
 }
 
 impl RackChain {
-    fn new(uid: u64) -> Self {
+    pub fn new(uid: u64) -> Self {
         Self {
             uid,
             name: "Chain 1".into(),
@@ -300,16 +300,33 @@ impl DeviceRack {
         .then_some(chain.devices.as_slice())
     }
 
-    pub fn visit_audio_effects(&self, visit: &mut impl FnMut(&BuiltinEffect)) {
+    pub fn visit_audio_effects<'a>(&'a self, visit: &mut impl FnMut(&'a BuiltinEffect)) {
         for chain in &self.chains {
+            if let Some(RackInstrument::Rack(rack)) = &chain.instrument {
+                rack.visit_audio_effects(visit);
+            }
             for device in &chain.devices {
-                if let RackDevice::Builtin(effect) = device {
-                    visit(effect);
+                match device {
+                    RackDevice::Builtin(effect) => visit(effect),
+                    RackDevice::Rack(rack) => rack.visit_audio_effects(visit),
+                    RackDevice::Plugin(_) => {}
                 }
             }
         }
-        for rack in self.nested_racks() {
-            rack.visit_audio_effects(visit);
+    }
+
+    pub fn visit_audio_effects_mut<'a>(&'a mut self, visit: &mut impl FnMut(&'a mut BuiltinEffect)) {
+        for chain in &mut self.chains {
+            if let Some(RackInstrument::Rack(rack)) = &mut chain.instrument {
+                rack.visit_audio_effects_mut(visit);
+            }
+            for device in &mut chain.devices {
+                match device {
+                    RackDevice::Builtin(effect) => visit(effect),
+                    RackDevice::Rack(rack) => rack.visit_audio_effects_mut(visit),
+                    RackDevice::Plugin(_) => {}
+                }
+            }
         }
     }
 

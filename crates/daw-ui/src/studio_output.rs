@@ -41,6 +41,10 @@ impl Studio {
     fn drop_all_drivers(&mut self) {
         self.driver = None;
         self.parked_driver = None;
+        self.spatial_ui.readers.clear();
+        self.spatial_ui.resident_bytes = 0;
+        self.spatial_ui.previous_bytes = 0;
+        self.spatial_ui.workload_frames = 0;
         self.settings.confirmed_input_calibrations.clear();
         self.sync_live_midi();
     }
@@ -55,7 +59,8 @@ impl Studio {
         if let Some(lost) = &self.audio_health.lost_device {
             return Err(format!("waiting for playback output {}. reconnect it or choose another audio route.", lost.label));
         }
-        let mut graph: daw_engine::AudioGraph = graph;
+        let mut graph = graph;
+        let spatial = SpatialGraphUi::take(&mut graph);
         if let Some(parked) = self.parked_driver.take() {
             let callbacks = parked.driver.telemetry().callbacks.load(Ordering::Relaxed);
             let alive = callbacks > parked.callbacks_at_park
@@ -74,14 +79,23 @@ impl Studio {
                 && parked.driver.info().sample_rate == config.sample_rate
                 && config.device_id.as_ref().is_none_or(|id| parked.driver.info().device_id == id.to_string())
             {
+                if let Err(error) = parked.driver.check_spatial_workload(spatial.workload) {
+                    self.parked_driver = Some(parked);
+                    return Err(error.to_string());
+                }
                 let mut driver = parked.driver;
                 match driver.replace_graph(graph) {
-                    Ok(()) => return Ok(driver),
+                    Ok(()) => {
+                        self.spatial_ui.activate(spatial, true);
+                        return Ok(driver);
+                    },
                     Err(returned) => graph = *returned,
                 }
             }
         }
-        self.open_playback_route(graph, config)
+        let driver = self.open_playback_route(graph, config)?;
+        self.spatial_ui.activate(spatial, false);
+        Ok(driver)
     }
 
     fn open_playback_route(&mut self, graph: daw_engine::AudioGraph, config: &DriverConfig) -> Result<AudioDriver, String> {
@@ -132,11 +146,15 @@ impl Studio {
 
     /// Free graphs the audio callback has swapped out. Called every frame.
     fn collect_retired_graphs(&mut self) {
+        let mut retired = 0;
         if let Some(driver) = self.driver.as_mut() {
-            driver.controller().collect_retired();
+            retired += driver.controller().collect_retired();
         }
         if let Some(parked) = self.parked_driver.as_mut() {
-            parked.driver.controller().collect_retired();
+            retired += parked.driver.controller().collect_retired();
+        }
+        if retired != 0 {
+            self.spatial_ui.previous_bytes = 0;
         }
     }
 }

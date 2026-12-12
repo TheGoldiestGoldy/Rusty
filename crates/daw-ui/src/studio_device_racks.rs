@@ -94,6 +94,7 @@ fn flatten_native_rack_chain(track: &Track) -> Vec<BuiltinEffect> {
 
 /// Native rack buses use the existing dry lane and monitor endpoints. The
 /// rack's dry inlet is upstream of the original track fader and FX taps.
+#[allow(clippy::too_many_arguments)]
 fn compile_native_rack_bus(
     builder: &mut GraphBuilder,
     track: &Track,
@@ -102,10 +103,11 @@ fn compile_native_rack_bus(
     tempo: daw_engine::beat_effects::RackTempo,
     live: bool,
     destination: u32,
+    spatial_budget: &mut SpatialBuildBudget,
 ) -> Result<u32, String> {
     let source = Studio::rack_audio_input(destination);
     builder.add_node(NodeSpec::returns(source));
-    let prepare_effect = |effect: &BuiltinEffect, id, banks: &mut _| {
+    let mut prepare_effect = |effect: &BuiltinEffect, id| -> Result<NodeSpec, String> {
         let mut node = NodeSpec::returns(id);
         node.effects = effect_rack(
             banks,
@@ -114,8 +116,9 @@ fn compile_native_rack_bus(
             std::slice::from_ref(effect),
             sample_rate,
             tempo,
-        );
-        node
+            spatial_budget,
+        )?;
+        Ok(node)
     };
     let mut previous = source;
     for slot in track.effect_slots() {
@@ -124,7 +127,7 @@ fn compile_native_rack_bus(
                 let effect = &track.effects[index];
                 let node = GraphBuilder::rack_insert_node(destination, effect.uid);
                 builder
-                    .add_node(prepare_effect(effect, node, banks))
+                    .add_node(prepare_effect(effect, node)?)
                     .route(previous, node, 1.0);
                 previous = node;
             }
@@ -135,7 +138,7 @@ fn compile_native_rack_bus(
                         let RackDevice::Builtin(effect) = device else {
                             return Err("this rack needs the external plug-in adapter".into());
                         };
-                        Ok(prepare_effect(effect, id, banks))
+                        prepare_effect(effect, id)
                     })?;
                 previous = prepared.output;
             }
@@ -282,6 +285,39 @@ mod device_rack_studio_tests {
         expected_engine.process_interleaved(&mut want, 2);
         assert_eq!(warm, want);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn convolution_keeps_serial_reservation_and_counts_once_in_expanded_graph() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        let mut track = Track::new(1, "Audio", TrackKind::Audio);
+        let effect = BuiltinEffect::new(BuiltinEffectKind::Convolution);
+        let effect_uid = effect.uid;
+        track.effects.push(effect);
+        studio.project.tracks.push(track);
+
+        let flat = studio.compiled_graph_with_live(false).unwrap();
+        let frames = flat.spatial_workload_frames();
+        let reserved = flat.spatial_reservation();
+        assert!(frames > 0 && reserved > 0);
+        let rack_uid = studio.project.group_effects(1, &[TrackEffectRef::Builtin(effect_uid)]).unwrap();
+        let serial = studio.compiled_graph_with_live(false).unwrap();
+        assert_eq!(serial.node_ids().collect::<Vec<_>>(), flat.node_ids().collect::<Vec<_>>());
+        assert_eq!(serial.spatial_workload_frames(), frames);
+        assert_eq!(serial.spatial_reservation(), reserved);
+        assert_eq!(studio.arrangement_convolution_workload_bound(), frames);
+
+        let rack = &mut studio.project.tracks[0].racks[0];
+        rack.chains.push(RackChain::new(9));
+        let expanded = studio.compiled_graph_with_live(false).unwrap();
+        assert!(expanded.node_ids().any(|id| {
+            id == GraphBuilder::rack_insert_node(Studio::live_audio_bus_node(1).unwrap(), effect_uid)
+        }));
+        assert_eq!(expanded.spatial_workload_frames() * 2, frames);
+        assert_eq!(expanded.spatial_reservation() * 2, reserved);
+        assert_eq!(studio.arrangement_convolution_workload_bound(), expanded.spatial_workload_frames());
+        assert_eq!(studio.project.tracks[0].racks[0].uid, rack_uid);
     }
 
     #[test]

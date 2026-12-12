@@ -1828,6 +1828,10 @@ pub enum BuiltinEffectKind {
     /// Channel utility: gain, balance, width, mono, bass mono, phase,
     /// L/R swap and a DC filter.
     Utility,
+    Convolution,
+    PlateHall,
+    Spectrum,
+    Tuner,
 }
 
 /// MIDI processors that run before a MIDI track's instrument.
@@ -1956,6 +1960,10 @@ impl BuiltinEffectKind {
             Self::Bitcrusher => "BITCRUSH",
             Self::Chorus => "CHORUS",
             Self::Utility => "UTILITY",
+            Self::Convolution => "convolution",
+            Self::PlateHall => "plate / hall",
+            Self::Spectrum => "spectrum",
+            Self::Tuner => "tuner",
         }
     }
 }
@@ -2002,6 +2010,12 @@ pub struct BuiltinEffect {
     /// UTILITY device knobs. Written only when changed.
     #[serde(default, skip_serializing_if = "crate::UtilityParams::is_default")]
     pub utility: crate::UtilityParams,
+    /// Prepared spatial controls and an optional project-owned IR.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::spatial_fx::SpatialFxParams::is_default"
+    )]
+    pub spatial: crate::spatial_fx::SpatialFxParams,
 }
 
 /// External key for a compressor. The key is the source track's signal
@@ -2112,7 +2126,9 @@ impl BuiltinEffect {
             enabled: true,
             gains_db: [0.0; 8],
             wet: match kind {
-                BuiltinEffectKind::GuitarReverb => 0.30,
+                BuiltinEffectKind::GuitarReverb
+                | BuiltinEffectKind::Convolution
+                | BuiltinEffectKind::PlateHall => 0.30,
                 BuiltinEffectKind::Delay => 0.25,
                 BuiltinEffectKind::Chorus => 0.40,
                 BuiltinEffectKind::Saturator | BuiltinEffectKind::Bitcrusher => 1.0,
@@ -2120,9 +2136,14 @@ impl BuiltinEffect {
             },
             decay_s: match kind {
                 BuiltinEffectKind::GuitarReverb => 2.1,
+                BuiltinEffectKind::PlateHall => 1.3,
                 _ => 1.8,
             },
-            tone: 0.5,
+            tone: if kind == BuiltinEffectKind::Convolution {
+                0.25
+            } else {
+                0.5
+            },
             threshold_db: default_comp_threshold(),
             ratio: default_comp_ratio(),
             attack_ms: default_comp_attack(),
@@ -2134,6 +2155,7 @@ impl BuiltinEffect {
             sidechain: None,
             beat: crate::BeatFxParams::default(),
             utility: crate::UtilityParams::default(),
+            spatial: crate::spatial_fx::SpatialFxParams::default(),
         }
     }
 }

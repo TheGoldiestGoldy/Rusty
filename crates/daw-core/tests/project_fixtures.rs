@@ -353,6 +353,14 @@ fn full_project() -> Project {
     {
         effect.uid = 101 + n as u64;
     }
+    let mut convolution = BuiltinEffect::new(BuiltinEffectKind::Convolution);
+    convolution.uid = 7008;
+    convolution.spatial.response =
+        daw_core::spatial_fx::ImpulseResponse::Wav("media/impulse.wav".into());
+    convolution.spatial.width = 0.6;
+    project.tracks[0].effects.push(convolution.clone());
+    convolution.uid = 7009;
+    project.master.effects.push(convolution);
     // Keep legacy fixture effect IDs when adding the mixed-order example.
     let keys = project.track_mut(3).unwrap();
     let mut filter = BuiltinEffect::new(BuiltinEffectKind::Filter);
@@ -674,6 +682,46 @@ fn schema_11_projects_load_without_materializing_empty_clip_envelopes() {
     assert!(!String::from_utf8_lossy(&saved).contains("\"envelopes\""));
     let reopened = load_project_bytes(&saved).unwrap();
     assert_eq!(reopened.project, loaded.project);
+}
+
+#[test]
+fn schema_12_envelopes_survive_spatial_migration() {
+    let old = std::fs::read(fixtures().join("v12-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&old).unwrap();
+    assert_eq!(loaded.file_version, 12);
+    assert_eq!(loaded.project.schema_version, CURRENT_SCHEMA_VERSION);
+    let drums = loaded
+        .project
+        .tracks
+        .iter()
+        .find(|track| track.id == 2)
+        .unwrap();
+    let envelopes = &drums.session_slots[&1].envelopes;
+    assert_eq!(envelopes.len(), 2);
+    assert_eq!(envelopes[0].lane.target, AutomationTarget::Pan);
+    assert_eq!(
+        envelopes[0].loop_ticks.map(std::num::NonZeroU64::get),
+        Some(1920)
+    );
+    assert_eq!(envelopes[1].lane.target, AutomationTarget::Volume);
+    assert_eq!(envelopes[1].loop_ticks, None);
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("\"spatial\""));
+}
+
+#[test]
+fn schema_13_spatial_settings_survive_rack_migration() {
+    let bytes = std::fs::read(fixtures().join("v13-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&bytes).unwrap();
+    assert_eq!(loaded.file_version, 13);
+    assert_eq!(loaded.project.schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(loaded.project.tracks.iter().all(|track| track.racks.is_empty()));
+    let convolution = loaded.project.tracks[0].effects.iter().find(|effect| effect.uid == 7008).unwrap();
+    assert_eq!(convolution.spatial.response.path(), Some(Path::new("media/impulse.wav")));
+    assert_eq!(convolution.spatial.width, 0.6);
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("\"racks\""));
+    assert_eq!(load_project_bytes(&saved).unwrap().project, loaded.project);
 }
 
 #[test]

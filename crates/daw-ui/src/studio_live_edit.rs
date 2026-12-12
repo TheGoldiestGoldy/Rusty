@@ -16,6 +16,46 @@
 // rebuilt lane can resume in phase with queued launches kept.
 
 impl Studio {
+    fn arrangement_convolution_workload_bound(&self) -> u64 {
+        let bound = |effects: &[BuiltinEffect]| {
+            EffectRack::convolution_workload_bound(effects, self.sample_rate)
+        };
+        let tracks: u64 = self.project.tracks.iter().map(|track| {
+            let racks = match track.kind {
+                TrackKind::Group | TrackKind::Return => 1,
+                TrackKind::Audio | TrackKind::Midi if track.frozen.is_some() => 0,
+                // Native, noninterleaved audio racks run independently on
+                // the input monitor and the Arrangement clip lane.
+                TrackKind::Audio if !track.has_interleaved_effects()
+                    && !rack_uses_expanded_graph(track) => 2,
+                TrackKind::Audio | TrackKind::Midi => 1,
+                TrackKind::Master => 0,
+            };
+            let mut frames = bound(&track.effects);
+            for rack in &track.racks {
+                rack.visit_audio_effects(&mut |effect| frames += bound(std::slice::from_ref(effect)));
+            }
+            frames * racks
+        }).sum();
+        tracks + bound(&self.project.master.effects)
+    }
+
+    fn defer_spatial_live_edit(&mut self, frames: u32) -> bool {
+        if self.spatial_ui.deferred_graph {
+            return true;
+        }
+        let next = self.arrangement_convolution_workload_bound();
+        let overlap = next.saturating_add(self.spatial_ui.workload_frames);
+        let defer = (overlap > 0 && self.live_swap_pending)
+            || next > daw_engine::spatial::live_spatial_render_budget(self.sample_rate, frames)
+            || overlap > live_spatial_fade_budget(self.sample_rate, frames);
+        if defer {
+            self.spatial_ui.deferred_graph = true;
+            self.status = "spatial changes will apply after playback stops".into();
+        }
+        defer
+    }
+
     /// Try a live swap for the current edit. Returns false when the caller
     /// must fall back to a full restart.
     fn live_rebuild(&mut self) -> bool {
@@ -26,14 +66,15 @@ impl Studio {
             || self.playback_view != View::Arrangement
             || self.recorder.is_some()
             || self.midi_take.is_some()
-            || self.driver.is_none()
         {
             return false;
         }
-        let session = self.playback_view == View::Session;
-        if session {
-            // The rebuilt lanes resume what is playing now.
-            self.sync_session_active();
+        let Some(driver) = self.driver.as_ref() else { return false };
+        let frames = driver.spatial_buffer_frames();
+        // Compiling can transfer live plug-in workers and publish new mixer
+        // routes. Decide whether to defer before preparing a replacement.
+        if self.defer_spatial_live_edit(frames) {
+            return true;
         }
         let visible = self.view;
         self.view = self.playback_view;
@@ -43,10 +84,9 @@ impl Studio {
         let Ok(mut graph) = compiled else {
             return false;
         };
-        if !session {
-            graph.set_sequencer(self.arrangement_sequencer(&schedule));
-            graph.set_live_arrangement_loop(self.playback_loop_frames());
-        }
+        let spatial = SpatialGraphUi::take(&mut graph);
+        graph.set_sequencer(self.arrangement_sequencer(&schedule));
+        graph.set_live_arrangement_loop(self.playback_loop_frames());
         let revision = self.arrangement_seek_revision.wrapping_add(1);
         let Some(driver) = self.driver.as_mut() else {
             return false;
@@ -54,6 +94,7 @@ impl Studio {
         if driver.replace_graph_live(graph, revision).is_err() {
             return false;
         }
+        self.spatial_ui.activate(spatial, true);
         self.arrangement_seek_revision = revision;
         self.pending_arrangement_seek = None;
         self.schedule = schedule;
@@ -67,6 +108,49 @@ impl Studio {
 #[cfg(test)]
 mod live_edit_tests {
     use super::*;
+
+    #[test]
+    fn spatial_preflight_bounds_the_compiled_racks_and_defers_an_inflight_swap() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("space", Tempo::default());
+        let mut audio = Track::new(1, "audio", TrackKind::Audio);
+        let effect = BuiltinEffect::new(BuiltinEffectKind::Convolution);
+        audio.effects.push(effect.clone());
+        studio.project.master.effects.push(effect);
+        studio.project.tracks.push(audio);
+        let graph = studio.compiled_graph().unwrap();
+        assert_eq!(studio.arrangement_convolution_workload_bound(), 3 * 69_600);
+        assert_eq!(studio.arrangement_convolution_workload_bound(), graph.spatial_workload_frames());
+        assert!(!studio.defer_spatial_live_edit(32));
+        studio.live_swap_pending = true;
+        let compile_count = studio.graph_compiles;
+        assert!(studio.defer_spatial_live_edit(32));
+        assert_eq!(studio.graph_compiles, compile_count);
+    }
+
+    #[test]
+    fn pending_swap_defers_spatial_edit_without_replacing_live_graph() {
+        let Some(mut studio) = playing_studio() else { return };
+        studio.add_midi_track();
+        assert!(studio.live_swap_pending);
+        let compile_count = studio.graph_compiles;
+        let live_routes = studio.live_routes.clone();
+        let mut hall = BuiltinEffect::new(BuiltinEffectKind::Convolution);
+        hall.spatial.response = ImpulseResponse::Factory(daw_core::spatial_fx::FactoryIr::Hall);
+        hall.spatial.size = 2.0;
+        studio.project.master.effects = vec![hall];
+        studio.restart_for_edit();
+        assert!(studio.spatial_ui.deferred_graph);
+        assert!(studio.playing);
+        assert_eq!(studio.graph_compiles, compile_count);
+        assert_eq!(studio.live_routes, live_routes);
+        studio.stop_playback();
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        assert!(!studio.spatial_ui.deferred_graph);
+        assert_eq!(studio.spatial_ui.workload_frames, 192_000);
+    }
 
     /// Plays the demo project headlessly by driving the engine by hand.
     fn playing_studio() -> Option<Studio> {

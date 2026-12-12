@@ -19,6 +19,7 @@ hound = "3.5.1"
 
 # Band-limited resampling of imported files (MIT).
 rubato = "0.16.2"
+realfft = "=3.5.1"
 # Pure-Rust Ogg Vorbis encoder for factory previews (BSD-3-Clause, aoTuV port).
 vorbis-enc = "0.1.1"
 # Opt-in debugging aid: with `--features rt-guard` the audio callback runs

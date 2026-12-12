@@ -71,6 +71,45 @@
         "tone": 0.5,
         "uid": 106,
         "wet": 0.2199999988079071
+      },
+      {
+        "attack_ms": 10.0,
+        "decay_s": 1.7999999523162842,
+        "enabled": true,
+        "gains_db": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "kind": "Convolution",
+        "makeup_db": 0.0,
+        "ratio": 4.0,
+        "release_ms": 120.0,
+        "spatial": {
+          "eq_overlay": false,
+          "predelay_ms": 0.0,
+          "response": {
+            "wav": "media/impulse.wav"
+          },
+          "size": 1.0,
+          "spectrum": {
+            "average": 0.550000011920929,
+            "peak_hold": false,
+            "slope": 0.0
+          },
+          "trim": 1.0,
+          "voice": "plate",
+          "width": 0.6000000238418579
+        },
+        "threshold_db": -18.0,
+        "tone": 0.25,
+        "uid": 7009,
+        "wet": 0.30000001192092896
       }
     ],
     "volume": 0.8999999761581421
@@ -183,6 +222,45 @@
             "width": 0.5
           },
           "wet": 0.2199999988079071
+        },
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "Convolution",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "spatial": {
+            "eq_overlay": false,
+            "predelay_ms": 0.0,
+            "response": {
+              "wav": "media/impulse.wav"
+            },
+            "size": 1.0,
+            "spectrum": {
+              "average": 0.550000011920929,
+              "peak_hold": false,
+              "slope": 0.0
+            },
+            "trim": 1.0,
+            "voice": "plate",
+            "width": 0.6000000238418579
+          },
+          "threshold_db": -18.0,
+          "tone": 0.25,
+          "uid": 7008,
+          "wet": 0.30000001192092896
         }
       ],
       "id": 1,
@@ -1053,229 +1131,6 @@
         }
       ],
       "take_lanes_collapsed": true,
-      "volume": 1.0
-    },
-    {
-      "clips": [],
-      "device_chain": {
-        "effects": [
-          {
-            "rack": 7130
-          }
-        ],
-        "instrument_rack": 7100
-      },
-      "id": 199,
-      "kind": "Midi",
-      "muted": false,
-      "name": "Rack fixture",
-      "pan": 0.0,
-      "racks": [
-        {
-          "chains": [
-            {
-              "devices": [
-                {
-                  "rack": {
-                    "chains": [
-                      {
-                        "devices": [
-                          {
-                            "builtin": {
-                              "attack_ms": 10.0,
-                              "decay_s": 1.7999999523162842,
-                              "enabled": true,
-                              "gains_db": [
-                                0.0,
-                                0.0,
-                                0.0,
-                                0.0,
-                                0.0,
-                                0.0,
-                                0.0,
-                                0.0
-                              ],
-                              "kind": "Filter",
-                              "makeup_db": 0.0,
-                              "ratio": 4.0,
-                              "release_ms": 120.0,
-                              "threshold_db": -18.0,
-                              "tone": 0.5,
-                              "uid": 7120,
-                              "wet": 0.2199999988079071
-                            }
-                          }
-                        ],
-                        "mute": false,
-                        "name": "Filter",
-                        "pan": 0.0,
-                        "solo": false,
-                        "uid": 7111,
-                        "volume": 1.0
-                      }
-                    ],
-                    "kind": "audio",
-                    "macros": [
-                      {
-                        "mappings": [],
-                        "value": 0.0
-                      },
-                      {
-                        "mappings": [],
-                        "value": 0.0
-                      },
-                      {
-                        "mappings": [],
-                        "value": 0.0
-                      },
-                      {
-                        "mappings": [],
-                        "value": 0.0
-                      },
-                      {
-                        "mappings": [],
-                        "value": 0.0
-                      },
-                      {
-                        "mappings": [],
-                        "value": 0.0
-                      },
-                      {
-                        "mappings": [],
-                        "value": 0.0
-                      },
-                      {
-                        "mappings": [],
-                        "value": 0.0
-                      }
-                    ],
-                    "selector": 0,
-                    "uid": 7110
-                  }
-                }
-              ],
-              "instrument": "sine",
-              "key_zone": [
-                24,
-                84
-              ],
-              "mute": false,
-              "name": "Keys",
-              "pan": 0.0,
-              "selector_zone": [
-                8,
-                24
-              ],
-              "solo": false,
-              "uid": 7101,
-              "velocity_zone": [
-                1,
-                120
-              ],
-              "volume": 1.0
-            }
-          ],
-          "kind": "instrument",
-          "macros": [
-            {
-              "mappings": [
-                {
-                  "max": 0.20000000298023224,
-                  "min": 0.800000011920929,
-                  "target": {
-                    "native": {
-                      "param": 27,
-                      "uid": 7120
-                    }
-                  }
-                }
-              ],
-              "value": 0.5
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            }
-          ],
-          "selector": 16,
-          "uid": 7100
-        },
-        {
-          "chains": [
-            {
-              "devices": [],
-              "mute": false,
-              "name": "Dry",
-              "pan": 0.0,
-              "solo": false,
-              "uid": 7131,
-              "volume": 1.0
-            }
-          ],
-          "kind": "audio",
-          "macros": [
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            },
-            {
-              "mappings": [],
-              "value": 0.0
-            }
-          ],
-          "selector": 0,
-          "uid": 7130
-        }
-      ],
-      "solo": false,
       "volume": 1.0
     }
   ]

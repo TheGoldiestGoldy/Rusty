@@ -294,7 +294,23 @@ impl Studio {
             self.error = Some(error);
             return;
         }
-        if let Err(error) = self.decode_cached(&candidate) {
+        let impulse = crate::project_media::impulse_paths(&self.project).any(|path| path == missing.path);
+        let candidate = if impulse {
+            let Some(project) = &self.project_path else {
+                self.error = Some("save the project before relinking its impulse response".into());
+                return;
+            };
+            let staged = crate::project_media::stage_impulse_response(project, &candidate)
+                .and_then(|path| {
+                    crate::project_media::verify_candidate(&path, expected)?;
+                    Ok(path)
+                });
+            let Some(path) = self.apply_error(staged) else { return; };
+            path
+        } else {
+            candidate
+        };
+        if !impulse && let Err(error) = self.decode_cached(&candidate) {
             self.error = Some(error);
             return;
         }
