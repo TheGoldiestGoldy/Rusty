@@ -75,6 +75,40 @@
       "notes": "Original procedural, acoustic-inspired one-shots. The recipe records the engine fingerprint, settings and voice mapping."
     },
     {
+      "id": "website-big-rusty-drums",
+      "name": "Big Rusty Drums",
+      "author": "Karoryfer Samples",
+      "source": "https://github.com/sfzinstruments/karoryfer.big-rusty-drums/tree/f07ce00df34a46b6b08375be56fe116cf15782bc",
+      "license": "CC0-1.0",
+      "status": "ships",
+      "files": [
+        "site/media/kits/big-rusty-drums-kit/*.mp3"
+      ],
+      "source_files": [
+        "site/media/kits/big-rusty-drums-kit/ATTRIBUTION.md",
+        "site/media/kits/big-rusty-drums-kit/LICENSE.txt"
+      ],
+      "license_evidence": "https://github.com/sfzinstruments/karoryfer.big-rusty-drums/blob/f07ce00df34a46b6b08375be56fe116cf15782bc/LICENSE",
+      "notes": "Sixteen original acoustic recordings selected for the website. Gain adjusted, long tails faded and encoded as stereo MP3. See the attribution file for exact source paths and processing."
+    },
+    {
+      "id": "website-virtuosity-drums",
+      "name": "Virtuosity Drums",
+      "author": "Versilian Studios and Karoryfer Samples; performed by Austin McMahon",
+      "source": "https://github.com/sfzinstruments/virtuosity_drums/tree/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc",
+      "license": "CC0-1.0",
+      "status": "ships",
+      "files": [
+        "site/media/kits/virtuosity-drums-kit/*.mp3"
+      ],
+      "source_files": [
+        "site/media/kits/virtuosity-drums-kit/ATTRIBUTION.md",
+        "site/media/kits/virtuosity-drums-kit/LICENSE.txt"
+      ],
+      "license_evidence": "https://github.com/sfzinstruments/virtuosity_drums/blob/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/LICENSE",
+      "notes": "Sixteen original acoustic recordings selected for the website. Gain adjusted, long tails faded and encoded as stereo MP3. See the attribution file for exact source paths and processing."
+    },
+    {
       "id": "original-showcase-audio",
       "name": "Ember Night and built-in instrument previews",
       "author": "Rusty contributors",
