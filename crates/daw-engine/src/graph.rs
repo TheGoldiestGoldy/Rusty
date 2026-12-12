@@ -1097,6 +1097,9 @@ impl Source {
                             params.tonality_hz.to_bits().hash(h);
                             clip.mode().hash(h);
                             if let Some(points) = clip.map_points() {
+                                for anchor in clip.authored_anchors() {
+                                    anchor.output_frame.hash(h);
+                                }
                                 points.len().hash(h);
                                 for point in points {
                                     point.output_frame.hash(h);

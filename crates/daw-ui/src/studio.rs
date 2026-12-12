@@ -728,6 +728,7 @@ fn compile_warp_map(
     let clip_end_tick = clip_start_tick
         .checked_add(clip.duration.ticks())
         .ok_or_else(|| "warp clip end tick overflows".to_owned())?;
+    let mut authored = Vec::new();
     for anchor in &map.anchors {
         let tick = clip
             .start
@@ -738,6 +739,9 @@ fn compile_warp_map(
         let output_frame = frame
             .checked_sub(musical_start_frame)
             .ok_or_else(|| "warp map begins before clip placement".to_owned())?;
+        if warp.map.is_some() {
+            authored.push(output_frame);
+        }
         tick_at_output.insert(output_frame, anchor.tick as f64);
     }
     let changes = project.tempo_map.changes().collect::<Vec<_>>();
@@ -792,7 +796,9 @@ fn compile_warp_map(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let result = daw_engine::WarpPlaybackMap::new(points).map_err(|error| error.to_string())?;
+    let result = daw_engine::WarpPlaybackMap::new(points)
+        .and_then(|map| map.with_authored_anchors(&authored))
+        .map_err(|error| error.to_string())?;
     if result.end_frame() != length {
         return Err("warp map endpoint does not match rendered clip duration".to_owned());
     }

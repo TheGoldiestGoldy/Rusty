@@ -119,6 +119,7 @@ pub struct WarpMapPoint {
 
 #[derive(Clone, Debug)]
 pub struct WarpPlaybackMap {
+    anchors: Arc<[WarpMapPoint]>,
     points: Arc<[WarpMapPoint]>,
 }
 
@@ -151,8 +152,26 @@ impl WarpPlaybackMap {
             }
         }
         Ok(Self {
+            anchors: Arc::from([]),
             points: points.into(),
         })
+    }
+
+    /// Identify saved musical anchors among the denser tempo interpolation points.
+    pub fn with_authored_anchors(mut self, frames: &[u64]) -> io::Result<Self> {
+        if frames.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(io::Error::other("authored anchors must increase"));
+        }
+        let mut anchors = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let i = self
+                .points
+                .binary_search_by_key(frame, |p| p.output_frame)
+                .map_err(|_| io::Error::other("authored anchor missing from warp schedule"))?;
+            anchors.push(self.points[i]);
+        }
+        self.anchors = anchors.into();
+        Ok(self)
     }
 
     pub fn end_frame(&self) -> u64 {
@@ -242,7 +261,7 @@ impl WarpSource {
             // begin after silence and return to silence within ten milliseconds.
             let guard = (rate as usize / 1000).max(1);
             let limit = guard * 10;
-            for pair in map.points().windows(2) {
+            for pair in map.anchors.windows(2) {
                 let point = pair[0];
                 let Ok(start) = usize::try_from(point.source_frame) else {
                     continue;
@@ -260,7 +279,10 @@ impl WarpSource {
                 else {
                     continue;
                 };
-                if length > limit
+                if pcm[start..start + length]
+                    .iter()
+                    .any(|f| !(f.left.abs() <= 1.0 && f.right.abs() <= 1.0))
+                    || length > limit
                     || length as u64 > pair[1].source_frame - point.source_frame
                     || length as u64 > pair[1].output_frame - point.output_frame
                 {
@@ -352,7 +374,7 @@ pub struct WarpedLaneClip {
     pub(super) source_id: usize,
     params: WarpParams,
     mode: WarpMode,
-    map_points: Option<Arc<[WarpMapPoint]>>,
+    map_points: Option<Arc<WarpPlaybackMap>>,
     job: Arc<Job>,
     generation: u64,
     expected_position: u64,
@@ -503,11 +525,7 @@ impl WarpedLaneClip {
                 ));
             }
         }
-        let map_points = work
-            .geometry
-            .map
-            .as_ref()
-            .map(|map| Arc::clone(&map.points));
+        let map_points = work.geometry.map.as_ref().cloned();
         let job = Arc::new(Job {
             shared,
             work: Mutex::new(work),
@@ -574,7 +592,11 @@ impl WarpedLaneClip {
     }
 
     pub(super) fn map_points(&self) -> Option<&[WarpMapPoint]> {
-        self.map_points.as_deref()
+        self.map_points.as_ref().map(|m| m.points())
+    }
+
+    pub(super) fn authored_anchors(&self) -> &[WarpMapPoint] {
+        self.map_points.as_ref().map_or(&[], |m| &m.anchors[..])
     }
 
     /// Realtime safe: atomic loads and stores only.
@@ -1018,6 +1040,45 @@ mod tests {
     use super::*;
     use crate::graph::ClipPlayback;
     use daw_core::CrossfadeCurve;
+
+    #[test]
+    fn isolated_attacks_use_authored_anchors_and_finite_pcm() {
+        let map = WarpPlaybackMap::new(
+            (0..=16)
+                .map(|i| WarpMapPoint {
+                    source_frame: i * 64,
+                    output_frame: i * 64,
+                })
+                .collect(),
+        )
+        .unwrap()
+        .with_authored_anchors(&[0, 256, 1024])
+        .unwrap();
+        let mut pcm = vec![
+            StereoFrame {
+                left: 0.0,
+                right: 0.0
+            };
+            1024
+        ];
+        pcm[256..400].fill(StereoFrame {
+            left: 0.8,
+            right: -0.5,
+        });
+        pcm[640..650].fill(StereoFrame {
+            left: 0.6,
+            right: 0.4,
+        });
+        let prepared = WarpSource::new(pcm.clone().into(), Some(&map), 48_000);
+        assert_eq!(prepared.attacks.len(), 1);
+        assert_eq!(prepared.attacks[0].length, 144);
+        pcm[270].left = f32::NAN;
+        assert!(
+            WarpSource::new(pcm.into(), Some(&map), 48_000)
+                .attacks
+                .is_empty()
+        );
+    }
 
     const RATE: u32 = 48_000;
 
