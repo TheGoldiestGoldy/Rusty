@@ -851,6 +851,7 @@ dependencies = [
  "assert_no_alloc",
  "cpal",
  "daw-core",
+ "daw-stretch",
  "hound",
  "jack",
  "libc",

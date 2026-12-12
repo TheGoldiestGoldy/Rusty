@@ -145,6 +145,12 @@ pub enum EngineCommand {
         device: u64,
         param: u16,
     },
+    SetRackControl {
+        node: u32,
+        device: u64,
+        param: u16,
+        value: f32,
+    },
     NoteOn {
         node: u32,
         note: u8,
@@ -1569,6 +1575,15 @@ impl RenderEngine {
                 self.graph
                     .release_session_native_parameter(node, device, param);
             }
+            EngineCommand::SetRackControl {
+                node,
+                device,
+                param,
+                value,
+            } => {
+                self.graph
+                    .set_manual_rack_control(node, device, param, value);
+            }
             EngineCommand::NoteOn {
                 node,
                 note,
@@ -2217,6 +2232,13 @@ impl RenderEngine {
         continuing: bool,
     ) -> bool {
         if ticket <= self.session_recording_ticket {
+            // Telemetry: record that a begin arrived with a ticket the engine
+            // already passed. The UI cancels only when this equals its own
+            // latest ticket (a duplicate of the accepted begin); older
+            // tickets are visible here but do not cancel anything.
+            self.telemetry
+                .session_recording_rejected
+                .fetch_max(ticket, Ordering::Release);
             return false;
         }
         self.session_recording_ticket = ticket;

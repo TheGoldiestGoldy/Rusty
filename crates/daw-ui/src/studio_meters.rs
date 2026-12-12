@@ -29,15 +29,17 @@ impl Studio {
         let mut nodes = Vec::new();
         match track.kind {
             TrackKind::Midi => {
-                nodes.extend(Self::track_midi_node(track.id).ok());
+                nodes.extend(Self::track_midi_node(track.id).ok()
+                    .map(|node| Self::rack_midi_fader_node(track, node)));
                 nodes.extend(Self::live_audio_bus_node(track.id).ok());
                 if !track.session_slots.is_empty() {
-                    nodes.extend(Self::session_midi_node(track.id).ok());
+                    nodes.extend(Self::session_midi_node(track.id).ok()
+                        .map(|node| Self::rack_midi_fader_node(track, node)));
                 }
             }
             TrackKind::Group => nodes.extend(Self::group_node(track.id).ok()),
             TrackKind::Return => nodes.extend(Self::return_node(track.id).ok()),
-            TrackKind::Audio if (track.has_interleaved_effects() || Self::audio_uses_spatial_insert(&track.effects))
+            TrackKind::Audio if Self::audio_uses_insert_bus(track)
                 && (view == View::Session || track.frozen.is_none()) => {
                 nodes.extend(Self::live_audio_bus_node(track.id).ok());
             }

@@ -628,6 +628,22 @@ fn automation_track_picker(
         if let Some(target) = automation_effect_picker(ui, &track.effects, false) {
             selected = Some(target);
         }
+        for rack in &track.racks {
+            let title = match rack.kind {
+                RackKind::Audio => "rack",
+                RackKind::Instrument => "instrument rack",
+            };
+            ui.push_id(rack.uid, |ui| ui.menu_button(title, |ui| {
+                for param in 0..=SELECTOR_PARAM {
+                    let Some(info) = daw_core::params::rack_control_info(param) else { continue };
+                    if rack.has_mapping(MacroTarget::Native { uid: rack.uid, param }) { continue; }
+                    if ui.button(info.name).clicked() {
+                        selected = Some(AutomationTarget::DeviceParam { device_uid: rack.uid, param });
+                        ui.close();
+                    }
+                }
+            }));
+        }
         if track.kind == TrackKind::Midi && track.midi_effects.iter().any(|effect| effect.enabled) {
             ui.menu_button(eg_legend("MIDI FX"), |ui| {
                 for (slot, effect) in track.midi_effects.iter().enumerate().filter(|(_, effect)| effect.enabled) {
@@ -689,6 +705,12 @@ fn automation_track_picker(
 impl Studio {
     fn show_automation_target(&mut self, ctx: &egui::Context, owner: u64, target: AutomationTarget) {
         match target {
+            AutomationTarget::DeviceParam { device_uid, .. } if self.rack_control_owner(device_uid).is_some_and(|track| track.id == owner) => {
+                self.add_automation_lane(owner, target);
+                self.change_view(View::Arrangement);
+                self.detail = Detail::Channel;
+                ctx.data_mut(|data| data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target)));
+            }
             AutomationTarget::DeviceParam { device_uid, param } if self.project.tracks.iter()
                 .find(|track| track.id == owner)
                 .is_some_and(|track| track.midi_effects.iter().any(|effect| effect.uid == device_uid)) =>
@@ -954,6 +976,15 @@ impl Studio {
                     }
                     AutomationTarget::DeviceParam { .. } => {
                         if track.frozen.is_some() {
+                            continue;
+                        }
+                        if !track.racks.is_empty()
+                            && let AutomationTarget::DeviceParam { device_uid, param } = lane.target
+                        {
+                            let nodes = Self::rack_native_automation_nodes(track, device_uid, param);
+                            curves.extend(nodes.into_iter().map(|node| self.compile_automation_lane(
+                                lane, node, AutomationParam::NativeEffect { device: device_uid, param },
+                            )));
                             continue;
                         }
                         let nodes = if track.kind == TrackKind::Audio && !track.has_interleaved_effects() {
@@ -1224,6 +1255,11 @@ impl Studio {
             AutomationTarget::Volume => track.volume,
             AutomationTarget::Pan => track.pan,
             AutomationTarget::PluginParam { .. } => plugin_value.unwrap_or(0.5),
+            AutomationTarget::DeviceParam { device_uid, param } => {
+                if track.racks.iter().any(|rack| rack.has_mapping(MacroTarget::Native { uid: device_uid, param })) { return; }
+                let Some(value) = Self::rack_control_value(track, device_uid, param) else { return };
+                value
+            }
             AutomationTarget::Send { return_id } if sends_to_returns(track.kind) => track.sends.iter()
                 .find(|send| send.return_id == return_id).map_or(0.0, |send| send.clamped_level()),
             _ => return,

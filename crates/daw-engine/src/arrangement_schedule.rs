@@ -107,6 +107,15 @@ pub struct AutomationSpan {
 }
 
 impl AutomationSpan {
+    /// An affine parameter mapping keeps the segment shape and chase phase.
+    pub(crate) fn map_endpoints(self, map: impl Fn(f32) -> f32) -> Self {
+        Self {
+            left: map(self.left),
+            right: map(self.right),
+            ..self
+        }
+    }
+
     pub(crate) fn new(
         left: f32,
         right: f32,

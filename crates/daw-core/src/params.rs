@@ -511,6 +511,33 @@ pub fn effect_param_info(kind: BuiltinEffectKind, index: u16) -> Option<EffectPa
     effect_param_infos(kind).find(|info| info.index == index)
 }
 
+pub fn rack_control_info(index: u16) -> Option<DeviceParamInfo> {
+    const NAMES: [&str; crate::device_rack::MACRO_COUNT] = [
+        "Macro 1", "Macro 2", "Macro 3", "Macro 4", "Macro 5", "Macro 6", "Macro 7", "Macro 8",
+    ];
+    if index == crate::device_rack::SELECTOR_PARAM {
+        Some(DeviceParamInfo {
+            index,
+            name: "Chain selector",
+            min: 0.0,
+            max: 127.0,
+            default: 0.0,
+            unit: ParamUnit::Choice,
+            taper: ParamTaper::Stepped,
+        })
+    } else {
+        Some(DeviceParamInfo {
+            index,
+            name: NAMES.get(usize::from(index))?,
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            unit: ParamUnit::Percent,
+            taper: ParamTaper::Linear,
+        })
+    }
+}
+
 /// Resolve a saved native parameter relative to its lane owner. `None`
 /// denotes the master channel. Orphans remain in the project for undo/save.
 pub fn automation_device_param_info(
@@ -518,6 +545,15 @@ pub fn automation_device_param_info(
     track_id: Option<u64>,
     target: AutomationTarget,
 ) -> Option<DeviceParamInfo> {
+    if let (Some(id), AutomationTarget::DeviceParam { device_uid, param }) = (track_id, target)
+        && let Some(track) = project.tracks.iter().find(|track| track.id == id)
+        && track
+            .racks
+            .iter()
+            .any(|rack| rack.rack(device_uid).is_some())
+    {
+        return rack_control_info(param);
+    }
     if let (Some(id), AutomationTarget::DeviceParam { device_uid, param }) = (track_id, target)
         && let Some(effect) = project
             .tracks

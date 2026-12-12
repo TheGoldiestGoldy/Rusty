@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 14;
+pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -66,6 +66,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             11 => v11_to_v12(value),
             12 => v12_to_v13(value),
             13 => v13_to_v14(value),
+            14 => v14_to_v15(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -76,8 +77,13 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
 }
 
 /// Version 13 adds native spatial processors and analyzer settings. Older
-/// racks omit this settings group and retain their existing signal path.
+/// effects omit this settings group and retain their existing signal path.
 fn v12_to_v13(value: Value) -> Value {
+    value
+}
+
+/// Version 14 adds optional rack definitions and device-chain positions.
+fn v13_to_v14(value: Value) -> Value {
     value
 }
 
@@ -87,9 +93,9 @@ fn v9_to_v10(value: Value) -> Value {
     value
 }
 
-/// The capture fields are optional. Older projects have no recorded
+/// Version 15 adds optional capture fields. Older projects have no recorded
 /// Session performances or mixer events.
-fn v13_to_v14(value: Value) -> Value {
+fn v14_to_v15(value: Value) -> Value {
     value
 }
 
@@ -265,6 +271,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     if let Ok(mut project) = serde_json::from_slice::<Project>(bytes)
         && project.schema_version == CURRENT_SCHEMA_VERSION
     {
+        project.validate_racks().map_err(str::to_owned)?;
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
@@ -280,6 +287,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         // ignored, and the caller keeps the original file untouched.
         let mut project: Project = serde_json::from_value(value)
             .map_err(|error| format!("Project from a newer Rusty cannot be read: {error}"))?;
+        project.validate_racks().map_err(str::to_owned)?;
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
@@ -292,6 +300,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     let value = migrate(value, file_version)?;
     let mut project: Project =
         serde_json::from_value(value).map_err(|error| format!("Invalid project: {error}"))?;
+    project.validate_racks().map_err(str::to_owned)?;
     repair_project_device_uids(&mut project);
     Ok(LoadedProject {
         project,
@@ -315,6 +324,7 @@ fn repair_project_device_uids(project: &mut Project) {
 /// Serialize a project with the current schema version. `pretty` is for
 /// the main save (readable diffs); autosaves use compact JSON.
 pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, String> {
+    project.validate_racks().map_err(str::to_owned)?;
     let value = serde_json::to_value(project).map_err(|error| error.to_string())?;
     versioned_json(value, pretty)
 }

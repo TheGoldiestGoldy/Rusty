@@ -12,7 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use daw_core::{ClipKind, Project, drum_rack::SampleRef};
+use daw_core::{BuiltinInstrument, ClipKind, Project, drum_rack::SampleRef};
 use serde_json::Value;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -176,21 +176,51 @@ pub(crate) fn verify_candidate(path: &Path, expected: &MediaAsset) -> Result<(),
 /// Absolute runtime paths or portable saved paths for custom convolution
 /// responses. Factory recipes have no file ownership.
 pub(crate) fn impulse_paths(project: &Project) -> impl Iterator<Item = &Path> {
-    project
-        .tracks
-        .iter()
-        .flat_map(|track| &track.effects)
-        .chain(&project.master.effects)
-        .filter_map(|effect| effect.spatial.response.path())
+    let mut paths = Vec::new();
+    for track in &project.tracks {
+        paths.extend(
+            track
+                .effects
+                .iter()
+                .filter_map(|effect| effect.spatial.response.path()),
+        );
+        for rack in &track.racks {
+            rack.visit_audio_effects(&mut |effect| paths.extend(effect.spatial.response.path()));
+        }
+    }
+    paths.extend(
+        project
+            .master
+            .effects
+            .iter()
+            .filter_map(|effect| effect.spatial.response.path()),
+    );
+    paths.into_iter()
 }
 
 fn impulse_paths_mut(project: &mut Project) -> impl Iterator<Item = &mut PathBuf> {
-    project
-        .tracks
-        .iter_mut()
-        .flat_map(|track| &mut track.effects)
-        .chain(&mut project.master.effects)
-        .filter_map(|effect| effect.spatial.response.path_mut())
+    let mut paths = Vec::new();
+    for track in &mut project.tracks {
+        paths.extend(
+            track
+                .effects
+                .iter_mut()
+                .filter_map(|effect| effect.spatial.response.path_mut()),
+        );
+        for rack in &mut track.racks {
+            rack.visit_audio_effects_mut(&mut |effect| {
+                paths.extend(effect.spatial.response.path_mut())
+            });
+        }
+    }
+    paths.extend(
+        project
+            .master
+            .effects
+            .iter_mut()
+            .filter_map(|effect| effect.spatial.response.path_mut()),
+    );
+    paths.into_iter()
 }
 
 /// IRs always remain inside the project, even in a Save As that leaves the
@@ -274,10 +304,11 @@ pub(crate) fn missing_impulses(
 }
 
 pub(crate) fn apply_impulse_rewrites(project: &mut Project, rewrites: &[(PathBuf, PathBuf)]) {
-    for track in &mut project.tracks {
-        daw_core::spatial_fx::relocate_impulse_paths(&mut track.effects, rewrites);
+    for path in impulse_paths_mut(project) {
+        if let Some((_, target)) = rewrites.iter().find(|(source, _)| source == path) {
+            *path = target.clone();
+        }
     }
-    daw_core::spatial_fx::relocate_impulse_paths(&mut project.master.effects, rewrites);
 }
 
 pub(crate) fn stage_impulse_response(
@@ -323,36 +354,61 @@ pub(crate) fn referenced_paths(project: &Project) -> Vec<PathBuf> {
         if let Some(frozen) = &track.frozen {
             paths.push(frozen.path.clone());
         }
-        if let Some(instrument) = &track.instrument {
-            if let Some(rack) = &instrument.drum_rack {
-                for pad in &rack.pads {
-                    if let Some(SampleRef::File { path }) = &pad.sample {
-                        paths.push(path.clone());
-                    }
-                }
-            }
-            if let Some(sample) = instrument
-                .sampler
-                .as_ref()
-                .and_then(|state| state.sample.as_ref())
-                && let SampleRef::File { path } = sample
-            {
-                paths.push(path.clone());
-            }
-            if let Some(sfz) = instrument
-                .multisampler
-                .as_ref()
-                .and_then(|state| state.sfz.as_ref())
-                && let SampleRef::File { path } = sfz
-            {
-                paths.push(path.clone());
-            }
+        let mut collect = |device: &BuiltinInstrument| {
+            paths.extend(
+                native_sample_refs(device).filter_map(|sample| match sample {
+                    SampleRef::File { path } => Some(path.clone()),
+                    _ => None,
+                }),
+            );
+        };
+        track.instrument.iter().for_each(&mut collect);
+        for rack in &track.racks {
+            rack.visit_native_instruments(&mut collect);
         }
     }
     paths.extend(impulse_paths(project).map(Path::to_path_buf));
     paths.sort();
     paths.dedup();
     paths
+}
+
+fn native_sample_refs(device: &BuiltinInstrument) -> impl Iterator<Item = &SampleRef> {
+    device
+        .drum_rack
+        .iter()
+        .flat_map(|rack| rack.pads.iter().filter_map(|pad| pad.sample.as_ref()))
+        .chain(
+            device
+                .sampler
+                .iter()
+                .filter_map(|state| state.sample.as_ref()),
+        )
+        .chain(
+            device
+                .multisampler
+                .iter()
+                .filter_map(|state| state.sfz.as_ref()),
+        )
+}
+
+fn native_sample_refs_mut(device: &mut BuiltinInstrument) -> impl Iterator<Item = &mut SampleRef> {
+    device
+        .drum_rack
+        .iter_mut()
+        .flat_map(|rack| rack.pads.iter_mut().filter_map(|pad| pad.sample.as_mut()))
+        .chain(
+            device
+                .sampler
+                .iter_mut()
+                .filter_map(|state| state.sample.as_mut()),
+        )
+        .chain(
+            device
+                .multisampler
+                .iter_mut()
+                .filter_map(|state| state.sfz.as_mut()),
+        )
 }
 
 /// Resolve every project-relative media path against the project directory,
@@ -425,28 +481,19 @@ fn visit_project_paths(
         if let Some(frozen) = &mut track.frozen {
             visit(&mut frozen.path)?;
         }
-        if let Some(instrument) = &mut track.instrument {
-            if let Some(rack) = &mut instrument.drum_rack {
-                for pad in &mut rack.pads {
-                    if let Some(SampleRef::File { path }) = &mut pad.sample {
-                        visit(path)?;
-                    }
+        let mut instrument = |device: &mut BuiltinInstrument| -> Result<(), String> {
+            for sample in native_sample_refs_mut(device) {
+                if let SampleRef::File { path } = sample {
+                    visit(path)?;
                 }
             }
-            if let Some(SampleRef::File { path }) = instrument
-                .sampler
-                .as_mut()
-                .and_then(|state| state.sample.as_mut())
-            {
-                visit(path)?;
-            }
-            if let Some(SampleRef::File { path }) = instrument
-                .multisampler
-                .as_mut()
-                .and_then(|state| state.sfz.as_mut())
-            {
-                visit(path)?;
-            }
+            Ok(())
+        };
+        if let Some(device) = &mut track.instrument {
+            instrument(device)?;
+        }
+        for rack in &mut track.racks {
+            rack.try_visit_native_instruments_mut(&mut instrument)?;
         }
     }
     Ok(())
@@ -1436,6 +1483,136 @@ mod tests {
         assert!(resolve_project_path(&project, Path::new("../outside.wav")).is_err());
         std::os::unix::fs::symlink(temp.0.join("outside.wav"), project.join("escape.wav")).unwrap();
         assert!(resolve_project_path(&project, Path::new("escape.wav")).is_err());
+    }
+
+    #[test]
+    fn nested_rack_impulse_is_contained_and_snapshots_follow_relocation() {
+        use daw_core::device_rack::{DeviceRack, RackChain, RackDevice, RackKind};
+
+        let temp = TempDir::new();
+        let directory = temp.0.join("Song");
+        fs::create_dir(&directory).unwrap();
+        let project_file = directory.join("Song.rusty");
+        let original = temp.0.join("impulse.wav");
+        fs::write(&original, b"impulse asset").unwrap();
+
+        let mut project = Project::new("Rack impulse", daw_core::Tempo::default());
+        let mut track = daw_core::Track::new(1, "Track", daw_core::TrackKind::Audio);
+        let mut effect = daw_core::BuiltinEffect::new(daw_core::BuiltinEffectKind::Convolution);
+        effect.uid = 6;
+        effect.spatial.response = daw_core::spatial_fx::ImpulseResponse::Wav(original.clone());
+        let rack = |uid, chain_uid, device| {
+            let mut chain = RackChain::new(chain_uid);
+            chain.devices.push(device);
+            DeviceRack {
+                uid,
+                kind: RackKind::Audio,
+                selector: 0,
+                chains: vec![chain],
+                macros: Default::default(),
+            }
+        };
+        let nested = rack(4, 5, RackDevice::Builtin(Box::new(effect)));
+        track
+            .racks
+            .push(rack(2, 3, RackDevice::Rack(Box::new(nested))));
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            effects: vec![daw_core::TrackEffectRef::Rack(2)],
+            ..Default::default()
+        });
+        project.tracks.push(track);
+
+        let mut snapshot = daw_core::ProjectSnapshot::new(&project);
+        let mut manifest = MediaManifest::default();
+        collect_required_impulses(&mut project, &project_file, &mut manifest).unwrap();
+        let collected = impulse_paths(&project).next().unwrap().to_path_buf();
+        let relative = collected.strip_prefix(&directory).unwrap().to_path_buf();
+        assert_eq!(fs::read(&collected).unwrap(), b"impulse asset");
+        assert_eq!(manifest.assets[0].path, relative);
+        let rewrites = [(original, collected)];
+        daw_core::ProjectSnapshot::relocate_impulses(std::iter::once(&mut snapshot), &rewrites);
+        assert_eq!(snapshot.to_project(), project);
+
+        rewrite_project_references(&mut project, &project_file, &HashMap::new()).unwrap();
+        ensure_portable_impulses(&project).unwrap();
+        let saved = daw_core::project_to_json(&project, false).unwrap();
+        let loaded = daw_core::load_project_bytes(&saved).unwrap().project;
+        assert_eq!(
+            impulse_paths(&loaded).collect::<Vec<_>>(),
+            vec![relative.as_path()]
+        );
+    }
+
+    #[test]
+    fn nested_rack_sampler_file_is_collected_reopened_and_relinked() {
+        use daw_core::device_rack::{DeviceRack, RackChain, RackInstrument, RackKind};
+
+        let temp = TempDir::new();
+        let directory = temp.0.join("Song");
+        fs::create_dir(&directory).unwrap();
+        let project_file = directory.join("Song.rusty");
+        let source = temp.0.join("sample.wav");
+        fs::write(&source, b"sample asset").unwrap();
+        let sample = daw_core::sampler::SamplerState {
+            sample: Some(SampleRef::File {
+                path: source.clone(),
+            }),
+            ..Default::default()
+        };
+        let new_rack = |uid, chain_uid, instrument| {
+            let mut chain = RackChain::new(chain_uid);
+            chain.instrument = Some(instrument);
+            DeviceRack {
+                uid,
+                kind: RackKind::Instrument,
+                selector: 0,
+                chains: vec![chain],
+                macros: Default::default(),
+            }
+        };
+        let child = new_rack(
+            4,
+            5,
+            RackInstrument::Native(Box::new(BuiltinInstrument::sampler(sample))),
+        );
+        let root = new_rack(2, 3, RackInstrument::Rack(Box::new(child)));
+        let mut track = daw_core::Track::new(1, "Sampler", daw_core::TrackKind::Midi);
+        track.racks.push(root);
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            instrument_rack: Some(2),
+            ..Default::default()
+        });
+        let mut project = Project::new("Nested sampler", daw_core::Tempo::default());
+        project.tracks.push(track);
+        assert_eq!(referenced_paths(&project), std::slice::from_ref(&source));
+        let collected = collect_into_project(
+            &project_file,
+            std::slice::from_ref(&source),
+            &MediaManifest::default(),
+            || false,
+        )
+        .unwrap();
+        rewrite_project_references(&mut project, &project_file, &collected.rewritten_sources)
+            .unwrap();
+        let relative = &collected.rewritten_sources[&source];
+        assert_eq!(referenced_paths(&project), std::slice::from_ref(relative));
+        let saved = daw_core::project_to_json(&project, false).unwrap();
+        let moved = temp.0.join("Moved Song");
+        fs::rename(&directory, &moved).unwrap();
+        let mut opened = daw_core::load_project_bytes(&saved).unwrap().project;
+        resolve_project_references(&mut opened, &moved.join("Song.rusty")).unwrap();
+        let collected_file = moved.join(relative);
+        assert_eq!(
+            referenced_paths(&opened),
+            std::slice::from_ref(&collected_file)
+        );
+        assert_eq!(fs::read(&collected_file).unwrap(), b"sample asset");
+        assert!(replace_project_reference(
+            &mut opened,
+            &collected_file,
+            &source
+        ));
+        assert_eq!(referenced_paths(&opened), std::slice::from_ref(&source));
     }
 
     #[test]

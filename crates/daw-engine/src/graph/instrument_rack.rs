@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Bounded MIDI dependencies between a track's clip/monitor lane and its instruments.
+use super::{MAX_BLOCK, NodeSpec, Source, deliver_live_midi};
+use crate::live_plugin::LiveMidiMessage;
+
+const PENDING_EVENTS: usize =
+    crate::engine::COMMAND_RING_CAPACITY + 2 * crate::midi_fx::MIDI_FX_MAX_OUTPUT;
+const BLOCK_EVENTS: usize = MAX_BLOCK * crate::midi_fx::MIDI_FX_MAX_OUTPUT;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MidiRackMessage {
+    Midi(u8, LiveMidiMessage),
+    Program(u8, u8),
+}
+
+impl MidiRackMessage {
+    const PANIC: Self = Self::Midi(0, LiveMidiMessage::Panic);
+}
+
+#[derive(Debug)]
+pub struct RackMidiSource {
+    messages: Vec<MidiRackMessage>,
+    overflow: bool,
+}
+
+impl RackMidiSource {
+    pub(super) fn new() -> Self {
+        Self {
+            messages: Vec::with_capacity(PENDING_EVENTS),
+            overflow: false,
+        }
+    }
+
+    pub(super) fn push(&mut self, message: MidiRackMessage) {
+        if self.messages.len() < PENDING_EVENTS - 1 && !self.overflow {
+            self.messages.push(message);
+        } else if !self.overflow {
+            // A dropped release must not leave a stuck voice. Keep a slot for
+            // panic and discard the remaining events in this frame.
+            self.messages.push(MidiRackMessage::PANIC);
+            self.overflow = true;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.messages.clear();
+        self.overflow = false;
+    }
+}
+
+pub(super) struct MidiRackBlock {
+    events: Vec<MidiRackMessage>,
+    starts: [usize; MAX_BLOCK + 1],
+    gates: [f32; MAX_BLOCK],
+    overflow: bool,
+}
+
+impl MidiRackBlock {
+    pub(super) fn new() -> Self {
+        Self {
+            events: Vec::with_capacity(BLOCK_EVENTS),
+            starts: [0; MAX_BLOCK + 1],
+            gates: [0.0; MAX_BLOCK],
+            overflow: false,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.events.clear();
+        self.overflow = false;
+    }
+
+    pub(super) fn record(&mut self, source: &mut RackMidiSource, frame: usize, gate: f32) {
+        self.starts[frame] = self.events.len();
+        self.gates[frame] = gate;
+        if !self.overflow {
+            let remaining = BLOCK_EVENTS - self.events.len() - 1;
+            let count = source.messages.len().min(remaining);
+            self.events.extend_from_slice(&source.messages[..count]);
+            if count != source.messages.len() {
+                self.events.push(MidiRackMessage::PANIC);
+                self.overflow = true;
+            }
+        }
+        self.starts[frame + 1] = self.events.len();
+        source.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct MidiRackZone {
+    keys: [u8; 2],
+    velocities: [u8; 2],
+}
+
+impl Default for MidiRackZone {
+    fn default() -> Self {
+        Self {
+            keys: [0, 127],
+            velocities: [1, 127],
+        }
+    }
+}
+
+impl MidiRackZone {
+    pub(super) fn with_chain(self, chain: &daw_core::device_rack::RackChain) -> Self {
+        let intersect = |[a, b]: [u8; 2], zone: Option<[u8; 2]>| {
+            zone.map_or([a, b], |[start, end]| [a.max(start), b.min(end)])
+        };
+        Self {
+            keys: intersect(self.keys, chain.key_zone),
+            velocities: intersect(self.velocities, chain.velocity_zone),
+        }
+    }
+
+    fn allows(self, message: LiveMidiMessage) -> bool {
+        match message {
+            LiveMidiMessage::NoteOn(note, velocity) if velocity != 0 => {
+                (self.keys[0]..=self.keys[1]).contains(&note)
+                    && (self.velocities[0]..=self.velocities[1]).contains(&velocity)
+            }
+            LiveMidiMessage::NoteOn(note, 0) | LiveMidiMessage::NoteOff(note) => {
+                (self.keys[0]..=self.keys[1]).contains(&note)
+            }
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MidiRackRoute {
+    Instrument(MidiRackZone),
+    Gate,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MidiRackLink {
+    pub(super) from: usize,
+    pub(super) block: usize,
+    pub(super) route: MidiRackRoute,
+}
+
+impl MidiRackLink {
+    pub(super) fn deliver(
+        self,
+        block: &MidiRackBlock,
+        node: &mut NodeSpec,
+        frame: usize,
+        rate: u32,
+    ) -> f32 {
+        let MidiRackRoute::Instrument(zone) = self.route else {
+            return block.gates[frame];
+        };
+        for &event in &block.events[block.starts[frame]..block.starts[frame + 1]] {
+            match event {
+                MidiRackMessage::Midi(channel, message) if zone.allows(message) => {
+                    deliver_live_midi(&mut node.source, &mut node.effects, channel, message, rate);
+                }
+                MidiRackMessage::Program(channel, program) => {
+                    node.source.midi_message(channel, 0xC0, program, 0, rate);
+                }
+                MidiRackMessage::Midi(_, _) => {}
+            }
+        }
+        1.0
+    }
+}
+
+impl NodeSpec {
+    /// Keep a single performance lane and MIDI-FX chain ahead of the rack.
+    pub fn rack_midi(id: u32) -> Self {
+        Self {
+            source: Source::RackMidi(Box::new(RackMidiSource::new())),
+            ..Self::midi(id)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EngineCommand, GraphBuilder, StereoFrame, create_engine};
+    use daw_core::device_rack::{DeviceRack, RackChain, RackInstrument, RackKind};
+
+    fn rack() -> DeviceRack {
+        let mut bass = RackChain::new(4);
+        bass.key_zone = Some([0, 60]);
+        bass.instrument = Some(RackInstrument::Sine);
+        bass.pan = -1.0;
+        let mut treble = RackChain::new(5);
+        treble.velocity_zone = Some([80, 127]);
+        treble.key_zone = Some([55, 127]);
+        treble.instrument = Some(RackInstrument::Sine);
+        treble.pan = 1.0;
+        let nested = DeviceRack {
+            uid: 3,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![bass, treble],
+            macros: Default::default(),
+        };
+        let mut root = RackChain::new(2);
+        root.key_zone = Some([53, 90]);
+        root.instrument = Some(RackInstrument::Rack(Box::new(nested)));
+        DeviceRack {
+            uid: 1,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![root],
+            macros: Default::default(),
+        }
+    }
+
+    fn graph(input: NodeSpec) -> crate::AudioGraph {
+        graph_with_leaf_key(input, None)
+    }
+
+    fn graph_with_leaf_key(input: NodeSpec, last_key: Option<u64>) -> crate::AudioGraph {
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(input).add_node(NodeSpec::master(20));
+        let mut prepared = 0;
+        let rack = builder
+            .add_instrument_rack(
+                10,
+                &rack(),
+                &mut |_, id| {
+                    prepared += 1;
+                    let mut node = NodeSpec::midi(id);
+                    if prepared == 2
+                        && let Some(key) = last_key
+                    {
+                        node.state_key = key;
+                    }
+                    Ok(node)
+                },
+                &mut |_, _| unreachable!(),
+            )
+            .unwrap();
+        builder
+            .add_node(NodeSpec::returns(11))
+            .route(rack.output, 11, 1.0)
+            .gate_with_midi_rack(10, 11)
+            .route(11, 20, 1.0);
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn nested_key_velocity_layers_use_inclusive_bounds_and_release() {
+        let mut graph = graph(NodeSpec::rack_midi(10));
+        let mut samples = [StereoFrame::ZERO; 16];
+        for (note, velocity, left, right) in [
+            (52, 127, false, false),
+            (53, 127, true, false),
+            (55, 79, true, false),
+            (55, 80, true, true),
+            (60, 127, true, true),
+            (61, 127, false, true),
+            (90, 127, false, true),
+            (91, 127, false, false),
+        ] {
+            graph.note_on(10, note, velocity);
+            graph.render_midi_block(0, &mut samples);
+            assert_eq!(samples.iter().any(|frame| frame.left != 0.0), left);
+            assert_eq!(samples.iter().any(|frame| frame.right != 0.0), right);
+            graph.note_off(10, note);
+            graph.render_midi_block(0, &mut samples);
+            assert_eq!(samples, [StereoFrame::ZERO; 16]);
+        }
+        graph.note_on(10, 55, 127);
+        graph.render_frame(0);
+        assert_ne!(graph.render_frame(1), StereoFrame::ZERO);
+        graph.all_notes_off(10);
+        assert_eq!(graph.render_frame(2), StereoFrame::ZERO);
+    }
+
+    #[test]
+    fn live_fanout_keeps_the_engine_event_offset_with_render_workers() {
+        let (mut control, mut engine) = create_engine(graph(NodeSpec::rack_midi(10)));
+        let pool = crate::parallel::RenderPool::start_offline(2).unwrap();
+        engine.set_render_pool(Some(pool));
+        control
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        control
+            .schedule(crate::ScheduledCommand {
+                at_engine_frame: 17,
+                command: EngineCommand::NoteOn {
+                    node: 10,
+                    note: 55,
+                    velocity: 127,
+                },
+            })
+            .unwrap();
+        control
+            .schedule(crate::ScheduledCommand {
+                at_engine_frame: 31,
+                command: EngineCommand::NoteOff { node: 10, note: 55 },
+            })
+            .unwrap();
+        let mut out = [0.0; 128];
+        engine.process_interleaved(&mut out, 2);
+        assert!(out[..36].iter().all(|sample| *sample == 0.0));
+        assert!(
+            out[36..62]
+                .chunks_exact(2)
+                .all(|pair| pair[0] == pair[1] && pair[0] != 0.0)
+        );
+        assert!(out[62..].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn session_fanout_matches_one_flat_lane_with_the_same_gate() {
+        use crate::session::{SessionClock, SessionLane, SessionVoice};
+        use daw_core::{Clip, ClipKind, MidiClip, MidiNote, MusicalTime, TempoMap};
+        use std::sync::Arc;
+
+        let timeline = TempoMap::default();
+        let clock = Arc::new(SessionClock::new(&timeline, 48_000).unwrap());
+        let clip = Clip {
+            id: 11,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(960),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 55,
+                start: MusicalTime::from_ticks(1),
+                duration: MusicalTime::from_ticks(6),
+                velocity: 127,
+                muted: false,
+            }])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let lane = || {
+            SessionLane::new(
+                Arc::clone(&clock),
+                0,
+                vec![SessionVoice::new(&clip)],
+                Some((11, 0)),
+            )
+        };
+        let mut input = NodeSpec::rack_midi(10);
+        input.session = Some(lane());
+        let mut routed = graph(input);
+        let mut flat = NodeSpec::midi(10);
+        flat.session = Some(lane());
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(flat)
+            .add_node(NodeSpec::master(20))
+            .route(10, 20, 1.0);
+        let mut reference = builder.build().unwrap();
+        let mut actual = [StereoFrame::ZERO; MAX_BLOCK];
+        let mut expected = [StereoFrame::ZERO; MAX_BLOCK];
+        let mut ran = false;
+        for start in [0, 128, 256] {
+            routed.render_block(start, &mut actual);
+            reference.render_block(start, &mut expected);
+            assert_eq!(actual, expected);
+            ran |= actual.iter().any(|frame| *frame != StereoFrame::ZERO);
+        }
+        assert!(ran, "the Session note must run through both racks");
+    }
+
+    #[test]
+    fn replacing_the_upstream_midi_fx_does_not_inherit_stale_transposed_voices() {
+        let mut root = NodeSpec::rack_midi(10);
+        root.state_key = 13;
+        let mut transpose = daw_core::MidiEffect::new(daw_core::MidiEffectKind::Pitch);
+        transpose.params[0] = 12.0;
+        root.midi_fx = Some(Box::new(crate::MidiFxChain::from_effects(&[transpose], 0)));
+        let (mut control, mut engine) = create_engine(graph(root));
+        control
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        control
+            .immediate(EngineCommand::NoteOn {
+                node: 10,
+                note: 55,
+                velocity: 127,
+            })
+            .unwrap();
+        let mut out = [0.0; 1024];
+        engine.process_interleaved(&mut out, 2);
+        assert!(out.chunks_exact(2).all(|pair| pair[0] == 0.0));
+        assert!(out.chunks_exact(2).any(|pair| pair[1] != 0.0));
+        let mut root = NodeSpec::rack_midi(10);
+        root.state_key = 13;
+        assert!(control.replace_graph_live(graph(root), 1).is_ok());
+        control
+            .immediate(EngineCommand::NoteOff { node: 10, note: 55 })
+            .unwrap();
+        assert_no_alloc::assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+        assert!(out[512..].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn replacing_one_leaf_chases_both_arrangement_branches_exactly_once() {
+        let scheduled = |key| {
+            let mut input = NodeSpec::rack_midi(10);
+            input.state_key = 13;
+            let mut graph = graph_with_leaf_key(input, Some(key));
+            let schedule = crate::ArrangementSchedule::new(
+                vec![
+                    (
+                        0,
+                        EngineCommand::NoteOn {
+                            node: 10,
+                            note: 55,
+                            velocity: 127,
+                        },
+                    ),
+                    (2048, EngineCommand::NoteOff { node: 10, note: 55 }),
+                ],
+                Vec::new(),
+            );
+            graph.set_sequencer(crate::ArrangementSequencer::new(&schedule));
+            graph
+        };
+        let (mut control, mut engine) = create_engine(scheduled(14));
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 1024];
+        engine.process_interleaved(&mut out, 2);
+        assert!(out.chunks_exact(2).any(|pair| pair[0] != 0.0));
+        assert!(control.replace_graph_live(scheduled(15), 1).is_ok());
+        assert_no_alloc::assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
+        assert!(out[512..].chunks_exact(2).all(|pair| pair[0] == pair[1]));
+        assert!(out[512..].chunks_exact(2).any(|pair| pair[0] != 0.0));
+    }
+}

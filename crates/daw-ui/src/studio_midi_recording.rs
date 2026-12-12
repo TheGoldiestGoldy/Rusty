@@ -190,7 +190,10 @@ impl Studio {
             return;
         }
         if let Some(slot) = session_slot {
-            let plan = plan.expect("Session takes always use a plan");
+            let Some(plan) = plan else {
+                self.recover_session_midi(slot, &midi, duration, "the slot take has no timing plan");
+                return;
+            };
             let duration = if slot.bars.is_some() {
                 self.session_take_duration(slot, plan, 0).max(duration)
             } else {

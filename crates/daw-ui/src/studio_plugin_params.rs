@@ -32,6 +32,12 @@ impl Studio {
         (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
     }
 
+    fn rack_plugin_control(&self, track: u64, uid: u64) -> Option<LivePluginControl> {
+        let key = self.live_rack_plugin_controls.get(&(track, uid))?;
+        let runtime = self.live_plugin_runtimes.get(key)?;
+        (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
+    }
+
     /// Poll the mapped worker for each insert. Session lane workers may be
     /// separate instances and must not overwrite the monitor insert's state.
     fn poll_native_plugin_edits(&mut self) {
@@ -41,6 +47,22 @@ impl Studio {
             self.dirty |= runtime.control.take_dirty_notice();
             if let Some((sequence, id)) = runtime.control.take_touched_notice() {
                 touches.push((sequence, track, index, id));
+            }
+        }
+        for (&(track, uid), key) in &self.live_rack_plugin_controls {
+            let Some(runtime) = self.live_plugin_runtimes.get(key) else { continue; };
+            if !runtime.control.take_dirty_notice() {
+                continue;
+            }
+            self.dirty = true;
+            if let Some(track_model) = self.project.tracks.iter().find(|model| model.id == track) {
+                for rack in &track_model.racks {
+                    let mut contains = false;
+                    rack.visit_plugins(&mut |insert, _instrument| contains |= insert.uid == uid);
+                    if contains {
+                        self.presets.current.remove(&PresetTarget::Rack { track, uid: rack.uid }.key());
+                    }
+                }
             }
         }
         for (sequence, track, index, id) in touches {

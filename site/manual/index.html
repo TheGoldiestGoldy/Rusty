@@ -1488,33 +1488,34 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
 
 <div class="callout" style="margin-top:4mm">The next edition starts from <code>docs/explainer/rusty.html</code> and its <code>img/</code> and <code>fonts/</code> folders, not from this PDF. Refresh the SHA, counts, screenshots and open-PR list before release.</div>
 <div class="src">All paths verified at 5f67737 · see repository history</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>48</b></div></section><section class="page" id="dec08-progress">
-<div class="kicker">Supplement · 9 December 2026</div>
+<div class="kicker">Supplement · 12 December 2026</div>
 <h1>What landed since Edition 02<span class="dot">.</span></h1>
-<p class="small">Evidence baseline: merged main f4bd3b7 (9 December). The preceding chapters and screenshots remain a dated 3 December snapshot, not fresh measurements.</p>
+<p class="small">Features merged through 12 December. The preceding chapters and screenshots describe the 3 December edition.</p>
 <div class="split" style="margin-top:5mm">
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>Audio and recording</h2><p>Direct ALSA stereo capture on the AIR 192|6 at 48 kHz / 128 frames (#82), standalone JACK (#86), per-route input calibration (#89), interrupted-take recovery (#90), and physical mono inputs / stereo output pairs (#91). Physical loopback, listening and click-free tracking remain open.</p></div>
-<div class="panel" style="margin-bottom:4mm"><h2>Long sessions</h2><p>Disk-backed Arrangement and Session audio, cached peaks, media budgets and bounded offline reads (#83–87). Reported fixtures include 20-minute sample parity, a 30-minute take, and 32 tracks for 60 seconds without steady disk starvation. Sustained hardware stress remains.</p></div>
-<div class="panel"><h2>Project safety</h2><p>Save As refuses to overwrite a read-only original even through equivalent paths (#88). Desktop acceptance remains separate.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Record and arrange</h2><p>Turn on the Arrangement loop to record one audio take per pass. Drag across a take lane to choose a section or flatten the result while keeping the originals. The timeline adds markers, crossfades, insert and delete time, and audio/MIDI consolidation. Enable the tempo lane from View to edit tempo ramps and time signatures.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Play and automate</h2><p>Record audio or MIDI into armed Session slots and add clip envelopes. Set when clips launch and what plays next. In Arrangement, arm automation and move a control during playback. Use MIDI Learn to map hardware knobs and faders.</p></div>
+<div class="panel"><h2>Save and recover</h2><p>Collect project audio and relink missing files. Restore a newer backup, start from a template or jump to a labelled undo step.</p></div>
 </div>
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>Plug-in hosting</h2><p>CLAP shared memory (#80) and VST3 processing/editor separation (#55) are merged. The 7 December report records 941 passing workspace tests and 48 allocation checks; its independent fixture review observed 770 blocks with zero late or substituted blocks. Dynamic latency (#94), VST3 shared memory (#95) and reduced live bridge padding (#96) are merged. Physical listening and low-buffer qualification remain open.</p></div>
-<div class="panel"><h2>Export</h2><p>Arrangement bounce, freeze, flatten and stems; WAV, FLAC, optional system LAME MP3 and MIDI (#70). Freeze is Arrangement-only; external sidechain and post-fader combinations have restrictions. Listening is still required.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Shape sound</h2><p>Seven MIDI effects, built-in chorus and spatial reverbs, mixer utility and metering, spectrum and tuner. Save device presets, mark favourites and compare settings with A/B. The updated Library uses shared controls and menus.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Plug-ins and export</h2><p>Manage CLAP/VST3, route sidechains into compatible effects, and use supported LV2 with saved state, a parameter card and offline export. Bounce and freeze Arrangement tracks, export aligned stems, and mix down to WAV, FLAC or optional MP3.</p></div>
+<div class="panel"><h2>Long sessions</h2><p>Disk-backed clips and takes, cached waveforms, physical ALSA/JACK routing, input calibration and interrupted-take recovery. The cited tests include a 30-minute take and a 20-minute export comparison.</p></div>
 </div></div>
-<div class="callout amber">Merged does not mean release accepted. Rusty remains a Linux development preview. PipeWire (#81) remains open; native parameter automation (#98) is a draft. Press kit (#97) is merged.</div>
+<div class="src">Sources · <a href="https://github.com/TheGoldiestGoldy/Rusty#development-update--12-december-2026">development update and merged changes</a></div>
 <div class="folio"><span>RUSTY · EDITION 02 · DEVELOPMENT SUPPLEMENT</span><b>49</b></div></section>
 <section class="page" id="dec08-roadmap">
 <div class="kicker">Supplement · Next steps</div>
 <h1>From implementation to acceptance<span class="dot">.</span></h1>
 <div class="split" style="margin-top:6mm">
 <div>
-<div class="panel" style="margin-bottom:4mm"><h2>01 · Audio and recovery</h2><p>Measure analogue loopback and tracking clicks, verify ALSA/JACK routing and recovery, qualify disk streaming and recording under load. Qualify merged dynamic latency and shared-memory bridge changes on physical devices; 128-frame CLAP testing still missed.</p></div>
-<div class="panel"><h2>02 · Core editing</h2><p>Finish plug-in management, native parameter automation, tempo and meter maps, gesture recording, comping, portable media, time stretching, warp markers, mixer routing and LV2 hosting.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Audio stretch and pitch</h2><p>The processing foundation has merged. The playback engine is in review. Saved clip settings and editing controls come next. <a href="https://github.com/TheGoldiestGoldy/Rusty/pull/134">Follow the engine work</a>.</p></div>
+<div class="panel"><h2>Session performance capture</h2><p>Capture work is in review. It records launches, stops and mixer moves for replay from Arrangement. Playback must match when capture begins during a clip or crossfade. <a href="https://github.com/TheGoldiestGoldy/Rusty/pull/132">Follow the capture work</a>.</p></div>
 </div><div>
-<div class="panel" style="margin-bottom:4mm"><h2>03 · Instruments and workflows</h2><p>Device presets and racks, multi-zone sampler, drum pads, modulation and dynamics effects, spatial devices, flagship synth, controllers, clock sync, Session launching and library search.</p></div>
-<div class="panel"><h2>04 · Packaging and release</h2><p>Accessibility, performance regression checks, licence inventory, paired app/worker packages, Linux distribution installs, documentation, two-machine musical acceptance and an owner-approved release decision.</p></div>
+<div class="panel" style="margin-bottom:4mm"><h2>Audio and devices</h2><p>Test the open native PipeWire backend and qualify physical ALSA/JACK routing, analogue loopback, headphone listening, plug-ins at low buffers, sustained disk streaming and interrupted-take recovery. <a href="https://github.com/TheGoldiestGoldy/Rusty/pull/81">Follow PipeWire</a>.</p></div>
+<div class="panel"><h2>Packaging and release</h2><p>Beta 1 requires a complete recording-to-export pass on hardware and verified Linux packages. Later priorities include device racks, expanded sampler and drum workflows, MIDI clock, Library search and accessibility.</p></div>
 </div></div>
-<div class="callout">No promised release date. Each milestone must meet its engineering and musical acceptance criteria. See the <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">roadmap</a> and <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/agent-reports/2026-12-07-vst3-live-host-split.md">7 December verification report</a>.</div>
+<div class="callout">Rusty remains a Linux development preview. Milestones depend on engineering and listening checks. See the <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/ROADMAP.md">roadmap</a> and <a href="https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/BETA1_RELEASE_DECISION.md">Beta 1 decision</a>.</div>
 <div class="folio"><span>RUSTY · EDITION 02 · DEVELOPMENT SUPPLEMENT</span><b>50</b></div></section><section class="page back" id="back">
 <div style="position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center">
   <div style="font-family:ArchivoX;font-size:64pt;line-height:.9">RUSTY<span style="color:var(--ember)">.</span></div>

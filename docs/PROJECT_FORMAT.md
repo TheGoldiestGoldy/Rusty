@@ -2,7 +2,7 @@
 
 ## Current project persistence
 
-The egui app saves/loads the `daw_core::model::Project` struct as human-readable **JSON**, using `serde_json`. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain (below). The authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v14-keys.txt`. Main fields:
+The egui app uses `serde_json` to save `daw_core::model::Project` as human-readable JSON. Since 30 November 2026 every file carries a top-level `schema_version` and loads through a migration chain. The authoritative list of saved keys is `crates/daw-core/tests/fixtures/projects/schema-v15-keys.txt`.
 
 ```text
 Project
@@ -44,7 +44,8 @@ Project
 - Version 10 → 11 (brief 320) adds optional `Project.ab_sides`, the active A/B comparison side per device. Each entry stores the owning track, the device UID (0 for a track instrument) and `a` or `b`. Only the active side is saved; the opposite snapshot stays in the app session. Side A is the default and writes no entry, so projects that never used A/B keep the field omitted. Older projects load with every device on side A.
 - Version 11 → 12 (brief 440) adds optional `Clip.envelopes`. Each uses an existing automation lane evaluated relative to the Session clip. An optional positive `loop_ticks` gives the envelope an independent loop. Omitted length follows the clip. Older clips load without envelopes. Empty envelope lists are omitted when saved.
 - Version 12 → 13 (brief 380) adds Convolution, Plate/Hall, Spectrum and Tuner device kinds and optional `BuiltinEffect.spatial` settings. Custom convolution WAVs use project-relative paths. Earlier racks load with default spatial settings, and effects at those defaults omit the field when saved.
-- Version 13 → 14 (brief 440) adds recorded Session performance. Recorded Arrangement clips may carry optional `session_capture` with the original loop length, launch phase, and sub-tick start and end offsets. Clip content remains stored in the recorded Arrangement clip. Optional `session_mixes` stores the sample-aligned mixer moves for each take.
+- Version 13 → 14 (brief 330) adds optional `Track.racks`. Each top-level rack owns an ordered list of branches and eight macros. Branch entries own the existing effect or instrument payloads in signal order. A rack in the audio path appears as `{"rack": UID}` in `Track.device_chain.effects`. A MIDI instrument rack uses `Track.device_chain.instrument_rack` in the instrument position. The migration adds no values to existing projects. An older reader may reject the new effect-order enum. When it can decode the known fields, the project opens read-only under the existing version gate.
+- Version 14 → 15 (brief 440) adds recorded Session performance. Recorded Arrangement clips may carry optional `session_capture` with the original loop length, launch phase, and sub-tick start and end offsets. Clip content remains stored in the recorded Arrangement clip. Optional `session_mixes` stores the sample-aligned mixer moves for each take.
 - A file from a **newer** Rusty (higher `schema_version`) opens read-only when the known model can be decoded. An unknown enum variant, such as a schema 5 track automation target read by a schema 4 build, may instead prevent opening. A newer file is never overwritten by the older reader. Keep old originals and use Save As for migration review.
 - Saving always writes the current version (`ProjectSnapshot::to_json` / `project_to_json`). Downgrading to an older format is not supported.
 
@@ -81,6 +82,7 @@ state_blob?, created }`:
   engine-unit values. Native instruments store the complete instrument payload
   (bank, starting preset name, native values, sampler/drum-rack/multi-sampler
   state), without the instance UID.
+- `rack/audio` and `rack/instrument` use the optional `rack` payload. Recall assigns fresh instance IDs and remaps internal macro destinations. Source-track sidechain assignments belong to the project and are omitted from portable rack presets.
 - Plug-ins store a normalized 0..1 parameter snapshot and an optional
   `state_blob` with `format`, `plugin_uid`, `sample_rate` and base64 worker
   bytes. The blob is validated through `PluginStateBlob` before use.

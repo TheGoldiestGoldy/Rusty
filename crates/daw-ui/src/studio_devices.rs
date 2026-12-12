@@ -512,6 +512,9 @@ impl Studio {
             .filter(|_| !master)
             .map(|slot| sidechain_choices(&self.project, id, slot))
             .collect();
+        let group_order = ordered_drop.then(|| self.project.tracks.iter().find(|track| track.id == id))
+            .flatten().filter(|track| track_accepts_native_rack_groups(track))
+            .map(|track| track.resolved_device_chain().effects);
         let editing = self.recorder.is_none() && self.midi_take.is_none();
         // Preset strip state per card, read before the chain is borrowed.
         let effect_uids: Vec<u64> = self.effect_chain(id)?.iter().map(|effect| effect.uid).collect();
@@ -573,11 +576,22 @@ impl Studio {
                                 .font(eg_mono(10.0))
                                 .color(EG_ASH),
                         );
-                        ui.label(
-                            egui::RichText::new(effect.kind.label().to_uppercase())
-                                .font(eg_display(13.0))
-                                .color(if effect.enabled { EG_BONE } else { EG_SMOKE }),
-                        );
+                        let title = egui::RichText::new(effect.kind.label().to_uppercase())
+                            .font(eg_display(13.0))
+                            .color(if effect.enabled { EG_BONE } else { EG_SMOKE });
+                        if let Some(order) = &group_order {
+                            let key = TrackEffectRef::Builtin(effect.uid);
+                            let mut selection = RackCardSelection::read(ui.ctx(), id);
+                            if ui.selectable_label(selection.devices.contains(&key), title)
+                                .on_hover_text("hold shift to select a range")
+                                .clicked()
+                            {
+                                selection.select(key, order, ui.input(|input| input.modifiers.shift));
+                                selection.write(ui.ctx(), id);
+                            }
+                        } else {
+                            ui.label(title);
+                        }
                         if !effect.enabled {
                             ui.label(egui::RichText::new("BYPASSED")
                                 .font(eg_mono(9.0)).color(EG_SMOKE));

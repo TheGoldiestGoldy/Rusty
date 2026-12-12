@@ -127,9 +127,22 @@ fn audio_placement_offset_frames(audio: &AudioClip, rate: u32) -> i64 {
     ((numerator + numerator.signum() * 500_000_000) / 1_000_000_000) as i64
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TAKE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn take_directory() -> PathBuf {
+    #[cfg(test)]
+    if let Some(directory) = TEST_TAKE_DIR.with(|directory| directory.borrow().clone()) {
+        return directory;
+    }
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+        .join("Music/Rusty Recordings")
+}
+
 fn next_take_path(track_id: u64) -> Result<PathBuf, String> {
-    let directory = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
-        .join("Music/Rusty Recordings");
+    let directory = take_directory();
     fs::create_dir_all(&directory).map_err(|error| format!("recording directory: {error}"))?;
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_millis());
@@ -1788,7 +1801,11 @@ impl Studio {
                     return;
                 }
                 if let Some(slot) = slot {
-                    let plan = recording.timing.expect("Session takes always use a plan");
+                    let Some(plan) = recording.timing else {
+                        self.status = format!("wav take saved at {}", path.display());
+                        self.error = Some("the slot take has no timing plan. import the saved wav to use it.".into());
+                        return;
+                    };
                     if start_frame != plan.start {
                         self.status = format!("wav take saved at {}", path.display());
                         self.error = Some("the track tap missed the slot's start. import the saved wav to use it.".into());

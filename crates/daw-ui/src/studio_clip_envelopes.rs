@@ -44,7 +44,8 @@ impl Studio {
         target: AutomationTarget,
     ) -> Option<(u32, AutomationParam, f32)> {
         let session_node = || match track.kind {
-            TrackKind::Midi => Self::session_midi_node(track.id).ok(),
+            TrackKind::Midi => Self::session_midi_node(track.id).ok()
+                .map(|node| Self::rack_midi_fader_node(track, node)),
             TrackKind::Audio if Self::audio_uses_insert_bus(track) => {
                 Self::live_audio_bus_node(track.id).ok()
             }
@@ -58,13 +59,13 @@ impl Studio {
             AutomationTarget::Pan => Some((session_node()?, AutomationParam::Pan, track.pan)),
             AutomationTarget::Send { return_id } => {
                 let from = session_node()?;
-                let to = Self::return_node(
-                    self.project
-                        .returns()
-                        .find(|track| track.id == return_id)?
-                        .id,
-                )
-                .ok()?;
+                let destination = self.project.returns().find(|track| track.id == return_id)?;
+                let to = Self::return_node(destination.id).ok()?;
+                let to = if rack_uses_expanded_graph(destination) {
+                    Self::rack_audio_input(to)
+                } else {
+                    to
+                };
                 Some((
                     from,
                     AutomationParam::Send { to },
@@ -97,6 +98,13 @@ impl Studio {
                 ))
             }
             AutomationTarget::DeviceParam { device_uid, param } => {
+                if let Some(value) = Self::rack_control_value(track, device_uid, param) {
+                    return Some((
+                        Self::rack_control_node(track, device_uid, param, true)?,
+                        AutomationParam::NativeEffect { device: device_uid, param },
+                        value,
+                    ));
+                }
                 let info = self.device_automation_info(track.id, target)?;
                 let manual = if let Some(instrument) = track
                     .instrument
@@ -120,7 +128,14 @@ impl Studio {
                         .copied()?
                 };
                 Some((
-                    if track.kind == TrackKind::Audio && !track.has_interleaved_effects() {
+                    if track.kind == TrackKind::Midi && Self::instrument_rack(track).is_some() {
+                        let node = Self::session_midi_node(track.id).ok()?;
+                        if track.midi_effects.iter().any(|effect| effect.uid == device_uid) {
+                            node
+                        } else {
+                            GraphBuilder::rack_insert_node(node, device_uid)
+                        }
+                    } else if track.kind == TrackKind::Audio && !track.has_interleaved_effects() {
                         Self::track_audio_node(track.id).ok()?
                     } else {
                         session_node()?

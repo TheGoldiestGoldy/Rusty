@@ -20,9 +20,14 @@ impl Studio {
     }
 
     fn prune_instrument_handles(&mut self) {
-        let keys: std::collections::HashSet<_> = self.project.tracks.iter()
+        let mut keys: std::collections::HashSet<_> = self.project.tracks.iter()
             .filter_map(|track| Some((track.id, track.instrument.as_ref()?.uid)))
             .collect();
+        for track in &self.project.tracks {
+            for rack in &track.racks {
+                rack.visit_native_instruments(&mut |device| { keys.insert((track.id, device.uid)); });
+            }
+        }
         self.lnf1_handles.retain(|key, _| keys.contains(key));
         self.native_handles.retain(|key, _| keys.contains(key));
         self.drum_rack_handles.retain(|key, _| keys.contains(key));
@@ -36,6 +41,15 @@ impl Studio {
         self.drum_rack_handles.clear();
         self.sampler_handles.clear();
         self.multi_handles.clear();
+    }
+
+    fn can_assign_flat_instrument(&mut self, track_id: u64) -> bool {
+        let uses_rack = self.project.tracks.iter().find(|track| track.id == track_id)
+            .and_then(Self::instrument_rack).is_some();
+        if uses_rack {
+            self.status = "select a chain inside the instrument rack to choose an instrument".into();
+        }
+        !uses_rack
     }
 }
 
@@ -56,6 +70,65 @@ struct InstrumentSources<'a> {
 }
 
 impl InstrumentSources<'_> {
+    fn build_rack_instrument(
+        &mut self,
+        track: &Track,
+        instrument: &RackInstrument,
+        id: u32,
+        enable_live: bool,
+    ) -> Result<NodeSpec, String> {
+        let mut node = NodeSpec::midi(id);
+        match instrument {
+            RackInstrument::Sine => {}
+            RackInstrument::Native(device) => {
+                // Rack SoundFonts have no flat UI preset handle to repoint.
+                let source = self.build(track.id, device, id, enable_live && device.native_device().is_some());
+                let source = match source {
+                    Some(source) => source,
+                    // This is the flat MIDI instrument's existing live fallback.
+                    // Keep the lane running while its real instrument loads.
+                    None if enable_live => Source::midi_sine(),
+                    None => return Err(format!("could not prepare {} in the rack on '{}'", device.preset, track.name)),
+                };
+                node.state_key = self.rack_source_state_key(track, device, enable_live);
+                node.source = match source {
+                    Source::SoundFont { instrument } if device.native_device().is_some() => Source::SoundFont {
+                        instrument: daw_engine::instruments::AutomatedInstrument::wrap(device, instrument),
+                    },
+                    source => source,
+                };
+            }
+            RackInstrument::Plugin(_) => return Err("this rack needs the external plug-in adapter".into()),
+            RackInstrument::Rack(_) => unreachable!("nested racks expand before source preparation"),
+        }
+        if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
+            node.apply_pitch_bend_range(track.pitch_bend_range);
+        }
+        Ok(node)
+    }
+
+    fn rack_source_state_key(&mut self, track: &Track, device: &BuiltinInstrument, enable_live: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        track.pitch_bend_range.hash(&mut hasher);
+        if device.native_device().is_some() {
+            hash_native_source(device, self.native_samples, enable_live, &mut hasher);
+            if let Some(sfz) = device.multisampler.as_ref().and_then(|state| state.sfz.as_ref()) {
+                sfz.hash(&mut hasher);
+                let set = self.multi_samples.get(sfz, !enable_live);
+                set.map_or(0, |set| Arc::as_ptr(&set) as usize).hash(&mut hasher);
+            }
+        } else {
+            device.bank.hash(&mut hasher);
+            device.preset.hash(&mut hasher);
+            self.soundfonts.get(&device.bank)
+                .map_or(0, |bank| Arc::as_ptr(bank) as usize).hash(&mut hasher);
+            let tone = self.instrument_tones.get(&track.id).copied().unwrap_or_default();
+            [tone.volume, tone.pan, tone.modulation, tone.sustain, tone.reverb, tone.chorus].hash(&mut hasher);
+        }
+        nonzero_midi_state_key(hasher.finish())
+    }
+
     /// Build the sound source for one MIDI node of track `track_id`, or `None`
     /// to keep the node's default (the legacy sine voice). `node_id` is the
     /// graph node the source will live in; `enable_live` is false for offline

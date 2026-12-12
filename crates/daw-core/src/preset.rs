@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::device_rack::{DeviceRack, RackDevice, RackInstrument, RackKind};
 use crate::instruments::BuiltinInstrument;
 use crate::model::{BuiltinEffect, BuiltinEffectKind, ClapLiveInsert, MidiEffect, MidiEffectKind};
 use crate::params::{effect_param_info, midi_effect_param_info};
@@ -43,6 +44,7 @@ pub enum PresetFamily {
     NativeInstrument,
     MidiEffect(MidiEffectKind),
     Plugin,
+    Rack(RackKind),
 }
 
 /// One stable device parameter. Native devices store engine units (the same
@@ -118,6 +120,9 @@ pub struct DevicePreset {
     /// Opaque plug-in worker state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_blob: Option<PresetBlob>,
+    /// Complete rack payload. IDs identify relationships inside the preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rack: Option<DeviceRack>,
     #[serde(default)]
     pub created: String,
 }
@@ -132,6 +137,11 @@ impl DevicePreset {
             "native_effect" => Some(PresetFamily::NativeEffect(effect_kind_from_slug(rest)?)),
             "midi_effect" => Some(PresetFamily::MidiEffect(midi_kind_from_slug(rest)?)),
             "native_instrument" if !rest.is_empty() => Some(PresetFamily::NativeInstrument),
+            "rack" => match rest {
+                "audio" => Some(PresetFamily::Rack(RackKind::Audio)),
+                "instrument" => Some(PresetFamily::Rack(RackKind::Instrument)),
+                _ => None,
+            },
             "plugin" => {
                 let format = rest.split('/').next()?;
                 matches!(format, FORMAT_CLAP | FORMAT_VST3 | FORMAT_LV2)
@@ -174,7 +184,25 @@ impl DevicePreset {
         let family = self
             .family()
             .ok_or_else(|| format!("Unknown device kind {}", self.device_kind))?;
+        if self.rack.is_some() && !matches!(family, PresetFamily::Rack(_)) {
+            return Err("Only a rack preset can carry a rack payload".into());
+        }
         match family {
+            PresetFamily::Rack(kind) => {
+                let rack = self
+                    .rack
+                    .as_ref()
+                    .ok_or("A rack preset needs a rack payload")?;
+                if rack.kind != kind
+                    || self.instrument.is_some()
+                    || self.state_blob.is_some()
+                    || !self.params.is_empty()
+                {
+                    return Err("Rack preset payload does not match its device kind".into());
+                }
+                rack.validate()?;
+                validate_rack_payload(rack)?;
+            }
             PresetFamily::NativeEffect(kind) => {
                 if self.instrument.is_some() || self.state_blob.is_some() {
                     return Err(
@@ -261,6 +289,47 @@ impl DevicePreset {
         }
         Ok(family)
     }
+}
+
+fn validate_rack_payload(rack: &DeviceRack) -> Result<(), String> {
+    fn validate_plugin(insert: &ClapLiveInsert) -> Result<(), String> {
+        if let Some(state) = &insert.state {
+            state.decode(plugin_format_for_bundle(&insert.bundle))?;
+            if !insert.class_id.is_empty()
+                && !state.plugin_uid.is_empty()
+                && insert.class_id != state.plugin_uid
+            {
+                return Err("Rack plug-in state belongs to another class".into());
+            }
+        }
+        Ok(())
+    }
+
+    for chain in &rack.chains {
+        match &chain.instrument {
+            Some(RackInstrument::Native(device)) => validate_instrument(device)?,
+            Some(RackInstrument::Plugin(device)) => validate_plugin(device)?,
+            Some(RackInstrument::Rack(rack)) => validate_rack_payload(rack)?,
+            Some(RackInstrument::Sine) | None => {}
+        }
+        for device in &chain.devices {
+            match device {
+                RackDevice::Builtin(device) => {
+                    let values = device.param_values();
+                    for info in crate::params::effect_param_infos(device.kind) {
+                        if !(info.min..=info.max).contains(&values[usize::from(info.index)]) {
+                            return Err(
+                                "Rack effect parameter is outside its supported range".into()
+                            );
+                        }
+                    }
+                }
+                RackDevice::Plugin(device) => validate_plugin(device)?,
+                RackDevice::Rack(rack) => validate_rack_payload(rack)?,
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_instrument(instrument: &BuiltinInstrument) -> Result<(), String> {
@@ -440,6 +509,7 @@ pub fn effect_preset(effect: &BuiltinEffect, name: impl Into<String>) -> DeviceP
         params,
         instrument: None,
         state_blob: None,
+        rack: None,
         created: utc_now(),
     }
 }
@@ -491,6 +561,7 @@ pub fn midi_effect_preset(effect: &MidiEffect, name: impl Into<String>) -> Devic
         params,
         instrument: None,
         state_blob: None,
+        rack: None,
         created: utc_now(),
     }
 }
@@ -538,6 +609,7 @@ pub fn instrument_preset(instrument: &BuiltinInstrument, name: impl Into<String>
         params: Vec::new(),
         instrument: Some(payload),
         state_blob: None,
+        rack: None,
         created: utc_now(),
     }
 }
@@ -592,6 +664,7 @@ pub fn plugin_preset(
             .collect(),
         instrument: None,
         state_blob,
+        rack: None,
         created: utc_now(),
     }
 }
@@ -1131,7 +1204,27 @@ pub fn factory_effect_preset(kind: BuiltinEffectKind, preset: &FactoryPreset) ->
             .collect(),
         instrument: None,
         state_blob: None,
+        rack: None,
         created: String::new(),
+    }
+}
+
+pub fn rack_preset(rack: &DeviceRack, name: impl Into<String>) -> DevicePreset {
+    let kind = match rack.kind {
+        RackKind::Audio => "rack/audio",
+        RackKind::Instrument => "rack/instrument",
+    };
+    DevicePreset {
+        format_version: PRESET_FORMAT_VERSION,
+        device_kind: kind.into(),
+        name: name.into(),
+        author: String::new(),
+        tags: Vec::new(),
+        params: Vec::new(),
+        instrument: None,
+        state_blob: None,
+        rack: Some(rack.for_preset()),
+        created: utc_now(),
     }
 }
 
@@ -1318,6 +1411,9 @@ impl PresetStore {
         let dir = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         let bytes = serde_json::to_vec_pretty(preset).map_err(|error| error.to_string())?;
+        if bytes.len() > MAX_PRESET_BYTES {
+            return Err(format!("Preset exceeds the {MAX_PRESET_BYTES}-byte limit"));
+        }
         let temporary = path.with_extension(format!("{PRESET_EXTENSION}.tmp"));
         if let Err(error) = fs::write(&temporary, &bytes) {
             let _ = fs::remove_file(&temporary);

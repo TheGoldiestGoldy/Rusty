@@ -307,6 +307,10 @@ impl Project {
                             .live_inserts
                             .iter()
                             .any(|insert| insert.uid == entry.device)
+                        || track
+                            .racks
+                            .iter()
+                            .any(|rack| rack.contains_device(entry.device))
                         || (entry.device == crate::params::INSTRUMENT_DEVICE
                             && track.instrument.is_some()))
             }) || self
@@ -345,8 +349,13 @@ impl Project {
                 reserved.extend(order.instrument);
                 reserved.extend(order.effects.iter().filter_map(|effect| match effect {
                     TrackEffectRef::Plugin(uid) => Some(*uid),
-                    TrackEffectRef::Builtin(_) => None,
+                    TrackEffectRef::Builtin(_) | TrackEffectRef::Rack(_) => None,
                 }));
+            }
+            for rack in &track.racks {
+                rack.visit_ids(&mut |uid| {
+                    reserved.insert(uid);
+                });
             }
             for insert in &mut track.live_inserts {
                 if insert.uid == 0 || ambiguous.contains(&insert.uid) || !seen.insert(insert.uid) {
@@ -404,7 +413,8 @@ impl Project {
     }
 
     fn reserved_device_uids(&self) -> std::collections::HashSet<u64> {
-        self.tracks
+        let mut reserved: std::collections::HashSet<_> = self
+            .tracks
             .iter()
             .flat_map(Track::native_device_uids)
             .chain(self.master.effects.iter().map(|effect| effect.uid))
@@ -433,9 +443,16 @@ impl Project {
                     .filter_map(|entry| match entry {
                         TrackEffectRef::Builtin(uid) => Some(*uid),
                         TrackEffectRef::Plugin(_) => None,
+                        TrackEffectRef::Rack(uid) => Some(*uid),
                     }),
             )
-            .collect()
+            .collect();
+        for rack in self.tracks.iter().flat_map(|track| &track.racks) {
+            rack.visit_ids(&mut |uid| {
+                reserved.insert(uid);
+            });
+        }
+        reserved
     }
 
     pub(crate) fn has_unique_native_device_uid(&self, uid: u64) -> bool {
@@ -480,7 +497,25 @@ impl Project {
                 .or_insert(Some(fresh));
             *uid = fresh;
         }
+        let mut rack_remap = std::collections::HashMap::new();
+        reserved.extend(copy.live_inserts.iter().map(|insert| insert.uid));
+        for rack in &copy.racks {
+            rack.visit_ids(&mut |uid| {
+                let fresh = std::iter::repeat_with(fresh_effect_uid)
+                    .find(|candidate| reserved.insert(*candidate))
+                    .expect("an unused device ID");
+                rack_remap.insert(uid, fresh);
+            });
+        }
+        for rack in &mut copy.racks {
+            rack.rekey(&rack_remap);
+        }
         if let Some(order) = &mut copy.device_chain {
+            if let Some(uid) = &mut order.instrument_rack
+                && let Some(fresh) = rack_remap.get(uid)
+            {
+                *uid = *fresh;
+            }
             order.effects.retain_mut(|entry| match entry {
                 TrackEffectRef::Builtin(uid) => {
                     if let Some(Some(fresh)) = remap.get(uid) {
@@ -491,6 +526,14 @@ impl Project {
                     }
                 }
                 TrackEffectRef::Plugin(_) => true,
+                TrackEffectRef::Rack(uid) => {
+                    if let Some(fresh) = rack_remap.get(uid) {
+                        *uid = *fresh;
+                        true
+                    } else {
+                        false
+                    }
+                }
             });
         }
         let clip_lanes = copy
@@ -499,11 +542,21 @@ impl Project {
             .chain(copy.session_slots.values_mut())
             .flat_map(|clip| clip.envelopes.iter_mut().map(|envelope| &mut envelope.lane));
         for lane in copy.automation.iter_mut().chain(clip_lanes) {
-            if let AutomationTarget::DeviceParam { device_uid, .. } = &mut lane.target
-                && *device_uid != 0
-                && let Some(Some(fresh)) = remap.get(device_uid)
-            {
-                *device_uid = *fresh;
+            match &mut lane.target {
+                AutomationTarget::DeviceParam { device_uid, .. } if *device_uid != 0 => {
+                    if let Some(fresh) = rack_remap
+                        .get(device_uid)
+                        .or_else(|| remap.get(device_uid).and_then(Option::as_ref))
+                    {
+                        *device_uid = *fresh;
+                    }
+                }
+                AutomationTarget::PluginParam { insert_uid, .. } => {
+                    if let Some(fresh) = rack_remap.get(insert_uid) {
+                        *insert_uid = *fresh;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -940,6 +993,9 @@ pub struct Track {
     /// pre-v7 chains and for edits that can preserve their implicit order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_chain: Option<TrackDeviceChain>,
+    /// Rack payloads. The device chain defines each top-level rack's signal position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub racks: Vec<crate::device_rack::DeviceRack>,
     /// Built-in instrument rack assignment for MIDI tracks (SoundFont preset).
     /// `None` keeps the legacy built-in sine synth. Old projects deserialize as
     /// `None`.
@@ -1036,7 +1092,7 @@ pub struct TrackSend {
 }
 
 impl Track {
-    fn native_device_uids(&self) -> impl Iterator<Item = u64> + '_ {
+    pub(crate) fn native_device_uids(&self) -> impl Iterator<Item = u64> + '_ {
         self.effects
             .iter()
             .map(|effect| effect.uid)
@@ -1527,6 +1583,8 @@ pub struct TrackDeviceChain {
     /// A native or SoundFont instrument lives in `Track::instrument`, not here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_rack: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<TrackEffectRef>,
 }
@@ -1536,12 +1594,14 @@ pub struct TrackDeviceChain {
 pub enum TrackEffectRef {
     Builtin(u64),
     Plugin(u64),
+    Rack(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrackEffectSlot {
     Builtin(usize),
     Plugin(usize),
+    Rack(usize),
 }
 
 impl TrackDeviceChain {
@@ -1563,6 +1623,9 @@ impl Track {
         let Some(chain) = &self.device_chain else {
             return (!self.live_inserts.is_empty()).then_some(0);
         };
+        if chain.instrument_rack.is_some() {
+            return None;
+        }
         let uid = chain.instrument.filter(|uid| *uid != 0)?;
         if chain.effects.contains(&TrackEffectRef::Plugin(uid)) {
             return None;
@@ -1599,6 +1662,7 @@ impl Track {
         match slot {
             TrackEffectSlot::Builtin(index) => TrackEffectRef::Builtin(self.effects[index].uid),
             TrackEffectSlot::Plugin(index) => TrackEffectRef::Plugin(self.live_inserts[index].uid),
+            TrackEffectSlot::Rack(index) => TrackEffectRef::Rack(self.racks[index].uid),
         }
     }
 
@@ -1607,11 +1671,20 @@ impl Track {
     /// unlisted plug-ins never become instruments on an explicit chain.
     pub fn effect_slots(&self) -> Vec<TrackEffectSlot> {
         let instrument = self.live_instrument_index();
-        let existing = (0..self.effects.len()).map(TrackEffectSlot::Builtin).chain(
-            (0..self.live_inserts.len())
-                .filter(|index| Some(*index) != instrument)
-                .map(TrackEffectSlot::Plugin),
-        );
+        let existing = (0..self.effects.len())
+            .map(TrackEffectSlot::Builtin)
+            .chain(
+                (0..self.live_inserts.len())
+                    .filter(|index| Some(*index) != instrument)
+                    .map(TrackEffectSlot::Plugin),
+            )
+            .chain(
+                self.racks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rack)| rack.kind == crate::device_rack::RackKind::Audio)
+                    .map(|(index, _)| TrackEffectSlot::Rack(index)),
+            );
         let Some(chain) = &self.device_chain else {
             return existing.collect();
         };
@@ -1635,6 +1708,10 @@ impl Track {
             instrument: self
                 .live_instrument_index()
                 .map(|index| self.live_inserts[index].uid),
+            instrument_rack: self
+                .device_chain
+                .as_ref()
+                .and_then(|chain| chain.instrument_rack),
             effects: self
                 .effect_slots()
                 .into_iter()
@@ -1652,7 +1729,7 @@ impl Track {
             match slot {
                 TrackEffectSlot::Plugin(_) => saw_plugin = true,
                 TrackEffectSlot::Builtin(_) if saw_plugin => return true,
-                TrackEffectSlot::Builtin(_) => {}
+                TrackEffectSlot::Builtin(_) | TrackEffectSlot::Rack(_) => {}
             }
         }
         false
@@ -1726,6 +1803,7 @@ impl Track {
             frozen: None,
             take_lanes: Vec::new(),
             take_lanes_collapsed: false,
+            racks: Vec::new(),
         }
     }
 }
