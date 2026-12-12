@@ -1956,7 +1956,9 @@ impl AudioGraph {
                 update
                     .old_clocks
                     .push(lane.replace_scene_clock(std::sync::Arc::clone(&update.clock)));
-                lane.queue_at(&update.launch, update.frame, Some(update.tick));
+                if !update.external {
+                    lane.queue_at(&update.launch, update.frame, Some(update.tick));
+                }
             }
         }
     }

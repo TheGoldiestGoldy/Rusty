@@ -342,6 +342,9 @@ pub struct Studio {
     clock_follow: daw_engine::midi_clock::ClockFollower,
     clock_input_bpm: Option<f64>,
     clock_transport_running: bool,
+    next_external_tick: Option<i64>,
+    last_external_pulse: Option<(u64, Option<i64>)>,
+    external_clock: ExternalClock,
     /// Hardware MIDI outputs for external instruments, keyed by port name.
     midi_outputs: BTreeMap<String, MidiOutputConnection>,
     midi_clock_outputs: BTreeMap<String, crate::midi_clock_out::ClockPort>,
@@ -1185,6 +1188,9 @@ impl Studio {
             clock_follow: Default::default(),
             clock_input_bpm: None,
             clock_transport_running: false,
+            next_external_tick: None,
+            last_external_pulse: None,
+            external_clock: Default::default(),
             midi_outputs: BTreeMap::new(),
             midi_clock_outputs: BTreeMap::new(),
             midi_external_held: HashMap::new(),
@@ -3501,6 +3507,12 @@ impl Studio {
             self.error = Some("finish the latency measurement before playing".into());
             return;
         }
+        self.observe_clock_adoption();
+        if let Some(map) = self.external_clock.applied.take() {
+            let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
+            self.playhead_frame = self.tick_to_frame(tick);
+        }
+        self.external_clock.pending = None;
         self.live_swap_pending = false;
         self.playback_view = self.view;
         self.midi_reset_routing();
@@ -5240,6 +5252,7 @@ include!("studio_recording.rs");
 include!("studio_input_calibration.rs");
 include!("studio_record_timing.rs");
 include!("studio_midi_input.rs");
+include!("studio_external_clock.rs");
 include!("studio_midi_recording.rs");
 include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");

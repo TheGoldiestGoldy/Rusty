@@ -78,3 +78,36 @@ fn midi_clock_transport_and_song_position_decode_without_consuming_notes() {
         assert_eq!(ClockMessage::from_bytes(bytes), None);
     }
 }
+
+#[test]
+fn external_follow_keeps_the_saved_ramp_and_every_pre_anchor_frame() {
+    let mut saved = TempoMap::new(Tempo::from_bpm(90.).unwrap());
+    saved
+        .insert(
+            MusicalTime::from_ticks(9600),
+            Tempo::from_bpm(170.).unwrap(),
+        )
+        .unwrap();
+    saved.set_ramp(MusicalTime::ZERO, true);
+    let original = saved.clone();
+    let anchor = MusicalTime::from_ticks(2400);
+    let projected =
+        daw_engine::midi_clock::followed_map(&saved, anchor, Tempo::from_bpm(135.).unwrap())
+            .unwrap();
+    for tick in (0..=2400).step_by(7) {
+        let t = MusicalTime::from_ticks(tick);
+        assert_eq!(
+            saved.sample_frame_at(t, 48000),
+            projected.sample_frame_at(t, 48000)
+        );
+    }
+    assert_eq!(
+        saved.sample_frame_at(anchor, 48000),
+        projected.sample_frame_at(anchor, 48000)
+    );
+    assert_eq!(
+        projected.bpm_at(MusicalTime::from_ticks(2500)).unwrap(),
+        135.
+    );
+    assert_eq!(saved, original);
+}

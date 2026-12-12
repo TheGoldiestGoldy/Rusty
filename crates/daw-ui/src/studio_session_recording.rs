@@ -75,7 +75,7 @@ impl Studio {
         // A stopped take starts on a bar line so the WAV and the clip share one
         // exact tick span; a raw playhead is neither bar nor tick aligned.
         let stopped_tick = (!running).then(|| self.session_bar_start_at_or_after(self.playhead_frame));
-        let mut start = stopped_tick.map_or(now, |tick| self.tick_to_frame(tick));
+        let mut start = stopped_tick.map_or(now, |tick| self.playback_frame_at(tick));
         if running {
             let lead = self.driver.as_ref().map_or(1024, |driver| {
                 let observed = driver
@@ -94,7 +94,7 @@ impl Studio {
                 .as_ref()
                 .map_or(LaunchGrid::None, |session| session.quantization);
             let clock = daw_engine::session::SessionClock::with_meter(
-                &self.project.tempo_map,
+                self.playback_tempo_map(),
                 self.sample_rate,
                 self.project.time_signature,
                 &self.project.meter_changes,
@@ -115,7 +115,7 @@ impl Studio {
                 );
             }
         }
-        let start_tick = stopped_tick.unwrap_or_else(|| self.tick_at_frame(start));
+        let start_tick = stopped_tick.unwrap_or_else(|| self.playback_tick_at(start));
         // The take length is the frame span of the clip's exact tick span, so a
         // fixed-length WAV and its slot loop agree to the frame (rounding of the
         // two tick-to-frame conversions is the only difference, never an offset
@@ -123,8 +123,8 @@ impl Studio {
         let end = target.bars.map(|bars| {
             let end_tick = self.session_record_end_tick(start_tick, bars);
             let span = self
-                .tick_to_frame(end_tick)
-                .saturating_sub(self.tick_to_frame(start_tick));
+                .playback_frame_at(end_tick)
+                .saturating_sub(self.playback_frame_at(start_tick));
             start.saturating_add(span.max(1))
         });
         let mut plan = self.plan_at(start, end);
@@ -138,7 +138,7 @@ impl Studio {
         use daw_core::meter::{bar_and_offset_of_tick, bar_start_tick};
         let changes = &self.project.meter_changes;
         let initial = self.project.time_signature;
-        let tick = self.tick_at_frame(frame);
+        let tick = self.playback_tick_at(frame);
         let (bar, offset) = bar_and_offset_of_tick(changes, initial, tick);
         let bar = if offset == 0 { bar } else { bar.saturating_add(1) };
         bar_start_tick(changes, initial, bar)
@@ -248,7 +248,7 @@ impl Studio {
             slot.track,
             plan.start,
             self.sample_rate,
-            self.project.tempo_map.clone(),
+            self.playback_tempo_map().clone(),
         );
         take.timing = Some(plan);
         if let Some(clip) = slot.overdub {
@@ -298,7 +298,7 @@ impl Studio {
         plan: RecordingPlan,
         frames: u64,
     ) -> i64 {
-        let start = self.tick_at_frame(plan.start);
+        let start = self.playback_tick_at(plan.start);
         slot.bars.map_or_else(
             || self.tap_take_placement(plan.start, frames).1,
             |bars| {

@@ -12,6 +12,8 @@ pub struct SessionSceneClockUpdate {
     pub(crate) frame: u64,
     pub(crate) tick: i64,
     pub(crate) launch: SessionLaunch,
+    pub(crate) external: bool,
+    pub(crate) sequencer: Option<Box<crate::ArrangementSequencer>>,
     pub(crate) clock: Arc<SessionClock>,
     pub(crate) transport: PluginTransportTimeline,
     pub(crate) old_clocks: Vec<Arc<SessionClock>>,
@@ -36,11 +38,20 @@ impl SessionSceneClockUpdate {
             frame,
             tick,
             launch,
+            external: false,
+            sequencer: None,
             clock: Arc::new(SessionClock::with_meter(map, rate, meter, changes)?),
             transport: PluginTransportTimeline::with_meter_changes(rate, map, meter, changes),
             old_clocks: Vec::with_capacity(MAX_NODES),
             old_transport: None,
             old_clicks: Vec::with_capacity(MAX_NODES),
         })
+    }
+    /// Adopt a prepared musical clock without launching a scene, rebuilding
+    /// the graph or replacing its take. Old state rides back in this packet.
+    pub fn external(mut self, sequencer: Option<crate::ArrangementSequencer>) -> Self {
+        self.external = true;
+        self.sequencer = sequencer.map(Box::new);
+        self
     }
 }

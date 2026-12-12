@@ -38,8 +38,8 @@ impl Studio {
             .filter(|range| range.active())
             .map(|range| {
                 (
-                    self.tick_to_frame(range.start.ticks()),
-                    self.tick_to_frame(range.end.ticks()),
+                    self.playback_frame_at(range.start.ticks()),
+                    self.playback_frame_at(range.end.ticks()),
                 )
             })
             .filter(|&(start, end)| start < end);
@@ -60,8 +60,8 @@ impl Studio {
         let Some(range) = self.project.arrangement_loop.filter(|range| range.active()) else {
             return self.recording_plan();
         };
-        let start = self.tick_to_frame(range.start.ticks());
-        let end = self.tick_to_frame(range.end.ticks());
+        let start = self.playback_frame_at(range.start.ticks());
+        let end = self.playback_frame_at(range.end.ticks());
         if end <= start {
             return self.recording_plan();
         }
@@ -72,8 +72,8 @@ impl Studio {
 
     fn plan_at(&self, start: u64, end: Option<u64>) -> RecordingPlan {
         let bars = self.count_in_bars();
-        let tick = self.tick_at_frame(start);
-        let bpm = self.project.tempo_map.bpm_at(MusicalTime::from_ticks(tick)).unwrap_or(120.0);
+        let tick = self.playback_tick_at(start);
+        let bpm = self.playback_tempo_map().bpm_at(MusicalTime::from_ticks(tick)).unwrap_or(120.0);
         let changes = &self.project.meter_changes;
         let initial = self.project.time_signature;
         let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial, tick);
@@ -96,7 +96,7 @@ impl Studio {
         } else {
             let previous = daw_core::meter::bar_and_offset_of_tick(changes, initial, (tick - offset - 1).max(0)).0;
             let previous_meter = daw_core::meter::meter_at(changes, initial, previous);
-            self.tick_to_frame(tick.saturating_sub(daw_core::meter::bar_ticks(previous_meter)).max(0))
+            self.playback_frame_at(tick.saturating_sub(daw_core::meter::bar_ticks(previous_meter)).max(0))
         };
         RecordingPlan {
             play_from,

@@ -121,3 +121,26 @@ impl ClockMessage {
         }
     }
 }
+
+/// Replace the future part of a *runtime* tempo map. Preserve the exact
+/// authored ramp up to the anchor by recording its interpolated endpoint
+/// before inserting the external tempo on the next musical tick.
+pub fn followed_map(
+    current: &daw_core::TempoMap,
+    anchor: daw_core::MusicalTime,
+    tempo: daw_core::Tempo,
+) -> Result<daw_core::TempoMap, daw_core::TimeError> {
+    use daw_core::{MusicalTime, Tempo};
+    let mut map = current.clone();
+    let boundary_tempo = Tempo::from_bpm(current.bpm_at(anchor)?)?;
+    for (at, _) in current.changes().filter(|(at, _)| *at > anchor) {
+        map.remove(at);
+    }
+    map.insert(anchor, boundary_tempo)?;
+    map.set_ramp(anchor, false);
+    map.insert(
+        MusicalTime::from_ticks(anchor.ticks().saturating_add(1)),
+        tempo,
+    )?;
+    Ok(map)
+}

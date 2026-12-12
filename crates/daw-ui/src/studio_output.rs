@@ -19,10 +19,12 @@ struct ParkedDriver {
 impl Studio {
     /// Stop the transport but keep the device stream open for the next Play.
     fn park_driver(&mut self) {
+        self.observe_clock_adoption();
         let Some(mut driver) = self.driver.take() else {
             return;
         };
         let controller = driver.controller();
+        controller.cancel_external_clock();
         if let Some(take) = &self.session_performance {
             controller.stop_session_capture(take.ticket);
         } else {

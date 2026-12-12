@@ -612,8 +612,9 @@ impl Studio {
 
     fn sync_clock_outputs(&mut self, start_frame: u64) {
         let clock = self.driver.as_ref().filter(|_| self.playing).map(AudioDriver::telemetry);
+        let map = self.external_clock.applied.as_ref().unwrap_or(&self.project.tempo_map);
         self.midi_clock_outputs.retain(|_, output| {
-            match output.sync(clock, &self.project.tempo_map, self.sample_rate, start_frame) {
+            match output.sync(clock, map, self.sample_rate, start_frame) {
                 Ok(()) => true,
                 Err(error) => { self.error = Some(error); false }
             }
@@ -621,8 +622,12 @@ impl Studio {
     }
 
     fn reset_incoming_clock(&mut self) {
+        self.observe_clock_adoption();
+        if let Some(driver) = self.driver.as_mut() { driver.controller().cancel_external_clock(); }
         self.clock_follow = Default::default();
         self.clock_input_bpm = None;
+        self.last_external_pulse = None;
+        self.next_external_tick = None;
         if std::mem::take(&mut self.clock_transport_running) && self.playing { self.pause_playback(); }
     }
 
@@ -635,13 +640,23 @@ impl Studio {
         for (message, time) in messages {
             match message {
                 ClockMessage::Pulse => {
-                    self.clock_input_bpm = self.clock_follow.pulse(time).map(|estimate| estimate.bpm);
+                    let estimate = self.clock_follow.pulse(time);
+                    self.clock_input_bpm = estimate.map(|estimate| estimate.bpm);
+                    self.last_external_pulse = Some((time.saturating_add_signed(-estimate.map_or(0, |e| e.phase_ns)), self.next_external_tick));
+                    if self.clock_transport_running && let Some(tick) = &mut self.next_external_tick {
+                        *tick = tick.saturating_add(PPQ / 24);
+                    }
                 }
                 ClockMessage::SongPosition(position) => {
-                    self.seek_to_frame(self.tick_to_frame(i64::from(position) * (PPQ / 4)));
+                    let tick = i64::from(position) * (PPQ / 4);
+                    self.next_external_tick = Some(tick);
+                    if let Ok(frame) = self.playback_tempo_map().sample_frame_at(MusicalTime::from_ticks(tick),self.sample_rate) {
+                        self.seek_to_frame(frame);
+                    }
                 }
                 ClockMessage::Start | ClockMessage::Continue => {
                     if message == ClockMessage::Start && self.recorder.is_none() && self.midi_take.is_none() {
+                        self.next_external_tick = Some(0);
                         self.seek_to_frame(0);
                     }
                     if !self.playing { self.start_playback(); }
@@ -689,6 +704,7 @@ impl Studio {
             return;
         }
         self.poll_incoming_clock();
+        self.follow_incoming_tempo();
         for routed in events {
             let port = routed.port.clone();
             let event = routed.event;
@@ -971,7 +987,7 @@ impl Studio {
                 let mut sync = setting.sync;
                 if ui.checkbox(&mut track, eg_legend("TRACK")).help("TRACK", "play this port's notes on the selected midi track, honouring its port and channel filter.").changed()
                     | ui.checkbox(&mut remote, eg_legend("REMOTE")).help("REMOTE", "send this port to midi learn and the saved mappings.").changed()
-                    | ui.checkbox(&mut sync, eg_legend("CLOCK IN")).help("CLOCK IN", "receive start, continue, stop and song position. measures incoming tempo.").changed()
+                    | ui.checkbox(&mut sync, eg_legend("CLOCK IN")).help("CLOCK IN", "follow this port’s tempo and transport.").changed()
                 {
                     change = Some((name.clone(), track, remote, sync));
                 }
