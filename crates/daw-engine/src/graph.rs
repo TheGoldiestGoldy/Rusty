@@ -964,6 +964,10 @@ pub struct NodeSpec {
     pub session_fader_audible: bool,
     session_gain: Option<crate::session::SessionFaderValue>,
     session_pan: Option<crate::session::SessionFaderValue>,
+    /// External audition/input can leave MIDI or DSP history outside the
+    /// recorded slot timeline. Kept until a freshly compiled graph plays.
+    live_monitor_history: bool,
+    pending_monitor_midi: bool,
     pub latency_samples: usize,
     pub source: Source,
     pub effects: EffectRack,
@@ -1075,6 +1079,8 @@ impl NodeSpec {
             session_fader_audible: true,
             session_gain: None,
             session_pan: None,
+            live_monitor_history: false,
+            pending_monitor_midi: false,
             latency_samples: 0,
             source,
             effects: EffectRack::default(),
@@ -1094,6 +1100,16 @@ impl NodeSpec {
         });
         let pan = self.session_pan.map_or(pan, |envelope| envelope.at(frame));
         (gain, pan)
+    }
+
+    #[inline]
+    fn observe_live_monitor(&mut self, sample: StereoFrame) {
+        if self.pending_monitor_midi
+            || matches!(self.source, Source::LiveInput { .. }) && sample != StereoFrame::ZERO
+        {
+            self.live_monitor_history = true;
+            self.pending_monitor_midi = false;
+        }
     }
     /// Deliver one MIDI message to this node's instrument and live plug-ins.
     pub(crate) fn live_midi(&mut self, channel: u8, message: LiveMidiMessage, sample_rate: u32) {
@@ -1936,6 +1952,10 @@ impl AudioGraph {
                     .any(|lane| lane.has_audio_history()))
     }
 
+    pub(crate) fn has_live_monitor_history(&self) -> bool {
+        self.nodes.iter().any(|node| node.live_monitor_history)
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -2260,6 +2280,7 @@ impl AudioGraph {
             .iter_mut()
             .find(|node| node.id == id && node.kind == NodeKind::MidiTrack)
         {
+            node.pending_monitor_midi |= velocity > 0;
             node.live_midi_with_scale_at(
                 frame,
                 0,
@@ -2308,6 +2329,12 @@ impl AudioGraph {
             .iter_mut()
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
+            if !matches!(
+                message,
+                LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic
+            ) {
+                node.pending_monitor_midi = true;
+            }
             node.live_midi_at(frame, channel, message, rate);
         }
     }
@@ -2451,6 +2478,7 @@ impl AudioGraph {
             .iter_mut()
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
+            node.pending_monitor_midi = true;
             node.source
                 .midi_message(channel, 0xC0, program, 0, self.sample_rate);
         }
@@ -3009,6 +3037,7 @@ impl AudioGraph {
             } else {
                 StereoFrame::ZERO
             };
+            node.observe_live_monitor(source);
             if lender.is_none() || self.lend_to[index] == NONE {
                 // A lent lane's audio is already in the lender's frame.
                 source.add(lane_audio);
@@ -3189,6 +3218,7 @@ impl BlockJob {
                 } else {
                     StereoFrame::ZERO
                 };
+                node.observe_live_monitor(source);
                 source.add(lane_audio);
                 result.add(source_delay.process_at(source, i));
                 let mut keys = KeyInputs {

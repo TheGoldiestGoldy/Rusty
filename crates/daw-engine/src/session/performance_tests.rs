@@ -408,3 +408,118 @@ fn cold_record_starts_before_launch_and_rejects_an_existing_master_tail() {
         telemetry.session_trace_end.load(Ordering::Acquire)
     );
 }
+
+#[test]
+fn auditioned_midi_on_the_separate_monitor_rejects_an_opening_take() {
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), RATE).unwrap());
+    let mut lane = lane(&clock);
+    let mut trace = lane.enable_performance_trace();
+    let mut player = NodeSpec::audio(1, Source::Silence);
+    player.session = Some(lane);
+    let monitor = NodeSpec::midi(2);
+    let mut builder = GraphBuilder::new(RATE);
+    builder
+        .add_node(player)
+        .add_node(monitor)
+        .add_node(NodeSpec::master(9))
+        .route(1, 9, 1.0)
+        .route(2, 9, 1.0);
+    let (mut control, mut renderer) = create_engine(builder.build().unwrap());
+    control.immediate(EngineCommand::Play).unwrap();
+    control
+        .immediate(EngineCommand::NoteOn {
+            node: 2,
+            note: 60,
+            velocity: 127,
+        })
+        .unwrap();
+    let mut output = [0.0; 257 * 2];
+    renderer.process_interleaved(&mut output, 2);
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+    control
+        .immediate(EngineCommand::BeginSessionTrace { ticket: 1 })
+        .unwrap();
+    renderer.process_interleaved(&mut output, 2);
+    let telemetry = control.telemetry();
+    assert_eq!(telemetry.session_trace_ticket.load(Ordering::Acquire), 1);
+    assert!(telemetry.session_trace_live_input.load(Ordering::Relaxed));
+    assert_eq!(
+        telemetry.session_trace_start.load(Ordering::Relaxed),
+        telemetry.session_trace_end.load(Ordering::Acquire)
+    );
+    let mut events = Vec::new();
+    assert!(trace.drain(&mut events, 8));
+    assert!(events.is_empty());
+}
+
+#[test]
+fn audio_on_an_armed_monitor_disqualifies_a_fresh_take_after_it_starts() {
+    use crate::monitor::{MonitorCursor, RecordingMonitor};
+
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), RATE).unwrap());
+    let mut lane = lane(&clock);
+    let mut trace = lane.enable_performance_trace();
+    let mut player = NodeSpec::audio(1, Source::Silence);
+    player.session = Some(lane);
+    let input = Arc::new(RecordingMonitor::new());
+    let monitor = NodeSpec::audio(
+        2,
+        Source::LiveInput {
+            monitor: Arc::clone(&input),
+            cursor: MonitorCursor::default(),
+        },
+    );
+    let mut builder = GraphBuilder::new(RATE);
+    builder
+        .add_node(player)
+        .add_node(monitor)
+        .add_node(NodeSpec::master(9))
+        .route(1, 9, 1.0)
+        .route(2, 9, 1.0);
+    let (mut control, mut renderer) = create_engine(builder.build().unwrap());
+    control
+        .immediate(EngineCommand::PlayAndBeginSessionTrace { ticket: 1 })
+        .unwrap();
+    let mut launch = SessionLaunch::new(0);
+    launch.tracks[0] = TrackLaunch::Clip(10);
+    control.launch_session(launch).unwrap();
+    let mut output = [0.0; 257 * 2];
+    renderer.process_interleaved(&mut output, 2);
+    let telemetry = Arc::clone(control.telemetry());
+    assert_eq!(telemetry.session_trace_ticket.load(Ordering::Acquire), 1);
+    assert_eq!(telemetry.session_trace_end.load(Ordering::Acquire), 0);
+    assert!(!telemetry.session_trace_live_input.load(Ordering::Relaxed));
+    for _ in 0..257 {
+        input.write(StereoFrame {
+            left: 0.25,
+            right: -0.25,
+        });
+    }
+    renderer.process_interleaved(&mut output, 2);
+    assert!(
+        output.chunks_exact(2).any(|sample| sample[1] < -0.15),
+        "the monitor was audible"
+    );
+    assert_eq!(telemetry.session_trace_end.load(Ordering::Acquire), 515);
+    assert!(telemetry.session_trace_live_input.load(Ordering::Relaxed));
+    let mut events = Vec::new();
+    assert!(trace.drain(&mut events, 8));
+    assert_eq!(events[1].clip, Some(10));
+    assert!(
+        renderer.playing(),
+        "the capture is discarded without stopping playback"
+    );
+
+    // Stop input closes the monitor but its earlier signal may still have left
+    // effect history. An immediate new take still needs a clean graph.
+    control
+        .immediate(EngineCommand::BeginSessionTrace { ticket: 2 })
+        .unwrap();
+    renderer.process_interleaved(&mut output, 2);
+    assert_eq!(telemetry.session_trace_ticket.load(Ordering::Acquire), 2);
+    assert!(telemetry.session_trace_live_input.load(Ordering::Relaxed));
+    assert_eq!(
+        telemetry.session_trace_start.load(Ordering::Relaxed),
+        telemetry.session_trace_end.load(Ordering::Acquire)
+    );
+}

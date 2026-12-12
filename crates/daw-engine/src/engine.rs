@@ -359,6 +359,7 @@ pub struct EngineTelemetry {
     pub session_trace_ticket: AtomicU32,
     pub session_trace_graph_swaps: AtomicU64,
     pub session_trace_opening_rejected: std::sync::atomic::AtomicBool,
+    pub session_trace_live_input: std::sync::atomic::AtomicBool,
     pub session_trace_invalid: std::sync::atomic::AtomicBool,
     session_trace_stop_request: AtomicU32,
     pub session_trace_stop_ack: AtomicU32,
@@ -1664,8 +1665,10 @@ impl RenderEngine {
     fn begin_session_trace(&mut self, ticket: u32) {
         let start = self.project_frame.saturating_add(1);
         let invalid = !self.playing;
-        let opening_rejected = !invalid && !self.graph.session_trace_opening_supported();
-        if !opening_rejected && !invalid {
+        let live_input = !invalid && self.graph.has_live_monitor_history();
+        let opening_rejected =
+            !invalid && !live_input && !self.graph.session_trace_opening_supported();
+        if !opening_rejected && !live_input && !invalid {
             self.graph.set_session_trace(self.project_frame, true);
             for ramp in self
                 .gain_ramps
@@ -1685,10 +1688,13 @@ impl RenderEngine {
         }
         let telemetry = &self.telemetry;
         telemetry
+            .session_trace_live_input
+            .store(live_input, Ordering::Relaxed);
+        telemetry
             .session_trace_opening_rejected
             .store(opening_rejected, Ordering::Relaxed);
         telemetry.session_trace_end.store(
-            if invalid || opening_rejected {
+            if invalid || opening_rejected || live_input {
                 start
             } else {
                 0
@@ -1714,6 +1720,9 @@ impl RenderEngine {
         if self.telemetry.session_trace_start.load(Ordering::Acquire) != 0
             && self.telemetry.session_trace_end.load(Ordering::Relaxed) == 0
         {
+            self.telemetry
+                .session_trace_live_input
+                .store(self.graph.has_live_monitor_history(), Ordering::Relaxed);
             self.graph.set_session_trace(self.project_frame, false);
             self.telemetry
                 .session_trace_end
@@ -2460,6 +2469,12 @@ impl RenderEngine {
         self.telemetry
             .arrangement_seek_revision
             .store(self.arrangement_seek_revision, Ordering::Release);
+        if self.telemetry.session_trace_ticket.load(Ordering::Relaxed) != 0
+            && self.telemetry.session_trace_end.load(Ordering::Relaxed) == 0
+            && self.graph.has_live_monitor_history()
+        {
+            self.end_session_trace();
+        }
         // Release: a reader that sees this count also sees the frame
         // positions stored above for the same callback.
         self.telemetry.callbacks.fetch_add(1, Ordering::Release);

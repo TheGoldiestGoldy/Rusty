@@ -61,6 +61,9 @@ impl SessionPerformanceCapture {
         if bounds.is_some() {
             self.graph_swaps = self.telemetry.session_trace_graph_swaps.load(Ordering::Relaxed);
             self.awaiting_fresh_graph = false;
+            if self.telemetry.session_trace_live_input.load(Ordering::Acquire) {
+                return Err("arrangement recording interrupted by live audio or midi input. record the input into a session slot first, then stop and press Record in Session.");
+            }
             if self.telemetry.session_trace_opening_rejected.load(Ordering::Relaxed) {
                 return Err("this performance already has playing notes or effect tails. stop, then press Record in Session to start a new take.");
             }
@@ -498,18 +501,23 @@ mod session_performance_tests {
 
     #[test]
     fn arrangement_capture_started_mid_clip_reopens_and_exports_exact_samples() {
-        assert_opening_audio_replays(false);
+        assert_opening_audio_replays(false, false);
     }
 
     #[test]
     fn arrangement_capture_started_mid_crossfade_reopens_and_exports_both_voices() {
-        assert_opening_audio_replays(true);
+        assert_opening_audio_replays(true, false);
     }
 
-    fn assert_opening_audio_replays(crossfade: bool) {
+    #[test]
+    fn seeking_into_the_opening_crossfade_keeps_its_gain_across_a_short_loop_wrap() {
+        assert_opening_audio_replays(true, true);
+    }
+
+    fn assert_opening_audio_replays(crossfade: bool, short_loop: bool) {
         const RATE: u32 = 48_000;
         let temp = std::env::temp_dir().join(format!(
-            "rusty-opening-capture-{}-{crossfade}", std::process::id(),
+            "rusty-opening-capture-{}-{crossfade}-{short_loop}", std::process::id(),
         ));
         fs::create_dir(&temp).unwrap();
         let mut studio = Studio::with_sample_rate(RATE);
@@ -530,7 +538,8 @@ mod session_performance_tests {
             audio.fade_in_ms = 3;
             audio.fade_out_ms = 5;
             track.session_slots.insert(scene, Clip {
-                id: scene + 1, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+                id: scene + 1, start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(if scene == 2 && short_loop { 2 } else { PPQ }),
                 kind: ClipKind::Audio(audio), scale_override: None, groove: None, color: None,
                 envelopes: Vec::new(), session_capture: None, take_id: None,
             });
@@ -596,7 +605,7 @@ mod session_performance_tests {
         assert_recorded_samples(&playback);
 
         if crossfade {
-            let frame = start + 17;
+            let frame = start + if short_loop { 37 } else { 17 };
             let (mut control, mut renderer) = daw_engine::create_engine(
                 studio.compiled_graph_with_live(false).unwrap(),
             );
