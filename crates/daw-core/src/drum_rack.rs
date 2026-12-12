@@ -214,6 +214,14 @@ pub struct DrumPad {
     /// Plays only this span of `sample` (sliced loops). `None` plays it all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<PadRegion>,
+    /// Linear fades in milliseconds of the playable sample, in playback order.
+    #[serde(default, skip_serializing_if = "is_zero_ms")]
+    pub fade_in_ms: u32,
+    #[serde(default, skip_serializing_if = "is_zero_ms")]
+    pub fade_out_ms: u32,
+    /// Play the selected sample span backwards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reversed: bool,
     /// Linear gain, 0..=2.
     #[serde(default = "unity")]
     pub gain: f32,
@@ -244,7 +252,23 @@ pub struct DrumPad {
     pub swing_grid: GrooveGrid,
 }
 
+fn is_zero_ms(ms: &u32) -> bool {
+    *ms == 0
+}
+
 impl DrumPad {
+    pub fn has_sample_edits(&self) -> bool {
+        self.reversed || self.fade_in_ms != 0 || self.fade_out_ms != 0
+    }
+
+    pub fn fade_frames(&self, rate: u32, length: usize) -> [usize; 2] {
+        [self.fade_in_ms, self.fade_out_ms].map(|ms| {
+            ((u64::from(ms) * u64::from(rate))
+                .div_ceil(1000)
+                .min(length as u64)) as usize
+        })
+    }
+
     pub fn samples(&self) -> impl Iterator<Item = &SampleRef> {
         self.sample.iter().chain(
             self.layers
@@ -283,6 +307,9 @@ impl DrumPad {
             sample: None,
             layers: None,
             region: None,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            reversed: false,
             gain: 1.0,
             pan: 0.0,
             tune_st: 0.0,
@@ -398,6 +425,17 @@ impl DrumRackState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_sample_edits_are_omitted_at_defaults() {
+        let pad = DrumPad::empty(36);
+        let value = serde_json::to_value(&pad).unwrap();
+        for field in ["fade_in_ms", "fade_out_ms", "reversed"] {
+            assert!(value.get(field).is_none());
+        }
+        let reopened: DrumPad = serde_json::from_value(value).unwrap();
+        assert_eq!(reopened, pad);
+    }
 
     #[test]
     fn default_rack_is_sixteen_chromatic_pads_from_c1() {

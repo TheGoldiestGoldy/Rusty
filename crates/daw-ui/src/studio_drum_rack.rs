@@ -419,29 +419,40 @@ fn trim_pad_boundary(
     }
 }
 
-/// Edit the same rate-tagged region used by Slice to Drum Rack. Keep a drag
-/// preview in UI state and commit only when the pointer is released.
-fn draw_pad_trim(
+/// Keep temporary values in the editor and commit each completed gesture once.
+fn draw_pad_sample_editor(
     ui: &mut egui::Ui,
     identity: impl std::hash::Hash,
-    sample: &NativeSample,
+    sample: Option<&NativeSample>,
     rate: u32,
-    region: Option<daw_core::PadRegion>,
-) -> Option<Option<daw_core::PadRegion>> {
-    let len = sample.frames.len();
-    if len == 0 {
-        return None;
-    }
+    pad: &DrumPad,
+) -> Option<DrumPad> {
+    let region = pad.region;
+    let mut edited = pad.clone();
     let id = ui.make_persistent_id(identity);
-    let mut result = None;
+    let mut changed = false;
     ui.push_id(id, |ui| {
-        ui.collapsing("sample trim", |ui| {
+        ui.collapsing("sample editor", |ui| {
+            let [fade_in, fade_out] = ui.horizontal(|ui| {
+                changed |= ui.toggle_value(&mut edited.reversed, "reverse").changed();
+                [
+                    pad_fade_control(ui, id.with("fade in"), "fade in", EG_AMBER, &mut edited.fade_in_ms, &mut changed),
+                    pad_fade_control(ui, id.with("fade out"), "fade out", EG_COBALT, &mut edited.fade_out_ms, &mut changed),
+                ]
+            }).inner;
+            let Some(sample) = sample.filter(|sample| !sample.frames.is_empty()) else {
+                if pad.layers.is_some() {
+                    ui.label("fades and reverse apply to every layer");
+                }
+                return;
+            };
+            let len = sample.frames.len();
             let committed = region.map_or(0..len, |span| span.frame_range(rate, len));
             let original = if committed.is_empty() { 0..len } else { committed };
             let mut range = ui.data_mut(|data| data.get_temp::<std::ops::Range<usize>>(id))
                 .filter(|range| range.end <= len && range.start < range.end)
                 .unwrap_or_else(|| original.clone());
-            let (wave, _) = ui.allocate_exact_size(Vec2::new(318.0, 60.0), Sense::hover());
+            let (wave, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().clamp(64.0, 318.0), 64.0), Sense::hover());
             let x = |frame: usize| wave.left() + wave.width() * (frame as f32 / len as f32);
             let mut dragging = false;
             let mut released = false;
@@ -488,18 +499,48 @@ fn draw_pad_trim(
                     Stroke::new(3.0_f32, EG_BONE),
                 );
             }
+            let mut display = edited.clone();
+            display.fade_in_ms = fade_in;
+            display.fade_out_ms = fade_out;
+            let [fade_in, fade_out] = display.fade_frames(rate, range.len());
+            let (entry, exit, direction) = if edited.reversed {
+                (x(range.end), x(range.start), -1.0)
+            } else {
+                (x(range.start), x(range.end), 1.0)
+            };
+            if edited.reversed {
+                painter.arrow(Pos2::new(exit + 14.0, wave.center().y),
+                    Vec2::new(-12.0, 0.0), Stroke::new(1.0_f32, EG_BONE));
+            }
+            let fade_x = wave.width() / len as f32 * direction;
+            let floor = wave.bottom() - 3.0;
+            let ceiling = wave.top() + 3.0;
+            if fade_in != 0 {
+                painter.line_segment(
+                    [Pos2::new(entry, floor), Pos2::new(entry + fade_x * fade_in as f32, ceiling)],
+                    Stroke::new(1.0_f32, EG_AMBER),
+                );
+            }
+            if fade_out != 0 {
+                painter.line_segment(
+                    [Pos2::new(exit - fade_x * fade_out as f32, ceiling), Pos2::new(exit, floor)],
+                    Stroke::new(1.0_f32, EG_COBALT),
+                );
+            }
             if released && range != original {
-                result = Some((range != (0..len)).then_some(daw_core::PadRegion {
+                changed = true;
+                edited.region = (range != (0..len)).then_some(daw_core::PadRegion {
                     start_frame: range.start as u64,
                     end_frame: range.end as u64,
                     rate,
-                }));
+                });
             }
             if ui.add_enabled(region.is_some(), egui::Button::new("reset trim")).clicked() {
-                result = Some(None);
+                edited.region = None;
+                changed = true;
             }
             ui.data_mut(|data| {
-                if dragging && result.is_none() {
+                if dragging {
                     data.insert_temp(id, range);
                 } else {
                     data.remove::<std::ops::Range<usize>>(id);
@@ -507,7 +548,39 @@ fn draw_pad_trim(
             });
         });
     });
-    result
+    changed.then_some(edited)
+}
+
+/// Show the drag value while it moves. Do not rebuild the sample until release.
+fn pad_fade_control(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    name: &str,
+    color: Color32,
+    saved: &mut u32,
+    changed: &mut bool,
+) -> u32 {
+    let mut value = ui.data_mut(|data| data.get_temp::<u32>(id)).unwrap_or(*saved);
+    let response = ui.push_id(id, |ui| {
+        ui.visuals_mut().override_text_color = Some(color);
+        ui.add(egui::DragValue::new(&mut value)
+            .range(0..=u32::MAX)
+            .prefix(format!("{name} "))
+            .suffix(" ms")
+            .update_while_editing(false))
+    }).inner;
+    if response.dragged() {
+        ui.data_mut(|data| data.insert_temp(id, value));
+    } else {
+        ui.data_mut(|data| data.remove::<u32>(id));
+        if (response.changed() || response.drag_stopped() || response.lost_focus())
+            && value != *saved
+        {
+            *saved = value;
+            *changed = true;
+        }
+    }
+    value
 }
 
 enum PadOutputChoice {
@@ -853,16 +926,13 @@ impl Studio {
         }
     }
 
-    fn set_drum_pad_region(
-        &mut self,
-        track_id: u64,
-        bank: DrumBank,
-        slot: usize,
-        region: Option<daw_core::PadRegion>,
-    ) {
+    fn set_drum_pad_sample_edits(&mut self, track_id: u64, bank: DrumBank, slot: usize, edited: &DrumPad) {
         self.edit_drum_rack(track_id, true, |rack| {
             if let Some(pad) = rack.pad_mut(bank, slot) {
-                pad.region = region;
+                pad.region = edited.region;
+                pad.fade_in_ms = edited.fade_in_ms;
+                pad.fade_out_ms = edited.fade_out_ms;
+                pad.reversed = edited.reversed;
             }
         });
     }
@@ -1034,7 +1104,7 @@ impl Studio {
                             }
                         }
                         if ui.selectable_label(false, "empty")
-                            .on_hover_text("clear all 16 pads.")
+                            .on_hover_text(format!("clear the 16 pads in bank {bank:?}."))
                             .clicked()
                         {
                             kit_choice = Some(None);
@@ -1339,6 +1409,7 @@ impl Studio {
                 }
             });
         }
+        let selected_sample_replaced = new_sample.as_ref().is_some_and(|(slot, _)| *slot == selected);
         if let Some((pad, sample)) = new_sample {
             if let Some(sample) = &sample {
                 self.native_samples.retry_failed();
@@ -1349,20 +1420,23 @@ impl Studio {
                     slot.sample = sample;
                     slot.layers = None;
                     slot.region = None;
+                    slot.fade_in_ms = 0;
+                    slot.fade_out_ms = 0;
+                    slot.reversed = false;
                 }
                 if bank == DrumBank::A { rack.kit = None; }
             });
         }
         let pad = &pads[selected];
-        if pad.layers.is_none()
-            && let Some(reference) = &pad.sample
-            && let Some(sample) = self.native_samples.ready(reference)
-            && let Some(region) = draw_pad_trim(
-                ui, ("pad-trim", track_id, bank as usize, selected, reference),
-                sample, self.sample_rate, pad.region,
-            )
-        {
-            self.set_drum_pad_region(track_id, bank, selected, region);
+        if !selected_sample_replaced && pad.audible_sample().is_some() {
+            let sample = pad.sample.as_ref().filter(|_| pad.layers.is_none())
+                .and_then(|reference| self.native_samples.ready(reference));
+            if let Some(edited) = draw_pad_sample_editor(
+                ui, ("pad-sample", track_id, bank as usize, selected, &pad.sample),
+                sample, self.sample_rate, pad,
+            ) {
+                self.set_drum_pad_sample_edits(track_id, bank, selected, &edited);
+            }
         }
         let current = rack.output_track(bank, selected);
         let mut output = None;
@@ -1515,15 +1589,31 @@ mod drum_rack_ui_tests {
     }
 
     #[test]
-    fn pad_trim_round_trips_and_undo_leaves_other_banks_intact() {
+    fn pad_sample_edits_round_trip_and_undo_leaves_other_banks_intact() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.load_native_device(None, DRUM_RACK_BANK);
         let id = studio.selected_track.unwrap();
         studio.edit_drum_rack(id, true, |rack| {
-            rack.pad_mut(DrumBank::D, 0).unwrap().sample = Some(SampleRef::Factory {
-                kit: "Boom Kit".into(), voice: "Kick".into(),
-            });
+            rack.pad_mut(DrumBank::D, 0).unwrap().sample = rack.pads[0].sample.clone();
         });
+        let clip = &mut studio.project.track_mut(id).unwrap().clips[0];
+        let ClipKind::Midi(midi) = &mut clip.kind else { panic!("MIDI clip") };
+        midi.notes = vec![MidiNote {
+            pitch: DrumBank::D.note(0).unwrap(), velocity: 127, muted: false,
+            start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ / 4),
+        }];
+        let render = |studio: &mut Studio| {
+            let schedule = studio.compiled_arrangement_schedule();
+            let graph = studio.compiled_plugin_export_graph().unwrap();
+            let mut pcm = Vec::new();
+            stream_export(graph, &schedule, 0, 4_800, false, |block| {
+                pcm.extend(block.iter().map(|sample| sample.to_bits()));
+                Ok(())
+            }).unwrap();
+            pcm
+        };
+        let plain = render(&mut studio);
+        assert!(plain.iter().any(|&bits| f32::from_bits(bits).abs() > 0.05));
         let saved_rack = |studio: &Studio| studio.project.tracks.iter().find(|t| t.id == id)
             .unwrap().instrument.as_ref().unwrap().drum_rack.clone().unwrap();
         let before = saved_rack(&studio);
@@ -1531,16 +1621,26 @@ mod drum_rack_ui_tests {
         studio.history.observe(&mut studio.project, selection.clone(), false);
         let start = studio.history.undo_len();
         let region = daw_core::PadRegion { start_frame: 120, end_frame: 1_200, rate: 48_000 };
-        studio.set_drum_pad_region(id, DrumBank::D, 0, Some(region));
+        let mut edited = before.pad(DrumBank::D, 0).unwrap().clone();
+        edited.region = Some(region);
+        edited.fade_in_ms = 4;
+        edited.fade_out_ms = 8;
+        edited.reversed = true;
+        studio.set_drum_pad_sample_edits(id, DrumBank::D, 0, &edited);
         studio.history.observe(&mut studio.project, selection, false);
         assert_eq!(studio.history.undo_len(), start + 1);
+        let edited_render = render(&mut studio);
+        assert_ne!(edited_render, plain);
+        assert!(edited_render.iter().any(|&bits| f32::from_bits(bits).abs() > 0.05));
         let saved = daw_core::migrate::project_to_json(&studio.project, false).unwrap();
         studio.project = daw_core::migrate::load_project_bytes(&saved).unwrap().project;
         let reopened = saved_rack(&studio);
-        assert_eq!(reopened.pad(DrumBank::D, 0).unwrap().region, Some(region));
+        assert_eq!(reopened.pad(DrumBank::D, 0), Some(&edited));
         assert_eq!(reopened.pads, before.pads);
+        assert_eq!(render(&mut studio), edited_render);
         studio.history_step(false);
         assert_eq!(saved_rack(&studio), before);
+        assert_eq!(render(&mut studio), plain);
     }
 
     #[test]

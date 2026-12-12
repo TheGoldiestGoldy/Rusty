@@ -424,6 +424,8 @@
             [
               {
                 "decay_s": 0.0,
+                "fade_in_ms": 5,
+                "fade_out_ms": 12,
                 "gain": 1.0,
                 "layers": {
                   "mode": "velocity_split",
@@ -447,6 +449,7 @@
                 "muted": false,
                 "note": 84,
                 "pan": 0.0,
+                "reversed": true,
                 "tune_st": 0.0
               },
               {

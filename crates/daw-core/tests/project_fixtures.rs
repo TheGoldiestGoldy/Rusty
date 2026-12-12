@@ -94,6 +94,9 @@ fn full_project() -> Project {
     });
     let bank = daw_core::drum_rack::DrumBank::D;
     let layer = rack.pad_mut(bank, 0).unwrap();
+    layer.fade_in_ms = 5;
+    layer.fade_out_ms = 12;
+    layer.reversed = true;
     layer.layers = Some(Box::new(daw_core::drum_rack::DrumLayers {
         mode: daw_core::drum_rack::DrumLayerMode::VelocitySplit,
         slots: [
@@ -1181,10 +1184,6 @@ fn utility_and_track_colour_are_additive_and_round_trip() {
 /// not writes none of the new keys (so existing fixtures stay byte-stable).
 #[test]
 fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
-    let plain = String::from_utf8(project_to_json(&full_project(), false).unwrap()).unwrap();
-    for key in ["reversed", "pitch_semitones", "fine_cents", "\"region\""] {
-        assert!(!plain.contains(key), "{key} must be omitted at its default");
-    }
     let mut project = full_project();
     let audio = project
         .tracks
@@ -1195,6 +1194,13 @@ fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
             ClipKind::Midi(_) => None,
         })
         .expect("the fixture has an audio clip");
+    let plain = serde_json::to_value(&*audio).unwrap();
+    for key in ["reversed", "pitch_semitones", "fine_cents"] {
+        assert!(
+            plain.get(key).is_none(),
+            "{key} must be omitted at its default"
+        );
+    }
     audio.reversed = true;
     audio.pitch_semitones = -5.0;
     audio.fine_cents = 20.0;
@@ -1204,6 +1210,7 @@ fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
         .find_map(|track| track.instrument.as_mut()?.drum_rack.as_mut())
         .expect("the fixture has a drum rack")
         .pads[3];
+    assert!(serde_json::to_value(&*pad).unwrap().get("region").is_none());
     pad.region = Some(daw_core::PadRegion {
         start_frame: 4800,
         end_frame: 9600,

@@ -110,6 +110,9 @@ fn hash_native_source(
             for slot in 0..DRUM_PADS {
                 let Some(pad) = rack.pad(bank, slot) else { continue };
                 bank.note(slot).hash(hasher);
+                pad.fade_in_ms.hash(hasher);
+                pad.fade_out_ms.hash(hasher);
+                pad.reversed.hash(hasher);
                 if let Some(layers) = &pad.layers {
                     (layers.mode as u8).hash(hasher);
                     for (index, layer) in layers.slots.iter().enumerate() {

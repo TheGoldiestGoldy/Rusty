@@ -276,6 +276,58 @@ pub(crate) fn pan_gains(pan: f32) -> (f32, f32) {
     ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0))
 }
 
+/// Prepare the playable span on the control thread. Fades follow playback
+/// direction and overlap multiplicatively when the span is shorter than both.
+pub fn prepare_drum_sample(
+    frames: Arc<[StereoFrame]>,
+    pad: &daw_core::DrumPad,
+    start: u64,
+    rate: u32,
+) -> Arc<[StereoFrame]> {
+    if !pad.has_sample_edits() {
+        return frames;
+    }
+    let frames = &frames[start.min(frames.len() as u64) as usize..];
+    let len = frames.len();
+    let [fade_in, fade_out] = pad.fade_frames(rate, len);
+    let curve = daw_core::CrossfadeCurve::Linear;
+    (0..len)
+        .map(|index| {
+            let from_end = len - 1 - index;
+            let source = if pad.reversed { from_end } else { index };
+            let gain_in = crate::graph::fade_shape(index as u64, 0, fade_in as u64, curve, false);
+            let gain_out =
+                crate::graph::fade_shape(from_end as u64, 0, fade_out as u64, curve, false);
+            frames[source].scaled(gain_in * gain_out)
+        })
+        .collect()
+}
+
+#[test]
+fn pad_sample_edits_reverse_the_playable_span_before_applying_fades() {
+    let source: Arc<[StereoFrame]> = (1..=7)
+        .map(|value| StereoFrame {
+            left: value as f32,
+            right: -value as f32,
+        })
+        .collect();
+    let mut pad = daw_core::DrumPad::empty(36);
+    assert!(Arc::ptr_eq(
+        &source,
+        &prepare_drum_sample(Arc::clone(&source), &pad, 0, 1000)
+    ));
+    pad.reversed = true;
+    pad.fade_in_ms = 2;
+    pad.fade_out_ms = 2;
+    let edited = prepare_drum_sample(Arc::clone(&source), &pad, 2, 1000);
+    assert_eq!(
+        edited.iter().map(|frame| frame.left).collect::<Vec<_>>(),
+        [0.0, 3.0, 5.0, 2.0, 0.0]
+    );
+    assert!(edited.iter().all(|frame| frame.left == -frame.right));
+    assert!(prepare_drum_sample(source, &pad, u64::MAX, 1000).is_empty());
+}
+
 /// A prepared layer. Audio may be absent while the control thread loads it.
 pub struct DrumLayerAudio {
     frames: Option<Arc<[StereoFrame]>>,

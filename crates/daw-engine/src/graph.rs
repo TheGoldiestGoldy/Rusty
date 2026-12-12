@@ -337,7 +337,7 @@ impl CrossfadeGain {
 /// One side of a crossfade. `remaining` selects the outgoing (1 -> 0) shape;
 /// otherwise the incoming clip rises from 0 to 1. An empty window is unity.
 #[inline]
-fn fade_shape(
+pub(crate) fn fade_shape(
     position: u64,
     start: u64,
     len: u64,

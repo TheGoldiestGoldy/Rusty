@@ -194,7 +194,7 @@ impl InstrumentSources<'_> {
                     // triggers a rebuild. Offline renders wait for every pad.
                     self.native_samples.set_rate(self.sample_rate);
                     use daw_core::drum_rack::{DRUM_LAYER_OFFSET_RATE, DrumBank};
-                    use daw_engine::drum_rack::{DrumLayerAudio, DrumPadAudio};
+                    use daw_engine::drum_rack::{DrumLayerAudio, DrumPadAudio, prepare_drum_sample};
                     let samples = std::array::from_fn(|index| {
                         let bank = DrumBank::ALL[index / daw_core::DRUM_PADS];
                         let Some(pad) = state.pad(bank, index % daw_core::DRUM_PADS) else {
@@ -210,6 +210,10 @@ impl InstrumentSources<'_> {
                                         * u128::from(self.sample_rate)
                                         / u128::from(DRUM_LAYER_OFFSET_RATE))
                                         .min(u128::from(u64::MAX)) as u64;
+                                    let frames = frames.map(|frames| {
+                                        prepare_drum_sample(frames, pad, start, self.sample_rate)
+                                    });
+                                    let start = if pad.has_sample_edits() { 0 } else { start };
                                     Some(DrumLayerAudio::new(
                                         frames, layer.gain, layer.tune_st, start,
                                         layer.min_velocity..=layer.max_velocity,
@@ -219,7 +223,8 @@ impl InstrumentSources<'_> {
                         }
                         DrumPadAudio::single(pad.sample.as_ref().and_then(|sample| {
                             let frames = self.native_samples.frames(sample, !enable_live)?;
-                            Some(pad_region_frames(frames, pad.region, self.sample_rate))
+                            let frames = pad_region_frames(frames, pad.region, self.sample_rate);
+                            Some(prepare_drum_sample(frames, pad, 0, self.sample_rate))
                         }))
                     });
                     Some(Source::SoundFont {

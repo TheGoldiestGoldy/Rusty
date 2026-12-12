@@ -219,6 +219,8 @@
 .tracks[].instrument.drum_rack
 .tracks[].instrument.drum_rack.extra_banks
 .tracks[].instrument.drum_rack.extra_banks[][].decay_s
+.tracks[].instrument.drum_rack.extra_banks[][].fade_in_ms
+.tracks[].instrument.drum_rack.extra_banks[][].fade_out_ms
 .tracks[].instrument.drum_rack.extra_banks[][].gain
 .tracks[].instrument.drum_rack.extra_banks[][].layers
 .tracks[].instrument.drum_rack.extra_banks[][].layers.mode
@@ -234,6 +236,7 @@
 .tracks[].instrument.drum_rack.extra_banks[][].muted
 .tracks[].instrument.drum_rack.extra_banks[][].note
 .tracks[].instrument.drum_rack.extra_banks[][].pan
+.tracks[].instrument.drum_rack.extra_banks[][].reversed
 .tracks[].instrument.drum_rack.extra_banks[][].tune_st
 .tracks[].instrument.drum_rack.kit
 .tracks[].instrument.drum_rack.pad_outputs
