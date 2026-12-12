@@ -1,6 +1,6 @@
 {
  "catalogue_sha256": "9dd9fbaf971dced69209cfd409476dc2f2d15cdf1a9e7953253f8862c6df9d61",
- "evidence_sha256": "9034b5da077575d20f45ea34a165ebc1bbaa81213c9e6fdc8eae5c7c75a8ba3c",
+ "evidence_sha256": "3a59a9df126bd4d29f477e649468c0ac9abf13d9c5d3f472bcaca245bd0bcbdc",
  "patches": [
   {
    "family": "guitars",

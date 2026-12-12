@@ -30,15 +30,18 @@ def mem_available_mb() -> int:
     return 0
 
 
-def run_one(binary: Path, sfz: Path, timeout: int) -> dict:
+def run_one(binary: Path, sfz: Path, timeout: int, content: Path) -> dict:
     command = [str(binary), str(sfz), "--json"]
     try:
         proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "exit_code": None, "stdout": "", "stderr": f"timeout after {timeout}s"}
-    result = {"exit_code": proc.returncode, "stdout": proc.stdout.strip(), "stderr": proc.stderr.strip()[:400]}
+    # Keep host paths (and the user name in them) out of committed evidence.
+    scrub = lambda text: text.replace(str(content), "<content>")  # noqa: E731
+    result = {"exit_code": proc.returncode, "stdout": scrub(proc.stdout.strip()),
+              "stderr": scrub(proc.stderr.strip())[:400]}
     try:
-        result["check"] = json.loads(proc.stdout) if proc.stdout.strip() else None
+        result["check"] = json.loads(result["stdout"]) if result["stdout"] else None
     except json.JSONDecodeError:
         result["check"] = None
     result["status"] = "ok" if proc.returncode == 0 and result["check"] else "failed"
@@ -58,6 +61,7 @@ def main(argv=None) -> int:
     ap.add_argument("--min-free-mb", type=int, default=2048)
     ap.add_argument("--tool-revision", default="", help="git SHA the binary was built from")
     args = ap.parse_args(argv)
+    args.content_dir = args.content_dir.resolve()
     cat = json.loads(args.catalogue.read_text(encoding="utf-8"))
     rows = [p for p in cat["patches"] if not args.pack or p["pack_id"] in args.pack]
     results = []
@@ -71,7 +75,7 @@ def main(argv=None) -> int:
                             "stderr": f"needs ~{need_mb} MB decoded; MemAvailable {mem_available_mb()} MB"})
             print(f"[{i}/{len(rows)}] skipped (memory) {p['sfz_path']}", flush=True)
             continue
-        r = run_one(args.bin, sfz, args.timeout)
+        r = run_one(args.bin, sfz, args.timeout, args.content_dir)
         results.append({**base, **r})
         print(f"[{i}/{len(rows)}] {r['status']:8} {p['pack_id']}/{p['sfz_path']}", flush=True)
     args.out.write_text(json.dumps({

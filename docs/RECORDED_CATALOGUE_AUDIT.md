@@ -76,3 +76,32 @@ Licence checks performed on this host (read-only): every pack's SPDX id matches 
 - **Result:** 284 of 284 patches: exit 0, JSON parsed, `missing` 0, `unsupported` empty, test phrase not silent (the tool exits 1 on silence; lowest reported peak 0.082). Largest decoded set 1307.3 MB. Full per-patch stdout, exit code and stderr are in `docs/catalogue/sfz-check-evidence.json`; its load and render timings are host-specific and are not used by the contract.
 - **What this is not:** the checker's phrase is a velocity sweep, a chord with pedal, repeated notes and at most 48 mapped keys. It is not the D-RI6 qualification (all mapped keys and velocity boundaries, 44.1/48/96 kHz, block sizes, offline vs live, RT allocation). No listening was done; no patch is marked qualified.
 - **Cross-check:** static catalogue values equal the checker's `regions`, `samples` and `missing` for all 284 patches (tests `RustParity` pin the two parser behaviours that made them differ at first: per-region `default_path`, and regions for MIDI channels 2 to 16 that the multisampler does not load).
+
+## Slice 5 — the contract 400-B consumes
+
+All three files are committed under `docs/catalogue/`, contain no host paths and no clock values, and are bound by SHA-256.
+
+| file | made by | role |
+| --- | --- | --- |
+| `recorded-catalogue-v1.json` | `rusty_catalogue.py --lock <sources.lock.json> --out ...` (needs the installed content) | D-RI2 sidecar catalogue, `schema_version` 1: packs (licence, revision, `pack.json`/`index.json` hashes), one row per SFZ patch sorted by `pack_id`, `sfz_path`, `skipped_instruments`, `packs_without_instruments`, summary |
+| `sfz-check-evidence.json` | `run_sfz_checks.py` | exact command, exit code, stdout JSON and stderr of `rusty-sfz-check` for every patch; host timings (not used by the contract) |
+| `recorded-acceptance-v1.json` | `rusty_acceptance.py` (pure function of the two files above) | per-patch `status`, `reasons`, `warnings`, `missing_sources`, `measured` |
+
+**Status words.** `candidate` means recorded kind, classified, no missing or generator samples, checker loaded it and rendered a non-silent phrase, no unsupported opcodes. It is **not** acceptance: 400-B must still run the D-RI6 sweeps (all mapped keys, velocity boundaries, rates, block sizes, offline vs live, RT allocation). `needs_review`, `rejected` and `unverified` are defined in the tool's docstring.
+
+**Evidence for 400-B (all from this session's host, 12 Dec 2026):**
+
+- 284 patches in 15 installed packs; **279 `candidate`, 5 `rejected`** (4 `TX81Z` synthetic, 1 `Siren` unknown source), 0 `needs_review`, 0 `unverified`, 0 missing sample sources, 0 unsupported opcodes.
+- 132 distinct source instruments among the candidates (naming heuristic, see slice 3). Candidate patches by family: basses 16, brass 14, guitars 3, mallets_bells 32, organs_accordions 28, percussion 71, piano_keys 20, strings 34, woodwinds 45, world 16. **The family vocabulary's gaps:** none empty, but guitars is 3 patches from 3 packs (ganjo, Meta nylon, Meta steel).
+- Distance from the 400 to 500 patch target (D-RI6): 279 candidate patches today, but many are articulation variants of one instrument; the target is not met by distinct instruments (132) and is not a licence waiver.
+- 4 VCSL psaltery SFZ files were skipped by the pack tool at build time (no upstream samples) and are listed under `skipped_instruments`, not as patches.
+- `qualification_status` is `unqualified` for every patch; `evidence_path` is empty until 400-B records its sweeps.
+
+**Repeatability, run on this host:** `rusty_catalogue.py --check docs/catalogue/recorded-catalogue-v1.json` reports a match against the installed content; two consecutive generations were `cmp`-identical; `python3 -I -m unittest discover -s tools/content -p 'test_*.py'` ran 30 tests, all passing, including `test_committed_contract.py`, which re-derives the acceptance file from the other two with no installed content.
+
+**Limits to carry forward:**
+1. Upstream per-file licence exceptions and provenance beyond pinned commits or archive checksums were not audited; the family and `recording_kind` assignments are the auditor's judgement from the evidence strings in `tools/content/catalogue_rules.json`, to be confirmed by the independent review.
+2. `distinct_source_instruments` is derived from file naming. A "Legacy" or "Keyswitch" variant shares its instrument's id.
+3. Decoded bytes are an estimate (header duration x channels x 2 bytes); the checker's measured `memory_mb` is in the acceptance file's `measured` block for comparison. The Rust loader may resample.
+4. The 3-patch guitars family and the absence of strings or winds beyond VSCO and VCSL are content gaps to report, not to hide.
+5. No independent review has been run yet; no merge or install has happened; no one has listened to any patch.
