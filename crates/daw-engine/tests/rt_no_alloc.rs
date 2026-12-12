@@ -1841,6 +1841,7 @@ fn saturated_live_plugin_midi_bridge_is_allocation_free() {
     let (mut bridge, _worker) = live_plugin_pair();
     assert_no_alloc(|| {
         for _ in 0..128 {
+            bridge.midi(7, LiveMidiMessage::PolyPressure(60, 93));
             for note in 0..80 {
                 bridge.midi(7, LiveMidiMessage::NoteOn(note, 100));
             }
@@ -4699,4 +4700,125 @@ fn texture_voice_wraps_a_loop_without_allocating_in_the_callback() {
         .loop_wraps
         .load(std::sync::atomic::Ordering::Relaxed);
     assert!(wraps >= 3, "expected several wraps, saw {wraps}");
+}
+
+#[test]
+fn external_clock_changes_arrangement_and_session_without_interrupting_a_take() {
+    use daw_core::{
+        Clip, ClipKind, MidiClip, MidiNote, MusicalTime, PPQ, Tempo, TempoMap, TimeSignature,
+    };
+    use daw_engine::session::{
+        SessionClock, SessionLane, SessionLaunch, SessionSceneClockUpdate, SessionVoice,
+    };
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer};
+    use std::sync::{Arc, atomic::Ordering};
+    let rate = 48000;
+    let opening = TempoMap::default();
+    let anchor = MusicalTime::from_ticks(PPQ / 4);
+    let at = opening.sample_frame_at(anchor, rate).unwrap();
+    let map = daw_engine::midi_clock::followed_map(&opening, anchor, Tempo::from_bpm(90.).unwrap())
+        .unwrap();
+    assert_eq!(map.sample_frame_at(anchor, rate).unwrap(), at);
+    let note_tick = MusicalTime::from_ticks(PPQ);
+    let new_on = map.sample_frame_at(note_tick, rate).unwrap();
+    let old_on = opening.sample_frame_at(note_tick, rate).unwrap();
+    for session in [false, true] {
+        let clip = Clip {
+            id: 5,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ * 2),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 60,
+                velocity: 100,
+                muted: false,
+                start: note_tick,
+                duration: MusicalTime::from_ticks(PPQ / 2),
+            }])),
+            scale_override: None,
+            envelopes: vec![],
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let mut node = NodeSpec::midi(5);
+        if session {
+            node.session = Some(SessionLane::new(
+                Arc::new(SessionClock::new(&opening, rate).unwrap()),
+                0,
+                vec![SessionVoice::new(&clip)],
+                Some((5, 0)),
+            ));
+        }
+        let mut builder = GraphBuilder::new(rate);
+        builder
+            .add_node(node)
+            .add_node(NodeSpec::master(99))
+            .route(5, 99, 1.);
+        let mut graph = builder.build().unwrap();
+        let schedule = |on, revision| {
+            ArrangementSequencer::new(&ArrangementSchedule::new(
+                vec![(
+                    on,
+                    EngineCommand::NoteOn {
+                        node: 5,
+                        note: 60,
+                        velocity: 100,
+                    },
+                )],
+                vec![],
+            ))
+            .with_revision(revision)
+        };
+        if !session {
+            graph.set_sequencer(schedule(old_on, 1));
+        }
+        let (mut ui, mut engine) = create_engine(graph);
+        let (take, captured, status) =
+            daw_engine::track_capture::TrackCapture::new(99, true, (new_on + 1000) as usize);
+        ui.start_track_capture(take).unwrap();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let update = SessionSceneClockUpdate::new(
+            9,
+            at,
+            anchor.ticks(),
+            SessionLaunch::new(0),
+            &map,
+            rate,
+            TimeSignature::default(),
+            &[],
+        )
+        .unwrap()
+        .external((!session).then(|| schedule(new_on, 2)));
+        let mut pre = [0.; 128];
+        engine.process_interleaved(&mut pre, 2);
+        ui.schedule_session_scene(update).unwrap();
+        let mut pcm = vec![0.; (new_on as usize + 500 - 64) * 2];
+        for block in pcm.chunks_mut(2 * 257) {
+            assert_no_alloc(|| engine.process_interleaved(block, 2));
+        }
+        assert!(
+            pcm[..(new_on as usize - 64) * 2]
+                .iter()
+                .all(|x| x.abs() < 1e-6),
+            "early note, session={session}"
+        );
+        assert!(
+            pcm[(new_on as usize - 64) * 2..]
+                .iter()
+                .any(|x| x.abs() > 1e-4),
+            "missing note, session={session}"
+        );
+        assert_eq!(
+            ui.telemetry()
+                .external_clock_applied
+                .load(Ordering::Acquire),
+            9
+        );
+        assert_eq!(status.first_frame(), Some(0));
+        assert_eq!(status.frames(), new_on + 500);
+        assert_eq!(captured.slots() as u64, new_on + 500);
+        assert!(!status.interrupted());
+        assert_eq!(engine.project_frame(), new_on + 500);
+    }
 }

@@ -371,6 +371,9 @@ pub struct EngineTelemetry {
     pub session_trace_stop_ack: AtomicU32,
     pub session_scene_applied: AtomicU32,
     pub session_scene_rejected: AtomicU32,
+    external_clock_generation: AtomicU64,
+    pub external_clock_applied: AtomicU32,
+    pub external_clock_rejected: AtomicU32,
     /// Replacement graphs adopted by the callback since the stream opened.
     pub graph_swaps: AtomicU64,
     /// Unwrapped arrangement clock: like `project_frame`, but keeps counting
@@ -534,6 +537,8 @@ struct PendingTrackCapture {
 }
 
 struct QueuedSceneClock {
+    generation: u64,
+    seek_revision: u64,
     update: Box<crate::session::SessionSceneClockUpdate>,
     graph_swaps: u64,
 }
@@ -563,6 +568,13 @@ impl Controller {
             .store(ticket, Ordering::Release);
     }
 
+    /// Invalidate a pending external update on source change or driver retirement.
+    pub fn cancel_external_clock(&self) {
+        self.telemetry
+            .external_clock_generation
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Queue the exact scene sample and the clock for that scene.
     pub fn schedule_session_scene(
         &mut self,
@@ -571,6 +583,14 @@ impl Controller {
         while self.retired_scene_clocks.pop().is_ok() {}
         self.scene_clocks
             .push(QueuedSceneClock {
+                generation: self
+                    .telemetry
+                    .external_clock_generation
+                    .load(Ordering::Acquire),
+                seek_revision: self
+                    .telemetry
+                    .arrangement_seek_revision
+                    .load(Ordering::Acquire),
                 update: Box::new(update),
                 graph_swaps: self.telemetry.graph_swaps.load(Ordering::Acquire),
             })
@@ -1120,27 +1140,7 @@ impl RenderEngine {
                 .sequencer_revision()
                 .is_some_and(|current| incoming.revision() > current);
             let retire = if newer {
-                let mut incoming = incoming;
-                let mut old = self.graph.take_sequencer();
-                self.graph.clear_native_effect_automation();
-                self.graph.retain_plugin_automation(Some(&incoming));
-                if self.playing {
-                    match old.as_mut() {
-                        // Same voices still playing: hand over note by note.
-                        Some(old) if !self.chase_pending && !self.wrap_pending => {
-                            incoming.take_over(self.project_frame, old, |action| {
-                                self.apply_arrangement_action(action)
-                            });
-                        }
-                        Some(old) => {
-                            old.release_all(|command| self.apply_command(command));
-                            self.chase_pending = true;
-                        }
-                        None => self.chase_pending = true,
-                    }
-                }
-                self.graph.put_sequencer(incoming);
-                old
+                self.swap_sequencer(incoming)
             } else {
                 Some(incoming)
             };
@@ -1151,6 +1151,32 @@ impl RenderEngine {
                 std::mem::forget(old);
             }
         }
+    }
+
+    fn swap_sequencer(
+        &mut self,
+        mut incoming: Box<ArrangementSequencer>,
+    ) -> Option<Box<ArrangementSequencer>> {
+        let mut old = self.graph.take_sequencer();
+        self.graph.clear_native_effect_automation();
+        self.graph.retain_plugin_automation(Some(&incoming));
+        if self.playing {
+            match old.as_mut() {
+                // Same voices still playing: hand over note by note.
+                Some(old) if !self.chase_pending && !self.wrap_pending => {
+                    incoming.take_over(self.project_frame, old, |action| {
+                        self.apply_arrangement_action(action)
+                    });
+                }
+                Some(old) => {
+                    old.release_all(|command| self.apply_command(command));
+                    self.chase_pending = true;
+                }
+                None => self.chase_pending = true,
+            }
+        }
+        self.graph.put_sequencer(incoming);
+        old
     }
 
     /// Remove queued arrangement events in place (no allocation).
@@ -1274,7 +1300,19 @@ impl RenderEngine {
         };
         let valid = self.playing
             && self.fading.is_none()
-            && pending.graph_swaps == self.telemetry.graph_swaps.load(Ordering::Relaxed);
+            && pending.graph_swaps == self.telemetry.graph_swaps.load(Ordering::Relaxed)
+            && (!pending.update.external
+                || (pending.generation
+                    == self
+                        .telemetry
+                        .external_clock_generation
+                        .load(Ordering::Acquire)
+                    && pending.seek_revision == self.arrangement_seek_revision))
+            && pending.update.sequencer.as_ref().is_none_or(|incoming| {
+                self.graph
+                    .sequencer_revision()
+                    .is_none_or(|rev| incoming.revision() > rev)
+            });
         if self.retired_scene_clocks.is_full()
             || (valid && self.project_frame < pending.update.frame)
         {
@@ -1283,7 +1321,16 @@ impl RenderEngine {
         let mut pending = self.pending_scene_clock.take().unwrap();
         let stamp = if valid && self.project_frame == pending.update.frame {
             self.graph.apply_session_scene_clock(&mut pending.update);
-            &self.telemetry.session_scene_applied
+            if let Some(incoming) = pending.update.sequencer.take() {
+                pending.update.sequencer = self.swap_sequencer(incoming);
+            }
+            if pending.update.external {
+                &self.telemetry.external_clock_applied
+            } else {
+                &self.telemetry.session_scene_applied
+            }
+        } else if pending.update.external {
+            &self.telemetry.external_clock_rejected
         } else {
             &self.telemetry.session_scene_rejected
         };

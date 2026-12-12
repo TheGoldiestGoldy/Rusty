@@ -982,6 +982,9 @@ pub(crate) fn deliver_live_midi(
         LiveMidiMessage::ControlChange(controller, value) => {
             source.midi_message(channel, 0xB0, controller & 0x7F, value & 0x7F, sample_rate)
         }
+        LiveMidiMessage::PolyPressure(key, value) => {
+            source.midi_message(channel, 0xA0, key, value, sample_rate)
+        }
         LiveMidiMessage::ChannelPressure(value) => {
             source.midi_message(channel, 0xD0, value & 0x7F, 0, sample_rate)
         }
@@ -1953,7 +1956,9 @@ impl AudioGraph {
                 update
                     .old_clocks
                     .push(lane.replace_scene_clock(std::sync::Arc::clone(&update.clock)));
-                lane.queue_at(&update.launch, update.frame, Some(update.tick));
+                if !update.external {
+                    lane.queue_at(&update.launch, update.frame, Some(update.tick));
+                }
             }
         }
     }

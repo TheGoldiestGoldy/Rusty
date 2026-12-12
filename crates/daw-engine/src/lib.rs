@@ -23,6 +23,7 @@ pub mod lnf1;
 pub mod loudness;
 pub mod media;
 pub mod midi_capture;
+pub mod midi_clock;
 pub mod midi_fx;
 pub mod monitor;
 pub mod multisample;
