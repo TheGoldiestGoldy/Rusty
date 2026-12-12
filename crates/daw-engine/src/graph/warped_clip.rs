@@ -61,6 +61,9 @@ const CHUNK: usize = 256;
 const MARGIN: u64 = 1024;
 /// The callback republishes its position at least this often (and per block).
 const PUBLISH_EVERY: u64 = 64;
+/// Output frames a seam buffer holds: the window a jump to a prepared target
+/// can play from while the main ring restarts behind it.
+const SEAM_FRAMES: usize = LEAD_FRAMES as usize;
 /// Most warped voices alive at once; construction fails beyond this.
 pub const MAX_WARPED_VOICES: usize = 16;
 /// Worker threads shared by all warped voices.
@@ -124,6 +127,14 @@ struct Shared {
     /// silence instead of waiting forever.
     failed: AtomicBool,
     underruns: AtomicU32,
+    /// Seam buffer: output of a standby algorithm started at a prepared jump
+    /// target, slot `i` holding clip-relative frame `target + i`.
+    seam_ring: Box<[AtomicU64]>,
+    /// `generation << 48 | target`, written by the control thread.
+    seam_request: AtomicU64,
+    /// `generation << 48 | frames ready`, written by the worker. Zero frames
+    /// means not ready.
+    seam_ready: AtomicU64,
 }
 
 struct Geometry {
@@ -143,6 +154,10 @@ struct Work {
     resets: u32,
     /// Resets since the last chunk was published.
     reset_streak: u32,
+    /// Standby algorithm for the seam buffer (own state, same seed).
+    seam_adapter: GridStretcher,
+    /// Seam request generation already handled.
+    seam_generation: u64,
     /// Last request handled.
     current: u64,
     generation: u64,
@@ -173,6 +188,10 @@ pub struct WarpedLaneClip {
     expected_position: u64,
     published: u64,
     last_block: Option<u64>,
+    /// Control-thread generation counter for seam requests.
+    seam_generation: u64,
+    /// `(generation, target)` while a jump plays from the seam buffer.
+    seam_window: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for WarpedLaneClip {
@@ -223,6 +242,8 @@ impl WarpedLaneClip {
         let length = placement.end_frame.saturating_sub(placement.start_frame);
         let adapter = GridStretcher::new(2, sample_rate, params.seed)
             .map_err(|error| io::Error::other(error.to_string()))?;
+        let seam_adapter = GridStretcher::new(2, sample_rate, params.seed)
+            .map_err(|error| io::Error::other(error.to_string()))?;
         let skip = compensation_frames(&adapter, params.speed);
         let (expected_position, first) = match playhead.checked_sub(placement.start_frame) {
             Some(relative) if relative < length => (playhead, relative),
@@ -236,6 +257,9 @@ impl WarpedLaneClip {
             stop: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             underruns: AtomicU32::new(0),
+            seam_ring: (0..SEAM_FRAMES).map(|_| AtomicU64::new(0)).collect(),
+            seam_request: AtomicU64::new(0),
+            seam_ready: AtomicU64::new(0),
         });
         let work = Work {
             adapter,
@@ -248,6 +272,8 @@ impl WarpedLaneClip {
             skip,
             resets: 0,
             reset_streak: 0,
+            seam_adapter,
+            seam_generation: 0,
             current: u64::MAX,
             generation: 0,
             write: first,
@@ -281,6 +307,8 @@ impl WarpedLaneClip {
             expected_position,
             published: first,
             last_block: None,
+            seam_generation: 0,
+            seam_window: None,
         })
     }
 
@@ -309,6 +337,16 @@ impl WarpedLaneClip {
         let shared = &self.job.shared;
         if position != self.expected_position {
             self.generation = (self.generation + 1) & 0xFFFF;
+            self.seam_window = None;
+            let seam = shared.seam_request.load(Ordering::Acquire);
+            if seam >> GENERATION_SHIFT != 0 && seam & POSITION_MASK == relative {
+                let ready = shared.seam_ready.load(Ordering::Acquire);
+                if ready >> GENERATION_SHIFT == seam >> GENERATION_SHIFT
+                    && ready & POSITION_MASK > 0
+                {
+                    self.seam_window = Some((seam >> GENERATION_SHIFT, relative));
+                }
+            }
             shared.consumed.store(relative, Ordering::Release);
             shared
                 .request
@@ -322,6 +360,12 @@ impl WarpedLaneClip {
             shared.consumed.store(relative, Ordering::Release);
         }
         let pcm = loop {
+            if let Some(frame) = self
+                .seam_window
+                .and_then(|window| read_seam(shared, window, relative))
+            {
+                break frame;
+            }
             let produced = shared.produced.load(Ordering::Acquire);
             if produced >> GENERATION_SHIFT == self.generation
                 && relative < (produced & POSITION_MASK)
@@ -341,6 +385,17 @@ impl WarpedLaneClip {
         self.placement.apply_envelope(pcm, position)
     }
 
+    /// Prepares a standby algorithm at clip-relative frame `target`, so a later
+    /// jump to exactly that frame can play from the seam buffer at once instead
+    /// of waiting for priming. Control thread; does not allocate.
+    pub fn prepare_jump_to(&mut self, target: u64) {
+        self.seam_generation = next_generation(self.seam_generation);
+        self.job.shared.seam_request.store(
+            pack(self.seam_generation, target.min(self.length())),
+            Ordering::Release,
+        );
+    }
+
     /// Loop-seam partners are not rendered for warped clips (see module docs).
     pub(super) fn seam_sample(&self, _position: u64) -> StereoFrame {
         StereoFrame::ZERO
@@ -356,6 +411,12 @@ impl WarpedLaneClip {
     #[cfg(test)]
     fn renders(&self) -> u64 {
         self.job.renders.load(Ordering::Relaxed)
+    }
+
+    /// Seam frames ready for the current seam request.
+    #[cfg(test)]
+    fn seam_frames_ready(&self) -> u64 {
+        self.job.shared.seam_ready.load(Ordering::Acquire) & POSITION_MASK
     }
 
     /// Adapter resets seen by this voice.
@@ -434,6 +495,13 @@ impl Work {
             renders.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        let seam = shared.seam_request.load(Ordering::Acquire);
+        if seam >> GENERATION_SHIFT != self.seam_generation {
+            self.seam_generation = seam >> GENERATION_SHIFT;
+            self.prime_seam(shared, self.seam_generation, seam & POSITION_MASK);
+            renders.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let consumed = shared.consumed.load(Ordering::Acquire);
         let end = (consumed + LEAD_FRAMES)
             .min(consumed + RING_FRAMES as u64 - MARGIN)
@@ -489,37 +557,125 @@ impl Work {
 
     /// Starts the algorithm at `source_frame` and discards the start-up part.
     fn prime(&mut self, source_frame: u64) -> bool {
-        let source = &self.source;
-        let read = |start: u64, out: &mut [&mut [f32]]| read_source(source, start, out);
-        if self
-            .adapter
-            .start(
-                source_frame,
-                self.geometry.params.speed,
-                self.geometry.params.semitones,
-                read,
-            )
-            .is_err()
-        {
-            return false;
+        let started = prime_adapter(
+            &mut self.adapter,
+            &self.source,
+            self.geometry.params,
+            self.skip,
+            source_frame,
+            &mut self.left,
+            &mut self.right,
+        );
+        if started {
+            self.resets = self.adapter.resets();
         }
-        self.resets = self.adapter.resets();
-        let mut remaining = self.skip;
-        while remaining > 0 {
-            let n = remaining.min(CHUNK);
-            let _ = self.adapter.render(
+        started
+    }
+
+    /// Fills the seam buffer for `target` (clip-relative). Leaves it not ready
+    /// when the target is past the clip or the standby cannot start.
+    fn prime_seam(&mut self, shared: &Shared, generation: u64, target: u64) {
+        shared
+            .seam_ready
+            .store(pack(generation, 0), Ordering::Release);
+        let count = (SEAM_FRAMES as u64).min(self.geometry.length.saturating_sub(target)) as usize;
+        if count == 0 {
+            return;
+        }
+        let first = self.timeline_source(target);
+        if !prime_adapter(
+            &mut self.seam_adapter,
+            &self.source,
+            self.geometry.params,
+            self.skip,
+            first,
+            &mut self.left,
+            &mut self.right,
+        ) {
+            return;
+        }
+        let mut done = 0;
+        while done < count {
+            let n = CHUNK.min(count - done);
+            let _ = self.seam_adapter.render(
                 &mut [&mut self.left[..n], &mut self.right[..n]],
-                |start, out| read_source(source, start, out),
+                |start, out| read_source(&self.source, start, out),
             );
-            remaining -= n;
+            for i in 0..n {
+                let bits =
+                    (u64::from(self.left[i].to_bits()) << 32) | u64::from(self.right[i].to_bits());
+                shared.seam_ring[done + i].store(bits, Ordering::Relaxed);
+            }
+            done += n;
         }
-        true
+        shared
+            .seam_ready
+            .store(pack(generation, count as u64), Ordering::Release);
     }
 
     fn fail(&mut self, shared: &Shared) -> bool {
         self.failed = true;
         shared.failed.store(true, Ordering::Release);
         false
+    }
+}
+
+/// Starts `adapter` at `source_frame` and discards `skip` output frames.
+fn prime_adapter(
+    adapter: &mut GridStretcher,
+    source: &[StereoFrame],
+    params: WarpParams,
+    skip: usize,
+    source_frame: u64,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> bool {
+    let read = |start: u64, out: &mut [&mut [f32]]| read_source(source, start, out);
+    if adapter
+        .start(source_frame, params.speed, params.semitones, read)
+        .is_err()
+    {
+        return false;
+    }
+    let mut remaining = skip;
+    while remaining > 0 {
+        let n = remaining.min(CHUNK);
+        let _ = adapter.render(&mut [&mut left[..n], &mut right[..n]], read);
+        remaining -= n;
+    }
+    true
+}
+
+/// Reads one frame of a seam window, or `None` when the window does not cover
+/// `relative` or the seam buffer changed while reading.
+fn read_seam(
+    shared: &Shared,
+    (generation, target): (u64, u64),
+    relative: u64,
+) -> Option<StereoFrame> {
+    let offset = relative.checked_sub(target)?;
+    if offset >= SEAM_FRAMES as u64 {
+        return None;
+    }
+    let before = shared.seam_ready.load(Ordering::Acquire);
+    if before >> GENERATION_SHIFT != generation || offset >= before & POSITION_MASK {
+        return None;
+    }
+    let bits = shared.seam_ring[offset as usize].load(Ordering::Relaxed);
+    if shared.seam_ready.load(Ordering::Acquire) != before {
+        return None;
+    }
+    Some(StereoFrame {
+        left: f32::from_bits((bits >> 32) as u32),
+        right: f32::from_bits(bits as u32),
+    })
+}
+
+/// Next seam or main generation, skipping zero (which means "none").
+fn next_generation(generation: u64) -> u64 {
+    match (generation + 1) & 0xFFFF {
+        0 => 1,
+        next => next,
     }
 }
 
@@ -890,6 +1046,35 @@ mod tests {
         let renders = voice.renders();
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(voice.renders(), renders, "a failed voice kept rendering");
+    }
+
+    /// M2: a jump to a prepared target plays from the seam buffer at once:
+    /// no underrun in the window, and exactly the output of a voice restarted
+    /// at that target.
+    #[test]
+    fn a_prepared_jump_plays_at_once_and_matches_a_restart() {
+        let _serial = serial();
+        let source = burst_source(80_000, 20_000);
+        let target = 19_000u64;
+        let mut reference = voice_at(&source, 1.0, 0.0, WarpMode::Offline, 0, target);
+        let want = render(&mut reference, target, 4000);
+
+        let mut voice = voice_at(&source, 1.0, 0.0, WarpMode::Realtime, 0, 0);
+        voice.prepare_jump_to(target);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while voice.seam_frames_ready() < 4000 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            voice.seam_frames_ready() >= 4000,
+            "the seam never became ready"
+        );
+
+        let _ = render(&mut voice, 0, 12_000);
+        let before = voice.underruns();
+        let got = render(&mut voice, target, 4000);
+        assert_eq!(voice.underruns(), before, "a prepared jump underran");
+        assert_eq!(bits(&got), bits(&want));
     }
 
     #[test]

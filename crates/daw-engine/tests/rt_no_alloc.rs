@@ -4451,3 +4451,71 @@ fn arrangement_replay_lanes_prepare_launch_stop_and_seek_without_allocating() {
         }
     });
 }
+
+/// M2 in the callback: a seek to a prepared warped jump target plays from the
+/// seam buffer in the very first callback block, and that path must not
+/// allocate.
+#[test]
+fn prepared_warped_jump_plays_at_once_without_allocating_in_the_callback() {
+    use daw_engine::{
+        ClipPlayback, LaneClipPlacement, LaneClipSource, WarpMode, WarpParams, WarpedLaneClip,
+    };
+    let source: std::sync::Arc<[StereoFrame]> = (0..60_000)
+        .map(|i| {
+            let v = (std::f32::consts::TAU * 330.0 * i as f32 / 48_000.0).sin() * 0.4;
+            StereoFrame { left: v, right: v }
+        })
+        .collect();
+    let placement = LaneClipPlacement {
+        start_frame: 0,
+        end_frame: 30_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        play: ClipPlayback::NORMAL,
+        crossfade_frames: 0,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+    };
+    let mut voice = WarpedLaneClip::new(
+        placement,
+        source,
+        48_000,
+        WarpParams {
+            speed: 1.0,
+            semitones: 0.0,
+            seed: 5,
+        },
+        WarpMode::Realtime,
+        0,
+    )
+    .unwrap();
+    voice.prepare_jump_to(12_000);
+    let source = Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]);
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(1, source))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut pcm = [0.0; 256];
+    // Let the worker prepare the seam buffer and the main ring at the start.
+    for _ in 0..200 {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    controller
+        .immediate(EngineCommand::Seek {
+            project_frame: 12_000,
+        })
+        .unwrap();
+    // The first block after the jump is served from the seam buffer, so it is
+    // audible without waiting for the main ring to restart.
+    let mut audible = false;
+    for _ in 0..4 {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        audible |= pcm.iter().any(|sample| sample.abs() > 0.01);
+    }
+    assert!(audible, "the prepared jump stayed silent");
+}
