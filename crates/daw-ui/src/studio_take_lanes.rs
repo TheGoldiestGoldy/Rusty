@@ -278,6 +278,7 @@ impl Studio {
                     kind: ClipKind::Audio(audio),
                     scale_override: None,
                     envelopes: Vec::new(),
+                    session_capture: None,
                     take_id: None,
                     groove: None,
                     color: None,
@@ -402,6 +403,7 @@ impl Studio {
                 kind: ClipKind::Audio(audio),
                 scale_override: None,
                 envelopes: Vec::new(),
+                session_capture: None,
                 take_id: Some(segment.take),
                 groove: lane.take.groove,
                 color: lane.take.color,
@@ -559,7 +561,7 @@ mod take_lane_tests {
         source.clips.push(Clip {
             id: 20, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(4 * PPQ),
             kind: ClipKind::Audio(AudioClip::new(source_path.clone())),
-            scale_override: None, envelopes: Vec::new(), take_id: None, groove: None, color: None,
+            scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None, color: None,
         });
         let mut target = Track::new(2, "Loop take", TrackKind::Audio);
         let tap = AudioInputTap::Track { track_id: 1, stage: TrackTapStage::PostMixer };

@@ -38,6 +38,9 @@ pub struct Project {
     pub punch_range: Option<ArrangementLoop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<crate::session::Session>,
+    /// Recorded mixer changes associated with Arrangement performance clips.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_mixes: Vec<crate::session_capture::CapturedSessionMix>,
     /// Arrangement loop bracket. Older projects have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrangement_loop: Option<ArrangementLoop>,
@@ -237,6 +240,7 @@ impl Project {
             count_in_bars: 0,
             punch_range: None,
             session: Some(crate::session::Session::default()),
+            session_mixes: Vec::new(),
             arrangement_loop: None,
             groove: crate::groove::GrooveSettings::default(),
             master: MasterChannel::default(),
@@ -2114,10 +2118,24 @@ pub struct Clip {
     /// Clip-local automation, copied along with this clip.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub envelopes: Vec<ClipEnvelope>,
+    /// Session lane playback retained by an Arrangement performance clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_capture: Option<crate::session_capture::CapturedSessionClip>,
     /// The take lane this comp segment was cut from (schema 10). `None` for
     /// every other clip, including a flattened comp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take_id: Option<u64>,
+}
+
+impl Clip {
+    /// The clip editor and playback share the original Session loop length
+    /// even when the recorded region spans several loops or cuts one short.
+    pub fn session_loop_ticks(&self) -> i64 {
+        self.session_capture.as_ref().map_or_else(
+            || self.duration.ticks().max(1),
+            crate::session_capture::CapturedSessionClip::loop_duration,
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2940,6 +2958,7 @@ mod controller_persistence_tests {
             kind: ClipKind::Midi(midi),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,

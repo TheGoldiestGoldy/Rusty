@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use daw_core::session_capture::{CapturedSessionClip, CapturedSessionCue};
+use daw_engine::session::{
+    SessionReplayCue, SessionTraceReader, SessionTransition, SessionTransitionKind,
+};
+use std::num::NonZeroU64;
+
+const MAX_SESSION_PERFORMANCE_EVENTS: usize = 2 * daw_core::session::MAX_ARRANGEMENT_CLIPS;
+
+struct SessionPerformanceCapture {
+    ticket: u32,
+    telemetry: Arc<daw_engine::engine::EngineTelemetry>,
+    graph_swaps: u64,
+    tracks: Vec<TracedSessionTrack>,
+    mix: Option<SessionMixCapture>,
+    ending: bool,
+    return_to_arrangement: bool,
+    failure: Option<&'static str>,
+}
+
+struct TracedSessionTrack {
+    id: u64,
+    reader: SessionTraceReader,
+    material: HashMap<u64, Clip>,
+    events: Vec<SessionTransition>,
+}
+
+struct PendingPerformanceScene {
+    ticket: u32,
+    frame: u64,
+    scene: Option<u64>,
+    map: daw_core::TempoMap,
+    meters: Vec<(u32, daw_core::TimeSignature)>,
+}
+
+struct PerformedClip {
+    clip: u64,
+    cue: SessionTransition,
+    end: (u64, i64),
+    follow_stop: bool,
+}
+
+impl SessionPerformanceCapture {
+    fn bounds(&self) -> Option<(u64, Option<u64>)> {
+        (self.telemetry.session_trace_ticket.load(Ordering::Acquire) == self.ticket)
+            .then(|| self.telemetry.session_trace_start.load(Ordering::Relaxed))?
+            .checked_sub(1)
+            .map(|start| {
+                let end = self.telemetry.session_trace_end.load(Ordering::Acquire).checked_sub(1);
+                (start, end)
+            })
+    }
+
+    fn drain(&mut self) -> Result<(), &'static str> {
+        let bounds = self.bounds();
+        if self.telemetry.graph_swaps.load(Ordering::Acquire) != self.graph_swaps
+                && bounds.is_none_or(|(_, end)| end.is_none())
+            || bounds.is_some() && self.telemetry.session_trace_invalid.load(Ordering::Acquire)
+        {
+            return Err("arrangement recording interrupted by a playback change");
+        }
+        if self.mix.as_mut().is_some_and(|mix| !mix.drain()) {
+            return Err("arrangement recording filled its mixer event buffer");
+        }
+        let mut total = self.tracks.iter().map(|track| track.events.len()).sum::<usize>();
+        for track in &mut self.tracks {
+            let from = track.events.len();
+            if !track.reader.drain(&mut track.events, from + MAX_SESSION_PERFORMANCE_EVENTS.saturating_sub(total)) {
+                return Err("arrangement recording filled its event buffer");
+            }
+            total += track.events.len() - from;
+            for clip in track.events[from..].iter().filter_map(|event| event.clip) {
+                if !track.material.contains_key(&clip) {
+                    return Err("a recorded session clip has no saved material");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TracedSessionTrack {
+    fn placements(&self, end: (u64, i64)) -> Vec<PerformedClip> {
+        let mut placements = Vec::new();
+        let mut pending = None;
+        for &event in self.events.iter().filter(|event| event.frame < end.0) {
+            if let Some((clip, cue)) = pending.take() {
+                placements.push(PerformedClip {
+                    clip,
+                    cue,
+                    end: (event.frame, event.tick),
+                    follow_stop: event.clip.is_none() && event.kind == SessionTransitionKind::Follow,
+                });
+            }
+            pending = event.clip.map(|clip| (clip, event));
+        }
+        if let Some((clip, cue)) = pending {
+            placements.push(PerformedClip { clip, cue, end, follow_stop: false });
+        }
+        placements
+    }
+}
+
+impl Studio {
+    fn queue_performance_scene(&mut self, scene: Option<u64>, boundary: Option<u64>) {
+        use daw_engine::session::{SessionClock, SessionLaunch, SessionSceneClockUpdate, TrackLaunch};
+        if self.pending_performance_scene.is_some() {
+            self.status = "a scene is already queued".into();
+            return;
+        }
+        let Some(driver) = self.driver.as_mut() else { return };
+        let telemetry = driver.telemetry();
+        let now = telemetry.project_frame.load(Ordering::Acquire);
+        let lead = telemetry.live_clock().map_or(1024, |clock| clock.latency.max(512) * 2);
+        let earliest = now.saturating_add(lead);
+        let meters = &self.project.meter_changes;
+        let meter = self.project.time_signature;
+        let rate = self.sample_rate;
+        let Ok(clock) = SessionClock::with_meter(&self.project.tempo_map, rate, meter, meters) else {
+            self.error = Some("invalid session clock".into());
+            return;
+        };
+        let grid = self.project.session.as_ref().map_or(LaunchGrid::None, |session| session.quantization);
+        let candidate = boundary.unwrap_or_else(|| clock.recording_boundary_after(earliest, grid));
+        let mut tick = clock.tick_at_frame(candidate);
+        if clock.frame(tick) < earliest {
+            tick = tick.saturating_add(1);
+        }
+        let frame = clock.frame(tick);
+        let mut project = self.project.clone();
+        if let Some(scene) = scene {
+            project.apply_scene_at(scene, tick);
+        }
+        let new_boundary = project.tempo_map.sample_frame_at(MusicalTime::from_ticks(tick), rate);
+        if frame <= now || new_boundary != Ok(frame) {
+            self.error = Some("scene tempo change could not preserve the current clock".into());
+            return;
+        }
+        let mut launch = SessionLaunch::new(0);
+        for (index, track) in self.project.tracks.iter().enumerate() {
+            if matches!(track.kind, TrackKind::Midi | TrackKind::Audio) {
+                launch.tracks[index] = scene.and_then(|scene| track.session_slots.get(&scene))
+                    .map_or(TrackLaunch::Stop, |clip| TrackLaunch::Clip(clip.id));
+            }
+        }
+        let ticket = telemetry.session_scene_applied.load(Ordering::Acquire)
+            .max(telemetry.session_scene_rejected.load(Ordering::Acquire)).saturating_add(1);
+        let Ok(update) = SessionSceneClockUpdate::new(ticket, frame, tick, launch,
+            &project.tempo_map, rate, meter, &project.meter_changes) else {
+            self.error = Some("invalid scene clock".into());
+            return;
+        };
+        if driver.controller().schedule_session_scene(update).is_err() {
+            self.error = Some("session queue full. retry the scene launch.".into());
+            return;
+        }
+        self.pending_performance_scene = Some(PendingPerformanceScene {
+            ticket, frame, scene, map: project.tempo_map, meters: project.meter_changes,
+        });
+    }
+
+    fn poll_performance_scene(&mut self) {
+        let Some(pending) = self.pending_performance_scene.take() else { return };
+        let telemetry = self.driver.as_ref().map(|driver| driver.telemetry())
+            .or_else(|| self.parked_driver.as_ref().map(|parked| parked.driver.telemetry()));
+        let Some(telemetry) = telemetry else { return };
+        if telemetry.session_scene_applied.load(Ordering::Acquire) == pending.ticket {
+            self.dirty |= self.project.tempo_map != pending.map || self.project.meter_changes != pending.meters;
+            self.project.tempo_map = pending.map;
+            self.project.meter_changes = pending.meters;
+            self.session_scene = pending.scene.map(|scene| (scene, pending.frame));
+        } else if telemetry.session_scene_rejected.load(Ordering::Acquire) == pending.ticket {
+            self.error = Some("scene missed its playback boundary. retry the launch.".into());
+        } else {
+            self.pending_performance_scene = Some(pending);
+        }
+    }
+
+    fn performance_clips<'a>(&self, track: &'a Track) -> Vec<&'a Clip> {
+        let mut clips = track.clips.iter().filter(|clip| clip.session_capture.is_some()).collect::<Vec<_>>();
+        clips.sort_by_key(|clip| {
+            let capture = clip.session_capture.as_ref().unwrap();
+            (self.performance_frame_at(clip.start.ticks(), capture.start_offset_ns), clip.id)
+        });
+        clips
+    }
+
+    fn performance_audio_voice(
+        &self,
+        track: &Track,
+        clip: &Clip,
+        live_media: &mut PreparedLiveMedia,
+        resident_pcm: &HashMap<PathBuf, Arc<[StereoFrame]>>,
+        stream_live: bool,
+        stream_offline: bool,
+    ) -> Result<daw_engine::session::SessionVoice, String> {
+        use daw_engine::session::SessionVoice;
+        let envelopes = self.session_clip_envelopes(track, clip);
+        let voice = SessionVoice::new(clip);
+        let ClipKind::Audio(audio) = &clip.kind else { return Ok(voice) };
+        let Some(prepared) = self.media.get(&audio.source) else {
+            return Ok(voice.with_envelopes(envelopes));
+        };
+        let placement = self.session_audio_placement(clip, audio);
+        let pcm = match prepared.asset.as_ref() {
+            AudioAsset::Streamed(_) if stream_live => {
+                return live_media.session.remove(&clip.id)
+                    .map(|voice| voice.with_envelopes(envelopes))
+                    .ok_or_else(|| "missing prepared session performance voice".into());
+            }
+            AudioAsset::Streamed(asset) if stream_offline => {
+                let source = daw_engine::OfflineLaneClip::new(placement, asset, audio.source.clone())
+                    .map_err(|error| format!("{}: {error}", audio.source.display()))?;
+                return Ok(voice.with_offline_audio(source).with_envelopes(envelopes));
+            }
+            AudioAsset::Resident(asset) => Arc::clone(&asset.frames),
+            AudioAsset::Streamed(_) => resident_pcm.get(&audio.source).cloned()
+                .ok_or_else(|| "missing prepared session performance audio".to_owned())?,
+        };
+        Ok(voice.with_audio(Source::LoopedSamples {
+            frames: pcm,
+            start_frame: placement.start_frame,
+            loop_frames: placement.end_frame.saturating_sub(placement.start_frame).max(1),
+            source_offset_frames: placement.source_offset_frames,
+            gain: placement.gain,
+            fade_in_frames: placement.fade_in_frames,
+            fade_out_frames: placement.fade_out_frames,
+            play: placement.play,
+        }).with_envelopes(envelopes))
+    }
+
+    fn begin_arrangement_performance(&mut self) {
+        if !self.session_uncompiled_clips.is_empty() {
+            self.status = "pause and play to record the updated session".into();
+            return;
+        }
+        let Some(driver) = self.driver.as_mut() else { return };
+        if self.session_trace_readers.is_empty() || self.session_performance.is_some() {
+            return;
+        }
+        if !driver.controller().graph_swap_settled() {
+            self.status = "audio graph is loading. retry arrangement record.".into();
+            return;
+        }
+        let telemetry = Arc::clone(driver.telemetry());
+        let Some(ticket) = telemetry.session_trace_ticket.load(Ordering::Acquire).checked_add(1) else {
+            self.error = Some("restart playback before another arrangement recording".into());
+            return;
+        };
+        for (_, reader) in &mut self.session_trace_readers {
+            reader.reset();
+        }
+        let graph_swaps = telemetry.graph_swaps.load(Ordering::Acquire);
+        let mix = self.begin_session_mix_capture();
+        if self.driver.as_mut().is_none_or(|driver| driver.controller().immediate(EngineCommand::BeginSessionTrace { ticket }).is_err()) {
+            self.session_mix_reader = mix.map(|mix| mix.reader);
+            self.error = Some("arrangement record queue is full. try again.".into());
+            return;
+        }
+        let mut tracks = Vec::new();
+        for (id, reader) in std::mem::take(&mut self.session_trace_readers) {
+            let material = self.project.tracks.iter().find(|track| track.id == id)
+                .map_or_else(HashMap::new, |track| {
+                    track.session_slots.values().map(|clip| (clip.id, clip.clone())).collect()
+                });
+            tracks.push(TracedSessionTrack { id, reader, material, events: Vec::new() });
+        }
+        self.session_performance = Some(SessionPerformanceCapture {
+            ticket, graph_swaps, telemetry, tracks, mix, ending: false, return_to_arrangement: false, failure: None,
+        });
+        self.status = "recording session to arrangement".into();
+    }
+
+    fn end_arrangement_performance(&mut self) {
+        let Some(take) = self.session_performance.as_mut() else { return };
+        if take.ending {
+            return;
+        }
+        let Some(driver) = self.driver.as_mut() else { return };
+        if driver.controller().immediate(EngineCommand::EndSessionTrace { ticket: take.ticket }).is_err() {
+            self.error = Some("arrangement record queue is full. try again.".into());
+            return;
+        }
+        take.ending = true;
+    }
+
+    fn poll_arrangement_performance(&mut self) {
+        let Some(mut take) = self.session_performance.take() else { return };
+        let bounds = take.bounds();
+        let ended = bounds.and_then(|(start, end)| end.map(|end| (start, end)));
+        if take.failure.is_none() {
+            take.failure = take.drain().err();
+        }
+        let stopped = take.telemetry.graph_swaps.load(Ordering::Acquire) != take.graph_swaps;
+        if !stopped && ended.is_none() {
+            let failed = take.failure.is_some();
+            self.session_performance = Some(take);
+            if failed {
+                self.end_arrangement_performance();
+            }
+            return;
+        }
+        if let Some(message) = take.failure {
+            self.error = Some(message.into());
+        } else if let Some((start, end)) = ended {
+            match self.publish_arrangement_performance(&take, start, end) {
+                Ok(count) => self.status = format!("recorded {count} performance clips to arrangement"),
+                Err(error) => self.error = Some(error.into()),
+            }
+        } else {
+            self.error = Some("arrangement recording ended before the audio callback confirmed it".into());
+        }
+        if self.playing && !stopped {
+            self.session_trace_readers = take.tracks.into_iter().map(|track| (track.id, track.reader)).collect();
+            self.session_mix_reader = take.mix.map(|mix| mix.reader);
+            if take.return_to_arrangement {
+                self.back_to_arrangement();
+            }
+        } else if !self.playing {
+            self.start_midi_monitor();
+        }
+    }
+
+    fn publish_arrangement_performance(
+        &mut self,
+        take: &SessionPerformanceCapture,
+        start: u64,
+        end: u64,
+    ) -> Result<usize, &'static str> {
+        if end <= start {
+            return Err("empty arrangement recording");
+        }
+        let end_tick = self.tick_at_frame(end);
+        let mut count = 0;
+        let remaining = daw_core::session::MAX_ARRANGEMENT_CLIPS.saturating_sub(
+            self.project.tracks.iter().map(|track| track.clips.len()).sum(),
+        );
+        let mut next = self.next_id;
+        let mut compiled = Vec::new();
+        for track in &take.tracks {
+            let Some(index) = self.project.tracks.iter().position(|source| source.id == track.id) else {
+                return Err("a recorded session track was removed during capture");
+            };
+            let mut clips = Vec::new();
+            for placement in track.placements((end, end_tick)) {
+                count += 1;
+                if count > remaining {
+                    return Err("arrangement clip limit reached");
+                }
+                let mut clip = track.material[&placement.clip].clone();
+                let tick = placement.cue.tick.max(0);
+                let out_tick = placement.end.1.max(tick.saturating_add(1));
+                let loop_ticks = NonZeroU64::new(clip.session_loop_ticks() as u64).unwrap();
+                let cue = match placement.cue.kind {
+                    SessionTransitionKind::Initial => CapturedSessionCue::Initial,
+                    SessionTransitionKind::Launch => CapturedSessionCue::Launch,
+                    SessionTransitionKind::Follow => CapturedSessionCue::Follow,
+                    SessionTransitionKind::Repeat => CapturedSessionCue::Repeat,
+                    SessionTransitionKind::Stop => return Err("invalid arrangement recording event"),
+                };
+                clip.session_capture = Some(CapturedSessionClip {
+                    loop_ticks,
+                    phase_ticks: placement.cue.tick.saturating_sub(placement.cue.anchor_tick).max(0) as u64,
+                    launch_age_ticks: placement.cue.tick.saturating_sub(placement.cue.launch_tick).max(0) as u64,
+                    start_offset_ns: self.performance_frame_offset(placement.cue.frame, tick),
+                    end_offset_ns: self.performance_frame_offset(placement.end.0, out_tick),
+                    cue,
+                    follow_stop: placement.follow_stop,
+                    source_clip: placement.clip,
+                });
+                clip.id = next;
+                clip.start = MusicalTime::from_ticks(tick);
+                clip.duration = MusicalTime::from_ticks(out_tick - tick);
+                clip.take_id = None;
+                next = next.checked_add(1).ok_or("project id space exhausted")?;
+                clips.push(clip);
+            }
+            compiled.push((index, clips));
+        }
+        if count == 0 {
+            return Err("no session clips played during arrangement recording");
+        }
+        if let Some(trace) = &take.mix {
+            let ids = compiled.iter().flat_map(|(_, clips)| clips.iter().map(|clip| clip.id)).collect();
+            let mix = self.captured_mix(trace, ids, end)?;
+            if !mix.events.is_empty() {
+                self.project.session_mixes.push(mix);
+            }
+        }
+        for (index, clips) in compiled {
+            self.project.tracks[index].clips.extend(clips);
+        }
+        self.next_id = next;
+        self.dirty = true;
+        Ok(count)
+    }
+
+    fn performance_frame_offset(&self, frame: u64, tick: i64) -> i64 {
+        let delta = i128::from(frame) - i128::from(self.tick_to_frame(tick));
+        i64::try_from(delta * 1_000_000_000 / i128::from(self.sample_rate)).unwrap_or(0)
+    }
+
+    fn performance_frame_at(&self, tick: i64, ns: i64) -> u64 {
+        let numerator = i128::from(ns) * i128::from(self.sample_rate);
+        let offset = ((numerator + numerator.signum() * 500_000_000) / 1_000_000_000) as i64;
+        self.tick_to_frame(tick).saturating_add_signed(offset)
+    }
+
+    fn performance_replay_cues(&self, clips: &[&Clip]) -> Vec<SessionReplayCue> {
+        let mut cues = Vec::new();
+        for (index, clip) in clips.iter().enumerate() {
+            let capture = clip.session_capture.as_ref().expect("only captured clips");
+            let tick = clip.start.ticks();
+            let frame = self.performance_frame_at(tick, capture.start_offset_ns);
+            let stop_tick = tick.saturating_add(clip.duration.ticks());
+            let stop = self.performance_frame_at(stop_tick, capture.end_offset_ns);
+            cues.push(SessionReplayCue {
+                frame, tick, clip: Some(clip.id), source_clip: capture.source_clip,
+                phase_ticks: capture.phase(), launch_age_ticks: capture.launch_age(),
+                kind: match capture.cue {
+                    CapturedSessionCue::Initial => SessionTransitionKind::Initial,
+                    CapturedSessionCue::Launch => SessionTransitionKind::Launch,
+                    CapturedSessionCue::Follow => SessionTransitionKind::Follow,
+                    CapturedSessionCue::Repeat => SessionTransitionKind::Repeat,
+                },
+            });
+            let continues = clips.get(index + 1).is_some_and(|next| {
+                let next_capture = next.session_capture.as_ref().expect("only captured clips");
+                self.performance_frame_at(next.start.ticks(), next_capture.start_offset_ns) == stop
+            });
+            if capture.follow_stop || !continues {
+                cues.push(SessionReplayCue {
+                    frame: stop, tick: stop_tick, clip: None, source_clip: 0,
+                    phase_ticks: 0, launch_age_ticks: 0,
+                    kind: if capture.follow_stop { SessionTransitionKind::Follow } else { SessionTransitionKind::Stop },
+                });
+            }
+        }
+        cues
+    }
+}
+
+#[cfg(test)]
+mod session_performance_tests {
+    use super::*;
+    use daw_core::{load_project_bytes, project_to_json};
+    use daw_engine::session::{SessionLaunch, TrackLaunch};
+
+    #[test]
+    fn arrangement_reopens_with_the_performed_slot_material_and_exact_samples() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Performance", Tempo::default());
+        let mut track = Track::new(1, "Instrument", TrackKind::Midi);
+        let path = std::env::temp_dir().join(format!("rusty-session-performance-{}.wav", std::process::id()));
+        let mut wav = hound::WavWriter::create(&path, hound::WavSpec {
+            channels: 1, sample_rate: 48_000, bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        }).unwrap();
+        for frame in 0..24_000 {
+            wav.write_sample((frame % 211) as i16 * 20 - 2100).unwrap();
+        }
+        wav.finalize().unwrap();
+        let mut audio = Track::new(4, "Audio", TrackKind::Audio);
+        let mut source = AudioClip::new(path.clone());
+        source.fade_in_ms = 3;
+        source.fade_out_ms = 4;
+        audio.session_slots.insert(1, Clip {
+            id: 5, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(source), scale_override: None, groove: None, color: None,
+            envelopes: Vec::new(), session_capture: None, take_id: None,
+        });
+        for (scene, pitch) in [(1, 60), (2, 67)] {
+            let duration = MusicalTime::from_ticks(PPQ);
+            let mut envelope = AutomationLane::new(AutomationTarget::Volume);
+            envelope.set_point(MusicalTime::ZERO, 0.1);
+            envelope.set_point(MusicalTime::from_ticks(PPQ / 4), 0.6);
+            track.session_slots.insert(scene, Clip {
+                id: scene + 1,
+                start: MusicalTime::ZERO,
+                duration,
+                kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                    pitch, start: MusicalTime::ZERO, duration, velocity: 127, muted: false,
+                }])),
+                scale_override: None,
+                envelopes: vec![daw_core::ClipEnvelope { lane: envelope, loop_ticks: None }],
+                take_id: None, groove: None, color: None, session_capture: None,
+            });
+        }
+        studio.project.tracks.push(track);
+        studio.project.tracks.push(audio);
+        studio.next_id = 6;
+        studio.view = View::Session;
+        studio.playback_view = View::Session;
+        studio.playing = true;
+        let graph = studio.compiled_graph().unwrap();
+        let mix = studio.begin_session_mix_capture();
+        let (mut control, mut renderer) = daw_engine::create_engine(graph);
+        control.immediate(EngineCommand::Play).unwrap();
+        control.immediate(EngineCommand::BeginSessionTrace { ticket: 1 }).unwrap();
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(2);
+        launch.tracks[1] = TrackLaunch::Clip(5);
+        control.launch_session(launch).unwrap();
+        let mut live = vec![0.0; 2571 * 2];
+        renderer.process_interleaved(&mut live[..683 * 2], 2);
+        studio.project.master.volume = 0.6;
+        studio.project.tracks[0].pan = -0.5;
+        assert!(studio.submit_session_mixer(&mut control));
+        launch.tracks[0] = TrackLaunch::Clip(3);
+        launch.tracks[1] = TrackLaunch::Keep;
+        control.launch_session(launch).unwrap();
+        renderer.process_interleaved(&mut live[683 * 2..1439 * 2], 2);
+        launch.tracks[0] = TrackLaunch::Stop;
+        launch.tracks[1] = TrackLaunch::Stop;
+        control.launch_session(launch).unwrap();
+        renderer.process_interleaved(&mut live[1439 * 2..], 2);
+        control.immediate(EngineCommand::EndSessionTrace { ticket: 1 }).unwrap();
+        renderer.process_interleaved(&mut [0.0; 8], 2);
+        let mut capture = SessionPerformanceCapture {
+            ticket: 1, telemetry: Arc::clone(control.telemetry()),
+            graph_swaps: 0,
+            tracks: studio.session_trace_readers.drain(..).map(|(id, reader)| TracedSessionTrack {
+                id, reader,
+                material: studio.project.tracks.iter().find(|track| track.id == id).unwrap()
+                    .session_slots.values().map(|clip| (clip.id, clip.clone())).collect(),
+                events: Vec::new(),
+            }).collect(),
+            mix, ending: true, return_to_arrangement: false, failure: None,
+        };
+        let (start, end) = capture.bounds().unwrap();
+        capture.drain().unwrap();
+        assert_eq!(studio.publish_arrangement_performance(&capture, start, end.unwrap()).unwrap(), 3);
+        assert!(studio.project.session_mixes[0].events.iter().any(|event| matches!(
+            event.action, CapturedMixerAction::Pan(-0.5)
+        )));
+        for track in &mut studio.project.tracks {
+            track.session_slots.clear();
+        }
+        let bytes = project_to_json(&studio.project, true).unwrap();
+        studio.project = load_project_bytes(&bytes).unwrap().project;
+        studio.view = View::Arrangement;
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        let schedule = studio.arrangement_schedule_with_routes(&studio.offline_routes);
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut control, mut renderer) = daw_engine::create_engine(graph);
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut playback = vec![0.0; live.len()];
+        for block in playback.chunks_mut(131 * 2) {
+            renderer.process_interleaved(block, 2);
+        }
+        assert!(live.iter().any(|sample| sample.abs() > 0.001));
+        let difference = live.iter().zip(&playback).position(|(a, b)| a != b);
+        assert_eq!(difference.map(|at| (at / 2, live[at], playback[at])), None);
+
+        let compiled = studio.compiled_plugin_export_graph().unwrap();
+        let mut output = Vec::new();
+        stream_export(compiled, &schedule, 0, (live.len() / 2) as u64, false, |block| {
+            output.extend_from_slice(block);
+            Ok(())
+        }).unwrap();
+        assert_eq!(output, live);
+        fs::remove_file(path).unwrap();
+    }
+}

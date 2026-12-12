@@ -20,7 +20,8 @@ impl Studio {
             }
             return;
         }
-        if self.recorder.is_some()
+        if self.session_performance.is_some()
+            || self.recorder.is_some()
             || self.midi_take.is_some()
             || self.settings.calibration_job.is_some()
         {
@@ -292,6 +293,7 @@ impl Studio {
             kind,
             scale_override: self.project.global_scale,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,

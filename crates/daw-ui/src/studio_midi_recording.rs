@@ -247,6 +247,7 @@ impl Studio {
                 kind: ClipKind::Midi(midi),
                 scale_override: None,
                 envelopes: Vec::new(),
+                session_capture: None,
                 take_id: None,
                 groove: None,
                 color: None,
@@ -308,7 +309,7 @@ mod midi_take_tests {
         let clip_start = PPQ;
         track.clips.push(Clip {
             id: 2, start: MusicalTime::from_ticks(clip_start), duration: MusicalTime::from_ticks(2 * PPQ),
-            kind: ClipKind::Midi(original), scale_override: None, envelopes: Vec::new(), take_id: None, groove: None,
+            kind: ClipKind::Midi(original), scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None,
             color: None,
         });
         studio.project.tracks = vec![track];

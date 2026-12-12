@@ -941,6 +941,7 @@ fn reversed_session_loop_renders_without_allocation() {
         }),
         scale_override: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
         groove: None,
         color: None,
@@ -1509,6 +1510,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
             duration: MusicalTime::from_ticks(PPQ / 4),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             kind: ClipKind::Midi(MidiClip {
@@ -1603,6 +1605,7 @@ fn one_hundred_twenty_eight_session_lanes_launch_every_sixteenth_for_ten_seconds
         duration: MusicalTime::from_ticks(PPQ / 2),
         scale_override: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
         groove: None,
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
@@ -1674,6 +1677,7 @@ fn follow_action_retrigger_and_chance_evaluate_without_allocating() {
         kind: ClipKind::Audio(AudioClip::new("synthetic".into())),
         scale_override: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
         groove: None,
         color: None,
@@ -1776,6 +1780,7 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
         }),
         scale_override: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
         groove: None,
         color: None,
@@ -2224,6 +2229,7 @@ fn swung_session_midi_loops_without_allocating() {
         kind: ClipKind::Midi(MidiClip::new(notes)),
         scale_override: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
         groove: None,
         color: None,
@@ -2285,6 +2291,7 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
         kind: ClipKind::Midi(midi),
         scale_override: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
         groove: None,
         color: None,
@@ -2586,6 +2593,7 @@ fn streamed_session_launch_switch_stop_relaunch_and_graph_swap_do_not_allocate()
                     kind: ClipKind::Audio(AudioClip::new(path.clone())),
                     scale_override: None,
                     envelopes: Vec::new(),
+                    session_capture: None,
                     take_id: None,
                     groove: None,
                     color: None,
@@ -3645,6 +3653,7 @@ fn linked_and_independent_session_envelopes_use_the_render_clock_without_allocat
             groove: None,
             color: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
         };
         let mut lane = AutomationLane::new(AutomationTarget::Volume);
@@ -3728,6 +3737,7 @@ fn session_mixer_envelope_keeps_mutes_and_manual_values_independent() {
         groove: None,
         color: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
     };
     let envelope = |target, value, param| {
@@ -3832,4 +3842,102 @@ fn session_mixer_envelope_keeps_mutes_and_manual_values_independent() {
         (output[0] - 0.35 * 127.0 / 128.0).abs() < 0.00001,
         "stop exposes the latest manual 0.6 + 0.1, during the track tail"
     );
+}
+
+#[test]
+fn recording_session_performance_and_changing_scene_clocks_do_not_allocate() {
+    use daw_core::{Clip, ClipKind, MidiClip, MusicalTime, PPQ, Tempo, TempoMap, TimeSignature};
+    use daw_engine::session::{
+        SessionClock, SessionLane, SessionLaunch, SessionSceneClockUpdate, SessionVoice,
+        TrackLaunch,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let rate = 1_000;
+    let opening = TempoMap::default();
+    let clock = Arc::new(SessionClock::new(&opening, rate).unwrap());
+    let clip = Clip {
+        id: 8,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ),
+        kind: ClipKind::Midi(MidiClip::default()),
+        scale_override: None,
+        groove: None,
+        color: None,
+        session_capture: None,
+        envelopes: Vec::new(),
+        take_id: None,
+    };
+    let mut lane = SessionLane::new(clock, 0, vec![SessionVoice::new(&clip)], None);
+    let mut trace = lane.enable_performance_trace();
+    let mut source = NodeSpec::audio(1, Source::Silence);
+    source.session = Some(lane);
+    let mut builder = GraphBuilder::new(rate);
+    builder
+        .add_node(source)
+        .add_node(NodeSpec::master(9))
+        .route(1, 9, 1.0);
+    let mut graph = builder.build().unwrap();
+    let mut mix_trace = graph.enable_session_mix_trace();
+    let (mut control, mut renderer) = create_engine(graph);
+    let mut out = [0.0; 257 * 2];
+    control.immediate(EngineCommand::Play).unwrap();
+    control
+        .immediate(EngineCommand::BeginSessionTrace { ticket: 1 })
+        .unwrap();
+    assert_no_alloc(|| renderer.process_interleaved(&mut out, 2));
+
+    let mut map = opening;
+    let tick = PPQ;
+    map.insert(
+        MusicalTime::from_ticks(tick),
+        Tempo::from_bpm(60.0).unwrap(),
+    )
+    .unwrap();
+    let mut change = SessionLaunch::new(0);
+    change.tracks[0] = TrackLaunch::Clip(8);
+    let scene = SessionSceneClockUpdate::new(
+        1,
+        500,
+        tick,
+        change,
+        &map,
+        rate,
+        TimeSignature::default(),
+        &[],
+    )
+    .unwrap();
+    control.schedule_session_scene(scene).unwrap();
+    control
+        .update_session_mixer(vec![EngineCommand::SetGain { node: 1, gain: 0.3 }])
+        .unwrap();
+    assert_no_alloc(|| renderer.process_interleaved(&mut out, 2));
+    assert_eq!(
+        control
+            .telemetry()
+            .session_scene_applied
+            .load(Ordering::Acquire),
+        1
+    );
+
+    control
+        .immediate(EngineCommand::EndSessionTrace { ticket: 1 })
+        .unwrap();
+    assert_no_alloc(|| renderer.process_interleaved(&mut out, 2));
+    assert_eq!(
+        control
+            .telemetry()
+            .session_trace_end
+            .load(Ordering::Acquire),
+        515
+    );
+    let mut events = Vec::new();
+    let mut mix = Vec::new();
+    assert!(trace.drain(&mut events, 20));
+    assert!(mix_trace.drain(&mut mix, 20));
+    assert_eq!(events[1].frame, 500);
+    assert!(mix.iter().any(|event| event.frame == 257
+        && event.command == EngineCommand::SetGain { node: 1, gain: 0.3 }));
+    control.collect_retired();
 }

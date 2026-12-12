@@ -1848,6 +1848,7 @@ impl Studio {
                         kind: ClipKind::Audio(audio),
                         scale_override: None,
                         envelopes: Vec::new(),
+                        session_capture: None,
                         take_id: None,
                         groove: None,
                         color: None,
@@ -2035,6 +2036,10 @@ impl Studio {
             if self.playing && !slot_take { self.restart_for_edit(); }
         } else if self.recorder.is_some() {
             self.finish_recording();
+        } else if self.session_performance.is_some() {
+            self.end_arrangement_performance();
+        } else if self.playing && self.playback_view == View::Session {
+            self.begin_arrangement_performance();
         } else {
             // REC captures into the armed track. With nothing armed, the
             // selected track is armed for the user (or a new Audio track is
@@ -2102,6 +2107,7 @@ mod recorder_tests {
             kind: ClipKind::Audio(AudioClip::new(source_path)),
             scale_override: None, groove: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             color: None,
         });
@@ -2850,6 +2856,7 @@ mod recorder_tests {
             }),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,

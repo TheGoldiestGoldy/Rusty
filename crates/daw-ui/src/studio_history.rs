@@ -383,6 +383,7 @@ mod history_tests {
             }], ..Default::default()}),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,

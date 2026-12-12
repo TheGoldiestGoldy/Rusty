@@ -599,6 +599,16 @@ impl Project {
             {
                 return Err("duplicate track or clip ID");
             }
+            for clip in &track.clips {
+                if let Some(capture) = &clip.session_capture
+                    && (clip.start.ticks() < 0
+                        || clip.duration.ticks() <= 0
+                        || clip.take_id.is_some()
+                        || !capture.is_valid())
+                {
+                    return Err("invalid captured Session clip");
+                }
+            }
             if !track.take_lanes.is_empty()
                 && (track.kind != TrackKind::Audio
                     || track.take_lanes.iter().any(|lane| {
@@ -625,6 +635,31 @@ impl Project {
         if count > MAX_ARRANGEMENT_CLIPS || self.tracks.len() > MAX_TRACKS {
             return Err("project exceeds track or arrangement clip limit");
         }
+        let captured_ids = self
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|clip| clip.session_capture.is_some())
+            .map(|clip| clip.id)
+            .collect::<HashSet<_>>();
+        self.session_mixes.retain_mut(|mix| {
+            mix.clips.retain(|clip| captured_ids.contains(clip));
+            !mix.clips.is_empty() && !mix.events.is_empty()
+        });
+        if self
+            .session_mixes
+            .iter()
+            .map(|mix| mix.events.len())
+            .sum::<usize>()
+            > crate::session_capture::MAX_MIXER_EVENTS
+            || self
+                .session_mixes
+                .iter()
+                .flat_map(|mix| &mix.events)
+                .any(|event| !event.is_valid())
+        {
+            return Err("invalid captured Session mixer events");
+        }
         if self.session.is_none() {
             if self.tracks.iter().any(|t| !t.session_slots.is_empty()) {
                 return Err("Session slots require scenes");
@@ -647,6 +682,8 @@ impl Project {
                     clip.id = id;
                     id += 1;
                     clip.start = crate::MusicalTime::ZERO;
+                    clip.duration = crate::MusicalTime::from_ticks(clip.session_loop_ticks());
+                    clip.session_capture = None;
                     t.session_slots.insert(row as u64 + 1, clip);
                 }
             }
@@ -672,6 +709,7 @@ impl Project {
         for track in &self.tracks {
             for (scene, clip) in &track.session_slots {
                 if !scenes.contains(scene)
+                    || clip.session_capture.is_some()
                     || clip.duration.ticks() <= 0
                     || !matches!(
                         (track.kind, &clip.kind),
@@ -807,6 +845,7 @@ mod tests {
                     kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
                     scale_override: None,
                     envelopes: Vec::new(),
+                    session_capture: None,
                     take_id: None,
                     groove: None,
                     color: None,
@@ -822,6 +861,7 @@ mod tests {
                 kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
                 scale_override: None,
                 envelopes: Vec::new(),
+                session_capture: None,
                 take_id: Some(take),
                 groove: None,
                 color: None,
@@ -866,6 +906,7 @@ mod tests {
                 kind: ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
                 scale_override: None,
                 envelopes: Vec::new(),
+                session_capture: None,
                 take_id: Some(4242),
                 groove: None,
                 color: None,
@@ -899,6 +940,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -964,6 +1006,7 @@ mod tests {
                     kind: ClipKind::Midi(MidiClip::default()),
                     scale_override: None,
                     envelopes: Vec::new(),
+                    session_capture: None,
                     take_id: None,
                     groove: None,
                     color: None,

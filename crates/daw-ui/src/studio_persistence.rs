@@ -1788,6 +1788,7 @@ mod persistence_tests {
             kind: ClipKind::Audio(AudioClip::new(source)),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,

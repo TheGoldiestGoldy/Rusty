@@ -60,6 +60,12 @@ fn follow_step_combo(
 
 impl Studio {
     fn back_to_arrangement(&mut self) {
+        if let Some(take) = &mut self.session_performance {
+            take.return_to_arrangement = true;
+            self.end_arrangement_performance();
+            self.status = "finishing arrangement recording".into();
+            return;
+        }
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.error = Some("finish the current take before returning to arrangement".into());
             return;
@@ -145,6 +151,8 @@ impl Studio {
             return false;
         }
         clip.start = MusicalTime::ZERO;
+        clip.duration = MusicalTime::from_ticks(clip.session_loop_ticks());
+        clip.session_capture = None;
         // Session clips are independent launch cells, not comp segments;
         // a take reference would not have a lane on this Session slot.
         clip.take_id = None;
@@ -170,6 +178,7 @@ impl Studio {
                 kind: ClipKind::Midi(MidiClip::default()),
                 scale_override: self.project.global_scale,
                 envelopes: Vec::new(),
+                session_capture: None,
                 take_id: None,
                 groove: None,
                 color: None,
@@ -227,6 +236,7 @@ impl Studio {
             }),
             scale_override: None,
             envelopes: Vec::new(),
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -326,6 +336,9 @@ impl Studio {
     /// frame while Session plays; the launch itself is queued early enough
     /// that the engine lands it on the boundary grid line.
     fn scene_follow_upkeep(&mut self) {
+        if self.pending_performance_scene.is_some() {
+            return;
+        }
         let Some((scene, origin)) = self.session_scene else {
             return;
         };
@@ -344,7 +357,17 @@ impl Studio {
             .tempo_map
             .tick_at_frame(origin, self.sample_rate)
             .unwrap_or(0);
-        let boundary_tick = origin_tick.saturating_add(bars.saturating_mul(self.bar_ticks()));
+        let recording_performance = self.session_performance.is_some();
+        let boundary_tick = if recording_performance {
+            let changes = &self.project.meter_changes;
+            let meter = self.project.time_signature;
+            let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, meter, origin_tick);
+            let next = bar.saturating_add(bars as u64);
+            let span = daw_core::meter::bar_ticks(daw_core::meter::meter_at(changes, meter, next));
+            daw_core::meter::bar_start_tick(changes, meter, next).saturating_add(offset.min(span - 1))
+        } else {
+            origin_tick.saturating_add(bars.saturating_mul(self.bar_ticks()))
+        };
         let Ok(boundary) = self
             .project
             .tempo_map
@@ -360,7 +383,9 @@ impl Studio {
             .unwrap_or(1)
             .max(1);
         // Queue inside the last grid step so the engine picks this boundary.
-        let lead = if grid == 0 { 0 } else { grid_frames };
+        let lead = if recording_performance {
+            u64::from(self.sample_rate) / 5
+        } else if grid == 0 { 0 } else { grid_frames };
         if self.playhead_frame.saturating_add(lead) < boundary {
             return;
         }
@@ -370,6 +395,10 @@ impl Studio {
         let step = self.scene_follow_step(&follow, scene, origin);
         let next = match step {
             FollowStep::Stop => {
+                if recording_performance {
+                    self.queue_performance_scene(None, Some(boundary));
+                    return;
+                }
                 let mut launch = SessionLaunch::new(self.grid_ticks());
                 launch.tracks.fill(TrackLaunch::Stop);
                 self.submit_session_launch(launch);
@@ -394,7 +423,11 @@ impl Studio {
             FollowStep::JumpToScene(id) => scenes.contains(&id).then_some(id),
         };
         if let Some(next) = next {
-            self.session_launch_scene(next);
+            if recording_performance {
+                self.queue_performance_scene(Some(next), Some(boundary));
+            } else {
+                self.session_launch_scene(next);
+            }
         }
     }
 
@@ -588,6 +621,10 @@ impl Studio {
                 .any(|clip| self.session_uncompiled_clips.contains(&clip.id))
         {
             self.status = "pause and play to launch the updated scene".into();
+            return;
+        }
+        if self.session_performance.is_some() {
+            self.queue_performance_scene(Some(scene), None);
             return;
         }
         let retempo = self.scene_retempo(scene);
@@ -1539,6 +1576,7 @@ mod piano_tests {
                         kind: ClipKind::Midi(MidiClip::default()),
                         scale_override: None,
                         envelopes: Vec::new(),
+                        session_capture: None,
                         take_id: None,
                         groove: None,
                         color: None,

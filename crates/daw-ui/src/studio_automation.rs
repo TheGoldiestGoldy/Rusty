@@ -880,7 +880,9 @@ impl Studio {
             let lane = route.send_lane(&self.project)?;
             Some(self.compile_automation_lane(lane, route.from, AutomationParam::Send { to: route.to }))
         }));
-        ArrangementSchedule::new(self.compiled_midi_events(), curves)
+        let mut commands = self.compiled_midi_events();
+        commands.extend(self.performance_mixer_commands(routes));
+        ArrangementSchedule::new(commands, curves)
             .with_setup(self.pitch_bend_range_setup())
     }
 

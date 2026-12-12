@@ -32,6 +32,7 @@ mod durability_tests {
                     kind: ClipKind::Midi(MidiClip::new(notes)),
                     scale_override: None, groove: None,
                     envelopes: Vec::new(),
+                    session_capture: None,
                     take_id: None,
                     color: None,
                 });
@@ -79,7 +80,7 @@ mod durability_tests {
                 let clip = Clip { id: *next_id, start: MusicalTime::ZERO,
                     duration: MusicalTime::from_ticks(PPQ), kind: ClipKind::Midi(MidiClip::default()),
                         color: None,
-                    scale_override: None, envelopes: Vec::new(), take_id: None, groove: None };
+                    scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None };
                 track.session_slots.insert(rng.next(8) as u64, clip);
             }
             8 => { track.muted = !track.muted; track.group_id = None; }

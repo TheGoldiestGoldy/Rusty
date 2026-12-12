@@ -128,6 +128,7 @@ fn full_project() -> Project {
         groove: Some(ClipGroove::new(GrooveTemplate::Swing16, 70.0, 7)),
         color: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
     });
     let mut local_pan = AutomationLane::new(AutomationTarget::Pan);
@@ -153,6 +154,7 @@ fn full_project() -> Project {
                     loop_ticks: None,
                 },
             ],
+            session_capture: None,
             take_id: None,
             groove: None,
             color: None,
@@ -272,6 +274,7 @@ fn full_project() -> Project {
         }),
         scale_override: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
         groove: None,
         color: None,
@@ -318,6 +321,7 @@ fn full_project() -> Project {
         groove: None,
         color: None,
         envelopes: Vec::new(),
+        session_capture: None,
         take_id: None,
     };
     for pass in 1..=3_u64 {
@@ -411,6 +415,49 @@ fn full_project() -> Project {
     }
     // Schema 11: only the active comparison side is persisted.
     project.set_ab_side(5, daw_core::INSTRUMENT_DEVICE, daw_core::AbSide::B);
+    use daw_core::session_capture::{
+        CapturedMixerAction, CapturedMixerChannel, CapturedSessionClip, CapturedSessionCue,
+        CapturedSessionMix, CapturedSessionMixerEvent,
+    };
+    let clip = project.track_mut(2).unwrap().clips.first_mut().unwrap();
+    clip.session_capture = Some(CapturedSessionClip {
+        loop_ticks: std::num::NonZeroU64::new(1920).unwrap(),
+        phase_ticks: 240,
+        launch_age_ticks: 240,
+        start_offset_ns: 1500,
+        end_offset_ns: -800,
+        cue: CapturedSessionCue::Launch,
+        follow_stop: true,
+        source_clip: 10001,
+    });
+    let clip = clip.id;
+    let event = |action| CapturedSessionMixerEvent {
+        tick: ticks(0),
+        offset_ns: -200,
+        channel: CapturedMixerChannel::SessionMidi(2),
+        action,
+    };
+    project.session_mixes = vec![CapturedSessionMix {
+        clips: vec![clip],
+        events: vec![
+            event(CapturedMixerAction::Volume {
+                gain: 0.6,
+                ramp_ns: 220_000,
+            }),
+            event(CapturedMixerAction::Pan(-0.2)),
+            event(CapturedMixerAction::Audible(true)),
+            event(CapturedMixerAction::Route {
+                return_id: Some(7),
+                gain: 0.4,
+                instant: false,
+            }),
+            event(CapturedMixerAction::RouteAudible {
+                return_id: 7,
+                audible: false,
+            }),
+        ],
+    }];
+
     project
 }
 
@@ -646,7 +693,7 @@ fn schema_12_envelopes_survive_spatial_migration() {
     let old = std::fs::read(fixtures().join("v12-current.slate.json")).unwrap();
     let loaded = load_project_bytes(&old).unwrap();
     assert_eq!(loaded.file_version, 12);
-    assert_eq!(loaded.project.schema_version, 13);
+    assert_eq!(loaded.project.schema_version, CURRENT_SCHEMA_VERSION);
     let drums = loaded
         .project
         .tracks
@@ -664,6 +711,27 @@ fn schema_12_envelopes_survive_spatial_migration() {
     assert_eq!(envelopes[1].loop_ticks, None);
     let saved = project_to_json(&loaded.project, false).unwrap();
     assert!(!String::from_utf8_lossy(&saved).contains("\"spatial\""));
+}
+
+#[test]
+fn schema_13_reopens_without_captured_performance_fields() {
+    let old = std::fs::read(fixtures().join("v13-current.slate.json")).unwrap();
+    let loaded = load_project_bytes(&old).unwrap();
+    assert_eq!(loaded.file_version, 13);
+    assert!(loaded.project.session_mixes.is_empty());
+    assert!(
+        loaded
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .all(|clip| clip.session_capture.is_none())
+    );
+    let saved = project_to_json(&loaded.project, false).unwrap();
+    let text = std::str::from_utf8(&saved).unwrap();
+    assert!(!text.contains("\"session_capture\""));
+    assert!(!text.contains("\"session_mixes\""));
+    assert_eq!(load_project_bytes(&saved).unwrap().project, loaded.project);
 }
 
 #[test]

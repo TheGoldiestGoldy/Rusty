@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_SCHEMA_VERSION: u32 = 14;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -65,6 +65,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             10 => v10_to_v11(value),
             11 => v11_to_v12(value),
             12 => v12_to_v13(value),
+            13 => v13_to_v14(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -83,6 +84,12 @@ fn v12_to_v13(value: Value) -> Value {
 /// Version 10 adds optional audio take lanes and the comp segment's take
 /// identity. Serde defaults load older tracks with no takes and plain clips.
 fn v9_to_v10(value: Value) -> Value {
+    value
+}
+
+/// The capture fields are optional. Older projects have no recorded
+/// Session performances or mixer events.
+fn v13_to_v14(value: Value) -> Value {
     value
 }
 
