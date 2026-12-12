@@ -267,7 +267,7 @@ figcaption { font-size: 14px; color: var(--ash); margin-top: 12px; }
 .seq-count.beat { color: var(--bone); border-left: 1px solid var(--ember); }
 .seq-count.group { border-left: 2px solid var(--ember); }
 .seq-count.play { color: var(--ember-hi); background: var(--ember-lo); }
-.seq .row-name, .seq-corner {
+.seq .row-head, .seq-corner {
   position: sticky;
   left: 0;
   z-index: 1;
@@ -279,8 +279,14 @@ figcaption { font-size: 14px; color: var(--ash); margin-top: 12px; }
   align-content: center;
   text-align: left;
 }
-.seq .row-name { cursor: pointer; }
-.seq .row-name.sel { color: var(--bone); }
+.seq .row-head { display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 3px; }
+.seq .row-name { cursor: pointer; background: none; border: 0; padding: 0; font: inherit; color: inherit; text-align: left; }
+.half-fill { display: flex; gap: 3px; }
+.half-key { flex: 1; min-height: 18px; padding: 0 4px; border: 1px solid var(--smoke); border-radius: 3px; background: var(--steel); color: var(--ash); font: 500 10px var(--mono); cursor: pointer; }
+.half-key:hover { color: var(--bone); }
+.half-key[aria-pressed=true] { border-color: var(--ember); color: var(--ember-hi); }
+@media (pointer: coarse) { .half-key { min-height: 28px; } }
+.seq .row-head:has(.row-name.sel) .row-name { color: var(--bone); }
 .step { min-height: 44px; border-radius: 3px; border: 1px solid var(--line); background: var(--unlit); cursor: crosshair; padding: 0; touch-action: manipulation; }
 .step.beat { background: var(--steel); }
 .step.on { background: var(--bone); }

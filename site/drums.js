@@ -74,6 +74,7 @@
   const hatHits = new Set();
   const padEls = [];
   let rowEls = [];
+  let halfEls = [];
   let countEls = [];
   let stepEls = [];
   let gesture = null;
@@ -207,6 +208,8 @@
     rowEls[voice].textContent = name.toLowerCase();
     rowEls[voice].setAttribute("aria-label", `Audition ${name}`);
     stepEls[voice].forEach((button, s) => button.setAttribute("aria-label", `${name} step ${s + 1}`));
+    halfEls[voice]?.forEach((button, offset) => button.setAttribute("aria-label",
+      `${name}: fill half the steps ${offset ? "off" : "on"} the beat`));
   }
 
   function selectPad(voice) {
@@ -361,8 +364,28 @@
     button.setAttribute("aria-pressed", String(pattern[voice][s]));
   }
 
+  // Half fill: "on" lights steps 1, 3, 5…; "off" lights steps 2, 4, 6…
+  function halfFillMatches(voice, offset) {
+    return pattern[voice].slice(0, steps).every((on, s) => on === (s % 2 === offset));
+  }
+
+  function renderHalfFill(voice) {
+    halfEls[voice]?.forEach((button, offset) => button.setAttribute("aria-pressed", String(halfFillMatches(voice, offset))));
+  }
+
   function renderPattern() {
     stepEls.forEach((row, voice) => row.forEach((_, s) => renderStep(voice, s)));
+    halfEls.forEach((_, voice) => renderHalfFill(voice));
+  }
+
+  function halfFill(voice, offset) {
+    rememberPattern();
+    const clear = halfFillMatches(voice, offset);
+    pattern[voice] = Array.from({ length: MAX_STEPS }, (_, s) => !clear && s % 2 === offset);
+    stepEls[voice].forEach((_, s) => renderStep(voice, s));
+    renderHalfFill(voice);
+    if (!clear && !playing && !starting) audition(voice);
+    else selectPad(voice);
   }
 
   function applyGroove(groove) {
@@ -389,6 +412,7 @@
     seq.replaceChildren();
     countEls = [];
     rowEls = [];
+    halfEls = [];
     stepEls = [];
     const corner = document.createElement("span");
     corner.className = "seq-corner";
@@ -404,12 +428,29 @@
     }
     const rows = lanes.getAttribute("aria-pressed") === "true" ? ROWS : MAIN_ROWS;
     rows.forEach((voice) => {
+      const head = document.createElement("div");
+      head.className = "row-head";
       const name = document.createElement("button");
       name.type = "button";
       name.className = "row-name";
       name.classList.toggle("sel", voice === selected);
       name.addEventListener("click", () => audition(voice));
-      seq.appendChild(name);
+      head.appendChild(name);
+      const half = document.createElement("div");
+      half.className = "half-fill";
+      half.setAttribute("role", "group");
+      halfEls[voice] = [["on", "on the beat: steps 1, 3, 5…", 0], ["off", "off the beat: steps 2, 4, 6…", 1]].map(([label, hint, offset]) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "half-key";
+        button.textContent = label;
+        button.title = `Fill half the steps ${hint} Press again to clear.`;
+        button.addEventListener("click", () => halfFill(voice, offset));
+        half.appendChild(button);
+        return button;
+      });
+      head.appendChild(half);
+      seq.appendChild(head);
       rowEls[voice] = name;
       stepEls[voice] = [];
       for (let s = 0; s < steps; s++) {
