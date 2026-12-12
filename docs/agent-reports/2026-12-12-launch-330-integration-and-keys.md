@@ -32,3 +32,10 @@ Not done: listening, physical controllers, desktop pointer walkthrough, installa
 
 ## 6. Git
 Branch `codex/330-racks-macros`. Nothing merged or installed.
+
+## Follow-up: rack compatibility (branch `codex/330-rack-compat-followups`)
+- Dropped `deny_unknown_fields` on `DeviceRack`, `RackChain`, `RackMacro`, `MacroMapping`, `MacroTarget`; a schema N+1 file with unknown rack fields now opens read-only (test).
+- Undo labels: grouping reads "Group devices", an inserted audio rack or preset "Insert rack", a new instrument rack "Add instrument rack". An instrument-rack preset recall is indistinguishable from creating one in project state, so both read "Add instrument rack".
+- Damaged racks: decision is to keep refusing the whole project, with a plain message and the file untouched. Dropping a rack would silently destroy macros/branches on the next save, and the compiler assumes validated racks. Not changed to partial load.
+- rustfmt churn in `studio_sidechain.rs` / `studio_plugins_menu.rs` was not reverted: it is mixed into functional edits, and those `include!`d files are not covered by `cargo fmt`, so leaving them formatted is safer.
+- Schema unchanged (14). Native instrument knob mapping menus remain open (second PR).
