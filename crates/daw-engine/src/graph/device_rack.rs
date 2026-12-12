@@ -170,7 +170,7 @@ fn register_macros(
                 owner,
                 device: rack.uid,
                 param: param as u16,
-                value: control.value,
+                value: RackControlValue::new(control.value),
                 destinations,
             });
         }
@@ -181,7 +181,7 @@ pub(super) struct CompiledMacro {
     owner: u32,
     device: u64,
     param: u16,
-    value: f32,
+    value: RackControlValue,
     destinations: Vec<MacroDestination>,
 }
 
@@ -256,6 +256,40 @@ enum MacroChange {
     Curve(AutomationSpan),
 }
 
+#[derive(Clone, Copy)]
+enum RackControlUpdate {
+    Manual(f32),
+    Automation(MacroChange),
+    Restore,
+}
+
+#[derive(Debug)]
+struct RackControlValue {
+    manual: f32,
+    automated: bool,
+}
+
+impl RackControlValue {
+    fn new(manual: f32) -> Self {
+        Self {
+            manual,
+            automated: false,
+        }
+    }
+
+    fn update(&mut self, update: RackControlUpdate) -> Option<MacroChange> {
+        match update {
+            RackControlUpdate::Manual(value) => self.manual = value,
+            RackControlUpdate::Automation(change) => {
+                self.automated = true;
+                return Some(change);
+            }
+            RackControlUpdate::Restore => self.automated = false,
+        }
+        (!self.automated).then_some(MacroChange::Value(self.manual, 0))
+    }
+}
+
 impl MacroChange {
     fn map(self, mapping: MacroMapping) -> Self {
         match self {
@@ -269,7 +303,7 @@ impl MacroChange {
 pub(super) struct RackSelector {
     owner: u32,
     rack: u64,
-    saved: f32,
+    value: RackControlValue,
     current: f32,
     target: f32,
     ramp_step: f32,
@@ -284,13 +318,19 @@ impl RackSelector {
         Self {
             owner,
             rack: rack.uid,
-            saved,
+            value: RackControlValue::new(saved),
             current: saved,
             target: saved,
             ramp_step: 0.0,
             remaining: 0,
             curve: None,
             zone,
+        }
+    }
+
+    fn update(&mut self, update: RackControlUpdate) {
+        if let Some(change) = self.value.update(update) {
+            self.set(change);
         }
     }
 
@@ -337,20 +377,34 @@ impl AudioGraph {
     pub(super) fn restore_rack_values(&mut self) {
         for edge in &mut self.edges {
             if let Some(selector) = &mut edge.rack_selector {
-                selector.set(MacroChange::Value(selector.saved, 0));
+                selector.update(RackControlUpdate::Restore);
             }
         }
         // Registrations are children-first so a parent binding takes precedence.
-        for control in &self.rack_macros {
-            for destination in &control.destinations {
-                destination.apply(
-                    &mut self.nodes,
-                    &mut self.edges,
-                    control.owner,
-                    MacroChange::Value(control.value, 0),
-                );
-            }
+        for control in &mut self.rack_macros {
+            control.update(&mut self.nodes, &mut self.edges, RackControlUpdate::Restore);
         }
+    }
+
+    pub(crate) fn set_manual_rack_control(
+        &mut self,
+        node: u32,
+        device: u64,
+        param: u16,
+        value: f32,
+    ) {
+        if value.is_finite() {
+            self.apply_rack_change(
+                node,
+                device,
+                param,
+                RackControlUpdate::Manual(value.clamp(0.0, 1.0)),
+            );
+        }
+    }
+
+    pub(super) fn release_rack_control(&mut self, node: u32, device: u64, param: u16) -> bool {
+        self.apply_rack_change(node, device, param, RackControlUpdate::Restore)
     }
 
     pub(super) fn set_rack_macro(
@@ -362,7 +416,12 @@ impl AudioGraph {
         frames: u32,
     ) -> bool {
         value.is_finite()
-            && self.apply_rack_change(node, device, param, MacroChange::Value(value, frames))
+            && self.apply_rack_change(
+                node,
+                device,
+                param,
+                RackControlUpdate::Automation(MacroChange::Value(value, frames)),
+            )
     }
 
     pub(super) fn curve_rack_macro(
@@ -372,7 +431,12 @@ impl AudioGraph {
         param: u16,
         span: AutomationSpan,
     ) -> bool {
-        self.apply_rack_change(node, device, param, MacroChange::Curve(span))
+        self.apply_rack_change(
+            node,
+            device,
+            param,
+            RackControlUpdate::Automation(MacroChange::Curve(span)),
+        )
     }
 
     fn apply_rack_change(
@@ -380,7 +444,7 @@ impl AudioGraph {
         node: u32,
         device: u64,
         param: u16,
-        change: MacroChange,
+        update: RackControlUpdate,
     ) -> bool {
         if param == SELECTOR_PARAM {
             let mut found = false;
@@ -388,7 +452,7 @@ impl AudioGraph {
                 if let Some(selector) = &mut edge.rack_selector
                     && (selector.owner, selector.rack) == (node, device)
                 {
-                    selector.set(change);
+                    selector.update(update);
                     found = true;
                 }
             }
@@ -398,15 +462,28 @@ impl AudioGraph {
         }
         let Some(control) = self
             .rack_macros
-            .iter()
+            .iter_mut()
             .find(|route| (route.owner, route.device, route.param) == (node, device, param))
         else {
             return false;
         };
-        for destination in &control.destinations {
-            destination.apply(&mut self.nodes, &mut self.edges, node, change);
-        }
+        control.update(&mut self.nodes, &mut self.edges, update);
         true
+    }
+}
+
+impl CompiledMacro {
+    fn update(
+        &mut self,
+        nodes: &mut [NodeSpec],
+        edges: &mut [super::Edge],
+        update: RackControlUpdate,
+    ) {
+        if let Some(change) = self.value.update(update) {
+            for destination in &self.destinations {
+                destination.apply(nodes, edges, self.owner, change);
+            }
+        }
     }
 }
 
@@ -754,6 +831,15 @@ mod tests {
             );
             graph.clear_native_effect_automation();
             assert_eq!(graph.render_frame(8), signal.scaled(2.0));
+
+            // A hardware move during the envelope is the new manual value.
+            graph.automate_native_effect(1, rack.uid, 0, 0.0, 0);
+            graph.set_manual_rack_control(1, rack.uid, 0, 0.7);
+            assert_eq!(graph.render_frame(9), signal.scaled(0.5));
+            graph.release_session_native_parameter(1, rack.uid, 0);
+            assert_eq!(graph.render_frame(10), signal.scaled(2.0));
+            graph.set_manual_rack_control(1, rack.uid, 0, 0.2);
+            assert_eq!(graph.render_frame(11), signal.scaled(0.5));
         });
     }
 

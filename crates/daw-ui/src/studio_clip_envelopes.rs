@@ -98,6 +98,13 @@ impl Studio {
                 ))
             }
             AutomationTarget::DeviceParam { device_uid, param } => {
+                if let Some(value) = Self::rack_control_value(track, device_uid, param) {
+                    return Some((
+                        Self::rack_control_node(track, device_uid, param, true)?,
+                        AutomationParam::NativeEffect { device: device_uid, param },
+                        value,
+                    ));
+                }
                 let info = self.device_automation_info(track.id, target)?;
                 let manual = if let Some(instrument) = track
                     .instrument

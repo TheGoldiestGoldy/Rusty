@@ -136,6 +136,12 @@ pub enum EngineCommand {
         device: u64,
         param: u16,
     },
+    SetRackControl {
+        node: u32,
+        device: u64,
+        param: u16,
+        value: f32,
+    },
     NoteOn {
         node: u32,
         note: u8,
@@ -1463,6 +1469,15 @@ impl RenderEngine {
             } => {
                 self.graph
                     .release_session_native_parameter(node, device, param);
+            }
+            EngineCommand::SetRackControl {
+                node,
+                device,
+                param,
+                value,
+            } => {
+                self.graph
+                    .set_manual_rack_control(node, device, param, value);
             }
             EngineCommand::NoteOn {
                 node,

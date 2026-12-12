@@ -2269,6 +2269,9 @@ impl AudioGraph {
     }
 
     pub(crate) fn release_session_native_parameter(&mut self, id: u32, device: u64, param: u16) {
+        if self.release_rack_control(id, device, param) {
+            return;
+        }
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             // The Session graph clears owners before chasing any remaining
             // curves. Other targets on this insert are reinstalled at the

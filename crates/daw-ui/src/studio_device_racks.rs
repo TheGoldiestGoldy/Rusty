@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use daw_core::device_rack::{
-    DeviceRack, MacroTarget, RackDevice, RackInstrument, RackKind, SELECTOR_PARAM,
+    DeviceRack, MACRO_COUNT, MacroTarget, RackDevice, RackInstrument, RackKind, SELECTOR_PARAM,
 };
 
 impl Studio {
@@ -19,6 +19,90 @@ impl Studio {
             Self::rack_audio_input(source)
         } else {
             source
+        }
+    }
+
+    fn rack_control_owner(&self, uid: u64) -> Option<&Track> {
+        self.project
+            .tracks
+            .iter()
+            .find(|track| track.racks.iter().any(|rack| rack.rack(uid).is_some()))
+    }
+
+    fn rack_control_value(track: &Track, uid: u64, param: u16) -> Option<f32> {
+        track
+            .racks
+            .iter()
+            .find_map(|rack| rack.rack(uid))?
+            .control_value(param)
+    }
+
+    fn rack_control_node(track: &Track, uid: u64, param: u16, session: bool) -> Option<u32> {
+        if session && track.kind == TrackKind::Midi {
+            return Self::session_midi_node(track.id).ok().filter(|_| {
+                Self::rack_control_value(track, uid, param).is_some()
+                    && !track
+                        .racks
+                        .iter()
+                        .any(|rack| rack.has_mapping(MacroTarget::Native { uid, param }))
+            });
+        }
+        Self::rack_native_automation_nodes(track, uid, param)
+            .first()
+            .copied()
+    }
+
+    fn set_rack_control(&mut self, track_id: u64, uid: u64, param: u16, value: f32) {
+        let Some(track) = self.project.track_mut(track_id) else {
+            return;
+        };
+        if track.frozen.is_some()
+            || track
+                .racks
+                .iter()
+                .any(|rack| rack.has_mapping(MacroTarget::Native { uid, param }))
+        {
+            return;
+        }
+        let Some(rack) = track.racks.iter_mut().find_map(|rack| rack.rack_mut(uid)) else {
+            return;
+        };
+        if !rack.set_control_value(param, value) {
+            return;
+        }
+        let value = rack.control_value(param).expect("updated rack control");
+        self.dirty = true;
+        self.presets.current.remove(
+            &PresetTarget::Rack {
+                track: track_id,
+                uid,
+            }
+            .key(),
+        );
+        let include_session = self.playback_view == View::Session
+            && track.kind == TrackKind::Midi
+            && !track.session_slots.is_empty();
+        let nodes = [
+            Self::rack_control_node(track, uid, param, false),
+            include_session
+                .then(|| Self::rack_control_node(track, uid, param, true))
+                .flatten(),
+        ];
+        if let Some(driver) = &mut self.driver {
+            for node in nodes.into_iter().flatten() {
+                if driver
+                    .controller()
+                    .immediate(EngineCommand::SetRackControl {
+                        node,
+                        device: uid,
+                        param,
+                        value,
+                    })
+                    .is_err()
+                {
+                    self.fx_rebuild_pending = true;
+                }
+            }
         }
     }
 
@@ -358,19 +442,25 @@ impl Studio {
     }
 
     fn draw_native_rack_card(&mut self, ui: &mut egui::Ui, track_id: u64, rack_uid: u64) {
-        let Some(rack) = self
+        let Some(track) = self
             .project
             .tracks
             .iter()
             .find(|track| track.id == track_id)
-            .and_then(|track| track.racks.iter().find(|rack| rack.uid == rack_uid))
         else {
             return;
         };
+        let Some(rack) = track.racks.iter().find(|rack| rack.uid == rack_uid) else {
+            return;
+        };
         let editing = self.recorder.is_none() && self.midi_take.is_none();
+        let controls_enabled = editing && track.frozen.is_none();
         let can_ungroup = editing && rack.transparent_audio_chain().is_some();
         let mut ungroup = false;
         let mut save = false;
+        let mut edited = None;
+        let mut automate = None;
+        let mut learn = None;
         eg_panel_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let title = if rack.kind == RackKind::Instrument {
@@ -395,6 +485,71 @@ impl Studio {
                     .add_enabled(editing, egui::Button::new("save preset…"))
                     .clicked();
             });
+            let control_enabled = |param| {
+                controls_enabled
+                    && !track.racks.iter().any(|rack| {
+                        rack.has_mapping(MacroTarget::Native {
+                            uid: rack_uid,
+                            param,
+                        })
+                    })
+            };
+            let mut draw_control_menu = |param, response: egui::Response| {
+                response.context_menu(|ui| {
+                    if ui.button("show automation").clicked() {
+                        automate = Some(param);
+                        ui.close();
+                    }
+                    if ui.button("midi learn").clicked() {
+                        learn = Some(param);
+                        ui.close();
+                    }
+                });
+            };
+            ui.horizontal_wrapped(|ui| {
+                for param in 0..MACRO_COUNT as u16 {
+                    let mut value = rack.macros[usize::from(param)].value;
+                    let enabled = control_enabled(param);
+                    let info =
+                        daw_core::params::rack_control_info(param).expect("valid macro index");
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(56.0, 60.0),
+                        egui::Layout::top_down(egui::Align::Center),
+                        |ui| {
+                            ui.set_width(56.0);
+                            let response = ui
+                                .add_enabled_ui(enabled, |ui| eg_knob(ui, &mut value, 30.0, false))
+                                .inner;
+                            ui.label(eg_legend(info.name));
+                            let response = response.on_hover_text(format!(
+                                "{} · {:.0}%",
+                                info.name,
+                                value * 100.0
+                            ));
+                            if response.double_clicked() && enabled {
+                                edited = Some((param, info.default));
+                            } else if response.changed() {
+                                edited = Some((param, value));
+                            }
+                            if enabled {
+                                draw_control_menu(param, response);
+                            }
+                        },
+                    );
+                }
+            });
+            let mut selector = rack.selector;
+            let selector_enabled = control_enabled(SELECTOR_PARAM);
+            let response = ui.add_enabled(
+                selector_enabled,
+                egui::Slider::new(&mut selector, 0..=127).text("chain selector"),
+            );
+            if response.changed() {
+                edited = Some((SELECTOR_PARAM, f32::from(selector) / 127.0));
+            }
+            if selector_enabled {
+                draw_control_menu(SELECTOR_PARAM, response);
+            }
             for chain in &rack.chains {
                 let instrument = chain
                     .instrument
@@ -422,6 +577,24 @@ impl Studio {
                 });
             }
         });
+        if let Some((param, value)) = edited {
+            self.set_rack_control(track_id, rack_uid, param, value);
+        }
+        let target = |param| AutomationTarget::DeviceParam {
+            device_uid: rack_uid,
+            param,
+        };
+        if let Some(param) = automate {
+            self.show_automation_target(ui.ctx(), track_id, target(param));
+        }
+        if let Some(param) = learn {
+            self.midi_learn = Some(MidiLearnArm {
+                target: MidiTarget::Param(target(param)),
+                edit: None,
+                global: false,
+            });
+            self.status = "move a control on a remote port to map the rack control".into();
+        }
         if save {
             self.ensure_presets_loaded();
             self.save_preset_dialog(PresetTarget::Rack {
@@ -842,6 +1015,57 @@ mod device_rack_studio_tests {
         assert!(!studio.project.tracks[0].racks[0].contains_device(child));
         std::fs::remove_file(sfz).unwrap();
         std::fs::remove_file(wav).unwrap();
+    }
+
+    #[test]
+    fn rack_midi_mapping_and_automation_share_the_saved_control_identity() {
+        let (mut studio, mut track, path) = audio_fixture("macro-control");
+        let mut rack = DeviceRack {
+            uid: 3,
+            kind: RackKind::Audio,
+            selector: 0,
+            chains: vec![RackChain::new(4), RackChain::new(5)],
+            macros: Default::default(),
+        };
+        rack.macros[0].mappings.push(MacroMapping {
+            target: MacroTarget::Native {
+                uid: 3,
+                param: SELECTOR_PARAM,
+            },
+            min: 0.0,
+            max: 1.0,
+        });
+        track.racks.push(rack);
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            effects: vec![TrackEffectRef::Rack(3)],
+            ..Default::default()
+        });
+        studio.project.tracks.push(track);
+        studio.selected_track = None;
+        let target = AutomationTarget::DeviceParam {
+            device_uid: 3,
+            param: 0,
+        };
+        studio.midi_apply_param(target, 0.6);
+        assert_eq!(studio.midi_param_value(target), Some(0.6));
+        assert!(!studio.fx_rebuild_pending);
+        let info = studio.device_automation_info(1, target).unwrap();
+        assert_eq!(info.name, "Macro 1");
+        studio.add_automation_lane(1, target);
+        let track = &studio.project.tracks[0];
+        assert_eq!(track.automation[0].target, target);
+        assert_eq!(track.automation[0].points[0].value, 0.6);
+        let (node, param, value) = studio.session_envelope_target(track, target).unwrap();
+        assert_eq!(node, Studio::live_audio_bus_node(1).unwrap());
+        assert_eq!(
+            param,
+            AutomationParam::NativeEffect {
+                device: 3,
+                param: 0
+            }
+        );
+        assert_eq!(value, 0.6);
+        std::fs::remove_file(path).unwrap();
     }
 
     fn assert_held_rack_child_survives_swap(mut studio: Studio, device: BuiltinInstrument) {

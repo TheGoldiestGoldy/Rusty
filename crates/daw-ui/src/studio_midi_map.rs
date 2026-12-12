@@ -232,6 +232,9 @@ impl Studio {
                 Some((self.project.master.volume / 4.0).clamp(0.0, 1.0))
             }
             AutomationTarget::DeviceParam { device_uid, param } => {
+                if let Some(owner) = self.rack_control_owner(device_uid) {
+                    return Self::rack_control_value(owner, device_uid, param);
+                }
                 let track = track?;
                 if let Some(effect) = track.effects.iter().find(|effect| effect.uid == device_uid) {
                     let info = daw_core::params::effect_param_info(effect.kind, param)?;
@@ -302,6 +305,10 @@ impl Studio {
                 self.update_mixer_faders();
             }
             AutomationTarget::DeviceParam { device_uid, param } => {
+                if let Some(owner) = self.rack_control_owner(device_uid).map(|track| track.id) {
+                    self.set_rack_control(owner, device_uid, param, value);
+                    return;
+                }
                 let Some(id) = self.selected_track else { return };
                 let mut native_update: Option<(u64, u16, f32)> = None;
                 let Some(track) = self.project.track_mut(id) else { return };

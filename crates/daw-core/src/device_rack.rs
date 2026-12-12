@@ -361,6 +361,57 @@ impl DeviceRack {
         }
     }
 
+    pub fn rack_mut(&mut self, uid: u64) -> Option<&mut DeviceRack> {
+        if self.uid == uid {
+            return Some(self);
+        }
+        for chain in &mut self.chains {
+            if let Some(RackInstrument::Rack(rack)) = &mut chain.instrument
+                && let Some(nested) = rack.rack_mut(uid)
+            {
+                return Some(nested);
+            }
+            for device in &mut chain.devices {
+                if let RackDevice::Rack(rack) = device
+                    && let Some(nested) = rack.rack_mut(uid)
+                {
+                    return Some(nested);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn control_value(&self, param: u16) -> Option<f32> {
+        if param == SELECTOR_PARAM {
+            Some(f32::from(self.selector) / 127.0)
+        } else {
+            self.macros
+                .get(usize::from(param))
+                .map(|control| control.value)
+        }
+    }
+
+    pub fn set_control_value(&mut self, param: u16, value: f32) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let value = value.clamp(0.0, 1.0);
+        if param == SELECTOR_PARAM {
+            let selector = (value * 127.0).round() as u8;
+            if self.selector != selector {
+                self.selector = selector;
+                return true;
+            }
+        } else if let Some(control) = self.macros.get_mut(usize::from(param))
+            && control.value != value
+        {
+            control.value = value;
+            return true;
+        }
+        false
+    }
+
     pub fn has_target(&self, target: MacroTarget) -> bool {
         use crate::params::{effect_param_info, instrument_param_info};
         if let MacroTarget::Native { uid, param } = target
