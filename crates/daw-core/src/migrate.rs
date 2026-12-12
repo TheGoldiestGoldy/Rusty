@@ -271,7 +271,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     if let Ok(mut project) = serde_json::from_slice::<Project>(bytes)
         && project.schema_version == CURRENT_SCHEMA_VERSION
     {
-        project.validate_racks().map_err(str::to_owned)?;
+        project.validate_racks().map_err(rack_error)?;
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
@@ -287,7 +287,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         // ignored, and the caller keeps the original file untouched.
         let mut project: Project = serde_json::from_value(value)
             .map_err(|error| format!("Project from a newer Rusty cannot be read: {error}"))?;
-        project.validate_racks().map_err(str::to_owned)?;
+        project.validate_racks().map_err(rack_error)?;
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
@@ -300,7 +300,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     let value = migrate(value, file_version)?;
     let mut project: Project =
         serde_json::from_value(value).map_err(|error| format!("Invalid project: {error}"))?;
-    project.validate_racks().map_err(str::to_owned)?;
+    project.validate_racks().map_err(rack_error)?;
     repair_project_device_uids(&mut project);
     Ok(LoadedProject {
         project,
@@ -323,6 +323,15 @@ fn repair_project_device_uids(project: &mut Project) {
 
 /// Serialize a project with the current schema version. `pretty` is for
 /// the main save (readable diffs); autosaves use compact JSON.
+/// A project whose racks are inconsistent is refused whole. Dropping a rack
+/// would silently destroy its macros and branches on the next save, and the
+/// graph compiler assumes validated racks.
+fn rack_error(reason: &str) -> String {
+    format!(
+        "This project has a damaged device rack ({reason}), so it was not opened. The file is unchanged."
+    )
+}
+
 pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, String> {
     project.validate_racks().map_err(str::to_owned)?;
     let value = serde_json::to_value(project).map_err(|error| error.to_string())?;

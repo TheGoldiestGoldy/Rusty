@@ -336,6 +336,23 @@ fn meta_change_label(before: &Project, after: &Project) -> String {
     "Edit project".into()
 }
 
+/// A rack appears either because existing devices were grouped into it, or
+/// because a whole rack was inserted (new instrument rack or a recalled
+/// preset). Grouping moves devices, so the chain does not grow; an inserted
+/// rack adds a reference or fills the instrument position.
+fn added_rack_label(before: &Track, after: &Track) -> &'static str {
+    let refs = |track: &Track| track.device_chain.as_ref().map_or(0, |c| c.effects.len());
+    let instrument_rack =
+        |track: &Track| track.device_chain.as_ref().and_then(|c| c.instrument_rack);
+    if instrument_rack(before).is_none() && instrument_rack(after).is_some() {
+        "Add instrument rack"
+    } else if refs(after) > refs(before) {
+        "Insert rack"
+    } else {
+        "Group devices"
+    }
+}
+
 fn track_change_label(before: &Track, after: &Track) -> String {
     if before.name != after.name {
         return "Rename track".into();
@@ -381,7 +398,7 @@ fn track_change_label(before: &Track, after: &Track) -> String {
     }
     if before.racks != after.racks {
         if before.racks.len() < after.racks.len() {
-            return "Group devices".into();
+            return added_rack_label(before, after).into();
         }
         if before.racks.len() > after.racks.len() {
             return "Ungroup devices".into();

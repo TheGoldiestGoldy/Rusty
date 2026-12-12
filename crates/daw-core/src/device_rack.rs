@@ -23,7 +23,6 @@ pub enum RackKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DeviceRack {
     pub uid: u64,
     pub kind: RackKind,
@@ -34,7 +33,6 @@ pub struct DeviceRack {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RackChain {
     pub uid: u64,
     pub name: String,
@@ -80,7 +78,6 @@ pub enum RackDevice {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RackMacro {
     pub value: f32,
     #[serde(default)]
@@ -88,7 +85,6 @@ pub struct RackMacro {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MacroMapping {
     pub target: MacroTarget,
     pub min: f32,
@@ -108,7 +104,7 @@ impl MacroMapping {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum MacroTarget {
     Native { uid: u64, param: u16 },
     Plugin { uid: u64, param: u32 },
@@ -1306,6 +1302,63 @@ mod tests {
             }
         );
         assert_eq!(project.ab_side(1, 11), AbSide::B);
+    }
+
+    #[test]
+    fn undo_labels_tell_grouping_from_inserting_racks() {
+        use crate::snapshot::ProjectSnapshot;
+        let label = |before: &Project, after: &Project| {
+            ProjectSnapshot::new(before).change_label(&ProjectSnapshot::new(after))
+        };
+        let mut grouped = project();
+        let before = grouped.clone();
+        let uid = grouped
+            .group_effects(1, &[TrackEffectRef::Builtin(10)])
+            .unwrap();
+        assert_eq!(label(&before, &grouped), "Group devices");
+        let preset = grouped.tracks[0]
+            .racks
+            .iter()
+            .find(|r| r.uid == uid)
+            .unwrap()
+            .clone();
+        let mut inserted = grouped.clone();
+        inserted.insert_rack_preset(1, &preset).unwrap();
+        assert_eq!(label(&grouped, &inserted), "Insert rack");
+        let mut keys = Project::new("Keys", Tempo::default());
+        keys.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        let before = keys.clone();
+        keys.create_instrument_rack(1).unwrap();
+        assert_eq!(label(&before, &keys), "Add instrument rack");
+    }
+
+    #[test]
+    fn a_newer_schema_file_with_unknown_rack_fields_opens_read_only() {
+        let mut project = project();
+        project
+            .group_effects(1, &[TrackEffectRef::Builtin(10)])
+            .unwrap();
+        let mut value = serde_json::to_value(&project).unwrap();
+        value["schema_version"] = serde_json::Value::from(crate::CURRENT_SCHEMA_VERSION + 1);
+        let rack = &mut value["tracks"][0]["racks"][0];
+        rack["future_rack_field"] = true.into();
+        rack["chains"][0]["future_chain_field"] = 1.into();
+        rack["macros"][0]["future_macro_field"] = 1.into();
+        let loaded = crate::load_project_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(loaded.read_only.is_some());
+        assert_eq!(loaded.project.tracks[0].racks.len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_rack_refuses_the_project_with_a_plain_message() {
+        let mut project = project();
+        project
+            .group_effects(1, &[TrackEffectRef::Builtin(10)])
+            .unwrap();
+        project.tracks[0].device_chain = None;
+        let bytes = serde_json::to_vec(&project).unwrap();
+        let error = crate::load_project_bytes(&bytes).expect_err("must refuse");
+        assert!(error.contains("damaged device rack"), "{error}");
     }
 
     #[test]
