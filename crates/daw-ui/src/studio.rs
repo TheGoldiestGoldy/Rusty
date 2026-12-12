@@ -535,6 +535,14 @@ pub struct Studio {
     pending_arrange_scroll: Option<f32>,
     pending_piano_scroll: Option<f32>,
     pending_audio_scroll: Option<f32>,
+    /// Loop tempo of prepared sources, analysed off the UI thread.
+    tempo_analyses: TempoAnalyses,
+    /// File whose detected tempo is announced once its analysis finishes.
+    import_tempo_notice: Option<PathBuf>,
+    /// Warp marker selected in the audio editor: clip id and source frame.
+    warp_marker_selected: Option<(u64, u64)>,
+    /// Warp marker drag in progress; the project changes on release.
+    warp_marker_drag: Option<WarpMarkerDrag>,
     /// Bottom editor area, so keyboard zoom can tell which editor is meant.
     detail_rect: Rect,
     /// Track move or rubber band in progress on the Arrangement.
@@ -1341,6 +1349,10 @@ impl Studio {
             pending_arrange_scroll: None,
             pending_piano_scroll: None,
             pending_audio_scroll: None,
+            tempo_analyses: TempoAnalyses::new(),
+            import_tempo_notice: None,
+            warp_marker_selected: None,
+            warp_marker_drag: None,
             detail_rect: Rect::NOTHING,
             arrange_gesture: None,
             folded_arrangement_groups: HashSet::new(),
@@ -1512,6 +1524,10 @@ impl Studio {
                 path.display()
             ));
         }
+        // The path now holds different audio: drop its old tempo analysis.
+        if let Some(replaced) = self.media.get(path) {
+            self.tempo_analyses.forget(replaced.asset.id());
+        }
         self.media.insert(path.to_path_buf(), prepared);
         Ok(())
     }
@@ -1527,9 +1543,15 @@ impl Studio {
                 .any(|t| t.id == *id && t.kind == TrackKind::Audio)
         });
         if let Some(track_id) = selected_audio {
-            self.session_append_audio(track_id, path);
+            self.session_append_audio(track_id, path.clone());
         } else {
-            self.add_audio(path);
+            self.add_audio(path.clone());
+        }
+        // Measure the tempo in the background and say what was found. The
+        // estimate is shown only; the clip and the project stay as imported.
+        if self.media.contains_key(&path) {
+            self.import_tempo_notice = Some(path);
+            self.poll_import_tempo();
         }
     }
 
@@ -5237,6 +5259,7 @@ include!("studio_midi_fx_editor.rs");
 include!("studio_midi_fx_preview.rs");
 include!("studio_beat_fx.rs");
 include!("studio_audio_editor.rs");
+include!("studio_warp_markers.rs");
 include!("studio_plugin_discovery.rs");
 include!("studio_plugin_manager.rs");
 include!("studio_plugin_render.rs");
