@@ -720,6 +720,14 @@ impl Project {
         })
     }
 
+    /// Add one default sine branch in an empty MIDI instrument position.
+    pub fn create_instrument_rack(&mut self, track_id: u64) -> Result<u64, &'static str> {
+        // These are template IDs. Preset insertion assigns project IDs.
+        let mut rack = DeviceRack::new(1, 2, RackKind::Instrument);
+        rack.chains[0].instrument = Some(RackInstrument::Sine);
+        self.insert_rack_preset(track_id, &rack)
+    }
+
     /// Assign a destination to one macro. Reassigning it within this rack keeps
     /// the endpoints, and the complete edit is rejected if the target is invalid.
     pub fn map_rack_parameter(

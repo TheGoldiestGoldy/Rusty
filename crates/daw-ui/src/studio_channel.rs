@@ -121,6 +121,15 @@ impl Studio {
             self.group_selected_native_devices(ui.ctx(), track_id);
             return;
         }
+        let can_create_rack = self.project.tracks.iter().find(|track| track.id == track_id)
+            .is_some_and(track_can_create_instrument_rack)
+            && self.recorder.is_none() && self.midi_take.is_none();
+        if can_create_rack && ui.button("add instrument rack").clicked() {
+            if let Err(error) = self.create_channel_instrument_rack(track_id) {
+                self.error = Some(error.into());
+            }
+            return;
+        }
         let zone = ui.available_rect_before_wrap();
         let mut drop = None;
         egui::ScrollArea::vertical().id_salt(("channel_chain", track_id)).show(ui, |ui| {

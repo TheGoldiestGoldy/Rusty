@@ -20,9 +20,14 @@ impl Studio {
     }
 
     fn prune_instrument_handles(&mut self) {
-        let keys: std::collections::HashSet<_> = self.project.tracks.iter()
+        let mut keys: std::collections::HashSet<_> = self.project.tracks.iter()
             .filter_map(|track| Some((track.id, track.instrument.as_ref()?.uid)))
             .collect();
+        for track in &self.project.tracks {
+            for rack in &track.racks {
+                visit_rack_instruments(rack, &mut |device| { keys.insert((track.id, device.uid)); });
+            }
+        }
         self.lnf1_handles.retain(|key, _| keys.contains(key));
         self.native_handles.retain(|key, _| keys.contains(key));
         self.drum_rack_handles.retain(|key, _| keys.contains(key));
@@ -36,6 +41,15 @@ impl Studio {
         self.drum_rack_handles.clear();
         self.sampler_handles.clear();
         self.multi_handles.clear();
+    }
+
+    fn can_assign_flat_instrument(&mut self, track_id: u64) -> bool {
+        let uses_rack = self.project.tracks.iter().find(|track| track.id == track_id)
+            .and_then(Self::instrument_rack).is_some();
+        if uses_rack {
+            self.status = "select a chain inside the instrument rack to choose an instrument".into();
+        }
+        !uses_rack
     }
 }
 

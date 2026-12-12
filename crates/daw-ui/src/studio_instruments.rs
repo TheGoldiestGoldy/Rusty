@@ -195,6 +195,9 @@ impl Studio {
     /// needed; once loaded, a running track swaps its synthesizer through the
     /// lock-free handle without rebuilding the graph.
     fn assign_instrument(&mut self, track_id: u64, bank: &str, preset: InstrumentPreset) {
+        if !self.can_assign_flat_instrument(track_id) {
+            return;
+        }
         {
             let Some(track) = self.project.track_mut(track_id) else { return };
             track.instrument = Some(BuiltinInstrument::new(bank, preset.name));

@@ -1160,6 +1160,68 @@ mod device_rack_studio_tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn instrument_rack_creation_accepts_native_branches_and_protects_the_track_slot() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Instrument rack editor", Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.create_channel_instrument_rack(1).unwrap();
+        let rack = Studio::instrument_rack(&studio.project.tracks[0]).unwrap();
+        let uid = rack.uid;
+        let first = rack.chains[0].uid;
+        let native = daw_engine::NativeKind::Poly;
+        studio
+            .apply_rack_edit(
+                1,
+                uid,
+                RackEdit::SetInstrument {
+                    chain: first,
+                    instrument: Box::new(BuiltinInstrument::native(
+                        native.bank(),
+                        "Poly",
+                        native.default_values(),
+                    )),
+                },
+            )
+            .unwrap();
+        studio
+            .apply_rack_edit(
+                1,
+                uid,
+                RackEdit::Zones {
+                    chain: first,
+                    selector: None,
+                    key: Some([0, 60]),
+                    velocity: None,
+                },
+            )
+            .unwrap();
+        studio.apply_rack_edit(1, uid, RackEdit::AddChain).unwrap();
+        let second = studio.project.tracks[0].racks[0].chains[1].uid;
+        studio
+            .apply_rack_edit(
+                1,
+                uid,
+                RackEdit::Zones {
+                    chain: second,
+                    selector: None,
+                    key: Some([61, 127]),
+                    velocity: Some([80, 127]),
+                },
+            )
+            .unwrap();
+        let with_rack = studio.project.clone();
+        studio.assign_native_device(daw_engine::NativeKind::Piano, 0);
+        assert_eq!(studio.project, with_rack);
+        assert!(studio.create_channel_instrument_rack(1).is_err());
+        assert_eq!(studio.project, with_rack);
+        assert!(studio.compiled_graph_with_live(false).is_ok());
+    }
+
     fn assert_held_rack_child_survives_swap(mut studio: Studio, device: BuiltinInstrument) {
         studio.project = Project::new("Held rack voice", Tempo::default());
         let mut chain = RackChain::new(3);

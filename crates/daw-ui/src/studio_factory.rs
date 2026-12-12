@@ -854,6 +854,9 @@ impl Studio {
             name: name.to_string(),
             ..MultiSamplerState::default()
         };
+        if !self.can_assign_flat_instrument(track_id) {
+            return;
+        }
         if let Some(track) = self.project.track_mut(track_id) {
             track.instrument = Some(BuiltinInstrument::multisampler(state));
             track.name = name.to_string();

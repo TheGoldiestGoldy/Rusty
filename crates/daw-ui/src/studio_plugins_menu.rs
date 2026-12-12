@@ -281,6 +281,10 @@ impl Studio {
             return;
         }
         let Some(track) = self.project.tracks.iter().find(|track| track.id == target.track_id) else { return };
+        if !track.racks.is_empty() {
+            self.status = "rack tracks currently support native devices".into();
+            return;
+        }
         if self.view == View::Arrangement && track.frozen.is_some() {
             self.status = "unfreeze the track before changing arrangement devices".into();
             return;

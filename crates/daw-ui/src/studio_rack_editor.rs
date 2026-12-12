@@ -3,6 +3,10 @@ use daw_core::device_rack::{MAX_RACK_CHAINS, MacroMapping, RackChain};
 
 enum RackEdit {
     AddChain,
+    SetInstrument {
+        chain: u64,
+        instrument: Box<BuiltinInstrument>,
+    },
     AddEffect {
         chain: u64,
         kind: BuiltinEffectKind,
@@ -47,6 +51,25 @@ fn rack_chain_mut(rack: &mut DeviceRack, uid: u64) -> Result<&mut RackChain, &'s
 }
 
 impl Studio {
+    fn create_channel_instrument_rack(&mut self, track_id: u64) -> Result<(), &'static str> {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            return Err("finish the take before changing the rack");
+        }
+        let track = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .ok_or("track not found")?;
+        if !track_can_create_instrument_rack(track) {
+            return Err("an instrument rack needs an empty MIDI instrument slot");
+        }
+        self.project.create_instrument_rack(track_id)?;
+        self.dirty = true;
+        self.fx_rebuild_pending = true;
+        Ok(())
+    }
+
     fn apply_rack_edit(
         &mut self,
         track_id: u64,
@@ -65,6 +88,13 @@ impl Studio {
             }
             edit => self.project.edit_rack(track_id, rack_uid, |rack| {
                 match edit {
+                    RackEdit::SetInstrument { chain, instrument } => {
+                        let chain = rack_chain_mut(rack, chain)?;
+                        if !matches!(chain.instrument, Some(RackInstrument::Sine)) {
+                            return Err("the branch already has an instrument");
+                        }
+                        chain.instrument = Some(RackInstrument::Native(instrument));
+                    }
                     RackEdit::AddEffect { chain, kind } => {
                         rack_chain_mut(rack, chain)?
                             .devices
@@ -134,6 +164,19 @@ impl Studio {
     }
 }
 
+fn track_can_create_instrument_rack(track: &Track) -> bool {
+    track.kind == TrackKind::Midi
+        && track.frozen.is_none()
+        && track.instrument.is_none()
+        && track.live_inserts.is_empty()
+        && Studio::instrument_rack(track).is_none()
+        && track
+            .effects
+            .iter()
+            .all(|effect| effect.sidechain.is_none())
+        && track.racks.iter().all(native_rack_supported)
+}
+
 fn rack_editor(ui: &mut egui::Ui, rack: &DeviceRack, enabled: bool) -> Option<RackEdit> {
     let mut edit = None;
     for chain in &rack.chains {
@@ -161,6 +204,39 @@ fn rack_editor(ui: &mut egui::Ui, rack: &DeviceRack, enabled: bool) -> Option<Ra
                         RackInstrument::Plugin(device) => &device.class_id,
                         RackInstrument::Rack(_) => "instrument rack",
                     });
+                    if matches!(instrument, RackInstrument::Sine) {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.menu_button("choose instrument", |ui| {
+                                let mut choose = |instrument| {
+                                    edit = Some(RackEdit::SetInstrument {
+                                        chain: chain.uid,
+                                        instrument: Box::new(instrument),
+                                    });
+                                };
+                                for kind in daw_engine::NativeKind::ALL {
+                                    if ui.button(kind.code()).clicked() {
+                                        let preset = &kind.presets()[0];
+                                        choose(BuiltinInstrument::native(
+                                            kind.bank(),
+                                            preset.name,
+                                            preset.values.to_vec(),
+                                        ));
+                                        ui.close();
+                                    }
+                                }
+                                if ui.button("LNF-1").clicked() {
+                                    choose(BuiltinInstrument::lnf1(
+                                        *daw_engine::Lnf1Params::default().values(),
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button("Drum Rack").clicked() {
+                                    choose(BuiltinInstrument::drum_rack(default_drum_rack()));
+                                    ui.close();
+                                }
+                            });
+                        });
+                    }
                 }
                 for device in &chain.devices {
                     match device {
