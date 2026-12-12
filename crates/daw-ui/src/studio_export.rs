@@ -2062,7 +2062,8 @@ mod export_tests {
         );
         let fixed_peak = (93_000_usize..99_000)
             .max_by(|a,b| exported[a * 2].abs().total_cmp(&exported[b * 2].abs())).unwrap();
-        assert!(exported[fixed_peak * 2].abs() > 0.01 && fixed_peak.abs_diff(96_000) <= 1_000,
+        assert!(moved_peak >= 0.70, "moved attack lost level: {moved_peak}");
+        assert!(exported[fixed_peak * 2].abs() >= 0.70 && fixed_peak.abs_diff(96_000) <= 1_000,
             "unchanged source frame 128000 targeted 96000, measured {fixed_peak}");
         println!("WARP_MARKER fixed_expected=96000 fixed_measured={fixed_peak} expected=72000 measured={moved_knot_peak} old_window_peak={old_location_peak} moved_window_peak={moved_peak}");
 

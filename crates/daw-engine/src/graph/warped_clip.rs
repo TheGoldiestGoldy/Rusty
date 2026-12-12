@@ -220,10 +220,100 @@ struct Geometry {
     map: Option<Arc<WarpPlaybackMap>>,
 }
 
+/// Isolated percussive onsets can be positioned directly. Sending the same
+/// onset through the spectral windows would produce a second, smeared attack.
+struct Attack {
+    source: usize,
+    output: u64,
+    length: usize,
+}
+
+struct WarpSource {
+    pcm: Arc<[StereoFrame]>,
+    attacks: Vec<Attack>,
+}
+
+impl WarpSource {
+    fn new(pcm: Arc<[StereoFrame]>, map: Option<&WarpPlaybackMap>, rate: u32) -> Self {
+        let mut attacks = Vec::new();
+        if let Some(map) = map {
+            let quiet = |f: &StereoFrame| f.left.abs().max(f.right.abs()) <= 1e-6;
+            // Keep the tonal path for sustained sounds. A direct attack must
+            // begin after silence and return to silence within ten milliseconds.
+            let guard = (rate as usize / 1000).max(1);
+            let limit = guard * 10;
+            for pair in map.points().windows(2) {
+                let point = pair[0];
+                let Ok(start) = usize::try_from(point.source_frame) else {
+                    continue;
+                };
+                if start >= pcm.len()
+                    || quiet(&pcm[start])
+                    || !pcm[start.saturating_sub(guard)..start].iter().all(quiet)
+                {
+                    continue;
+                }
+                let stop = pcm.len().min(start.saturating_add(limit + guard));
+                let Some(length) = pcm[start..stop]
+                    .windows(guard)
+                    .position(|w| w.iter().all(quiet))
+                else {
+                    continue;
+                };
+                if length > limit
+                    || length as u64 > pair[1].source_frame - point.source_frame
+                    || length as u64 > pair[1].output_frame - point.output_frame
+                {
+                    continue;
+                }
+                attacks.push(Attack {
+                    source: start,
+                    output: point.output_frame,
+                    length,
+                });
+            }
+        }
+        Self { pcm, attacks }
+    }
+
+    fn read(&self, start: u64, out: &mut [&mut [f32]]) {
+        read_source(&self.pcm, start, out);
+        let end = start.saturating_add(out[0].len() as u64);
+        let first = self
+            .attacks
+            .partition_point(|a| (a.source + a.length) as u64 <= start);
+        for attack in self.attacks[first..]
+            .iter()
+            .take_while(|a| (a.source as u64) < end)
+        {
+            let from = (attack.source as u64).saturating_sub(start) as usize;
+            let to = ((attack.source + attack.length) as u64).min(end) - start;
+            for channel in out.iter_mut() {
+                channel[from..to as usize].fill(0.0);
+            }
+        }
+    }
+
+    fn mix_attacks(&self, start: u64, left: &mut [f32], right: &mut [f32]) {
+        let end = start.saturating_add(left.len() as u64);
+        let first = self
+            .attacks
+            .partition_point(|a| a.output + a.length as u64 <= start);
+        for a in self.attacks[first..].iter().take_while(|a| a.output < end) {
+            for frame in start.max(a.output)..end.min(a.output + a.length as u64) {
+                let input = self.pcm[a.source + (frame - a.output) as usize];
+                let i = (frame - start) as usize;
+                left[i] += input.left;
+                right[i] += input.right;
+            }
+        }
+    }
+}
+
 /// Worker-owned rendering state, behind the job's mutex.
 struct Work {
     adapter: GridStretcher,
-    source: Arc<[StereoFrame]>,
+    source: WarpSource,
     geometry: Geometry,
     /// Output frames discarded after each (re)start.
     skip: usize,
@@ -381,7 +471,7 @@ impl WarpedLaneClip {
         });
         let mut work = Work {
             adapter,
-            source,
+            source: WarpSource::new(source, map.as_deref(), sample_rate),
             geometry: Geometry {
                 source_offset: placement.source_offset_frames,
                 length,
@@ -688,12 +778,12 @@ impl Work {
                     *output += daw_stretch::QUANTUM as i128;
                     speed
                 },
-                |start, out| read_source(&self.source, start, out),
+                |start, out| self.source.read(start, out),
             );
         } else {
             let _ = self.adapter.render(
                 &mut [&mut self.left[..n], &mut self.right[..n]],
-                |start, out| read_source(&self.source, start, out),
+                |start, out| self.source.read(start, out),
             );
         }
         if self.adapter.resets() != self.resets {
@@ -713,6 +803,8 @@ impl Work {
             renders.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        self.source
+            .mix_attacks(self.write, &mut self.left[..n], &mut self.right[..n]);
         for i in 0..n {
             let bits =
                 (u64::from(self.left[i].to_bits()) << 32) | u64::from(self.right[i].to_bits());
@@ -819,14 +911,19 @@ impl Work {
                         quantum_output += daw_stretch::QUANTUM as i128;
                         speed
                     },
-                    |start, out| read_source(&self.source, start, out),
+                    |start, out| self.source.read(start, out),
                 );
             } else {
                 let _ = self.seam_adapter.render(
                     &mut [&mut self.left[..n], &mut self.right[..n]],
-                    |start, out| read_source(&self.source, start, out),
+                    |start, out| self.source.read(start, out),
                 );
             }
+            self.source.mix_attacks(
+                target + done as u64,
+                &mut self.left[..n],
+                &mut self.right[..n],
+            );
             for i in 0..n {
                 let bits =
                     (u64::from(self.left[i].to_bits()) << 32) | u64::from(self.right[i].to_bits());
@@ -849,14 +946,14 @@ impl Work {
 /// Starts `adapter` at `source_frame` and discards `skip` output frames.
 fn prime_adapter(
     adapter: &mut GridStretcher,
-    source: &[StereoFrame],
+    source: &WarpSource,
     params: WarpParams,
     skip: usize,
     source_frame: u64,
     left: &mut [f32],
     right: &mut [f32],
 ) -> bool {
-    let read = |start: u64, out: &mut [&mut [f32]]| read_source(source, start, out);
+    let read = |start: u64, out: &mut [&mut [f32]]| source.read(start, out);
     if adapter
         .start(source_frame, params.speed, params.semitones, read)
         .is_err()
