@@ -2244,7 +2244,10 @@ pub enum ClipKind {
 /// Time-stretch mode for an Audio clip. `Off` and `Repitch` keep the
 /// varispeed path, bit-identical to before warp existed. `Tonal` and
 /// `Texture` (a preset of the same stretcher) change length only through
-/// the stretch ratio. Beats has no transient engine yet and is not offered.
+/// the stretch ratio. `Beats` (schema 18) slices the source at its
+/// transients and plays every slice at its original speed and pitch from
+/// its warped position; it does not use the stretcher. The legacy
+/// `AudioClip::warped` flag is not migrated to `Beats`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WarpMode {
     #[default]
@@ -2252,6 +2255,7 @@ pub enum WarpMode {
     Repitch,
     Tonal,
     Texture,
+    Beats,
 }
 
 /// Optional per-clip warp block, omitted when absent. Older builds ignore
@@ -2566,12 +2570,35 @@ impl AudioClip {
             .then_some(warp)
     }
 
-    /// True when the clip asks for a stretch mode this build cannot render
-    /// on the clip's path. Shown to the user; the clip plays unwarped.
+    /// Beats settings the engine can render for this clip: a forward clip
+    /// with no varispeed and, when following tempo, a valid source BPM.
+    /// `None` keeps the clip on its existing path. Beats never uses the
+    /// stretcher, so it is not part of [`Self::stretch_settings`].
+    pub fn beats_settings(&self) -> Option<&WarpSettings> {
+        let warp = self.warp.as_ref()?;
+        (warp.mode == WarpMode::Beats
+            && (!warp.follow_tempo
+                || warp
+                    .source_bpm
+                    .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0))
+            && !self.reversed
+            && self.playback_rate() == 1.0)
+            .then_some(warp)
+    }
+
+    /// Warp settings that move the clip's audio against the timeline (ratio,
+    /// follow tempo or a saved map): a renderable stretch or Beats clip.
+    pub fn timing_warp_settings(&self) -> Option<&WarpSettings> {
+        self.stretch_settings().or_else(|| self.beats_settings())
+    }
+
+    /// True when the clip asks for a warp mode that changes its timing. If
+    /// the clip's path cannot render it, the user is told and the clip plays
+    /// unwarped.
     pub fn warp_requested(&self) -> bool {
         matches!(
             self.warp.as_ref().map(|warp| warp.mode),
-            Some(WarpMode::Tonal | WarpMode::Texture)
+            Some(WarpMode::Tonal | WarpMode::Texture | WarpMode::Beats)
         )
     }
 
@@ -2845,8 +2872,42 @@ mod tests {
         for mode in [WarpMode::Off, WarpMode::Repitch] {
             let plain = warp_clip(mode);
             assert!(plain.stretch_settings().is_none());
+            assert!(plain.timing_warp_settings().is_none());
             assert!(!plain.warp_requested());
         }
+    }
+
+    #[test]
+    fn beats_clips_slice_instead_of_stretching_and_round_trip() {
+        let beats = warp_clip(WarpMode::Beats);
+        assert!(
+            beats.stretch_settings().is_none(),
+            "Beats never uses the stretcher"
+        );
+        assert!(beats.beats_settings().is_some());
+        assert!(beats.timing_warp_settings().is_some());
+        assert!(beats.warp_requested());
+        assert!(warp_clip(WarpMode::Tonal).beats_settings().is_none());
+
+        let mut reversed = warp_clip(WarpMode::Beats);
+        reversed.reversed = true;
+        assert!(reversed.beats_settings().is_none());
+        let mut varispeed = warp_clip(WarpMode::Beats);
+        varispeed.fine_cents = 10.0;
+        assert!(varispeed.beats_settings().is_none());
+        let mut missing_bpm = warp_clip(WarpMode::Beats);
+        missing_bpm.warp.as_mut().unwrap().follow_tempo = true;
+        assert!(missing_bpm.beats_settings().is_none());
+        missing_bpm.warp.as_mut().unwrap().source_bpm = Some(90.0);
+        assert!(missing_bpm.beats_settings().is_some());
+
+        let json = serde_json::to_string(&beats).unwrap();
+        assert!(json.contains("\"mode\":\"Beats\""), "{json}");
+        assert_eq!(serde_json::from_str::<AudioClip>(&json).unwrap(), beats);
+        // The legacy flag keeps its meaning: it does not select Beats.
+        let legacy: AudioClip =
+            serde_json::from_str(r#"{"source":"a.wav","warped":true}"#).unwrap();
+        assert!(legacy.warp.is_none() && !legacy.warp_requested());
     }
 
     #[test]

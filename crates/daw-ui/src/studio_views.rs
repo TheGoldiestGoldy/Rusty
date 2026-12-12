@@ -770,7 +770,7 @@ impl Studio {
                     });
                     ui.add_space(metrics.group_gap);
                     // Position LCD: bars.beats.sixteenths + clock.
-                    let tick = self.tick_at_frame(self.playhead_frame);
+                    let tick = self.playback_tick_at(self.playhead_frame);
                     let changes = &self.project.meter_changes;
                     let initial = self.project.time_signature;
                     let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial, tick);
@@ -795,7 +795,7 @@ impl Studio {
                     eg_scanlines(&painter, lcd);
                     lcd_response.help("POSITION", "playhead position in bars and in time.");
                     // Tempo LCD: drag the BPM up/down.
-                    let bpm = self.project.tempo_map.bpm_at(MusicalTime::from_ticks(tick))
+                    let bpm = self.playback_tempo_map().bpm_at(MusicalTime::from_ticks(tick))
                         .unwrap_or(120.0);
                     let (tempo_rect, _) = ui.allocate_exact_size(Vec2::new(metrics.tempo_lcd, 46.0), Sense::hover());
                     let painter = ui.painter_at(tempo_rect);
@@ -1483,7 +1483,7 @@ impl Studio {
         let meter_changes = &self.project.meter_changes;
         let initial_meter = self.project.time_signature;
         let frames_per_tick = self.sample_rate as f64 * seconds_per_beat / PPQ as f64;
-        let play_tick = self.tick_at_frame(self.playhead_frame);
+        let play_tick = self.playback_tick_at(self.playhead_frame);
         // Automation point selection and the paste position, snapshotted for
         // the lane loop inside the scroll closure.
         let automation_selected_snapshot = self.automation_selected.clone();
@@ -1988,7 +1988,7 @@ impl Studio {
                                         .round().max(1.0) as u64;
                                     let f_in = u64::from(a.fade_in_ms) * u64::from(self.sample_rate) / 1000;
                                     let f_out = u64::from(a.fade_out_ms) * u64::from(self.sample_rate) / 1000;
-                                    let resolved_map = if a.stretch_settings().is_some() {
+                                    let resolved_map = if arrangement_warp_supported(a, audio) {
                                         a.warp.as_ref().and_then(|warp| {
                                         resolved_warp_map(
                                             warp,

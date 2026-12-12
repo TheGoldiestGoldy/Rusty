@@ -23,6 +23,7 @@ pub mod lnf1;
 pub mod loudness;
 pub mod media;
 pub mod midi_capture;
+pub mod midi_clock;
 pub mod midi_fx;
 pub mod monitor;
 pub mod multisample;
@@ -60,10 +61,10 @@ pub use engine::{
     RenderEngine, ScheduledCommand, ScopeRing, create_engine,
 };
 pub use graph::{
-    AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, LaneClipPlacement,
-    LaneClipSource, MAX_BLOCK, MAX_OUTPUT_PAIRS, NodeKind, NodeSpec, OfflineLaneClip, Route,
-    Source, StereoFrame, StreamedLaneClip, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap,
-    WarpedLaneClip,
+    AudioGraph, BeatSlice, BeatsLaneClip, ClipLane, ClipPlayback, GraphBuilder, GraphError,
+    LaneClip, LaneClipPlacement, LaneClipSource, MAX_BLOCK, MAX_OUTPUT_PAIRS, NodeKind, NodeSpec,
+    OfflineLaneClip, Route, Source, StereoFrame, StreamedLaneClip, WarpMapPoint, WarpMode,
+    WarpParams, WarpPlaybackMap, WarpedLaneClip, detect_beat_onsets,
 };
 pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{
