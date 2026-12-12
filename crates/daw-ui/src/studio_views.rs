@@ -640,8 +640,8 @@ impl Studio {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(egui::RichText::new("RUSTY").font(eg_display(24.0)).color(EG_BONE));
-                            ui.label(egui::RichText::new(".").font(eg_display(24.0)).color(EG_EMBER));
+                            eg_heading(ui, "RUSTY", eg_display(24.0), EG_PHOSPHOR);
+                            ui.label(egui::RichText::new(".").font(FontId::new(24.0, egui::FontFamily::Name(EG_FONT_LABEL.into()))).color(EG_EMBER));
                         });
                         ui.label(egui::RichText::new(format!("{} · {}",
                             crate::RUSTY_DISPLAY_VERSION, crate::RUSTY_BUILD_SHA).to_uppercase())
@@ -2397,7 +2397,7 @@ impl Studio {
                 painter.rect_filled(Rect::from_min_size(master.min,
                     Vec2::new(3.0, master.height())), 0.0, EG_EMBER);
                 painter.text(master.min + Vec2::new(14.0, 18.0),
-                    egui::Align2::LEFT_TOP, "MASTER", eg_display(14.0), EG_BONE);
+                    egui::Align2::LEFT_TOP, "MASTER", eg_display(14.0), EG_PHOSPHOR);
                 painter.text(master.min + Vec2::new(14.0, 42.0),
                     egui::Align2::LEFT_TOP, "STEREO OUT · 0 dB", eg_mono(9.0), EG_ASH);
                 eg_segment_meter(&painter, Rect::from_min_size(

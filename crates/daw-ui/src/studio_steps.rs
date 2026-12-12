@@ -434,7 +434,7 @@ impl Studio {
 
         // ---- toolbar
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("STEP SEQUENCER").font(eg_display(13.0)).color(EG_BONE));
+            eg_heading(ui, "STEP SEQUENCER", eg_display(13.0), EG_PHOSPHOR);
             let count = notes.iter().filter(|n| visible_note_span(n, clip_ticks).is_some()).count();
             ui.label(egui::RichText::new(format!("{count:02} NOTES")).font(eg_mono(9.5)).color(EG_ASH))
                 .help("NOTES", "number of notes in this clip.");

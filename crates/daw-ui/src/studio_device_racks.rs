@@ -477,11 +477,7 @@ impl Studio {
                 } else {
                     "rack"
                 };
-                ui.label(
-                    egui::RichText::new(title)
-                        .font(eg_display(13.0))
-                        .color(EG_BONE),
-                );
+                eg_heading(ui, title, eg_display(13.0), EG_PHOSPHOR);
                 if rack.kind == RackKind::Audio {
                     ungroup = ui
                         .add_enabled(can_ungroup, egui::Button::new("ungroup"))

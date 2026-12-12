@@ -1408,7 +1408,7 @@ impl Studio {
                 painter.rect_filled(Rect::from_min_size(master_rect.min,
                     Vec2::new(3.0, master_rect.height())), 0.0, EG_EMBER);
                 painter.text(master_rect.min + Vec2::new(11.0, 9.0),
-                    egui::Align2::LEFT_TOP, "MASTER", eg_display(12.0), EG_BONE);
+                    egui::Align2::LEFT_TOP, "MASTER", eg_display(12.0), EG_PHOSPHOR);
                 painter.text(master_rect.min + Vec2::new(11.0, 27.0),
                     egui::Align2::LEFT_TOP, "STEREO", eg_mono(8.5), EG_ASH);
                 eg_segment_meter(&painter, Rect::from_min_size(

@@ -333,7 +333,7 @@ impl Boot {
             shown_at: None,
         };
         boot.seq.start(BootStage::Fonts, Instant::now());
-        boot.details[BootStage::Fonts.index()] = "ARCHIVO · IBM PLEX MONO".into();
+        boot.details[BootStage::Fonts.index()] = "FAMILJEN · DOTO · RED HAT MONO".into();
         boot
     }
 

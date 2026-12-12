@@ -125,11 +125,7 @@ impl Studio {
         // minimum dock height the selected device and Expand stay together.
         let title = midi_fx_title(effects[position].kind);
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(title)
-                    .font(eg_display(18.0))
-                    .color(EG_BONE),
-            );
+            eg_heading(ui, title, eg_display(18.0), EG_PHOSPHOR);
             if let Some(previous) = editor.dock_height {
                 if ui.button("dock editor").clicked() {
                     self.detail_height = previous;

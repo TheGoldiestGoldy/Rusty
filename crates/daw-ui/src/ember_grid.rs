@@ -19,6 +19,9 @@ const EG_ASH: Color32 = Color32::from_rgb(139, 135, 128);
 const EG_SMOKE: Color32 = Color32::from_rgb(79, 77, 73);
 const EG_EMBER: Color32 = Color32::from_rgb(255, 90, 31);
 const EG_EMBER_HI: Color32 = Color32::from_rgb(255, 143, 82);
+/// Orange phosphor ink for headings and primary text: the ember lifted just
+/// enough to stay crisp at 13 px on true black.
+const EG_PHOSPHOR: Color32 = Color32::from_rgb(255, 128, 64);
 const EG_EMBER_LO: Color32 = Color32::from_rgb(58, 20, 7);
 const EG_AMBER: Color32 = Color32::from_rgb(255, 176, 31);
 const EG_REC: Color32 = Color32::from_rgb(255, 43, 43);
@@ -32,9 +35,18 @@ const EG_GRID: f32 = 8.0;
 const EG_KEY_RADIUS: u8 = 4;
 
 const EG_FONT_DISPLAY: &str = "eg-display";
+const EG_FONT_LABEL: &str = "eg-label";
+/// Doto is a dot-matrix face: below this size its dots blur into noise, so
+/// smaller headings use the bold label face instead.
+const EG_DISPLAY_MIN_DOT_SIZE: f32 = 22.0;
 
 fn eg_display(size: f32) -> FontId {
-    FontId::new(size, egui::FontFamily::Name(EG_FONT_DISPLAY.into()))
+    let family = if size >= EG_DISPLAY_MIN_DOT_SIZE {
+        EG_FONT_DISPLAY
+    } else {
+        EG_FONT_LABEL
+    };
+    FontId::new(size, egui::FontFamily::Name(family.into()))
 }
 
 fn eg_mono(size: f32) -> FontId {
@@ -45,27 +57,58 @@ fn eg_ui(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-/// Embed Archivo (UI + expanded display) and IBM Plex Mono (data). egui's
-/// default fonts stay as fallbacks for symbols these faces lack.
+/// Phosphor heading: orange text with a faint emissive bloom, like a lit OLED
+/// segment. The bloom is eight low-alpha copies of the glyphs pushed a pixel
+/// or two outwards, painted under the text and clipped to the parent, so it
+/// can brighten but never leave its box. Dim colours get no bloom.
+fn eg_heading(ui: &mut egui::Ui, text: impl Into<String>, font: FontId, color: Color32) -> egui::Response {
+    let radius = (font.size * 0.09).clamp(1.0, 2.4);
+    let galley = ui.painter().layout_no_wrap(text.into(), font, color);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter().with_clip_rect(ui.clip_rect());
+        if color != EG_SMOKE && color != EG_ASH {
+            let tint = color.gamma_multiply(0.09);
+            let d = radius * std::f32::consts::FRAC_1_SQRT_2;
+            for (dx, dy) in [
+                (-radius, 0.0), (radius, 0.0), (0.0, -radius), (0.0, radius),
+                (-d, -d), (d, -d), (-d, d), (d, d),
+            ] {
+                painter.galley_with_override_text_color(rect.min + Vec2::new(dx, dy), galley.clone(), tint);
+            }
+        }
+        painter.galley(rect.min, galley, color);
+    }
+    response
+}
+
+/// Embed Familjen Grotesk (UI and small headings), Doto (large dot-matrix
+/// display) and Red Hat Mono (data). egui's default fonts stay as fallbacks
+/// for symbols these faces lack. egui draws static faces only, so each file
+/// is a fixed-weight instance cut from the variable original.
 fn install_ember_grid_fonts(ctx: &egui::Context) {
     use egui::{FontData, FontDefinitions, FontFamily};
     let mut fonts = FontDefinitions::default();
-    let faces: [(&str, &'static [u8]); 4] = [
+    let faces: [(&str, &'static [u8]); 5] = [
         (
-            "archivo-medium",
-            include_bytes!("../../../assets/fonts/Archivo-Medium.ttf"),
+            "familjen-medium",
+            include_bytes!("../../../assets/fonts/FamiljenGrotesk-Medium.ttf"),
         ),
         (
-            "archivo-expanded-extrabold",
-            include_bytes!("../../../assets/fonts/ArchivoExpanded-ExtraBold.ttf"),
+            "familjen-bold",
+            include_bytes!("../../../assets/fonts/FamiljenGrotesk-Bold.ttf"),
         ),
         (
-            "plex-mono",
-            include_bytes!("../../../assets/fonts/IBMPlexMono-Regular.ttf"),
+            "doto-black",
+            include_bytes!("../../../assets/fonts/Doto-Black.ttf"),
         ),
         (
-            "plex-mono-medium",
-            include_bytes!("../../../assets/fonts/IBMPlexMono-Medium.ttf"),
+            "red-hat-mono",
+            include_bytes!("../../../assets/fonts/RedHatMono-Regular.ttf"),
+        ),
+        (
+            "red-hat-mono-medium",
+            include_bytes!("../../../assets/fonts/RedHatMono-Medium.ttf"),
         ),
     ];
     for (name, bytes) in faces {
@@ -74,19 +117,24 @@ fn install_ember_grid_fonts(ctx: &egui::Context) {
             .insert(name.into(), std::sync::Arc::new(FontData::from_static(bytes)));
     }
     let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
-    proportional.insert(0, "archivo-medium".into());
+    proportional.insert(0, "familjen-medium".into());
     let monospace = fonts.families.entry(FontFamily::Monospace).or_default();
-    monospace.insert(0, "plex-mono".into());
+    monospace.insert(0, "red-hat-mono".into());
     let fallback = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    let mut display = vec!["archivo-expanded-extrabold".to_string()];
-    display.extend(fallback);
+    let mut display = vec!["doto-black".to_string()];
+    display.extend(fallback.clone());
     fonts
         .families
         .insert(FontFamily::Name(EG_FONT_DISPLAY.into()), display);
+    let mut label = vec!["familjen-bold".to_string()];
+    label.extend(fallback);
+    fonts
+        .families
+        .insert(FontFamily::Name(EG_FONT_LABEL.into()), label);
     ctx.set_fonts(fonts);
 }
 
@@ -543,7 +591,7 @@ fn eg_key(
     }
     let text_color = if style == EgKeyStyle::Record { EG_REC } else if on && style == EgKeyStyle::Toggle { EG_EMBER } else { text };
     if label == "●" {
-        // Archivo has no black circle; paint it so the key never shows tofu.
+        // The UI font has no black circle; paint it so the key never shows tofu.
         painter.circle_filled(body.center(), eg_key_glyph_size(size) * 0.4, text_color);
         return response;
     }
