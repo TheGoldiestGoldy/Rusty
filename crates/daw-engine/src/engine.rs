@@ -1537,6 +1537,9 @@ impl RenderEngine {
                 self.loop_range = (enabled && end > start).then_some((start, end));
                 self.graph
                     .set_loop_seam(self.loop_range, self.loop_seam_frames);
+                if let Some((loop_start, _)) = self.loop_range {
+                    self.graph.prepare_warp_jumps(loop_start);
+                }
             }
             EngineCommand::SetLoopCrossfade { frames } => {
                 self.loop_seam_frames = u64::from(frames);

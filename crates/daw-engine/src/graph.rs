@@ -358,6 +358,17 @@ fn fade_shape(
 }
 
 impl ClipLane {
+    fn prepare_warp_jump(&mut self, project_frame: u64) {
+        for clip in self.clips.iter_mut() {
+            if let LaneClipSource::Warped(voice) = clip {
+                let start = voice.placement.start_frame;
+                if (start..voice.placement.end_frame).contains(&project_frame) {
+                    voice.prepare_jump_to(project_frame - start);
+                }
+            }
+        }
+    }
+
     fn new(mut clips: Vec<LaneClipSource>) -> Self {
         clips.sort_by_key(|clip| clip.placement().start_frame);
         let gains = Self::crossfade_gains(&clips);
@@ -2057,6 +2068,17 @@ impl AudioGraph {
         for node in &mut self.nodes {
             if let Source::ClipLane(lane) = &mut node.source {
                 lane.seam = seam;
+            }
+        }
+    }
+
+    /// Hints a loop start to every warped voice whose clip covers it, so the
+    /// wrap can play from a prepared seam buffer. Only stores an atomic, so
+    /// the command path may call it without allocating.
+    pub fn prepare_warp_jumps(&mut self, project_frame: u64) {
+        for node in &mut self.nodes {
+            if let Source::ClipLane(lane) = &mut node.source {
+                lane.prepare_warp_jump(project_frame);
             }
         }
     }
