@@ -286,6 +286,47 @@ impl DeviceRack {
         }
     }
 
+    pub fn visit_audio_effects(&self, visit: &mut impl FnMut(&BuiltinEffect)) {
+        for chain in &self.chains {
+            for device in &chain.devices {
+                if let RackDevice::Builtin(effect) = device {
+                    visit(effect);
+                }
+            }
+        }
+        for rack in self.nested_racks() {
+            rack.visit_audio_effects(visit);
+        }
+    }
+
+    pub fn has_mapping(&self, target: MacroTarget) -> bool {
+        self.macros.iter().any(|control| {
+            control
+                .mappings
+                .iter()
+                .any(|mapping| mapping.target == target)
+        }) || self.nested_racks().any(|rack| rack.has_mapping(target))
+    }
+
+    pub fn audio_effect(&self, uid: u64) -> Option<&BuiltinEffect> {
+        self.chains
+            .iter()
+            .flat_map(|chain| &chain.devices)
+            .find_map(|device| match device {
+                RackDevice::Builtin(effect) if effect.uid == uid => Some(effect.as_ref()),
+                _ => None,
+            })
+            .or_else(|| self.nested_racks().find_map(|rack| rack.audio_effect(uid)))
+    }
+
+    pub fn rack(&self, uid: u64) -> Option<&DeviceRack> {
+        if self.uid == uid {
+            Some(self)
+        } else {
+            self.nested_racks().find_map(|rack| rack.rack(uid))
+        }
+    }
+
     fn has_target(&self, target: MacroTarget) -> bool {
         use crate::params::{effect_param_info, instrument_param_info};
         if let MacroTarget::Native { uid, param } = target

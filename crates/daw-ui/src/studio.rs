@@ -1508,7 +1508,9 @@ impl Studio {
     }
 
     fn audio_uses_insert_bus(track: &Track) -> bool {
-        track.live_inserts.iter().any(|insert| insert.enabled) || track.has_interleaved_effects()
+        track.live_inserts.iter().any(|insert| insert.enabled)
+            || track.has_interleaved_effects()
+            || !track.racks.is_empty()
     }
 
     fn tap_input_node(id: u64) -> Result<u32, String> {
@@ -1611,6 +1613,10 @@ impl Studio {
         allow_adoption: bool,
         export_channel: Option<u64>,
     ) -> Result<daw_engine::AudioGraph, String> {
+        self.project.validate_racks().map_err(str::to_owned)?;
+        if let Some(track) = self.project.tracks.iter().find(|track| !native_audio_rack_supported(track)) {
+            return Err(format!("rack routing on '{}' needs the unfinished instrument or plug-in adapter", track.name));
+        }
         let enable_live = plugin_mode == PluginGraphMode::Realtime;
         let enable_plugins = plugin_mode != PluginGraphMode::Disabled;
         let adopt = allow_adoption && enable_live;
@@ -2170,7 +2176,8 @@ impl Studio {
                 TrackKind::Audio => {
                     // The shared audio-insert bus owns the channel fader.
                     // Both clips and input monitoring feed the same inserts.
-                    let mixed_rack = track.has_interleaved_effects();
+                    let has_rack = !track.racks.is_empty();
+                    let mixed_rack = track.has_interleaved_effects() || has_rack;
                     let source_effects = if mixed_rack {
                         &[][..]
                     } else {
@@ -2183,7 +2190,7 @@ impl Studio {
                         let mut bus = NodeSpec::returns(node_id);
                         bus.gain = self.project.source_gain(track);
                         bus.pan = track.pan;
-                        if mixed_rack {
+                        if mixed_rack && !has_rack {
                             bus.effects = effect_rack(
                                 &mut self.effect_params,
                                 enable_live,
@@ -2258,7 +2265,14 @@ impl Studio {
                         }
                         builder.add_node(bus);
                         routes.push((node_id, destination));
-                        audio_destination = node_id;
+                        audio_destination = if has_rack {
+                            compile_native_rack_bus(
+                                &mut builder, track, &mut self.effect_params, self.sample_rate,
+                                rack_tempo, enable_live, node_id,
+                            )?
+                        } else {
+                            node_id
+                        };
                         post_fader_bus = Some(node_id);
                         send_nodes.insert(track.id, vec![node_id]);
                         plugin_key_nodes.entry(track.id).or_default().push(node_id);
@@ -4426,6 +4440,7 @@ include!("studio_clip_tools.rs");
 include!("studio_history.rs");
 include!("studio_live_edit.rs");
 include!("studio_live_params.rs");
+include!("studio_device_racks.rs");
 include!("studio_durability_tests.rs");
 include!("studio_backup_tests.rs");
 include!("studio_audio_health.rs");

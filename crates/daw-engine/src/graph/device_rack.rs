@@ -38,6 +38,11 @@ pub struct PreparedRack {
 }
 
 impl GraphBuilder {
+    /// Stable graph address of an effect in an expanded rack chain.
+    pub fn rack_insert_node(owner: u32, uid: u64) -> u32 {
+        rack_node(owner, uid, NodeRole::Unit)
+    }
+
     /// Expand an audio rack into the existing routing graph. Every branch
     /// stays connected through PDC even when its current contribution is zero.
     /// The caller prepares each effect with its existing live or offline path.

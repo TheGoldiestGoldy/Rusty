@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use daw_core::device_rack::{MacroTarget, RackDevice, RackKind, SELECTOR_PARAM};
+
+impl Studio {
+    fn rack_audio_input(owner: u32) -> u32 {
+        // Track and device slots occupy separate ID ranges.
+        0x4000_0000 | owner
+    }
+
+    fn rack_native_automation_node(track: &Track, uid: u64, param: u16) -> Option<u32> {
+        let owner = Self::live_audio_bus_node(track.id).ok()?;
+        let target = MacroTarget::Native { uid, param };
+        if track.racks.iter().any(|rack| rack.has_mapping(target)) {
+            return None;
+        }
+        if track.racks.iter().any(|rack| rack.rack(uid).is_some()) {
+            return (param <= SELECTOR_PARAM).then_some(owner);
+        }
+        let effect = track
+            .effects
+            .iter()
+            .find(|effect| effect.uid == uid)
+            .or_else(|| track.racks.iter().find_map(|rack| rack.audio_effect(uid)))?;
+        (effect.enabled && daw_core::params::effect_param_info(effect.kind, param).is_some())
+            .then(|| GraphBuilder::rack_insert_node(owner, uid))
+    }
+}
+
+/// Native rack buses use the existing dry lane and monitor endpoints. The
+/// rack's dry inlet is upstream of the original track fader and FX taps.
+fn compile_native_rack_bus(
+    builder: &mut GraphBuilder,
+    track: &Track,
+    banks: &mut HashMap<(u64, u64), Arc<daw_engine::EffectParams>>,
+    sample_rate: u32,
+    tempo: daw_engine::beat_effects::RackTempo,
+    live: bool,
+    destination: u32,
+) -> Result<u32, String> {
+    let source = Studio::rack_audio_input(destination);
+    builder.add_node(NodeSpec::returns(source));
+    let prepare_effect = |effect: &BuiltinEffect, id, banks: &mut _| {
+        let mut node = NodeSpec::returns(id);
+        node.effects = effect_rack(
+            banks,
+            live,
+            track.id,
+            std::slice::from_ref(effect),
+            sample_rate,
+            tempo,
+        );
+        node
+    };
+    let mut previous = source;
+    for slot in track.effect_slots() {
+        match slot {
+            daw_core::TrackEffectSlot::Builtin(index) => {
+                let effect = &track.effects[index];
+                let node = GraphBuilder::rack_insert_node(destination, effect.uid);
+                builder
+                    .add_node(prepare_effect(effect, node, banks))
+                    .route(previous, node, 1.0);
+                previous = node;
+            }
+            daw_core::TrackEffectSlot::Rack(index) => {
+                let rack = &track.racks[index];
+                let prepared =
+                    builder.add_audio_rack(destination, previous, rack, &mut |device, id| {
+                        let RackDevice::Builtin(effect) = device else {
+                            return Err("this rack needs the external plug-in adapter".into());
+                        };
+                        Ok(prepare_effect(effect, id, banks))
+                    })?;
+                previous = prepared.output;
+            }
+            daw_core::TrackEffectSlot::Plugin(_) => {
+                unreachable!("checked before graph compilation")
+            }
+        }
+    }
+    builder.route(previous, destination, 1.0);
+    Ok(source)
+}
+
+fn native_audio_rack_supported(track: &Track) -> bool {
+    if track.racks.is_empty() {
+        return true;
+    }
+    if track.kind != TrackKind::Audio || !track.live_inserts.is_empty() {
+        return false;
+    }
+    fn supported(rack: &daw_core::device_rack::DeviceRack) -> bool {
+        rack.kind == RackKind::Audio
+            && rack
+                .chains
+                .iter()
+                .flat_map(|chain| &chain.devices)
+                .all(|device| match device {
+                    RackDevice::Builtin(effect) => effect.sidechain.is_none(),
+                    RackDevice::Rack(nested) => supported(nested),
+                    RackDevice::Plugin(_) => false,
+                })
+    }
+    track
+        .effects
+        .iter()
+        .all(|effect| effect.sidechain.is_none())
+        && track.racks.iter().all(supported)
+}
+
+#[cfg(test)]
+mod device_rack_studio_tests {
+    use super::*;
+    use daw_core::device_rack::{DeviceRack, MacroMapping, RackChain};
+    use daw_core::params::{EffectParam, effect_param_info};
+
+    #[test]
+    fn saved_audio_rack_and_macro_use_the_normal_studio_compiler() {
+        let path =
+            std::env::temp_dir().join(format!("rusty-parallel-rack-{}.wav", std::process::id()));
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for _ in 0..512 {
+            writer.write_sample(0.125_f32).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("Parallel rack", Tempo::default());
+        let mut track = Track::new(1, "Audio", TrackKind::Audio);
+        track.clips.push(Clip {
+            id: 2,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(daw_core::time::PPQ),
+            scale_override: None,
+            groove: None,
+            take_id: None,
+            color: None,
+            kind: ClipKind::Audio(AudioClip {
+                source: path.clone(),
+                warped: false,
+                reversed: false,
+                placement_offset_ns: 0,
+                source_offset_frames: 0,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
+                gain: 1.0,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                crossfade_in_ms: None,
+                crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+            }),
+        });
+        let chain = |uid, name: &str, devices| RackChain {
+            uid,
+            name: name.into(),
+            volume: 0.5,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            selector_zone: None,
+            key_zone: None,
+            velocity_zone: None,
+            instrument: None,
+            devices,
+        };
+        let mut utility = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        utility.uid = 6;
+        let mut rack = DeviceRack {
+            uid: 3,
+            kind: RackKind::Audio,
+            selector: 0,
+            chains: vec![
+                chain(4, "Dry", vec![]),
+                chain(5, "Effect", vec![RackDevice::Builtin(Box::new(utility))]),
+            ],
+            macros: Default::default(),
+        };
+        let param = EffectParam::UtilityGain as u16;
+        let info = effect_param_info(BuiltinEffectKind::Utility, param).unwrap();
+        rack.macros[0].mappings.push(MacroMapping {
+            target: MacroTarget::Native { uid: 6, param },
+            min: info.normalize(0.0),
+            max: info.normalize(-12.0),
+        });
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            effects: vec![TrackEffectRef::Rack(3)],
+            ..Default::default()
+        });
+        track.racks.push(rack);
+        let mut lane = daw_core::AutomationLane::new(daw_core::AutomationTarget::DeviceParam {
+            device_uid: 3,
+            param: 0,
+        });
+        lane.set_point(MusicalTime::ZERO, 1.0);
+        track.automation.push(lane);
+        studio.project.tracks.push(track);
+        let reopened = daw_core::load_project_bytes(
+            &daw_core::project_to_json(&studio.project, true).unwrap(),
+        )
+        .unwrap();
+        studio.project = reopened.project;
+
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        let schedule = studio.compiled_arrangement_schedule();
+        graph.set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut samples = [0.0; 128];
+        engine.process_interleaved(&mut samples, 2);
+        let expected = 0.125 * (0.5 + 0.5 * 10_f32.powf(-12.0 / 20.0));
+        assert!(
+            samples
+                .iter()
+                .all(|sample| (*sample - expected).abs() < 1e-6)
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+}

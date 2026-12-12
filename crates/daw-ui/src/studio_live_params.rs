@@ -107,6 +107,13 @@ impl Studio {
                 .iter()
                 .map(|effect| (MASTER_CHANNEL_KEY, effect.uid)),
         );
+        for track in &self.project.tracks {
+            for rack in &track.racks {
+                rack.visit_audio_effects(&mut |effect| {
+                    live.insert((track.id, effect.uid));
+                });
+            }
+        }
         self.effect_params.retain(|key, _| live.contains(key));
     }
 
@@ -115,9 +122,15 @@ impl Studio {
         let Some(effects) = self.effect_chain(track_id) else {
             return;
         };
-        for effect in effects {
+        let mut push = |effect: &BuiltinEffect| {
             if let Some(bank) = self.effect_params.get(&(track_id, effect.uid)) {
                 bank.store_effect(effect);
+            }
+        };
+        effects.iter().for_each(&mut push);
+        if let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) {
+            for rack in &track.racks {
+                rack.visit_audio_effects(&mut push);
             }
         }
     }

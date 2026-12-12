@@ -954,6 +954,15 @@ impl Studio {
                         if track.frozen.is_some() {
                             continue;
                         }
+                        if !track.racks.is_empty() {
+                            if let AutomationTarget::DeviceParam { device_uid, param } = lane.target
+                                && let Some(node) = Self::rack_native_automation_node(track, device_uid, param)
+                            {
+                                curves.push(self.compile_automation_lane(lane, node,
+                                    AutomationParam::NativeEffect { device: device_uid, param }));
+                            }
+                            continue;
+                        }
                         let nodes = if track.kind == TrackKind::Audio && !track.has_interleaved_effects() {
                             [Self::track_audio_node(track.id), Self::monitor_node(track.id)]
                                 .into_iter().filter_map(Result::ok).collect()
