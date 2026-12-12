@@ -2029,6 +2029,11 @@ impl RenderEngine {
         continuing: bool,
     ) -> bool {
         if ticket <= self.session_recording_ticket {
+            // Report a stale begin so the UI cancels instead of waiting on a
+            // take the engine will never start.
+            self.telemetry
+                .session_recording_rejected
+                .fetch_max(ticket, Ordering::Release);
             return false;
         }
         self.session_recording_ticket = ticket;

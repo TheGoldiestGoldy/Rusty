@@ -3419,6 +3419,22 @@ fn live_session_take_begin_cancel_replacement_and_retirement_do_not_allocate() {
         "the ordinary click stays on before count-in"
     );
     assert_eq!(first_frames.slots(), 0);
+    // 771 frames is inside the 100-frame count-in ending at 800: this block
+    // runs `mix_count_in`'s click generation, not just its early return.
+    let remaining = control
+        .telemetry()
+        .count_in_remaining
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert!(remaining >= 100, "count-in not started yet: {remaining}");
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    let remaining = control
+        .telemetry()
+        .count_in_remaining
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert!(
+        (1..100).contains(&remaining),
+        "the click path did not run: {remaining}"
+    );
 
     first_status.stop();
     control
