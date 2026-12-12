@@ -1051,6 +1051,7 @@ impl RenderEngine {
                 }
                 self.graph
                     .set_loop_seam(self.loop_range, self.loop_seam_frames);
+                self.prepare_loop_warp_hint();
                 self.fading = Some(old);
                 self.handover_pending = true;
                 self.fade_left = LIVE_SWAP_FADE_FRAMES;
@@ -1075,6 +1076,7 @@ impl RenderEngine {
                 // Unreachable given the slot check; leak rather than free here.
                 std::mem::forget(old);
             }
+            self.prepare_loop_warp_hint();
             self.pending[..self.pending_len].fill(None);
             self.pending_len = 0;
             self.gain_ramps.fill(None);
@@ -1083,6 +1085,13 @@ impl RenderEngine {
             self.monitoring = false;
             self.chase_pending = true;
             self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Hints the current loop range to the playing graph's warped voices.
+    fn prepare_loop_warp_hint(&mut self) {
+        if let Some(range) = self.loop_range {
+            self.graph.prepare_warp_jumps(range);
         }
     }
 
@@ -1537,6 +1546,7 @@ impl RenderEngine {
                 self.loop_range = (enabled && end > start).then_some((start, end));
                 self.graph
                     .set_loop_seam(self.loop_range, self.loop_seam_frames);
+                self.prepare_loop_warp_hint();
             }
             EngineCommand::SetLoopCrossfade { frames } => {
                 self.loop_seam_frames = u64::from(frames);

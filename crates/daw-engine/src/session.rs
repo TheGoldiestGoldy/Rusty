@@ -1753,6 +1753,7 @@ mod tests {
             kind: ClipKind::Audio(daw_core::AudioClip {
                 source: "dc".into(),
                 warped: false,
+                warp: None,
                 source_offset_frames: 0,
                 placement_offset_ns: 0,
                 gain: 1.0,

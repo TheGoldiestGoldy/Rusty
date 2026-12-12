@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -67,6 +67,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             12 => v12_to_v13(value),
             13 => v13_to_v14(value),
             14 => v14_to_v15(value),
+            15 => v15_to_v16(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -90,6 +91,12 @@ fn v13_to_v14(value: Value) -> Value {
 /// Version 10 adds optional audio take lanes and the comp segment's take
 /// identity. Serde defaults load older tracks with no takes and plain clips.
 fn v9_to_v10(value: Value) -> Value {
+    value
+}
+
+/// Version 16 adds the optional per-clip warp block. Older clips have none
+/// and keep the varispeed path, so the migration is an identity.
+fn v15_to_v16(value: Value) -> Value {
     value
 }
 

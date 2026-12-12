@@ -1318,6 +1318,7 @@ mod clip_edit_tests {
                 fade_in_ms: 0,
                 fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
                 warped: false,
+                warp: None,
                 crossfade_in_ms: None,
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
             }),
@@ -1479,7 +1480,7 @@ mod clip_edit_tests {
                 start: MusicalTime::from_ticks(clip_start),
                 duration: MusicalTime::from_ticks(duration),
                 kind: ClipKind::Audio(AudioClip {
-                    source: "untouched.wav".into(), warped: false,
+                    source: "untouched.wav".into(), warped: false, warp: None,
                     source_offset_frames: original_offset,
                     placement_offset_ns: 0,
                     gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
@@ -1861,7 +1862,7 @@ mod clip_edit_tests {
     #[test]
     fn track_compatibility_separates_audio_and_midi() {
         let audio = ClipKind::Audio(AudioClip {
-            source: "a.wav".into(), warped: false, source_offset_frames: 0,
+            source: "a.wav".into(), warped: false, warp: None, source_offset_frames: 0,
             placement_offset_ns: 0,
             gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
             crossfade_in_ms: None,
