@@ -2029,6 +2029,13 @@ impl RenderEngine {
         continuing: bool,
     ) -> bool {
         if ticket <= self.session_recording_ticket {
+            // Telemetry: record that a begin arrived with a ticket the engine
+            // already passed. The UI cancels only when this equals its own
+            // latest ticket (a duplicate of the accepted begin); older
+            // tickets are visible here but do not cancel anything.
+            self.telemetry
+                .session_recording_rejected
+                .fetch_max(ticket, Ordering::Release);
             return false;
         }
         self.session_recording_ticket = ticket;

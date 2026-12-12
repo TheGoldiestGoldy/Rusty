@@ -39,7 +39,15 @@ impl Studio {
             Some(clip) if self.midi_overdub && matches!(clip.kind, ClipKind::Midi(_)) => {
                 Some(clip.id)
             }
-            Some(_) => return,
+            Some(clip) => {
+                self.error = Some(if matches!(clip.kind, ClipKind::Midi(_)) {
+                    "this slot already has a clip. turn on overdub or clear the slot to record here."
+                } else {
+                    "this slot already has a clip. clear the slot to record audio here."
+                }
+                .into());
+                return;
+            }
             None => None,
         };
         let kind = track.kind;
@@ -63,7 +71,10 @@ impl Studio {
     fn session_record_plan(&self, target: SessionRecordTarget) -> RecordingPlan {
         let now = self.midi_transport_frame();
         let running = self.playing && self.playback_view == View::Session;
-        let mut start = if running { now } else { self.playhead_frame };
+        // A stopped take starts on a bar line so the WAV and the clip share one
+        // exact tick span; a raw playhead is neither bar nor tick aligned.
+        let stopped_tick = (!running).then(|| self.session_bar_start_at_or_after(self.playhead_frame));
+        let mut start = stopped_tick.map_or(now, |tick| self.tick_to_frame(tick));
         if running {
             let lead = self.driver.as_ref().map_or(1024, |driver| {
                 let observed = driver
@@ -103,16 +114,33 @@ impl Studio {
                 );
             }
         }
-        let start_tick = self.tick_at_frame(start);
+        let start_tick = stopped_tick.unwrap_or_else(|| self.tick_at_frame(start));
+        // The take length is the frame span of the clip's exact tick span, so a
+        // fixed-length WAV and its slot loop agree to the frame (rounding of the
+        // two tick-to-frame conversions is the only difference, never an offset
+        // from an unaligned start).
         let end = target.bars.map(|bars| {
-            self.tick_to_frame(self.session_record_end_tick(start_tick, bars))
-                .max(start.saturating_add(1))
+            let end_tick = self.session_record_end_tick(start_tick, bars);
+            let span = self
+                .tick_to_frame(end_tick)
+                .saturating_sub(self.tick_to_frame(start_tick));
+            start.saturating_add(span.max(1))
         });
         let mut plan = self.plan_at(start, end);
         // From stopped, count-in runs before the chosen position without
         // evaluating earlier clips or any Arrangement punch/loop range.
         plan.play_from = if running { now } else { start };
         plan
+    }
+
+    fn session_bar_start_at_or_after(&self, frame: u64) -> i64 {
+        use daw_core::meter::{bar_and_offset_of_tick, bar_start_tick};
+        let changes = &self.project.meter_changes;
+        let initial = self.project.time_signature;
+        let tick = self.tick_at_frame(frame);
+        let (bar, offset) = bar_and_offset_of_tick(changes, initial, tick);
+        let bar = if offset == 0 { bar } else { bar.saturating_add(1) };
+        bar_start_tick(changes, initial, bar)
     }
 
     fn session_record_end_tick(&self, start_tick: i64, bars: u8) -> i64 {
@@ -324,10 +352,16 @@ impl Studio {
                 .and_then(|track| track.session_slots.get_mut(&slot.scene))
                 .filter(|clip| clip.id == id)
             else {
-                self.error = Some("the target clip changed before overdub finished".into());
+                self.recover_session_midi(
+                    slot,
+                    &midi,
+                    duration,
+                    "the target clip changed before overdub finished",
+                );
                 return;
             };
             let ClipKind::Midi(existing) = &mut clip.kind else {
+                self.recover_session_midi(slot, &midi, duration, "the target slot is not midi");
                 return;
             };
             let length = clip.duration.ticks().max(1);
@@ -354,9 +388,71 @@ impl Studio {
                 self.session_uncompiled_clips.insert(id);
             }
             self.status = "added midi to the slot".into();
-        } else if self.insert_session_recording(slot, ClipKind::Midi(midi), duration) {
+        } else if self.insert_session_recording(slot, ClipKind::Midi(midi.clone()), duration) {
             self.status = "recorded midi into the slot".into();
+        } else {
+            self.recover_session_midi(slot, &midi, duration, "the slot could not take the clip");
         }
+    }
+
+    /// A MIDI take that cannot be published must not vanish with the in-memory
+    /// take. Write it as a standard MIDI file next to the audio takes; the user
+    /// can drag it back in with midi import.
+    fn recover_session_midi(
+        &mut self,
+        slot: SessionRecordTarget,
+        midi: &MidiClip,
+        duration: i64,
+        reason: &str,
+    ) {
+        match self.save_unplaced_midi_take(&take_directory(), slot.track, midi, duration) {
+            Ok(path) => {
+                self.status = format!("midi take saved at {}", path.display());
+                self.error = Some(format!(
+                    "{reason}. the take was saved as a midi file. import it to place it."
+                ));
+            }
+            Err(error) => {
+                self.error = Some(format!("{reason}. the midi take could not be saved: {error}"));
+            }
+        }
+    }
+
+    fn save_unplaced_midi_take(
+        &self,
+        directory: &std::path::Path,
+        track_id: u64,
+        midi: &MidiClip,
+        duration: i64,
+    ) -> Result<PathBuf, String> {
+        let bpm = self
+            .project
+            .tempo_map
+            .tempo_at(MusicalTime::ZERO)
+            .map_or(120.0, |tempo| tempo.bpm());
+        let signature = (
+            self.project.time_signature.numerator,
+            self.project.time_signature.denominator,
+        );
+        let export = [daw_core::ExportMidiTrack {
+            name: "midi take",
+            channel: 0,
+            pitch_bend_range: daw_core::DEFAULT_PITCH_BEND_RANGE,
+            clips: vec![(0, duration.max(1), midi)],
+        }];
+        let bytes = daw_core::export_midi(bpm, signature, &export)?;
+        fs::create_dir_all(directory).map_err(|error| format!("recording directory: {error}"))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis());
+        let mut path = directory.join(format!("Take-{stamp}-{track_id}.mid"));
+        let mut suffix = 1;
+        while path.exists() {
+            path = directory.join(format!("Take-{stamp}-{track_id}-{suffix}.mid"));
+            suffix += 1;
+        }
+        fs::write(&path, bytes).map_err(|error| format!("write {}: {error}", path.display()))?;
+        Ok(path)
     }
 
     fn cancel_session_take(&mut self) {
@@ -431,6 +527,33 @@ mod session_recording_tests {
         studio.next_id = 10;
         studio.history = ProjectHistory::new(&studio.project);
         studio
+    }
+
+    /// Unique per test, removed on drop so a failing assertion cleans up too.
+    struct ScratchDir {
+        path: PathBuf,
+    }
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |time| time.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "rusty-slot-{tag}-{}-{nanos}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 
     fn destination(bars: Option<u8>) -> SessionRecordTarget {
@@ -526,8 +649,8 @@ mod session_recording_tests {
     #[test]
     fn session_record_fixed_audio_uses_the_graph_capture_and_reopens() {
         let mut studio = slot_studio(TrackKind::Audio);
-        let path =
-            std::env::temp_dir().join(format!("rusty-slot-record-test-{}.wav", std::process::id()));
+        let scratch = ScratchDir::new("audio");
+        let path = scratch.path.join("slot.wav");
         let mut builder = GraphBuilder::new(48_000);
         builder
             .add_node(NodeSpec::audio(
@@ -572,7 +695,6 @@ mod session_recording_tests {
         studio.history_step(false);
         assert!(studio.project.tracks[0].session_slots.is_empty());
         assert!(path.exists());
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -896,5 +1018,186 @@ mod session_recording_tests {
         assert!(!studio.live_swap_pending);
         studio.session_launch_clip(1, id);
         assert_eq!(studio.status, "pause and play to hear the updated slot");
+    }
+
+    #[test]
+    fn session_record_fixed_take_matches_its_clip_span_at_every_rate_tempo_and_playhead() {
+        use daw_core::MusicalTime;
+        for rate in [44_100_u32, 48_000, 96_000] {
+            for bpm in [97.3_f64, 120.0, 133.33, 71.0] {
+                for bars in [1_u8, 2, 4, 8] {
+                    for playhead in [0_u64, 12_345] {
+                        let mut studio = slot_studio(TrackKind::Audio);
+                        studio.sample_rate = rate;
+                        studio.project.tempo_map =
+                            daw_core::TempoMap::new(Tempo::from_bpm(bpm).unwrap());
+                        studio.playhead_frame = playhead;
+                        let slot = destination(Some(bars));
+                        let plan = studio.session_record_plan(slot);
+                        let label = format!("{rate} Hz {bpm} bpm {bars} bars playhead {playhead}");
+                        let start_tick = studio.tick_at_frame(plan.start);
+                        assert_eq!(start_tick % (4 * PPQ), 0, "bar aligned: {label}");
+                        assert!(plan.start >= playhead, "never before the playhead: {label}");
+                        let at = |ticks: i64| {
+                            studio
+                                .project
+                                .tempo_map
+                                .sample_frame_at(MusicalTime::from_ticks(ticks), rate)
+                                .unwrap()
+                        };
+                        assert_eq!(plan.start, at(start_tick), "{label}");
+                        let clip_ticks = studio.session_take_duration(slot, plan, 0);
+                        assert_eq!(clip_ticks, i64::from(bars) * 4 * PPQ, "{label}");
+                        // The WAV length is the frame span of the clip's own ticks.
+                        let wav_frames = plan.end.unwrap() - plan.start;
+                        assert_eq!(wav_frames, at(start_tick + clip_ticks) - at(start_tick), "{label}");
+                        // Against the real-valued length the only error is the
+                        // rounding of two frame conversions: under one frame.
+                        let exact = f64::from(bars) * 4.0 * 60.0 / bpm * f64::from(rate);
+                        assert!((wav_frames as f64 - exact).abs() < 1.0, "{label}: {wav_frames} vs {exact}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_record_occupied_slot_says_why_and_stays_untouched() {
+        let mut studio = slot_studio(TrackKind::Audio);
+        let clip = Clip {
+            id: 0,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(AudioClip::new(PathBuf::from("existing.wav"))),
+            scale_override: None,
+            envelopes: Vec::new(),
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        assert!(studio.publish_session_clip(1, 1, clip));
+        let before = studio.project.clone();
+        studio.toggle_session_take(1, 1);
+        assert!(studio.session_record_target.is_none() && studio.recorder.is_none());
+        assert_eq!(
+            studio.error.as_deref(),
+            Some("this slot already has a clip. clear the slot to record audio here.")
+        );
+        assert_eq!(studio.project, before);
+
+        let mut studio = slot_studio(TrackKind::Midi);
+        studio.session_append_midi(1, 1);
+        studio.midi_overdub = false;
+        let before = studio.project.clone();
+        studio.toggle_session_take(1, 1);
+        assert!(studio.session_record_target.is_none() && studio.midi_take.is_none());
+        assert_eq!(
+            studio.error.as_deref(),
+            Some("this slot already has a clip. turn on overdub or clear the slot to record here.")
+        );
+        assert_eq!(studio.project, before);
+    }
+
+    fn two_note_clip() -> MidiClip {
+        let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+        take.note_on(0, 60, 100, 1_000);
+        take.note_off(0, 60, 25_000);
+        take.note_on(0, 64, 90, 25_000);
+        take.note_off(0, 64, 49_000);
+        take.finish(96_000).1
+    }
+
+    fn recovered_notes(directory: &std::path::Path) -> Vec<u8> {
+        let files: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "mid"))
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let imported = daw_core::midi_file::import_midi(&fs::read(&files[0]).unwrap()).unwrap();
+        let mut pitches: Vec<u8> = imported
+            .tracks
+            .iter()
+            .flat_map(|track| track.clip.notes.iter().map(|note| note.pitch))
+            .collect();
+        pitches.sort_unstable();
+        pitches
+    }
+
+    #[test]
+    fn session_record_unpublishable_midi_take_is_saved_as_a_midi_file() {
+        // Removed scene: the slot can no longer take the clip.
+        let scratch = ScratchDir::new("midi-scene");
+        TEST_TAKE_DIR.with(|dir| *dir.borrow_mut() = Some(scratch.path.clone()));
+        let mut studio = slot_studio(TrackKind::Midi);
+        let slot = SessionRecordTarget {
+            scene: 99,
+            ..destination(Some(1))
+        };
+        let before = studio.project.clone();
+        studio.finish_session_midi_take(slot, two_note_clip(), 4 * PPQ, 0);
+        assert_eq!(studio.project, before);
+        assert_eq!(recovered_notes(&scratch.path), vec![60, 64]);
+        assert!(studio.status.starts_with("midi take saved at "), "{}", studio.status);
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("import it to place it")),
+            "{:?}",
+            studio.error
+        );
+
+        // Clip limit reached.
+        let scratch = ScratchDir::new("midi-limit");
+        TEST_TAKE_DIR.with(|dir| *dir.borrow_mut() = Some(scratch.path.clone()));
+        let mut studio = slot_studio(TrackKind::Midi);
+        let filler = Clip {
+            id: 0,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::default()),
+            scale_override: None,
+            envelopes: Vec::new(),
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        for scene in 1_000..1_000 + MAX_SESSION_SLOTS as u64 {
+            studio.project.tracks[0]
+                .session_slots
+                .insert(scene, filler.clone());
+        }
+        let before = studio.project.clone();
+        studio.finish_session_midi_take(destination(Some(1)), two_note_clip(), 4 * PPQ, 0);
+        assert_eq!(studio.project, before);
+        assert_eq!(recovered_notes(&scratch.path), vec![60, 64]);
+        TEST_TAKE_DIR.with(|dir| *dir.borrow_mut() = None);
+    }
+
+    #[test]
+    fn session_record_stale_begin_ticket_is_reported_as_rejected() {
+        let mut builder = GraphBuilder::new(1_000);
+        builder.add_node(NodeSpec::master(MASTER_ID));
+        let (mut controller, mut engine) = daw_engine::create_engine(builder.build().unwrap());
+        controller.immediate(EngineCommand::Play).unwrap();
+        for ticket in [3, 2] {
+            controller
+                .immediate(EngineCommand::BeginLiveSessionRecording {
+                    ticket,
+                    start_frame: 5_000,
+                    count_in: None,
+                })
+                .unwrap();
+            engine.process_interleaved(&mut [0.0; 2 * 8], 2);
+        }
+        let rejected = || {
+            controller
+                .telemetry()
+                .session_recording_rejected
+                .load(Ordering::Acquire)
+        };
+        // Ticket 3 was accepted; the stale 2 is now reported, not ignored.
+        assert_eq!(rejected(), 2);
     }
 }
