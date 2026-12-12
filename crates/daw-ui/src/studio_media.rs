@@ -578,6 +578,62 @@ fn clip_waveform_columns(
         .collect()
 }
 
+struct WaveformViewport {
+    visible: std::ops::Range<f32>,
+    clip_x: f32,
+    frames_per_pixel: f64,
+    length_frames: u64,
+}
+
+/// Waveform placement for a mapped warp clip. The saved source/tick map and
+/// project TempoMap define the same source frame that the render schedule uses.
+fn mapped_clip_waveform_columns(
+    media: &PreparedAudio,
+    map: &daw_core::WarpMap,
+    clip_start: MusicalTime,
+    tempo_map: &daw_core::TempoMap,
+    sample_rate: u32,
+    viewport: WaveformViewport,
+) -> Vec<(f32, f32)> {
+    let WaveformViewport { visible, clip_x, frames_per_pixel, length_frames } = viewport;
+    let width = visible.end - visible.start;
+    if media.frames() == 0 || !width.is_finite() || width <= 0.0 || sample_rate == 0 {
+        return Vec::new();
+    }
+    let clip_frame = match tempo_map.sample_frame_at(clip_start, sample_rate) {
+        Ok(frame) => frame,
+        Err(_) => return Vec::new(),
+    };
+    let columns = ((width / 3.0) as usize).clamp(1, 550);
+    let step = width / columns as f32;
+    let source_at = |x: f32| -> Option<u64> {
+        let relative = (f64::from(x - clip_x) * frames_per_pixel).round();
+        if !relative.is_finite() || relative < 0.0 || relative > length_frames as f64 {
+            return None;
+        }
+        let frame = clip_frame.checked_add(relative as u64)?;
+        let tick = tempo_map.tick_at_frame(frame, sample_rate).ok()?;
+        map.tick_to_source(tick.checked_sub(clip_start.ticks())?, sample_rate)
+    };
+    let ranges: Vec<_> = (0..columns).filter_map(|column| {
+        let x = visible.start + column as f32 * step;
+        let start = source_at(x)?;
+        let end = source_at((x + step).min(visible.end)).unwrap_or(start);
+        let first = start.min(end).min(media.frames() - 1);
+        let last = start.max(end).min(media.frames() - 1);
+        Some((x, first, last))
+    }).collect();
+    let Some(first) = ranges.iter().map(|&(_, first, _)| first).min() else {
+        return Vec::new();
+    };
+    let last = ranges.iter().map(|&(_, _, last)| last).max().unwrap_or(first);
+    let window = media.waveform_peaks(first, last, ranges.len());
+    ranges.iter().map(|&(x, first, last)| (
+        x,
+        window.as_ref().map_or(0.0, |peaks| peaks.amplitude(first, last)),
+    )).collect()
+}
+
 /// True when the clip asks for a stretch that the arrangement cannot render
 /// for it (streamed or session source, reversed, varispeed, tempo following,
 /// or a mode this build lacks). Such a clip plays unwarped.

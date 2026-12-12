@@ -19,6 +19,7 @@ pub enum OfflineRenderError<E> {
     Media(std::io::Error),
     Output(E),
     ExcessivePluginLatency,
+    WarpWorkerFailed,
 }
 
 impl<E: std::fmt::Display> std::fmt::Display for OfflineRenderError<E> {
@@ -28,6 +29,9 @@ impl<E: std::fmt::Display> std::fmt::Display for OfflineRenderError<E> {
             Self::Output(error) => error.fmt(formatter),
             Self::ExcessivePluginLatency => formatter
                 .write_str("Plug-in latency exceeded the export graph's compensation limit"),
+            Self::WarpWorkerFailed => {
+                formatter.write_str("a warped clip worker failed during export")
+            }
         }
     }
 }
@@ -45,18 +49,12 @@ pub fn render_offline<E>(
     frames: u64,
     setup: &[EngineCommand],
     write: impl FnMut(&[f32]) -> Result<(), E>,
-) -> Result<f32, E> {
+) -> Result<f32, OfflineRenderError<E>> {
     assert!(
         !graph.has_blocking_media(),
         "use render_offline_checked for blocking media"
     );
-    render_offline_checked(graph, frames, setup, write).map_err(|error| match error {
-        OfflineRenderError::Output(error) => error,
-        OfflineRenderError::Media(_) => unreachable!("graph has no blocking media"),
-        OfflineRenderError::ExcessivePluginLatency => {
-            unreachable!("raw render has no latency check")
-        }
-    })
+    render_offline_checked(graph, frames, setup, write)
 }
 
 /// Render as in [`render_offline`], with optional blocking disk sources.
@@ -107,6 +105,9 @@ fn render_offline_with_clamp<E>(
                 error.to_string(),
             )));
         }
+        if engine.graph().warp_worker_failed() {
+            return Err(OfflineRenderError::WarpWorkerFailed);
+        }
         peak = chunk
             .iter()
             .fold(peak, |peak, sample| peak.max(sample.abs()));
@@ -154,6 +155,9 @@ pub fn render_offline_aligned<E>(
                 error.to_string(),
             )));
         }
+        if engine.graph().warp_worker_failed() {
+            return Err(OfflineRenderError::WarpWorkerFailed);
+        }
         if engine.graph().excessive_live_latency() {
             return Err(OfflineRenderError::ExcessivePluginLatency);
         }
@@ -198,6 +202,56 @@ mod tests {
     use crate::arrangement_schedule::ArrangementSchedule;
     use crate::engine::create_engine;
     use crate::graph::{GraphBuilder, NodeSpec, Source};
+
+    #[test]
+    fn terminal_warp_worker_failure_aborts_checked_export_before_publishing_a_chunk() {
+        use crate::{
+            ClipPlayback, LaneClipPlacement, LaneClipSource, WarpMode, WarpParams, WarpedLaneClip,
+        };
+        use std::sync::Arc;
+
+        let source: Arc<[crate::StereoFrame]> = vec![crate::StereoFrame::ZERO; 32_000].into();
+        let voice = WarpedLaneClip::new(
+            LaneClipPlacement {
+                start_frame: 0,
+                end_frame: 16_000,
+                source_offset_frames: 0,
+                gain: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                crossfade_frames: 0,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
+                play: ClipPlayback::NORMAL,
+            },
+            source,
+            48_000,
+            WarpParams {
+                speed: 1.0,
+                semitones: 0.0,
+                seed: 9,
+                tonality_hz: 0.0,
+            },
+            WarpMode::Offline,
+            0,
+        )
+        .unwrap();
+        voice.mark_worker_failed_for_test();
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::audio(
+                1,
+                Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]),
+            ))
+            .add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let mut chunks = 0;
+        let result = render_offline_checked(builder.build().unwrap(), 1_024, &[], |_| {
+            chunks += 1;
+            Ok::<_, ()>(())
+        });
+        assert!(matches!(result, Err(OfflineRenderError::WarpWorkerFailed)));
+        assert_eq!(chunks, 0, "failed warp must not publish the current chunk");
+    }
     use crate::sequencer::ArrangementSequencer;
 
     fn tone_graph() -> AudioGraph {
@@ -316,7 +370,10 @@ mod tests {
                 }
             },
         );
-        assert_eq!(result, Err("disk full"));
+        assert!(matches!(
+            result,
+            Err(OfflineRenderError::Output("disk full"))
+        ));
         assert_eq!(chunks, 3);
     }
 

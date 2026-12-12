@@ -604,7 +604,8 @@ pub fn render_candidate(
             render_offline(graph, frames, &[], |chunk| {
                 pcm.extend_from_slice(chunk);
                 Ok::<(), String>(())
-            })?;
+            })
+            .map_err(|error| error.to_string())?;
             apply_fade(&mut pcm, rate, MUSICAL_FADE_IN_S, MUSICAL_FADE_OUT_S);
             finish(pcm, rate, phrase.id)
         }

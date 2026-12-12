@@ -218,10 +218,17 @@ fn render_mix_to_wav_compensated(
     let mut wav = hound::WavWriter::create(path, spec)
         .map_err(|e| format!("open mix export: {e}"))?;
     let compiled = PluginExportGraph { graph, runtimes, latency_frames, tail_frames: 0 };
-    let peak = stream_export(compiled, schedule, 0, output_frames, false, |samples| {
+    let peak = match stream_export(compiled, schedule, 0, output_frames, false, |samples| {
         samples.iter().try_for_each(|&sample| wav.write_sample(sample))
             .map_err(|e| format!("write mix: {e}"))
-    })?;
+    }) {
+        Ok(peak) => peak,
+        Err(error) => {
+            drop(wav);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+    };
     wav.finalize().map_err(|e| format!("finish mix wav: {e}"))?;
     Ok(peak)
 }
@@ -1928,5 +1935,245 @@ mod export_tests {
         let wav = hound::WavReader::open(&output).unwrap();
         assert_eq!(u64::from(wav.duration()), output_frames);
         let _ = fs::remove_file(output);
+    }
+
+    /// Tonal playback and the real offline export path must match from frame zero.
+    #[test]
+    fn tonal_warped_clip_export_matches_playback() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project.tracks.retain(|track| track.kind != TrackKind::Midi);
+        let dir = std::env::temp_dir().join(format!("rusty-tonal-parity-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+        for i in 0..256_000 {
+            let phase = i % 32_000;
+            let click = if phase < 48 {
+                0.8 * (1.0 - phase as f32 / 64.0)
+            } else {
+                0.0
+            };
+            writer.write_sample(click).unwrap();
+        }
+        writer.finalize().unwrap();
+        studio.decode_cached(&wav).unwrap();
+        let mut track = Track::new(91, "TONE", TrackKind::Audio);
+        track.clips.push(Clip {
+            id: 700,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ * 8),
+            kind: ClipKind::Audio(daw_core::AudioClip {
+                source: wav.clone(),
+                warped: false,
+                warp: Some(daw_core::WarpSettings {
+                    mode: daw_core::WarpMode::Tonal,
+                    follow_tempo: false,
+                    source_bpm: None,
+                    stretch_ratio: Some(1.0),
+                    pitch_semitones: 2.0,
+                    fine_cents: 0.0,
+                    formant_preserve: false,
+                    map: Some(daw_core::WarpMap {
+                        sample_rate: 48_000,
+                        anchors: vec![
+                            daw_core::WarpAnchor { source_frame: 0, tick: 0 },
+                            daw_core::WarpAnchor { source_frame: 64_000, tick: 2_880 },
+                            daw_core::WarpAnchor { source_frame: 128_000, tick: 3_840 },
+                            daw_core::WarpAnchor { source_frame: 256_000, tick: 7_680 },
+                        ],
+                    }),
+                    engine_rev: daw_core::WARP_ENGINE_REV,
+                }),
+                source_offset_frames: 0,
+                placement_offset_ns: 0,
+                gain: 1.0,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                reversed: false,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
+                crossfade_in_ms: None,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
+            }),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks.push(track);
+        studio.next_id = 1_000;
+        let frames: u64 = 192_000;
+
+        let schedule = studio.compiled_arrangement_schedule();
+        let compiled = studio.compiled_plugin_export_graph().unwrap();
+        let mut exported = Vec::new();
+        stream_export(compiled, &schedule, 0, frames, false, |samples| {
+            exported.extend_from_slice(samples);
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            studio
+                .project
+                .tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(1_920), 48_000)
+                .unwrap(),
+            48_000,
+            "the original tick 1920 marker corresponds to output frame 48000"
+        );
+        assert_eq!(
+            studio
+                .project
+                .tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(2_880), 48_000)
+                .unwrap(),
+            72_000,
+            "the moved tick 2880 marker corresponds to output frame 72000"
+        );
+        let window_peak = |range: std::ops::Range<u64>| {
+            range
+                .map(|frame| exported[frame as usize * 2].abs())
+                .fold(0.0_f32, f32::max)
+        };
+        let moved_knot_peak = (69_000_u64..75_000)
+            .max_by(|a, b| {
+                exported[*a as usize * 2]
+                    .abs()
+                    .total_cmp(&exported[*b as usize * 2].abs())
+            })
+            .unwrap();
+        let moved_peak = window_peak(69_000..75_000);
+        let old_location_peak = window_peak(45_000..51_000);
+        assert!(
+            moved_knot_peak.abs_diff(72_000) <= 1_000,
+            "moved source frame 64000 to tick 2880; strongest rendered transient was at {moved_knot_peak}, expected near 72000"
+        );
+        assert!(
+            old_location_peak < moved_peak * 0.5,
+            "the transient remained near its old 48000-frame target: old peak {old_location_peak}, moved peak {moved_peak}"
+        );
+        println!("WARP_MARKER expected=72000 measured={moved_knot_peak} old_window_peak={old_location_peak} moved_window_peak={moved_peak}");
+
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut played = Vec::new();
+        let mut buffer = vec![0.0_f32; 441 * 2];
+        while played.len() < exported.len() {
+            engine.process_interleaved(&mut buffer, 2);
+            played.extend_from_slice(&buffer);
+            std::thread::sleep(std::time::Duration::from_micros(9_188));
+        }
+        played.truncate(exported.len());
+        assert!(exported.iter().any(|s| s.abs() > 1e-4), "the Tonal clip is silent");
+        let first = exported.iter().zip(&played).position(|(a, b)| a != b);
+        assert_eq!(first, None, "Tonal export and playback differ");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compiled_warp_schedule_covers_tempo_ramps_and_off_quantum_knots() {
+        let mut project = Project::new("ramped map", Tempo::from_bpm(90.0).unwrap());
+        project
+            .tempo_map
+            .insert(MusicalTime::from_ticks(3_840), Tempo::from_bpm(120.0).unwrap())
+            .unwrap();
+        assert!(project.tempo_map.set_ramp(MusicalTime::ZERO, true));
+        let mut audio = daw_core::AudioClip::new(PathBuf::from("ramped.wav"));
+        let map = daw_core::WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                daw_core::WarpAnchor { source_frame: 0, tick: 0 },
+                daw_core::WarpAnchor { source_frame: 64_000, tick: 1_921 },
+                daw_core::WarpAnchor { source_frame: 256_000, tick: 7_680 },
+            ],
+        };
+        audio.warp = Some(daw_core::WarpSettings {
+            mode: daw_core::WarpMode::Tonal,
+            follow_tempo: false,
+            source_bpm: None,
+            stretch_ratio: Some(1.0),
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
+            formant_preserve: false,
+            map: Some(map),
+            engine_rev: daw_core::WARP_ENGINE_REV,
+        });
+        let clip = Clip {
+            id: 82,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(7_680),
+            kind: ClipKind::Audio(audio),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let timeline = daw_core::time::TempoTimeline::new(&project.tempo_map, 48_000).unwrap();
+        let placement = daw_engine::LaneClipPlacement {
+            start_frame: 0,
+            end_frame: timeline.frame_at_tick(7_680),
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
+            play: daw_engine::ClipPlayback::new(false, 1.0),
+        };
+        let warp = match &clip.kind {
+            ClipKind::Audio(audio) => audio.stretch_settings().unwrap(),
+            _ => unreachable!(),
+        };
+        let schedule = compile_warp_map(warp, &clip, placement, 256_000, &project, 48_000)
+            .unwrap()
+            .unwrap();
+        let knot_frame = timeline.frame_at_tick(1_921);
+        let knot = schedule
+            .points()
+            .iter()
+            .find(|point| point.output_frame == knot_frame)
+            .unwrap();
+        assert_ne!(knot_frame % 64, 0);
+        assert_eq!(knot.source_frame, 64_000);
+        assert_eq!(schedule.end_frame(), placement.end_frame);
+        let ramp_end = timeline.frame_at_tick(3_840);
+        let ramp_points = schedule
+            .points()
+            .windows(2)
+            .filter(|pair| pair[1].output_frame <= ramp_end)
+            .collect::<Vec<_>>();
+        assert!(ramp_points.len() > 100, "tempo ramp should be subdivided into render quanta");
+        let first = &ramp_points[0];
+        let last = ramp_points.last().unwrap();
+        let first_speed = (first[1].source_frame - first[0].source_frame) as f64
+            / (first[1].output_frame - first[0].output_frame) as f64;
+        let last_speed = (last[1].source_frame - last[0].source_frame) as f64
+            / (last[1].output_frame - last[0].output_frame) as f64;
+        assert!((first_speed - last_speed).abs() > 0.01);
+
+        let mut follow = warp.clone();
+        follow.map = None;
+        follow.follow_tempo = true;
+        follow.source_bpm = Some(90.0);
+        let followed = compile_warp_map(&follow, &clip, placement, 256_000, &project, 48_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(followed.points().first().unwrap().source_frame, 0);
+        assert_eq!(followed.points().last().unwrap().source_frame, 256_000);
+        assert!(followed.points().len() > 100, "tempo following must use the ramp schedule");
     }
 }

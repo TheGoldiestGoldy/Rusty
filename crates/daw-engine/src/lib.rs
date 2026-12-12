@@ -41,6 +41,9 @@ pub mod slicing;
 pub mod spatial;
 pub mod track_capture;
 
+/// Canonical render quantum used by the shared warp schedule and adapter.
+pub const WARP_QUANTUM: usize = daw_stretch::QUANTUM;
+
 pub use arrangement_schedule::{
     ArrangementAction, ArrangementSchedule, AutomationCurve, AutomationParam, ScheduleCursor,
     TimedArrangementAction, TimedCommand,
@@ -59,7 +62,8 @@ pub use engine::{
 pub use graph::{
     AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, LaneClipPlacement,
     LaneClipSource, MAX_BLOCK, MAX_OUTPUT_PAIRS, NodeKind, NodeSpec, OfflineLaneClip, Route,
-    Source, StereoFrame, StreamedLaneClip, WarpMode, WarpParams, WarpedLaneClip,
+    Source, StereoFrame, StreamedLaneClip, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap,
+    WarpedLaneClip,
 };
 pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{

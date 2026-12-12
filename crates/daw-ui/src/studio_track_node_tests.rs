@@ -344,6 +344,7 @@ mod session_golden_tests {
             pitch_semitones: 0.0,
             fine_cents: 0.0,
             formant_preserve: false,
+            map: None,
             engine_rev: WARP_ENGINE_REV,
         };
 
@@ -353,6 +354,88 @@ mod session_golden_tests {
         let plain = keys(None, false);
         let stretched = keys(Some(tonal(2.0)), false);
         assert_ne!(stretched, plain, "the Tonal clip did not reach the graph");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An export must fail, not render the 17th warped clip unwarped; realtime
+    /// keeps playing it unwarped and reports the failure through its status.
+    #[test]
+    fn offline_export_reports_a_warp_voice_it_cannot_create() {
+        use daw_core::{WarpMode, WarpSettings, WARP_ENGINE_REV};
+        let bytes = include_bytes!("../../daw-core/tests/fixtures/projects/v2-current.slate.json");
+        let base = daw_core::load_project_bytes(bytes).unwrap().project;
+        let dir = std::env::temp_dir().join(format!("rusty-warp-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+        for i in 0..96_000 {
+            writer.write_sample((i as f32 * 0.02).sin() * 0.3).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let compile = |count: u64, mode: PluginGraphMode| {
+            let mut project = base.clone();
+            project.prepare_session().unwrap();
+            let track = project.tracks.iter_mut().find(|t| t.id == 6).unwrap();
+            track.clips.clear();
+            for n in 0..count {
+                track.clips.push(Clip {
+                    id: 700 + n,
+                    start: MusicalTime::from_ticks(daw_core::time::PPQ * 2 * n as i64),
+                    duration: MusicalTime::from_ticks(daw_core::time::PPQ * 2),
+                    kind: ClipKind::Audio(AudioClip {
+                        source: wav.clone(),
+                        warped: false,
+                        warp: Some(WarpSettings {
+                            mode: WarpMode::Tonal,
+                            follow_tempo: false,
+                            source_bpm: None,
+                            stretch_ratio: Some(1.0),
+                            pitch_semitones: 0.0,
+                            fine_cents: 0.0,
+                            formant_preserve: false,
+                            map: None,
+                            engine_rev: WARP_ENGINE_REV,
+                        }),
+                        source_offset_frames: 0,
+                        placement_offset_ns: 0,
+                        gain: 1.0,
+                        fade_in_ms: 0,
+                        fade_out_ms: 0,
+                        reversed: false,
+                        pitch_semitones: 0.0,
+                        fine_cents: 0.0,
+                        crossfade_in_ms: None,
+                        crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
+                    }),
+                    scale_override: None,
+                    envelopes: Vec::new(),
+                    session_capture: None,
+                    take_id: None,
+                    groove: None,
+                    color: None,
+                });
+            }
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = project;
+            studio.next_id = 1_000;
+            studio.view = View::Arrangement;
+            studio.compiled_graph_with_plugins(mode, false)
+        };
+
+        // Sixteen voices fit; the seventeenth cannot be created.
+        assert!(compile(16, PluginGraphMode::Offline).is_ok());
+        let error = compile(17, PluginGraphMode::Offline)
+            .err()
+            .expect("the 17th warp voice must fail the export");
+        assert!(error.contains("warp voice could not be created"), "{error}");
+        assert!(compile(17, PluginGraphMode::Realtime).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

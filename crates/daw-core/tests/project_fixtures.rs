@@ -15,7 +15,7 @@ use daw_core::{
     MidiClip, MidiEffect, MidiEffectKind, MidiNote, MusicalTime, PitchClass, Project,
     ProjectSnapshot, RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo,
     TimeSignature, TimelineColor, Track, TrackKind, TrackSend, UtilityParams, UtilityPhase,
-    WarpMode, WarpSettings, load_project_bytes, project_to_json,
+    WarpAnchor, WarpMap, WarpMode, WarpSettings, load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -268,6 +268,7 @@ fn full_project() -> Project {
                 pitch_semitones: 2.0,
                 fine_cents: 15.0,
                 formant_preserve: true,
+                map: None,
                 engine_rev: daw_core::WARP_ENGINE_REV,
             }),
             source_offset_frames: 4410,
@@ -875,6 +876,60 @@ fn renaming_or_removing_a_saved_field_needs_a_migration() {
     assert!(
         added.is_empty(),
         "New saved fields: {added:?}. With a serde default they need no migration: add them to the key list (run the ignored `regenerate_current_fixture` test)."
+    );
+}
+
+#[test]
+fn warp_map_survives_project_save_and_reopen_while_legacy_clips_stay_map_free() {
+    let mut project = Project::new("Mapped loop", Tempo::default());
+    let mut audio = AudioClip::new(PathBuf::from("loop.wav"));
+    audio.warp = Some(WarpSettings {
+        mode: WarpMode::Tonal,
+        follow_tempo: false,
+        source_bpm: None,
+        stretch_ratio: Some(1.0),
+        pitch_semitones: 0.0,
+        fine_cents: 0.0,
+        formant_preserve: false,
+        map: Some(WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 96_000,
+                    tick: 3_840,
+                },
+            ],
+        }),
+        engine_rev: daw_core::WARP_ENGINE_REV,
+    });
+    let mut track = Track::new(1, "loop", TrackKind::Audio);
+    track.clips.push(Clip {
+        id: 2,
+        start: ticks(1_920),
+        duration: ticks(3_840),
+        kind: ClipKind::Audio(audio),
+        scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+        groove: None,
+        color: None,
+    });
+    project.tracks.push(track);
+
+    let saved = project_to_json(&project, true).unwrap();
+    let reopened = load_project_bytes(&saved).unwrap().project;
+    assert_eq!(reopened, project);
+    let ClipKind::Audio(audio) = &reopened.tracks[0].clips[0].kind else {
+        panic!("expected audio")
+    };
+    assert_eq!(
+        audio.warp.as_ref().unwrap().map.as_ref().unwrap().anchors[1].tick,
+        3_840
     );
 }
 

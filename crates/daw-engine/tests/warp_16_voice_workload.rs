@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Paces the mapped warp renderer at a 48 kHz / 256-frame callback with 16
+//! concurrent voices and records callback latency and worker underruns.
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use assert_no_alloc::{AllocDisabler, assert_no_alloc};
+use daw_engine::{
+    ClipPlayback, GraphBuilder, LaneClipPlacement, LaneClipSource, NodeSpec, Source, StereoFrame,
+    WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip, create_engine,
+};
+
+#[global_allocator]
+static ALLOCATOR: AllocDisabler = AllocDisabler;
+
+#[test]
+fn sixteen_mapped_warps_meet_a_paced_48khz_callback() {
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 256;
+    const BLOCK_TIME: Duration = Duration::from_nanos(BLOCK as u64 * 1_000_000_000 / RATE as u64);
+    const WARMUP_BLOCKS: usize = 128;
+    const MEASURED_BLOCKS: usize = 2_000;
+
+    let output_frames = ((WARMUP_BLOCKS + MEASURED_BLOCKS) * BLOCK) as u64;
+    let source_frames = (output_frames * 4).div_ceil(3);
+    let source: Arc<[StereoFrame]> = (0..source_frames + u64::from(RATE))
+        .map(|index| {
+            let sample = (std::f32::consts::TAU * 220.0 * index as f32 / RATE as f32).sin() * 0.1;
+            StereoFrame {
+                left: sample,
+                right: sample,
+            }
+        })
+        .collect();
+    let schedule = Arc::new(
+        WarpPlaybackMap::new(vec![
+            WarpMapPoint {
+                output_frame: 0,
+                source_frame: 0,
+            },
+            WarpMapPoint {
+                output_frame: output_frames,
+                source_frame: source_frames,
+            },
+        ])
+        .unwrap(),
+    );
+    let mut clips = Vec::with_capacity(16);
+    let mut underruns = Vec::with_capacity(16);
+    for seed in 0..16 {
+        let voice = WarpedLaneClip::new_mapped(
+            LaneClipPlacement {
+                start_frame: 0,
+                end_frame: output_frames,
+                source_offset_frames: 0,
+                gain: 1.0 / 16.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                crossfade_frames: 0,
+                crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
+                play: ClipPlayback::NORMAL,
+            },
+            Arc::clone(&source),
+            RATE,
+            WarpParams {
+                speed: 4.0 / 3.0,
+                semitones: 0.0,
+                seed,
+                tonality_hz: 0.0,
+            },
+            WarpMode::Realtime,
+            0,
+            Arc::clone(&schedule),
+        )
+        .unwrap();
+        underruns.push(voice.underrun_counter());
+        clips.push(LaneClipSource::Warped(Box::new(voice)));
+    }
+    let mut builder = GraphBuilder::new(RATE);
+    builder
+        .add_node(NodeSpec::audio(1, Source::prepared_clip_lane(clips)))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(daw_engine::EngineCommand::Play)
+        .unwrap();
+    let mut pcm = [0.0_f32; BLOCK * 2];
+    let mut peak = 0.0_f32;
+
+    // Let all worker rings establish their measured steady state.
+    for _ in 0..WARMUP_BLOCKS {
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        peak = pcm
+            .iter()
+            .fold(peak, |maximum, sample| maximum.max(sample.abs()));
+        std::thread::sleep(BLOCK_TIME);
+    }
+
+    let mut durations = Vec::with_capacity(MEASURED_BLOCKS);
+    let mut misses = 0;
+    for _ in 0..MEASURED_BLOCKS {
+        let start = Instant::now();
+        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+        peak = pcm
+            .iter()
+            .fold(peak, |maximum, sample| maximum.max(sample.abs()));
+        let elapsed = start.elapsed();
+        misses += usize::from(elapsed > BLOCK_TIME);
+        durations.push(elapsed.as_nanos());
+        if elapsed < BLOCK_TIME {
+            std::thread::sleep(BLOCK_TIME - elapsed);
+        }
+    }
+    durations.sort_unstable();
+    let p50 = durations[durations.len() / 2];
+    let p99 = durations[durations.len() * 99 / 100];
+    let max = *durations.last().unwrap();
+    let underruns = underruns
+        .iter()
+        .map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed))
+        .sum::<u32>();
+    println!(
+        "WARP16 rate={RATE} callback={BLOCK} p50_ns={p50} p99_ns={p99} max_ns={max} deadline_ns={} misses={misses}/{MEASURED_BLOCKS} underruns={underruns}",
+        BLOCK_TIME.as_nanos(),
+    );
+    assert!(peak > 0.001, "warp voices produced no audio");
+    assert_eq!(
+        underruns, 0,
+        "worker underrun during paced 16-voice workload"
+    );
+}
