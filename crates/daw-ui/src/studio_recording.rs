@@ -2196,8 +2196,12 @@ mod recorder_tests {
     }
 
     #[test]
-    fn brief201_session_transport_record_rejects_frozen_arrangement_target_before_arming() {
+    fn arrangement_transport_record_rejects_frozen_target_while_session_is_visible() {
         let mut studio = Studio::with_sample_rate(48_000);
+        // Global Record follows the running transport even when the user
+        // switches which view is visible.
+        studio.playing = true;
+        studio.playback_view = View::Arrangement;
         studio.view = View::Session;
         let mut track = Track::new(1, "Frozen Audio", TrackKind::Audio);
         // An unavailable source prevents even the unguarded path from opening a stream.

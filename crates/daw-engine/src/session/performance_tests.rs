@@ -453,6 +453,71 @@ fn auditioned_midi_on_the_separate_monitor_rejects_an_opening_take() {
 }
 
 #[test]
+fn audible_pre_effects_monitor_tap_rejects_a_take_before_the_post_effects_echo() {
+    use crate::effects::EffectRack;
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+
+    const SAMPLE_RATE: u32 = 48_000;
+    for pre_fx_tap in [false, true] {
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), SAMPLE_RATE).unwrap());
+        let mut lane = lane(&clock);
+        let _trace = lane.enable_performance_trace();
+        let mut player = NodeSpec::audio(1, Source::Silence);
+        player.session = Some(lane);
+        let mut monitor = NodeSpec::midi(2);
+        let mut delay = BuiltinEffect::new(BuiltinEffectKind::Delay);
+        delay.wet = 1.0;
+        monitor.effects = EffectRack::prepare(&[delay], SAMPLE_RATE);
+        let mut builder = GraphBuilder::new(SAMPLE_RATE);
+        builder
+            .add_node(player)
+            .add_node(monitor)
+            .add_node(NodeSpec::master(9))
+            .route(1, 9, 1.0)
+            .route(2, 9, 1.0);
+        if pre_fx_tap {
+            builder
+                .add_node(NodeSpec::returns(3)) // Audio track input tap.
+                .add_node(NodeSpec::returns(4)) // Armed Audio monitor.
+                .route_pre_fx(2, 3)
+                .route(3, 4, 1.0)
+                .route(4, 9, 1.0);
+        }
+        let (mut control, mut renderer) = create_engine(builder.build().unwrap());
+        control
+            .immediate(EngineCommand::PlayAndBeginSessionTrace { ticket: 1 })
+            .unwrap();
+        let mut output = [0.0; 257 * 2];
+        renderer.process_interleaved(&mut output, 2);
+        let telemetry = Arc::clone(control.telemetry());
+        assert_eq!(telemetry.session_trace_ticket.load(Ordering::Acquire), 1);
+        assert_eq!(telemetry.session_trace_end.load(Ordering::Acquire), 0);
+        control
+            .immediate(EngineCommand::NoteOn {
+                node: 2,
+                note: 60,
+                velocity: 127,
+            })
+            .unwrap();
+        renderer.process_interleaved(&mut output, 2);
+        // The entire take is shorter than the wet Delay's first echo. Only
+        // the routed pre-effects signal can reach the master in this block.
+        assert_eq!(output.iter().any(|sample| sample.abs() > 0.001), pre_fx_tap);
+        assert_eq!(
+            telemetry.session_trace_live_input.load(Ordering::Relaxed),
+            pre_fx_tap
+        );
+        if !pre_fx_tap {
+            control
+                .immediate(EngineCommand::EndSessionTrace { ticket: 1 })
+                .unwrap();
+            renderer.process_interleaved(&mut output, 2);
+        }
+        assert_eq!(telemetry.session_trace_end.load(Ordering::Acquire), 515);
+    }
+}
+
+#[test]
 fn audio_on_an_armed_monitor_disqualifies_a_fresh_take_after_it_starts() {
     use crate::monitor::{MonitorCursor, RecordingMonitor};
 

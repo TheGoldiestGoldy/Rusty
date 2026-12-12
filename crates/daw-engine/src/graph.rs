@@ -1101,21 +1101,28 @@ impl NodeSpec {
     }
 
     #[inline]
-    fn observe_live_monitor(&mut self, input: StereoFrame, processed: StereoFrame) {
+    fn observe_live_monitor(
+        &mut self,
+        input: StereoFrame,
+        pre_fx: StereoFrame,
+        post_fx: StereoFrame,
+        has_pre_fx_tap: bool,
+    ) {
         if self.live_monitor_history {
             return;
         }
-        let signal = if matches!(self.source, Source::LiveInput { .. }) {
-            input
+        self.live_monitor_history = if matches!(self.source, Source::LiveInput { .. }) {
+            input != StereoFrame::ZERO
         } else if self.kind == NodeKind::MidiTrack && self.session.is_none() {
             // A routed CC may also operate a mapped mixer control. Observe
             // actual monitor-channel sound so its silent Track route alone
             // does not invalidate the recorded Remote move.
-            processed
+            // An armed track can hear a Pre FX tap before an insert produces
+            // any output on the monitor's own channel.
+            post_fx != StereoFrame::ZERO || has_pre_fx_tap && pre_fx != StereoFrame::ZERO
         } else {
-            StereoFrame::ZERO
+            false
         };
-        self.live_monitor_history = signal != StereoFrame::ZERO;
     }
 
     pub(crate) fn live_midi(&mut self, channel: u8, message: LiveMidiMessage, sample_rate: u32) {
@@ -3047,7 +3054,12 @@ impl AudioGraph {
             result.add(source);
             let keys = &mut self.keys[index];
             let (pre_fx, post_fx) = node.effects.process_tapped(result, keys);
-            node.observe_live_monitor(monitor_input, post_fx);
+            node.observe_live_monitor(
+                monitor_input,
+                pre_fx,
+                post_fx,
+                self.pre_fx_out_index[index] != NO_KEY,
+            );
             keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
             let pre_fx = pre_fx.scaled(gate);
             result = post_fx.scaled(gate);
@@ -3229,7 +3241,7 @@ impl BlockJob {
                     keys.frames[slot].add(key_delays[route].process_at(key, i));
                 }
                 let (pre_fx, post_fx) = node.effects.process_tapped(result, &keys);
-                node.observe_live_monitor(source, post_fx);
+                node.observe_live_monitor(source, pre_fx, post_fx, own_pre_fx != NO_KEY);
                 result = post_fx.scaled(gate);
                 if own_pre_fx != NO_KEY {
                     *self.pre_fx_out.add(own_pre_fx * MAX_BLOCK + i) = pre_fx.scaled(gate);
