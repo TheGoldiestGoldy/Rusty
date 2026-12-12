@@ -28,6 +28,7 @@ pub mod monitor;
 pub mod multisample;
 pub mod native;
 pub mod offline;
+pub mod onset_flux;
 pub mod parallel;
 pub mod params;
 pub mod plugin_editor;
@@ -39,6 +40,7 @@ pub mod sequencer;
 pub mod session;
 pub mod slicing;
 pub mod spatial;
+pub mod tempo;
 pub mod track_capture;
 
 /// Canonical render quantum used by the shared warp schedule and adapter.
