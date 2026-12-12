@@ -3470,9 +3470,7 @@ fn live_session_take_begin_cancel_replacement_and_retirement_do_not_allocate() {
 /// wrap is not exercised here.
 #[test]
 fn warped_clip_play_and_seek_do_not_allocate_in_the_callback() {
-    use daw_engine::{
-        ClipPlayback, LaneClipPlacement, LaneClipSource, WarpMode, WarpParams, WarpedLaneClip,
-    };
+    use daw_engine::{ClipPlayback, LaneClipPlacement, WarpMode, WarpParams, WarpedLaneClip};
     let source: std::sync::Arc<[StereoFrame]> = (0..60_000)
         .map(|i| {
             let v = (std::f32::consts::TAU * 330.0 * i as f32 / 48_000.0).sin() * 0.4;
@@ -3504,7 +3502,91 @@ fn warped_clip_play_and_seek_do_not_allocate_in_the_callback() {
         0,
     )
     .unwrap();
-    let source = Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]);
+    warped_voice_plays_and_seeks_without_allocating(voice);
+}
+
+/// The same play and seek check for a warp voice that reads a streamed media
+/// cache: its disk reads run on the warp worker, never in the callback.
+#[test]
+fn streamed_warped_clip_play_and_seek_do_not_allocate_in_the_callback() {
+    use daw_engine::{
+        ClipPlayback, LaneClipPlacement, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap,
+        WarpedLaneClip,
+        media::{AudioAsset, MediaLoader},
+    };
+    let dir = std::env::temp_dir().join(format!("rusty-rt-warp-stream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("source.wav");
+    let mut wav = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for i in 0..120_000 {
+        let v = ((std::f32::consts::TAU * 330.0 * i as f32 / 48_000.0).sin() * 12_000.0) as i16;
+        wav.write_sample(v).unwrap();
+        wav.write_sample(v).unwrap();
+    }
+    wav.finalize().unwrap();
+    let mut loader = MediaLoader::new(dir.join("cache"), true).with_resident_threshold(0);
+    let asset = loader.load(&path, 48_000).unwrap();
+    let AudioAsset::Streamed(asset) = asset.as_ref() else {
+        panic!("expected a streamed asset");
+    };
+    let placement = LaneClipPlacement {
+        start_frame: 0,
+        end_frame: 30_000,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        play: ClipPlayback::NORMAL,
+        crossfade_frames: 0,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+    };
+    let map = WarpPlaybackMap::new(vec![
+        WarpMapPoint {
+            output_frame: 0,
+            source_frame: 0,
+        },
+        WarpMapPoint {
+            output_frame: 12_000,
+            source_frame: 30_000,
+        },
+        WarpMapPoint {
+            output_frame: 30_000,
+            source_frame: 54_000,
+        },
+    ])
+    .unwrap();
+    let voice = WarpedLaneClip::new_streamed(
+        placement,
+        asset,
+        48_000,
+        WarpParams {
+            speed: 1.0,
+            semitones: 4.0,
+            seed: 5,
+            tonality_hz: 0.0,
+        },
+        WarpMode::Realtime,
+        0,
+        Some(std::sync::Arc::new(map)),
+    )
+    .unwrap();
+    warped_voice_plays_and_seeks_without_allocating(voice);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn warped_voice_plays_and_seeks_without_allocating(voice: daw_engine::WarpedLaneClip) {
+    let source =
+        Source::prepared_clip_lane(vec![daw_engine::LaneClipSource::Warped(Box::new(voice))]);
     let mut builder = GraphBuilder::new(48_000);
     builder
         .add_node(NodeSpec::audio(1, source))
