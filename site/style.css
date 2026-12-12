@@ -20,6 +20,7 @@
   --ember-lo: #3a1407;
   --amber: #ffb01f;
   --unlit: #1a1a1b;
+  --edge: #3a3a3f;
   --chassis: #dcdad3;
   --chassis-ink: #151514;
   --display: "Archivo Expanded", "Archivo", system-ui, sans-serif;
@@ -155,9 +156,10 @@ figcaption { font-size: 14px; color: var(--ash); margin-top: 12px; }
   padding: 3px 7px;
   color: var(--ember-hi);
   background: #050605;
-  border: 1px solid #25251f;
+  border: 1px solid var(--edge);
   border-radius: 3px;
-  box-shadow: inset 0 0 10px #21130b, 0 0 5px #ff5a1f40;
+  box-shadow: inset 0 0 10px #21130b;
+  overflow: hidden;
   font: 500 8px var(--mono);
   text-transform: uppercase;
 }
@@ -261,8 +263,8 @@ figcaption { font-size: 14px; color: var(--ash); margin-top: 12px; }
 }
 .seq-scroll-keys { display: flex; flex-wrap: wrap; gap: 4px; }
 .seq-scroll-keys .key { min-width: 40px; }
-.seq-scroll { overflow-x: auto; max-width: 100%; padding: 3px 0 8px; scrollbar-color: var(--ash) var(--steel); scroll-padding-left: 100px; overscroll-behavior-x: contain; }
-.seq { display: grid; grid-template-columns: 96px repeat(var(--steps, 16), minmax(44px, 1fr)); gap: 4px; user-select: none; }
+.seq-scroll { overflow-x: auto; max-width: 100%; padding: 3px 0 8px; scrollbar-color: var(--ash) var(--steel); scroll-padding-left: 150px; overscroll-behavior-x: contain; }
+.seq { display: grid; grid-template-columns: 148px repeat(var(--steps, 16), minmax(44px, 1fr)); gap: 4px; user-select: none; }
 .seq-count { font: 500 11px var(--mono); color: var(--ash); text-align: center; padding: 4px 0; }
 .seq-count.beat { color: var(--bone); border-left: 1px solid var(--ember); }
 .seq-count.group { border-left: 2px solid var(--ember); }
@@ -282,18 +284,46 @@ figcaption { font-size: 14px; color: var(--ash); margin-top: 12px; }
 .seq .row-head { display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 3px; }
 .seq .row-name { cursor: pointer; background: none; border: 0; padding: 0; font: inherit; color: inherit; text-align: left; }
 .half-fill { display: flex; gap: 3px; }
-.half-key { flex: 1; min-height: 18px; padding: 0 4px; border: 1px solid var(--smoke); border-radius: 3px; background: var(--steel); color: var(--ash); font: 500 10px var(--mono); cursor: pointer; }
-.half-key:hover { color: var(--bone); }
+.half-key { flex: 1; min-height: 18px; padding: 0 4px; border: 1px solid var(--edge); border-radius: 3px; background: var(--steel); color: var(--ash); font: 500 10px var(--mono); cursor: pointer; }
+.half-key:hover { color: var(--bone); border-color: var(--smoke); }
+.row-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.row-top .row-name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.knob { flex: 0 0 34px; width: 34px; height: 34px; margin: -6px 0; cursor: ns-resize; touch-action: none; border-radius: 50%; }
+.knob svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.knob-tick { stroke: var(--smoke); stroke-width: 1; }
+.knob-track { fill: none; stroke: #222224; stroke-width: 2.5; }
+.knob-glow { fill: none; stroke: var(--ember); stroke-width: 5; opacity: .18; }
+.knob-fill { fill: none; stroke: var(--ember); stroke-width: 2.5; }
+.knob-body { fill: var(--graphite); stroke: var(--edge); stroke-width: 1; }
+.knob-pointer { stroke: var(--bone); stroke-width: 2; stroke-linecap: round; }
+.knob:hover .knob-body { stroke: var(--smoke); }
 .half-key[aria-pressed=true] { border-color: var(--ember); color: var(--ember-hi); }
 @media (pointer: coarse) { .half-key { min-height: 28px; } }
 .seq .row-head:has(.row-name.sel) .row-name { color: var(--bone); }
-.step { min-height: 44px; border-radius: 3px; border: 1px solid var(--line); background: var(--unlit); cursor: crosshair; padding: 0; touch-action: manipulation; }
+.step { min-height: 44px; border-radius: 3px; border: 1px solid var(--edge); background: var(--unlit); cursor: crosshair; padding: 0; touch-action: manipulation; }
 .step.beat { background: var(--steel); }
 .step.on { background: var(--bone); }
 .step.play { border-color: var(--ember); }
 .step.on.play { background: var(--ember); }
 .device :focus-visible { outline: 2px solid var(--amber); outline-offset: -2px; }
 .device-foot { margin: 0; padding: 12px 16px; border-top: 1px solid var(--line); font-size: 11px; color: var(--ash); }
+
+/* Rusty black: the drum rack sits on true black; parts are told apart by
+   slightly wider edges instead of gray fills. */
+.device {
+  --graphite: #000;
+  --carbon: #000;
+  --steel: #0b0b0c;
+  --unlit: #050506;
+  --line: var(--edge);
+}
+.device, .device-head, .device-foot, .pad, .rack-screen, .pad-controls .knob-label,
+.device .key, .device select, .step, .half-key, .beat-screen, .rack-scope { border-width: 1.5px; }
+.pad { background: var(--unlit); border-color: var(--edge); }
+.pad:not(.hit):hover, .device .key:not(.ember):not(.on):not([aria-pressed=true]):hover, .half-key:hover { background: #111113; }
+.device .key { border-color: var(--edge); }
+.device select { border-color: var(--edge); }
+.knob-track { stroke: #1c1c1f; }
 
 @media (max-width: 1040px) {
   .rack-timing { margin-left: 0; }
@@ -406,3 +436,14 @@ h3 { font-family: var(--body); font-weight: 600; letter-spacing: -.015em; }
 .limits li { background: transparent; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 12px 0; }
 .topbar nav a { letter-spacing: .06em; }
 @media (max-width: 560px) { .ideas { grid-template-columns: 1fr; } h1 { font-size: clamp(30px,8vw,48px); } }
+
+/* output scope in the drum rack header */
+.rack-scope { position: relative; flex: 1 1 150px; max-width: 300px; min-width: 110px; height: 42px; background: #030303; border: 1px solid var(--edge); border-radius: 3px; box-shadow: inset 0 0 0 1px #000; overflow: hidden; }
+.rack-scope canvas { display: block; width: 100%; height: 100%; }
+.rack-scope-label { position: absolute; left: 6px; top: 3px; z-index: 1; font: 500 8px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--ash); pointer-events: none; }
+@media (max-width: 680px) {
+  .rack-scope { order: 2; flex: 1 1 140px; max-width: none; min-width: 0; }
+  .seq { grid-template-columns: 118px repeat(var(--steps, 16), minmax(44px, 1fr)); }
+  .seq .row-name { font-size: 10px; }
+  .seq-scroll { scroll-padding-left: 120px; }
+}

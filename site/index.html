@@ -101,6 +101,7 @@
         <span class="beat-screen-step" id="beatCatStep">—</span>
       </div>
       <label class="rack-kit">kit <select id="kitSelect" aria-label="Drum kit"></select></label>
+      <div class="rack-scope"><span class="rack-scope-label" aria-hidden="true">out · scope</span><canvas id="outScope" role="img" aria-label="Live output waveform"></canvas></div>
       <div class="rack-timing">
         <label class="knob-label"><span>tempo</span><input type="range" id="bpm" aria-label="Tempo" min="50" max="240" value="112"><output id="bpmOut">112 bpm</output></label>
         <label class="knob-label"><span>swing</span><input type="range" id="swing" aria-label="Swing" min="50" max="75" value="54"><output id="swingOut">54%</output></label>
@@ -137,7 +138,7 @@
           <button type="button" class="key" id="undoBtn" disabled>undo</button>
         </div>
         <div class="seq-guide">
-          <span><span id="stepCount">16 steps</span><span class="mouse-guide"> · drag to paint or erase · on / off under a voice fills every other step</span><span class="touch-guide"> · swipe for more steps</span></span>
+          <span><span id="stepCount">16 steps</span><span class="mouse-guide"> · drag to paint or erase</span> · on / off fills every other step<span class="touch-guide"> · swipe for more steps</span></span>
           <div class="seq-scroll-keys">
             <button type="button" class="key small" id="seqLanes" aria-pressed="false">all voices</button>
             <button type="button" class="key small" id="seqFollow" aria-pressed="false" aria-label="Follow the playhead">follow</button>
