@@ -967,7 +967,6 @@ pub struct NodeSpec {
     /// External audition/input can leave MIDI or DSP history outside the
     /// recorded slot timeline. Kept until a freshly compiled graph plays.
     live_monitor_history: bool,
-    pending_monitor_midi: bool,
     pub latency_samples: usize,
     pub source: Source,
     pub effects: EffectRack,
@@ -1080,7 +1079,6 @@ impl NodeSpec {
             session_gain: None,
             session_pan: None,
             live_monitor_history: false,
-            pending_monitor_midi: false,
             latency_samples: 0,
             source,
             effects: EffectRack::default(),
@@ -1103,15 +1101,23 @@ impl NodeSpec {
     }
 
     #[inline]
-    fn observe_live_monitor(&mut self, sample: StereoFrame) {
-        if self.pending_monitor_midi
-            || matches!(self.source, Source::LiveInput { .. }) && sample != StereoFrame::ZERO
-        {
-            self.live_monitor_history = true;
-            self.pending_monitor_midi = false;
+    fn observe_live_monitor(&mut self, input: StereoFrame, processed: StereoFrame) {
+        if self.live_monitor_history {
+            return;
         }
+        let signal = if matches!(self.source, Source::LiveInput { .. }) {
+            input
+        } else if self.kind == NodeKind::MidiTrack && self.session.is_none() {
+            // A routed CC may also operate a mapped mixer control. Observe
+            // actual monitor-channel sound so its silent Track route alone
+            // does not invalidate the recorded Remote move.
+            processed
+        } else {
+            StereoFrame::ZERO
+        };
+        self.live_monitor_history = signal != StereoFrame::ZERO;
     }
-    /// Deliver one MIDI message to this node's instrument and live plug-ins.
+
     pub(crate) fn live_midi(&mut self, channel: u8, message: LiveMidiMessage, sample_rate: u32) {
         self.live_midi_at(0, channel, message, sample_rate);
     }
@@ -2280,7 +2286,6 @@ impl AudioGraph {
             .iter_mut()
             .find(|node| node.id == id && node.kind == NodeKind::MidiTrack)
         {
-            node.pending_monitor_midi |= velocity > 0;
             node.live_midi_with_scale_at(
                 frame,
                 0,
@@ -2329,12 +2334,6 @@ impl AudioGraph {
             .iter_mut()
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
-            if !matches!(
-                message,
-                LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic
-            ) {
-                node.pending_monitor_midi = true;
-            }
             node.live_midi_at(frame, channel, message, rate);
         }
     }
@@ -2478,7 +2477,6 @@ impl AudioGraph {
             .iter_mut()
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
-            node.pending_monitor_midi = true;
             node.source
                 .midi_message(channel, 0xC0, program, 0, self.sample_rate);
         }
@@ -3037,18 +3035,19 @@ impl AudioGraph {
             } else {
                 StereoFrame::ZERO
             };
-            node.observe_live_monitor(source);
             if lender.is_none() || self.lend_to[index] == NONE {
                 // A lent lane's audio is already in the lender's frame.
                 source.add(lane_audio);
             }
             self.src_frame[index] = source;
+            let monitor_input = source;
             let source = self.source_delays[index].process(source);
             node.effects.begin_block_at(project_frame);
             let mut result = self.scratch[index];
             result.add(source);
             let keys = &mut self.keys[index];
             let (pre_fx, post_fx) = node.effects.process_tapped(result, keys);
+            node.observe_live_monitor(monitor_input, post_fx);
             keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
             let pre_fx = pre_fx.scaled(gate);
             result = post_fx.scaled(gate);
@@ -3218,7 +3217,6 @@ impl BlockJob {
                 } else {
                     StereoFrame::ZERO
                 };
-                node.observe_live_monitor(source);
                 source.add(lane_audio);
                 result.add(source_delay.process_at(source, i));
                 let mut keys = KeyInputs {
@@ -3231,6 +3229,7 @@ impl BlockJob {
                     keys.frames[slot].add(key_delays[route].process_at(key, i));
                 }
                 let (pre_fx, post_fx) = node.effects.process_tapped(result, &keys);
+                node.observe_live_monitor(source, post_fx);
                 result = post_fx.scaled(gate);
                 if own_pre_fx != NO_KEY {
                     *self.pre_fx_out.add(own_pre_fx * MAX_BLOCK + i) = pre_fx.scaled(gate);

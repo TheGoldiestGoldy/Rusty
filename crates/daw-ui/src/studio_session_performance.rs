@@ -500,6 +500,71 @@ mod session_performance_tests {
     use daw_engine::session::{SessionLaunch, TrackLaunch};
 
     #[test]
+    fn a_track_and_remote_cc_records_the_mapped_fader_without_discarding_the_take() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Mapped performance", Tempo::default());
+        let mut track = Track::new(1, "MIDI", TrackKind::Midi);
+        track.volume = 0.25;
+        track.session_slots.insert(1, Clip {
+            id: 2, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                pitch: 60, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+                velocity: 127, muted: false,
+            }])),
+            scale_override: None, groove: None, color: None, session_capture: None,
+            envelopes: Vec::new(), take_id: None,
+        });
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(1);
+        studio.view = View::Session;
+        studio.playback_view = View::Session;
+        studio.playing = true;
+        let port = Arc::<str>::from("Performance controller");
+        studio.midi_ports.insert(port.to_string(), MidiPortSetting { track: true, remote: true, sync: false });
+        studio.project.midi_mappings.push(MidiMapping {
+            port: port.to_string(), channel: Some(0), control: MidiControl::Cc(7),
+            mode: MidiLearnMode::Absolute, min: 0.0, max: 1.0, takeover: MidiTakeover::Jump,
+            target: MidiTarget::Param(AutomationTarget::Volume),
+        });
+
+        let graph = studio.compiled_graph().unwrap();
+        let mut mix = studio.begin_session_mix_capture().unwrap();
+        let (mut control, mut renderer) = daw_engine::create_engine(graph);
+        control.immediate(EngineCommand::PlayAndBeginSessionTrace { ticket: 1 }).unwrap();
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(2);
+        control.launch_session(launch).unwrap();
+        let now = live_clock_ns();
+        let mut output = [0.0; 257 * 2];
+        renderer.process_interleaved_at(&mut output, 2, now);
+        assert!(output.iter().any(|sample| sample.abs() > 0.001), "the slot is playing");
+
+        let shared = LiveMidiShared::default();
+        *shared.sender.lock().unwrap() = Some(control.live_midi_sender());
+        let settings = studio.midi_port_setting(&port);
+        let node = Studio::track_midi_node(1).unwrap();
+        let mut router = LiveMidiRouter::with_port(shared, port.clone(),
+            Arc::new(std::sync::Mutex::new([(node, 1); 16])), Arc::new(AtomicBool::new(settings.track)));
+        let event = MidiInputEvent::ControlChange { channel: 0, controller: 7, value: 100 };
+        let routed = router.route(event, now);
+        assert!(routed.delivered && routed.node == Some(node));
+        studio.apply_routed_midi(routed);
+        studio.midi_remote_event(&port, event);
+        let gain = studio.project.tracks[0].volume;
+        assert!(gain > 0.25);
+        assert!(studio.submit_session_mixer(&mut control));
+        let next_callback = now + (257_u64 * 1_000_000_000).div_ceil(48_000);
+        renderer.process_interleaved_at(&mut output, 2, next_callback);
+        assert_eq!(control.telemetry().session_trace_end.load(Ordering::Acquire), 0);
+        assert!(!control.telemetry().session_trace_live_input.load(Ordering::Relaxed));
+        assert!(mix.drain());
+        assert!(mix.events.iter().any(|event| matches!(event.command,
+            EngineCommand::RampGain { node, target_gain, .. }
+                if node == Studio::session_midi_node(1).unwrap() && target_gain == gain
+        )));
+    }
+
+    #[test]
     fn arrangement_capture_started_mid_clip_reopens_and_exports_exact_samples() {
         assert_opening_audio_replays(false, false);
     }
