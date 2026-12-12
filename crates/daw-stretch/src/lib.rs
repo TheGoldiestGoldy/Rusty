@@ -192,7 +192,7 @@ impl Stretcher {
     /// Pitch shift that only moves content below `tonality_hz`. A non-positive
     /// limit is the plain shift, so Tonal output never changes.
     pub fn set_transpose_tonal(&mut self, semitones: f32, tonality_hz: f32) {
-        if !(tonality_hz > 0.0) || !tonality_hz.is_finite() {
+        if !tonality_hz.is_finite() || tonality_hz <= 0.0 {
             return self.set_transpose_semitones(semitones);
         }
         let semitones = if semitones.is_finite() {
