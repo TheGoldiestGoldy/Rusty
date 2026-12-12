@@ -78,7 +78,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
     Ok(value)
 }
 
-/// Version 17 adds optional Drum Rack banks, layers and mixer outputs.
+/// Version 17 adds optional Drum Rack banks, layers, mixer outputs and STEP performance.
 fn v16_to_v17(value: Value) -> Value {
     value
 }

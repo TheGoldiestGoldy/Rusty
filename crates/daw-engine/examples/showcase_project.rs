@@ -36,6 +36,7 @@ fn midi_clip(id: u64, start_bar: f64, bars: f64, notes: &[Note]) -> Clip {
             notes
                 .iter()
                 .map(|&(beat, pitch, len, velocity)| MidiNote {
+                    step: Default::default(),
                     pitch,
                     start: t(beat),
                     duration: t(len),

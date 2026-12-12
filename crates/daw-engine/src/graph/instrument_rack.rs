@@ -321,6 +321,7 @@ mod tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(960),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                step: Default::default(),
                 pitch: 55,
                 start: MusicalTime::from_ticks(1),
                 duration: MusicalTime::from_ticks(6),

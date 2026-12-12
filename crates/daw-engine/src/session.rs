@@ -353,7 +353,12 @@ impl SessionVoice {
         let mut events = Vec::new();
         let mut resets = Vec::new();
         if let ClipKind::Midi(midi) = &clip.kind {
-            for note in groove_clip_notes(&midi.notes, duration, 0, groove, pads, tempo) {
+            let seed = clip
+                .session_capture
+                .as_ref()
+                .map_or(clip.id, |capture| capture.source_clip);
+            for note in groove_clip_notes(&midi.notes, duration, 0, groove, pads, tempo, Some(seed))
+            {
                 events.push(NoteEvent {
                     tick: note.start,
                     message: VoiceMessage::NoteOn(note.pitch, note.velocity),
@@ -1594,6 +1599,7 @@ mod tests {
         let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
         let notes = (0..16)
             .map(|i| MidiNote {
+                step: Default::default(),
                 pitch: 42,
                 start: MusicalTime::from_ticks(i * PPQ / 4),
                 duration: MusicalTime::from_ticks(PPQ / 4),
@@ -1649,6 +1655,7 @@ mod tests {
         let notes = (0..8)
             .flat_map(|i| {
                 [36, 42].map(|pitch| MidiNote {
+                    step: Default::default(),
                     pitch,
                     start: MusicalTime::from_ticks(i * PPQ / 4),
                     duration: MusicalTime::from_ticks(PPQ / 8),
@@ -1697,6 +1704,7 @@ mod tests {
         use daw_core::{GrooveGrid, MidiClip, MidiNote};
         let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
         let mut midi = MidiClip::new(vec![MidiNote {
+            step: Default::default(),
             pitch: 60,
             start: MusicalTime::from_ticks(PPQ / 4),
             duration: MusicalTime::from_ticks(PPQ / 4),
@@ -2123,6 +2131,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::new(
                 (0..4)
                     .map(|step| MidiNote {
+                        step: Default::default(),
                         pitch: 60,
                         start: MusicalTime::from_ticks(step * PPQ),
                         duration: MusicalTime::from_ticks(PPQ / 8),
@@ -2361,6 +2370,7 @@ mod tests {
         use daw_core::{MidiClip, MidiNote};
         let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
         let mut midi = MidiClip::new(vec![MidiNote {
+            step: Default::default(),
             pitch: 60,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ / 4),

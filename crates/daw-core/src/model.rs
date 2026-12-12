@@ -2452,8 +2452,44 @@ impl MidiClip {
     }
 }
 
+/// Optional STEP playback settings. The unshifted note stays on the grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StepPerformance {
+    #[serde(skip_serializing_if = "StepPerformance::is_full_probability")]
+    pub probability: u8,
+    /// Signed offset in ticks, authored against the selected STEP division.
+    #[serde(skip_serializing_if = "StepPerformance::is_zero_offset")]
+    pub offset_ticks: i16,
+}
+
+impl Default for StepPerformance {
+    fn default() -> Self {
+        Self {
+            probability: 100,
+            offset_ticks: 0,
+        }
+    }
+}
+
+impl StepPerformance {
+    fn is_full_probability(value: &u8) -> bool {
+        *value == 100
+    }
+
+    fn is_zero_offset(value: &i16) -> bool {
+        *value == 0
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiNote {
+    #[serde(default, skip_serializing_if = "StepPerformance::is_default")]
+    pub step: StepPerformance,
     pub pitch: u8,
     pub start: MusicalTime,
     pub duration: MusicalTime,

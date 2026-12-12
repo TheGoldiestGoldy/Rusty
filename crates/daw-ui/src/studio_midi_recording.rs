@@ -75,6 +75,7 @@ impl MidiTake {
         let start_tick = self.ticks_at(start);
         let end_tick = self.ticks_at(self.timing.map_or(frame, |plan| plan.clamp_end(frame)));
         self.notes.push(MidiNote {
+            step: Default::default(),
             pitch, velocity, muted: false,
             start: MusicalTime::from_ticks(start_tick),
             duration: MusicalTime::from_ticks(end_tick.saturating_sub(start_tick).max(1)),
@@ -306,6 +307,7 @@ mod midi_take_tests {
         let mut original = MidiClip::new(Vec::new());
         original.controller_mut(ControllerTarget::Cc(1)).set_point(12, 0.1, false);
         original.notes.push(MidiNote {
+            step: Default::default(),
             pitch: 48, velocity: 127, muted: false, start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(90),
         });

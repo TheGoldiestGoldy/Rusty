@@ -595,6 +595,7 @@ mod export_tests {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip {
                 notes: (0..8).map(|beat| MidiNote {
+                    step: Default::default(),
                     pitch: 57,
                     start: MusicalTime::from_ticks(beat * PPQ),
                     duration: MusicalTime::from_ticks(PPQ - PPQ / 8),
@@ -1892,6 +1893,7 @@ mod export_tests {
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip {
                 notes: vec![MidiNote {
+                    step: Default::default(),
                     pitch: 60,
                     start: MusicalTime::ZERO,
                     duration: MusicalTime::from_ticks(PPQ / 2),

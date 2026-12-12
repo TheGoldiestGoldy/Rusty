@@ -102,6 +102,7 @@ mod studio_stress_tests {
                     ClipKind::Midi(MidiClip::new(
                         (0..8)
                             .map(|step| MidiNote {
+                                step: Default::default(),
                                 pitch: 36 + ((step * 5 + index) % 16) as u8,
                                 start: MusicalTime::from_ticks(step as i64 * PPQ / 2),
                                 duration: MusicalTime::from_ticks(PPQ / 4),

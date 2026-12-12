@@ -57,7 +57,7 @@ impl Studio {
         let mut ghosts = vec![None; midi.notes.len()];
         let plan = self.clip_groove_plan(clip);
         let pads = self.clip_pad_grooves(clip.id);
-        if plan.is_none() && pads.is_none() {
+        if plan.is_none() && pads.is_none() && midi.notes.iter().all(|note| note.step.offset_ticks == 0) {
             return ghosts;
         }
         for played in daw_core::groove_clip_notes(
@@ -67,6 +67,7 @@ impl Studio {
             plan.as_ref(),
             pads.as_ref(),
             &self.project.tempo_map,
+            None,
         ) {
             if played.start != midi.notes[played.index].start.ticks() {
                 ghosts[played.index] = Some((played.start, played.end));
@@ -241,6 +242,7 @@ mod groove_ui_tests {
             duration: MusicalTime::from_ticks(4 * PPQ),
             kind: ClipKind::Midi(MidiClip {
                 notes: (0..16).map(|i| MidiNote {
+                    step: Default::default(),
                     pitch: 42,
                     start: MusicalTime::from_ticks(i * PPQ / 4),
                     duration: MusicalTime::from_ticks(PPQ / 8),
@@ -359,6 +361,7 @@ mod groove_ui_tests {
             let ClipKind::Midi(midi) = &mut track.clips[0].kind else { panic!("midi clip") };
             midi.notes.clear();
             midi.notes.push(MidiNote {
+                step: Default::default(),
                 pitch: 36,
                 velocity: 120,
                 muted: false,
@@ -400,6 +403,7 @@ mod groove_ui_tests {
         let ClipKind::Midi(midi) = &mut track.clips[0].kind else { panic!("midi clip") };
         midi.notes.clear();
         midi.notes.push(MidiNote {
+            step: Default::default(),
             pitch,
             velocity: 120,
             muted: false,

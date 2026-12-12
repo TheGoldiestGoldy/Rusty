@@ -124,6 +124,10 @@ fn full_project() -> Project {
         ..BuiltinInstrument::new(daw_core::DRUM_RACK_BANK, "Boom")
     });
     let mut notes = MidiClip::new(vec![MidiNote {
+        step: daw_core::StepPerformance {
+            probability: 70,
+            offset_ticks: -25,
+        },
         pitch: 36,
         start: ticks(0),
         duration: ticks(240),

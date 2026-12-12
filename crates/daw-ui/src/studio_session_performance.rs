@@ -597,6 +597,7 @@ mod session_performance_tests {
         track.session_slots.insert(1, Clip {
             id: 2, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                step: Default::default(),
                 pitch: 60, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
                 velocity: 127, muted: false,
             }])),
@@ -943,6 +944,7 @@ mod session_performance_tests {
                 start: MusicalTime::ZERO,
                 duration,
                 kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                    step: Default::default(),
                     pitch, start: MusicalTime::ZERO, duration, velocity: 127, muted: false,
                 }])),
                 scale_override: None,

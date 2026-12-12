@@ -708,6 +708,7 @@ pub fn chord_stamp(
     pitches
         .into_iter()
         .map(|pitch| MidiNote {
+            step: Default::default(),
             pitch: (pitch - octave_shift) as u8,
             start,
             duration,
@@ -755,6 +756,7 @@ pub fn euclidean_notes(pattern: EuclideanNotePattern) -> Vec<MidiNote> {
         .enumerate()
         .filter(|(_, hit)| *hit)
         .map(|(index, _)| MidiNote {
+            step: Default::default(),
             pitch: pattern.pitch,
             start: MusicalTime::from_ticks(
                 pattern
@@ -802,6 +804,7 @@ mod tests {
 
     fn note(pitch: u8, start: i64, duration: i64) -> MidiNote {
         MidiNote {
+            step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(start),
             duration: MusicalTime::from_ticks(duration),

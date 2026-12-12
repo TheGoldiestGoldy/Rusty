@@ -548,6 +548,7 @@ mod send_return_tests {
         }
         let last = studio.project.track_mut(SOURCES).unwrap().session_slots.get_mut(&1).unwrap();
         last.kind = ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            step: Default::default(),
             pitch: 67,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(4 * PPQ),
@@ -729,6 +730,7 @@ mod send_return_tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(4 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                step: Default::default(),
                 pitch: 60,
                 start: MusicalTime::ZERO,
                 duration: MusicalTime::from_ticks(2 * PPQ),
@@ -1077,6 +1079,7 @@ mod send_return_tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(4 * PPQ),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                step: Default::default(),
                 pitch: 64,
                 start: MusicalTime::ZERO,
                 duration: MusicalTime::from_ticks(PPQ),

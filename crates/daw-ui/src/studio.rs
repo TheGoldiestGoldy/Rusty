@@ -498,6 +498,7 @@ pub struct Studio {
     session_mix_reader: Option<SessionMixerTrace>,
     session_performance: Option<SessionPerformanceCapture>,
     pending_performance_scene: Option<PendingPerformanceScene>,
+    live_meter_pending: bool,
     session_meters: HashMap<u64, Arc<daw_engine::session::SlotMeter>>,
     project_path: Option<PathBuf>,
     search: String,
@@ -797,6 +798,7 @@ impl Studio {
             .into_iter()
             .enumerate()
             .map(|(i, pitch)| MidiNote {
+                step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(i as i64 * PPQ),
                 duration: MusicalTime::from_ticks(PPQ * 3 / 4),
@@ -826,6 +828,7 @@ impl Studio {
             .into_iter()
             .enumerate()
             .map(|(i, pitch)| MidiNote {
+                step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(i as i64 * PPQ),
                 duration: MusicalTime::from_ticks(PPQ * 7 / 8),
@@ -858,6 +861,7 @@ impl Studio {
         .into_iter()
         .flat_map(|(beat, pitches)| {
             pitches.into_iter().map(move |pitch| MidiNote {
+                step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(beat * PPQ),
                 duration: MusicalTime::from_ticks(2 * PPQ - PPQ / 8),
@@ -1116,6 +1120,7 @@ impl Studio {
             session_mix_reader: None,
             session_performance: None,
             pending_performance_scene: None,
+            live_meter_pending: false,
             session_meters: HashMap::new(),
             project_path: None,
             search: String::new(),
@@ -3184,6 +3189,7 @@ impl Studio {
                     groove.as_ref(),
                     pads.as_ref(),
                     &self.project.tempo_map,
+                    Some(clip.id),
                 );
                 for note in notes {
                     let frame = |ticks: i64| {
@@ -3510,6 +3516,7 @@ impl Studio {
     /// UI-side playback upkeep each frame. Arrangement events play from the
     /// engine's sequencer, so only Session launches need the UI thread.
     fn playback_upkeep(&mut self) {
+        self.flush_live_meter();
         self.automation_write_frame();
         if self.playing && self.playback_view == View::Session {
             self.flush_session_mixer();

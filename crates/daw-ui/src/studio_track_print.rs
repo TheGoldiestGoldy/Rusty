@@ -1119,6 +1119,7 @@ mod track_print_tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(daw_core::MidiClip::new(vec![MidiNote {
+                step: Default::default(),
                 pitch: 36,
                 velocity: 100,
                 muted: false,

@@ -1938,7 +1938,9 @@ impl AudioGraph {
                 update
                     .old_clocks
                     .push(lane.replace_scene_clock(std::sync::Arc::clone(&update.clock)));
-                lane.queue_at(&update.launch, update.frame, Some(update.tick));
+                if let Some(launch) = &update.launch {
+                    lane.queue_at(launch, update.frame, Some(update.tick));
+                }
             }
         }
     }
@@ -4311,6 +4313,34 @@ mod tests {
             crossfade_frames: 0,
             crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         }])
+    }
+
+    #[test]
+    fn meter_only_update_replaces_transport_at_the_current_frame() {
+        let map = TempoMap::default();
+        let meter = daw_core::TimeSignature::new(7, 8).unwrap();
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::master(1));
+        let (mut control, mut render) = crate::create_engine(builder.build().unwrap());
+        control.immediate(crate::EngineCommand::Play).unwrap();
+        render.process_interleaved(&mut [0.0; 524], 2);
+        let at = render.project_frame();
+        let before = render.graph().plugin_transport.at(at, true, false, None);
+        let update =
+            crate::session::SessionSceneClockUpdate::for_meter(&map, 48_000, meter, &[]).unwrap();
+        control.schedule_session_scene(update).unwrap();
+        render.process_interleaved(&mut [0.0; 516], 2);
+        let after = render.graph().plugin_transport.at(at, true, false, None);
+        assert_eq!(
+            (
+                after.time_signature_numerator,
+                after.time_signature_denominator
+            ),
+            (7, 8)
+        );
+        assert_eq!(before.tempo, after.tempo);
+        assert_eq!(before.song_pos_beats, after.song_pos_beats);
+        assert_eq!(render.project_frame(), at + 258);
     }
 
     #[test]

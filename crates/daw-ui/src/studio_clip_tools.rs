@@ -426,6 +426,7 @@ impl Studio {
             let start = tick_of(begin);
             let end = starts.get(index + 1).map_or(source.duration_ticks, |&next| tick_of(next));
             MidiNote {
+                step: Default::default(),
                 pitch: daw_core::DRUM_FIRST_NOTE + index as u8,
                 start: MusicalTime::from_ticks(start),
                 duration: MusicalTime::from_ticks((end - start).max(1)),

@@ -563,7 +563,7 @@ impl Controller {
             .store(ticket, Ordering::Release);
     }
 
-    /// Queue the exact scene sample and the clock for that scene.
+    /// Queue a clock update with an optional scene launch at an exact sample.
     pub fn schedule_session_scene(
         &mut self,
         update: crate::session::SessionSceneClockUpdate,
@@ -1272,22 +1272,29 @@ impl RenderEngine {
         let Some(pending) = &self.pending_scene_clock else {
             return;
         };
+        let scene = pending.update.launch.is_some();
         let valid = self.playing
-            && self.fading.is_none()
-            && pending.graph_swaps == self.telemetry.graph_swaps.load(Ordering::Relaxed);
+            && (!scene
+                || (self.fading.is_none()
+                    && pending.graph_swaps == self.telemetry.graph_swaps.load(Ordering::Relaxed)));
         if self.retired_scene_clocks.is_full()
-            || (valid && self.project_frame < pending.update.frame)
+            || (scene && valid && self.project_frame < pending.update.frame)
         {
             return;
         }
         let mut pending = self.pending_scene_clock.take().unwrap();
-        let stamp = if valid && self.project_frame == pending.update.frame {
+        let applied = valid && (!scene || self.project_frame == pending.update.frame);
+        if applied {
             self.graph.apply_session_scene_clock(&mut pending.update);
-            &self.telemetry.session_scene_applied
-        } else {
-            &self.telemetry.session_scene_rejected
-        };
-        stamp.store(pending.update.ticket, Ordering::Release);
+        }
+        if scene {
+            let stamp = if applied {
+                &self.telemetry.session_scene_applied
+            } else {
+                &self.telemetry.session_scene_rejected
+            };
+            stamp.store(pending.update.ticket, Ordering::Release);
+        }
         if let Err(rtrb::PushError::Full(pending)) = self.retired_scene_clocks.push(pending) {
             std::mem::forget(pending);
         }
@@ -2013,7 +2020,9 @@ impl RenderEngine {
             len = len.min(next.saturating_sub(self.project_frame));
         }
         if self.playing {
-            if let Some(scene) = self.pending_scene_clock.as_ref() {
+            if let Some(scene) = self.pending_scene_clock.as_ref()
+                && scene.update.launch.is_some()
+            {
                 len = len.min(scene.update.frame.saturating_sub(self.project_frame));
             }
             len = len.min(

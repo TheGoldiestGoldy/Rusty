@@ -857,7 +857,7 @@ mod midi_lane_tests {
     use super::*;
 
     fn note(start: i64, pitch: u8, velocity: u8) -> MidiNote {
-        MidiNote { pitch, velocity, muted: false,
+        MidiNote { step: Default::default(), pitch, velocity, muted: false,
             start: MusicalTime::from_ticks(start), duration: MusicalTime::from_ticks(PPQ) }
     }
 

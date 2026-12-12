@@ -1082,6 +1082,7 @@ mod editing_tests {
 
     fn note(start: i64, duration: i64) -> MidiNote {
         MidiNote {
+            step: Default::default(),
             pitch: 60,
             start: MusicalTime::from_ticks(start),
             duration: MusicalTime::from_ticks(duration),

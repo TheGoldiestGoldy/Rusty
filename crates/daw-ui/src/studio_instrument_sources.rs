@@ -429,6 +429,7 @@ mod instrument_source_isolation_tests {
             track.clips = vec![Clip {
                 id: 713, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
                 kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                    step: Default::default(),
                     pitch, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ), velocity: 100, muted: false,
                 }])), scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None,
                 color: None,

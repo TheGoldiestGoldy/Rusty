@@ -1603,6 +1603,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
             groove: None,
             kind: ClipKind::Midi(MidiClip {
                 notes: vec![MidiNote {
+                    step: Default::default(),
                     pitch: 69,
                     start: MusicalTime::ZERO,
                     duration: MusicalTime::from_ticks(PPQ),
@@ -1697,6 +1698,7 @@ fn one_hundred_twenty_eight_session_lanes_launch_every_sixteenth_for_ten_seconds
         take_id: None,
         groove: None,
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            step: Default::default(),
             pitch,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ / 8),
@@ -2304,6 +2306,7 @@ fn swung_session_midi_loops_without_allocating() {
     let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
     let notes = (0..8)
         .map(|i| MidiNote {
+            step: Default::default(),
             pitch: 42 + (i % 2) as u8,
             start: MusicalTime::from_ticks(i * PPQ / 4),
             duration: MusicalTime::from_ticks(PPQ / 4),
@@ -2362,6 +2365,7 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
     let map = TempoMap::default();
     let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
     let mut midi = MidiClip::new(vec![MidiNote {
+        step: Default::default(),
         pitch: 60,
         start: MusicalTime::ZERO,
         duration: MusicalTime::from_ticks(PPQ),
@@ -4102,6 +4106,9 @@ fn recording_session_performance_and_changing_scene_clocks_do_not_allocate() {
         1
     );
 
+    let meter = TimeSignature::new(7, 8).unwrap();
+    let meter_only = SessionSceneClockUpdate::for_meter(&map, rate, meter, &[]).unwrap();
+    control.schedule_session_scene(meter_only).unwrap();
     control
         .immediate(EngineCommand::EndSessionTrace { ticket: 1 })
         .unwrap();
@@ -4447,6 +4454,7 @@ fn arrangement_replay_lanes_prepare_launch_stop_and_seek_without_allocating() {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                step: Default::default(),
                 pitch: 60,
                 start: MusicalTime::ZERO,
                 duration: MusicalTime::from_ticks(PPQ / 2),

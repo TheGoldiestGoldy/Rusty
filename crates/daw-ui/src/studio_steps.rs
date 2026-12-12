@@ -2,8 +2,8 @@
 // Drum step sequencer (marathon 09): an FL-style step grid over the
 // selected MIDI clip's notes, shown instead of the piano roll on DRUM RACK
 // tracks. It is a VIEW, not a new data type: every cell reads and writes the
-// clip's notes, so PIANO shows the same notes. The only saved state is the
-// clip's `step_view` choice.
+// clip's notes, so PIANO shows the same notes. Probability and timing are
+// playback settings on the note, with nominal positions kept on the grid.
 //
 // Edits change the project at once (so a paint stroke shows as it goes)
 // and reach the sound through `restart_for_edit`, the path piano-roll note
@@ -25,7 +25,7 @@ const STEP_ACCENT: u8 = 127;
 enum StepCell {
     Empty,
     /// A note starts exactly on the step.
-    On { velocity: u8, muted: bool },
+    On { velocity: u8, muted: bool, performance: daw_core::StepPerformance },
     /// Only notes off the step start (recordings, swing commits). `offset`
     /// is where the first one starts, 0..1 across the cell.
     OffGrid { offset: f32 },
@@ -104,6 +104,8 @@ struct StepUi {
     vel_drag: Option<(u64, bool)>,
     /// Pad row held for audition, as (graph node, note).
     audition: Option<(u32, u8)>,
+    performance_cell: Option<(u64, u8, i64)>,
+    performance_draft: Option<daw_core::StepPerformance>,
     geometry: StepGeometry,
 }
 
@@ -116,6 +118,8 @@ impl Default for StepUi {
             paint: None,
             vel_drag: None,
             audition: None,
+            performance_cell: None,
+            performance_draft: None,
             geometry: StepGeometry::default(),
         }
     }
@@ -199,7 +203,7 @@ fn step_cell(notes: &[MidiNote], pitch: u8, start: i64, len: i64, clip_ticks: i6
     let mut first_off: Option<i64> = None;
     for note in notes.iter().filter(|n| note_in_step(n, pitch, start, len, clip_ticks)) {
         if note.start.ticks() == start {
-            return StepCell::On { velocity: note.velocity, muted: note.muted };
+            return StepCell::On { velocity: note.velocity, muted: note.muted, performance: note.step };
         }
         first_off = Some(first_off.map_or(note.start.ticks(), |t| t.min(note.start.ticks())));
     }
@@ -218,6 +222,7 @@ fn apply_step_op(notes: &mut Vec<MidiNote>, pitch: u8, start: i64, len: i64, cli
     let cell = step_cell(notes, pitch, start, len, clip_ticks);
     let add = |notes: &mut Vec<MidiNote>, velocity: u8| {
         notes.push(MidiNote {
+            step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(start),
             duration: MusicalTime::from_ticks(len),
@@ -330,6 +335,49 @@ impl Studio {
             self.dirty = true;
         }
         changed
+    }
+
+    fn set_step_performance(
+        &mut self, clip_id: u64, pitch: u8, tick: i64, performance: daw_core::StepPerformance,
+    ) {
+        let Some(clip) = self.project.tracks.iter_mut()
+            .flat_map(|track| track.all_clips_mut()).find(|clip| clip.id == clip_id) else { return };
+        let ClipKind::Midi(midi) = &mut clip.kind else { return };
+        if let Some(note) = midi.notes.iter_mut().find(|note| note.pitch == pitch && note.start.ticks() == tick)
+            && note.step != performance
+        {
+            note.step = performance;
+            self.dirty = true;
+            self.restart_for_edit();
+        }
+    }
+
+    fn step_performance_menu(
+        &mut self, ui: &mut egui::Ui, clip: u64, notes: &[MidiNote], step_ticks: i64,
+    ) {
+        let Some((id, pitch, tick)) = self.step_ui.performance_cell.filter(|cell| cell.0 == clip) else {
+            ui.label("add a hit before editing its probability or timing");
+            return;
+        };
+        let Some(note) = notes.iter().find(|note| note.pitch == pitch && note.start.ticks() == tick) else { return };
+        let mut performance = self.step_ui.performance_draft.unwrap_or(note.step);
+        let mut percent = f64::from(performance.offset_ticks) * 100.0 / step_ticks as f64;
+        ui.add(egui::DragValue::new(&mut performance.probability).range(0..=100)
+            .prefix("probability ").suffix(" %"));
+        if ui.add(egui::DragValue::new(&mut percent).range(-49.0..=49.0)
+            .clamp_existing_to_range(false).speed(1.0).fixed_decimals(0)
+            .prefix("timing ").suffix(" % of step")).changed() {
+            performance.offset_ticks = (percent * step_ticks as f64 / 100.0).round() as i16;
+        }
+        let apply = ui.button("apply").clicked();
+        let reset = ui.button("reset").clicked();
+        if apply || reset {
+            self.set_step_performance(id, pitch, tick, if reset { Default::default() } else { performance });
+            self.step_ui.performance_draft = None;
+            ui.close();
+        } else {
+            self.step_ui.performance_draft = Some(performance);
+        }
     }
 
     /// The clip-relative tick the transport is playing in `clip`, from the
@@ -520,7 +568,7 @@ impl Studio {
                 };
                 self.step_ui.geometry = geometry;
                 help_at(ui, Rect::from_min_size(rect.min, Vec2::new(width, rows as f32 * row_h)), "STEP GRID",
-                    "click a step to add or remove a hit. drag to paint. shift-click accents (velocity 127). dim steps are off the grid: click to delete them.");
+                    "click a step to add or remove a hit. drag to paint. shift-click accents. right-click a hit for probability and timing.");
                 let visible = ui.clip_rect();
                 let first = ((visible.left() - rect.left()) / cell_w).floor().max(0.0) as usize;
                 let last = (((visible.right() - rect.left()) / cell_w).ceil() as usize).min(steps);
@@ -565,7 +613,7 @@ impl Studio {
                             StepCell::Empty => {
                                 painter.rect_stroke(cell, 2.0, Stroke::new(1.0_f32, EG_LINE), egui::StrokeKind::Inside);
                             }
-                            StepCell::On { velocity, muted } => {
+                            StepCell::On { velocity, muted, performance } => {
                                 let color = if muted || *pad_muted {
                                     EG_SMOKE
                                 } else {
@@ -574,6 +622,15 @@ impl Studio {
                                 painter.rect_filled(cell, 2.0, color);
                                 if velocity == STEP_ACCENT && !muted {
                                     eg_crop_marks(&painter, cell.expand(1.0), EG_BONE);
+                                }
+                                if performance.probability < 100 {
+                                    painter.circle_filled(cell.left_bottom() + Vec2::new(4.0, -4.0), 2.0, EG_COBALT);
+                                }
+                                if performance.offset_ticks != 0 {
+                                    let fraction = (f32::from(performance.offset_ticks) / step_ticks as f32).clamp(-0.49, 0.49);
+                                    let x = cell.center().x + fraction * cell.width();
+                                    painter.line_segment([Pos2::new(x, cell.top()), Pos2::new(x, cell.top() + 5.0)],
+                                        Stroke::new(1.0_f32, EG_AMBER));
                                 }
                             }
                             StepCell::OffGrid { offset } => {
@@ -612,6 +669,20 @@ impl Studio {
 
                 // ---- input
                 let pointer = ui.input(|i| i.pointer.interact_pos());
+                if !editing {
+                    if response.secondary_clicked() {
+                        self.step_ui.performance_draft = None;
+                        self.step_ui.performance_cell = pointer.and_then(|pos| geometry.cell_at(pos))
+                            .and_then(|(row, step)| {
+                                let pitch = pads[row].0;
+                                let start = step as i64 * step_ticks;
+                                notes.iter().filter(|note| note_in_step(note, pitch, start, step_ticks, clip_ticks))
+                                    .min_by_key(|note| note.start.ticks())
+                                    .map(|note| (clip.id, pitch, note.start.ticks()))
+                            });
+                    }
+                    response.context_menu(|ui| self.step_performance_menu(ui, clip.id, &notes, step_ticks));
+                }
                 let pressed = ui.input(|i| i.pointer.primary_pressed());
                 let shift = ui.input(|i| i.modifiers.shift);
                 if pressed && response.is_pointer_button_down_on()
@@ -849,7 +920,7 @@ mod step_sequencer_tests {
     #[test]
     fn off_grid_notes_show_dim_are_never_moved_and_click_deletes_them() {
         let (mut studio, ctx, track_id, clip_id) = drum_studio();
-        let off = MidiNote { pitch: 42, start: MusicalTime::from_ticks(PPQ / 4 * 6 + 17),
+        let off = MidiNote { step: Default::default(), pitch: 42, start: MusicalTime::from_ticks(PPQ / 4 * 6 + 17),
             duration: MusicalTime::from_ticks(30), velocity: 88, muted: false };
         if let Some(clip) = studio.project.track_mut(track_id).unwrap().clips.iter_mut().find(|c| c.id == clip_id)
             && let ClipKind::Midi(midi) = &mut clip.kind {
@@ -1021,6 +1092,90 @@ mod step_sequencer_tests {
         assert_eq!(timeline.bar_at_tick(origin + 12 * step).2, seven_eight);
         frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
         assert_eq!(studio.step_ui.geometry.steps, 26);
+    }
+
+    #[test]
+    fn seeded_steps_save_reopen_and_match_playback_export() {
+        let (mut studio, ctx, track, clip_id) = drum_studio();
+        studio.project.metronome_enabled = false;
+        studio.drum_ui.bank = DrumBank::D;
+        let pitch = DrumBank::D.note(0).unwrap();
+        studio.edit_drum_rack(track, true, |rack| {
+            rack.pad_mut(DrumBank::D, 0).unwrap().sample = rack.pads[0].sample.clone();
+        });
+        let step = StepDivision::Sixteenth.ticks();
+        for other in &mut studio.project.tracks {
+            other.clips.retain(|clip| clip.id == clip_id);
+        }
+        let mut authored = Vec::new();
+        for index in 0..16 {
+            let at = index * step;
+            assert!(studio.step_edit(clip_id, pitch, at, step, StepOp::Set(110)));
+            let performance = daw_core::StepPerformance {
+                probability: match index { 0 | 1 => 100, 15 => 0, _ => 70 },
+                offset_ticks: if index % 2 == 0 { 30 } else { -30 },
+            };
+            studio.set_step_performance(clip_id, pitch, at, performance);
+            authored.push((at, performance));
+        }
+        frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+        let point = studio.step_ui.geometry.cell_center(0, 1);
+        for pressed in [true, false] {
+            frame(&ctx, &mut studio, vec![
+                Event::PointerMoved(point),
+                Event::PointerButton { pos: point, button: PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE },
+            ], egui::Modifiers::NONE);
+        }
+        assert_eq!(studio.step_ui.performance_cell, Some((clip_id, pitch, step)));
+        assert_eq!(notes(&studio, clip_id).iter().map(|n| (n.start.ticks(), n.step)).collect::<Vec<_>>(), authored);
+
+        let hits = |studio: &Studio| studio.compiled_arrangement_schedule().events().iter()
+            .filter_map(|(frame, command)| matches!(command, daw_engine::ArrangementAction::Command(EngineCommand::NoteOn { note, .. }) if *note == pitch)
+                .then_some(*frame))
+            .collect::<Vec<_>>();
+        let before_hits = hits(&studio);
+        assert_eq!(&before_hits[..2], &[studio.tick_to_frame(30), studio.tick_to_frame(step - 30)]);
+        assert!((3..15).contains(&before_hits.len()), "70% steps produce both hits and rests: {before_hits:?}");
+        assert!(before_hits.iter().all(|&frame| frame < studio.tick_to_frame(15 * step - 30)));
+
+        let export = |studio: &mut Studio, schedule: &ArrangementSchedule| {
+            let mut pcm = Vec::new();
+            let frames = studio.tick_to_frame(16 * step);
+            stream_export(studio.compiled_plugin_export_graph().unwrap(), schedule, 0, frames, false, |block| {
+                pcm.extend(block.iter().map(|sample| sample.to_bits()));
+                Ok(())
+            }).unwrap();
+            pcm
+        };
+        let schedule = studio.compiled_arrangement_schedule();
+        let before = export(&mut studio, &schedule);
+        assert!(before.iter().any(|&sample| f32::from_bits(sample).abs() > 0.05));
+        let saved = daw_core::project_to_json(&studio.project, false).unwrap();
+        let mut reopened = Studio::with_sample_rate(48_000);
+        reopened.view = View::Arrangement;
+        reopened.project = daw_core::load_project_bytes(&saved).unwrap().project;
+        reopened.set_step_division(StepDivision::Eighth);
+        assert_eq!(hits(&reopened), before_hits, "view grid does not retime the song");
+        let schedule = reopened.compiled_arrangement_schedule();
+        assert_eq!(export(&mut reopened, &schedule), before);
+
+        let mut graph = reopened.compiled_graph_with_live(true).unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut pcm = [0.0; 256];
+        for (index, expected) in before.chunks(pcm.len()).enumerate() {
+            if index == 20 || index == 45 {
+                let (numerator, denominator) = if index == 20 { (7, 8) } else { (6, 8) };
+                assert!(reopened.set_time_signature(numerator, denominator));
+                controller.schedule_session_scene(reopened.meter_clock_update().unwrap()).unwrap();
+            }
+            engine.process_interleaved(&mut pcm[..expected.len()], 2);
+            assert!(pcm.iter().zip(expected).all(|(sample, &bits)| sample.to_bits() == bits),
+                "playback diverged from export in block {index}");
+        }
+        assert_eq!(hits(&reopened), before_hits);
     }
 
     #[test]

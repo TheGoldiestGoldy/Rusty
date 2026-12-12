@@ -20,6 +20,7 @@ mod durability_tests {
             next_id += 1;
             for c in 0..5i64 {
                 let notes = (0..125i64).map(|n| MidiNote {
+                    step: Default::default(),
                     pitch: 36 + ((n * 7 + t as i64) % 48) as u8,
                     start: MusicalTime::from_ticks(n * PPQ / 4),
                     duration: MusicalTime::from_ticks(PPQ / 4),
