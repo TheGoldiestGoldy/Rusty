@@ -339,6 +339,7 @@ pub struct Studio {
     midi_receivers: Vec<(String, Receiver<RoutedMidi>)>,
     /// Hardware MIDI outputs for external instruments, keyed by port name.
     midi_outputs: BTreeMap<String, MidiOutputConnection>,
+    midi_clock_outputs: BTreeMap<String, crate::midi_clock_out::ClockPort>,
     /// External notes by (input port, input channel, note), so a release
     /// reaches the output that received the note even after a route or track
     /// change. The value is (output port, output channel).
@@ -1175,6 +1176,7 @@ impl Studio {
             midi_connections: BTreeMap::new(),
             midi_receivers: Vec::new(),
             midi_outputs: BTreeMap::new(),
+            midi_clock_outputs: BTreeMap::new(),
             midi_external_held: HashMap::new(),
             midi_ports,
             midi_port_targets: BTreeMap::new(),
@@ -3625,6 +3627,7 @@ impl Studio {
         }
         self.sync_live_midi();
         self.playing = true;
+        self.sync_clock_outputs(self.play_project_start);
         self.playback_upkeep();
         if !record_performance {
             self.status = "playing through the native audio engine".into();

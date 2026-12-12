@@ -578,7 +578,18 @@ impl Studio {
         }).map(|track| track.id)
     }
 
+    fn sync_clock_outputs(&mut self, start_frame: u64) {
+        let clock = self.driver.as_ref().filter(|_| self.playing).map(AudioDriver::telemetry);
+        self.midi_clock_outputs.retain(|_, output| {
+            match output.sync(clock, &self.project.tempo_map, self.sample_rate, start_frame) {
+                Ok(()) => true,
+                Err(error) => { self.error = Some(error); false }
+            }
+        });
+    }
+
     fn poll_midi_events(&mut self) {
+        self.sync_clock_outputs(self.playhead_frame);
         self.midi_sync_connections();
         self.sync_live_midi();
         self.midi_retry_panics();
@@ -906,6 +917,27 @@ impl Studio {
             self.midi_release_held_notes();
         }
         ui.separator();
+        eg_group_row(ui, "midi clock out", None);
+        let mut outputs = Self::midi_output_ports();
+        for name in self.midi_clock_outputs.keys() {
+            if !outputs.contains(name) { outputs.push(name.clone()); }
+        }
+        for name in outputs {
+            ui.horizontal(|ui| {
+                let mut enabled = self.midi_clock_outputs.contains_key(&name);
+                if ui.checkbox(&mut enabled, &name).changed() {
+                    if enabled {
+                        match crate::midi_clock_out::ClockPort::open(name.clone()) {
+                            Ok(output) => { self.midi_clock_outputs.insert(name.clone(), output); }
+                            Err(error) => { self.error = Some(error); }
+                        }
+                    } else { self.midi_clock_outputs.remove(&name); }
+                }
+                if let Some(output) = self.midi_clock_outputs.get_mut(&name) {
+                    ui.add(egui::DragValue::new(&mut output.offset_ms).range(-250..=250).prefix("offset ").suffix(" ms"));
+                }
+            });
+        }
         self.midi_track_input_editor(ui);
         ui.separator();
         self.midi_out_editor(ui);
