@@ -180,7 +180,7 @@ fn rack_uses_expanded_graph(track: &Track) -> bool {
     fn serial(rack: &daw_core::device_rack::DeviceRack) -> bool {
         rack.transparent_audio_chain().is_some_and(|devices| {
             devices.iter().all(|device| match device {
-                RackDevice::Builtin(_) => true,
+                RackDevice::Builtin(effect) => effect.sidechain.is_none(),
                 RackDevice::Rack(nested) => serial(nested),
                 RackDevice::Plugin(_) => false,
             })
@@ -296,6 +296,7 @@ fn compile_native_rack_chain(
                         }
                     },
                 )?;
+                plugins.record_keys(track, rack, &prepared);
                 previous = prepared.output;
             }
             daw_core::TrackEffectSlot::Plugin(_) => {
@@ -337,10 +338,13 @@ fn native_rack_supported(rack: &DeviceRack) -> bool {
 
 fn rack_graph_supported(rack: &DeviceRack, external_devices: bool) -> bool {
     let mut supported = true;
-    rack.visit_plugins(&mut |insert, _instrument| {
-        supported &= external_devices && insert.sidechain.is_none();
+    rack.visit_plugins(&mut |insert, instrument| {
+        supported &= external_devices && (!instrument || insert.sidechain.is_none());
     });
-    rack.visit_audio_effects(&mut |effect| supported &= effect.sidechain.is_none());
+    rack.visit_audio_effects(&mut |effect| {
+        supported &= effect.sidechain.is_none()
+            || (external_devices && effect.kind == BuiltinEffectKind::Compressor);
+    });
     supported
 }
 

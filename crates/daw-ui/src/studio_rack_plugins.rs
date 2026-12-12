@@ -2,11 +2,20 @@
 // The rack is still an ordinary compile-time graph. Its child workers use
 // their persisted device IDs and the same isolated host as flat inserts.
 
+#[derive(Clone, Copy)]
+struct RackKeyRoute {
+    track: u64,
+    source: u64,
+    node: u32,
+    slot: usize,
+}
+
 struct RackPluginBuild<'a> {
     mode: PluginGraphMode,
     rate: u32,
     adopt: bool,
     primary: bool,
+    keys: &'a mut Vec<RackKeyRoute>,
     planned: &'a mut Vec<u64>,
     previous: &'a mut HashMap<u64, LivePluginRuntime>,
     runtimes: &'a mut HashMap<u64, LivePluginRuntime>,
@@ -55,6 +64,9 @@ impl RackPluginBuild<'_> {
                     node.effects
                         .set_input_instrument(effect, node.latency_samples);
                 } else {
+                    if insert.sidechain.is_some() {
+                        effect.set_sidechain_slot(daw_engine::effects::BUILTIN_KEY_SLOTS);
+                    }
                     node.effects.add_live(effect);
                 }
                 runtime.adoption_key = key;
@@ -78,6 +90,45 @@ impl RackPluginBuild<'_> {
             }
         }
         Ok(node)
+    }
+
+    fn record_keys(
+        &mut self,
+        track: &Track,
+        rack: &DeviceRack,
+        prepared: &daw_engine::graph::PreparedRack,
+    ) {
+        let mut keys = HashMap::new();
+        rack.visit_audio_effects(&mut |effect| {
+            if effect.enabled
+                && effect.kind == BuiltinEffectKind::Compressor
+                && let Some(key) = &effect.sidechain
+            {
+                keys.insert(effect.uid, (key.source_track, 0));
+            }
+        });
+        rack.visit_plugins(&mut |insert, instrument| {
+            if !instrument
+                && insert.enabled
+                && self.mode != PluginGraphMode::Disabled
+                && let Some(key) = &insert.sidechain
+            {
+                keys.insert(
+                    insert.uid,
+                    (key.source_track, daw_engine::effects::BUILTIN_KEY_SLOTS),
+                );
+            }
+        });
+        self.keys
+            .extend(prepared.insert_nodes.iter().filter_map(|insert| {
+                let &(source, slot) = keys.get(&insert.device)?;
+                Some(RackKeyRoute {
+                    track: track.id,
+                    source,
+                    node: insert.node,
+                    slot,
+                })
+            }));
     }
 
     fn prepare_worker(
@@ -454,6 +505,124 @@ mod rack_plugin_studio_tests {
                 Some(uid)
             );
             discard_plugin_export(compiled);
+        });
+    }
+
+    #[test]
+    fn nested_external_key_is_sample_aligned_and_reverse_cycle_is_dropped() {
+        super::plugin_param_tests::with_fixture(|bundle| {
+            let root = std::env::temp_dir().join(format!("rusty-rack-key-{}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            let pulses = [20, 200, 300];
+            let write = |name, left, right| {
+                let path = root.join(name);
+                let mut file = hound::WavWriter::create(
+                    &path,
+                    hound::WavSpec {
+                        channels: 2,
+                        sample_rate: 48_000,
+                        bits_per_sample: 32,
+                        sample_format: hound::SampleFormat::Float,
+                    },
+                )
+                .unwrap();
+                for frame in 0..512 {
+                    for sample in [left, right] {
+                        file.write_sample(if pulses.contains(&frame) {
+                            sample
+                        } else {
+                            0.0_f32
+                        })
+                        .unwrap();
+                    }
+                }
+                file.finalize().unwrap();
+                path
+            };
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.view = View::Arrangement;
+            studio.project = Project::new("Keyed rack", Tempo::default());
+            studio.project.metronome_enabled = false;
+            studio.add_audio(write("target.wav", 0.125, 0.0));
+            let target = studio.selected_track.unwrap();
+            studio.add_audio(write("key.wav", 0.0, 0.25));
+            let key = studio.selected_track.unwrap();
+            studio.project.track_mut(key).unwrap().muted = true;
+            let mut insert = super::plugin_param_tests::fixture_insert(bundle);
+            insert.uid = 12;
+            insert.class_id = "org.rusty.test.sidechain".into();
+            insert.sidechain = Some(daw_core::SidechainConfig::new(key));
+            let rack = |uid, chain, device| {
+                let mut chain = RackChain::new(chain);
+                chain.devices.push(device);
+                DeviceRack {
+                    uid,
+                    kind: RackKind::Audio,
+                    selector: 0,
+                    chains: vec![chain],
+                    macros: Default::default(),
+                }
+            };
+            let nested = rack(13, 14, RackDevice::Plugin(Box::new(insert)));
+            let target_track = studio.project.track_mut(target).unwrap();
+            target_track
+                .racks
+                .push(rack(10, 11, RackDevice::Rack(Box::new(nested))));
+            target_track.device_chain = Some(daw_core::TrackDeviceChain {
+                effects: vec![TrackEffectRef::Rack(10)],
+                ..Default::default()
+            });
+            studio.project = daw_core::load_project_bytes(
+                &daw_core::project_to_json(&studio.project, false).unwrap(),
+            )
+            .unwrap()
+            .project;
+            let compiled = studio.compiled_plugin_export_graph().unwrap();
+            let schedule = studio.compiled_arrangement_schedule();
+            let mut samples = Vec::new();
+            stream_export(compiled, &schedule, 0, 512, true, |part| {
+                samples.extend_from_slice(part);
+                Ok(())
+            })
+            .unwrap();
+            for (frame, sample) in samples.chunks_exact(2).enumerate() {
+                if pulses.contains(&frame) {
+                    assert!(
+                        (sample[0] - 0.125).abs() < 1e-5,
+                        "main {sample:?} at {frame}"
+                    );
+                    assert!((sample[1] - 0.5).abs() < 1e-5, "key {sample:?} at {frame}");
+                } else {
+                    assert_eq!(sample, [0.0, 0.0]);
+                }
+            }
+
+            let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+            comp.uid = 22;
+            comp.sidechain = Some(daw_core::SidechainConfig::new(target));
+            let key_track = studio.project.track_mut(key).unwrap();
+            key_track
+                .racks
+                .push(rack(20, 21, RackDevice::Builtin(Box::new(comp))));
+            key_track.device_chain = Some(daw_core::TrackDeviceChain {
+                effects: vec![TrackEffectRef::Rack(20)],
+                ..Default::default()
+            });
+            let compiled = studio.compiled_plugin_export_graph().unwrap();
+            let target_bus = Studio::live_audio_bus_node(target).unwrap();
+            let key_bus = Studio::live_audio_bus_node(key).unwrap();
+            assert!(
+                compiled
+                    .graph
+                    .has_sidechain(key_bus, GraphBuilder::rack_insert_node(target_bus, 12))
+            );
+            assert!(
+                !compiled
+                    .graph
+                    .has_sidechain(target_bus, GraphBuilder::rack_insert_node(key_bus, 22))
+            );
+            discard_plugin_export(compiled);
+            fs::remove_dir_all(root).unwrap();
         });
     }
 }

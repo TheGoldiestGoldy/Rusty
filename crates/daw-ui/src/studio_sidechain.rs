@@ -112,8 +112,16 @@ fn add_sidechain_routes(
     project: &daw_core::Project,
     nodes: &HashMap<u64, Vec<u32>>,
     plugin_nodes: &HashMap<u64, Vec<u32>>,
+    rack_keys: Vec<RackKeyRoute>,
 ) {
-    for (keyed, slot, source) in resolved_sidechains(project) {
+    let flat = resolved_sidechains(project);
+    // A source with external inserts renders its plug-ins on the bus node;
+    // tapping the monitor node would key from a pre-plug-in signal.
+    let sources_for = |id: &u64| {
+        plugin_nodes.get(id).filter(|nodes| !nodes.is_empty()).or_else(|| nodes.get(id))
+    };
+    let mut accepted: Vec<_> = flat.iter().map(|&(track, _, source)| (source, track)).collect();
+    for (keyed, slot, source) in flat {
         // Native COMP keys land on the node holding the built-in rack; plug-in
         // keys land on the node holding that track's external insert rack.
         let targets_for = |id: &u64| {
@@ -122,14 +130,6 @@ fn add_sidechain_routes(
             } else {
                 plugin_nodes.get(id).or_else(|| nodes.get(id))
             }
-        };
-        // A source with external inserts renders its plug-ins on the bus node;
-        // tapping the monitor node would key from a pre-plug-in signal.
-        let sources_for = |id: &u64| {
-            plugin_nodes
-                .get(id)
-                .filter(|nodes| !nodes.is_empty())
-                .or_else(|| nodes.get(id))
         };
         let (Some(sources), Some(targets)) = (sources_for(&source), targets_for(&keyed)) else {
             continue;
@@ -140,6 +140,23 @@ fn add_sidechain_routes(
             }
         }
     }
+    for key in rack_keys {
+        if !project.tracks.iter().any(|track| track.id == key.source && sidechain_source_kind(track.kind)) {
+            continue;
+        }
+        let Some(sources) = sources_for(&key.source) else { continue };
+        let pair = (key.source, key.track);
+        if !accepted.contains(&pair) {
+            if sidechain_would_cycle(project, &accepted, key.source, key.track) {
+                continue;
+            }
+            accepted.push(pair);
+        }
+        for &source in sources {
+            builder.sidechain_slot(source, key.node, key.slot);
+        }
+    }
+
 }
 
 const KEY_HPF_HELP: &str =

@@ -1825,6 +1825,7 @@ impl Studio {
         // External inserts live on a different node than built-in effects on
         // some audio tracks; their keys need their own target list.
         let mut plugin_key_nodes = HashMap::<u64, Vec<u32>>::new();
+        let mut rack_key_routes = Vec::new();
         // Mixed audio racks run on the shared bus. Keep separate source
         // nodes for pre-FX input taps, but route sidechain keys via the rack.
         let mut shared_effect_nodes = HashMap::<u64, Vec<u32>>::new();
@@ -1871,6 +1872,7 @@ impl Studio {
                         rate: self.sample_rate,
                         adopt,
                         primary: true,
+                        keys: &mut rack_key_routes,
                         planned: &mut self.planned_live_adoptions,
                         previous: &mut previous_runtimes,
                         runtimes: &mut self.live_plugin_runtimes,
@@ -2130,6 +2132,7 @@ impl Studio {
                                 rate: self.sample_rate,
                                 adopt,
                                 primary,
+                                keys: &mut rack_key_routes,
                                 planned: &mut self.planned_live_adoptions,
                                 previous: &mut previous_runtimes,
                                 runtimes: &mut self.live_plugin_runtimes,
@@ -2177,6 +2180,7 @@ impl Studio {
                                 },
                             )?;
                             let mut rack_plugins = rack_plugins.into_inner();
+                            rack_plugins.record_keys(track, rack, &expanded);
                             let output = compile_native_rack_chain(
                                 &mut builder,
                                 track,
@@ -2498,6 +2502,7 @@ impl Studio {
                                     rate: self.sample_rate,
                                     adopt,
                                     primary: true,
+                                    keys: &mut rack_key_routes,
                                     planned: &mut self.planned_live_adoptions,
                                     previous: &mut previous_runtimes,
                                     runtimes: &mut self.live_plugin_runtimes,
@@ -2876,7 +2881,13 @@ impl Studio {
             builder.route(from, inlet, gain);
         }
         key_nodes.extend(shared_effect_nodes);
-        add_sidechain_routes(&mut builder, &self.project, &key_nodes, &plugin_key_nodes);
+        add_sidechain_routes(
+            &mut builder,
+            &self.project,
+            &key_nodes,
+            &plugin_key_nodes,
+            rack_key_routes,
+        );
         let mut graph = builder
             .build()
             .map_err(|err| format!("cannot compile audio graph: {err:?}"))?;
