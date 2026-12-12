@@ -3440,10 +3440,11 @@ fn live_session_take_begin_cancel_replacement_and_retirement_do_not_allocate() {
 }
 
 /// A warped (time-stretched, pitch-shifted) clip renders on a worker thread; the
-/// callback only reads its ring. Playing, seeking and wrapping must not allocate
-/// in the callback, and the worker's audio must arrive.
+/// callback only reads its ring. Playing and seeking must not allocate in the
+/// callback, and audio must arrive after the start and after each seek. Loop
+/// wrap is not exercised here.
 #[test]
-fn warped_clip_playback_seek_and_wrap_do_not_allocate_in_the_callback() {
+fn warped_clip_play_and_seek_do_not_allocate_in_the_callback() {
     use daw_engine::{
         ClipPlayback, LaneClipPlacement, LaneClipSource, WarpMode, WarpParams, WarpedLaneClip,
     };
@@ -3486,30 +3487,32 @@ fn warped_clip_playback_seek_and_wrap_do_not_allocate_in_the_callback() {
     let (mut controller, mut engine) = create_engine(builder.build().unwrap());
     controller.immediate(EngineCommand::Play).unwrap();
     let mut pcm = [0.0; 256];
-    let mut heard = false;
-    let mut step = |engine: &mut daw_engine::RenderEngine, heard: &mut bool| {
-        assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
-        *heard |= pcm.iter().any(|sample| sample.abs() > 0.01);
-        std::thread::sleep(std::time::Duration::from_millis(2));
+    // Each phase runs the callback without allocation until audio arrives, with
+    // a generous deadline so a slow CI runner cannot fail a correct worker.
+    let mut until_audible = |engine: &mut daw_engine::RenderEngine, phase: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut heard = false;
+        while !heard && std::time::Instant::now() < deadline {
+            assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+            heard = pcm.iter().any(|sample| sample.abs() > 0.01);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            heard,
+            "{phase}: the worker's audio never reached the callback"
+        );
     };
-    for _ in 0..60 {
-        step(&mut engine, &mut heard);
-    }
+    until_audible(&mut engine, "after start");
     controller
         .immediate(EngineCommand::Seek {
             project_frame: 12_000,
         })
         .unwrap();
-    for _ in 0..60 {
-        step(&mut engine, &mut heard);
-    }
+    until_audible(&mut engine, "after seek to 12000");
     controller
         .immediate(EngineCommand::Seek { project_frame: 200 })
         .unwrap();
-    for _ in 0..60 {
-        step(&mut engine, &mut heard);
-    }
-    assert!(heard, "the worker's audio never reached the callback");
+    until_audible(&mut engine, "after seek to 200");
 }
 
 #[test]
