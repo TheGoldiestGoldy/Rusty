@@ -2929,6 +2929,10 @@ impl Studio {
         capture: Option<TrackCapture>,
         recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
     ) {
+        if self.session_performance.is_some() {
+            self.error = Some("finish the arrangement recording before starting playback".into());
+            return;
+        }
         if self.settings.calibration_job.is_some() {
             self.error = Some("finish the latency measurement before playing".into());
             return;
@@ -3132,7 +3136,8 @@ impl Studio {
     /// changes (backend, rate) or while recording-related routing changes,
     /// where the take's clock must not be rebased.
     fn restart_stream(&mut self) {
-        if self.recorder.is_some()
+        if self.session_performance.is_some()
+            || self.recorder.is_some()
             || self
                 .midi_take
                 .as_ref()

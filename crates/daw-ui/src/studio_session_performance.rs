@@ -286,13 +286,14 @@ impl Studio {
 
     fn poll_arrangement_performance(&mut self) {
         let Some(mut take) = self.session_performance.take() else { return };
+        let transport_stopped = take.telemetry.session_trace_stop_ack.load(Ordering::Acquire) == take.ticket;
         let bounds = take.bounds();
         let ended = bounds.and_then(|(start, end)| end.map(|end| (start, end)));
         if take.failure.is_none() {
             take.failure = take.drain().err();
         }
         let stopped = take.telemetry.graph_swaps.load(Ordering::Acquire) != take.graph_swaps;
-        if !stopped && ended.is_none() {
+        if !stopped && !transport_stopped && ended.is_none() {
             let failed = take.failure.is_some();
             self.session_performance = Some(take);
             if failed {

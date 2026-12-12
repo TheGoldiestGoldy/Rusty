@@ -23,8 +23,12 @@ impl Studio {
             return;
         };
         let controller = driver.controller();
-        let _ = controller.immediate(EngineCommand::Stop);
-        let _ = controller.immediate(EngineCommand::SetMonitoring(false));
+        if let Some(take) = &self.session_performance {
+            controller.stop_session_capture(take.ticket);
+        } else {
+            let _ = controller.immediate(EngineCommand::Stop);
+            let _ = controller.immediate(EngineCommand::SetMonitoring(false));
+        }
         controller.collect_retired();
         let callbacks_at_park = driver.telemetry().callbacks.load(Ordering::Relaxed);
         self.parked_driver = Some(ParkedDriver {

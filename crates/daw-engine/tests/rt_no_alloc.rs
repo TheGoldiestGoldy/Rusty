@@ -3939,5 +3939,19 @@ fn recording_session_performance_and_changing_scene_clocks_do_not_allocate() {
     assert_eq!(events[1].frame, 500);
     assert!(mix.iter().any(|event| event.frame == 257
         && event.command == EngineCommand::SetGain { node: 1, gain: 0.3 }));
+    control
+        .immediate(EngineCommand::BeginSessionTrace { ticket: 2 })
+        .unwrap();
+    assert_no_alloc(|| renderer.process_interleaved(&mut out, 2));
+    control.stop_session_capture(2);
+    assert_no_alloc(|| renderer.process_interleaved(&mut out, 2));
+    assert_eq!(
+        control
+            .telemetry()
+            .session_trace_stop_ack
+            .load(Ordering::Acquire),
+        2
+    );
+    assert!(!renderer.playing());
     control.collect_retired();
 }

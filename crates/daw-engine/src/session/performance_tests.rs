@@ -242,3 +242,39 @@ fn scene_clock_change_and_launch_share_the_realized_frame() {
         2
     );
 }
+
+#[test]
+fn transport_stop_seals_capture_with_a_full_command_queue() {
+    let clock = Arc::new(SessionClock::new(&TempoMap::default(), RATE).unwrap());
+    let mut node = lane(&clock);
+    let mut trace = node.enable_performance_trace();
+    let (mut control, mut renderer) = engine(node);
+    control.immediate(EngineCommand::Play).unwrap();
+    control
+        .immediate(EngineCommand::BeginSessionTrace { ticket: 1 })
+        .unwrap();
+    let mut launch = SessionLaunch::new(0);
+    launch.tracks[0] = TrackLaunch::Clip(10);
+    control.launch_session(launch).unwrap();
+    renderer.process_interleaved(&mut [0.0; 320 * 2], 2);
+
+    while control
+        .immediate(EngineCommand::SetMonitoring(false))
+        .is_ok()
+    {}
+    assert!(control.immediate(EngineCommand::Stop).is_err());
+    control.stop_session_capture(1);
+    let mut after_stop = [0.0; 16];
+    renderer.process_interleaved(&mut after_stop, 2);
+
+    let telemetry = control.telemetry();
+    assert_eq!(telemetry.session_trace_stop_ack.load(Ordering::Acquire), 1);
+    assert_eq!(telemetry.session_trace_end.load(Ordering::Acquire), 321);
+    assert!(!telemetry.session_trace_invalid.load(Ordering::Acquire));
+    assert!(!renderer.playing());
+    assert_eq!(renderer.project_frame(), 320);
+    assert_eq!(after_stop, [0.0; 16]);
+    let mut events = Vec::new();
+    assert!(trace.drain(&mut events, 20));
+    assert_eq!(events[1].clip, Some(10));
+}

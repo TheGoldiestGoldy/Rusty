@@ -355,6 +355,8 @@ pub struct EngineTelemetry {
     pub session_trace_end: AtomicU64,
     pub session_trace_ticket: AtomicU32,
     pub session_trace_invalid: std::sync::atomic::AtomicBool,
+    session_trace_stop_request: AtomicU32,
+    pub session_trace_stop_ack: AtomicU32,
     pub session_scene_applied: AtomicU32,
     pub session_scene_rejected: AtomicU32,
     /// Replacement graphs adopted by the callback since the stream opened.
@@ -541,6 +543,14 @@ pub enum QueueError {
 }
 
 impl Controller {
+    /// Stop playback and seal the active take even when the ordinary
+    /// command queue is full. There is only one owned capture per stream.
+    pub fn stop_session_capture(&mut self, ticket: u32) {
+        self.telemetry
+            .session_trace_stop_request
+            .store(ticket, Ordering::Release);
+    }
+
     /// Queue the exact scene sample and the clock for that scene.
     pub fn schedule_session_scene(
         &mut self,
@@ -2228,6 +2238,24 @@ impl RenderEngine {
             return;
         }
         self.drain_inbox();
+        if self
+            .telemetry
+            .session_trace_stop_request
+            .load(Ordering::Acquire)
+            != 0
+        {
+            let ticket = self
+                .telemetry
+                .session_trace_stop_request
+                .swap(0, Ordering::Relaxed);
+            // Apply the already queued Begin or End before sealing the take.
+            self.dispatch_due();
+            self.apply_command(EngineCommand::Stop);
+            self.apply_command(EngineCommand::SetMonitoring(false));
+            self.telemetry
+                .session_trace_stop_ack
+                .store(ticket, Ordering::Release);
+        }
         self.apply_session_mixer_update();
         self.update_track_capture();
         for _ in 0..16 {
