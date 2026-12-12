@@ -4572,6 +4572,61 @@ mod tests {
         assert_eq!(lane.sample(1_000, 48_000), StereoFrame::ZERO);
     }
 
+    /// N1: a warped lane's state key must change with its warp mode, so a live
+    /// swap never reuses a realtime voice's state for an offline one (or the
+    /// reverse), while identical warped lanes keep their key.
+    #[test]
+    fn warp_mode_is_part_of_the_warped_lane_state_key() {
+        use std::sync::Arc;
+        let source: Arc<[StereoFrame]> = (0..4096)
+            .map(|i| StereoFrame {
+                left: (i as f32 * 0.01).sin(),
+                right: (i as f32 * 0.01).sin(),
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let warped_key = |mode: WarpMode, source: &Arc<[StereoFrame]>| {
+            let placement = LaneClipPlacement {
+                start_frame: 0,
+                end_frame: 2048,
+                source_offset_frames: 0,
+                gain: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                crossfade_frames: 0,
+                crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+                play: ClipPlayback::NORMAL,
+            };
+            let params = WarpParams {
+                speed: 1.0,
+                semitones: 0.0,
+                seed: 1,
+            };
+            let voice =
+                WarpedLaneClip::new(placement, Arc::clone(source), 48_000, params, mode, 0)
+                    .unwrap();
+            let mut b = GraphBuilder::new(48_000);
+            b.add_node(NodeSpec::audio(
+                1,
+                Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]),
+            ));
+            b.add_node(NodeSpec::master(99));
+            b.route(1, 99, 1.0);
+            let graph = b.build().unwrap();
+            graph
+                .node_keys()
+                .into_iter()
+                .find(|(id, _)| *id == 1)
+                .unwrap()
+                .1
+        };
+        let realtime = warped_key(WarpMode::Realtime, &source);
+        let offline = warped_key(WarpMode::Offline, &source);
+        assert_ne!(realtime, offline, "warp mode must change the state key");
+        assert_eq!(realtime, warped_key(WarpMode::Realtime, &source));
+        assert_eq!(offline, warped_key(WarpMode::Offline, &source));
+    }
+
     fn tone_graph() -> AudioGraph {
         let mut b = GraphBuilder::new(48_000);
         b.add_node(NodeSpec::audio(
