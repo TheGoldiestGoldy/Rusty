@@ -168,12 +168,16 @@ impl Studio {
         {
             return None;
         }
-        let clip = self
+        let Some(clip) = self
             .project
             .tracks
             .iter()
-            .flat_map(|track| track.all_clips())
-            .find(|clip| clip.id == clip_id)?;
+            .find(|candidate| candidate.id == track)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+        else {
+            self.error = Some("warp markers are only available for arrangement clips".into());
+            return None;
+        };
         let ClipKind::Audio(audio) = &clip.kind else {
             return None;
         };
@@ -771,6 +775,20 @@ mod warp_marker_tests {
             clip_start_tick: clip_start,
             duration_ticks: PPQ * 8,
         }
+    }
+
+    #[test]
+    fn marker_commands_leave_session_slots_unchanged() {
+        let dir = temp_dir("session-slot");
+        let (mut studio, track, clip) = studio_with_loop(&dir.join("loop.wav"), 0);
+        let target = studio.project.track_mut(track).unwrap();
+        let audio = target.clips.pop().unwrap();
+        target.session_slots.insert(0, audio.clone());
+
+        assert_eq!(studio.warp_add_marker_at_tick(clip, 1_920), None);
+        assert!(studio.error.as_deref().unwrap().contains("arrangement"));
+        assert_eq!(clip_of(&studio, clip), audio);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
