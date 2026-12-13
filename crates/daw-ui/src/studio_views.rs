@@ -3122,15 +3122,20 @@ mod track_lane_context_tests {
         studio.playing = true;
         studio.project.tracks = vec![Track::new(73, "Keys", TrackKind::Midi)];
         studio.selected_track = Some(73);
-        let output = ctx.run(egui::RawInput {
+        let input = || egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
             ..Default::default()
-        }, |ctx| studio.studio_transport(ctx));
-        let label = |name| output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) if text.galley.text() == name =>
-                Some(text.visual_bounding_rect()),
+        };
+        // TopBottomPanel learns the toolbar height on the first frame.
+        let _ = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+        let output = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) =>
+                Some((text.galley.text(), text.visual_bounding_rect())),
             _ => None,
-        }).unwrap();
+        }).collect();
+        let label = |name| labels.iter().find(|(text, _)| text.trim() == name)
+            .unwrap_or_else(|| panic!("missing {name}: {labels:?}")).1;
         let adapt = label("ADAPT");
         let output = label("OUTPUT");
         assert!(adapt.right() + EG_GRID < output.left());
