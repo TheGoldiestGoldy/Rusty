@@ -341,7 +341,6 @@ struct TopBarMetrics {
     automation_key: f32,
     position_lcd: f32,
     position_pitch: f32,
-    clock_x: f32,
     clock_pitch: f32,
     tempo_lcd: f32,
     tempo_pitch: f32,
@@ -361,12 +360,33 @@ const TOP_BAR_COMPACT_BELOW: f32 = 1640.0;
 const TOP_BAR_NARROW_BELOW: f32 = 1460.0;
 
 impl TopBarMetrics {
+    /// Lay out the actual strings: bar, beat and minute counts can gain digits.
+    fn readouts(&self, lcd: Rect, position: &str, clock: &str) -> [(Pos2, f32); 2] {
+        let inner = lcd.shrink2(Vec2::new(6.0, 3.0));
+        let position_units = eg_dot_matrix_width(position, 1.0);
+        let clock_units = eg_dot_matrix_width(clock, 1.0);
+        let stacked = position_units * self.position_pitch + 4.0
+            + clock_units * self.clock_pitch > inner.width();
+        let (position_pitch, clock_pitch) = if stacked {
+            // Below the legend, reserve a separate row for each complete readout.
+            (self.position_pitch.min(2.2).min(inner.width() / position_units),
+             self.clock_pitch.min(1.7).min(inner.width() / clock_units))
+        } else {
+            (self.position_pitch, self.clock_pitch)
+        };
+        let position_y = if stacked { 13.0 } else { 16.0 };
+        let clock_y = if stacked { inner.bottom() - 7.0 * clock_pitch }
+            else { lcd.top() + 30.0 - 3.5 * clock_pitch };
+        [(Pos2::new(inner.left(), lcd.top() + position_y), position_pitch),
+         (Pos2::new(inner.right() - clock_units * clock_pitch, clock_y), clock_pitch)]
+    }
+
     fn for_width(row_width: f32) -> Self {
         if row_width >= TOP_BAR_COMPACT_BELOW {
             Self {
                 mode_key: 44.0, transport_key: 40.0, play_key: 48.0, click_key: 52.0,
                 automation_key: 44.0,
-                position_lcd: 268.0, position_pitch: 3.2, clock_x: 158.0, clock_pitch: 2.2,
+                position_lcd: 268.0, position_pitch: 3.2, clock_pitch: 2.2,
                 tempo_lcd: 108.0, tempo_pitch: 3.0, signature_pitch: 1.8, signature_block: 142.0,
                 scope: 112.0, meter: 112.0, spacing: 5.0, group_gap: EG_GRID,
             }
@@ -374,7 +394,7 @@ impl TopBarMetrics {
             Self {
                 mode_key: 38.0, transport_key: 34.0, play_key: 42.0, click_key: 46.0,
                 automation_key: 40.0,
-                position_lcd: 216.0, position_pitch: 2.6, clock_x: 127.0, clock_pitch: 1.75,
+                position_lcd: 216.0, position_pitch: 2.6, clock_pitch: 1.75,
                 tempo_lcd: 92.0, tempo_pitch: 2.6, signature_pitch: 1.6, signature_block: 130.0,
                 scope: 84.0, meter: 96.0, spacing: 3.0, group_gap: 5.0,
             }
@@ -382,7 +402,7 @@ impl TopBarMetrics {
             Self {
                 mode_key: 30.0, transport_key: 28.0, play_key: 38.0, click_key: 42.0,
                 automation_key: 30.0,
-                position_lcd: 156.0, position_pitch: 2.2, clock_x: 92.0, clock_pitch: 1.4,
+                position_lcd: 156.0, position_pitch: 2.2, clock_pitch: 1.4,
                 tempo_lcd: 84.0, tempo_pitch: 2.4, signature_pitch: 1.4, signature_block: 124.0,
                 scope: 40.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
             }
@@ -770,7 +790,7 @@ impl Studio {
                     });
                     ui.add_space(metrics.group_gap);
                     // Position LCD: bars.beats.sixteenths + clock.
-                    let tick = self.tick_at_frame(self.playhead_frame);
+                    let tick = self.playback_tick_at(self.playhead_frame);
                     let changes = &self.project.meter_changes;
                     let initial = self.project.time_signature;
                     let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial, tick);
@@ -780,22 +800,21 @@ impl Studio {
                     let bars = bar + 1;
                     let beat = offset / beat_ticks + 1;
                     let sixteenth = (offset % beat_ticks) * 4 / beat_ticks + 1;
-                    let secs = self.playhead_frame as f64 / self.sample_rate as f64;
-                    let clock = format!("{:02}:{:05.2}", (secs / 60.0).floor() as u64, secs % 60.0);
+                    let hundredths = u128::from(self.playhead_frame) * 100 / u128::from(self.sample_rate);
+                    let clock = format!("{:02}:{:02}.{:02}", hundredths / 6000, hundredths / 100 % 60, hundredths % 100);
                     let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(metrics.position_lcd, 46.0), Sense::hover());
                     let painter = ui.painter_at(lcd);
                     eg_lcd_backdrop(&painter, lcd);
                     eg_label(&painter, lcd.left_top() + Vec2::new(8.0, 3.0), egui::Align2::LEFT_TOP,
                         "position · time", EG_EMBER.gamma_multiply(0.45));
                     let position = self.count_in_display().unwrap_or_else(|| format!("{bars:03}.{beat}.{sixteenth}"));
-                    eg_dot_matrix(&painter, lcd.left_top() + Vec2::new(10.0, 16.0),
-                        &position, metrics.position_pitch, EG_EMBER, true);
-                    eg_dot_matrix(&painter, lcd.left_top() + Vec2::new(metrics.clock_x, 30.0 - metrics.clock_pitch * 3.5),
-                        &clock, metrics.clock_pitch, EG_EMBER_HI, true);
+                    let [(bar_origin, bar_pitch), (clock_origin, clock_pitch)] = metrics.readouts(lcd, &position, &clock);
+                    eg_dot_matrix(&painter, bar_origin, &position, bar_pitch, EG_EMBER, true);
+                    eg_dot_matrix(&painter, clock_origin, &clock, clock_pitch, EG_EMBER_HI, true);
                     eg_scanlines(&painter, lcd);
                     lcd_response.help("POSITION", "playhead position in bars and in time.");
                     // Tempo LCD: drag the BPM up/down.
-                    let bpm = self.project.tempo_map.bpm_at(MusicalTime::from_ticks(tick))
+                    let bpm = self.playback_tempo_map().bpm_at(MusicalTime::from_ticks(tick))
                         .unwrap_or(120.0);
                     let (tempo_rect, _) = ui.allocate_exact_size(Vec2::new(metrics.tempo_lcd, 46.0), Sense::hover());
                     let painter = ui.painter_at(tempo_rect);
@@ -921,7 +940,7 @@ impl Studio {
                         widgets.open.fg_stroke.color = EG_EMBER;
                         widgets.active.fg_stroke.color = EG_EMBER;
                     }
-                    ui.menu_button("file", |ui| {
+                    ui.menu_button(egui::RichText::new("file").color(EG_EMBER), |ui| {
                         if ui.add(egui::Button::new("open…").shortcut_text("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
                             action = Some("open"); ui.close();
                         }
@@ -961,7 +980,7 @@ impl Studio {
                             .on_hover_text("save every midi track of the arrangement as one type 1 .mid file with tempo")
                             .clicked() { action = Some("export_midi_all"); ui.close(); }
                     }).response.help("FILE", "open, save, recover, import and export.");
-                    ui.menu_button("edit", |ui| {
+                    ui.menu_button(egui::RichText::new("edit").color(EG_EMBER), |ui| {
                         if ui.add_enabled(self.history.can_undo(),
                             egui::Button::new("undo").shortcut_text("ctrl+z"))
                             .help("UNDO", "undo the last change to notes, clips or tracks.")
@@ -992,7 +1011,7 @@ impl Studio {
                             .help("DELETE", "delete the selected clips. ctrl+z brings them back.")
                             .clicked() { action = Some("delete_clip"); ui.close(); }
                     }).response.help("EDIT", "undo, copy, paste, split and delete.");
-                    ui.menu_button("view", |ui| {
+                    ui.menu_button(egui::RichText::new("view").color(EG_EMBER), |ui| {
                         if self.view == View::Arrangement {
                             let id = egui::Id::new("show_arrangement_tempo");
                             let mut shown = ui.ctx().data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
@@ -1017,7 +1036,7 @@ impl Studio {
                     self.plugins_menu(ui);
                     // Lit like an open menu title: ember word, no box.
                     let settings_title = egui::RichText::new("settings").text_style(egui::TextStyle::Body);
-                    let settings_title = if self.settings.open { settings_title.color(EG_EMBER) } else { settings_title };
+                    let settings_title = settings_title.color(if self.settings.open { EG_EMBER_HI } else { EG_EMBER });
                     if ui.add(egui::Button::new(settings_title).frame(false))
                         .help("SETTINGS", "open preferences. F1 or ctrl+/ searches settings, help, and shortcuts.")
                         .clicked()
@@ -1073,7 +1092,7 @@ impl Studio {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button(eg_legend("SAVE")).help("SAVE", "save the project. key: ctrl+s.").clicked() { action = Some("save"); }
                         ui.add(egui::TextEdit::singleline(&mut self.project.name)
-                            .desired_width(150.0).hint_text("project")).help("PROJECT NAME", "Name of this project. Click to rename it.");
+                            .text_color(EG_EMBER).desired_width(150.0).hint_text("project")).help("PROJECT NAME", "Name of this project. Click to rename it.");
                         if self.dirty {
                             let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                             eg_led(ui.painter(), dot.center(), true, EG_EMBER);
@@ -1483,7 +1502,7 @@ impl Studio {
         let meter_changes = &self.project.meter_changes;
         let initial_meter = self.project.time_signature;
         let frames_per_tick = self.sample_rate as f64 * seconds_per_beat / PPQ as f64;
-        let play_tick = self.tick_at_frame(self.playhead_frame);
+        let play_tick = self.playback_tick_at(self.playhead_frame);
         // Automation point selection and the paste position, snapshotted for
         // the lane loop inside the scroll closure.
         let automation_selected_snapshot = self.automation_selected.clone();
@@ -1988,9 +2007,7 @@ impl Studio {
                                         .round().max(1.0) as u64;
                                     let f_in = u64::from(a.fade_in_ms) * u64::from(self.sample_rate) / 1000;
                                     let f_out = u64::from(a.fade_out_ms) * u64::from(self.sample_rate) / 1000;
-                                    let resolved_map = if a.stretch_settings().is_some()
-                                        && matches!(audio.asset.as_ref(), AudioAsset::Resident(_))
-                                    {
+                                    let resolved_map = if arrangement_warp_supported(a, audio) {
                                         a.warp.as_ref().and_then(|warp| {
                                         resolved_warp_map(
                                             warp,
@@ -3064,6 +3081,23 @@ mod track_lane_context_tests {
             events,
             ..Default::default()
         }, |ctx| studio.studio_transport(ctx));
+    }
+
+    #[test]
+    fn clock_and_position_fit_at_each_transport_width() {
+        for width in [1024.0, 1280.0, 1460.0, 1640.0] {
+            let metrics = TopBarMetrics::for_width(width);
+            let lcd = Rect::from_min_size(Pos2::ZERO, Vec2::new(metrics.position_lcd, 46.0));
+            for (position, clock) in [("001.1.1", "00:00.00"), ("1024.16.4", "125:59.99")] {
+                let [(p, pp), (c, cp)] = metrics.readouts(lcd, position, clock);
+                let dots = |origin, text, pitch| Rect::from_min_size(origin,
+                    Vec2::new(eg_dot_matrix_width(text, pitch), 7.0 * pitch));
+                let bars = dots(p, position, pp);
+                let elapsed = dots(c, clock, cp);
+                assert!(lcd.shrink(2.0).contains_rect(bars) && lcd.shrink(2.0).contains_rect(elapsed));
+                assert!(!bars.expand(1.0).intersects(elapsed.expand(1.0)));
+            }
+        }
     }
 
     #[test]

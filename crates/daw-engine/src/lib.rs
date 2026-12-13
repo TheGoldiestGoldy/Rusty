@@ -23,11 +23,13 @@ pub mod lnf1;
 pub mod loudness;
 pub mod media;
 pub mod midi_capture;
+pub mod midi_clock;
 pub mod midi_fx;
 pub mod monitor;
 pub mod multisample;
 pub mod native;
 pub mod offline;
+pub mod onset_flux;
 pub mod parallel;
 pub mod params;
 pub mod plugin_editor;
@@ -39,6 +41,7 @@ pub mod sequencer;
 pub mod session;
 pub mod slicing;
 pub mod spatial;
+pub mod tempo;
 pub mod track_capture;
 
 /// Canonical render quantum used by the shared warp schedule and adapter.
@@ -60,10 +63,10 @@ pub use engine::{
     RenderEngine, ScheduledCommand, ScopeRing, create_engine,
 };
 pub use graph::{
-    AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, LaneClipPlacement,
-    LaneClipSource, MAX_BLOCK, MAX_OUTPUT_PAIRS, NodeKind, NodeSpec, OfflineLaneClip, Route,
-    Source, StereoFrame, StreamedLaneClip, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap,
-    WarpedLaneClip,
+    AudioGraph, BeatSlice, BeatsLaneClip, ClipLane, ClipPlayback, GraphBuilder, GraphError,
+    LaneClip, LaneClipPlacement, LaneClipSource, MAX_BLOCK, MAX_OUTPUT_PAIRS, NodeKind, NodeSpec,
+    OfflineLaneClip, Route, Source, StereoFrame, StreamedLaneClip, WarpMapPoint, WarpMode,
+    WarpParams, WarpPlaybackMap, WarpedLaneClip, detect_beat_onsets,
 };
 pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{

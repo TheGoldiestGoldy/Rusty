@@ -1740,6 +1740,7 @@ impl Studio {
     }
 
     fn finish_recording(&mut self) {
+        self.observe_clock_adoption();
         let Some(mut recording) = self.recorder.take() else { return };
         let slot = self.session_record_target.take();
         self.error = None;
@@ -1846,7 +1847,7 @@ impl Studio {
                     self.error = Some(format!("could not prepare the saved take: {error}"));
                     return;
                 }
-                let (start_ticks, ticks, placement_offset_ns) = if tapped.is_some() || recording.timing.is_some() || calibrated_start.is_some() {
+                let (start_ticks, ticks, placement_offset_ns) = if self.external_clock.applied.is_some() || tapped.is_some() || recording.timing.is_some() || calibrated_start.is_some() {
                     self.tap_take_placement(start_frame, frames - source_trim)
                 } else {
                     let tempo = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
@@ -1931,12 +1932,14 @@ impl Studio {
     }
 
     fn tap_take_placement(&self, start_frame: u64, frames: u64) -> (i64, i64, i64) {
-        let start = self.tick_at_frame(start_frame);
-        let delta = i128::from(start_frame) - i128::from(self.tick_to_frame(start));
+        let map = self.playback_tempo_map();
+        let frame_at = |tick| map.sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate).unwrap_or(0);
+        let start = tick_at_project_frame(map,self.sample_rate,start_frame);
+        let delta = i128::from(start_frame) - i128::from(frame_at(start));
         let offset_ns = (delta * 1_000_000_000 / i128::from(self.sample_rate)) as i64;
         let end_frame = start_frame.saturating_add(frames);
-        let mut end = self.tick_at_frame(end_frame);
-        if self.tick_to_frame(end) < end_frame {
+        let mut end = tick_at_project_frame(map,self.sample_rate,end_frame);
+        if frame_at(end) < end_frame {
             end = end.saturating_add(1);
         }
         (start, end.saturating_sub(start).max(1), offset_ns)

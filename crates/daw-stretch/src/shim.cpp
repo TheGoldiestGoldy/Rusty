@@ -23,13 +23,15 @@ struct ss_handle {
 
 static void configure(Stretch &s, int channels, int sample_rate, int preset) {
     if (preset == 0) s.presetDefault(channels, (float)sample_rate, true);
-    else s.presetCheaper(channels, (float)sample_rate, true);
+    else if (preset == 1) s.presetCheaper(channels, (float)sample_rate, true);
+    else s.configure(channels, sample_rate * 12 / 100, sample_rate / 50, true);
 }
 
 extern "C" {
 
 // preset: 0 = default, split computation (the only preset engine_rev 1 uses),
-//         1 = cheaper (split computation). Returns null on bad arguments or OOM.
+//         1 = cheaper, 2 = 120 ms window / 20 ms interval (both split).
+// Returns null on bad arguments or OOM.
 ss_handle *ss_create(int channels, int sample_rate, int preset, unsigned int seed) {
     if (channels < 1 || channels > 2 || sample_rate < 8000 || sample_rate > 384000) return nullptr;
     ss_handle *h = nullptr;
@@ -38,7 +40,7 @@ ss_handle *ss_create(int channels, int sample_rate, int preset, unsigned int see
         h->channels = channels;
         h->sample_rate = sample_rate;
         h->preset = preset;
-        if (preset != 0 && preset != 1) { delete h; return nullptr; }
+        if (preset < 0 || preset > 2) { delete h; return nullptr; }
         configure(*h->stretch, channels, sample_rate, preset);
         return h;
     } catch (...) {

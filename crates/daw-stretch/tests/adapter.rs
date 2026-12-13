@@ -4,7 +4,7 @@
 //! comb-spectrum corner), pre-roll reads, shape errors and the pitch-accuracy
 //! record.
 
-use daw_stretch::{GridStretcher, MAX_TRANSPOSE_SEMITONES, StretchError, probe};
+use daw_stretch::{GridStretcher, MAX_TRANSPOSE_SEMITONES, Preset, StretchError, probe};
 
 fn render_seconds(
     adapter: &mut GridStretcher,
@@ -281,37 +281,34 @@ fn measured_hz(samples: &[f32], rate: u32, skip: usize) -> f64 {
     cycles * f64::from(rate) / (crossings[crossings.len() - 1] - crossings[0])
 }
 
-/// Pitch accuracy record for the owner decision (brief 240 qualification).
-/// The bar is 5 cents. The qualification harness measured up to 6.9 cents at
-/// -12 st; this zero-crossing estimator measures +6.56 cents at -12 st (48 and
-/// 96 kHz) and +5.46 cents at -7 st (44.1 kHz). This test does NOT claim the
-/// bar is met: it pins the known state so a regression fails. Tighten
-/// `KNOWN_WORST_CENTS` (or assert the bar) when the owner decides.
+/// The approved 440 Hz qualification fixture at all three sample rates.
 #[test]
-fn pitch_accuracy_is_recorded_against_the_five_cent_bar() {
+fn accurate_preset_meets_the_five_cent_pitch_gate() {
     const BAR_CENTS: f64 = 5.0;
-    const KNOWN_WORST_CENTS: f64 = 7.0;
-    let mut worst = 0.0f64;
-    let mut over_bar = Vec::new();
+    let mut worst = 0.0_f64;
     for rate in [44_100u32, 48_000, 96_000] {
         let src = tone(rate as usize * 5, rate, 440.0);
-        for semitones in [-12.0f32, -7.0, -3.0, 3.0, 7.0, 12.0] {
-            let mut adapter = GridStretcher::new(2, rate, 1).unwrap();
-            adapter.start(0, 1.0, semitones, from_buffer(&src)).unwrap();
-            let out = render_seconds(&mut adapter, rate as usize * 3, 128, from_buffer(&src));
-            let want = 440.0 * 2f64.powf(f64::from(semitones) / 12.0);
-            let got = measured_hz(&out[0], rate, rate as usize / 2);
-            let cents = 1200.0 * (got / want).log2();
-            println!("{rate} Hz {semitones:+} st: {want:.2} -> {got:.2} Hz, {cents:+.2} cents");
-            worst = worst.max(cents.abs());
-            if cents.abs() > BAR_CENTS {
-                over_bar.push(format!("{rate} {semitones:+}: {cents:+.2}"));
+        for tonality_hz in [0.0, 1500.0] {
+            for semitones in [-12.0f32, -7.0, -3.0, 3.0, 7.0, 12.0] {
+                let mut adapter =
+                    GridStretcher::with_preset(2, rate, 1, Preset::PitchAccurate).unwrap();
+                adapter.set_tonality_hz(tonality_hz);
+                adapter.start(0, 1.0, semitones, from_buffer(&src)).unwrap();
+                let out = render_seconds(&mut adapter, rate as usize * 3, 128, from_buffer(&src));
+                let want = 440.0 * 2f64.powf(f64::from(semitones) / 12.0);
+                let got = measured_hz(&out[0], rate, rate as usize / 2);
+                let cents = 1200.0 * (got / want).log2();
+                assert!(
+                    cents.is_finite() && cents.abs() <= BAR_CENTS,
+                    "pitch error {cents:+.2} cents at {rate} Hz, tonality {tonality_hz} Hz, {semitones:+} st"
+                );
+                println!(
+                    "{rate} Hz, tonality {tonality_hz} Hz, {semitones:+} st: {cents:+.2} cents"
+                );
+                worst = worst.max(cents.abs());
             }
         }
     }
-    println!("worst {worst:.2} cents; over the 5-cent bar: {over_bar:?}");
-    assert!(
-        worst <= KNOWN_WORST_CENTS,
-        "pitch accuracy regressed: {worst:.2} cents"
-    );
+    println!("worst {worst:.2} cents");
+    assert!(worst <= BAR_CENTS, "pitch error {worst:.2} cents");
 }

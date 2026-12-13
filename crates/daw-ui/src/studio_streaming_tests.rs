@@ -211,6 +211,132 @@ mod arrangement_streaming_tests {
         }
     }
 
+    /// Brief 240 slice 6: a warped clip (ratio, follow-tempo or saved map) on
+    /// a streamed source exports the same bytes as the same clip held
+    /// resident, without a resident copy, and realtime streamed playback
+    /// matches that export from frame zero.
+    #[test]
+    fn streamed_warped_clip_exports_and_plays_like_resident() {
+        let fixture = Fixture::new(260_000);
+        let source = fixture.0.join("reference.wav");
+        let mut streamed = fixture.studio(true, View::Arrangement);
+        let mut resident = fixture.studio(false, View::Arrangement);
+        assert!(matches!(streamed.media[&source].asset.as_ref(), AudioAsset::Streamed(_)));
+        assert!(matches!(resident.media[&source].asset.as_ref(), AudioAsset::Resident(_)));
+        let base = daw_core::WarpSettings {
+            mode: daw_core::WarpMode::Tonal,
+            follow_tempo: false,
+            source_bpm: None,
+            stretch_ratio: Some(1.25),
+            pitch_semitones: 2.0,
+            fine_cents: 0.0,
+            formant_preserve: false,
+            map: None,
+            engine_rev: daw_core::WARP_ENGINE_REV,
+        };
+        let follow = daw_core::WarpSettings {
+            follow_tempo: true,
+            source_bpm: Some(100.0),
+            stretch_ratio: None,
+            pitch_semitones: 0.0,
+            ..base.clone()
+        };
+        let mapped = daw_core::WarpSettings {
+            stretch_ratio: Some(1.0),
+            map: Some(daw_core::WarpMap {
+                sample_rate: RATE,
+                anchors: vec![
+                    daw_core::WarpAnchor { source_frame: 0, tick: 0 },
+                    daw_core::WarpAnchor { source_frame: 64_000, tick: 2_880 },
+                    daw_core::WarpAnchor { source_frame: 128_000, tick: 3_840 },
+                    daw_core::WarpAnchor { source_frame: 256_000, tick: 7_680 },
+                ],
+            }),
+            ..base.clone()
+        };
+        let frames: u64 = 192_000;
+        for (name, warp) in [("ratio", base), ("follow", follow), ("map", mapped)] {
+            for studio in [&mut streamed, &mut resident] {
+                studio.project.metronome_enabled = false;
+                let clip = &mut studio.project.tracks[0].clips[0];
+                clip.start = MusicalTime::ZERO;
+                clip.duration = MusicalTime::from_ticks(PPQ * 8);
+                let ClipKind::Audio(audio) = &mut clip.kind else {
+                    panic!("expected the imported clip");
+                };
+                audio.warp = Some(warp.clone());
+                assert!(!warp_unavailable(&studio.media, audio), "{name}");
+            }
+            let mut exports = Vec::new();
+            for (studio, kind) in [(&mut streamed, "disk"), (&mut resident, "ram")] {
+                let compiled = studio.compiled_plugin_export_graph().unwrap();
+                let schedule = studio.compiled_arrangement_schedule();
+                let path = fixture.0.join(format!("{name}-{kind}.wav"));
+                render_mix_to_wav_compensated(
+                    compiled.graph,
+                    &schedule,
+                    frames,
+                    compiled.latency_frames,
+                    &path,
+                    RATE,
+                    compiled.runtimes,
+                )
+                .unwrap();
+                exports.push(fs::read(path).unwrap());
+            }
+            assert_eq!(exports[0], exports[1], "{name}: streamed export differs from resident");
+            assert!(streamed.media[&source].resident_pcm.borrow().is_none(), "{name}");
+            // The warp actually ran: the unwarped export differs.
+            let ClipKind::Audio(audio) = &mut streamed.project.tracks[0].clips[0].kind else {
+                unreachable!()
+            };
+            let saved = audio.warp.take();
+            let compiled = streamed.compiled_plugin_export_graph().unwrap();
+            let schedule = streamed.compiled_arrangement_schedule();
+            let plain = fixture.0.join(format!("{name}-plain.wav"));
+            render_mix_to_wav_compensated(
+                compiled.graph,
+                &schedule,
+                frames,
+                compiled.latency_frames,
+                &plain,
+                RATE,
+                compiled.runtimes,
+            )
+            .unwrap();
+            assert_ne!(fs::read(plain).unwrap(), exports[0], "{name}: export was not warped");
+            let ClipKind::Audio(audio) = &mut streamed.project.tracks[0].clips[0].kind else {
+                unreachable!()
+            };
+            audio.warp = saved;
+        }
+
+        // Realtime streamed playback of the mapped clip equals its export.
+        let exported = hound::WavReader::open(fixture.0.join("map-disk.wav"))
+            .unwrap()
+            .into_samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(exported.iter().any(|s| s.abs() > 1e-3), "the warped clip is silent");
+        let schedule = streamed.compiled_arrangement_schedule();
+        let mut graph = streamed.compiled_graph().unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut played = Vec::new();
+        let mut buffer = vec![0.0_f32; 441 * 2];
+        while played.len() < exported.len() {
+            engine.process_interleaved(&mut buffer, 2);
+            played.extend_from_slice(&buffer);
+            std::thread::sleep(Duration::from_micros(9_188));
+        }
+        played.truncate(exported.len());
+        let first = exported.iter().zip(&played).position(|(a, b)| a != b);
+        assert_eq!(first, None, "streamed warped playback and export differ");
+    }
+
     #[test]
     fn frozen_arrangement_uses_streaming_for_playback_and_unclamped_export() {
         let frames = 16_000;

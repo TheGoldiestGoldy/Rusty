@@ -62,7 +62,17 @@ impl GridStretcher {
     /// Allocates everything (not realtime safe). `seed` must be a pure function
     /// of saved project data.
     pub fn new(channels: usize, sample_rate: u32, seed: u32) -> Result<Self, StretchError> {
-        let stretcher = Stretcher::new(channels, sample_rate, Preset::DefaultSplit, seed)?;
+        Self::with_preset(channels, sample_rate, seed, Preset::DefaultSplit)
+    }
+
+    /// Allocates the adapter with the split-computation preset chosen by its caller.
+    pub fn with_preset(
+        channels: usize,
+        sample_rate: u32,
+        seed: u32,
+        preset: Preset,
+    ) -> Result<Self, StretchError> {
+        let stretcher = Stretcher::new(channels, sample_rate, preset, seed)?;
         let preroll = stretcher.preroll_frames();
         let make = |n: usize| [vec![0.0f32; n], vec![0.0f32; n]];
         Ok(Self {

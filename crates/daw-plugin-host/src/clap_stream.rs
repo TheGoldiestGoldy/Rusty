@@ -22,8 +22,8 @@
 use crate::clap_host::{HostMain, HostShared, HostState, MainJobs, MainLoop, RustyHost, host_info};
 use crate::worker_link::{AudioLink, MainJob};
 use clack_host::events::event_types::{
-    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamGestureBeginEvent,
-    ParamGestureEndEvent, ParamValueEvent, TransportEvent, TransportFlags,
+    MidiEvent, NoteChokeEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent,
+    ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent, TransportEvent, TransportFlags,
 };
 use clack_host::extensions::prelude::*;
 use clack_host::factory::plugin::PluginFactory;
@@ -238,6 +238,7 @@ fn deliver_midi(events: &mut EventBuffer, event: LiveMidiEvent, raw_midi: bool) 
             LiveMidiMessage::ControlChange(controller, value) => {
                 [0xb0 | channel, controller, value]
             }
+            LiveMidiMessage::PolyPressure(key, value) => [0xa0 | channel, key, value],
             LiveMidiMessage::ChannelPressure(value) => [0xd0 | channel, value, 0],
             LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic => {
                 for target in 0..16 {
@@ -259,6 +260,12 @@ fn deliver_midi(events: &mut EventBuffer, event: LiveMidiEvent, raw_midi: bool) 
         LiveMidiMessage::NoteOn(_, velocity) => {
             events.push(&NoteOnEvent::new(time, target, f64::from(velocity) / 127.0));
         }
+        LiveMidiMessage::PolyPressure(_, value) => events.push(&NoteExpressionEvent::new(
+            time,
+            target,
+            NoteExpressionType::Pressure,
+            f64::from(value) / 127.0,
+        )),
         LiveMidiMessage::NoteOff(_) => events.push(&NoteOffEvent::new(time, target, 0.0)),
         LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic => {
             let mut target = Pckn::match_all();
@@ -1774,6 +1781,34 @@ mod midi_tests {
         assert!(writer.write_all(b"b").is_err());
         assert!(writer.overflowed);
         assert_eq!(bytes.len(), limit);
+    }
+
+    #[test]
+    fn clap_poly_pressure_addresses_only_the_target_key_and_channel() {
+        use clack_host::events::event_types::{NoteExpressionEvent, NoteExpressionType};
+        let mut buffer = EventBuffer::new();
+        deliver_midi(
+            &mut buffer,
+            LiveMidiEvent {
+                offset: 31,
+                channel: 3,
+                kind: 8,
+                note: 60,
+                velocity: 93,
+            },
+            false,
+        );
+        assert_eq!(buffer.iter().count(), 1);
+        let event = buffer.iter().next().unwrap();
+        let expression = event.as_event::<NoteExpressionEvent>().unwrap();
+        assert_eq!(event.header().time(), 31);
+        assert_eq!(expression.as_raw().channel, 3);
+        assert_eq!(expression.as_raw().key, 60);
+        assert_eq!(
+            expression.expression_type(),
+            Some(NoteExpressionType::Pressure)
+        );
+        assert_eq!(expression.value(), 93.0 / 127.0);
     }
 
     #[test]

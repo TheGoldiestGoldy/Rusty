@@ -54,7 +54,7 @@ code { font: 400 .88em var(--mono); color: var(--ember-hi); }
   max-width: 1132px; margin: 0 auto; padding: 12px 24px;
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
 }
-.wordmark { font: 800 26px var(--display); color: var(--bone); text-decoration: none; letter-spacing: 0; }
+.wordmark { font: 800 21px var(--label); color: var(--bone); text-decoration: none; letter-spacing: .01em; }
 .wordmark span { color: var(--ember); }
 .bar nav { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .bar nav a { font: 500 13px var(--mono); color: var(--ash); text-decoration: none; }
@@ -79,7 +79,7 @@ code { font: 400 .88em var(--mono); color: var(--ember-hi); }
 .readout b { font: 500 17px var(--mono); color: var(--bone); letter-spacing: .05em; }
 .readout b.on { color: var(--ember); }
 .hero h1 {
-  font: 800 clamp(34px, 6.4vw, 78px)/1.04 var(--display); letter-spacing: 0;
+  font: 800 clamp(34px, 6.4vw, 78px)/1.04 var(--display); letter-spacing: -.012em;
   margin: 40px auto 0; max-width: 15ch; text-wrap: balance; color: var(--bone); text-transform: lowercase;
 }
 .hero h1 em { font-style: normal; color: var(--ember); }
@@ -113,8 +113,8 @@ figure { margin: 0; }
 .chap { padding-bottom: 112px; }
 .chap-head { display: flex; align-items: baseline; gap: 18px; margin-bottom: 24px; }
 .chap-no { font: 500 15px var(--mono); color: var(--ember); }
-h2 { font: 800 clamp(30px, 4.2vw, 46px)/1.08 var(--display); color: var(--bone); margin: 0; letter-spacing: 0; text-transform: lowercase; }
-h3 { font: 700 20px/1.25 var(--label); color: var(--bone); margin: 56px 0 10px; text-transform: lowercase; }
+h2 { font: 800 clamp(30px, 4.2vw, 46px)/1.08 var(--display); color: var(--bone); margin: 0; letter-spacing: -.01em; text-transform: lowercase; }
+h3 { font: 800 20px/1.25 var(--label); color: var(--bone); margin: 56px 0 10px; text-transform: lowercase; }
 .lede { font-size: 21px; line-height: 1.55; color: var(--bone); max-width: 60ch; margin: 0 0 28px; text-wrap: pretty; }
 .chap p { max-width: 68ch; margin: 0 0 18px; text-wrap: pretty; }
 .chap ul, .chap ol { max-width: 68ch; padding-left: 1.2em; margin: 0 0 20px; }
@@ -212,16 +212,3 @@ footer.end div { border-top: var(--w) solid var(--edge); padding-top: 22px; disp
 
 pre.cmd { margin: 0 0 22px; padding: 18px 20px; border: var(--w) solid var(--edge); overflow-x: auto; max-width: 68ch; }
 pre.cmd code { color: var(--bone); font-size: 14.5px; line-height: 1.7; }
-
-/* Phosphor ink (12 Dec 2026): orange leads, bone steps back. The glow is a tight
-   two-layer text-shadow like a lit OLED segment. Boxed readouts clip it, so
-   nothing bleeds past a border. Doto is used at 26px and up only. */
-:root { --phos: #ff5a1f; --glow: 0 0 1px rgba(255,90,31,.55), 0 0 7px rgba(255,90,31,.38); --glow-soft: 0 0 6px rgba(255,90,31,.28); }
-.wordmark, .hero h1, h2 { color: var(--phos); text-shadow: var(--glow); }
-.wordmark span, .hero h1 em { color: var(--ember-hi); }
-h3, .readout b, .readout b.on { color: var(--phos); text-shadow: var(--glow-soft); }
-.readout b { text-shadow: var(--glow); }
-.bar nav a { color: var(--phos); text-shadow: var(--glow-soft); }
-.bar nav a:hover, .bar nav a[aria-current] { color: var(--bone); }
-.readout, .key { overflow: hidden; }
-@media (prefers-reduced-motion: reduce) { * { text-shadow: none !important; } }

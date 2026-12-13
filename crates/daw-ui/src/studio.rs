@@ -337,8 +337,18 @@ pub struct Studio {
     track_monitors: HashMap<u64, Arc<RecordingMonitor>>,
     midi_connections: BTreeMap<String, MidiInputConnection<()>>,
     midi_receivers: Vec<(String, Receiver<RoutedMidi>)>,
+    clock_receivers: BTreeMap<String, Receiver<(daw_engine::midi_clock::ClockMessage, u64)>>,
+    clock_flags: BTreeMap<String, Arc<AtomicBool>>,
+    clock_follow: daw_engine::midi_clock::ClockFollower,
+    clock_input_bpm: Option<f64>,
+    clock_transport_running: bool,
+    next_external_tick: Option<i64>,
+    last_external_pulse: Option<(u64, Option<i64>)>,
+    external_clock: ExternalClock,
     /// Hardware MIDI outputs for external instruments, keyed by port name.
     midi_outputs: BTreeMap<String, MidiOutputConnection>,
+    midi_clock_offsets: BTreeMap<String, i32>,
+    midi_clock_outputs: BTreeMap<String, crate::midi_clock_out::ClockPort>,
     /// External notes by (input port, input channel, note), so a release
     /// reaches the output that received the note even after a route or track
     /// change. The value is (output port, output channel).
@@ -535,6 +545,14 @@ pub struct Studio {
     pending_arrange_scroll: Option<f32>,
     pending_piano_scroll: Option<f32>,
     pending_audio_scroll: Option<f32>,
+    /// Loop tempo of prepared sources, analysed off the UI thread.
+    tempo_analyses: TempoAnalyses,
+    /// File whose detected tempo is announced once its analysis finishes.
+    import_tempo_notice: Option<PathBuf>,
+    /// Warp marker selected in the audio editor: clip id and source frame.
+    warp_marker_selected: Option<(u64, u64)>,
+    /// Warp marker drag in progress; the project changes on release.
+    warp_marker_drag: Option<WarpMarkerDrag>,
     /// Bottom editor area, so keyboard zoom can tell which editor is meant.
     detail_rect: Rect,
     /// Track move or rubber band in progress on the Arrangement.
@@ -624,6 +642,7 @@ fn warp_params(
         },
         semitones: warp.pitch_semitones.clamp(-24.0, 24.0)
             + warp.fine_cents.clamp(-50.0, 50.0) / 100.0,
+        accurate_pitch: warp.engine_rev == 2,
         seed: clip_id as u32,
         // Texture keeps only the content below this limit in tune; Tonal shifts all.
         // Starting value, not yet tuned by ear (see the PR's open items).
@@ -1174,7 +1193,17 @@ impl Studio {
             track_monitors: HashMap::new(),
             midi_connections: BTreeMap::new(),
             midi_receivers: Vec::new(),
+            clock_receivers: BTreeMap::new(),
+            clock_flags: BTreeMap::new(),
+            clock_follow: Default::default(),
+            clock_input_bpm: None,
+            clock_transport_running: false,
+            next_external_tick: None,
+            last_external_pulse: None,
+            external_clock: Default::default(),
             midi_outputs: BTreeMap::new(),
+            midi_clock_outputs: BTreeMap::new(),
+            midi_clock_offsets: BTreeMap::new(),
             midi_external_held: HashMap::new(),
             midi_ports,
             midi_port_targets: BTreeMap::new(),
@@ -1341,6 +1370,10 @@ impl Studio {
             pending_arrange_scroll: None,
             pending_piano_scroll: None,
             pending_audio_scroll: None,
+            tempo_analyses: TempoAnalyses::new(),
+            import_tempo_notice: None,
+            warp_marker_selected: None,
+            warp_marker_drag: None,
             detail_rect: Rect::NOTHING,
             arrange_gesture: None,
             folded_arrangement_groups: HashSet::new(),
@@ -1512,6 +1545,10 @@ impl Studio {
                 path.display()
             ));
         }
+        // The path now holds different audio: drop its old tempo analysis.
+        if let Some(replaced) = self.media.get(path) {
+            self.tempo_analyses.forget(replaced.asset.id());
+        }
         self.media.insert(path.to_path_buf(), prepared);
         Ok(())
     }
@@ -1527,9 +1564,15 @@ impl Studio {
                 .any(|t| t.id == *id && t.kind == TrackKind::Audio)
         });
         if let Some(track_id) = selected_audio {
-            self.session_append_audio(track_id, path);
+            self.session_append_audio(track_id, path.clone());
         } else {
-            self.add_audio(path);
+            self.add_audio(path.clone());
+        }
+        // Measure the tempo in the background and say what was found. The
+        // estimate is shown only; the clip and the project stay as imported.
+        if self.media.contains_key(&path) {
+            self.import_tempo_notice = Some(path);
+            self.poll_import_tempo();
         }
     }
 
@@ -2878,10 +2921,24 @@ impl Studio {
                                 continue;
                             };
                             let placement = self.arrangement_audio_placement(clip, audio)?;
-                            // A stretch clip on a resident source renders through
-                            // the warp voice. Any failure plays it unwarped.
+                            if let Some(voice) = beats_lane_clip(
+                                &self.project,
+                                self.sample_rate,
+                                clip,
+                                audio,
+                                prepared,
+                                placement,
+                                plugin_mode,
+                                &mut self.error,
+                            )? {
+                                lane.push(daw_engine::LaneClipSource::Beats(Box::new(voice)));
+                                continue;
+                            }
+                            // A stretch clip renders through the warp voice, read
+                            // from resident PCM or the streamed media cache. A
+                            // realtime failure plays it unwarped; an export fails.
                             let warped = match (prepared.asset.as_ref(), audio.stretch_settings()) {
-                                (AudioAsset::Resident(asset), Some(warp)) => {
+                                (asset, Some(warp)) => {
                                     let params = warp_params(
                                         clip.id,
                                         warp,
@@ -2899,15 +2956,37 @@ impl Studio {
                                         warp,
                                         clip,
                                         placement,
-                                        asset.frames.len() as u64,
+                                        prepared.frames(),
                                         &self.project,
                                         self.sample_rate,
                                     )
                                     .and_then(|map| {
+                                        let frames = match asset {
+                                            AudioAsset::Resident(asset) => {
+                                                Arc::clone(&asset.frames)
+                                            }
+                                            AudioAsset::Streamed(asset)
+                                                if stream_live || stream_offline =>
+                                            {
+                                                return daw_engine::WarpedLaneClip::new_streamed(
+                                                    placement,
+                                                    asset,
+                                                    self.sample_rate,
+                                                    params,
+                                                    mode,
+                                                    self.playhead_frame,
+                                                    map,
+                                                )
+                                                .map_err(|error| error.to_string());
+                                            }
+                                            AudioAsset::Streamed(_) => {
+                                                Arc::clone(&resident_pcm[&audio.source])
+                                            }
+                                        };
                                         match map {
                                             Some(map) => daw_engine::WarpedLaneClip::new_mapped(
                                                 placement,
-                                                Arc::clone(&asset.frames),
+                                                frames,
                                                 self.sample_rate,
                                                 params,
                                                 mode,
@@ -2916,7 +2995,7 @@ impl Studio {
                                             ),
                                             None => daw_engine::WarpedLaneClip::new(
                                                 placement,
-                                                Arc::clone(&asset.frames),
+                                                frames,
                                                 self.sample_rate,
                                                 params,
                                                 mode,
@@ -3489,6 +3568,12 @@ impl Studio {
             self.error = Some("finish the latency measurement before playing".into());
             return;
         }
+        self.observe_clock_adoption();
+        if let Some(map) = self.external_clock.applied.take() {
+            let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
+            self.playhead_frame = self.tick_to_frame(tick);
+        }
+        self.external_clock.pending = None;
         self.live_swap_pending = false;
         self.playback_view = self.view;
         self.midi_reset_routing();
@@ -3625,6 +3710,7 @@ impl Studio {
         }
         self.sync_live_midi();
         self.playing = true;
+        self.sync_clock_outputs(self.play_project_start);
         self.playback_upkeep();
         if !record_performance {
             self.status = "playing through the native audio engine".into();
@@ -5228,6 +5314,7 @@ include!("studio_recording.rs");
 include!("studio_input_calibration.rs");
 include!("studio_record_timing.rs");
 include!("studio_midi_input.rs");
+include!("studio_external_clock.rs");
 include!("studio_midi_recording.rs");
 include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
@@ -5238,6 +5325,7 @@ include!("studio_midi_fx_editor.rs");
 include!("studio_midi_fx_preview.rs");
 include!("studio_beat_fx.rs");
 include!("studio_audio_editor.rs");
+include!("studio_warp_markers.rs");
 include!("studio_plugin_discovery.rs");
 include!("studio_plugin_manager.rs");
 include!("studio_plugin_render.rs");
@@ -5278,6 +5366,7 @@ include!("studio_settings.rs");
 include!("studio_media.rs");
 include!("studio_media_tests.rs");
 include!("studio_tap_tempo.rs");
+include!("studio_beats.rs");
 include!("studio_steps.rs");
 include!("studio_sends.rs");
 include!("studio_take_lanes.rs");

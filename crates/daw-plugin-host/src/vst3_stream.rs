@@ -849,6 +849,11 @@ fn deliver_midi(
                 value,
             }
         }
+        LiveMidiMessage::PolyPressure(note, pressure) => MidiEvent::PolyAftertouch {
+            channel,
+            note,
+            pressure,
+        },
         LiveMidiMessage::ChannelPressure(pressure) => {
             MidiEvent::ChannelAftertouch { channel, pressure }
         }
@@ -942,6 +947,7 @@ mod tests {
             (1, 60, 80, 1),
             (3, 64, 127, 3),
             (16, 0, 65, 4),
+            (27, 60, 93, 8),
             (80, 0, 0, 2),
         ] {
             deliver_midi(
@@ -987,6 +993,14 @@ mod tests {
                         value: 8320
                     },
                     16
+                ),
+                (
+                    MidiEvent::PolyAftertouch {
+                        channel,
+                        note: 60,
+                        pressure: 93
+                    },
+                    27
                 ),
                 (
                     MidiEvent::ControlChange {

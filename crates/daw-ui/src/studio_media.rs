@@ -44,7 +44,7 @@ impl Studio {
         let musical_end = self.tick_to_frame(clip.start.ticks().saturating_add(clip.duration.ticks()));
         let mut end_frame = musical_end;
         let mut offset = audio.source_offset_frames;
-        if saved_map.is_some() || audio.stretch_settings().is_some_and(|warp| warp.follow_tempo) {
+        if saved_map.is_some() || audio.timing_warp_settings().is_some_and(|warp| warp.follow_tempo) {
             // Mapped trims are stored at the map reference rate. Translate the
             // complete mapped window together when the clip has a sample nudge.
             let musical_start = self.tick_to_frame(clip.start.ticks());
@@ -646,13 +646,16 @@ fn mapped_clip_waveform_columns(
     )).collect()
 }
 
-/// True when the clip asks for a stretch that the arrangement cannot render
-/// for it (streamed or session source, reversed, varispeed, tempo following,
-/// or a mode this build lacks). Such a clip plays unwarped.
+fn arrangement_warp_supported(audio: &AudioClip, prepared: &PreparedAudio) -> bool {
+    audio.stretch_settings().is_some()
+        || (audio.beats_settings().is_some()
+            && matches!(prepared.asset.as_ref(), AudioAsset::Resident(_)))
+}
+
+/// True when a requested timing warp cannot render in Arrangement.
 fn warp_unavailable(media: &HashMap<PathBuf, PreparedAudio>, audio: &AudioClip) -> bool {
     audio.warp_requested()
-        && !(audio.stretch_settings().is_some()
-            && media
-                .get(&audio.source)
-                .is_some_and(|prepared| matches!(prepared.asset.as_ref(), AudioAsset::Resident(_))))
+        && !media
+            .get(&audio.source)
+            .is_some_and(|prepared| arrangement_warp_supported(audio, prepared))
 }

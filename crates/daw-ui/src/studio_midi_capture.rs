@@ -121,6 +121,7 @@ impl MidiTake {
             LiveMidiMessage::ControlChange(cc, value) => {
                 self.controller(ControllerTarget::Cc(cc), u16::from(value), frame)
             }
+            LiveMidiMessage::PolyPressure(..) => return false,
             LiveMidiMessage::ChannelPressure(value) => {
                 self.controller(ControllerTarget::ChannelPressure, u16::from(value), frame)
             }
