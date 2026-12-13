@@ -1,5 +1,7 @@
 # Agent 370 · integration queue package
 
+> **Historical intake.** See the [subsequent integration](2026-12-13-370-integration.md) for the current implementation and tests.
+
 > **370 status: DSP complete, Rusty integration pending. Open.** Integration has not started. It waits for the coordinator to confirm that the integration lane is free and to give the base SHA. 370 closes only after independent review and the owner's listening pass are both complete.
 
 ## Owner decisions recorded (chat, 13 December 2026, 21:23 Kyiv)

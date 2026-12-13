@@ -343,7 +343,7 @@ fn rack_graph_supported(rack: &DeviceRack, external_devices: bool) -> bool {
     });
     rack.visit_audio_effects(&mut |effect| {
         supported &= effect.sidechain.is_none()
-            || (external_devices && effect.kind == BuiltinEffectKind::Compressor);
+            || (external_devices && matches!(effect.kind,BuiltinEffectKind::Compressor | BuiltinEffectKind::Gate));
     });
     supported
 }

@@ -5363,6 +5363,7 @@ include!("studio_midi_recording.rs");
 include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
+include!("studio_dynamics.rs");
 include!("studio_spatial_devices.rs");
 include!("studio_presets.rs");
 include!("studio_midi_fx_editor.rs");

@@ -8,6 +8,8 @@
 // generation once per block and retargets per-sample glides, so a knob
 // never rebuilds the graph and never zippers. Filters recompute their
 // coefficients at most once per `COEFF_INTERVAL` frames while moving.
+mod dynamics;
+pub mod dynamics370;
 mod spatial;
 use spatial::SpatialUnit;
 use std::sync::Arc;
@@ -33,9 +35,10 @@ pub const KEY_SLOTS: usize = BUILTIN_KEY_SLOTS + PLUGIN_KEY_SLOTS;
 /// Parameters with a graph-local automation path. Used by the lane picker
 /// and schedule compiler so unsupported parameters stay inert on load.
 pub fn supports_native_effect_automation(kind: BuiltinEffectKind, param: u16) -> bool {
-    daw_core::params::effect_params(kind)
-        .iter()
-        .any(|entry| entry.0 == param)
+    param != P::GateLookahead as u16
+        && daw_core::params::effect_params(kind)
+            .iter()
+            .any(|entry| entry.0 == param)
 }
 
 /// Glide time of a knob change (seconds).
@@ -162,6 +165,13 @@ impl EffectRack {
                 let params = params_for(slot, spec);
                 let seen = params.generation();
                 let unit = match spec.kind {
+                    BuiltinEffectKind::Gate
+                    | BuiltinEffectKind::Transient
+                    | BuiltinEffectKind::Glue
+                    | BuiltinEffectKind::Multiband
+                    | BuiltinEffectKind::DeEss => EffectUnit::Dynamics(Box::new(
+                        dynamics::Dynamics::new(spec, sample_rate, slot, &params.load()),
+                    )),
                     BuiltinEffectKind::Eq3 => EffectUnit::Eq3(Eq3::new(spec, sample_rate)),
                     BuiltinEffectKind::Eq8 => EffectUnit::Eq8(Eq8::new(spec, sample_rate)),
                     BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
@@ -370,6 +380,7 @@ impl EffectRack {
         let output = inserts.iter_mut().fold(pre_fx, |frame, unit| {
             unit.advance_curves();
             let rendered = match &mut unit.unit {
+                EffectUnit::Dynamics(d) => d.process(frame, keys),
                 EffectUnit::Compressor(comp) => comp.process_keyed(frame, keys),
                 EffectUnit::Live(plugin) if plugin.has_sidechain() => {
                     let slot = plugin.sidechain_slot();
@@ -430,6 +441,7 @@ impl EffectRack {
     /// The graph compiler routes a key into each of these slots.
     pub fn key_slots(&self) -> impl Iterator<Item = usize> + '_ {
         self.units.iter().filter_map(|unit| match &unit.unit {
+            EffectUnit::Dynamics(d) => d.key.as_ref().map(|k| k.slot),
             EffectUnit::Compressor(comp) => comp.key.as_ref().map(|key| key.slot),
             _ => None,
         })
@@ -440,9 +452,11 @@ impl EffectRack {
     pub fn take_key_level(&mut self) -> f32 {
         let mut loudest = 0.0_f32;
         for unit in &mut self.units {
-            if let EffectUnit::Compressor(comp) = &mut unit.unit
-                && let Some(key) = comp.key.as_mut()
-            {
+            if let Some(key) = match &mut unit.unit {
+                EffectUnit::Compressor(c) => c.key.as_mut(),
+                EffectUnit::Dynamics(d) => d.key.as_mut(),
+                _ => None,
+            } {
                 loudest = loudest.max(key.peak);
                 key.peak = 0.0;
             }
@@ -586,6 +600,7 @@ impl EffectRack {
         let mut deepest = 0.0_f32;
         for unit in &mut self.units {
             match &mut unit.unit {
+                EffectUnit::Dynamics(d) => deepest = deepest.max(d.reduction()),
                 EffectUnit::Compressor(comp) => {
                     deepest = deepest.max(comp.peak_reduction_db);
                     comp.peak_reduction_db = 0.0;
@@ -609,8 +624,14 @@ impl EffectRack {
             matches!(
                 unit.unit,
                 EffectUnit::Compressor(_) | EffectUnit::Limiter(_)
-            )
+            ) || matches!(&unit.unit,EffectUnit::Dynamics(d) if d.metered())
         })
+    }
+
+    pub(crate) fn has_gate_lookahead(&self) -> bool {
+        self.units
+            .iter()
+            .any(|unit| matches!(&unit.unit,EffectUnit::Dynamics(d) if d.latency()>0))
     }
 
     /// Whether the rack holds a live plug-in bridge.
@@ -762,6 +783,7 @@ enum EffectUnit {
     Eq8(Eq8),
     Reverb(Reverb),
     Compressor(Box<Compressor>),
+    Dynamics(Box<dynamics::Dynamics>),
     Delay(Box<Delay>),
     Filter(Box<Filter>),
     Saturator(Box<Saturator>),
@@ -793,6 +815,7 @@ impl EffectUnit {
             Self::Chorus(chorus) => chorus.clear_automation(),
             Self::Reverb(reverb) => reverb.clear_automation(),
             Self::Spatial(device, _) => device.clear_automation(),
+            Self::Dynamics(d) => d.clear(),
             Self::Compressor(comp) => comp.clear_automation(),
             Self::Delay(delay) => delay.clear_automation(),
             Self::Saturator(sat) => sat.clear_automation(),
@@ -827,6 +850,7 @@ impl EffectUnit {
                 reverb.automate_decay(value, frames)
             }
             Self::Reverb(reverb) if param == P::Tone as u16 => reverb.automate_tone(value, frames),
+            Self::Dynamics(d) => d.automate(info, value, frames),
             Self::Compressor(comp) => comp.automate(param, value, frames),
             Self::Delay(delay) => delay.automate(param, value, frames),
             Self::Saturator(sat) => sat.automate(param, value, frames),
@@ -841,6 +865,7 @@ impl EffectUnit {
             Self::Eq3(eq) => eq.process(frame),
             Self::Eq8(eq) => eq.process(frame),
             Self::Reverb(reverb) => reverb.process(frame),
+            Self::Dynamics(d) => d.process(frame, &KeyInputs::default()),
             Self::Compressor(comp) => comp.process(frame),
             Self::Delay(delay) => delay.process(frame),
             Self::Filter(filter) => filter.process(frame, position),
@@ -858,6 +883,7 @@ impl EffectUnit {
             Self::Eq3(eq) => eq.reset(),
             Self::Eq8(eq) => eq.reset(),
             Self::Reverb(reverb) => reverb.reset(),
+            Self::Dynamics(d) => d.reset(),
             Self::Compressor(comp) => comp.reset(),
             Self::Delay(delay) => delay.reset(),
             Self::Filter(filter) => filter.reset(),
@@ -875,6 +901,7 @@ impl EffectUnit {
             Self::Eq3(eq) => eq.retarget(values),
             Self::Eq8(eq) => eq.retarget(values),
             Self::Reverb(reverb) => reverb.retarget(values),
+            Self::Dynamics(d) => d.retarget(values),
             Self::Compressor(comp) => comp.retarget(values),
             Self::Delay(delay) => delay.retarget(values),
             Self::Filter(filter) => filter.retarget(values),
@@ -892,6 +919,7 @@ impl EffectUnit {
         match self {
             Self::Saturator(_) => crate::beat_effects::SATURATOR_LATENCY,
             Self::Limiter(limiter) => limiter.latency(),
+            Self::Dynamics(d) => d.latency(),
             _ => 0,
         }
     }
@@ -902,6 +930,7 @@ impl EffectUnit {
             Self::Reverb(reverb) if reverb.guitar => BuiltinEffectKind::GuitarReverb,
             Self::Reverb(_) => BuiltinEffectKind::VocalReverb,
             Self::Compressor(_) => BuiltinEffectKind::Compressor,
+            Self::Dynamics(d) => d.kind,
             Self::Delay(_) => BuiltinEffectKind::Delay,
             Self::Filter(_) => BuiltinEffectKind::Filter,
             Self::Saturator(_) => BuiltinEffectKind::Saturator,
@@ -920,6 +949,7 @@ impl EffectUnit {
             Self::Eq8(_) => Some(2),
             Self::Reverb(reverb) => Some(if reverb.guitar { 4 } else { 3 }),
             Self::Compressor(_) => Some(5),
+            Self::Dynamics(d) => Some(d.tag()),
             Self::Delay(_) => Some(6),
             Self::Filter(_) => Some(7),
             Self::Saturator(_) => Some(8),
@@ -943,6 +973,7 @@ impl EffectUnit {
                 true
             }
             (Self::Reverb(a), Self::Reverb(b)) => a.copy_state_from(b),
+            (Self::Dynamics(a), Self::Dynamics(b)) => a.copy_state_from(b),
             (Self::Compressor(a), Self::Compressor(b)) => {
                 a.copy_state_from(b);
                 true
@@ -1675,9 +1706,9 @@ struct Compressor {
 
 /// Peak hold long enough to bridge the gap between half-cycles of a ~33 Hz
 /// kick fundamental, so the detector does not ripple on low keys.
-const KEY_HOLD_MS: f32 = 15.0;
+const KEY_HOLD_MS: f32 = dynamics370::common::KEY_HOLD_MS;
 /// Fall of the held key level once the hold expires (time constant).
-const KEY_FALL_MS: f32 = 30.0;
+const KEY_FALL_MS: f32 = dynamics370::common::KEY_FALL_MS;
 
 /// Sidechain key conditioning and level detection for one compressor:
 /// key gain -> optional 12 dB/oct high-pass -> stereo-linked rectifier ->
@@ -1829,9 +1860,7 @@ impl Compressor {
     }
 
     fn coefficient(ms: f32, rate: u32) -> f32 {
-        (-1.0 / (ms * 0.001 * rate.max(1) as f32))
-            .exp()
-            .clamp(0.0, 0.999_999)
+        dynamics370::common::coefficient(ms, rate)
     }
 
     fn retarget(&mut self, values: &Values) {
@@ -2754,7 +2783,10 @@ mod tests {
                 i if i == P::UtilityDc.index() => unit.dc.current(),
                 _ => panic!("unknown utility parameter"),
             },
-            EffectUnit::Live(_) | EffectUnit::Spatial(_, _) => unreachable!(),
+            EffectUnit::Dynamics(d) => d.automation_value(param),
+            EffectUnit::Live(_) | EffectUnit::Spatial(_, _) => {
+                unreachable!()
+            }
         }
     }
 
@@ -2774,11 +2806,16 @@ mod tests {
             Bitcrusher,
             Chorus,
             Utility,
+            Gate,
+            Transient,
+            Glue,
+            Multiband,
+            DeEss,
         ];
         let mut count = 0;
         for kind in kinds {
             let mut effect = BuiltinEffect::new(kind);
-            if kind == Compressor {
+            if matches!(kind, Compressor | Gate) {
                 effect.sidechain = Some(daw_core::SidechainConfig::new(1));
             }
             let manual = effect.param_values();
@@ -2801,8 +2838,12 @@ mod tests {
                 );
             };
             for info in daw_core::params::effect_param_infos(kind) {
-                count += 1;
                 let param = info.index;
+                if param == P::GateLookahead as u16 {
+                    assert!(!supports_native_effect_automation(kind, param));
+                    continue;
+                }
+                count += 1;
                 assert!(supports_native_effect_automation(kind, param));
                 rack.automate_native_effect(effect.uid, param, 0.0, 0);
                 assert_close(automation_value(&rack, param), info.denormalize(0.0), param);
@@ -2838,7 +2879,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 69);
+        assert_eq!(count, 69 + 10 + 2 + 8 + 23 + 4);
     }
 
     #[test]

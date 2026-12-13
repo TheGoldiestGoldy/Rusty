@@ -4,9 +4,7 @@
 //! Original, dependency-free DSP written for Rusty. The contract these
 //! kernels implement is `docs/agent-reports/2026-12-13-370-dsp-contract.md`.
 //!
-//! Integration status: **kernel only**. Nothing in the engine references
-//! this module yet; `effects.rs`, the parameter registry and the saved
-//! model are owner-gated (contract section 5). The kernels take plain,
+//! The kernels take plain,
 //! already-smoothed per-sample control values so the engine's existing
 //! `AutomatedLinear` ramps keep owning manual glides and automation, and
 //! an external key arrives as the level `KeyPath::condition` already

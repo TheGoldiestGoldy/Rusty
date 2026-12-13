@@ -418,6 +418,11 @@ pub fn effect_kind_slug(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::PlateHall => "plate_hall",
         BuiltinEffectKind::Spectrum => "spectrum",
         BuiltinEffectKind::Tuner => "tuner",
+        BuiltinEffectKind::Gate => "gate",
+        BuiltinEffectKind::Transient => "transient",
+        BuiltinEffectKind::Glue => "glue",
+        BuiltinEffectKind::Multiband => "multiband",
+        BuiltinEffectKind::DeEss => "de-ess",
     }
 }
 
@@ -439,6 +444,11 @@ pub fn effect_kind_from_slug(slug: &str) -> Option<BuiltinEffectKind> {
         "plate_hall" => BuiltinEffectKind::PlateHall,
         "spectrum" => BuiltinEffectKind::Spectrum,
         "tuner" => BuiltinEffectKind::Tuner,
+        "gate" => BuiltinEffectKind::Gate,
+        "transient" => BuiltinEffectKind::Transient,
+        "glue" => BuiltinEffectKind::Glue,
+        "multiband" => BuiltinEffectKind::Multiband,
+        "de-ess" => BuiltinEffectKind::DeEss,
         _ => return None,
     })
 }
@@ -1160,7 +1170,12 @@ pub fn factory_effect_presets(kind: BuiltinEffectKind) -> &'static [FactoryPrese
         BuiltinEffectKind::Convolution
         | BuiltinEffectKind::PlateHall
         | BuiltinEffectKind::Spectrum
-        | BuiltinEffectKind::Tuner => &[],
+        | BuiltinEffectKind::Tuner
+        | BuiltinEffectKind::Gate
+        | BuiltinEffectKind::Transient
+        | BuiltinEffectKind::Glue
+        | BuiltinEffectKind::Multiband
+        | BuiltinEffectKind::DeEss => &[],
         BuiltinEffectKind::Utility => &[
             FactoryPreset {
                 name: "Clean",
