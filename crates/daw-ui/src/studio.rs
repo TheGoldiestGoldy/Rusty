@@ -4509,7 +4509,9 @@ impl Studio {
 
 impl Studio {}
 
-const DETAIL_DEFAULT_HEIGHT: f32 = 300.0;
+// Tall enough that a device face, a full mixer strip and a dozen piano
+// keys fit without scrolling at the default 1540 x 940 window.
+const DETAIL_DEFAULT_HEIGHT: f32 = 420.0;
 const DETAIL_MIN_HEIGHT: f32 = 110.0;
 
 /// Tallest the bottom editor may be while leaving the arrangement usable.

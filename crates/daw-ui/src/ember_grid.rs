@@ -676,24 +676,13 @@ const EG_WHEEL_NOTCH: f32 = 40.0;
 /// fine) and the mouse wheel while the pointer is over the knob. A wheel turn
 /// over a knob turns the knob and does not also scroll the panel under it.
 fn eg_knob_input(ui: &egui::Ui, response: &egui::Response, value: f32) -> f32 {
-    let fine = ui.input(|input| input.modifiers.shift);
     let mut next = value;
     if response.dragged() {
+        let fine = ui.input(|input| input.modifiers.shift);
         let per_pixel = if fine { 1.0 / 640.0 } else { 1.0 / 160.0 };
         next -= response.drag_delta().y * per_pixel;
     }
-    if response.hovered() {
-        let wheel = ui.input(|input| input.raw_scroll_delta);
-        let notches = (wheel.y + wheel.x) / EG_WHEEL_NOTCH;
-        if notches != 0.0 {
-            next += notches * if fine { EG_KNOB_WHEEL_FINE } else { EG_KNOB_WHEEL_STEP };
-        }
-        ui.ctx().input_mut(|input| {
-            input.smooth_scroll_delta = Vec2::ZERO;
-            input.raw_scroll_delta = Vec2::ZERO;
-        });
-    }
-    next.clamp(0.0, 1.0)
+    eg_wheel_nudge(ui, response, next).clamp(0.0, 1.0)
 }
 
 /// `eg_knob` with its value arc in `color`. Everything it draws, the glow
@@ -765,6 +754,114 @@ fn eg_knob_drawn(ui: &mut egui::Ui, value: &mut f32, diameter: f32, light: bool,
     painter.circle(center, radius - 5.0, body, Stroke::new(1.0_f32, outline));
     painter.line_segment([at(angle, 3.0), at(angle, radius - 6.0)], Stroke::new(2.0_f32, pointer));
     response
+}
+
+/// Hardware fader: a thin black slot with tick marks and a black-glass cap
+/// whose centre line glows in `color`, inside the cap. `value` runs over
+/// `0..=max`; `unity` gets the long tick. Drag moves the cap with the
+/// pointer (Shift is fine), the wheel nudges it 2% a notch, double-click
+/// returns to unity. Vertical faders rise upward.
+fn eg_fader(ui: &mut egui::Ui, value: &mut f32, max: f32, unity: f32, size: Vec2, vertical: bool, color: Color32) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let cap_len = if vertical { 14.0 } else { 12.0 };
+    let travel = if vertical { rect.height() - cap_len } else { rect.width() - cap_len };
+    let max = max.max(f32::EPSILON);
+    // The value is only written back when the user moved the fader, so a
+    // value that does not survive the round trip through `normal` exactly
+    // never reads as an edit.
+    let start = (*value / max).clamp(0.0, 1.0);
+    let mut normal = start;
+    if response.double_clicked() {
+        normal = (unity / max).clamp(0.0, 1.0);
+    } else if response.dragged() {
+        let fine = ui.input(|input| input.modifiers.shift);
+        let delta = if vertical { -response.drag_delta().y } else { response.drag_delta().x };
+        normal += delta / travel.max(1.0) * if fine { 0.25 } else { 1.0 };
+    }
+    let normal = eg_wheel_nudge(ui, &response, normal).clamp(0.0, 1.0);
+    if normal != start {
+        *value = normal * max;
+        response.mark_changed();
+    }
+    let response = response.on_hover_cursor(if vertical { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter_at(rect);
+    let hot = response.hovered() || response.dragged();
+    let normal = (*value / max).clamp(0.0, 1.0);
+    let unity_normal = (unity / max).clamp(0.0, 1.0);
+    let pos = |n: f32| if vertical {
+        rect.bottom() - cap_len * 0.5 - n * travel
+    } else {
+        rect.left() + cap_len * 0.5 + n * travel
+    };
+    // Slot and ticks.
+    let mid = if vertical { rect.center().x } else { rect.center().y };
+    let slot = if vertical {
+        Rect::from_center_size(Pos2::new(mid, rect.center().y), Vec2::new(4.0, travel))
+    } else {
+        Rect::from_center_size(Pos2::new(rect.center().x, mid), Vec2::new(travel, 4.0))
+    };
+    // Ten short ticks, and one long tick exactly at unity.
+    for step in 0..=11 {
+        let (at, reach, ink) = if step == 11 {
+            (pos(unity_normal), 8.0, EG_ASH)
+        } else {
+            (pos(step as f32 / 10.0), 4.0, EG_SMOKE)
+        };
+        if vertical {
+            painter.line_segment([Pos2::new(mid - 4.0 - reach, at), Pos2::new(mid - 4.0, at)], Stroke::new(1.0_f32, ink));
+            painter.line_segment([Pos2::new(mid + 4.0, at), Pos2::new(mid + 4.0 + reach, at)], Stroke::new(1.0_f32, ink));
+        } else {
+            painter.line_segment([Pos2::new(at, mid - 4.0 - reach * 0.5), Pos2::new(at, mid - 4.0)], Stroke::new(1.0_f32, ink));
+        }
+    }
+    painter.rect_filled(slot, 2.0, EG_VOID);
+    painter.rect_stroke(slot, 2.0, Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
+    // Level fill from the bottom (or left) to the cap, in the wire colour.
+    let fill = if vertical {
+        Rect::from_min_max(Pos2::new(slot.left() + 1.0, pos(normal)), Pos2::new(slot.right() - 1.0, slot.bottom() - 1.0))
+    } else {
+        Rect::from_min_max(Pos2::new(slot.left() + 1.0, slot.top() + 1.0), Pos2::new(pos(normal), slot.bottom() - 1.0))
+    };
+    if fill.is_positive() {
+        painter.rect_filled(fill, 1.0, color.gamma_multiply(0.55));
+    }
+    // Cap.
+    let cap = if vertical {
+        Rect::from_center_size(Pos2::new(mid, pos(normal)), Vec2::new((rect.width() - 2.0).min(28.0), cap_len))
+    } else {
+        Rect::from_center_size(Pos2::new(pos(normal), mid), Vec2::new(cap_len, (rect.height() - 2.0).min(18.0)))
+    };
+    painter.rect_filled(cap, 3.0, if hot { EG_COBALT_LO } else { EG_CARBON });
+    painter.rect_stroke(cap, 3.0, Stroke::new(1.0_f32, if hot { EG_COBALT } else { EG_LINE2 }), egui::StrokeKind::Inside);
+    let (a, b) = if vertical {
+        (Pos2::new(cap.left() + 4.0, cap.center().y), Pos2::new(cap.right() - 4.0, cap.center().y))
+    } else {
+        (Pos2::new(cap.center().x, cap.top() + 4.0), Pos2::new(cap.center().x, cap.bottom() - 4.0))
+    };
+    let across = if vertical { Vec2::new(0.0, 1.0) } else { Vec2::new(1.0, 0.0) };
+    painter.line_segment([a - across * 1.5, b - across * 1.5], Stroke::new(1.0_f32, color.gamma_multiply(0.22)));
+    painter.line_segment([a + across * 1.5, b + across * 1.5], Stroke::new(1.0_f32, color.gamma_multiply(0.22)));
+    painter.line_segment([a, b], Stroke::new(2.0_f32, color));
+    response
+}
+
+/// Mouse wheel over a hovered control: 2% a notch (Shift 0.5%), and the
+/// scroll is consumed so the panel underneath stays put.
+fn eg_wheel_nudge(ui: &egui::Ui, response: &egui::Response, value: f32) -> f32 {
+    if !response.hovered() {
+        return value;
+    }
+    let fine = ui.input(|input| input.modifiers.shift);
+    let wheel = ui.input(|input| input.raw_scroll_delta);
+    let notches = (wheel.y + wheel.x) / EG_WHEEL_NOTCH;
+    ui.ctx().input_mut(|input| {
+        input.smooth_scroll_delta = Vec2::ZERO;
+        input.raw_scroll_delta = Vec2::ZERO;
+    });
+    value + notches * if fine { EG_KNOB_WHEEL_FINE } else { EG_KNOB_WHEEL_STEP }
 }
 
 /// `eg_param_knob` for a whole-number parameter such as a MIDI value or a
@@ -1456,6 +1553,64 @@ mod ember_grid_tests {
             }
         }
         assert!(checked > 6, "expected knob and key shapes, saw {checked}");
+    }
+
+    fn fader_frame(ctx: &egui::Context, value: &mut f32, pointer: Pos2, events: Vec<egui::Event>) -> (Rect, egui::FullOutput) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+            ..Default::default()
+        };
+        input.events.push(egui::Event::PointerMoved(pointer));
+        input.events.extend(events);
+        let mut fader = Rect::NOTHING;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                fader = eg_fader(ui, value, 1.5, 1.0, Vec2::new(34.0, 160.0), true, EG_EMBER).rect;
+            });
+        });
+        (fader, output)
+    }
+
+    #[test]
+    fn fader_takes_the_wheel_resets_to_unity_and_paints_inside_its_slot() {
+        let ctx = eg_test_context();
+        let mut value = 0.3;
+        let (fader, _) = fader_frame(&ctx, &mut value, Pos2::new(390.0, 290.0), vec![]);
+        let (_, output) = fader_frame(&ctx, &mut value, fader.center(), vec![]);
+        let mut checked = 0;
+        for clipped in &output.shapes {
+            let bounds = clipped.shape.visual_bounding_rect().intersect(clipped.clip_rect);
+            // The panel's own background covers the whole window: skip it.
+            if bounds.is_positive() && fader.expand(8.0).intersects(bounds) && !bounds.contains_rect(fader.expand(8.0)) {
+                assert!(fader.contains_rect(bounds), "fader paint {bounds:?} leaves {fader:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 10, "expected slot, ticks and cap, saw {checked}");
+
+        // An idle frame never rewrites or reports the value.
+        let mut odd = 1.31_f32;
+        fader_frame(&ctx, &mut odd, Pos2::new(390.0, 290.0), vec![]);
+        assert_eq!(odd.to_bits(), 1.31_f32.to_bits());
+
+        fader_frame(&ctx, &mut value, fader.center(), vec![wheel(2.0, false)]);
+        assert!((value - (0.3 + 2.0 * EG_KNOB_WHEEL_STEP * 1.5)).abs() < 1e-4, "two notches up: {value}");
+
+        let click = |pressed| egui::Event::PointerButton {
+            pos: fader.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        fader_frame(&ctx, &mut value, fader.center(), vec![click(true), click(false)]);
+        fader_frame(&ctx, &mut value, fader.center(), vec![click(true), click(false)]);
+        assert!((value - 1.0).abs() < 1e-4, "double-click returns to unity: {value}");
+
+        // Dragging up the whole travel reaches the top of the range.
+        let top = Pos2::new(fader.center().x, fader.top() - 40.0);
+        fader_frame(&ctx, &mut value, fader.center(), vec![egui::Event::PointerButton {
+            pos: fader.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        }]);
+        fader_frame(&ctx, &mut value, top, vec![]);
+        fader_frame(&ctx, &mut value, top, vec![]);
+        assert!((value - 1.5).abs() < 1e-4, "dragged to the top: {value}");
     }
 
     #[test]

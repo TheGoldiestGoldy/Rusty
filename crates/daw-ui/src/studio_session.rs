@@ -1132,9 +1132,9 @@ impl Studio {
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(12.0, 53.0),
                         Vec2::new(track_w - 65.0, 19.0)),
-                        egui::Slider::new(&mut track.volume, 0.0..=1.5)
-                            .show_value(false).trailing_fill(true))
-                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
+                        |ui: &mut egui::Ui| eg_fader(ui, &mut track.volume, 1.5, 1.0,
+                            Vec2::new(track_w - 65.0, 19.0), false, EG_EMBER))
+                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain. drag, wheel, or double-click for unity.", track.volume * 100.0))
                         .changed() {
                         changed_tracks.push(track.id);
                         automation_changes.push((track.id, AutomationTarget::Volume, track.volume));

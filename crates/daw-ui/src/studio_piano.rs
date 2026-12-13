@@ -684,20 +684,18 @@ impl Studio {
                 {
                     action = Some(PianoEdit::Delete(self.piano_selection.clone()));
                 }
-                let mut velocity = note.velocity;
                 ui.label(egui::RichText::new("VEL").font(eg_mono(9.0)).color(EG_ASH));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut velocity, 1..=127)
-                            .show_value(true)
-                            .trailing_fill(true),
-                    )
+                let mut level = f32::from(note.velocity.saturating_sub(1));
+                let response = eg_fader(ui, &mut level, 126.0, 99.0, Vec2::new(120.0, 16.0), false, EG_AMBER)
                     .help(
                         "VELOCITY",
-                        "how hard the selected note is played, 1 to 127.",
-                    )
-                    .changed()
-                {
+                        "how hard the selected note is played, 1 to 127. drag or wheel; double-click returns to 100.",
+                    );
+                let mut velocity = (level.round() as u8).saturating_add(1).clamp(1, 127);
+                // The readout also takes a typed value, as the old slider did.
+                let typed = ui.add_sized([34.0, 18.0], egui::DragValue::new(&mut velocity).range(1..=127).speed(0.5))
+                    .help("VELOCITY", "type a velocity from 1 to 127, or drag the number.");
+                if (response.changed() || typed.changed()) && velocity != note.velocity {
                     action = Some(PianoEdit::Velocities(vec![(id, velocity)]));
                 }
             }

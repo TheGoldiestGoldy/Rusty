@@ -434,16 +434,18 @@ fn plugin_param_row(
             ui.add_space(28.0);
         } else if info.stepped() && info.steps > 0 && info.steps <= 64 {
             let steps = info.steps as f32;
-            let mut step = (value * steps).round() as u32;
-            let response = ui
-                .add_sized(
-                    Vec2::new(64.0, 18.0),
-                    egui::Slider::new(&mut step, 0..=info.steps).show_value(false),
-                )
+            let old_step = (value * steps).round();
+            let mut level = old_step;
+            let response = eg_fader(ui, &mut level, steps, old_step, Vec2::new(64.0, 18.0), false, EG_COBALT)
                 .help(
                     "PLUG-IN PARAMETER",
-                    format!("{}: drag or click to pick a step.", info.name),
+                    format!("{}: drag or wheel to pick a step.", info.name),
                 );
+            let mut step = level.round();
+            if response.changed() && step == old_step && level != old_step {
+                step = (old_step + (level - old_step).signum()).clamp(0.0, steps);
+            }
+            let step = step as u32;
             if response.changed() {
                 let next = f64::from(step) / f64::from(steps);
                 gesture = Some(if response.dragged() {
