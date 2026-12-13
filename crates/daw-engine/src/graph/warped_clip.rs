@@ -1443,6 +1443,17 @@ fn read_source(source: &[StereoFrame], start: u64, out: &mut [&mut [f32]]) {
     }
 }
 
+/// Every warped voice registers in the process-wide [`LIVE`] pool, which is
+/// capped at [`MAX_WARPED_VOICES`]. Tests that build a warped voice take this
+/// lock so the voice-cap test cannot fill the pool under another test.
+#[cfg(test)]
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_serial() -> MutexGuard<'static, ()> {
+    lock(&TEST_LOCK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1497,11 +1508,10 @@ mod tests {
     const RATE: u32 = 48_000;
 
     /// The voice cap and the idle-cost assertions read process-wide state, so
-    /// tests in this module run one at a time.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
+    /// tests in this module run one at a time (and one at a time with every
+    /// other test in the crate that builds a warped voice).
     fn serial() -> MutexGuard<'static, ()> {
-        lock(&TEST_LOCK)
+        super::test_serial()
     }
 
     fn placement(start: u64, length: u64, offset: u64) -> LaneClipPlacement {

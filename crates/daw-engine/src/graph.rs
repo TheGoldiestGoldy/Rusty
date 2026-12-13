@@ -29,6 +29,8 @@ mod warped_clip;
 pub use beats_clip::{BeatSlice, BeatsLaneClip, detect_onsets as detect_beat_onsets};
 pub use offline_clip::OfflineLaneClip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
+#[cfg(test)]
+pub(crate) use warped_clip::test_serial as warp_test_serial;
 pub use warped_clip::{
     MAX_WARP_SPEED, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip,
 };
@@ -4726,6 +4728,7 @@ mod tests {
     /// and an untouched clip gets nothing.
     #[test]
     fn loop_hint_is_wired_to_the_graph_voices() {
+        let _serial = warp_test_serial();
         use std::sync::Arc;
         let source: Arc<[StereoFrame]> = (0..8192)
             .map(|i| StereoFrame {
@@ -4793,6 +4796,7 @@ mod tests {
 
     #[test]
     fn warp_mode_is_part_of_the_warped_lane_state_key() {
+        let _serial = warp_test_serial();
         use std::sync::Arc;
         let source: Arc<[StereoFrame]> = (0..4096)
             .map(|i| StereoFrame {
