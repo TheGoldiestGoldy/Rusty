@@ -630,7 +630,12 @@ impl Boot {
             self.studio
                 .install_project(loaded.path, loaded.project, loaded.media, loaded.missing);
             if let Some(reason) = loaded.read_only {
-                self.studio.error = Some(reason.clone());
+                let mut shown = reason.clone();
+                for warning in &loaded.warnings {
+                    shown.push(' ');
+                    shown.push_str(warning);
+                }
+                self.studio.error = Some(shown);
                 self.studio.read_only = Some(reason);
             } else if !loaded.warnings.is_empty() {
                 self.studio.error = Some(loaded.warnings.join(" "));
