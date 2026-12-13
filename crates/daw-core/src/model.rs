@@ -1753,6 +1753,25 @@ impl Track {
         }
     }
 
+    pub fn validate_warp_maps(&self) -> Result<(), &'static str> {
+        for clip in self
+            .all_clips()
+            .chain(self.take_lanes.iter().map(|lane| &lane.take))
+        {
+            if let ClipKind::Audio(audio) = &clip.kind
+                && let Some(map) = audio.warp.as_ref().and_then(|warp| warp.map.as_ref())
+            {
+                let last = map.anchors.last().ok_or("warp map has no endpoints")?;
+                map.validate(
+                    audio.source_offset_frames,
+                    last.source_frame,
+                    clip.duration.ticks(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn all_clips(&self) -> impl Iterator<Item = &Clip> {
         self.clips.iter().chain(self.session_slots.values())
     }
@@ -2225,7 +2244,10 @@ pub enum ClipKind {
 /// Time-stretch mode for an Audio clip. `Off` and `Repitch` keep the
 /// varispeed path, bit-identical to before warp existed. `Tonal` and
 /// `Texture` (a preset of the same stretcher) change length only through
-/// the stretch ratio. Beats has no transient engine yet and is not offered.
+/// the stretch ratio. `Beats` (schema 18) slices the source at its
+/// transients and plays every slice at its original speed and pitch from
+/// its warped position; it does not use the stretcher. The legacy
+/// `AudioClip::warped` flag is not migrated to `Beats`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WarpMode {
     #[default]
@@ -2233,6 +2255,7 @@ pub enum WarpMode {
     Repitch,
     Tonal,
     Texture,
+    Beats,
 }
 
 /// Optional per-clip warp block, omitted when absent. Older builds ignore
@@ -2257,17 +2280,195 @@ pub struct WarpSettings {
     pub fine_cents: f32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub formant_preserve: bool,
+    /// Optional piecewise source-to-clip timeline map (schema 17). When absent,
+    /// legacy ratio/follow-tempo behavior is preserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<WarpMap>,
     /// Ties a saved warp to the frozen algorithm, preset, quantum and seed.
     /// A newer engine revision must never silently change saved output.
     #[serde(default = "default_warp_engine_rev")]
     pub engine_rev: u32,
 }
 
+/// Absolute source-frame / clip-local musical-time anchors for a warped clip.
+/// The first and last anchors define the half-open source and timeline ranges.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WarpMap {
+    pub sample_rate: u32,
+    pub anchors: Vec<WarpAnchor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpAnchor {
+    pub source_frame: u64,
+    pub tick: i64,
+}
+
+impl WarpMap {
+    /// Validate endpoints and strict monotonicity before storing or publishing.
+    pub fn validate(
+        &self,
+        source_start: u64,
+        source_end: u64,
+        duration_ticks: i64,
+    ) -> Result<(), &'static str> {
+        if self.sample_rate == 0 {
+            return Err("warp map sample rate must be positive");
+        }
+        if self.anchors.len() < 2 {
+            return Err("warp map needs both endpoints");
+        }
+        if self.anchors[0]
+            != (WarpAnchor {
+                source_frame: source_start,
+                tick: 0,
+            })
+            || self.anchors.last().copied()
+                != Some(WarpAnchor {
+                    source_frame: source_end,
+                    tick: duration_ticks,
+                })
+        {
+            return Err("warp map endpoints must match the clip trim and duration");
+        }
+        if source_end <= source_start || duration_ticks <= 0 {
+            return Err("warp map range must be positive");
+        }
+        if self
+            .anchors
+            .windows(2)
+            .any(|w| w[0].source_frame >= w[1].source_frame || w[0].tick >= w[1].tick)
+        {
+            return Err("warp map anchors must increase strictly on both axes");
+        }
+        Ok(())
+    }
+
+    /// Convert an absolute source frame at `rate` to clip-local ticks.
+    pub fn source_to_tick(&self, source_frame: u64, rate: u32) -> Option<i64> {
+        if rate == 0 || self.sample_rate == 0 {
+            return None;
+        }
+        let rate = i128::from(rate);
+        let x = i128::from(source_frame) * i128::from(self.sample_rate);
+        let upper = self
+            .anchors
+            .partition_point(|a| i128::from(a.source_frame) * rate < x);
+        let (a, b) = self.segment(upper)?;
+        let x0 = i128::from(a.source_frame) * rate;
+        let x1 = i128::from(b.source_frame) * rate;
+        if !(x0..=x1).contains(&x) {
+            return None;
+        }
+        let delta = (x - x0).checked_mul(i128::from(b.tick) - i128::from(a.tick))?;
+        i64::try_from(i128::from(a.tick) + round_ratio(delta, x1 - x0)?).ok()
+    }
+
+    fn segment(&self, upper: usize) -> Option<(&WarpAnchor, &WarpAnchor)> {
+        let end = upper.max(1);
+        Some((self.anchors.get(end - 1)?, self.anchors.get(end)?))
+    }
+
+    /// Convert clip-local ticks to absolute source frames at `rate`.
+    pub fn tick_to_source(&self, tick: i64, rate: u32) -> Option<u64> {
+        if rate == 0 || self.sample_rate == 0 {
+            return None;
+        }
+        let upper = self.anchors.partition_point(|a| a.tick < tick);
+        let (a, b) = self.segment(upper)?;
+        if !(a.tick..=b.tick).contains(&tick) {
+            return None;
+        }
+        let span = i128::from(b.tick) - i128::from(a.tick);
+        let delta = (i128::from(tick) - i128::from(a.tick))
+            .checked_mul(i128::from(b.source_frame) - i128::from(a.source_frame))?;
+        let source = i128::from(a.source_frame)
+            .checked_mul(span)?
+            .checked_add(delta)?;
+        let scaled = source.checked_mul(i128::from(rate))?;
+        u64::try_from(round_ratio(scaled, span * i128::from(self.sample_rate))?).ok()
+    }
+
+    /// Rebase a trimmed interval to tick zero, continuing the nearest edge slope
+    /// when a trim reveals more source audio. The caller checks the media length.
+    pub fn trimmed(&self, begin: i64, end: i64) -> Option<Self> {
+        let duration = end.checked_sub(begin)?;
+        let first = self.anchors.first()?;
+        let last = self.anchors.last()?;
+        self.validate(first.source_frame, last.source_frame, last.tick)
+            .ok()?;
+        let frame = |tick| {
+            if (0..=last.tick).contains(&tick) {
+                return self.tick_to_source(tick, self.sample_rate);
+            }
+            let (a, b) = if tick < 0 {
+                self.segment(1)?
+            } else {
+                self.segment(self.anchors.len() - 1)?
+            };
+            let n = (i128::from(tick) - i128::from(a.tick))
+                .checked_mul(i128::from(b.source_frame) - i128::from(a.source_frame))?;
+            let shift = n.signum()
+                * round_ratio(n.checked_abs()?, i128::from(b.tick) - i128::from(a.tick))?;
+            u64::try_from(i128::from(a.source_frame) + shift).ok()
+        };
+        let source_start = frame(begin)?;
+        let source_end = frame(end)?;
+        let mut anchors = vec![WarpAnchor {
+            source_frame: source_start,
+            tick: 0,
+        }];
+        anchors.extend(
+            self.anchors
+                .iter()
+                .filter(|a| a.tick > begin && a.tick < end)
+                .map(|a| WarpAnchor {
+                    source_frame: a.source_frame,
+                    tick: a.tick - begin,
+                }),
+        );
+        anchors.push(WarpAnchor {
+            source_frame: source_end,
+            tick: duration,
+        });
+        let result = Self {
+            sample_rate: self.sample_rate,
+            anchors,
+        };
+        result.validate(source_start, source_end, duration).ok()?;
+        Some(result)
+    }
+
+    /// Fractional counterpart used when compiling a tempo-ramp render schedule.
+    pub fn source_at_tick(&self, tick: f64, rate: u32) -> Option<f64> {
+        if self.sample_rate == 0 || rate == 0 || !tick.is_finite() {
+            return None;
+        }
+        let pair = self
+            .anchors
+            .windows(2)
+            .find(|pair| tick >= pair[0].tick as f64 && tick <= pair[1].tick as f64)?;
+        let t = (tick - pair[0].tick as f64) / (pair[1].tick - pair[0].tick) as f64;
+        let source =
+            pair[0].source_frame as f64 + t * (pair[1].source_frame - pair[0].source_frame) as f64;
+        let scaled = source * f64::from(rate) / f64::from(self.sample_rate);
+        (scaled.is_finite() && scaled >= 0.0).then_some(scaled)
+    }
+}
+
+fn round_ratio(n: i128, d: i128) -> Option<i128> {
+    if n < 0 || d <= 0 {
+        return None;
+    }
+    Some(n.checked_add(d / 2)? / d)
+}
+
 /// Engine revision that saved warp settings were written against.
-pub const WARP_ENGINE_REV: u32 = 1;
+pub const WARP_ENGINE_REV: u32 = 2;
 
 fn default_warp_engine_rev() -> u32 {
-    WARP_ENGINE_REV
+    // Files that omit the revision predate the pitch accuracy preset.
+    1
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2355,24 +2556,50 @@ impl AudioClip {
     }
 
     /// Warp settings the engine can render for this clip. Only `Tonal`
-    /// stretches, and only for a forward clip with no varispeed and no
-    /// tempo following (not implemented). `None` keeps the clip on its
-    /// existing path. The caller still needs a resident source.
+    /// stretches, and only for a forward clip with no varispeed. Tempo
+    /// following requires a valid source BPM; the caller applies project BPM.
+    /// `None` keeps the clip on its existing path. The caller still needs a resident source.
     pub fn stretch_settings(&self) -> Option<&WarpSettings> {
         let warp = self.warp.as_ref()?;
         (matches!(warp.mode, WarpMode::Tonal | WarpMode::Texture)
-            && !warp.follow_tempo
+            && (!warp.follow_tempo
+                || warp
+                    .source_bpm
+                    .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0))
             && !self.reversed
             && self.playback_rate() == 1.0)
             .then_some(warp)
     }
 
-    /// True when the clip asks for a stretch mode this build cannot render
-    /// on the clip's path. Shown to the user; the clip plays unwarped.
+    /// Beats settings the engine can render for this clip: a forward clip
+    /// with no varispeed and, when following tempo, a valid source BPM.
+    /// `None` keeps the clip on its existing path. Beats never uses the
+    /// stretcher, so it is not part of [`Self::stretch_settings`].
+    pub fn beats_settings(&self) -> Option<&WarpSettings> {
+        let warp = self.warp.as_ref()?;
+        (warp.mode == WarpMode::Beats
+            && (!warp.follow_tempo
+                || warp
+                    .source_bpm
+                    .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0))
+            && !self.reversed
+            && self.playback_rate() == 1.0)
+            .then_some(warp)
+    }
+
+    /// Warp settings that move the clip's audio against the timeline (ratio,
+    /// follow tempo or a saved map): a renderable stretch or Beats clip.
+    pub fn timing_warp_settings(&self) -> Option<&WarpSettings> {
+        self.stretch_settings().or_else(|| self.beats_settings())
+    }
+
+    /// True when the clip asks for a warp mode that changes its timing. If
+    /// the clip's path cannot render it, the user is told and the clip plays
+    /// unwarped.
     pub fn warp_requested(&self) -> bool {
         matches!(
             self.warp.as_ref().map(|warp| warp.mode),
-            Some(WarpMode::Tonal | WarpMode::Texture)
+            Some(WarpMode::Tonal | WarpMode::Texture | WarpMode::Beats)
         )
     }
 
@@ -2499,6 +2726,126 @@ pub struct MidiNote {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn warp_map_interpolates_both_directions_and_scales_sample_rate() {
+        use super::{WarpAnchor, WarpMap};
+        let map = WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 64_000,
+                    tick: 2_880,
+                },
+                WarpAnchor {
+                    source_frame: 128_000,
+                    tick: 3_840,
+                },
+                WarpAnchor {
+                    source_frame: 256_000,
+                    tick: 7_680,
+                },
+            ],
+        };
+        map.validate(0, 256_000, 7_680).unwrap();
+        assert_eq!(map.source_to_tick(64_000, 48_000), Some(2_880));
+        assert_eq!(map.tick_to_source(2_880, 48_000), Some(64_000));
+        assert_eq!(map.source_to_tick(58_800, 44_100), Some(2_880));
+        assert_eq!(map.tick_to_source(2_880, 44_100), Some(58_800));
+        assert_eq!(map.tick_to_source(2, 44_100), Some(41));
+        let right = map.trimmed(2_880, 7_680).unwrap();
+        right.validate(64_000, 256_000, 4_800).unwrap();
+        assert_eq!(right.tick_to_source(960, 48_000), Some(128_000));
+        assert_eq!(map.tick_to_source(1_920, 48_000), Some(42_667));
+    }
+
+    #[test]
+    fn warp_map_rejects_non_monotone_or_wrong_endpoints() {
+        use super::{WarpAnchor, WarpMap};
+        let mut map = WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 100,
+                    tick: 50,
+                },
+                WarpAnchor {
+                    source_frame: 200,
+                    tick: 100,
+                },
+            ],
+        };
+        assert!(map.validate(0, 200, 100).is_ok());
+        map.anchors[1].tick = 0;
+        assert!(map.validate(0, 200, 100).is_err());
+        map.anchors[1].tick = 50;
+        assert!(map.validate(1, 200, 100).is_err());
+    }
+
+    #[test]
+    fn warp_map_survives_serialization_and_rejects_zero_rate_conversion() {
+        use super::{WarpAnchor, WarpMap};
+        let map = WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 96_000,
+                    tick: 3_840,
+                },
+            ],
+        };
+        let bytes = serde_json::to_vec(&map).unwrap();
+        let reopened: WarpMap = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reopened, map);
+        assert_eq!(map.source_to_tick(1, 0), None);
+        assert_eq!(map.tick_to_source(1, 0), None);
+    }
+
+    #[test]
+    fn audio_clip_warp_map_round_trips_as_an_optional_saved_field() {
+        use super::{WarpAnchor, WarpMap};
+        let mut clip = warp_clip(WarpMode::Tonal);
+        let map = WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 96_000,
+                    tick: 3_840,
+                },
+            ],
+        };
+        clip.warp.as_mut().unwrap().map = Some(map.clone());
+        let saved = serde_json::to_vec(&clip).unwrap();
+        let reopened: AudioClip = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened.warp.unwrap().map, Some(map));
+
+        let mut legacy = warp_clip(WarpMode::Tonal);
+        legacy.warp.as_mut().unwrap().map = None;
+        let saved = serde_json::to_vec(&legacy).unwrap();
+        assert!(
+            !String::from_utf8(saved.clone())
+                .unwrap()
+                .contains("\"map\"")
+        );
+        let reopened: AudioClip = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened.warp.unwrap().map, None);
+    }
+
     fn warp_clip(mode: WarpMode) -> AudioClip {
         AudioClip {
             source: PathBuf::from("a.wav"),
@@ -2511,6 +2858,7 @@ mod tests {
                 pitch_semitones: 3.0,
                 fine_cents: 0.0,
                 formant_preserve: false,
+                map: None,
                 engine_rev: WARP_ENGINE_REV,
             }),
             source_offset_frames: 0,
@@ -2542,8 +2890,13 @@ mod tests {
 
         let mut following = warp_clip(WarpMode::Tonal);
         following.warp.as_mut().unwrap().follow_tempo = true;
-        assert!(following.stretch_settings().is_none());
+        following.warp.as_mut().unwrap().source_bpm = Some(90.0);
+        assert!(following.stretch_settings().is_some());
         assert!(following.warp_requested());
+
+        let mut missing_bpm = warp_clip(WarpMode::Tonal);
+        missing_bpm.warp.as_mut().unwrap().follow_tempo = true;
+        assert!(missing_bpm.stretch_settings().is_none());
 
         // Texture renders through the same voice with a tonality limit.
         let texture = warp_clip(WarpMode::Texture);
@@ -2556,8 +2909,42 @@ mod tests {
         for mode in [WarpMode::Off, WarpMode::Repitch] {
             let plain = warp_clip(mode);
             assert!(plain.stretch_settings().is_none());
+            assert!(plain.timing_warp_settings().is_none());
             assert!(!plain.warp_requested());
         }
+    }
+
+    #[test]
+    fn beats_clips_slice_instead_of_stretching_and_round_trip() {
+        let beats = warp_clip(WarpMode::Beats);
+        assert!(
+            beats.stretch_settings().is_none(),
+            "Beats never uses the stretcher"
+        );
+        assert!(beats.beats_settings().is_some());
+        assert!(beats.timing_warp_settings().is_some());
+        assert!(beats.warp_requested());
+        assert!(warp_clip(WarpMode::Tonal).beats_settings().is_none());
+
+        let mut reversed = warp_clip(WarpMode::Beats);
+        reversed.reversed = true;
+        assert!(reversed.beats_settings().is_none());
+        let mut varispeed = warp_clip(WarpMode::Beats);
+        varispeed.fine_cents = 10.0;
+        assert!(varispeed.beats_settings().is_none());
+        let mut missing_bpm = warp_clip(WarpMode::Beats);
+        missing_bpm.warp.as_mut().unwrap().follow_tempo = true;
+        assert!(missing_bpm.beats_settings().is_none());
+        missing_bpm.warp.as_mut().unwrap().source_bpm = Some(90.0);
+        assert!(missing_bpm.beats_settings().is_some());
+
+        let json = serde_json::to_string(&beats).unwrap();
+        assert!(json.contains("\"mode\":\"Beats\""), "{json}");
+        assert_eq!(serde_json::from_str::<AudioClip>(&json).unwrap(), beats);
+        // The legacy flag keeps its meaning: it does not select Beats.
+        let legacy: AudioClip =
+            serde_json::from_str(r#"{"source":"a.wav","warped":true}"#).unwrap();
+        assert!(legacy.warp.is_none() && !legacy.warp_requested());
     }
 
     #[test]

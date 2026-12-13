@@ -83,6 +83,48 @@ mod media_budget_tests {
     }
 
     #[test]
+    fn mapped_clip_waveform_samples_the_saved_source_tick_map() {
+        let fixture = MediaFixture::new("mapped-waveform");
+        let source = fixture.write("clip.wav", 48_000, 0);
+        let mut studio = fixture.studio(true);
+        studio.import_audio(source.clone());
+        let media = &studio.media[&source];
+        let map = daw_core::WarpMap {
+            sample_rate: RATE,
+            anchors: vec![
+                daw_core::WarpAnchor { source_frame: 0, tick: 0 },
+                daw_core::WarpAnchor { source_frame: 24_000, tick: 960 },
+                daw_core::WarpAnchor { source_frame: 48_000, tick: 1_920 },
+            ],
+        };
+        let columns = mapped_clip_waveform_columns(
+            media,
+            &map,
+            MusicalTime::ZERO,
+            &studio.project.tempo_map,
+            RATE,
+            WaveformViewport { visible: 0.0..300.0, clip_x: 0.0, frames_per_pixel: 160.0, length_frames: 48_000 },
+        );
+        let (x, amplitude) = columns
+            .iter()
+            .copied()
+            .min_by(|(a, _), (b, _)| (a - 150.0).abs().total_cmp(&(b - 150.0).abs()))
+            .unwrap();
+        let output_frame = (x as f64 * 160.0).round() as u64;
+        let tick = studio.project.tempo_map.tick_at_frame(output_frame, RATE).unwrap();
+        let output_end = ((x + 3.0) as f64 * 160.0).round() as u64;
+        let end_tick = studio.project.tempo_map.tick_at_frame(output_end, RATE).unwrap();
+        let source_frame = map.tick_to_source(tick, RATE).unwrap();
+        let source_end = map.tick_to_source(end_tick, RATE).unwrap();
+        let (first, last) = (source_frame.min(source_end), source_frame.max(source_end));
+        let expected = media
+            .waveform_peaks(first, last, 1)
+            .unwrap()
+            .amplitude(first, last);
+        assert_eq!(amplitude, expected);
+    }
+
+    #[test]
     fn empty_session_view_releases_demoted_aliases_and_prior_rate_pcm() {
         let fixture = MediaFixture::new("other-view");
         let shorter = fixture.write("shorter.wav", 150_000, 10);

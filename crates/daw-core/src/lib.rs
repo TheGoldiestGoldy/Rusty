@@ -36,6 +36,7 @@ pub mod snapshot;
 pub mod spatial_fx;
 pub mod time;
 pub mod utility;
+pub mod warp_edit;
 
 pub use beat_fx::{
     BeatFxParams, DelaySync, FilterMode, LfoShape, LfoSync, SatCurve, choice_at, choice_index,
@@ -67,8 +68,8 @@ pub use model::{
     ClipEnvelope, ClipKind, CrossfadeCurve, DeviceAbSide, FrozenRender, MAX_RETURNS, Marker,
     MasterChannel, MidiClip, MidiEffect, MidiEffectKind, MidiNote, Project, RecordInputChannels,
     SidechainConfig, StepPerformance, TakeLane, TimelineColor, Track, TrackDeviceChain,
-    TrackEffectRef, TrackEffectSlot, TrackKind, TrackSend, WARP_ENGINE_REV, WarpMode, WarpSettings,
-    thinned_envelope_points,
+    TrackEffectRef, TrackEffectSlot, TrackKind, TrackSend, WARP_ENGINE_REV, WarpAnchor, WarpMap,
+    WarpMode, WarpSettings, thinned_envelope_points,
 };
 pub use multisampler::{MULTISAMPLER_BANK, MultiSamplerState};
 pub use note_tools::{
@@ -103,3 +104,4 @@ pub use session::{
 pub use snapshot::ProjectSnapshot;
 pub use time::{MusicalTime, PPQ, Tempo, TempoMap, TimeError, TimeSignature};
 pub use utility::{UtilityParams, UtilityPhase};
+pub use warp_edit::WarpEditError;

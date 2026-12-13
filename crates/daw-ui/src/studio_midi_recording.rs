@@ -165,7 +165,7 @@ impl Studio {
             return;
         }
         let start = timing.map_or(self.playhead_frame, |plan| plan.start);
-        let mut take = MidiTake::new(track_id, start, self.sample_rate, self.project.tempo_map.clone());
+        let mut take = MidiTake::new(track_id, start, self.sample_rate, self.playback_tempo_map().clone());
         take.timing = timing;
         take.overdub_clip = self.midi_overdub_target(track_id, take.start_tick);
         self.midi_take = Some(take);
@@ -174,6 +174,7 @@ impl Studio {
     }
 
     fn finish_midi_take(&mut self) {
+        self.observe_clock_adoption();
         let Some(take) = self.midi_take.take() else { return; };
         let session_slot = self.session_record_target.take();
         if !take.session_overdub_valid() {

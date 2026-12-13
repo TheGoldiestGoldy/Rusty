@@ -7,14 +7,12 @@
 //! (the last runs to the end) and playing them back to back is the original.
 
 use crate::graph::StereoFrame;
+use crate::onset_flux::{FluxStream, mono, onset_flux};
 
 /// A drum rack has 16 pads, so a clip never splits into more.
 pub const MAX_SLICES: usize = daw_core::DRUM_PADS;
 /// Transient slices closer than this are merged (milliseconds).
 pub const MIN_SLICE_GAP_MS: f64 = 50.0;
-/// Analysis window and hop for the onset detector, in seconds.
-const WINDOW_S: f64 = 0.0107;
-const HOP_S: f64 = 0.0053;
 /// Peak must beat its neighbours within this many hops to count as an onset.
 const PEAK_RADIUS: usize = 3;
 /// Frames kept before a detected attack so its first samples are not cut.
@@ -64,39 +62,18 @@ pub fn slice_starts(frames: &[StereoFrame], rate: u32, mode: SliceMode) -> Vec<u
     starts
 }
 
-fn mono(frame: StereoFrame) -> f32 {
-    (frame.left + frame.right) * 0.5
-}
-
 /// Onset frames by half-wave-rectified energy flux, merged to at least
 /// [`MIN_SLICE_GAP_MS`] apart and capped at [`MAX_SLICES`].
 fn detect_onsets(frames: &[StereoFrame], rate: u32, sensitivity: f32) -> Vec<u64> {
-    let rate = f64::from(rate.max(1));
-    let window = ((WINDOW_S * rate) as usize).max(16);
-    let hop = ((HOP_S * rate) as usize).max(8);
+    let stream = FluxStream::new(rate);
+    let (window, hop) = (stream.window(), stream.hop());
     if frames.len() < window * 2 {
         return vec![0];
     }
-    let hops = (frames.len() - window) / hop + 1;
-    let energy: Vec<f32> = (0..hops)
-        .map(|n| {
-            let block = &frames[n * hop..n * hop + window];
-            (block.iter().map(|f| mono(*f).powi(2)).sum::<f32>() / window as f32).sqrt()
-        })
-        .collect();
-    // Rise over the quietest of the last few hops, so a slow swell is not a hit.
-    let flux: Vec<f32> = (0..hops)
-        .map(|n| {
-            let floor = (n.saturating_sub(4)..n)
-                .map(|m| energy[m])
-                .fold(f32::MAX, f32::min);
-            if n == 0 {
-                energy[0]
-            } else {
-                (energy[n] - floor).max(0.0)
-            }
-        })
-        .collect();
+    // The flux stage is shared with loop tempo detection.
+    let flux = onset_flux(frames, rate).flux;
+    let hops = flux.len();
+    let rate = f64::from(rate.max(1));
     let max_flux = flux.iter().copied().fold(0.0_f32, f32::max);
     if max_flux < 1.0e-4 {
         return vec![0];

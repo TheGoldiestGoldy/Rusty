@@ -136,6 +136,16 @@ enum PianoGrid {
     ThirtySecond,
 }
 impl PianoGrid {
+    /// The legacy value for a division, when the old four-value list has one.
+    fn from_division(division: EditDivision) -> Option<Self> {
+        match division {
+            EditDivision::Quarter => Some(Self::Quarter),
+            EditDivision::Eighth => Some(Self::Eighth),
+            EditDivision::Sixteenth => Some(Self::Sixteenth),
+            EditDivision::ThirtySecond => Some(Self::ThirtySecond),
+            _ => None,
+        }
+    }
     fn ticks(self) -> i64 {
         match self {
             Self::Quarter => EditDivision::Quarter.ticks(),
@@ -327,8 +337,18 @@ pub struct Studio {
     track_monitors: HashMap<u64, Arc<RecordingMonitor>>,
     midi_connections: BTreeMap<String, MidiInputConnection<()>>,
     midi_receivers: Vec<(String, Receiver<RoutedMidi>)>,
+    clock_receivers: BTreeMap<String, Receiver<(daw_engine::midi_clock::ClockMessage, u64)>>,
+    clock_flags: BTreeMap<String, Arc<AtomicBool>>,
+    clock_follow: daw_engine::midi_clock::ClockFollower,
+    clock_input_bpm: Option<f64>,
+    clock_transport_running: bool,
+    next_external_tick: Option<i64>,
+    last_external_pulse: Option<(u64, Option<i64>)>,
+    external_clock: ExternalClock,
     /// Hardware MIDI outputs for external instruments, keyed by port name.
     midi_outputs: BTreeMap<String, MidiOutputConnection>,
+    midi_clock_offsets: BTreeMap<String, i32>,
+    midi_clock_outputs: BTreeMap<String, crate::midi_clock_out::ClockPort>,
     /// External notes by (input port, input channel, note), so a release
     /// reaches the output that received the note even after a route or track
     /// change. The value is (output port, output channel).
@@ -433,6 +453,10 @@ pub struct Studio {
     scale_highlight: bool,
     scale_lock: bool,
     piano_grid: PianoGrid,
+    /// Piano editing division and its mode and snap toggle (session-local).
+    piano_edit_division: EditDivision,
+    piano_grid_mode: EditorGridMode,
+    piano_snap: bool,
     piano_note_length: PianoGrid,
     piano_selected: Option<PianoNoteId>,
     piano_scroll_clip: Option<BTreeSet<u64>>,
@@ -508,6 +532,8 @@ pub struct Studio {
     snap: bool,
     /// Arrangement grid spacing used by snapping and keyboard moves.
     grid: ArrangeGrid,
+    /// Fixed or Adaptive Arrangement grid (saved as `arrange-grid-mode`).
+    arrange_grid_mode: EditorGridMode,
     /// Tracks selected by modifier clicks or a rubber band, besides
     /// `selected_track` (the focused one).
     selected_tracks: Vec<u64>,
@@ -520,6 +546,14 @@ pub struct Studio {
     pending_arrange_scroll: Option<f32>,
     pending_piano_scroll: Option<f32>,
     pending_audio_scroll: Option<f32>,
+    /// Loop tempo of prepared sources, analysed off the UI thread.
+    tempo_analyses: TempoAnalyses,
+    /// File whose detected tempo is announced once its analysis finishes.
+    import_tempo_notice: Option<PathBuf>,
+    /// Warp marker selected in the audio editor: clip id and source frame.
+    warp_marker_selected: Option<(u64, u64)>,
+    /// Warp marker drag in progress; the project changes on release.
+    warp_marker_drag: Option<WarpMarkerDrag>,
     /// Bottom editor area, so keyboard zoom can tell which editor is meant.
     detail_rect: Rect,
     /// Track move or rubber band in progress on the Arrangement.
@@ -527,6 +561,13 @@ pub struct Studio {
     folded_arrangement_groups: HashSet<u64>,
     clip_drag_preview: Option<(u64, f32)>,
     clip_drag_origin_x: Option<f32>,
+    /// Snap parameters frozen when the current clip move or trim started.
+    clip_gesture_snap: Option<EditGestureSnap<ArrangeGrid>>,
+    /// A wheel or key zoom that arrived during a timing drag, applied after it.
+    queued_arrange_zoom: Option<(f32, f32)>,
+    queued_piano_zoom: Option<(f32, f32)>,
+    /// Loop or punch bracket drag in progress (frozen snap, original brackets).
+    ruler_gesture: Option<RulerGesture>,
     clip_resize_drag: Option<ClipTrimEdge>,
     clip_resize_preview: Option<(u64, f32)>,
     clip_clipboard: Vec<(u64, Clip)>,
@@ -588,11 +629,21 @@ const TEXTURE_TONALITY_HZ: f32 = 1500.0;
 /// frames consumed per timeline frame, and the warp's own pitch and cents
 /// shift the output. The seed is the clip id, so a saved clip always renders
 /// the same way.
-fn warp_params(clip_id: u64, warp: &daw_core::WarpSettings) -> daw_engine::WarpParams {
+fn warp_params(
+    clip_id: u64,
+    warp: &daw_core::WarpSettings,
+    project_bpm: f64,
+) -> daw_engine::WarpParams {
     daw_engine::WarpParams {
-        speed: warp.stretch_ratio.unwrap_or(1.0),
+        speed: if warp.follow_tempo {
+            warp.source_bpm
+                .map_or(1.0, |source_bpm| project_bpm / source_bpm)
+        } else {
+            warp.stretch_ratio.unwrap_or(1.0)
+        },
         semitones: warp.pitch_semitones.clamp(-24.0, 24.0)
             + warp.fine_cents.clamp(-50.0, 50.0) / 100.0,
+        accurate_pitch: warp.engine_rev == 2,
         seed: clip_id as u32,
         // Texture keeps only the content below this limit in tune; Tonal shifts all.
         // Starting value, not yet tuned by ear (see the PR's open items).
@@ -602,6 +653,176 @@ fn warp_params(clip_id: u64, warp: &daw_core::WarpSettings) -> daw_engine::WarpP
             0.0
         },
     }
+}
+
+fn resolved_warp_map(
+    warp: &daw_core::WarpSettings,
+    source_offset_frames: u64,
+    duration_ticks: i64,
+    sample_rate: u32,
+) -> Result<Option<daw_core::WarpMap>, String> {
+    if let Some(map) = warp.map.as_ref() {
+        return Ok(Some(map.clone()));
+    }
+    let Some(source_bpm) = warp
+        .follow_tempo
+        .then_some(warp.source_bpm)
+        .flatten()
+        .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+    else {
+        return Ok(None);
+    };
+    if sample_rate == 0 || duration_ticks <= 0 {
+        return Err("follow-tempo map needs a positive rate and duration".to_owned());
+    }
+    let source_advance =
+        f64::from(sample_rate) * 60.0 * duration_ticks as f64 / (daw_core::PPQ as f64 * source_bpm);
+    if !source_advance.is_finite() || source_advance < 1.0 {
+        return Err("follow-tempo source duration is outside the supported range".to_owned());
+    }
+    let source_end = source_offset_frames
+        .checked_add(source_advance.round() as u64)
+        .ok_or_else(|| "follow-tempo source endpoint overflows".to_owned())?;
+    Ok(Some(daw_core::WarpMap {
+        sample_rate,
+        anchors: vec![
+            daw_core::WarpAnchor {
+                source_frame: source_offset_frames,
+                tick: 0,
+            },
+            daw_core::WarpAnchor {
+                source_frame: source_end,
+                tick: duration_ticks,
+            },
+        ],
+    }))
+}
+
+fn compile_warp_map(
+    warp: &daw_core::WarpSettings,
+    clip: &Clip,
+    placement: daw_engine::LaneClipPlacement,
+    source_frames: u64,
+    project: &Project,
+    output_rate: u32,
+) -> Result<Option<Arc<daw_engine::WarpPlaybackMap>>, String> {
+    let Some(map) = resolved_warp_map(
+        warp,
+        placement.source_offset_frames,
+        clip.duration.ticks(),
+        output_rate,
+    )?
+    else {
+        return Ok(None);
+    };
+    if output_rate == 0 || map.sample_rate == 0 {
+        return Err("warp map rates must be positive".to_owned());
+    }
+    let offset_at_map_rate = match &clip.kind {
+        ClipKind::Audio(audio) => audio.source_offset_frames,
+        ClipKind::Midi(_) => return Err("warp maps require audio clips".into()),
+    };
+    let end = map
+        .anchors
+        .last()
+        .map(|anchor| anchor.source_frame)
+        .unwrap_or(0);
+    map.validate(offset_at_map_rate, end, clip.duration.ticks())
+        .map_err(str::to_owned)?;
+    let source_end_at_output_rate = u64::try_from(
+        (u128::from(end) * u128::from(output_rate) + u128::from(map.sample_rate / 2))
+            / u128::from(map.sample_rate),
+    )
+    .map_err(|_| "warp map source endpoint overflows".to_owned())?;
+    if source_end_at_output_rate > source_frames {
+        return Err("warp map endpoint exceeds decoded source media".to_owned());
+    }
+    let timeline = daw_core::time::TempoTimeline::new(&project.tempo_map, output_rate)
+        .map_err(|error| error.to_string())?;
+    let length = placement.end_frame.saturating_sub(placement.start_frame);
+    let mut tick_at_output = BTreeMap::<u64, f64>::new();
+    tick_at_output.insert(0, 0.0);
+    tick_at_output.insert(length, clip.duration.ticks() as f64);
+    let clip_start_tick = clip.start.ticks();
+    let musical_start_frame = timeline.frame_at_tick(clip_start_tick);
+    let clip_end_tick = clip_start_tick
+        .checked_add(clip.duration.ticks())
+        .ok_or_else(|| "warp clip end tick overflows".to_owned())?;
+    let mut authored = Vec::new();
+    for anchor in &map.anchors {
+        let tick = clip
+            .start
+            .ticks()
+            .checked_add(anchor.tick)
+            .ok_or_else(|| "warp map timeline tick overflows".to_owned())?;
+        let frame = timeline.frame_at_tick(tick);
+        let output_frame = frame
+            .checked_sub(musical_start_frame)
+            .ok_or_else(|| "warp map begins before clip placement".to_owned())?;
+        if warp.map.is_some() {
+            authored.push(output_frame);
+        }
+        tick_at_output.insert(output_frame, anchor.tick as f64);
+    }
+    let changes = project.tempo_map.changes().collect::<Vec<_>>();
+    for (index, (at, _)) in changes.iter().enumerate() {
+        let tick = at.ticks();
+        if tick > clip_start_tick && tick < clip_end_tick {
+            let frame = timeline.frame_at_tick(tick);
+            if let Some(relative) = frame
+                .checked_sub(musical_start_frame)
+                .filter(|frame| *frame < length)
+            {
+                tick_at_output.entry(relative).or_insert_with(|| {
+                    timeline.position_at_frame(frame as f64).0 - clip_start_tick as f64
+                });
+            }
+        }
+        if project.tempo_map.is_ramp_start(*at)
+            && let Some((ramp_end, _)) = changes.get(index + 1)
+        {
+            let ramp_start_tick = tick.max(clip_start_tick);
+            let ramp_end_tick = ramp_end.ticks().min(clip_end_tick);
+            if ramp_start_tick < ramp_end_tick {
+                let ramp_start_frame = timeline.frame_at_tick(ramp_start_tick);
+                let ramp_end_frame = timeline.frame_at_tick(ramp_end_tick);
+                let mut frame = ramp_start_frame.saturating_add(daw_engine::WARP_QUANTUM as u64);
+                while frame < ramp_end_frame {
+                    if let Some(relative) = frame
+                        .checked_sub(musical_start_frame)
+                        .filter(|r| *r < length)
+                    {
+                        let local_tick =
+                            timeline.position_at_frame(frame as f64).0 - clip_start_tick as f64;
+                        tick_at_output.entry(relative).or_insert(local_tick);
+                    }
+                    frame = frame.saturating_add(daw_engine::WARP_QUANTUM as u64);
+                }
+            }
+        }
+    }
+    let points = tick_at_output
+        .into_iter()
+        .map(|(output_frame, tick)| {
+            let source = map
+                .source_at_tick(tick, output_rate)
+                .ok_or_else(|| "warp map does not cover the compiled tempo schedule".to_owned())?;
+            if !source.is_finite() || source < 0.0 || source > u64::MAX as f64 {
+                return Err("warp map produced an invalid source frame".to_owned());
+            }
+            Ok(daw_engine::WarpMapPoint {
+                output_frame,
+                source_frame: source.round() as u64,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let result = daw_engine::WarpPlaybackMap::new(points)
+        .and_then(|map| map.with_authored_anchors(&authored))
+        .map_err(|error| error.to_string())?;
+    if result.end_frame() != length {
+        return Err("warp map endpoint does not match rendered clip duration".to_owned());
+    }
+    Ok(Some(Arc::new(result)))
 }
 
 impl Studio {
@@ -694,7 +915,7 @@ impl Studio {
             let left = query - offset % step;
             (left, left.saturating_add(step))
         } else {
-            timeline_grid_interval(initial_meter, changes, ArrangeGrid::Bar, query)
+            arrangement_grid_bounds(initial_meter, changes, ArrangeGrid::Bar, query)
         };
         if direction < 0 { left } else { right }
     }
@@ -786,6 +1007,8 @@ impl Studio {
     fn with_sample_rate(sample_rate: u32) -> Self {
         let settings = AppSettings::load(default_config_dir());
         let grid = load_arrange_grid();
+        let arrange_grid_mode = read_pref(settings.config_dir.as_deref(), EditorGridMode::FILE)
+            .map_or_else(EditorGridMode::default, |text| EditorGridMode::parse(&text));
         let (duration, step_pref_result) = StepDivision::load(&settings, grid);
         let automation_record_mode = settings.automation_record_mode;
         let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
@@ -974,7 +1197,17 @@ impl Studio {
             track_monitors: HashMap::new(),
             midi_connections: BTreeMap::new(),
             midi_receivers: Vec::new(),
+            clock_receivers: BTreeMap::new(),
+            clock_flags: BTreeMap::new(),
+            clock_follow: Default::default(),
+            clock_input_bpm: None,
+            clock_transport_running: false,
+            next_external_tick: None,
+            last_external_pulse: None,
+            external_clock: Default::default(),
             midi_outputs: BTreeMap::new(),
+            midi_clock_outputs: BTreeMap::new(),
+            midi_clock_offsets: BTreeMap::new(),
             midi_external_held: HashMap::new(),
             midi_ports,
             midi_port_targets: BTreeMap::new(),
@@ -1058,6 +1291,9 @@ impl Studio {
             scale_highlight: true,
             scale_lock: false,
             piano_grid: PianoGrid::Sixteenth,
+            piano_edit_division: EditDivision::Sixteenth,
+            piano_grid_mode: EditorGridMode::Fixed,
+            piano_snap: true,
             piano_note_length: PianoGrid::Quarter,
             piano_selected: None,
             piano_scroll_clip: None,
@@ -1131,6 +1367,7 @@ impl Studio {
             zoom: 56.0,
             snap: true,
             grid,
+            arrange_grid_mode,
             selected_tracks: Vec::new(),
             piano_zoom: PIANO_ZOOM_DEFAULT,
             audio_zoom: 1.0,
@@ -1138,11 +1375,19 @@ impl Studio {
             pending_arrange_scroll: None,
             pending_piano_scroll: None,
             pending_audio_scroll: None,
+            tempo_analyses: TempoAnalyses::new(),
+            import_tempo_notice: None,
+            warp_marker_selected: None,
+            warp_marker_drag: None,
             detail_rect: Rect::NOTHING,
             arrange_gesture: None,
             folded_arrangement_groups: HashSet::new(),
             clip_drag_preview: None,
             clip_drag_origin_x: None,
+            clip_gesture_snap: None,
+            queued_arrange_zoom: None,
+            queued_piano_zoom: None,
+            ruler_gesture: None,
             clip_resize_drag: None,
             clip_resize_preview: None,
             clip_clipboard: Vec::new(),
@@ -1305,6 +1550,10 @@ impl Studio {
                 path.display()
             ));
         }
+        // The path now holds different audio: drop its old tempo analysis.
+        if let Some(replaced) = self.media.get(path) {
+            self.tempo_analyses.forget(replaced.asset.id());
+        }
         self.media.insert(path.to_path_buf(), prepared);
         Ok(())
     }
@@ -1320,9 +1569,15 @@ impl Studio {
                 .any(|t| t.id == *id && t.kind == TrackKind::Audio)
         });
         if let Some(track_id) = selected_audio {
-            self.session_append_audio(track_id, path);
+            self.session_append_audio(track_id, path.clone());
         } else {
-            self.add_audio(path);
+            self.add_audio(path.clone());
+        }
+        // Measure the tempo in the background and say what was found. The
+        // estimate is shown only; the clip and the project stay as imported.
+        if self.media.contains_key(&path) {
+            self.import_tempo_notice = Some(path);
+            self.poll_import_tempo();
         }
     }
 
@@ -2697,23 +2952,109 @@ impl Studio {
                                 continue;
                             };
                             let placement = self.arrangement_audio_placement(clip, audio)?;
-                            // A stretch clip on a resident source renders through
-                            // the warp voice. Any failure plays it unwarped.
+                            if let Some(voice) = beats_lane_clip(
+                                &self.project,
+                                self.sample_rate,
+                                clip,
+                                audio,
+                                prepared,
+                                placement,
+                                plugin_mode,
+                                &mut self.error,
+                            )? {
+                                lane.push(daw_engine::LaneClipSource::Beats(Box::new(voice)));
+                                continue;
+                            }
+                            // A stretch clip renders through the warp voice, read
+                            // from resident PCM or the streamed media cache. A
+                            // realtime failure plays it unwarped; an export fails.
                             let warped = match (prepared.asset.as_ref(), audio.stretch_settings()) {
-                                (AudioAsset::Resident(asset), Some(warp)) => {
-                                    daw_engine::WarpedLaneClip::new(
+                                (asset, Some(warp)) => {
+                                    let params = warp_params(
+                                        clip.id,
+                                        warp,
+                                        self.project
+                                            .tempo_map
+                                            .tempo_at(clip.start)
+                                            .map_or(120.0, |tempo| tempo.bpm()),
+                                    );
+                                    let mode = if plugin_mode == PluginGraphMode::Offline {
+                                        daw_engine::WarpMode::Offline
+                                    } else {
+                                        daw_engine::WarpMode::Realtime
+                                    };
+                                    let voice = compile_warp_map(
+                                        warp,
+                                        clip,
                                         placement,
-                                        Arc::clone(&asset.frames),
+                                        prepared.frames(),
+                                        &self.project,
                                         self.sample_rate,
-                                        warp_params(clip.id, warp),
-                                        if plugin_mode == PluginGraphMode::Offline {
-                                            daw_engine::WarpMode::Offline
-                                        } else {
-                                            daw_engine::WarpMode::Realtime
-                                        },
-                                        self.playhead_frame,
                                     )
-                                    .ok()
+                                    .and_then(|map| {
+                                        let frames = match asset {
+                                            AudioAsset::Resident(asset) => {
+                                                Arc::clone(&asset.frames)
+                                            }
+                                            AudioAsset::Streamed(asset)
+                                                if stream_live || stream_offline =>
+                                            {
+                                                return daw_engine::WarpedLaneClip::new_streamed(
+                                                    placement,
+                                                    asset,
+                                                    self.sample_rate,
+                                                    params,
+                                                    mode,
+                                                    self.playhead_frame,
+                                                    map,
+                                                )
+                                                .map_err(|error| error.to_string());
+                                            }
+                                            AudioAsset::Streamed(_) => {
+                                                Arc::clone(&resident_pcm[&audio.source])
+                                            }
+                                        };
+                                        match map {
+                                            Some(map) => daw_engine::WarpedLaneClip::new_mapped(
+                                                placement,
+                                                frames,
+                                                self.sample_rate,
+                                                params,
+                                                mode,
+                                                self.playhead_frame,
+                                                map,
+                                            ),
+                                            None => daw_engine::WarpedLaneClip::new(
+                                                placement,
+                                                frames,
+                                                self.sample_rate,
+                                                params,
+                                                mode,
+                                                self.playhead_frame,
+                                            ),
+                                        }
+                                        .map_err(|error| error.to_string())
+                                    });
+                                    match (voice, plugin_mode) {
+                                        (Ok(voice), _) => Some(voice),
+                                        // An export must not silently render a clip
+                                        // that was asked to be warped as unwarped audio.
+                                        (Err(error), PluginGraphMode::Offline) => {
+                                            return Err(format!(
+                                                "{}: warp voice could not be created: {error}",
+                                                audio.source.display()
+                                            ));
+                                        }
+                                        // Realtime plays unwarped; the failure is
+                                        // surfaced by the caller's status message.
+                                        (Err(error), _) => {
+                                            self.error = Some(format!(
+                                                "{}: warp unavailable: {error}",
+                                                audio.source.display()
+                                            ));
+                                            None
+                                        }
+                                    }
                                 }
                                 _ => None,
                             };
@@ -3279,6 +3620,12 @@ impl Studio {
             self.error = Some("finish the latency measurement before playing".into());
             return;
         }
+        self.observe_clock_adoption();
+        if let Some(map) = self.external_clock.applied.take() {
+            let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
+            self.playhead_frame = self.tick_to_frame(tick);
+        }
+        self.external_clock.pending = None;
         self.live_swap_pending = false;
         self.playback_view = self.view;
         self.midi_reset_routing();
@@ -3415,6 +3762,7 @@ impl Studio {
         }
         self.sync_live_midi();
         self.playing = true;
+        self.sync_clock_outputs(self.play_project_start);
         self.playback_upkeep();
         if !record_performance {
             self.status = "playing through the native audio engine".into();
@@ -4910,11 +5258,21 @@ impl eframe::App for Studio {
             .observe_frame(&mut self.project, selection, gesture_active, had_input);
         // A pointer release outside every panel can leave a preview behind.
         // Dropping the stale preview never applies an uncommitted edit.
+        let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escaped && self.piano_note_drag.take().is_some() {
+            self.status = "note edit canceled".into();
+        }
+        if escaped && self.clip_drag_origin_x.is_some() {
+            self.cancel_clip_gesture();
+            // End egui's own drag too, or the held button re-creates the preview.
+            ctx.stop_dragging();
+            self.status = "move canceled".into();
+        }
         if !ctx.input(|i| i.pointer.any_down()) {
-            self.clip_drag_preview = None;
-            self.clip_drag_origin_x = None;
-            self.clip_resize_preview = None;
-            self.clip_resize_drag = None;
+            // A tempo drag whose point stopped being interactive never reaches
+            // its own stop handler; never leave its frozen snap behind.
+            ctx.data_mut(clear_tempo_drag_freeze);
+            self.cancel_clip_gesture();
             self.piano_lane_gesture = None;
             self.piano_rubber = None;
             self.piano_note_drag = None;
@@ -5008,6 +5366,7 @@ include!("studio_recording.rs");
 include!("studio_input_calibration.rs");
 include!("studio_record_timing.rs");
 include!("studio_midi_input.rs");
+include!("studio_external_clock.rs");
 include!("studio_midi_recording.rs");
 include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
@@ -5018,6 +5377,7 @@ include!("studio_midi_fx_editor.rs");
 include!("studio_midi_fx_preview.rs");
 include!("studio_beat_fx.rs");
 include!("studio_audio_editor.rs");
+include!("studio_warp_markers.rs");
 include!("studio_plugin_discovery.rs");
 include!("studio_plugin_manager.rs");
 include!("studio_plugin_render.rs");
@@ -5058,6 +5418,7 @@ include!("studio_settings.rs");
 include!("studio_media.rs");
 include!("studio_media_tests.rs");
 include!("studio_tap_tempo.rs");
+include!("studio_beats.rs");
 include!("studio_steps.rs");
 include!("studio_sends.rs");
 include!("studio_take_lanes.rs");

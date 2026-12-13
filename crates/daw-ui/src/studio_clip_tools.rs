@@ -277,6 +277,10 @@ impl Studio {
         let Some(target) = self.project.track_mut(track)
             .and_then(|t| t.all_clips_mut().find(|c| c.id == clip)) else { return false };
         let ClipKind::Audio(audio) = &mut target.kind else { return false };
+        if audio.warp.as_ref().is_some_and(|warp| warp.map.is_some()) {
+            self.error = Some("use warp pitch to transpose a mapped clip while preserving its timing".into());
+            return false;
+        }
         let semitones = semitones.clamp(-AudioClip::PITCH_RANGE_ST, AudioClip::PITCH_RANGE_ST);
         let cents = cents.clamp(-AudioClip::FINE_RANGE_CENTS, AudioClip::FINE_RANGE_CENTS);
         if audio.pitch_semitones == semitones && audio.fine_cents == cents { return false; }

@@ -100,12 +100,26 @@ impl Studio {
     }
 
     fn midi_set_port_flag(&mut self, port: &str, track: bool, remote: bool, sync: bool) {
+        let source_changed = self.midi_port_setting(port).sync != sync;
+        if source_changed {
+            if sync {
+                for setting in self.midi_ports.values_mut() { setting.sync = false; }
+            }
+            self.reset_incoming_clock();
+            for (name, flag) in &self.clock_flags {
+                flag.store(sync && name == port, Ordering::Release);
+            }
+            for receiver in self.clock_receivers.values() {
+                for _ in receiver.try_iter().take(256) {}
+            }
+            self.midi_last_scan = None;
+        }
         self.midi_ports.insert(port.to_owned(), MidiPortSetting { track, remote, sync });
         self.save_midi_ports();
         if let Some(flag) = self.midi_port_track_flags.get(port) {
             flag.store(track, Ordering::Release);
         }
-        if !track && !remote {
+        if !track && !remote && !sync {
             self.midi_disconnect_port(port, false);
         }
         self.midi_sync_connections();
@@ -179,6 +193,7 @@ impl Studio {
             MidiInputEvent::PitchBend { value, .. } => {
                 vec![0xe0 | channel, (value & 127) as u8, ((value >> 7) & 127) as u8]
             }
+            MidiInputEvent::PolyPressure { note, value, .. } => vec![0xa0 | channel, note, value],
             MidiInputEvent::ChannelPressure { value, .. } => vec![0xd0 | channel, value & 127],
             MidiInputEvent::Sustain { value, .. } => vec![0xb0 | channel, 64, value & 127],
             MidiInputEvent::AllNotesOff { .. } => vec![0xb0 | channel, 123, 0],

@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "about": "Audit judgements for tools/content/rusty_catalogue.py. Each pack names the evidence for its recording kind. Rules are tried in order against the SFZ path relative to the pack; the first match sets family, source instrument and optionally recording_kind. A patch matching no rule is reported as unclassified and is never accepted. Family vocabulary follows docs/RECORDED_CATALOGUE_AUDIT.md (D-RI2).",
+  "families": ["piano_keys", "guitars", "basses", "strings", "brass", "woodwinds", "percussion", "mallets_bells", "organs_accordions", "world"],
+  "recording_kinds": ["recorded_acoustic", "recorded_electric", "physical_model", "synthetic", "unknown"],
+  "packs": {
+    "ganjo": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "ganjo/README.md: samples of a SX brand 6-string banjo recorded, edited and mapped by itsclipping.",
+      "rules": [{"match": ".*", "family": "guitars", "instrument": "Ganjo"}]
+    },
+    "karoryfer-fashionbass": {
+      "recording_kind": "recorded_electric",
+      "evidence": "karoryfer-fashionbass/readme.txt: Killer KB-Simmony bass guitar, recorded direct, played and mapped by D. Smolken.",
+      "rules": [{"match": ".*", "family": "basses", "instrument": "Fashionbass"}]
+    },
+    "karoryfer-growlybass": {
+      "recording_kind": "recorded_electric",
+      "evidence": "karoryfer-growlybass/readme.txt: sample library of a Squier Jazz Bass.",
+      "rules": [{"match": ".*", "family": "basses", "instrument": "Growlybass"}]
+    },
+    "karoryfer-swagbass": {
+      "recording_kind": "recorded_electric",
+      "evidence": "karoryfer-swagbass/readme.txt: bass guitar played and mapped by D. Smolken.",
+      "rules": [{"match": ".*", "family": "basses", "instrument": "Swagbass"}]
+    },
+    "meta-nylon-guitar": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "pack.json description and Meta-open-sound release meta-nylon-guitar-v1.0.0 (nylon guitar recordings).",
+      "rules": [{"match": ".*", "family": "guitars", "instrument": "Meta Nylon Guitar"}]
+    },
+    "meta-steel-guitar": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "pack.json description and Meta-open-sound release meta-steel-guitar-v1.0.0 (steel guitar recordings).",
+      "rules": [{"match": ".*", "family": "guitars", "instrument": "Meta Steel Guitar"}]
+    },
+    "meta-piano": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "pack.json description: full 88-key upright piano, 4 velocity layers, 24-bit 48 kHz (Meta-open-sound meta-piano-v1.0.0).",
+      "rules": [{"match": ".*", "family": "piano_keys", "instrument": "Meta Upright Piano"}]
+    },
+    "salamander-drumkit": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "salamander-drumkit/pack.json description: multisampled acoustic drum kit (Alexander Holm).",
+      "rules": [{"match": ".*", "family": "percussion", "instrument": "Salamander Drumkit"}]
+    },
+    "salamander-grand-piano-v3": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "salamander-grand-piano-v3/ATTRIBUTION.md: Salamander Grand Piano V3 by Alexander Holm; a sampled grand piano per its upstream description (not independently verified here).",
+      "rules": [{"match": ".*", "family": "piano_keys", "instrument": "Salamander Grand Piano"}]
+    },
+    "vsco-2-ce": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "vsco-2-ce/ATTRIBUTION.md: Versilian Studios Chamber Orchestra 2 Community Edition, recorded orchestral instruments.",
+      "rules": [
+        {"match": "^(Bassoon|Clarinet|Flute|Oboe|Piccolo)", "family": "woodwinds", "instrument": "\\1"},
+        {"match": "^(CelloEns|ContraBass|Contrabass|SViolin|ViolaEns|ViolinEns)", "family": "strings", "instrument": "\\1"},
+        {"match": "^Harp", "family": "strings", "instrument": "Harp"},
+        {"match": "^(FHorn|Trombone|Trumpet|Tuba)", "family": "brass", "instrument": "\\1"},
+        {"match": "^Organ", "family": "organs_accordions", "instrument": "Organ"},
+        {"match": "^(UprightPiano|VSUpright)", "family": "piano_keys", "instrument": "\\1"},
+        {"match": "^(Glockenspiel|Marimba|TubularBells|Xylophone)", "family": "mallets_bells", "instrument": "\\1"},
+        {"match": "^(Timpani|GM-StylePerc)", "family": "percussion", "instrument": "\\1"}
+      ]
+    },
+    "vcsl": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "vcsl/ATTRIBUTION.md and upstream README: Versilian Community Sample Library of recorded instruments. Electrophones are excluded from the recorded kinds because they are electronic (see rules).",
+      "rules": [
+        {"match": "^Electrophones/", "family": "unclassified", "recording_kind": "synthetic", "instrument": "TX81Z", "note": "Yamaha TX81Z FM synthesiser, not an acoustic or electric recording of a played instrument"},
+        {"match": "^Aerophones/Free Aerophones/Siren", "family": "unclassified", "recording_kind": "unknown", "instrument": "Siren", "note": "source device (mechanical or electronic) not stated in the pack"},
+        {"match": "^Aerophones/.*(Pipe Organ|Renaissance Organ)", "family": "organs_accordions"},
+        {"match": "^Aerophones/Free Aerophones/Harmonica", "family": "organs_accordions"},
+        {"match": "^Aerophones/Lip Aerophones/", "family": "world"},
+        {"match": "^Aerophones/Edge-blown Aerophones/(Ball Whistle|Train Whistle)", "family": "world"},
+        {"match": "^Aerophones/", "family": "woodwinds"},
+        {"match": "^Chordophones/.*(Grand Piano|Upright Piano|Harpsichord)", "family": "piano_keys"},
+        {"match": "^Chordophones/Composite Chordophones/(Concert Harp|Folk Harp)", "family": "strings"},
+        {"match": "^Chordophones/", "family": "world"},
+        {"match": "^Idiophones/Plucked Idiophones/", "family": "world"},
+        {"match": "^Idiophones/Friction Idiophones/", "family": "mallets_bells"},
+        {"match": "^Idiophones/Struck Idiophones/(Balafon|Bell Tree|Glockenspiel|Hand Bells|Hand Chimes|Marimba|Mark Trees|Tubular|Vibraphone|Xylophone)", "family": "mallets_bells"},
+        {"match": "^Idiophones/", "family": "percussion"},
+        {"match": "^Membranophones/Other Membranophones/", "family": "world"},
+        {"match": "^Membranophones/", "family": "percussion"}
+      ]
+    }
+  },
+  "packs_without_instruments": {
+    "octal-house-core": "drum-machine one-shots and kits (electronic); not a recorded-instrument source",
+    "oculus-audio-pack-1": "foley and effects; not instruments",
+    "phazite-sounds": "mixed one-shot and loop pack; kits only, no SFZ instruments",
+    "stargate-sample-pack": "electronic drum kits and loops; no SFZ instruments"
+  }
+}

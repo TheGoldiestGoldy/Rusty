@@ -15,7 +15,7 @@ use daw_core::{
     MidiClip, MidiEffect, MidiEffectKind, MidiNote, MusicalTime, PitchClass, Project,
     ProjectSnapshot, RecordInputChannels, ScaleDefinition, ScaleMode, SidechainConfig, Tempo,
     TimeSignature, TimelineColor, Track, TrackKind, TrackSend, UtilityParams, UtilityPhase,
-    WarpMode, WarpSettings, load_project_bytes, project_to_json,
+    WarpAnchor, WarpMap, WarpMode, WarpSettings, load_project_bytes, project_to_json,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -296,7 +296,8 @@ fn full_project() -> Project {
                 pitch_semitones: 2.0,
                 fine_cents: 15.0,
                 formant_preserve: true,
-                engine_rev: daw_core::WARP_ENGINE_REV,
+                map: None,
+                engine_rev: 1,
             }),
             source_offset_frames: 4410,
             placement_offset_ns: 0,
@@ -309,6 +310,43 @@ fn full_project() -> Project {
 
             crossfade_in_ms: None,
 
+            crossfade_curve: CrossfadeCurve::EqualPower,
+        }),
+        scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+        groove: None,
+        color: None,
+    });
+    // Schema 18: a Beats clip following the project tempo.
+    vocal.clips.push(Clip {
+        id: 61,
+        start: ticks(960 * 4),
+        duration: ticks(960 * 4),
+        kind: ClipKind::Audio(AudioClip {
+            source: PathBuf::from("Loops/drums-90.wav"),
+            warped: false,
+            warp: Some(WarpSettings {
+                mode: WarpMode::Beats,
+                follow_tempo: true,
+                source_bpm: Some(90.0),
+                stretch_ratio: None,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
+                formant_preserve: false,
+                map: None,
+                engine_rev: 1,
+            }),
+            source_offset_frames: 0,
+            placement_offset_ns: 0,
+            gain: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            reversed: false,
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
+            crossfade_in_ms: None,
             crossfade_curve: CrossfadeCurve::EqualPower,
         }),
         scale_override: None,
@@ -904,6 +942,94 @@ fn renaming_or_removing_a_saved_field_needs_a_migration() {
         added.is_empty(),
         "New saved fields: {added:?}. With a serde default they need no migration: add them to the key list (run the ignored `regenerate_current_fixture` test)."
     );
+}
+
+#[test]
+fn warp_map_survives_project_save_and_reopen_while_legacy_clips_stay_map_free() {
+    let mut project = Project::new("Mapped loop", Tempo::default());
+    let mut audio = AudioClip::new(PathBuf::from("loop.wav"));
+    audio.warp = Some(WarpSettings {
+        mode: WarpMode::Tonal,
+        follow_tempo: false,
+        source_bpm: None,
+        stretch_ratio: Some(1.0),
+        pitch_semitones: 0.0,
+        fine_cents: 0.0,
+        formant_preserve: false,
+        map: Some(WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 96_000,
+                    tick: 3_840,
+                },
+            ],
+        }),
+        engine_rev: daw_core::WARP_ENGINE_REV,
+    });
+    let mut track = Track::new(1, "loop", TrackKind::Audio);
+    track.clips.push(Clip {
+        id: 2,
+        start: ticks(1_920),
+        duration: ticks(3_840),
+        kind: ClipKind::Audio(audio),
+        scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+        groove: None,
+        color: None,
+    });
+    project.tracks.push(track);
+
+    let saved = project_to_json(&project, true).unwrap();
+    let reopened = load_project_bytes(&saved).unwrap().project;
+    assert_eq!(reopened, project);
+    let ClipKind::Audio(audio) = &reopened.tracks[0].clips[0].kind else {
+        panic!("expected audio")
+    };
+    assert_eq!(
+        audio.warp.as_ref().unwrap().map.as_ref().unwrap().anchors[1].tick,
+        3_840
+    );
+    let mut invalid = reopened.clone();
+    let ClipKind::Audio(ref mut audio) = invalid.tracks[0].clips[0].kind else {
+        unreachable!()
+    };
+    audio.warp.as_mut().unwrap().map.as_mut().unwrap().anchors[1].tick = 0;
+    assert!(project_to_json(&invalid, true).is_err());
+    assert!(load_project_bytes(&serde_json::to_vec(&invalid).unwrap()).is_err());
+}
+
+#[test]
+fn schema_17_projects_load_without_beats_and_schema_18_saves_beats() {
+    let v17 =
+        load_project_bytes(&std::fs::read(fixtures().join("v17-current.slate.json")).unwrap())
+            .unwrap();
+    assert_eq!(v17.project.schema_version, CURRENT_SCHEMA_VERSION);
+    let modes = |project: &Project| {
+        project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter_map(|clip| match &clip.kind {
+                ClipKind::Audio(audio) => audio.warp.as_ref().map(|warp| warp.mode),
+                ClipKind::Midi(_) => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(!modes(&v17.project).contains(&WarpMode::Beats));
+    let v18 =
+        load_project_bytes(&std::fs::read(fixtures().join("v18-current.slate.json")).unwrap())
+            .unwrap();
+    assert!(modes(&v18.project).contains(&WarpMode::Beats));
+    let saved = project_to_json(&v18.project, false).unwrap();
+    assert!(std::str::from_utf8(&saved).unwrap().contains("\"Beats\""));
+    assert_eq!(load_project_bytes(&saved).unwrap().project, v18.project);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod midi_clock_out;
 mod project_media;
 mod studio;
 

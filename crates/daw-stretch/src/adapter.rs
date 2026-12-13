@@ -62,7 +62,17 @@ impl GridStretcher {
     /// Allocates everything (not realtime safe). `seed` must be a pure function
     /// of saved project data.
     pub fn new(channels: usize, sample_rate: u32, seed: u32) -> Result<Self, StretchError> {
-        let stretcher = Stretcher::new(channels, sample_rate, Preset::DefaultSplit, seed)?;
+        Self::with_preset(channels, sample_rate, seed, Preset::DefaultSplit)
+    }
+
+    /// Allocates the adapter with the split-computation preset chosen by its caller.
+    pub fn with_preset(
+        channels: usize,
+        sample_rate: u32,
+        seed: u32,
+        preset: Preset,
+    ) -> Result<Self, StretchError> {
+        let stretcher = Stretcher::new(channels, sample_rate, preset, seed)?;
         let preroll = stretcher.preroll_frames();
         let make = |n: usize| [vec![0.0f32; n], vec![0.0f32; n]];
         Ok(Self {
@@ -102,6 +112,11 @@ impl GridStretcher {
     /// Next clip-relative source frame the grid will read.
     pub fn source_position(&self) -> u64 {
         self.position
+    }
+
+    /// Buffered algorithm output frames which precede the next quantum.
+    pub fn pending_output_frames(&self) -> usize {
+        self.len
     }
 
     /// Algorithm quanta produced since the last `start`.
@@ -216,10 +231,62 @@ impl GridStretcher {
         Ok(())
     }
 
+    /// Pulls audio with a speed chosen on the canonical output-quantum grid.
+    /// `speed_at_quantum` receives the zero-based quantum index since `start`;
+    /// its changes are independent of host render block boundaries, and the
+    /// fractional source-frame carry is retained across speed changes.
+    pub fn render_scheduled<R, S>(
+        &mut self,
+        out: &mut [&mut [f32]],
+        mut speed_at_quantum: S,
+        mut read: R,
+    ) -> Result<(), StretchError>
+    where
+        R: FnMut(u64, &mut [&mut [f32]]),
+        S: FnMut(u64) -> f64,
+    {
+        if out.len() != self.channels {
+            return Err(StretchError::Shape);
+        }
+        let frames = out.first().map_or(0, |channel| channel.len());
+        if out.iter().any(|channel| channel.len() != frames) {
+            return Err(StretchError::Shape);
+        }
+        let mut done = 0;
+        while done < frames {
+            let n = (frames - done).min(QUANTUM);
+            while self.len < n {
+                let speed = speed_at_quantum(self.quanta);
+                self.run_quantum_with_speed(speed, &mut read);
+            }
+            for (channel, target) in out.iter_mut().enumerate() {
+                for (i, sample) in target[done..done + n].iter_mut().enumerate() {
+                    *sample = self.ring[channel][(self.head + i) % RING];
+                }
+            }
+            self.head = (self.head + n) % RING;
+            self.len -= n;
+            done += n;
+        }
+        Ok(())
+    }
+
     fn run_quantum<R>(&mut self, read: &mut R)
     where
         R: FnMut(u64, &mut [&mut [f32]]),
     {
+        self.run_quantum_with_speed(self.speed, read);
+    }
+
+    fn run_quantum_with_speed<R>(&mut self, speed: f64, read: &mut R)
+    where
+        R: FnMut(u64, &mut [&mut [f32]]),
+    {
+        self.speed = if speed.is_nan() {
+            1.0
+        } else {
+            speed.clamp(crate::MIN_SPEED, crate::MAX_SPEED)
+        };
         self.carry += self.speed * QUANTUM as f64;
         let take = (self.carry.floor() as usize).min(MAX_TAKE);
         self.carry -= take as f64;
@@ -282,6 +349,66 @@ fn sanitise(samples: &mut [f32], counter: &mut u32) {
         if !sample.is_finite() {
             *sample = 0.0;
             *counter = counter.saturating_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scheduled(block: usize) -> (Vec<f32>, u64) {
+        let mut stretcher = GridStretcher::new(2, 48_000, 71).unwrap();
+        let source: Vec<f32> = (0..32_000)
+            .map(|frame| (frame as f32 * 0.017).sin() * 0.4)
+            .collect();
+        let read = |start: u64, out: &mut [&mut [f32]]| {
+            for (index, sample) in out[0].iter_mut().enumerate() {
+                *sample = source.get(start as usize + index).copied().unwrap_or(0.0);
+            }
+            for (index, sample) in out[1].iter_mut().enumerate() {
+                *sample = source.get(start as usize + index).copied().unwrap_or(0.0) * 0.75;
+            }
+        };
+        stretcher.start(0, 1.0, 0.0, read).unwrap();
+        let mut rendered = Vec::new();
+        let total = 64 * QUANTUM;
+        let mut position = 0;
+        while position < total {
+            let n = block.min(total - position);
+            let mut left = vec![0.0; n];
+            let mut right = vec![0.0; n];
+            stretcher
+                .render_scheduled(
+                    &mut [&mut left, &mut right],
+                    |quantum| match quantum % 32 {
+                        0..=7 => 0.9,
+                        8..=15 => 1.1,
+                        16..=23 => 1.25,
+                        _ => 0.75,
+                    },
+                    read,
+                )
+                .unwrap();
+            for (l, r) in left.into_iter().zip(right) {
+                rendered.extend([l, r]);
+            }
+            position += n;
+        }
+        (rendered, stretcher.source_position())
+    }
+
+    #[test]
+    fn scheduled_speed_changes_keep_fractional_carry_and_ignore_host_blocks() {
+        let (reference, position) = scheduled(QUANTUM);
+        assert_eq!(position, 64 * QUANTUM as u64);
+        for block in [1, 63, 127, 257] {
+            let (candidate, actual_position) = scheduled(block);
+            assert_eq!(candidate, reference, "host block {block}");
+            assert_eq!(
+                actual_position, position,
+                "host block {block} source position"
+            );
         }
     }
 }

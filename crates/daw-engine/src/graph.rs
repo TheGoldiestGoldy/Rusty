@@ -15,6 +15,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+mod beats_clip;
 mod device_rack;
 mod instrument_rack;
 pub use device_rack::{PreparedRack, RackInsertNode};
@@ -25,9 +26,10 @@ pub(crate) mod pdc;
 mod spatial;
 mod streamed_clip;
 mod warped_clip;
+pub use beats_clip::{BeatSlice, BeatsLaneClip, detect_onsets as detect_beat_onsets};
 pub use offline_clip::OfflineLaneClip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
-pub use warped_clip::{WarpMode, WarpParams, WarpedLaneClip};
+pub use warped_clip::{WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip};
 
 // A track may need clip and monitor nodes, an insert bus, and a tap
 // bus. The two remaining slots are for the metronome and master.
@@ -236,9 +238,15 @@ pub enum LaneClipSource {
     Offline(Box<OfflineLaneClip>),
     /// Time-stretched and/or pitch-shifted by a worker thread (brief 240).
     Warped(Box<WarpedLaneClip>),
+    /// Beats warp: transient slices at original speed (brief 240 slice 7).
+    Beats(Box<BeatsLaneClip>),
 }
 
 impl LaneClipSource {
+    fn warp_worker_failed(&self) -> bool {
+        matches!(self, Self::Warped(clip) if clip.worker_failed())
+    }
+
     fn placement(&self) -> LaneClipPlacement {
         match self {
             Self::Resident(clip) => LaneClipPlacement {
@@ -255,6 +263,7 @@ impl LaneClipSource {
             Self::Streamed(clip) => clip.placement,
             Self::Offline(clip) => clip.placement,
             Self::Warped(clip) => clip.placement,
+            Self::Beats(clip) => clip.placement,
         }
     }
 
@@ -264,6 +273,7 @@ impl LaneClipSource {
             Self::Streamed(clip) => clip.sample(position, block, wrapped),
             Self::Offline(clip) => clip.sample(position, false),
             Self::Warped(clip) => clip.sample(position, block),
+            Self::Beats(clip) => clip.sample(position),
         }
     }
 
@@ -273,6 +283,7 @@ impl LaneClipSource {
             Self::Streamed(clip) => clip.seam_sample(position),
             Self::Offline(clip) => clip.sample(position, true),
             Self::Warped(clip) => clip.seam_sample(position),
+            Self::Beats(clip) => clip.sample(position),
         }
     }
 }
@@ -358,6 +369,10 @@ pub(crate) fn fade_shape(
 }
 
 impl ClipLane {
+    fn warp_worker_failed(&self) -> bool {
+        self.clips.iter().any(LaneClipSource::warp_worker_failed)
+    }
+
     fn prepare_warp_jump(&mut self, (loop_start, loop_end): (u64, u64)) {
         for clip in self.clips.iter_mut() {
             if let LaneClipSource::Warped(voice) = clip {
@@ -974,6 +989,9 @@ pub(crate) fn deliver_live_midi(
         LiveMidiMessage::ControlChange(controller, value) => {
             source.midi_message(channel, 0xB0, controller & 0x7F, value & 0x7F, sample_rate)
         }
+        LiveMidiMessage::PolyPressure(key, value) => {
+            source.midi_message(channel, 0xA0, key, value, sample_rate)
+        }
         LiveMidiMessage::ChannelPressure(value) => {
             source.midi_message(channel, 0xD0, value & 0x7F, 0, sample_rate)
         }
@@ -1085,9 +1103,33 @@ impl Source {
                             let params = clip.params();
                             params.speed.to_bits().hash(h);
                             params.semitones.to_bits().hash(h);
+                            params.accurate_pitch.hash(h);
                             params.seed.hash(h);
                             params.tonality_hz.to_bits().hash(h);
                             clip.mode().hash(h);
+                            if let Some(points) = clip.map_points() {
+                                for anchor in clip.authored_anchors() {
+                                    anchor.output_frame.hash(h);
+                                }
+                                points.len().hash(h);
+                                for point in points {
+                                    point.output_frame.hash(h);
+                                    point.source_frame.hash(h);
+                                }
+                            } else {
+                                0_usize.hash(h);
+                            }
+                        }
+                        LaneClipSource::Beats(clip) => {
+                            4_u8.hash(h);
+                            clip.source_id.hash(h);
+                            clip.slices().len().hash(h);
+                            for slice in clip.slices() {
+                                slice.source_start.hash(h);
+                                slice.source_len.hash(h);
+                                slice.output_start.hash(h);
+                                slice.output_len.hash(h);
+                            }
                         }
                     }
                     let clip = clip.placement();
@@ -1887,6 +1929,13 @@ impl AudioGraph {
             .find_map(OfflineLaneClip::error)
     }
 
+    pub(crate) fn warp_worker_failed(&self) -> bool {
+        self.nodes.iter().any(|node| match &node.source {
+            Source::ClipLane(lane) => lane.warp_worker_failed(),
+            _ => false,
+        })
+    }
+
     fn offline_media_sources(&self) -> impl Iterator<Item = &OfflineLaneClip> {
         self.nodes.iter().flat_map(|node| {
             node.source.offline_lane_clips().chain(
@@ -1938,7 +1987,9 @@ impl AudioGraph {
                 update
                     .old_clocks
                     .push(lane.replace_scene_clock(std::sync::Arc::clone(&update.clock)));
-                if let Some(launch) = &update.launch {
+                if !update.external
+                    && let Some(launch) = &update.launch
+                {
                     lane.queue_at(launch, update.frame, Some(update.tick));
                 }
             }
@@ -4731,6 +4782,76 @@ mod tests {
     /// N1: a warped lane's state key must change with its warp mode, so a live
     /// swap never reuses a realtime voice's state for an offline one (or the
     /// reverse), while identical warped lanes keep their key.
+    /// The loop hint must reach the voices in the graph: a clip inside the loop
+    /// gets its entry prepared, a clip covering the loop start gets that jump,
+    /// and an untouched clip gets nothing.
+    #[test]
+    fn loop_hint_is_wired_to_the_graph_voices() {
+        use std::sync::Arc;
+        let source: Arc<[StereoFrame]> = (0..8192)
+            .map(|i| StereoFrame {
+                left: (i as f32 * 0.01).sin(),
+                right: (i as f32 * 0.01).sin(),
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let requested = |loop_range: (u64, u64)| {
+            let placement = LaneClipPlacement {
+                start_frame: 5000,
+                end_frame: 9000,
+                source_offset_frames: 0,
+                gain: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                crossfade_frames: 0,
+                crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+                play: ClipPlayback::NORMAL,
+            };
+            let params = WarpParams {
+                speed: 1.0,
+                semitones: 0.0,
+                seed: 1,
+                accurate_pitch: false,
+                tonality_hz: 0.0,
+            };
+            let voice = WarpedLaneClip::new(
+                placement,
+                Arc::clone(&source),
+                48_000,
+                params,
+                WarpMode::Realtime,
+                0,
+            )
+            .unwrap();
+            let mut b = GraphBuilder::new(48_000);
+            b.add_node(NodeSpec::audio(
+                1,
+                Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]),
+            ));
+            b.add_node(NodeSpec::master(99));
+            b.route(1, 99, 1.0);
+            let mut graph = b.build().unwrap();
+            graph.prepare_warp_jumps(loop_range);
+            graph.nodes.iter().find_map(|node| match &node.source {
+                Source::ClipLane(lane) => lane.clips.iter().find_map(|clip| match clip {
+                    LaneClipSource::Warped(voice) => voice.requested_seam_target(),
+                    _ => None,
+                }),
+                _ => None,
+            })
+        };
+        // The clip starts inside the loop: its entry (clip-relative 0) is prepared.
+        assert_eq!(
+            requested((4000, 8000)),
+            Some(0),
+            "loop-entry hint is not wired"
+        );
+        // The loop starts inside the clip: the jump to the loop start is prepared.
+        assert_eq!(requested((6000, 8000)), Some(1000));
+        // A loop the clip does not touch prepares nothing.
+        assert_eq!(requested((100, 200)), None);
+    }
+
     #[test]
     fn warp_mode_is_part_of_the_warped_lane_state_key() {
         use std::sync::Arc;
@@ -4757,6 +4878,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 1,
+                accurate_pitch: false,
                 tonality_hz,
             };
             let voice = WarpedLaneClip::new(placement, Arc::clone(source), 48_000, params, mode, 0)

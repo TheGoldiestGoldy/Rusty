@@ -595,7 +595,7 @@ impl Studio {
             let step = if modifiers.shift {
                 1
             } else {
-                self.piano_grid.ticks()
+                self.effective_piano_division().ticks()
             };
             PianoEdit::Positions(self.piano_positions(&roll, arrow * step, |pitch| pitch))
         } else if let Some(index) = velocity.filter(|_| plain) {
@@ -1207,9 +1207,9 @@ mod piano_tool_tests {
         studio.piano_grid = PianoGrid::Quarter;
         studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(PPQ / 2);
         let roll = open_roll(&studio);
-        assert_eq!(roll.placement_tick(PPQ / 4, PPQ), None);
-        assert_eq!(roll.placement_tick(3 * PPQ / 4, PPQ), Some(PPQ / 2));
-        assert_eq!(roll.placement_tick(5 * PPQ / 4, PPQ), Some(PPQ / 2));
+        assert_eq!(roll.placement_tick(PPQ / 4, PPQ, true), None);
+        assert_eq!(roll.placement_tick(3 * PPQ / 4, PPQ, true), Some(PPQ / 2));
+        assert_eq!(roll.placement_tick(5 * PPQ / 4, PPQ, true), Some(PPQ / 2));
         studio.select_note(FIRST, false);
         studio.select_note(SECOND, true);
         assert!(studio.apply_piano_edit(
@@ -1458,6 +1458,43 @@ mod piano_tool_tests {
             studio.piano_tool_dialog,
             Some((4, PianoToolDialog::Transform(PianoTool::Quantize(_))))
         ));
+    }
+
+    #[test]
+    fn precision_piano_entry_points_use_the_effective_division() {
+        use egui::{Key, Modifiers};
+        let mut studio = studio_with_open_clips();
+        studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(137);
+        let roll = open_roll(&studio);
+        // Offset 137, q60: a click at roll tick 145 lands on line 180 (local 43);
+        // SNAP off keeps the exact tick (local 8); a click before 137 is ignored.
+        assert_eq!(roll.placement_tick(145, 60, true), Some(43));
+        assert_eq!(roll.placement_tick(145, 60, false), Some(8));
+        assert_eq!(roll.placement_tick(136, 60, true), None);
+        assert_eq!(roll.placement_tick(136, 60, false), None);
+        assert_eq!(roll.placement_tick(250, 60, true), Some(240 - 137));
+        // Alt-arrow moves by the effective division, in both modes, and the
+        // legacy field used by quantize and rate tools stays where it was.
+        studio.piano_keyboard_focus = true;
+        studio.select_note(FIRST, false);
+        let legacy = studio.piano_grid;
+        for division in EditDivision::ALL {
+            studio.choose_piano_division(division);
+            let before = studio.piano_note(FIRST).unwrap().start.ticks();
+            key(&mut studio, Key::ArrowRight, Modifiers::ALT);
+            assert_eq!(studio.piano_note(FIRST).unwrap().start.ticks() - before, division.ticks());
+        }
+        studio.piano_grid = legacy;
+        studio.piano_edit_division = EditDivision::Sixteenth;
+        studio.piano_grid_mode = EditorGridMode::Adaptive;
+        for zoom in [20.0_f32, 96.0, 384.0] {
+            studio.piano_zoom = zoom;
+            let expected = studio.effective_piano_division().ticks();
+            let before = studio.piano_note(FIRST).unwrap().start.ticks();
+            key(&mut studio, Key::ArrowRight, Modifiers::ALT);
+            assert_eq!(studio.piano_note(FIRST).unwrap().start.ticks() - before, expected, "zoom {zoom}");
+        }
+        assert_eq!(studio.piano_edit_division, EditDivision::Sixteenth, "adaptive keeps the choice");
     }
 
     #[test]

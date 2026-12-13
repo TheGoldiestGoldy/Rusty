@@ -383,10 +383,6 @@
                   "muted": false,
                   "pitch": 36,
                   "start": 0,
-                  "step": {
-                    "offset_ticks": -25,
-                    "probability": 70
-                  },
                   "velocity": 110
                 }
               ]
@@ -422,166 +418,7 @@
       "instrument": {
         "bank": "drum-rack",
         "drum_rack": {
-          "extra_banks": [
-            null,
-            null,
-            [
-              {
-                "decay_s": 0.0,
-                "fade_in_ms": 5,
-                "fade_out_ms": 12,
-                "gain": 1.0,
-                "layers": {
-                  "mode": "velocity_split",
-                  "slots": [
-                    {
-                      "gain": 0.75,
-                      "max_velocity": 127,
-                      "min_velocity": 1,
-                      "sample": {
-                        "path": "samples/layer.wav",
-                        "type": "file"
-                      },
-                      "start_frame": 48,
-                      "tune_st": 1.0
-                    },
-                    null,
-                    null,
-                    null
-                  ]
-                },
-                "muted": false,
-                "note": 84,
-                "pan": 0.0,
-                "reversed": true,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 85,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 86,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 87,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 88,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 89,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 90,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 91,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 92,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 93,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 94,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 95,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 96,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 97,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 98,
-                "pan": 0.0,
-                "tune_st": 0.0
-              },
-              {
-                "decay_s": 0.0,
-                "gain": 1.0,
-                "muted": false,
-                "note": 99,
-                "pan": 0.0,
-                "tune_st": 0.0
-              }
-            ]
-          ],
           "kit": "Boom",
-          "pad_outputs": {
-            "48": 1
-          },
           "pads": [
             {
               "decay_s": 0.0,
@@ -792,10 +629,6 @@
                   "muted": false,
                   "pitch": 36,
                   "start": 0,
-                  "step": {
-                    "offset_ticks": -25,
-                    "probability": 70
-                  },
                   "velocity": 110
                 }
               ]

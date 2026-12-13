@@ -40,11 +40,23 @@ impl Studio {
             .sample_frame_at(clip.start, self.sample_rate)
             .map_err(|error| error.to_string())?
             .saturating_add_signed(audio_placement_offset_frames(audio, self.sample_rate));
+        let saved_map = audio.warp.as_ref().and_then(|warp| warp.map.as_ref());
+        let musical_end = self.tick_to_frame(clip.start.ticks().saturating_add(clip.duration.ticks()));
+        let mut end_frame = musical_end;
+        let mut offset = audio.source_offset_frames;
+        if saved_map.is_some() || audio.timing_warp_settings().is_some_and(|warp| warp.follow_tempo) {
+            // Mapped trims are stored at the map reference rate. Translate the
+            // complete mapped window together when the clip has a sample nudge.
+            let musical_start = self.tick_to_frame(clip.start.ticks());
+            end_frame = start_frame.saturating_add(musical_end.saturating_sub(musical_start));
+        }
+        if let Some(map) = saved_map {
+            offset = map.tick_to_source(0, self.sample_rate).ok_or("invalid mapped source offset")?;
+        }
         Ok(daw_engine::LaneClipPlacement {
             start_frame,
-            // Measure the absolute end to avoid one-frame seams from rounding.
-            end_frame: self.tick_to_frame(clip.start.ticks().saturating_add(clip.duration.ticks())),
-            source_offset_frames: audio.source_offset_frames,
+            end_frame,
+            source_offset_frames: offset,
             gain: audio.gain,
             fade_in_frames: u64::from(audio.fade_in_ms) * u64::from(self.sample_rate) / 1000,
             fade_out_frames: u64::from(audio.fade_out_ms) * u64::from(self.sample_rate) / 1000,
@@ -578,13 +590,72 @@ fn clip_waveform_columns(
         .collect()
 }
 
-/// True when the clip asks for a stretch that the arrangement cannot render
-/// for it (streamed or session source, reversed, varispeed, tempo following,
-/// or a mode this build lacks). Such a clip plays unwarped.
+struct WaveformViewport {
+    visible: std::ops::Range<f32>,
+    clip_x: f32,
+    frames_per_pixel: f64,
+    length_frames: u64,
+}
+
+/// Waveform placement for a mapped warp clip. The saved source/tick map and
+/// project TempoMap define the same source frame that the render schedule uses.
+fn mapped_clip_waveform_columns(
+    media: &PreparedAudio,
+    map: &daw_core::WarpMap,
+    clip_start: MusicalTime,
+    tempo_map: &daw_core::TempoMap,
+    sample_rate: u32,
+    viewport: WaveformViewport,
+) -> Vec<(f32, f32)> {
+    let WaveformViewport { visible, clip_x, frames_per_pixel, length_frames } = viewport;
+    let width = visible.end - visible.start;
+    if media.frames() == 0 || !width.is_finite() || width <= 0.0 || sample_rate == 0 {
+        return Vec::new();
+    }
+    let clip_frame = match tempo_map.sample_frame_at(clip_start, sample_rate) {
+        Ok(frame) => frame,
+        Err(_) => return Vec::new(),
+    };
+    let columns = ((width / 3.0) as usize).clamp(1, 550);
+    let step = width / columns as f32;
+    let source_at = |x: f32| -> Option<u64> {
+        let relative = (f64::from(x - clip_x) * frames_per_pixel).round();
+        if !relative.is_finite() || relative < 0.0 || relative > length_frames as f64 {
+            return None;
+        }
+        let frame = clip_frame.checked_add(relative as u64)?;
+        let tick = tempo_map.tick_at_frame(frame, sample_rate).ok()?;
+        map.tick_to_source(tick.checked_sub(clip_start.ticks())?, sample_rate)
+    };
+    let ranges: Vec<_> = (0..columns).filter_map(|column| {
+        let x = visible.start + column as f32 * step;
+        let start = source_at(x)?;
+        let end = source_at((x + step).min(visible.end)).unwrap_or(start);
+        let first = start.min(end).min(media.frames() - 1);
+        let last = start.max(end).min(media.frames() - 1);
+        Some((x, first, last))
+    }).collect();
+    let Some(first) = ranges.iter().map(|&(_, first, _)| first).min() else {
+        return Vec::new();
+    };
+    let last = ranges.iter().map(|&(_, _, last)| last).max().unwrap_or(first);
+    let window = media.waveform_peaks(first, last, ranges.len());
+    ranges.iter().map(|&(x, first, last)| (
+        x,
+        window.as_ref().map_or(0.0, |peaks| peaks.amplitude(first, last)),
+    )).collect()
+}
+
+fn arrangement_warp_supported(audio: &AudioClip, prepared: &PreparedAudio) -> bool {
+    audio.stretch_settings().is_some()
+        || (audio.beats_settings().is_some()
+            && matches!(prepared.asset.as_ref(), AudioAsset::Resident(_)))
+}
+
+/// True when a requested timing warp cannot render in Arrangement.
 fn warp_unavailable(media: &HashMap<PathBuf, PreparedAudio>, audio: &AudioClip) -> bool {
     audio.warp_requested()
-        && !(audio.stretch_settings().is_some()
-            && media
-                .get(&audio.source)
-                .is_some_and(|prepared| matches!(prepared.asset.as_ref(), AudioAsset::Resident(_))))
+        && !media
+            .get(&audio.source)
+            .is_some_and(|prepared| arrangement_warp_supported(audio, prepared))
 }
