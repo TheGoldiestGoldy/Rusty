@@ -261,7 +261,7 @@ fn tempo_lane_ui(
                 bpm,
             });
         }
-        response.context_menu(|ui| {
+        response.context_menu(|ui| { eg_menu_body(ui);
             if ui.selectable_label(ramp, "ramp to next point").clicked() {
                 edit = Some(TempoLaneEdit::Ramp(at, !ramp));
                 ui.close();
@@ -654,7 +654,7 @@ impl Studio {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            eg_heading(ui, "RUSTY", eg_display(24.0), EG_PHOSPHOR);
+                            eg_heading(ui, "RUSTY", eg_wordmark(24.0), EG_PHOSPHOR);
                             ui.label(egui::RichText::new(".").font(FontId::new(24.0, egui::FontFamily::Name(EG_FONT_LABEL.into()))).color(EG_EMBER));
                         });
                         ui.label(egui::RichText::new(format!("{} · {}",
@@ -921,24 +921,10 @@ impl Studio {
                 // ---- Menus, track controls and seek
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    // Menu titles are flat lowercase legends; the key body
-                    // only shows on hover or while the menu is open.
+                    // Menu titles are text buttons: boxed, lamp legend,
+                    // cobalt under the pointer (owner, 13 Dec 2026).
                     let menu_bar_visuals = ui.visuals().clone();
-                    {
-                        let widgets = &mut ui.visuals_mut().widgets;
-                        // No key body at all: a menu title is a word. Hover
-                        // brightens it and an open menu lights it ember.
-                        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
-                            state.weak_bg_fill = Color32::TRANSPARENT;
-                            state.bg_fill = Color32::TRANSPARENT;
-                            state.bg_stroke = Stroke::NONE;
-                        }
-                        widgets.inactive.fg_stroke.color = EG_ASH;
-                        widgets.hovered.fg_stroke.color = EG_BONE;
-                        widgets.open.fg_stroke.color = EG_EMBER;
-                        widgets.active.fg_stroke.color = EG_EMBER;
-                    }
-                    ui.menu_button(egui::RichText::new("file").color(EG_EMBER), |ui| {
+                    ui.menu_button(eg_menu_title("file"), |ui| { eg_menu_body(ui);
                         if ui.add(egui::Button::new("open…").shortcut_text("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
                             action = Some("open"); ui.close();
                         }
@@ -978,7 +964,7 @@ impl Studio {
                             .on_hover_text("save every midi track of the arrangement as one type 1 .mid file with tempo")
                             .clicked() { action = Some("export_midi_all"); ui.close(); }
                     }).response.help("FILE", "open, save, recover, import and export.");
-                    ui.menu_button(egui::RichText::new("edit").color(EG_EMBER), |ui| {
+                    ui.menu_button(eg_menu_title("edit"), |ui| { eg_menu_body(ui);
                         if ui.add_enabled(self.history.can_undo(),
                             egui::Button::new("undo").shortcut_text("ctrl+z"))
                             .help("UNDO", "undo the last change to notes, clips or tracks.")
@@ -1009,7 +995,7 @@ impl Studio {
                             .help("DELETE", "delete the selected clips. ctrl+z brings them back.")
                             .clicked() { action = Some("delete_clip"); ui.close(); }
                     }).response.help("EDIT", "undo, copy, paste, split and delete.");
-                    ui.menu_button(egui::RichText::new("view").color(EG_EMBER), |ui| {
+                    ui.menu_button(eg_menu_title("view"), |ui| { eg_menu_body(ui);
                         if self.view == View::Arrangement {
                             let id = egui::Id::new("show_arrangement_tempo");
                             let mut shown = ui.ctx().data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
@@ -1032,10 +1018,8 @@ impl Studio {
                         self.hover_help_mode_menu(ui);
                     }).response.help("VIEW", "tempo lane, audio / midi devices and hover help.");
                     self.plugins_menu(ui);
-                    // Lit like an open menu title: ember word, no box.
-                    let settings_title = egui::RichText::new("settings").text_style(egui::TextStyle::Body);
-                    let settings_title = settings_title.color(if self.settings.open { EG_EMBER_HI } else { EG_EMBER });
-                    if ui.add(egui::Button::new(settings_title).frame(false))
+                    // Boxed like the menu titles; lit while settings are open.
+                    if ui.add(egui::Button::new(eg_menu_title("settings")).selected(self.settings.open))
                         .help("SETTINGS", "open preferences. F1 or ctrl+/ searches settings, help, and shortcuts.")
                         .clicked()
                     {
@@ -1268,7 +1252,7 @@ impl Studio {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button(eg_legend("SAVE")).help("SAVE", "save the project. key: ctrl+s.").clicked() { save = true; }
             ui.add(egui::TextEdit::singleline(&mut self.project.name)
-                .text_color(EG_EMBER).desired_width(150.0).hint_text("project")).help("PROJECT NAME", "Name of this project. Click to rename it.");
+                .text_color(EG_BONE).desired_width(150.0).hint_text("project")).help("PROJECT NAME", "Name of this project. Click to rename it.");
             if self.dirty {
                 let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 eg_led(ui.painter(), dot.center(), true, EG_EMBER);
@@ -1285,7 +1269,7 @@ impl Studio {
                         Backend::PipeWire => "PIPEWIRE",
                     })
                     .width(72.0)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         ui.selectable_value(&mut self.backend, Backend::Alsa,
                             "alsa · low latency");
                         ui.selectable_value(&mut self.backend, Backend::PulseAudio,
@@ -1720,7 +1704,7 @@ impl Studio {
                     } else {
                         "click to seek, drag to select. right-click: actions."
                     });
-                    lane_response.context_menu(|ui| {
+                    lane_response.context_menu(|ui| { eg_menu_body(ui);
                         track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut track_action);
                         grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                     });
@@ -1822,7 +1806,7 @@ impl Studio {
                     let id = track.id;
                     let kind = track.kind;
                     let parent = track.group_id;
-                    title_response.context_menu(|ui| {
+                    title_response.context_menu(|ui| { eg_menu_body(ui);
                         track_print_menu(ui, track, &mut track_action);
                         track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut track_action);
                     });
@@ -2217,7 +2201,7 @@ impl Studio {
                         }
                         // The clip itself covers most of the lane. Give it
                         // the same track menu without swallowing left drags.
-                        response.context_menu(|ui| {
+                        response.context_menu(|ui| { eg_menu_body(ui);
                             clip_context_menu(
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind,
                                     parent, can_split: true, can_paste_channel: can_paste,
@@ -2478,7 +2462,7 @@ impl Studio {
                 if !recording {
                     let picker = Rect::from_min_size(master.min + Vec2::new(98.0, 8.0), Vec2::new(123.0, 18.0));
                     ui.scope_builder(egui::UiBuilder::new().id_salt("master-automation-picker").max_rect(picker), |ui| {
-                        ui.menu_button(eg_legend("+ AUTOMATION"), |ui| {
+                        ui.menu_button(eg_legend("+ AUTOMATION"), |ui| { eg_menu_body(ui);
                             if ui.button("master volume").clicked() {
                                 automation_target = Some((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
                                 ui.close();
@@ -2508,7 +2492,7 @@ impl Studio {
                     }
                 }
 
-                canvas_response.context_menu(|ui| {
+                canvas_response.context_menu(|ui| { eg_menu_body(ui);
                     empty_track_context_menu(ui, &mut track_action);
                     grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                 });
@@ -2596,7 +2580,7 @@ impl Studio {
                         }
                     }
                 }
-                marker_response.context_menu(|ui| {
+                marker_response.context_menu(|ui| { eg_menu_body(ui);
                     if ui.button("add marker at playhead").clicked() {
                         run_add_marker = true;
                         ui.close();
@@ -2657,7 +2641,7 @@ impl Studio {
                         self.time_selection = Some((anchor.min(tick), anchor.max(tick)));
                     }
                 }
-                ruler_response.context_menu(|ui| {
+                ruler_response.context_menu(|ui| { eg_menu_body(ui);
                     let has_selection = self.time_selection.is_some_and(|(start, end)| end > start);
                     if ui.add_enabled(has_selection, egui::Button::new("insert silence"))
                         .help("INSERT SILENCE", "shift the selected range to the right across clips, automation, tempo and markers.")
@@ -3014,7 +2998,7 @@ impl Studio {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label("marker name");
-                let field = ui.add(egui::TextEdit::singleline(text).desired_width(260.0));
+                let field = ui.add(egui::TextEdit::singleline(text).text_color(EG_BONE).desired_width(260.0));
                 if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     confirm = true;
                 }
@@ -4061,7 +4045,7 @@ mod track_lane_context_tests {
                             Vec2::new(690.0, 100.0)),
                         egui::Id::new("test_track_content_lane"), Sense::click());
                     let mut command = None;
-                    response.context_menu(|ui| {
+                    response.context_menu(|ui| { eg_menu_body(ui);
                         track_context_menu(ui, 7, TrackKind::Midi, None, &[], false, &mut command);
                     });
                     menu_open = response.context_menu_opened();

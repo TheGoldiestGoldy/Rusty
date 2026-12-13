@@ -1304,7 +1304,7 @@ impl Studio {
             egui::ComboBox::from_id_salt("factory_pack")
                 .selected_text(current)
                 .width(ui.available_width() * 0.55)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     ui.selectable_value(&mut self.factory.pack, None, "all packs");
                     for (id, name) in packs {
                         ui.selectable_value(&mut self.factory.pack, Some(id), name);
@@ -1322,7 +1322,7 @@ impl Studio {
             egui::ComboBox::from_id_salt("factory_family")
                 .selected_text(self.factory.family.as_deref().map_or("all families".to_string(), family_label))
                 .width(ui.available_width())
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     ui.selectable_value(&mut self.factory.family, None, "all families");
                     for family in families.into_iter().filter(|f| !f.is_empty()) {
                         let label = family_label(&family);
@@ -1600,7 +1600,7 @@ the people named, each under its own licence. Rusty does not put any licence on 
                     }
                 });
                 if let Some(text) = self.factory.credits_text.as_mut() {
-                    ui.add(egui::TextEdit::multiline(text).desired_rows(6).desired_width(f32::INFINITY).font(eg_mono(10.0)));
+                    ui.add(egui::TextEdit::multiline(text).text_color(EG_BONE).desired_rows(6).desired_width(f32::INFINITY).font(eg_mono(10.0)));
                 }
                 ui.separator();
                 let Some(library) = &library else {

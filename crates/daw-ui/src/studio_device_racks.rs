@@ -500,7 +500,7 @@ impl Studio {
                     })
             };
             let mut draw_control_menu = |param, response: egui::Response| {
-                response.context_menu(|ui| {
+                response.context_menu(|ui| { eg_menu_body(ui);
                     if ui.button("show automation").clicked() {
                         automate = Some(param);
                         ui.close();

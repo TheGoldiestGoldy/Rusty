@@ -178,7 +178,7 @@ impl Studio {
         }
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.param_search)
+                egui::TextEdit::singleline(&mut self.param_search).text_color(EG_BONE)
                     .hint_text("search parameters")
                     .desired_width(170.0),
             )
@@ -473,7 +473,7 @@ fn plugin_param_row(
             } else if response.drag_stopped() {
                 gesture = Some(ParamGesture::End(info.id));
             }
-            response.context_menu(|ui| {
+            response.context_menu(|ui| { eg_menu_body(ui);
                 if info.automatable()
                     && ui
                         .button("show automation")

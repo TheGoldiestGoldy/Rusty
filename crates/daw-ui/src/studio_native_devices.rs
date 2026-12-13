@@ -290,7 +290,7 @@ impl Studio {
                     egui::ComboBox::from_id_salt(("native_preset_menu", track_id))
                         .width(170.0)
                         .selected_text(preset_name.as_str())
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { eg_menu_body(ui);
                             for (index, preset) in kind.presets().iter().enumerate() {
                                 if ui
                                     .selectable_label(preset_index == Some(index), preset.name)

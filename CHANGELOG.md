@@ -1,5 +1,16 @@
 # Rusty changelog
 
+## 13 December 2026: Final UI retouch, part 3: readability (brief 310)
+
+- Owner feedback: all-orange text was hard to read. The theme no longer paints every default text orange.
+  - Information text (labels, readouts, the status bar, typed text in fields, the project name) is bone white.
+  - Text you can press (text buttons, menu titles, drop-down buttons, tabs) is a lamp red, redder than the ember, and set in the bold face.
+  - Orange is kept for what is lit, playing or selected, and for big headings.
+- Menu titles (file, edit, view, plug-ins, settings), the editor tabs and option choices (quantize part, strum and flam direction, export choices, device tabs, overdub) are boxed like keys.
+- Rows inside menus and drop-down lists stay bone, so a long list does not shout red; the pointer row lights cobalt.
+- Key legends and mono button legends use Red Hat Mono Medium, a step bolder.
+- The RUSTY wordmark is the dot-matrix face again. The 26 px reading rule is for headings, not for the logo.
+
 ## 13 December 2026: Final UI retouch, part 2 (brief 310)
 
 - Faders: the mixer channels, the master, the Session track headers, the transport seek bar, Arrangement zoom, piano-roll velocity, factory preview volume and stepped plug-in parameters are now hardware faders: a black slot with tick marks, a long tick exactly at unity, a black-glass cap whose centre line glows in the control colour, and a level fill. Drag moves the cap with the pointer (Shift is fine), the mouse wheel nudges it 2% a notch without scrolling the panel, and double-click returns to unity (100%, the default zoom, velocity 100, 70% preview, or the start of the song). No egui sliders are left.

@@ -62,7 +62,7 @@ fn hardware_output_picker(
         if pair < pairs { hardware_pair_label(pair) } else { "out unavailable".into() }
     });
     ui.add_enabled_ui(enabled, |ui| {
-        egui::ComboBox::from_id_salt(key).width(92.0).selected_text(label).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(key).width(92.0).selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
             if ui.selectable_label(pair.is_none(), default).clicked() {
                 picked = Some(None);
             }
