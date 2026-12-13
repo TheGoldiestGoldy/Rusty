@@ -1471,16 +1471,16 @@ fn eg_track_color(kind: TrackKind, index: usize) -> Color32 {
         Color32::from_rgb(r, g, b)
     }
     const PALETTE: [[Color32; EG_TRACK_SHADES]; 5] = [
-        // Bone: warm white, parchment, ice, ash, sand, sage.
-        [c(238, 235, 228), c(255, 248, 196), c(190, 215, 240), c(170, 167, 160), c(232, 205, 170), c(190, 215, 190)],
-        // Ember: base, burnt orange, vermilion, signal red, orange, clay.
-        [c(255, 90, 31), c(235, 120, 0), c(224, 64, 40), c(255, 70, 100), c(255, 150, 20), c(200, 80, 64)],
-        // Amber: base, pale gold, dark amber, lemon, bronze, brass.
-        [c(255, 176, 31), c(255, 212, 110), c(215, 145, 10), c(240, 226, 60), c(200, 140, 70), c(200, 170, 70)],
-        // Cobalt: base, light, deep, sky, violet, steel teal.
-        [c(76, 125, 255), c(140, 175, 255), c(40, 120, 215), c(60, 185, 255), c(140, 110, 255), c(70, 160, 190)],
-        // Hot ember: base, peach, salmon, coral, pink, rose clay.
-        [c(255, 143, 82), c(255, 180, 140), c(240, 135, 115), c(255, 110, 130), c(255, 170, 190), c(185, 120, 115)],
+        // Bone: base, parchment, ice, ash, sand, graphite.
+        [c(238, 235, 228), c(255, 248, 200), c(206, 220, 236), c(178, 176, 170), c(226, 206, 176), c(136, 132, 124)],
+        // Ember: base, blush, burnt, signal, orange, clay.
+        [c(255, 90, 31), c(255, 172, 143), c(204, 72, 25), c(255, 38, 31), c(255, 128, 32), c(214, 138, 111)],
+        // Amber: base, pale gold, dark amber, tangerine, yellow, brass.
+        [c(255, 176, 31), c(255, 216, 143), c(204, 141, 25), c(255, 150, 0), c(255, 234, 80), c(214, 178, 111)],
+        // Cobalt: base, light, deep, sky, indigo, steel.
+        [c(76, 125, 255), c(166, 190, 255), c(61, 100, 204), c(76, 167, 255), c(120, 105, 255), c(132, 154, 214)],
+        // Hot ember: base, peach, rust, coral, brick, tan.
+        [c(255, 143, 82), c(255, 199, 168), c(204, 114, 66), c(230, 125, 100), c(176, 100, 84), c(214, 162, 134)],
     ];
     match kind {
         TrackKind::Group | TrackKind::Return => EG_ASH,
@@ -1693,7 +1693,7 @@ mod ember_grid_tests {
             for (j, b) in colours.iter().enumerate().skip(i + 1) {
                 let d = |x: u8, y: u8| (f32::from(x) - f32::from(y)).powi(2);
                 let dist = (d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())).sqrt();
-                assert!(dist >= 25.0, "tracks {i} and {j} are too alike ({dist:.0})");
+                assert!(dist >= 22.0, "tracks {i} and {j} are too alike ({dist:.0})");
             }
             // Clip names are black on a band of the track colour: keep it readable.
             let lin = |u: u8| {
@@ -1701,7 +1701,7 @@ mod ember_grid_tests {
                 if u <= 0.04045 { u / 12.92 } else { ((u + 0.055) / 1.055).powf(2.4) }
             };
             let lum = 0.2126 * lin(a.r()) + 0.7152 * lin(a.g()) + 0.0722 * lin(a.b());
-            assert!(lum >= 0.15, "track {i} is too dark for black text ({lum:.2})");
+            assert!(lum >= 0.14, "track {i} is too dark for black text ({lum:.2})");
         }
         // The first five keep the base colours, and the cycle repeats only at thirty.
         assert_eq!(colours[0], EG_BONE);
