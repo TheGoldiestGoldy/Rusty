@@ -33,6 +33,13 @@
 - Shared integration file changed again: `crates/daw-engine/tests/rt_no_alloc.rs` (+41 lines from #170, 340 review repair). No change to `daw-core` sources, `effects.rs` or the three UI device files.
 - Lane status from the owner at 00:59 Kyiv: **not cleared**. 370 stays queued; only the kernel branch is pushed, for visibility.
 
+### Access and ownership recheck, 13 December, 23:20 UTC (01:20 Kyiv)
+
+- GitHub: `Propid332` accepted the collaborator invite with `write` permission; the Claude GitHub App can see and push to `TheGoldiestGoldy/Rusty`.
+- `main` is still `e2a319e6f3abe67a5d9a22250f19c9a19d3fc388`.
+- Open PRs: #141 (`launch/350-drum-pads`, updated 13 Dec 13:25 UTC), which edits `crates/daw-core/src/model.rs`, `migrate.rs`, `tests/project_fixtures.rs` and `crates/daw-engine/tests/rt_no_alloc.rs`; and #162 (`opencode/420-clock-followup`), which has no 370 overlap.
+- No coordinator record clears the lane for 370. Ownership is **uncertain**, so this branch carries no shared-file changes. The `daw-core` part of the integration (five kinds, the `DynamicsParams` payload and parameter slots 57–87) exists only as a local scratch commit, waiting for clearance and reconciliation with #141.
+
 ## Integration map (contract section 5, refreshed)
 
 | # | Files (shared, owner-cleared for 370) | Work |
