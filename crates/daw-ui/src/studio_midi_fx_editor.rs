@@ -461,7 +461,8 @@ fn midi_fx_control(
                         });
                 } else {
                     let mut normalized = info.normalize(value);
-                    let color = eg_next_control_color(ui);
+                    // Each parameter sits in its own panel, so wire by its index.
+                    let color = eg_control_color(usize::from(param));
                     let response = eg_knob_wired(ui, &mut normalized, 36.0, false, color);
                     if response.double_clicked() {
                         value = info.default;
