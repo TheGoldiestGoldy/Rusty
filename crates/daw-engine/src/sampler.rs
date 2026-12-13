@@ -41,6 +41,11 @@ const VIBRATO_HZ: f32 = 5.5;
 const VIBRATO_ST: f32 = 0.5;
 /// Starting value of the realtime random generator; `reset` restores it.
 const RNG_SEED: u32 = 0x1234_5678;
+/// Filter envelope opens at most five octaves at full amount.
+const FILTER_ENV_OCT: f32 = 5.0;
+/// LFO swing at full depth: two semitones or two octaves.
+const LFO_PITCH_ST: f32 = 2.0;
+const LFO_FILTER_OCT: f32 = 2.0;
 
 /// Playback settings as the audio thread uses them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -339,11 +344,56 @@ struct Voice {
     zone_tune: f32,
     /// Play the region to its end even after note-off (slice one-shot).
     one_shot: bool,
+    /// Second (filter) envelope and the LFO.
+    fenv: f32,
+    fstage: Stage,
+    lfo_phase: f32,
+    lfo_value: f32,
+    lfo_pitch: f32,
+    /// Control-rate counter for coefficient and LFO updates.
+    mod_tick: u8,
+    /// Per-voice filter coefficients (filter envelope and LFO move them).
+    coeffs: FilterCoeffs,
 }
 
 impl Voice {
     fn fading(&self) -> bool {
         self.fade_step > 0.0
+    }
+}
+
+/// One state-variable filter's coefficients and output choice.
+#[derive(Clone, Copy, Debug, Default)]
+struct FilterCoeffs {
+    kind: daw_core::SamplerFilterType,
+    slope: daw_core::FilterSlope,
+    /// Damping, needed for the high-pass and notch outputs.
+    k: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+}
+
+impl FilterCoeffs {
+    fn new(
+        kind: daw_core::SamplerFilterType,
+        slope: daw_core::FilterSlope,
+        cutoff_hz: f32,
+        resonance: f32,
+        rate: f32,
+    ) -> Self {
+        let cutoff = cutoff_hz.clamp(20.0, rate * 0.45);
+        let g = (std::f32::consts::PI * cutoff / rate).tan();
+        let k = 2.0 - 1.96 * resonance;
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        Self {
+            kind,
+            slope,
+            k,
+            a1,
+            a2: g * a1,
+            a3: g * g * a1,
+        }
     }
 }
 
@@ -361,13 +411,13 @@ struct Derived {
     release_coef: f32,
     glide_coef: f32,
     filter: bool,
-    filter_type: daw_core::SamplerFilterType,
-    filter_slope: daw_core::FilterSlope,
-    /// Damping of the SVF, needed for its high-pass and notch outputs.
-    k: f32,
-    a1: f32,
-    a2: f32,
-    a3: f32,
+    coeffs: FilterCoeffs,
+    base_cutoff: f32,
+    resonance: f32,
+    filter_env_attack_step: f32,
+    filter_env_decay_coef: f32,
+    filter_env_release_coef: f32,
+    lfo_step: f32,
 }
 
 /// The SAMPLER instrument.
@@ -542,10 +592,6 @@ impl SamplerInstrument {
             0.0
         };
         let to_60db = |seconds: f32| (-(1000.0_f32.ln()) / (seconds * rate).max(1.0)).exp();
-        let cutoff = p.cutoff_hz.clamp(20.0, rate * 0.45);
-        let g = (std::f32::consts::PI * cutoff / rate).tan();
-        let k = 2.0 - 1.96 * p.resonance;
-        let a1 = 1.0 / (1.0 + g * (g + k));
         self.derived = Derived {
             region_start,
             region_end,
@@ -565,12 +611,19 @@ impl SamplerInstrument {
                 || p.resonance > 0.01
                 || p.filter_type != daw_core::SamplerFilterType::Lowpass
                 || p.filter_slope == daw_core::FilterSlope::TwentyFour,
-            filter_type: p.filter_type,
-            filter_slope: p.filter_slope,
-            k,
-            a1,
-            a2: g * a1,
-            a3: g * g * a1,
+            coeffs: FilterCoeffs::new(
+                p.filter_type,
+                p.filter_slope,
+                p.cutoff_hz,
+                p.resonance,
+                rate,
+            ),
+            base_cutoff: p.cutoff_hz,
+            resonance: p.resonance,
+            filter_env_attack_step: 1.0 / (p.filter_env_attack_s.max(MIN_ATTACK_S) * rate),
+            filter_env_decay_coef: to_60db(p.filter_env_decay_s.max(0.001)),
+            filter_env_release_coef: to_60db(p.filter_env_release_s.max(MIN_RELEASE_S)),
+            lfo_step: p.lfo_rate_hz.clamp(0.01, 20.0) / rate,
         };
         for voice in &mut self.voices {
             voice.step = Self::voice_step_for(&self.params, voice, self.bend_st);
@@ -678,6 +731,13 @@ impl SamplerInstrument {
             root_note: 0,
             zone_tune: 0.0,
             one_shot: false,
+            fenv: 0.0,
+            fstage: Stage::Attack,
+            lfo_phase: 0.0,
+            lfo_value: 0.0,
+            lfo_pitch: 1.0,
+            mod_tick: 0,
+            coeffs: self.derived.coeffs,
         };
     }
 
@@ -800,6 +860,13 @@ impl SamplerInstrument {
             root_note: zone.root_note,
             zone_tune: zone.tune_st,
             one_shot: zone.one_shot,
+            fenv: 0.0,
+            fstage: Stage::Attack,
+            lfo_phase: 0.0,
+            lfo_value: 0.0,
+            lfo_pitch: 1.0,
+            mod_tick: 0,
+            coeffs: self.derived.coeffs,
         };
         voice.step = Self::voice_step_for(&p, &voice, self.bend_st);
         self.voices[slot] = voice;
@@ -841,30 +908,31 @@ impl SamplerInstrument {
             voice.pedal = true;
         } else {
             voice.stage = Stage::Release;
+            voice.fstage = Stage::Release;
         }
     }
 
-    fn filter_stage(derived: &Derived, first: &mut f32, second: &mut f32, input: f32) -> f32 {
+    fn filter_stage(coeffs: &FilterCoeffs, first: &mut f32, second: &mut f32, input: f32) -> f32 {
         let v3 = input - *second;
-        let v1 = derived.a1 * *first + derived.a2 * v3;
-        let v2 = *second + derived.a2 * *first + derived.a3 * v3;
+        let v1 = coeffs.a1 * *first + coeffs.a2 * v3;
+        let v2 = *second + coeffs.a2 * *first + coeffs.a3 * v3;
         *first = 2.0 * v1 - *first;
         *second = 2.0 * v2 - *second;
-        match derived.filter_type {
+        match coeffs.kind {
             daw_core::SamplerFilterType::Lowpass => v2,
             daw_core::SamplerFilterType::Bandpass => v1,
-            daw_core::SamplerFilterType::Highpass => input - derived.k * v1 - v2,
-            daw_core::SamplerFilterType::Notch => input - derived.k * v1,
+            daw_core::SamplerFilterType::Highpass => input - coeffs.k * v1 - v2,
+            daw_core::SamplerFilterType::Notch => input - coeffs.k * v1,
         }
     }
 
-    fn filter(derived: &Derived, ic: &mut [f32; 4], input: f32) -> f32 {
+    fn filter(coeffs: &FilterCoeffs, ic: &mut [f32; 4], input: f32) -> f32 {
         let (first, second) = ic.split_at_mut(2);
         let (first_0, first_1) = first.split_at_mut(1);
-        let output = Self::filter_stage(derived, &mut first_0[0], &mut first_1[0], input);
-        if derived.filter_slope == daw_core::FilterSlope::TwentyFour {
+        let output = Self::filter_stage(coeffs, &mut first_0[0], &mut first_1[0], input);
+        if coeffs.slope == daw_core::FilterSlope::TwentyFour {
             let (second_0, second_1) = second.split_at_mut(1);
-            Self::filter_stage(derived, &mut second_0[0], &mut second_1[0], output)
+            Self::filter_stage(coeffs, &mut second_0[0], &mut second_1[0], output)
         } else {
             output
         }
@@ -900,6 +968,13 @@ impl Instrument for SamplerInstrument {
         let params = self.params;
         let sustain = params.sustain;
         let gain = params.gain;
+        let lfo_target = params.lfo_target;
+        let lfo_depth = params.lfo_depth;
+        let filter_amount = params.filter_env_amount;
+        let filter_sustain = params.filter_env_sustain;
+        let lfo_on = lfo_target != daw_core::LfoTarget::Off;
+        let filter_env_on = filter_amount > 0.0;
+        let filter_modulated = filter_env_on || lfo_target == daw_core::LfoTarget::Filter;
         let mut newest: Option<(u64, f64, f32)> = None;
         for (out_l, out_r) in left.iter_mut().zip(right.iter_mut()) {
             self.volume += (self.volume_target - self.volume) * smooth;
@@ -933,6 +1008,62 @@ impl Instrument for SamplerInstrument {
                 } else if bend_moving {
                     voice.step = Self::voice_step_for(&params, voice, self.bend_st);
                 }
+                // LFO phase advances every sample; its value and the filter
+                // coefficients refresh every 8 samples (control rate).
+                if lfo_on {
+                    voice.lfo_phase += d.lfo_step;
+                    if voice.lfo_phase >= 1.0 {
+                        voice.lfo_phase -= 1.0;
+                    }
+                }
+                if filter_env_on {
+                    match voice.fstage {
+                        Stage::Attack => {
+                            voice.fenv += d.filter_env_attack_step;
+                            if voice.fenv >= 1.0 {
+                                voice.fenv = 1.0;
+                                voice.fstage = Stage::Decay;
+                            }
+                        }
+                        Stage::Decay => {
+                            voice.fenv = filter_sustain
+                                + (voice.fenv - filter_sustain) * d.filter_env_decay_coef;
+                            if (voice.fenv - filter_sustain).abs() < 1.0e-4 {
+                                voice.fenv = filter_sustain;
+                                voice.fstage = Stage::Sustain;
+                            }
+                        }
+                        Stage::Sustain => voice.fenv = filter_sustain,
+                        Stage::Release => voice.fenv *= d.filter_env_release_coef,
+                    }
+                }
+                if voice.mod_tick == 0 {
+                    let lfo = (voice.lfo_phase * std::f32::consts::TAU).sin();
+                    voice.lfo_value = lfo;
+                    voice.lfo_pitch = if lfo_target == daw_core::LfoTarget::Pitch {
+                        2.0_f32.powf(lfo_depth * lfo * LFO_PITCH_ST / 12.0)
+                    } else {
+                        1.0
+                    };
+                    if filter_modulated && d.filter {
+                        let env = 2.0_f32.powf(filter_amount * voice.fenv * FILTER_ENV_OCT);
+                        let sway = if lfo_target == daw_core::LfoTarget::Filter {
+                            2.0_f32.powf(lfo_depth * lfo * LFO_FILTER_OCT)
+                        } else {
+                            1.0
+                        };
+                        let cutoff =
+                            (d.base_cutoff * env * sway).clamp(20.0, self.sample_rate * 0.45);
+                        voice.coeffs = FilterCoeffs::new(
+                            d.coeffs.kind,
+                            d.coeffs.slope,
+                            cutoff,
+                            d.resonance,
+                            self.sample_rate,
+                        );
+                    }
+                }
+                voice.mod_tick = (voice.mod_tick + 1) & 7;
                 let zone = voice.zone.and_then(|index| {
                     self.zones
                         .as_ref()
@@ -959,13 +1090,21 @@ impl Instrument for SamplerInstrument {
                     frame.right += (other.right - frame.right) * w;
                 }
                 let mut level = voice.env * voice.amp * voice.fade;
+                if lfo_target == daw_core::LfoTarget::Amp {
+                    level *= 1.0 - lfo_depth * (0.5 - 0.5 * voice.lfo_value);
+                }
                 if !looping {
                     level *= ((region_end - voice.pos) / END_FADE_FRAMES).clamp(0.0, 1.0) as f32;
                 }
                 let (mut sl, mut sr) = (frame.left * level, frame.right * level);
                 if d.filter {
-                    sl = Self::filter(&d, &mut voice.ic[0], sl);
-                    sr = Self::filter(&d, &mut voice.ic[1], sr);
+                    let coeffs = if filter_modulated {
+                        &voice.coeffs
+                    } else {
+                        &d.coeffs
+                    };
+                    sl = Self::filter(coeffs, &mut voice.ic[0], sl);
+                    sr = Self::filter(coeffs, &mut voice.ic[1], sr);
                 }
                 l += sl;
                 r += sr;
@@ -990,7 +1129,7 @@ impl Instrument for SamplerInstrument {
                 if voice.fading() {
                     voice.fade -= voice.fade_step;
                 }
-                voice.pos += voice.step * vibrato;
+                voice.pos += voice.step * vibrato * f64::from(voice.lfo_pitch);
                 if looping && voice.pos >= loop_end {
                     voice.pos -= loop_end - loop_start;
                 }
@@ -1149,6 +1288,7 @@ impl Instrument for SamplerInstrument {
                 voice.held = false;
                 voice.pedal = false;
                 voice.stage = Stage::Release;
+                voice.fstage = Stage::Release;
                 if !voice.fading() {
                     voice.fade_step = steal * 0.5;
                 }
@@ -1208,6 +1348,16 @@ mod tests {
             mono: true,
             glide_s: 0.5,
             gain: 1.2,
+            filter_type: daw_core::SamplerFilterType::Highpass,
+            filter_slope: daw_core::FilterSlope::TwentyFour,
+            filter_env_amount: 0.5,
+            filter_env_attack_s: 0.05,
+            filter_env_decay_s: 0.25,
+            filter_env_sustain: 0.5,
+            filter_env_release_s: 0.3,
+            lfo_target: daw_core::LfoTarget::Filter,
+            lfo_rate_hz: 2.5,
+            lfo_depth: 0.6,
             ..Default::default()
         };
         let cells = SamplerParams::from_state(&state).to_cells();
@@ -1230,6 +1380,16 @@ mod tests {
             (P::Mono, 1.0),
             (P::Glide, 0.5),
             (P::Gain, 1.2),
+            (P::FilterType, 1.0),
+            (P::FilterSlope, 1.0),
+            (P::FilterEnvAmount, 0.5),
+            (P::FilterEnvAttack, 0.05),
+            (P::FilterEnvDecay, 0.25),
+            (P::FilterEnvSustain, 0.5),
+            (P::FilterEnvRelease, 0.3),
+            (P::LfoTarget, 2.0),
+            (P::LfoRate, 2.5),
+            (P::LfoDepth, 0.6),
         ] {
             assert_eq!(cells[param as usize], value, "{param:?}");
         }
@@ -1392,6 +1552,75 @@ mod tests {
             twenty_four < twelve * 0.5,
             "24 dB is steeper than 12 dB: {twenty_four} vs {twelve}"
         );
+    }
+
+    #[test]
+    fn filter_envelope_opens_the_cutoff() {
+        let state = daw_core::SamplerState {
+            cutoff_hz: 500.0,
+            filter_env_amount: 1.0,
+            filter_env_attack_s: 0.01,
+            filter_env_decay_s: 0.2,
+            filter_env_sustain: 1.0,
+            ..Default::default()
+        };
+        let mut s = SamplerInstrument::new(
+            RATE,
+            Some(tone_arc(9_600, 8_000.0)),
+            SamplerShared::new(SamplerParams::from_state(&state)),
+        );
+        s.note_on(60, 127);
+        let early = render(&mut s, 200).0;
+        let late = render(&mut s, 4_800).0;
+        assert!(
+            late > early * 2.0,
+            "the envelope opens the low-pass: {late} vs {early}"
+        );
+    }
+
+    #[test]
+    fn pitch_lfo_moves_the_playback_rate() {
+        let state = daw_core::SamplerState {
+            lfo_target: daw_core::LfoTarget::Pitch,
+            lfo_rate_hz: 2.0,
+            lfo_depth: 1.0,
+            ..Default::default()
+        };
+        let mut s = SamplerInstrument::new(
+            RATE,
+            Some(ramp(48_000)),
+            SamplerShared::new(SamplerParams::from_state(&state)),
+        );
+        s.note_on(60, 127);
+        let mut rates = Vec::new();
+        for _ in 0..40 {
+            let before = newest_pos(&s);
+            render(&mut s, 240);
+            rates.push(newest_pos(&s) - before);
+        }
+        let spread = rates.iter().cloned().fold(f64::MIN, f64::max)
+            - rates.iter().cloned().fold(f64::MAX, f64::min);
+        assert!(spread > 5.0, "the pitch LFO moves the rate: {spread}");
+    }
+
+    #[test]
+    fn amp_lfo_tremolos_the_level() {
+        let state = daw_core::SamplerState {
+            lfo_target: daw_core::LfoTarget::Amp,
+            lfo_rate_hz: 4.0,
+            lfo_depth: 1.0,
+            ..Default::default()
+        };
+        let mut s = SamplerInstrument::new(
+            RATE,
+            Some(flat(48_000, 0.5)),
+            SamplerShared::new(SamplerParams::from_state(&state)),
+        );
+        s.note_on(60, 127);
+        let peaks: Vec<f32> = (0..20).map(|_| render(&mut s, 240).0).collect();
+        let spread = peaks.iter().cloned().fold(f32::MIN, f32::max)
+            - peaks.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread > 0.05, "the amp LFO tremolos the level: {spread}");
     }
 
     #[test]

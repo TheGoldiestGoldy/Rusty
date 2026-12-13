@@ -535,6 +535,58 @@ impl Studio {
                         changed |= chassis_knob(ui, "smp-res", "RES", &mut edited.resonance, 0.0..=1.0, 0.0,
                             |v| format!("{:.0}%", v * 100.0), "filter resonance: a peak at the cutoff.");
                     });
+                    ui.horizontal(|ui| {
+                        let mut filter = f32::from(edited.filter_type as u8);
+                        if chassis_knob(ui, "smp-ftype", "FILTER", &mut filter, 0.0..=3.0, 0.0,
+                            |v| match v.round() as u8 {
+                                1 => "HIGH".into(),
+                                2 => "BAND".into(),
+                                3 => "NOTCH".into(),
+                                _ => "LOW".into(),
+                            },
+                            "filter shape: low-pass, high-pass, band-pass or notch.")
+                        {
+                            edited.filter_type = daw_core::SamplerFilterType::from_index(filter.round() as u8);
+                            changed = true;
+                        }
+                        let mut slope = f32::from(edited.filter_slope as u8);
+                        if chassis_knob(ui, "smp-slope", "SLOPE", &mut slope, 0.0..=1.0, 0.0,
+                            |v| if v.round() >= 1.0 { "24 dB".into() } else { "12 dB".into() },
+                            "filter steepness: gentle or steep.")
+                        {
+                            edited.filter_slope = daw_core::FilterSlope::from_index(slope.round() as u8);
+                            changed = true;
+                        }
+                        changed |= chassis_knob(ui, "smp-fenv", "ENV AMT", &mut edited.filter_env_amount, 0.0..=1.0, 0.0,
+                            |v| format!("{:.0}%", v * 100.0), "how far the filter envelope opens the cutoff.");
+                        let mut target = f32::from(edited.lfo_target as u8);
+                        if chassis_knob(ui, "smp-lfo-target", "LFO →", &mut target, 0.0..=3.0, 0.0,
+                            |v| match v.round() as u8 {
+                                1 => "PITCH".into(),
+                                2 => "FILTER".into(),
+                                3 => "AMP".into(),
+                                _ => "OFF".into(),
+                            },
+                            "where the LFO goes.")
+                        {
+                            edited.lfo_target = daw_core::LfoTarget::from_index(target.round() as u8);
+                            changed = true;
+                        }
+                        changed |= chassis_knob(ui, "smp-lfo-rate", "LFO RATE", &mut edited.lfo_rate_hz, 0.05..=20.0, 1.0,
+                            |v| format!("{v:.2} Hz"), "LFO speed.");
+                        changed |= chassis_knob(ui, "smp-lfo-depth", "LFO DEPTH", &mut edited.lfo_depth, 0.0..=1.0, 0.0,
+                            |v| format!("{:.0}%", v * 100.0), "how strong the LFO is.");
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= chassis_knob(ui, "smp-fenv-a", "F. ATK", &mut edited.filter_env_attack_s, 0.0..=2.0, 0.002,
+                            |v| format!("{:.0} ms", v * 1000.0), "filter envelope attack.");
+                        changed |= chassis_knob(ui, "smp-fenv-d", "F. DEC", &mut edited.filter_env_decay_s, 0.0..=4.0, 0.3,
+                            |v| format!("{:.0} ms", v * 1000.0), "filter envelope decay.");
+                        changed |= chassis_knob(ui, "smp-fenv-s", "F. SUS", &mut edited.filter_env_sustain, 0.0..=1.0, 1.0,
+                            |v| format!("{:.0}%", v * 100.0), "filter envelope sustain.");
+                        changed |= chassis_knob(ui, "smp-fenv-r", "F. REL", &mut edited.filter_env_release_s, 0.0..=4.0, 0.25,
+                            |v| format!("{:.0} ms", v * 1000.0), "filter envelope release.");
+                    });
                 });
             });
             ui.add_space(6.0);
