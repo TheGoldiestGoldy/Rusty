@@ -2125,7 +2125,7 @@ mod factory_tests {
         let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
         cache.request(&a);
         cache.request(&b);
-        cache.retain(&[b.clone()]); // the track moved on from a while it decodes
+        cache.retain(std::slice::from_ref(&b)); // the track moved on from a while it decodes
         settle_all(&mut cache);
         assert!(!cache.slots.contains_key(&a), "the stale result is discarded");
         assert!(matches!(cache.status(&b), MultiStatus::Ready(_)));
@@ -2134,7 +2134,7 @@ mod factory_tests {
         let d = fixture_instrument(&dir, "d");
         cache.request(&c); // starts decoding at once
         cache.request(&d); // waits behind it
-        cache.retain(&[b.clone()]);
+        cache.retain(std::slice::from_ref(&b));
         assert!(!cache.slots.contains_key(&d), "a queued request that is dropped never starts");
         settle_all(&mut cache);
         assert!(!cache.slots.contains_key(&c), "the running one is discarded on arrival");

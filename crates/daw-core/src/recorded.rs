@@ -83,7 +83,10 @@ impl RecordedCatalogue {
     pub fn from_json(text: &str) -> Result<Self, String> {
         let raw: RawFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if raw.schema_version != 1 {
-            return Err(format!("unsupported catalogue schema {}", raw.schema_version));
+            return Err(format!(
+                "unsupported catalogue schema {}",
+                raw.schema_version
+            ));
         }
         let mut patches: Vec<RecordedPatch> = raw
             .patches
@@ -117,7 +120,9 @@ impl RecordedCatalogue {
 
     pub fn get(&self, pack_id: &str, sfz_path: &str) -> Option<&RecordedPatch> {
         self.patches
-            .binary_search_by(|p| (p.pack_id.as_str(), p.sfz_path.as_str()).cmp(&(pack_id, sfz_path)))
+            .binary_search_by(|p| {
+                (p.pack_id.as_str(), p.sfz_path.as_str()).cmp(&(pack_id, sfz_path))
+            })
             .ok()
             .map(|i| &self.patches[i])
     }
@@ -130,7 +135,11 @@ impl RecordedCatalogue {
     /// Families that have at least one accepted patch, in vocabulary order.
     pub fn families_present(&self) -> Vec<&'static str> {
         let present: BTreeSet<&str> = self.accepted().map(|p| p.family.as_str()).collect();
-        FAMILIES.iter().copied().filter(|f| present.contains(f)).collect()
+        FAMILIES
+            .iter()
+            .copied()
+            .filter(|f| present.contains(f))
+            .collect()
     }
 }
 
@@ -140,7 +149,11 @@ pub enum BudgetError {
     /// The instrument alone is larger than the whole budget.
     TooLarge { needed: u64, limit: u64 },
     /// Together with what is already loaded or loading it would not fit.
-    OverBudget { needed: u64, in_use: u64, limit: u64 },
+    OverBudget {
+        needed: u64,
+        in_use: u64,
+        limit: u64,
+    },
 }
 
 impl std::fmt::Display for BudgetError {
@@ -153,7 +166,11 @@ impl std::fmt::Display for BudgetError {
                 mb(*needed),
                 mb(*limit)
             ),
-            Self::OverBudget { needed, in_use, limit } => write!(
+            Self::OverBudget {
+                needed,
+                in_use,
+                limit,
+            } => write!(
                 f,
                 "needs {} MB but {} of {} MB is already in use. remove an instrument from a track first. nothing was loaded.",
                 mb(*needed),
@@ -177,7 +194,10 @@ pub struct LoadBudget {
 
 impl LoadBudget {
     pub fn new(limit: u64) -> Self {
-        Self { limit, held: HashMap::new() }
+        Self {
+            limit,
+            held: HashMap::new(),
+        }
     }
 
     /// min(4 GiB, 25% of physical RAM); 1 GiB when RAM cannot be detected.
@@ -206,21 +226,32 @@ impl LoadBudget {
     }
 
     pub fn in_use(&self) -> u64 {
-        self.held.values().fold(0u64, |sum, bytes| sum.saturating_add(*bytes))
+        self.held
+            .values()
+            .fold(0u64, |sum, bytes| sum.saturating_add(*bytes))
     }
 
     /// Reserve `bytes` under `key`. Reserving an existing key replaces it.
     pub fn try_reserve(&mut self, key: &str, bytes: u64) -> Result<(), BudgetError> {
         if bytes > self.limit {
-            return Err(BudgetError::TooLarge { needed: bytes, limit: self.limit });
+            return Err(BudgetError::TooLarge {
+                needed: bytes,
+                limit: self.limit,
+            });
         }
-        let others = self.in_use().saturating_sub(self.held.get(key).copied().unwrap_or(0));
+        let others = self
+            .in_use()
+            .saturating_sub(self.held.get(key).copied().unwrap_or(0));
         match others.checked_add(bytes) {
             Some(total) if total <= self.limit => {
                 self.held.insert(key.to_string(), bytes);
                 Ok(())
             }
-            _ => Err(BudgetError::OverBudget { needed: bytes, in_use: others, limit: self.limit }),
+            _ => Err(BudgetError::OverBudget {
+                needed: bytes,
+                in_use: others,
+                limit: self.limit,
+            }),
         }
     }
 
@@ -242,19 +273,39 @@ mod tests {
         let catalogue = RecordedCatalogue::embedded();
         assert_eq!(catalogue.patches().len(), 284);
         assert_eq!(catalogue.accepted().count(), 279);
-        let ganjo = catalogue.get("ganjo", "ganjo.sfz").expect("ganjo is catalogued");
+        let ganjo = catalogue
+            .get("ganjo", "ganjo.sfz")
+            .expect("ganjo is catalogued");
         assert!(ganjo.accepted && ganjo.family == "guitars");
         assert!(ganjo.decoded_bytes >= 11_350_000, "{}", ganjo.decoded_bytes);
         assert!(catalogue.get("ganjo", "nope.sfz").is_none());
-        assert!(catalogue.patches().windows(2).all(|w| (&w[0].pack_id, &w[0].sfz_path) < (&w[1].pack_id, &w[1].sfz_path)));
+        assert!(
+            catalogue
+                .patches()
+                .windows(2)
+                .all(|w| (&w[0].pack_id, &w[0].sfz_path) < (&w[1].pack_id, &w[1].sfz_path))
+        );
     }
 
     #[test]
     fn rejected_patches_never_list_as_accepted_and_families_use_the_vocabulary() {
         let catalogue = RecordedCatalogue::embedded();
-        assert!(catalogue.patches().iter().any(|p| !p.accepted && !p.reasons.is_empty()));
-        assert!(catalogue.accepted().all(|p| p.recording_kind.starts_with("recorded_")));
-        assert!(catalogue.accepted().all(|p| FAMILIES.contains(&p.family.as_str())));
+        assert!(
+            catalogue
+                .patches()
+                .iter()
+                .any(|p| !p.accepted && !p.reasons.is_empty())
+        );
+        assert!(
+            catalogue
+                .accepted()
+                .all(|p| p.recording_kind.starts_with("recorded_"))
+        );
+        assert!(
+            catalogue
+                .accepted()
+                .all(|p| FAMILIES.contains(&p.family.as_str()))
+        );
         assert_eq!(catalogue.families_present().len(), 10);
     }
 
@@ -279,7 +330,11 @@ mod tests {
         budget.try_reserve("a", 60).unwrap();
         assert_eq!(
             budget.try_reserve("b", 50),
-            Err(BudgetError::OverBudget { needed: 50, in_use: 60, limit: 100 })
+            Err(BudgetError::OverBudget {
+                needed: 50,
+                in_use: 60,
+                limit: 100
+            })
         );
         assert!(!budget.holds("b"));
         budget.try_reserve("b", 40).unwrap();
@@ -292,7 +347,13 @@ mod tests {
     #[test]
     fn oversized_and_overflowing_requests_fail_without_holding_memory() {
         let mut budget = LoadBudget::new(100);
-        assert_eq!(budget.try_reserve("big", 101), Err(BudgetError::TooLarge { needed: 101, limit: 100 }));
+        assert_eq!(
+            budget.try_reserve("big", 101),
+            Err(BudgetError::TooLarge {
+                needed: 101,
+                limit: 100
+            })
+        );
         assert_eq!(budget.in_use(), 0);
         budget.try_reserve("a", 90).unwrap();
         assert!(budget.try_reserve("b", u64::MAX).is_err());
