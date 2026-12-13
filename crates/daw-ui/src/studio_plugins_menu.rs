@@ -148,7 +148,7 @@ fn plugin_format(path: &Path) -> Option<&'static str> {
 impl Studio {
     /// The top-bar Plug-ins menu, next to File, Edit and View.
     fn plugins_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("plug-ins", |ui| {
+        ui.menu_button(egui::RichText::new("plug-ins").color(EG_EMBER), |ui| {
             if ui
                 .button("rescan")
                 .help("RESCAN", "look again for installed clap, vst3, vst2 and lv2 plug-ins.")
