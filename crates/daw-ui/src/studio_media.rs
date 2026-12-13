@@ -646,14 +646,16 @@ fn mapped_clip_waveform_columns(
     )).collect()
 }
 
-/// True when the clip asks for a stretch or Beats warp that the arrangement
-/// cannot render for it (streamed or session source, reversed, varispeed,
-/// tempo following without a source BPM, or a mode this build lacks). Such a
-/// clip plays unwarped.
+fn arrangement_warp_supported(audio: &AudioClip, prepared: &PreparedAudio) -> bool {
+    audio.stretch_settings().is_some()
+        || (audio.beats_settings().is_some()
+            && matches!(prepared.asset.as_ref(), AudioAsset::Resident(_)))
+}
+
+/// True when a requested timing warp cannot render in Arrangement.
 fn warp_unavailable(media: &HashMap<PathBuf, PreparedAudio>, audio: &AudioClip) -> bool {
     audio.warp_requested()
-        && !(audio.timing_warp_settings().is_some()
-            && media
-                .get(&audio.source)
-                .is_some_and(|prepared| matches!(prepared.asset.as_ref(), AudioAsset::Resident(_))))
+        && !media
+            .get(&audio.source)
+            .is_some_and(|prepared| arrangement_warp_supported(audio, prepared))
 }

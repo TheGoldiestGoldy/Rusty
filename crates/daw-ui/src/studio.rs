@@ -642,6 +642,7 @@ fn warp_params(
         },
         semitones: warp.pitch_semitones.clamp(-24.0, 24.0)
             + warp.fine_cents.clamp(-50.0, 50.0) / 100.0,
+        accurate_pitch: warp.engine_rev == 2,
         seed: clip_id as u32,
         // Texture keeps only the content below this limit in tune; Tonal shifts all.
         // Starting value, not yet tuned by ear (see the PR's open items).
@@ -2933,10 +2934,11 @@ impl Studio {
                                 lane.push(daw_engine::LaneClipSource::Beats(Box::new(voice)));
                                 continue;
                             }
-                            // A stretch clip on a resident source renders through
-                            // the warp voice. Any failure plays it unwarped.
+                            // A stretch clip renders through the warp voice, read
+                            // from resident PCM or the streamed media cache. A
+                            // realtime failure plays it unwarped; an export fails.
                             let warped = match (prepared.asset.as_ref(), audio.stretch_settings()) {
-                                (AudioAsset::Resident(asset), Some(warp)) => {
+                                (asset, Some(warp)) => {
                                     let params = warp_params(
                                         clip.id,
                                         warp,
@@ -2954,15 +2956,37 @@ impl Studio {
                                         warp,
                                         clip,
                                         placement,
-                                        asset.frames.len() as u64,
+                                        prepared.frames(),
                                         &self.project,
                                         self.sample_rate,
                                     )
                                     .and_then(|map| {
+                                        let frames = match asset {
+                                            AudioAsset::Resident(asset) => {
+                                                Arc::clone(&asset.frames)
+                                            }
+                                            AudioAsset::Streamed(asset)
+                                                if stream_live || stream_offline =>
+                                            {
+                                                return daw_engine::WarpedLaneClip::new_streamed(
+                                                    placement,
+                                                    asset,
+                                                    self.sample_rate,
+                                                    params,
+                                                    mode,
+                                                    self.playhead_frame,
+                                                    map,
+                                                )
+                                                .map_err(|error| error.to_string());
+                                            }
+                                            AudioAsset::Streamed(_) => {
+                                                Arc::clone(&resident_pcm[&audio.source])
+                                            }
+                                        };
                                         match map {
                                             Some(map) => daw_engine::WarpedLaneClip::new_mapped(
                                                 placement,
-                                                Arc::clone(&asset.frames),
+                                                frames,
                                                 self.sample_rate,
                                                 params,
                                                 mode,
@@ -2971,7 +2995,7 @@ impl Studio {
                                             ),
                                             None => daw_engine::WarpedLaneClip::new(
                                                 placement,
-                                                Arc::clone(&asset.frames),
+                                                frames,
                                                 self.sample_rate,
                                                 params,
                                                 mode,

@@ -180,6 +180,14 @@ impl Studio {
                 changed = true;
             }
             }); });
+            if stretch_mode && warp.engine_rev == 1
+                && ui.button("upgrade pitch")
+                    .on_hover_text("use the more accurate pitch preset. changes this clip's rendered audio.")
+                    .clicked()
+            {
+                warp.engine_rev = daw_core::WARP_ENGINE_REV;
+                changed = true;
+            }
             if changed && self.arrangement_tracks_editable([track_id])
                 && let Some(target) = self.project.track_mut(track_id)
                     .and_then(|t| t.all_clips_mut().find(|c| c.id == clip.id))
@@ -277,9 +285,7 @@ impl Studio {
                     .saturating_sub(self.tick_to_frame(clip.start.ticks())).max(1);
                 let rate = audio.playback_rate();
                 let available = prepared.frames().saturating_sub(audio.source_offset_frames);
-                let resolved_map = if audio.timing_warp_settings().is_some()
-                    && matches!(prepared.asset.as_ref(), AudioAsset::Resident(_))
-                {
+                let resolved_map = if arrangement_warp_supported(audio, prepared) {
                     audio.warp.as_ref().and_then(|warp| {
                         resolved_warp_map(
                             warp,

@@ -30,10 +30,15 @@
 //! * **Determinism**: the worker's output for a given start position and
 //!   parameters is a pure function of the source (see `GridStretcher`), so an
 //!   offline render never depends on thread timing.
-//! * **Not supported yet**: reversed playback, loop-seam crossfades (the seam
-//!   partner is silent), streamed or disk-backed sources and mid-clip tempo
-//!   ramps (slice 5). Resident sources only. Loop wrap still plays a short
-//!   silent priming gap (see the slice-4 handoff).
+//! * **Sources**: the worker reads source PCM through [`WarpFrames`], either a
+//!   resident buffer or a streamed media cache (positional, checksummed reads
+//!   through a [`BlockingReader`] window, on the worker thread only). Both hand
+//!   the algorithm the same frames, so a streamed clip renders the same bits
+//!   as the same file held resident. A failed streamed read fails the voice
+//!   (silence in realtime, an error in export), never unwarped audio.
+//! * **Not supported yet**: reversed playback and loop-seam crossfades (the
+//!   seam partner is silent). Loop wrap still plays a short silent priming gap
+//!   (see the slice-4 handoff).
 //!
 //! Construction allocates and takes locks; build and drop on the control
 //! thread. Dropping never blocks on a worker.
@@ -50,6 +55,13 @@ use std::{
 use daw_stretch::GridStretcher;
 
 use super::{LaneClipPlacement, StereoFrame};
+use crate::media::{AssetId, BlockingReader, StreamedAsset};
+
+/// Frames a streamed source window holds (256 KiB per voice).
+const STREAM_WINDOW: usize = 1 << 15;
+/// Frames kept before a request when a streamed window is refilled, so the
+/// algorithm's overlapping analysis reads stay inside one window.
+const STREAM_BACKTRACK: u64 = 1 << 12;
 
 /// Ring length in clip-relative output frames (power of two).
 const RING_FRAMES: usize = 1 << 15;
@@ -100,6 +112,8 @@ pub struct WarpParams {
     pub speed: f64,
     /// Pitch shift in semitones, independent of `speed`.
     pub semitones: f32,
+    /// Selects the 20 ms Signalsmith interval for pitch-shifted audio.
+    pub accurate_pitch: bool,
     /// Seed of the phase randomisation beyond a 2x slow-down; must be a pure
     /// function of saved project data.
     pub seed: u32,
@@ -245,15 +259,151 @@ struct Attack {
     source: usize,
     output: u64,
     length: usize,
+    /// The attack's source PCM, copied at construction so the worker never
+    /// re-reads it from the source.
+    pcm: Box<[StereoFrame]>,
+}
+
+/// Source PCM as the warp worker reads it. Worker thread (and construction on
+/// the control thread) only; never called from the audio callback.
+trait WarpFrames: Send {
+    /// Source length in frames.
+    fn frame_count(&self) -> u64;
+    /// Writes frames from `start` into the two channel slices. Frames past the
+    /// end of the source are left untouched.
+    fn read(&mut self, start: u64, out: &mut [&mut [f32]]);
+    /// Copies frames from `start` into `out`; returns how many were copied.
+    fn read_frames(&mut self, start: u64, out: &mut [StereoFrame]) -> usize;
+    /// True once a read could not be served (the voice must then fail).
+    fn failed(&self) -> bool {
+        false
+    }
+}
+
+impl WarpFrames for Arc<[StereoFrame]> {
+    fn frame_count(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read(&mut self, start: u64, out: &mut [&mut [f32]]) {
+        read_source(self, start, out);
+    }
+
+    fn read_frames(&mut self, start: u64, out: &mut [StereoFrame]) -> usize {
+        let Ok(start) = usize::try_from(start) else {
+            return 0;
+        };
+        let available = self.get(start..).unwrap_or(&[]);
+        let count = available.len().min(out.len());
+        out[..count].copy_from_slice(&available[..count]);
+        count
+    }
+}
+
+/// A streamed media cache read through one reusable decode window.
+struct StreamedFrames {
+    reader: BlockingReader,
+    frames: u64,
+    window: Box<[StereoFrame]>,
+    start: u64,
+    len: usize,
+    failed: bool,
+}
+
+impl StreamedFrames {
+    fn new(asset: &StreamedAsset) -> io::Result<Self> {
+        Ok(Self {
+            reader: asset.blocking_reader()?,
+            frames: asset.source_frame_count(),
+            window: vec![StereoFrame::ZERO; STREAM_WINDOW].into_boxed_slice(),
+            start: 0,
+            len: 0,
+            failed: false,
+        })
+    }
+
+    /// Calls `copy(done, window_frames)` for each covered piece of
+    /// `[start, start + count)`, refilling the window as needed.
+    fn each(&mut self, start: u64, count: usize, mut copy: impl FnMut(usize, &[StereoFrame])) {
+        let count = self.frames.saturating_sub(start).min(count as u64) as usize;
+        let mut done = 0;
+        while done < count && !self.failed {
+            let at = start + done as u64;
+            if at < self.start || at - self.start >= self.len as u64 {
+                let from = at.saturating_sub(STREAM_BACKTRACK);
+                match self.reader.read_at(from, &mut self.window) {
+                    Ok(len) if from + len as u64 > at => {
+                        self.start = from;
+                        self.len = len;
+                    }
+                    // A failed or short read is permanent for this voice: no
+                    // retry in this slice. The voice stays failed (silent in
+                    // realtime, an export error) until the graph is rebuilt.
+                    _ => {
+                        self.failed = true;
+                        self.len = 0;
+                        return;
+                    }
+                }
+            }
+            let offset = (at - self.start) as usize;
+            let n = (count - done).min(self.len - offset);
+            copy(done, &self.window[offset..offset + n]);
+            done += n;
+        }
+    }
+}
+
+impl WarpFrames for StreamedFrames {
+    fn frame_count(&self) -> u64 {
+        self.frames
+    }
+
+    fn read(&mut self, start: u64, out: &mut [&mut [f32]]) {
+        let count = out[0].len();
+        let [left, right] = out else {
+            return;
+        };
+        self.each(start, count, |done, frames| {
+            for (i, frame) in frames.iter().enumerate() {
+                left[done + i] = frame.left;
+                right[done + i] = frame.right;
+            }
+        });
+    }
+
+    fn read_frames(&mut self, start: u64, out: &mut [StereoFrame]) -> usize {
+        let mut copied = 0;
+        self.each(start, out.len(), |done, frames| {
+            out[done..done + frames.len()].copy_from_slice(frames);
+            copied = done + frames.len();
+        });
+        if self.failed { 0 } else { copied }
+    }
+
+    fn failed(&self) -> bool {
+        self.failed
+    }
+}
+
+/// Identity of a warp voice's source, for graph state keys.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) enum WarpSourceKey {
+    Resident(usize),
+    Streamed(AssetId),
 }
 
 struct WarpSource {
-    pcm: Arc<[StereoFrame]>,
+    pcm: Box<dyn WarpFrames>,
     attacks: Vec<Attack>,
 }
 
 impl WarpSource {
-    fn new(pcm: Arc<[StereoFrame]>, map: Option<&WarpPlaybackMap>, rate: u32) -> Self {
+    fn new(
+        mut pcm: Box<dyn WarpFrames>,
+        map: Option<&WarpPlaybackMap>,
+        rate: u32,
+    ) -> io::Result<Self> {
         let mut attacks = Vec::new();
         if let Some(map) = map {
             let quiet = |f: &StereoFrame| f.left.abs().max(f.right.abs()) <= 1e-6;
@@ -261,25 +411,35 @@ impl WarpSource {
             // begin after silence and return to silence within ten milliseconds.
             let guard = (rate as usize / 1000).max(1);
             let limit = guard * 10;
+            let total = pcm.frame_count();
+            let mut window = vec![StereoFrame::ZERO; guard + limit + guard];
             for pair in map.anchors.windows(2) {
                 let point = pair[0];
                 let Ok(start) = usize::try_from(point.source_frame) else {
                     continue;
                 };
-                if start >= pcm.len()
-                    || quiet(&pcm[start])
-                    || !pcm[start.saturating_sub(guard)..start].iter().all(quiet)
-                {
+                if point.source_frame >= total {
                     continue;
                 }
-                let stop = pcm.len().min(start.saturating_add(limit + guard));
-                let Some(length) = pcm[start..stop]
+                let first = start.saturating_sub(guard);
+                let stop = usize::try_from(total)
+                    .unwrap_or(usize::MAX)
+                    .min(start.saturating_add(limit + guard));
+                let frames = &mut window[..stop - first];
+                if pcm.read_frames(first as u64, frames) != frames.len() || pcm.failed() {
+                    return Err(io::Error::other("could not read warp source attacks"));
+                }
+                let at = start - first;
+                if quiet(&frames[at]) || !frames[..at].iter().all(quiet) {
+                    continue;
+                }
+                let Some(length) = frames[at..]
                     .windows(guard)
                     .position(|w| w.iter().all(quiet))
                 else {
                     continue;
                 };
-                if pcm[start..start + length]
+                if frames[at..at + length]
                     .iter()
                     .any(|f| !(f.left.abs() <= 1.0 && f.right.abs() <= 1.0))
                     || length > limit
@@ -292,14 +452,19 @@ impl WarpSource {
                     source: start,
                     output: point.output_frame,
                     length,
+                    pcm: frames[at..at + length].into(),
                 });
             }
         }
-        Self { pcm, attacks }
+        Ok(Self { pcm, attacks })
     }
 
-    fn read(&self, start: u64, out: &mut [&mut [f32]]) {
-        read_source(&self.pcm, start, out);
+    fn failed(&self) -> bool {
+        self.pcm.failed()
+    }
+
+    fn read(&mut self, start: u64, out: &mut [&mut [f32]]) {
+        self.pcm.read(start, out);
         let end = start.saturating_add(out[0].len() as u64);
         let first = self
             .attacks
@@ -323,7 +488,7 @@ impl WarpSource {
             .partition_point(|a| a.output + a.length as u64 <= start);
         for a in self.attacks[first..].iter().take_while(|a| a.output < end) {
             for frame in start.max(a.output)..end.min(a.output + a.length as u64) {
-                let input = self.pcm[a.source + (frame - a.output) as usize];
+                let input = a.pcm[(frame - a.output) as usize];
                 let i = (frame - start) as usize;
                 left[i] += input.left;
                 right[i] += input.right;
@@ -370,8 +535,8 @@ struct Job {
 /// One prepared, warped Arrangement voice.
 pub struct WarpedLaneClip {
     pub(super) placement: LaneClipPlacement,
-    /// Identity of the source buffer (for graph state keys).
-    pub(super) source_id: usize,
+    /// Identity of the source (for graph state keys).
+    pub(super) source_id: WarpSourceKey,
     params: WarpParams,
     mode: WarpMode,
     map_points: Option<Arc<WarpPlaybackMap>>,
@@ -413,7 +578,17 @@ impl WarpedLaneClip {
             WarpMode::Realtime => playhead,
             WarpMode::Offline => placement.start_frame,
         };
-        Self::build(placement, source, sample_rate, params, mode, playhead, None)
+        let key = WarpSourceKey::Resident(source.as_ptr() as usize);
+        Self::build(
+            placement,
+            Box::new(source),
+            key,
+            sample_rate,
+            params,
+            mode,
+            playhead,
+            None,
+        )
     }
 
     /// Builds a voice using the same precompiled piecewise source/timeline map
@@ -437,9 +612,11 @@ impl WarpedLaneClip {
             WarpMode::Realtime => playhead,
             WarpMode::Offline => placement.start_frame,
         };
+        let key = WarpSourceKey::Resident(source.as_ptr() as usize);
         Self::build(
             placement,
-            source,
+            Box::new(source),
+            key,
             sample_rate,
             params,
             mode,
@@ -448,9 +625,49 @@ impl WarpedLaneClip {
         )
     }
 
+    /// Builds a voice that reads a streamed media cache instead of resident
+    /// PCM. Same timeline, pre-roll, seek and export rules (and the same bits)
+    /// as [`WarpedLaneClip::new`] / [`WarpedLaneClip::new_mapped`] over the
+    /// same frames. Control thread only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_streamed(
+        placement: LaneClipPlacement,
+        asset: &StreamedAsset,
+        sample_rate: u32,
+        params: WarpParams,
+        mode: WarpMode,
+        playhead: u64,
+        map: Option<Arc<WarpPlaybackMap>>,
+    ) -> io::Result<Self> {
+        if map.as_ref().is_some_and(|map| {
+            map.end_frame() != placement.end_frame.saturating_sub(placement.start_frame)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "warp schedule endpoint must match the clip duration",
+            ));
+        }
+        let playhead = match mode {
+            WarpMode::Realtime => playhead,
+            WarpMode::Offline => placement.start_frame,
+        };
+        Self::build(
+            placement,
+            Box::new(StreamedFrames::new(asset)?),
+            WarpSourceKey::Streamed(asset.id),
+            sample_rate,
+            params,
+            mode,
+            playhead,
+            map,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build(
         placement: LaneClipPlacement,
-        source: Arc<[StereoFrame]>,
+        source: Box<dyn WarpFrames>,
+        source_id: WarpSourceKey,
         sample_rate: u32,
         params: WarpParams,
         mode: WarpMode,
@@ -463,14 +680,22 @@ impl WarpedLaneClip {
                 "warped clips carry their speed in WarpParams, not ClipPlayback",
             ));
         }
-        let source_id = source.as_ptr() as usize;
         let length = placement.end_frame.saturating_sub(placement.start_frame);
-        let mut adapter = GridStretcher::new(2, sample_rate, params.seed)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let mut seam_adapter = GridStretcher::new(2, sample_rate, params.seed)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        adapter.set_tonality_hz(params.tonality_hz);
-        seam_adapter.set_tonality_hz(params.tonality_hz);
+        let make_adapter = || {
+            let preset =
+                if params.accurate_pitch && params.semitones.is_finite() && params.semitones != 0.0
+                {
+                    daw_stretch::Preset::PitchAccurate
+                } else {
+                    daw_stretch::Preset::DefaultSplit
+                };
+            let mut adapter = GridStretcher::with_preset(2, sample_rate, params.seed, preset)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            adapter.set_tonality_hz(params.tonality_hz);
+            Ok::<_, io::Error>(adapter)
+        };
+        let adapter = make_adapter()?;
+        let seam_adapter = make_adapter()?;
         let initial_speed = map
             .as_ref()
             .map_or(params.speed, |map| map.speed_for_quantum(0));
@@ -493,7 +718,7 @@ impl WarpedLaneClip {
         });
         let mut work = Work {
             adapter,
-            source: WarpSource::new(source, map.as_deref(), sample_rate),
+            source: WarpSource::new(source, map.as_deref(), sample_rate)?,
             geometry: Geometry {
                 source_offset: placement.source_offset_frames,
                 length,
@@ -808,6 +1033,9 @@ impl Work {
                 |start, out| self.source.read(start, out),
             );
         }
+        if self.source.failed() {
+            return self.fail(shared);
+        }
         if self.adapter.resets() != self.resets {
             // The chunk is damaged: restart at the position the algorithm
             // reports, and publish nothing from it.
@@ -871,13 +1099,14 @@ impl Work {
         params.speed = speed;
         let started = prime_adapter(
             &mut self.adapter,
-            &self.source,
+            &mut self.source,
             params,
             self.skip,
             source_frame,
             &mut self.left,
             &mut self.right,
         );
+        let started = started && !self.source.failed();
         if started {
             self.resets = self.adapter.resets();
             self.scheduled_quantum_output =
@@ -909,7 +1138,7 @@ impl Work {
         params.speed = speed;
         if !prime_adapter(
             &mut self.seam_adapter,
-            &self.source,
+            &mut self.source,
             params,
             skip,
             first,
@@ -941,6 +1170,9 @@ impl Work {
                     |start, out| self.source.read(start, out),
                 );
             }
+            if self.source.failed() {
+                return;
+            }
             self.source.mix_attacks(
                 target + done as u64,
                 &mut self.left[..n],
@@ -968,16 +1200,16 @@ impl Work {
 /// Starts `adapter` at `source_frame` and discards `skip` output frames.
 fn prime_adapter(
     adapter: &mut GridStretcher,
-    source: &WarpSource,
+    source: &mut WarpSource,
     params: WarpParams,
     skip: usize,
     source_frame: u64,
     left: &mut [f32],
     right: &mut [f32],
 ) -> bool {
-    let read = |start: u64, out: &mut [&mut [f32]]| source.read(start, out);
+    let mut read = |start: u64, out: &mut [&mut [f32]]| source.read(start, out);
     if adapter
-        .start(source_frame, params.speed, params.semitones, read)
+        .start(source_frame, params.speed, params.semitones, &mut read)
         .is_err()
     {
         return false;
@@ -985,7 +1217,7 @@ fn prime_adapter(
     let mut remaining = skip;
     while remaining > 0 {
         let n = remaining.min(CHUNK);
-        let _ = adapter.render(&mut [&mut left[..n], &mut right[..n]], read);
+        let _ = adapter.render(&mut [&mut left[..n], &mut right[..n]], &mut read);
         remaining -= n;
     }
     true
@@ -1069,14 +1301,20 @@ mod tests {
             left: 0.6,
             right: 0.4,
         });
-        let prepared = WarpSource::new(pcm.clone().into(), Some(&map), 48_000);
+        let source: Arc<[StereoFrame]> = pcm.clone().into();
+        let prepared = WarpSource::new(Box::new(source), Some(&map), 48_000).unwrap();
         assert_eq!(prepared.attacks.len(), 1);
         assert_eq!(prepared.attacks[0].length, 144);
         pcm[270].left = f32::NAN;
         assert!(
-            WarpSource::new(pcm.into(), Some(&map), 48_000)
-                .attacks
-                .is_empty()
+            WarpSource::new(
+                Box::new(Arc::<[StereoFrame]>::from(pcm)),
+                Some(&map),
+                48_000
+            )
+            .unwrap()
+            .attacks
+            .is_empty()
         );
     }
 
@@ -1151,11 +1389,13 @@ mod tests {
             speed,
             semitones,
             seed: 3,
+            accurate_pitch: false,
             tonality_hz: 0.0,
         };
         WarpedLaneClip::build(
             placement(start, 60_000, 0),
-            Arc::clone(source),
+            Box::new(Arc::clone(source)),
+            WarpSourceKey::Resident(source.as_ptr() as usize),
             RATE,
             params,
             mode,
@@ -1241,6 +1481,7 @@ mod tests {
             speed: 0.8,
             semitones: 1.0,
             seed: 3,
+            accurate_pitch: false,
             tonality_hz: 0.0,
         };
         let build = |playhead| {
@@ -1312,6 +1553,7 @@ mod tests {
                     speed: 1.0,
                     semitones: 0.0,
                     seed: 3,
+                    accurate_pitch: false,
                     tonality_hz: 0.0,
                 },
                 WarpMode::Offline,
@@ -1399,6 +1641,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 3,
+                accurate_pitch: false,
                 tonality_hz: 0.0,
             },
             WarpMode::Realtime,
@@ -1428,6 +1671,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 3,
+                accurate_pitch: false,
                 tonality_hz: 0.0,
             },
             WarpMode::Realtime,
@@ -1619,6 +1863,7 @@ mod tests {
                     speed: 1.0,
                     semitones: 0.0,
                     seed: 9,
+                    accurate_pitch: false,
                     tonality_hz: hz,
                 },
                 WarpMode::Offline,
@@ -1643,6 +1888,7 @@ mod tests {
                     speed: 1.0,
                     semitones: 5.0,
                     seed: 9,
+                    accurate_pitch: false,
                     tonality_hz: hz,
                 },
                 WarpMode::Offline,
@@ -1682,6 +1928,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 1,
+                accurate_pitch: false,
                 tonality_hz: 0.0,
             },
             WarpMode::Offline,
@@ -1702,5 +1949,284 @@ mod tests {
         }
         assert_eq!(lock(&LIVE).len(), before);
         assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Writes a 16-bit stereo WAV with tonal material, an isolated burst
+    /// starting at source frame 20 000 (silence on both sides) and tonal material again,
+    /// then loads it both resident and streamed through the media cache.
+    struct StreamedFixture {
+        root: std::path::PathBuf,
+        resident: Arc<[StereoFrame]>,
+        asset: Arc<crate::media::AudioAsset>,
+    }
+
+    impl Drop for StreamedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl StreamedFixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("rusty-warp-streamed-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join("source.wav");
+            let mut wav = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: RATE,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            let mut noise = 0x1234_5678u32;
+            for frame in 0..120_000usize {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let tone = (std::f32::consts::TAU * 440.0 * frame as f32 / RATE as f32).sin();
+                let jitter = (noise >> 16) as f32 / 65_536.0 - 0.5;
+                let d = frame as i64 - 20_000;
+                let (left, right) = if (18_000..22_000).contains(&frame) {
+                    if (0..144).contains(&d) {
+                        let w = (std::f32::consts::PI * (d + 1) as f32 / 146.0).sin();
+                        let v = w * (std::f32::consts::TAU * 3000.0 * d as f32 / RATE as f32).cos();
+                        (v * 0.7, v * 0.5)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (0.4 * tone + 0.1 * jitter, 0.3 * tone - 0.1 * jitter)
+                };
+                wav.write_sample((left * 32_000.0) as i16).unwrap();
+                wav.write_sample((right * 32_000.0) as i16).unwrap();
+            }
+            wav.finalize().unwrap();
+            let super::super::Source::Samples {
+                frames: resident, ..
+            } = crate::audio_file::decode_to_source(&path, RATE, 0).unwrap()
+            else {
+                panic!("expected resident source");
+            };
+            let mut loader =
+                crate::media::MediaLoader::new(root.join("cache"), true).with_resident_threshold(0);
+            let asset = loader.load(&path, RATE).unwrap();
+            assert!(matches!(
+                asset.as_ref(),
+                crate::media::AudioAsset::Streamed(_)
+            ));
+            Self {
+                root,
+                resident,
+                asset,
+            }
+        }
+
+        fn streamed(&self) -> &crate::media::StreamedAsset {
+            let crate::media::AudioAsset::Streamed(asset) = self.asset.as_ref() else {
+                unreachable!()
+            };
+            asset
+        }
+    }
+
+    /// Streamed/resident parity: a warped clip read from the streamed media
+    /// cache renders the same bits as the same file held resident, for a
+    /// ratio clip and a saved piecewise map (with an isolated attack), from the
+    /// export start, after seeks, and in the realtime pre-roll.
+    #[test]
+    fn stretch_streamed_resident_parity() {
+        let _serial = serial();
+        let fixture = StreamedFixture::new("parity");
+        let map = Arc::new(
+            WarpPlaybackMap::new(vec![
+                WarpMapPoint {
+                    output_frame: 0,
+                    source_frame: 0,
+                },
+                WarpMapPoint {
+                    output_frame: 16_000,
+                    source_frame: 20_000,
+                },
+                WarpMapPoint {
+                    output_frame: 60_000,
+                    source_frame: 68_400,
+                },
+            ])
+            .unwrap()
+            .with_authored_anchors(&[0, 16_000, 60_000])
+            .unwrap(),
+        );
+        let ratio = WarpParams {
+            speed: 1.3,
+            semitones: 2.0,
+            seed: 5,
+            accurate_pitch: true,
+            tonality_hz: 0.0,
+        };
+        let mapped = WarpParams {
+            speed: 1.0,
+            semitones: 2.0,
+            seed: 7,
+            accurate_pitch: true,
+            tonality_hz: 0.0,
+        };
+        let cases = [
+            (placement(1_000, 60_000, 5_000), ratio, None),
+            (placement(1_000, 60_000, 0), mapped, Some(Arc::clone(&map))),
+        ];
+        for (placement, params, map) in cases {
+            let resident = |mode, playhead| {
+                match &map {
+                    Some(map) => WarpedLaneClip::new_mapped(
+                        placement,
+                        Arc::clone(&fixture.resident),
+                        RATE,
+                        params,
+                        mode,
+                        playhead,
+                        Arc::clone(map),
+                    ),
+                    None => WarpedLaneClip::new(
+                        placement,
+                        Arc::clone(&fixture.resident),
+                        RATE,
+                        params,
+                        mode,
+                        playhead,
+                    ),
+                }
+                .unwrap()
+            };
+            let streamed = |mode, playhead| {
+                WarpedLaneClip::new_streamed(
+                    placement,
+                    fixture.streamed(),
+                    RATE,
+                    params,
+                    mode,
+                    playhead,
+                    map.clone(),
+                )
+                .unwrap()
+            };
+            let label = if map.is_some() { "mapped" } else { "ratio" };
+            // Export: the whole clip, then seeks back and forward.
+            let mut want_voice = resident(WarpMode::Offline, 0);
+            let mut got_voice = streamed(WarpMode::Offline, 0);
+            if map.is_some() {
+                assert_eq!(lock(&got_voice.job.work).source.attacks.len(), 1);
+                assert_eq!(lock(&want_voice.job.work).source.attacks.len(), 1);
+            }
+            let want = render(&mut want_voice, 1_000, 60_000);
+            let got = render(&mut got_voice, 1_000, 60_000);
+            assert!(want.iter().any(|f| f.left.abs() > 0.05), "{label}");
+            assert_eq!(bits(&got), bits(&want), "{label} export");
+            for target in [1_000 + 41_234u64, 1_000 + 7, 1_000 + 15_990] {
+                let want = render(&mut want_voice, target, 6_000);
+                let got = render(&mut got_voice, target, 6_000);
+                assert_eq!(bits(&got), bits(&want), "{label} seek {target}");
+            }
+            assert_eq!(got_voice.underruns(), 0);
+            assert!(!got_voice.worker_failed());
+            // Realtime: the pre-roll seeded before publication is identical.
+            let playhead = 1_000 + 33_333;
+            let mut want_voice = resident(WarpMode::Realtime, playhead);
+            let mut got_voice = streamed(WarpMode::Realtime, playhead);
+            let want = render(&mut want_voice, playhead, 4_096);
+            let got = render(&mut got_voice, playhead, 4_096);
+            assert!(want.iter().any(|f| f.left.abs() > 0.05), "{label} realtime");
+            assert_eq!(bits(&got), bits(&want), "{label} realtime pre-roll");
+        }
+    }
+
+    /// A streamed read failure after construction fails the voice: the export
+    /// returns an error and realtime plays silence, never unwarped audio.
+    #[test]
+    fn streamed_read_failure_fails_the_voice_and_the_export() {
+        let _serial = serial();
+        let truncate_cache = |fixture: &StreamedFixture| {
+            let cache = std::fs::read_dir(fixture.root.join("cache"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "f32"))
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(cache)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        };
+        let params = WarpParams {
+            speed: 1.3,
+            semitones: 0.0,
+            seed: 5,
+            accurate_pitch: false,
+            tonality_hz: 0.0,
+        };
+        // Export: the seeded lead reads fine, later reads fail.
+        let fixture = StreamedFixture::new("failure-export");
+        let voice = WarpedLaneClip::new_streamed(
+            placement(0, 60_000, 0),
+            fixture.streamed(),
+            RATE,
+            params,
+            WarpMode::Offline,
+            0,
+            None,
+        )
+        .unwrap();
+        truncate_cache(&fixture);
+        let mut builder = crate::graph::GraphBuilder::new(RATE);
+        builder
+            .add_node(crate::graph::NodeSpec::audio(
+                1,
+                super::super::Source::prepared_clip_lane(vec![
+                    super::super::LaneClipSource::Warped(Box::new(voice)),
+                ]),
+            ))
+            .add_node(crate::graph::NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let result =
+            crate::offline::render_offline_checked(builder.build().unwrap(), 60_000, &[], |_| {
+                Ok::<_, ()>(())
+            });
+        assert!(
+            matches!(
+                result,
+                Err(crate::offline::OfflineRenderError::WarpWorkerFailed)
+            ),
+            "a streamed read failure must fail the export"
+        );
+
+        // Realtime: once the worker fails, the voice is silent.
+        let fixture = StreamedFixture::new("failure-realtime");
+        let mut voice = WarpedLaneClip::new_streamed(
+            placement(0, 60_000, 0),
+            fixture.streamed(),
+            RATE,
+            params,
+            WarpMode::Realtime,
+            0,
+            None,
+        )
+        .unwrap();
+        truncate_cache(&fixture);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut position = 0;
+        while !voice.worker_failed() && std::time::Instant::now() < deadline {
+            let _ = render(&mut voice, position, 256);
+            position = (position + 256).min(59_000);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            voice.worker_failed(),
+            "the streamed read failure was not seen"
+        );
+        let after = render(&mut voice, 40_000, 4_096);
+        assert!(after.iter().all(|f| *f == StereoFrame::ZERO));
     }
 }

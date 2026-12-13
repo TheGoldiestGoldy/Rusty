@@ -2464,10 +2464,11 @@ fn round_ratio(n: i128, d: i128) -> Option<i128> {
 }
 
 /// Engine revision that saved warp settings were written against.
-pub const WARP_ENGINE_REV: u32 = 1;
+pub const WARP_ENGINE_REV: u32 = 2;
 
 fn default_warp_engine_rev() -> u32 {
-    WARP_ENGINE_REV
+    // Files that omit the revision predate the pitch accuracy preset.
+    1
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

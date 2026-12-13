@@ -61,6 +61,8 @@ pub enum Preset {
     DefaultSplit,
     /// Cheaper block and interval with split computation.
     Cheaper,
+    /// Default 120 ms window with a 20 ms interval for pitch accuracy.
+    PitchAccurate,
 }
 
 impl Preset {
@@ -68,6 +70,7 @@ impl Preset {
         match self {
             Self::DefaultSplit => 0,
             Self::Cheaper => 1,
+            Self::PitchAccurate => 2,
         }
     }
 }

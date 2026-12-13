@@ -10,30 +10,114 @@ use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_engine::{
     ClipPlayback, GraphBuilder, LaneClipPlacement, LaneClipSource, NodeSpec, Source, StereoFrame,
     WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip, create_engine,
+    media::{AudioAsset, MediaLoader},
 };
 
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
 
+const RATE: u32 = 48_000;
+const BLOCK: usize = 256;
+const BLOCK_TIME: Duration = Duration::from_nanos(BLOCK as u64 * 1_000_000_000 / RATE as u64);
+const WARMUP_BLOCKS: usize = 128;
+const MEASURED_BLOCKS: usize = 2_000;
+const OUTPUT_FRAMES: u64 = ((WARMUP_BLOCKS + MEASURED_BLOCKS) * BLOCK) as u64;
+
+fn source_sample(index: u64) -> f32 {
+    (std::f32::consts::TAU * 220.0 * index as f32 / RATE as f32).sin() * 0.1
+}
+
+fn source_frames() -> u64 {
+    (OUTPUT_FRAMES * 4).div_ceil(3) + u64::from(RATE)
+}
+
 #[test]
 fn sixteen_mapped_warps_meet_a_paced_48khz_callback() {
-    const RATE: u32 = 48_000;
-    const BLOCK: usize = 256;
-    const BLOCK_TIME: Duration = Duration::from_nanos(BLOCK as u64 * 1_000_000_000 / RATE as u64);
-    const WARMUP_BLOCKS: usize = 128;
-    const MEASURED_BLOCKS: usize = 2_000;
-
-    let output_frames = ((WARMUP_BLOCKS + MEASURED_BLOCKS) * BLOCK) as u64;
-    let source_frames = (output_frames * 4).div_ceil(3);
-    let source: Arc<[StereoFrame]> = (0..source_frames + u64::from(RATE))
+    let source: Arc<[StereoFrame]> = (0..source_frames())
         .map(|index| {
-            let sample = (std::f32::consts::TAU * 220.0 * index as f32 / RATE as f32).sin() * 0.1;
+            let sample = source_sample(index);
             StereoFrame {
                 left: sample,
                 right: sample,
             }
         })
         .collect();
+    paced_sixteen_voices("resident", |placement, params, schedule| {
+        WarpedLaneClip::new_mapped(
+            placement,
+            Arc::clone(&source),
+            RATE,
+            params,
+            WarpMode::Realtime,
+            0,
+            schedule,
+        )
+    });
+}
+
+/// The same paced workload with every voice reading a streamed media cache
+/// (disk reads on the warp workers). Unoptimized builds cannot verify the
+/// per-block media checksums fast enough for 16 paced voices, so this runs as
+/// a release gate (`cargo test --release`).
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "paced streamed workload needs an optimized build"
+)]
+fn sixteen_streamed_mapped_warps_meet_a_paced_48khz_callback() {
+    let dir = std::env::temp_dir().join(format!("rusty-warp16-stream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("source.wav");
+    let mut wav = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for index in 0..source_frames() {
+        let sample = source_sample(index);
+        wav.write_sample(sample).unwrap();
+        wav.write_sample(sample).unwrap();
+    }
+    wav.finalize().unwrap();
+    let mut loader = MediaLoader::new(dir.join("cache"), true).with_resident_threshold(0);
+    let asset = loader.load(&path, RATE).unwrap();
+    let AudioAsset::Streamed(asset) = asset.as_ref() else {
+        panic!("expected a streamed asset");
+    };
+    paced_sixteen_voices("streamed", |placement, params, schedule| {
+        WarpedLaneClip::new_streamed(
+            placement,
+            asset,
+            RATE,
+            params,
+            WarpMode::Realtime,
+            0,
+            Some(schedule),
+        )
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn paced_sixteen_voices(
+    label: &str,
+    voice: impl Fn(
+        LaneClipPlacement,
+        WarpParams,
+        Arc<WarpPlaybackMap>,
+    ) -> std::io::Result<WarpedLaneClip>,
+) {
+    // Both workloads use the process-wide 16-voice cap; run them one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let output_frames = OUTPUT_FRAMES;
     // A dense tempo-ramp schedule exercises the same lookup used by playback.
     let points = (0..=output_frames)
         .step_by(64)
@@ -51,7 +135,7 @@ fn sixteen_mapped_warps_meet_a_paced_48khz_callback() {
     builder.add_node(NodeSpec::master(MASTER));
     let mut underruns = Vec::with_capacity(16);
     for seed in 0..16 {
-        let voice = WarpedLaneClip::new_mapped(
+        let voice = voice(
             LaneClipPlacement {
                 start_frame: 0,
                 end_frame: output_frames,
@@ -63,16 +147,13 @@ fn sixteen_mapped_warps_meet_a_paced_48khz_callback() {
                 crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                 play: ClipPlayback::NORMAL,
             },
-            Arc::clone(&source),
-            RATE,
             WarpParams {
                 speed: 4.0 / 3.0,
-                semitones: 0.0,
+                semitones: if cfg!(debug_assertions) { 0.0 } else { -12.0 },
                 seed,
+                accurate_pitch: !cfg!(debug_assertions),
                 tonality_hz: 0.0,
             },
-            WarpMode::Realtime,
-            0,
             Arc::clone(&schedule),
         )
         .unwrap();
@@ -122,7 +203,7 @@ fn sixteen_mapped_warps_meet_a_paced_48khz_callback() {
         .map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed))
         .sum::<u32>();
     println!(
-        "WARP16 rate={RATE} callback={BLOCK} p50_ns={p50} p99_ns={p99} max_ns={max} deadline_ns={} misses={misses}/{MEASURED_BLOCKS} underruns={underruns}",
+        "WARP16 source={label} rate={RATE} callback={BLOCK} p50_ns={p50} p99_ns={p99} max_ns={max} deadline_ns={} misses={misses}/{MEASURED_BLOCKS} underruns={underruns}",
         BLOCK_TIME.as_nanos(),
     );
     assert!(peak > 0.001, "warp voices produced no audio");
@@ -135,6 +216,10 @@ fn sixteen_mapped_warps_meet_a_paced_48khz_callback() {
 /// Sixteen Beats clips (one per track) at a paced 48 kHz / 256-frame callback.
 /// Beats renders in the callback from slice tables built before publication.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "paced Beats workload needs an optimized build"
+)]
 fn sixteen_beats_voices_meet_a_paced_48khz_callback() {
     use daw_engine::BeatsLaneClip;
     const RATE: u32 = 48_000;

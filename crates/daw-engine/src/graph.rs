@@ -1103,6 +1103,7 @@ impl Source {
                             let params = clip.params();
                             params.speed.to_bits().hash(h);
                             params.semitones.to_bits().hash(h);
+                            params.accurate_pitch.hash(h);
                             params.seed.hash(h);
                             params.tonality_hz.to_bits().hash(h);
                             clip.mode().hash(h);
@@ -4683,6 +4684,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 1,
+                accurate_pitch: false,
                 tonality_hz: 0.0,
             };
             let voice = WarpedLaneClip::new(
@@ -4749,6 +4751,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 1,
+                accurate_pitch: false,
                 tonality_hz,
             };
             let voice = WarpedLaneClip::new(placement, Arc::clone(source), 48_000, params, mode, 0)

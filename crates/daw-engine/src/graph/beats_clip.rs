@@ -121,18 +121,24 @@ impl BeatsLaneClip {
             }
         };
         let begin = timing.source_at_output(0);
-        let end = timing.source_at_output(length).min(source.len() as u64);
+        let mapped_end = timing.source_at_output(length);
+        let end = mapped_end.min(source.len() as u64);
         if length == 0 || begin >= end {
             return Err(invalid("Beats clip has no source audio in its window"));
         }
+        let render_end = if end < mapped_end {
+            timing.output_at_source(end).clamp(1, length)
+        } else {
+            length
+        };
         let onsets = detect_onsets(&source, begin, end, sample_rate);
         let crossfade = ((CROSSFADE_SECONDS * f64::from(sample_rate)).round() as u64).max(1);
         let max_loop = ((MAX_TAIL_LOOP_SECONDS * f64::from(sample_rate)).round() as u64).max(2);
         let mut starts: Vec<(u64, u64)> = Vec::with_capacity(onsets.len() + 1);
         starts.push((begin, 0));
         for onset in onsets {
-            let output = timing.output_at_source(onset).min(length);
-            if output > starts.last().map_or(0, |&(_, o)| o) && output < length {
+            let output = timing.output_at_source(onset);
+            if output > starts.last().map_or(0, |&(_, o)| o) && output < render_end {
                 starts.push((onset, output));
             }
         }
@@ -141,7 +147,7 @@ impl BeatsLaneClip {
             .enumerate()
             .map(|(index, &(source_start, output_start))| {
                 let (source_end, output_end) =
-                    starts.get(index + 1).copied().unwrap_or((end, length));
+                    starts.get(index + 1).copied().unwrap_or((end, render_end));
                 let source_len = source_end - source_start;
                 let output_len = output_end - output_start;
                 let loop_len = (source_len / 2).min(max_loop);
@@ -187,7 +193,11 @@ impl BeatsLaneClip {
             .partition_point(|slice| slice.output_start <= relative)
             .saturating_sub(1);
         let slice = &self.slices[index];
-        let mut pcm = self.body(slice, relative - slice.output_start);
+        let elapsed = relative - slice.output_start;
+        if elapsed >= slice.output_len {
+            return StereoFrame::ZERO;
+        }
+        let mut pcm = self.body(slice, elapsed);
         if index > 0 {
             let previous = &self.slices[index - 1];
             pcm.add(self.tail(previous, relative - previous.output_start));
@@ -268,7 +278,9 @@ enum Timing<'a> {
 impl Timing<'_> {
     fn source_at_output(&self, output: u64) -> u64 {
         match *self {
-            Self::Ratio { offset, speed } => offset + (output as f64 * speed).round() as u64,
+            Self::Ratio { offset, speed } => {
+                offset.saturating_add((output as f64 * speed).round() as u64)
+            }
             Self::Map(points) => {
                 let end = points
                     .partition_point(|p| p.output_frame < output)
@@ -493,6 +505,24 @@ mod tests {
                 "frame {position}"
             );
         }
+    }
+
+    #[test]
+    fn beats_at_unity_matches_plain_playback_past_eof() {
+        let (source, _) = click_track();
+        let length = source.len() as u64 + SPACING;
+        let place = placement(length, 333);
+        let clip = BeatsLaneClip::new(place, Arc::clone(&source), RATE, 1.0, None).unwrap();
+        let plain = place.resident(Arc::clone(&source));
+        for position in 0..length {
+            assert_eq!(
+                clip.sample(position),
+                plain.sample(position),
+                "frame {position}"
+            );
+        }
+        let invalid = placement(length, u64::MAX - 1);
+        assert!(BeatsLaneClip::new(invalid, source, RATE, 1.0, None).is_err());
     }
 
     #[test]
