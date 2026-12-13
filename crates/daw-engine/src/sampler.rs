@@ -1486,7 +1486,7 @@ mod tests {
             zone(flat(4_800, 0.25), (60, 60), (0, 127), (1, 2)),
         ];
         let mut s = zoned(zones, daw_core::RoundRobinMode::Random, 7);
-        let mut pass = |s: &mut SamplerInstrument| {
+        let pass = |s: &mut SamplerInstrument| {
             let mut audio = Vec::new();
             for _ in 0..8 {
                 s.note_on(60, 100);

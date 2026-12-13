@@ -19,6 +19,132 @@ struct SamplerUi {
     pressed: Option<(u32, u8)>,
     /// Where the sampler was drawn last frame, for desktop file drops.
     drop_rect: Option<Rect>,
+    /// Where the zone map was drawn last frame, for multi-file drops.
+    zone_rect: Option<Rect>,
+    /// Selected zone row in the zone map.
+    selected_zone: Option<usize>,
+}
+
+/// Largest zone list the sampler keeps, matching the engine's match array.
+const MAX_SAMPLER_ZONES: usize = 256;
+
+/// Note name in a file stem, e.g. `Piano_C#4.wav` -> 61. The last valid
+/// token wins, so takes and numbers before the note do not matter.
+fn note_name_from_path(path: &Path) -> Option<u8> {
+    let stem = path.file_stem()?.to_string_lossy().to_uppercase();
+    let bytes = stem.as_bytes();
+    let mut found = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let letter = bytes[index];
+        index += 1;
+        let semitone = match letter {
+            b'C' => 0,
+            b'D' => 2,
+            b'E' => 4,
+            b'F' => 5,
+            b'G' => 7,
+            b'A' => 9,
+            b'B' => 11,
+            _ => continue,
+        };
+        let mut accidental = 0_i32;
+        if index < bytes.len() && bytes[index] == b'#' {
+            accidental = 1;
+            index += 1;
+        } else if index < bytes.len() && bytes[index] == b'B' {
+            accidental = -1;
+            index += 1;
+        }
+        if index < bytes.len() && bytes[index] == b'-' {
+            index += 1;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == start {
+            continue;
+        }
+        let Ok(octave) = stem[start..index].parse::<i32>() else {
+            continue;
+        };
+        let note = (octave + 1) * 12 + semitone + accidental;
+        if (0..=127).contains(&note) {
+            found = Some(note as u8);
+        }
+    }
+    found
+}
+
+/// MIDI note of a decoded sample: YIN on its mono mix, rounded.
+fn detected_note(frames: &[StereoFrame], rate: u32) -> Option<u8> {
+    let mono: Vec<f32> = frames
+        .iter()
+        .map(|frame| (frame.left + frame.right) * 0.5)
+        .collect();
+    let hz = daw_engine::analysis::detect_pitch_hz(&mono, rate)?;
+    let note = (69.0 + 12.0 * (hz / 440.0).log2()).round();
+    (0.0..=127.0).contains(&note).then_some(note as u8)
+}
+
+/// Zones for a batch of dropped files. YIN decides the key; a filename note
+/// name is the explicit alternative. Files landing on the same key join one
+/// round-robin group, so repeated hits alternate instead of doubling.
+fn zones_from_files(
+    paths: &[PathBuf],
+    mut frames: impl FnMut(&SampleRef) -> Option<Arc<[StereoFrame]>>,
+    rate: u32,
+    existing: &[SamplerZone],
+) -> Vec<SamplerZone> {
+    let mut groups: BTreeMap<u8, (u8, u8)> = BTreeMap::new();
+    for zone in existing {
+        if zone.key_low == zone.key_high && zone.group != 0 {
+            groups.insert(zone.key_low, (zone.group, zone.seq_position));
+        }
+    }
+    let mut next_group = existing
+        .iter()
+        .map(|zone| zone.group)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut zones = Vec::new();
+    for path in paths {
+        if existing.len() + zones.len() >= MAX_SAMPLER_ZONES {
+            break;
+        }
+        let sample = SampleRef::File { path: path.clone() };
+        let note = frames(&sample)
+            .and_then(|frames| detected_note(&frames, rate))
+            .or_else(|| note_name_from_path(path));
+        let Some(note) = note else { continue };
+        let (group, seq_position) = match groups.get_mut(&note) {
+            Some((group, position)) => {
+                *position = position.saturating_add(1);
+                (*group, *position)
+            }
+            None => {
+                let group = next_group;
+                next_group = next_group.saturating_add(1);
+                groups.insert(note, (group, 1));
+                (group, 1)
+            }
+        };
+        zones.push(SamplerZone {
+            sample,
+            key_low: note,
+            key_high: note,
+            vel_low: 0,
+            vel_high: 127,
+            root_note: note,
+            gain: 1.0,
+            tune_st: 0.0,
+            group,
+            seq_position,
+        });
+    }
+    zones
 }
 
 fn sampler_marker_value(state: &SamplerState, marker: SamplerMarker) -> f32 {
@@ -96,8 +222,8 @@ impl Studio {
         self.set_sampler_file(track_id, path);
     }
 
-    /// A desktop file dropped on the sampler panel loads into it. Returns
-    /// true when the drop was used.
+    /// A desktop file dropped on the sampler panel loads into it, or joins the
+    /// zone map when it lands there. Returns true when the drop was used.
     fn take_sampler_file_drop(&mut self, ctx: &egui::Context, path: &Path) -> bool {
         let Some(rect) = self.sampler_ui.drop_rect else { return false };
         let pointer = ctx.input(|input| input.pointer.latest_pos());
@@ -108,8 +234,44 @@ impl Studio {
         {
             return false;
         }
-        self.set_sampler_file(track_id, path.to_path_buf());
+        let on_zone_map = self
+            .sampler_ui
+            .zone_rect
+            .is_some_and(|zone| pointer.is_some_and(|pos| zone.contains(pos)));
+        if on_zone_map {
+            self.add_sampler_zones(track_id, &[path.to_path_buf()]);
+        } else {
+            self.set_sampler_file(track_id, path.to_path_buf());
+        }
         true
+    }
+
+    /// Add zones for dropped files in one project edit, so the gesture is one
+    /// undo step. Decoding waits here on the UI thread, never on the callback.
+    fn add_sampler_zones(&mut self, track_id: u64, paths: &[PathBuf]) {
+        self.native_samples.set_rate(self.sample_rate);
+        self.native_samples.retry_failed();
+        let rate = self.sample_rate;
+        let existing = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .map(|sampler| sampler.zones.clone())
+            .unwrap_or_default();
+        let zones = {
+            let cache = &mut self.native_samples;
+            zones_from_files(paths, |sample| cache.frames(sample, true), rate, &existing)
+        };
+        if zones.is_empty() {
+            self.status = "sampler: no pitch found for the dropped files".into();
+            return;
+        }
+        let added = zones.len();
+        self.edit_sampler(track_id, true, |state| state.zones.extend(zones));
+        self.status = format!("sampler: {added} zone(s) added");
     }
 
     fn draw_sampler_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
@@ -123,9 +285,12 @@ impl Studio {
             .unwrap_or_default();
         let mut edited = state.clone();
         let mut changed = false;
+        // Zone structure is baked into the graph, so it needs a rebuild.
+        let mut rebuild = false;
         let mut load = false;
         let mut clear = false;
         let mut key_target: Option<u8> = None;
+        self.sampler_ui.zone_rect = None;
         let playhead = self.instrument_key(track_id)
             .and_then(|key| self.sampler_handles.get(&key))
             .and_then(|handle| handle.playhead());
@@ -361,6 +526,176 @@ impl Studio {
                             .then(|| base.saturating_add(whites[index as usize]).min(127))
                     });
             }
+
+            // ---- zone map: keys across, velocity up. Drop files here to add
+            // zones; the engine picks them by key, velocity and round robin.
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("ZONE MAP").font(eg_mono(9.0)).color(EG_ASH));
+                let (label, tip) = match edited.round_robin {
+                    RoundRobinMode::Cycle => ("RR CYCLE", "round robin takes the next zone in a group."),
+                    RoundRobinMode::Random => ("RR RANDOM", "round robin takes a seeded random zone in a group."),
+                };
+                if chassis_key(ui, label, false, 72.0).on_hover_text(tip).clicked() {
+                    edited.round_robin = match edited.round_robin {
+                        RoundRobinMode::Cycle => RoundRobinMode::Random,
+                        RoundRobinMode::Random => RoundRobinMode::Cycle,
+                    };
+                    changed = true;
+                    rebuild = true;
+                }
+                if let Some(index) = self.sampler_ui.selected_zone
+                    && chassis_key(ui, "DELETE ZONE", false, 88.0)
+                        .on_hover_text("remove the selected zone.")
+                        .clicked()
+                {
+                    if index < edited.zones.len() {
+                        edited.zones.remove(index);
+                    }
+                    self.sampler_ui.selected_zone = None;
+                    changed = true;
+                    rebuild = true;
+                }
+            });
+            let map_width = ui.available_width().min(620.0);
+            let (map, map_response) =
+                ui.allocate_exact_size(Vec2::new(map_width, 84.0), Sense::click());
+            let painter = ui.painter_at(map);
+            let x_of = |key: f32| map.left() + (key / 128.0) * map.width();
+            let y_of =
+                |velocity: f32| map.bottom() - (velocity / 127.0).clamp(0.0, 1.0) * map.height();
+            painter.rect_filled(map, 2.0, EG_VOID.gamma_multiply(0.55));
+            for band in 1..4 {
+                let y = y_of(band as f32 * 32.0);
+                painter.line_segment(
+                    [Pos2::new(map.left(), y), Pos2::new(map.right(), y)],
+                    Stroke::new(1.0_f32, CHASSIS_EDGE.gamma_multiply(0.7)),
+                );
+            }
+            for key in (0..=127).step_by(12) {
+                let x = x_of(key as f32);
+                painter.line_segment(
+                    [Pos2::new(x, map.top()), Pos2::new(x, map.bottom())],
+                    Stroke::new(1.0_f32, CHASSIS_EDGE.gamma_multiply(0.5)),
+                );
+                painter.text(
+                    Pos2::new(x + 2.0, map.bottom() - 2.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    midi_note_name(key),
+                    eg_mono(7.5),
+                    CHASSIS_DIM,
+                );
+            }
+            let palette = [EG_EMBER, EG_BONE, EG_SMOKE, EG_ASH];
+            let selected = self.sampler_ui.selected_zone;
+            for (index, zone) in edited.zones.iter().enumerate() {
+                let rect = Rect::from_min_max(
+                    Pos2::new(
+                        x_of(f32::from(zone.key_low)),
+                        y_of(f32::from(zone.vel_high)),
+                    ),
+                    Pos2::new(
+                        x_of(f32::from(zone.key_high) + 1.0),
+                        y_of(f32::from(zone.vel_low)),
+                    ),
+                );
+                let color = palette[usize::from(zone.group.max(1)) % palette.len()];
+                painter.rect_filled(rect, 1.0, color.gamma_multiply(0.30));
+                painter.rect_stroke(
+                    rect,
+                    1.0,
+                    Stroke::new(if selected == Some(index) { 2.0 } else { 1.0_f32 }, color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if edited.zones.is_empty() {
+                painter.text(
+                    map.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "DROP FILES HERE TO MAKE ZONES",
+                    eg_mono(9.0),
+                    EG_ASH,
+                );
+            }
+            if map_response.clicked()
+                && let Some(pos) = map_response.interact_pointer_pos()
+            {
+                self.sampler_ui.selected_zone = edited
+                    .zones
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, zone)| {
+                        pos.x >= x_of(f32::from(zone.key_low))
+                            && pos.x <= x_of(f32::from(zone.key_high) + 1.0)
+                            && pos.y >= y_of(f32::from(zone.vel_high))
+                            && pos.y <= y_of(f32::from(zone.vel_low))
+                    })
+                    .map(|(index, _)| index);
+            }
+            self.sampler_ui.zone_rect = Some(map);
+            if let Some(index) = self.sampler_ui.selected_zone {
+                if let Some(zone) = edited.zones.get_mut(index) {
+                    ui.horizontal(|ui| {
+                        let mut key_low = f32::from(zone.key_low);
+                        if chassis_knob(ui, "zone-key-lo", "KEY LO", &mut key_low, 0.0..=127.0, 0.0,
+                            |v| midi_note_name(v.round() as u8), "lowest key of the selected zone.")
+                        {
+                            zone.key_low = (key_low.round() as u8).min(zone.key_high);
+                            changed = true;
+                            rebuild = true;
+                        }
+                        let mut key_high = f32::from(zone.key_high);
+                        if chassis_knob(ui, "zone-key-hi", "KEY HI", &mut key_high, 0.0..=127.0, 127.0,
+                            |v| midi_note_name(v.round() as u8), "highest key of the selected zone.")
+                        {
+                            zone.key_high = (key_high.round() as u8).max(zone.key_low);
+                            changed = true;
+                            rebuild = true;
+                        }
+                        let mut vel_low = f32::from(zone.vel_low);
+                        if chassis_knob(ui, "zone-vel-lo", "VEL LO", &mut vel_low, 0.0..=127.0, 0.0,
+                            |v| format!("{v:.0}"), "lowest velocity of the selected zone.")
+                        {
+                            zone.vel_low = (vel_low.round() as u8).min(zone.vel_high);
+                            changed = true;
+                            rebuild = true;
+                        }
+                        let mut vel_high = f32::from(zone.vel_high);
+                        if chassis_knob(ui, "zone-vel-hi", "VEL HI", &mut vel_high, 0.0..=127.0, 127.0,
+                            |v| format!("{v:.0}"), "highest velocity of the selected zone.")
+                        {
+                            zone.vel_high = (vel_high.round() as u8).max(zone.vel_low);
+                            changed = true;
+                            rebuild = true;
+                        }
+                        let mut root = f32::from(zone.root_note);
+                        if chassis_knob(ui, "zone-root", "ROOT", &mut root, 0.0..=127.0, 60.0,
+                            |v| midi_note_name(v.round() as u8), "key that plays the zone at its recorded pitch.")
+                        {
+                            zone.root_note = root.round().clamp(0.0, 127.0) as u8;
+                            changed = true;
+                            rebuild = true;
+                        }
+                        changed |= chassis_knob(ui, "zone-gain", "GAIN", &mut zone.gain, 0.0..=2.0, 1.0,
+                            |v| if v <= 0.0001 { "-INF".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) },
+                            "level of the selected zone.");
+                        changed |= chassis_knob(ui, "zone-tune", "TUNE", &mut zone.tune_st, -24.0..=24.0, 0.0,
+                            |v| format!("{:+.0} st", v.round()), "coarse pitch of the selected zone.");
+                        let mut group = f32::from(zone.group);
+                        if chassis_knob(ui, "zone-group", "RR", &mut group, 0.0..=255.0, 0.0,
+                            |v| if v < 0.5 { "OFF".into() } else { format!("{v:.0}") },
+                            "round-robin group; zones of one group alternate.")
+                        {
+                            zone.group = group.round() as u8;
+                            changed = true;
+                            rebuild = true;
+                        }
+                    });
+                } else {
+                    self.sampler_ui.selected_zone = None;
+                }
+            }
         });
         let panel = frame.response.rect;
         self.sampler_ui.drop_rect = Some(panel);
@@ -374,7 +709,7 @@ impl Studio {
             self.sampler_ui.pressed = key_target.and_then(|note| self.start_audition_note_velocity(note, 100));
         }
         if changed {
-            self.edit_sampler(track_id, false, |state| {
+            self.edit_sampler(track_id, rebuild, |state| {
                 let sample = state.sample.take();
                 *state = SamplerState { sample, ..edited };
             });
@@ -405,6 +740,151 @@ mod sampler_ui_tests {
         assert!(state.loop_start < state.loop_end);
         set_sampler_marker(&mut state, SamplerMarker::End, 0.5);
         assert!(state.loop_end <= state.end && state.loop_start <= state.loop_end);
+    }
+
+    fn sine(len: usize, hz: f32, rate: u32) -> Arc<[StereoFrame]> {
+        (0..len)
+            .map(|i| {
+                let value = (i as f32 * hz * std::f32::consts::TAU / rate as f32).sin() * 0.5;
+                StereoFrame {
+                    left: value,
+                    right: value,
+                }
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    #[test]
+    fn filename_note_names_are_read_from_the_stem() {
+        assert_eq!(note_name_from_path(Path::new("/x/Piano_C4.wav")), Some(60));
+        assert_eq!(note_name_from_path(Path::new("bass_A#2.wav")), Some(46));
+        assert_eq!(note_name_from_path(Path::new("pad_Bb3.wav")), Some(58));
+        assert_eq!(note_name_from_path(Path::new("no-note-here.wav")), None);
+    }
+
+    #[test]
+    fn zone_pitch_prefers_yin_and_falls_back_to_the_filename() {
+        let rate = 48_000;
+        let entries: Vec<(PathBuf, Arc<[StereoFrame]>)> = vec![
+            (PathBuf::from("/x/take1.wav"), sine(4_096, 440.0, rate)),
+            (PathBuf::from("/x/take2.wav"), sine(4_096, 440.0, rate)),
+            (
+                PathBuf::from("/x/Piano_C4.wav"),
+                vec![StereoFrame::default(); 4_096].into(),
+            ),
+            (
+                PathBuf::from("/x/mystery.wav"),
+                vec![StereoFrame::default(); 4_096].into(),
+            ),
+        ];
+        let paths: Vec<PathBuf> = entries.iter().map(|(path, _)| path.clone()).collect();
+        let zones = zones_from_files(
+            &paths,
+            |sample| match sample {
+                SampleRef::File { path } => entries
+                    .iter()
+                    .find(|(candidate, _)| candidate == path)
+                    .map(|(_, frames)| frames.clone()),
+                _ => None,
+            },
+            rate,
+            &[],
+        );
+        assert_eq!(zones.len(), 3, "mystery.wav has no pitch and no note name");
+        assert_eq!((zones[0].key_low, zones[0].key_high), (69, 69), "YIN A4");
+        assert_eq!((zones[1].key_low, zones[1].key_high), (69, 69));
+        assert_eq!((zones[0].group, zones[0].seq_position), (1, 1));
+        assert_eq!(
+            (zones[1].group, zones[1].seq_position),
+            (1, 2),
+            "the same pitch alternates"
+        );
+        assert_eq!(zones[2].key_low, 60, "filename note name");
+        assert_eq!(zones[2].group, 2, "a different pitch gets its own group");
+    }
+
+    #[test]
+    fn a_multi_file_zone_drop_is_one_undo_step() {
+        let dir = std::env::temp_dir().join(format!("rusty-zone-undo-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        // Two takes of C4 join one round robin; the rest are distinct keys.
+        let pitches = [261.63_f32, 261.63, 293.66, 329.63, 392.0];
+        let paths: Vec<PathBuf> = pitches
+            .iter()
+            .enumerate()
+            .map(|(index, hz)| {
+                let path = dir.join(format!("piano-{index}.wav"));
+                let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+                for i in 0..4_800 {
+                    let value =
+                        ((i as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0)
+                            as i16;
+                    writer.write_sample(value).unwrap();
+                }
+                writer.finalize().unwrap();
+                path
+            })
+            .collect();
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.open_in_sampler(paths[0].clone());
+        let track = studio.selected_track.unwrap();
+        let selection = studio.editor_selection();
+        // Commit the open as its own history step.
+        studio
+            .history
+            .observe_frame(&mut studio.project, selection.clone(), false, true);
+        studio
+            .history
+            .observe_frame(&mut studio.project, selection.clone(), false, false);
+        let before = studio.history.undo_len();
+
+        studio.add_sampler_zones(track, &paths);
+        let zones = studio
+            .project
+            .tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .map(|sampler| sampler.zones.clone())
+            .unwrap();
+        assert_eq!(zones.len(), 5, "five piano notes become five zones");
+        let keys: BTreeSet<u8> = zones.iter().map(|zone| zone.key_low).collect();
+        assert_eq!(keys, BTreeSet::from([60, 62, 64, 67]));
+        assert_eq!(zones[0].group, zones[1].group, "C4 takes share a group");
+        assert_eq!((zones[0].seq_position, zones[1].seq_position), (1, 2));
+        studio
+            .history
+            .observe_frame(&mut studio.project, selection.clone(), false, true);
+        studio
+            .history
+            .observe_frame(&mut studio.project, selection.clone(), false, false);
+        assert_eq!(
+            studio.history.undo_len(),
+            before + 1,
+            "one gesture, one step"
+        );
+
+        studio.history.undo(&mut studio.project, selection);
+        let after = studio
+            .project
+            .tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .map(|sampler| sampler.zones.len())
+            .unwrap();
+        assert_eq!(after, 0, "one undo removes every zone from the drop");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
