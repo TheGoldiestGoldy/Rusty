@@ -930,6 +930,14 @@ impl Source {
         }
     }
 
+    /// Transport Stop/Seek: restart an instrument's per-performance
+    /// sequencing state (round robin, seeded RNG) after its notes are off.
+    pub(crate) fn reset_performance(&mut self) {
+        if let Self::SoundFont { instrument } = self {
+            instrument.reset_performance();
+        }
+    }
+
     /// Channel-aware MIDI entry point. The existing single-part SoundFont
     /// source deliberately ignores the channel via `Instrument`'s default
     /// implementation, while sf-16 uses it to route each message to a part.
@@ -2712,6 +2720,7 @@ impl AudioGraph {
     pub fn reset(&mut self) {
         for node in &mut self.nodes {
             node.source.all_notes_off();
+            node.source.reset_performance();
             if let Some(chain) = &mut node.midi_fx {
                 chain.reset();
             }
@@ -5748,5 +5757,101 @@ mod soundfont_graph_routing_tests {
         graph.note_on(7, 64, 127);
         graph.all_notes_off(7);
         assert_eq!(graph.render_frame(2), StereoFrame::ZERO);
+    }
+
+    /// Transport Stop/Seek goes through `Graph::reset`, which must restart the
+    /// SAMPLER's round robin, not only silence its voices. Otherwise the next
+    /// play continues the old cycle and the same saved passage renders
+    /// differently.
+    #[test]
+    fn stop_and_seek_restart_the_sampler_round_robin() {
+        use crate::sampler::{
+            SamplerInstrument, SamplerParams, SamplerShared, SamplerZoneSample, SamplerZoneSet,
+        };
+        use std::sync::Arc;
+
+        let pcm = |level: f32| -> Arc<[StereoFrame]> {
+            (0..4_800)
+                .map(|_| StereoFrame {
+                    left: level,
+                    right: level,
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let zones = || {
+            let layer = |level: f32, position: u8| SamplerZoneSample {
+                frames: pcm(level),
+                key_low: 60,
+                key_high: 60,
+                vel_low: 0,
+                vel_high: 127,
+                root_note: 60,
+                gain: 1.0,
+                tune_st: 0.0,
+                group: 1,
+                seq_position: position,
+                region: None,
+                one_shot: false,
+            };
+            Arc::new(SamplerZoneSet::new(
+                vec![layer(0.5, 1), layer(0.2, 2)],
+                daw_core::RoundRobinMode::Cycle,
+                0,
+            ))
+        };
+        let build = || {
+            let mut builder = GraphBuilder::new(48_000);
+            let mut node = NodeSpec::midi(7);
+            node.source = Source::SoundFont {
+                instrument: Box::new(
+                    SamplerInstrument::new(
+                        48_000,
+                        None,
+                        SamplerShared::new(SamplerParams::default()),
+                    )
+                    .with_zones(Some(zones())),
+                ),
+            };
+            builder.add_node(node).add_node(NodeSpec::master(99));
+            builder.route(7, 99, 1.0);
+            builder.build().unwrap()
+        };
+        let play = |graph: &mut AudioGraph, frame: &mut u64| -> Vec<f32> {
+            graph.note_on(7, 60, 127);
+            let mut audio = Vec::new();
+            for _ in 0..64 {
+                audio.push(graph.render_frame(*frame).left);
+                *frame += 1;
+            }
+            graph.all_notes_off(7);
+            for _ in 0..640 {
+                graph.render_frame(*frame);
+                *frame += 1;
+            }
+            audio
+        };
+        let peak = |audio: &[f32]| audio.iter().fold(0.0_f32, |p, v| p.max(v.abs()));
+
+        let mut graph = build();
+        let mut frame = 0;
+        let first_hit = play(&mut graph, &mut frame);
+        graph.reset(); // Stop / Seek
+        let after_reset = play(&mut graph, &mut frame);
+        assert_eq!(
+            after_reset, first_hit,
+            "Stop/Seek restarts the round robin at position 1"
+        );
+
+        // The same two plays without the reset land on position 2, which
+        // proves the assertion above is not trivially true.
+        let mut unreset = build();
+        let mut unreset_frame = 0;
+        let unreset_first = play(&mut unreset, &mut unreset_frame);
+        let unreset_second = play(&mut unreset, &mut unreset_frame);
+        assert!(
+            peak(&unreset_second) < peak(&unreset_first) * 0.75,
+            "the uninterrupted cycle moved to round-robin position 2"
+        );
     }
 }

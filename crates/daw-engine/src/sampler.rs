@@ -1320,6 +1320,13 @@ impl Instrument for SamplerInstrument {
             voice.step = 1.0;
         }
     }
+
+    fn reset_performance(&mut self) {
+        // Stop/Seek must restart the round robin and its seeded RNG; the
+        // voices are already released by `all_notes_off`.
+        self.seq = [0; 128];
+        self.rng = self.zone_seed();
+    }
 }
 
 #[cfg(test)]
