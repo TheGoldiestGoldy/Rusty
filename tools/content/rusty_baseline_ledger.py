@@ -5,7 +5,7 @@
     rusty_baseline_ledger.py [--catalogue FILE] [--acceptance FILE] [--out FILE] [--check FILE]
 
 Derives, from the committed 400-A catalogue and acceptance files only, one row
-per installed pack (immutable revision, licence, hashes, accepted and rejected
+per installed pack (immutable revision, licence, hashes, candidate and rejected
 patch counts) and a ledger of every excluded patch with its reason. It never
 reads audio or the network, uses the standard library, and writes no
 timestamps or paths, so two runs give identical bytes.
@@ -26,13 +26,13 @@ TARGET_LOW, TARGET_HIGH = 400, 500
 
 
 def build(catalogue: dict, acceptance: dict) -> dict:
-    accepted: dict[str, int] = {}
+    candidate: dict[str, int] = {}
     rejected: dict[str, int] = {}
     excluded = []
     for patch in acceptance["patches"]:
         pack = patch["pack_id"]
         if patch["status"] == "candidate":
-            accepted[pack] = accepted.get(pack, 0) + 1
+            candidate[pack] = candidate.get(pack, 0) + 1
         else:
             rejected[pack] = rejected.get(pack, 0) + 1
             excluded.append({
@@ -62,10 +62,10 @@ def build(catalogue: dict, acceptance: dict) -> dict:
             "installed_bytes": pack["installed_bytes"],
             "pack_json_sha256": pack["pack_json_sha256"],
             "index_json_sha256": pack["index_json_sha256"],
-            "accepted_patches": accepted.get(pid, 0),
+            "candidate_patches": candidate.get(pid, 0),
             "rejected_patches": rejected.get(pid, 0),
         })
-    total = sum(accepted.values())
+    total = sum(candidate.values())
     return {
         "schema_version": 1,
         "generator": "rusty_baseline_ledger.py 1",
@@ -73,8 +73,8 @@ def build(catalogue: dict, acceptance: dict) -> dict:
         "packs": packs,
         "excluded": excluded,
         "summary": {
-            "accepted_patches": total,
-            "packs_with_accepted_patches": sum(1 for v in accepted.values() if v),
+            "candidate_patches": total,
+            "packs_with_candidate_patches": sum(1 for v in candidate.values() if v),
             "excluded_rows": len(excluded),
             "target_range": [TARGET_LOW, TARGET_HIGH],
             "gap_to_target_low": max(0, TARGET_LOW - total),

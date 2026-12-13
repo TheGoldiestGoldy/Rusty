@@ -1,12 +1,12 @@
 # Recorded catalogue expansion status (brief 400-C)
 
-Status on 13 December 2026: **expansion deferred**. The verified baseline is 279 accepted recorded patches in 11 of 15 installed packs. The 400 to 500 target is not reached (gap of 121 to the low end) and no number above 279 is claimed. No new source is approved and nothing was downloaded.
+Status on 13 December 2026: **expansion deferred**. The verified baseline is 279 candidate recorded patches (the 400-A audit result; none is called accepted until the 400-B playback sweeps pass) in 11 of 15 installed packs. The 400 to 500 target is not reached (gap of 121 to the low end) and no number above 279 is claimed. No new source is approved and nothing was downloaded.
 
 ## Verified baseline
 
-`docs/catalogue/recorded-baseline-v1.json` lists every installed pack with its pinned revision, licence, `pack.json` and `index.json` SHA-256, installed bytes, and accepted and rejected patch counts. It also lists the nine excluded rows (five rejected by the 400-A audit, four skipped because upstream ships no samples) with their reasons. Regenerate or check it with `python3 tools/content/rusty_baseline_ledger.py --check docs/catalogue/recorded-baseline-v1.json`. Every source in `CONTENT_SOURCES.json` is already installed, so the registry cannot supply more patches.
+`docs/catalogue/recorded-baseline-v1.json` lists every installed pack with its pinned revision, licence, `pack.json` and `index.json` SHA-256, installed bytes, and candidate and rejected patch counts. It also lists the nine excluded rows (five rejected by the 400-A audit, four skipped because upstream ships no samples) with their reasons. Regenerate or check it with `python3 tools/content/rusty_baseline_ledger.py --check docs/catalogue/recorded-baseline-v1.json`. Every source in `CONTENT_SOURCES.json` is already installed, so the registry cannot supply more patches.
 
-## Gaps by family (accepted patches)
+## Gaps by family (candidate patches)
 
 guitars 3, brass 14, world 16, basses 16, piano_keys 20, organs_accordions 28, mallets_bells 32, strings 34, woodwinds 45, percussion 71. Guitars are the thinnest family.
 
@@ -14,7 +14,7 @@ guitars 3, brass 14, world 16, basses 16, piano_keys 20, organs_accordions 28, m
 
 Lead: the sfzinstruments organisation listed on sfzinstruments.github.io. Read through the GitHub API only. Sizes are git repository sizes including history, not installed sizes. GitHub licence tags are hints; each pack still needs its licence evidence file read at a pinned commit before admission. Recording kind is unverified for every row (no README was read).
 
-| Repository | Family | Licence tag | Repo size (MB) | Status |
+| Repository | Family | Licence tag | Repo size (MiB) | Status |
 |---|---|---|---|---|
 | karoryfer.black-and-green-guitars | guitars | CC0-1.0 | 444 | lead |
 | karoryfer.emilyguitar | guitars | CC0-1.0 | 99 | lead |
@@ -42,8 +42,8 @@ Lead: the sfzinstruments organisation listed on sfzinstruments.github.io. Read t
 | jlearman.SteelDrum | mallets_bells | Unlicense | 38 | quarantine |
 | body_percussion | percussion | CC0-1.0 | 37 | lead |
 
-Batch 1 totals about 5.6 GB of git data for the 23 leads. That is more than the 40 GB storage stop line allows alongside current usage, so a download would need an explicit owner approval of source list and size, a pruned fetch, and a storage check. Two rows are quarantined now: Project16Rickenbacker4001 has no licence tag, and jlearman.SteelDrum is Unlicense, which is not on the allowlist. Repositories with no licence tag or NOASSERTION elsewhere in the organisation were not listed.
+Batch 1 totals about 5.9 GB (decimal) of git data for the 23 leads. That is more than the 40 GB storage stop line allows alongside current usage, so a download would need an explicit owner approval of source list and size, a pruned fetch, and a storage check. Two rows are quarantined now: Project16Rickenbacker4001 has no licence tag, and jlearman.SteelDrum is Unlicense, which is not on the allowlist. Repositories with no licence tag or NOASSERTION elsewhere in the organisation were not listed.
 
 ## What approval would unlock
 
-An owner decision on the 23 leads (or a subset) lets `rusty_content.py` add them to the registry with pinned commits, build packs, run `rusty_catalogue.py` and `rusty-sfz-check`, and admit each patch that passes. Expect fewer than 121 new accepted patches from this batch alone; the count is only known after admission.
+An owner decision on the 23 leads (or a subset) lets `rusty_content.py` add them to the registry with pinned commits, build packs, run `rusty_catalogue.py` and `rusty-sfz-check`, and admit each patch that passes. How many patches this adds is only known after admission.

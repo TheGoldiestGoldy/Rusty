@@ -28,8 +28,8 @@ class BaselineLedger(unittest.TestCase):
     def test_counts_sorting_and_reasons(self):
         data = ledger.build(*self.fixture())
         self.assertEqual([p["pack_id"] for p in data["packs"]], ["a", "b"])
-        self.assertEqual([(p["accepted_patches"], p["rejected_patches"]) for p in data["packs"]], [(1, 1), (1, 0)])
-        self.assertEqual(data["summary"]["accepted_patches"], 2)
+        self.assertEqual([(p["candidate_patches"], p["rejected_patches"]) for p in data["packs"]], [(1, 1), (1, 0)])
+        self.assertEqual(data["summary"]["candidate_patches"], 2)
         self.assertEqual(data["summary"]["gap_to_target_low"], 398)
         self.assertEqual([(r["pack_id"], r["kind"], r["reason"]) for r in data["excluded"]],
                          [("a", "rejected", "synthetic"), ("b", "skipped", "no samples")])
@@ -45,7 +45,7 @@ class BaselineLedger(unittest.TestCase):
         expected = ledger.render(ledger.build(catalogue, acceptance))
         self.assertEqual((REPO / "docs/catalogue/recorded-baseline-v1.json").read_text(), expected)
         data = json.loads(expected)
-        self.assertEqual(data["summary"]["accepted_patches"], 279)
+        self.assertEqual(data["summary"]["candidate_patches"], 279)
         self.assertEqual(len(data["packs"]), 15)
 
 

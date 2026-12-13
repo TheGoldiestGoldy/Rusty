@@ -2,8 +2,15 @@
 
 ## 13 December 2026: Recorded catalogue baseline (brief 400-C)
 
-- Add `docs/catalogue/recorded-baseline-v1.json`: every installed pack with its pinned revision, licence, hashes and accepted patch count (279 recorded patches), plus the nine excluded rows with reasons. `tools/content/rusty_baseline_ledger.py --check` keeps it in step with the catalogue.
+- Add `docs/catalogue/recorded-baseline-v1.json`: every installed pack with its pinned revision, licence, hashes and candidate patch count (279 candidates; none is accepted until the 400-B sweeps pass), plus the nine excluded rows with reasons. `tools/content/rusty_baseline_ledger.py --check` keeps it in step with the catalogue.
 - Add a dry run of 25 candidate repositories and the expansion status. Growth toward 400 patches waits on a source and size decision; nothing was downloaded.
+## 13 December 2026: Real instruments browser (brief 400-B)
+
+- The library opens on REAL: only recorded acoustic and electric patches that passed the catalogue audit (279 of 284 factory patches), filtered by instrument family. ALL still shows everything installed.
+- Selecting a patch shows its family, recording kind, memory use and voices. LOAD ON TRACK assigns the existing MULTI-SAMPLER in one undoable step. Nothing is downloaded or substituted.
+- Instrument loads now run one at a time under a shared memory budget (the smaller of 4 GiB and a quarter of RAM, or 1 GiB when RAM is unknown). A load that does not fit is refused before decoding, with a message, and instruments already on tracks are never evicted.
+- A track that names a pack that is not installed keeps its reference and shows the pack, its size and the install command.
+- No project schema change.
 
 ## 12 December 2026: Beats warp mode (brief 240 slice 7)
 

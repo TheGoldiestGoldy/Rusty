@@ -217,7 +217,7 @@ impl Studio {
             .map(|take| recording_elapsed(take.progress_frames, self.sample_rate));
         eg_panel_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("INPUT").font(eg_display(13.0)).color(EG_BONE));
+                eg_heading(ui, "INPUT", eg_display(13.0), EG_PHOSPHOR);
                 self.track_input_dropdown(ui, track_id);
                 let armed = self
                     .project
@@ -283,7 +283,7 @@ impl Studio {
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("SINE").font(eg_display(13.0)).color(EG_BONE));
+                            eg_heading(ui, "SINE", eg_display(13.0), EG_PHOSPHOR);
                             ui.label(egui::RichText::new("default voice").font(eg_mono(9.0)).color(EG_ASH));
                         });
                         ui.add(egui::Label::new(egui::RichText::new("drag a synth here from the library to swap it.")
@@ -350,7 +350,7 @@ impl Studio {
                         egui::Label::new(
                             egui::RichText::new(name.to_uppercase())
                                 .font(eg_display(13.0))
-                                .color(if saved.enabled { EG_BONE } else { EG_SMOKE }),
+                                .color(if saved.enabled { EG_PHOSPHOR } else { EG_SMOKE }),
                         )
                         .sense(Sense::click()),
                     )

@@ -524,7 +524,7 @@ impl Studio {
         // Ember/Grid toolbar: display-face title, keys for toggles, mono
         // labels that whisper and values that speak.
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("PIANO ROLL").font(eg_display(13.0)).color(EG_BONE));
+            eg_heading(ui, "PIANO ROLL", eg_display(13.0), EG_PHOSPHOR);
             ui.label(egui::RichText::new(format!("{:02} NOTES", roll.notes.len()))
                 .font(eg_mono(9.5)).color(EG_ASH))
                 .help("NOTES", "number of editable notes in the open clips.");

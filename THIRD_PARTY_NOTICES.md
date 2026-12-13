@@ -22,8 +22,9 @@ python3 scripts/generate-third-party-notices.py
 
 | Asset | Licence | Source | Licence file |
 |---|---|---|---|
-| Archivo Medium, Archivo Expanded ExtraBold | SIL OFL 1.1 | The Archivo Project Authors (Omnibus-Type), via Google Fonts | `assets/fonts/OFL-Archivo.txt` |
-| IBM Plex Mono Regular and Medium | SIL OFL 1.1 | IBM Corp., via Google Fonts | `assets/fonts/OFL-IBMPlexMono.txt` |
+| Familjen Grotesk Medium and Bold | SIL OFL 1.1 | The Familjen Grotesk Project Authors, via Google Fonts | `assets/fonts/OFL-FamiljenGrotesk.txt` |
+| Doto Black | SIL OFL 1.1 | The Doto Project Authors (Oliver Lalan), via Google Fonts | `assets/fonts/OFL-Doto.txt` |
+| Red Hat Mono Regular and Medium | SIL OFL 1.1 | The Red Hat Project Authors, via Google Fonts | `assets/fonts/OFL-RedHatMono.txt` |
 | egui default fonts (Hack, Ubuntu Light, Noto Emoji, emoji-icon-font) | MIT/Apache-2.0, OFL-1.1, Ubuntu Font Licence 1.0 | `epaint_default_fonts` crate | in `THIRD_PARTY_LICENSES.txt` |
 
 The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.md`.

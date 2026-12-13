@@ -1,10 +1,11 @@
 /* Rusty manual. Ember/Grid on true black: no grey panels, 1.5px edges,
    ember accents, square boxes, no glow or shadow. Tokens mirror
    crates/daw-ui/src/ember_grid.rs. */
-@font-face { font-family: "Archivo Expanded"; src: url(../fonts/ArchivoExpanded-ExtraBold.ttf) format("truetype"); font-weight: 800; font-display: swap; }
-@font-face { font-family: "Archivo"; src: url(../fonts/Archivo-Medium.ttf) format("truetype"); font-weight: 500; font-display: swap; }
-@font-face { font-family: "Plex Mono"; src: url(../fonts/IBMPlexMono-Regular.ttf) format("truetype"); font-weight: 400; font-display: swap; }
-@font-face { font-family: "Plex Mono"; src: url(../fonts/IBMPlexMono-Medium.ttf) format("truetype"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "Doto"; src: url(../fonts/Doto-Black.ttf) format("truetype"); font-weight: 100 900; unicode-range: U+0000-002B, U+002D, U+002F-10FFFF; /* Doto draws . and , as plus signs; punctuation falls back */ font-display: swap; }
+@font-face { font-family: "Familjen Grotesk"; src: url(../fonts/FamiljenGrotesk-Medium.ttf) format("truetype"); font-weight: 100 599; font-display: swap; }
+@font-face { font-family: "Familjen Grotesk"; src: url(../fonts/FamiljenGrotesk-Bold.ttf) format("truetype"); font-weight: 600 900; font-display: swap; }
+@font-face { font-family: "Red Hat Mono"; src: url(../fonts/RedHatMono-Regular.ttf) format("truetype"); font-weight: 100 400; font-display: swap; }
+@font-face { font-family: "Red Hat Mono"; src: url(../fonts/RedHatMono-Medium.ttf) format("truetype"); font-weight: 500 900; font-display: swap; }
 
 :root {
   --void: #000;
@@ -18,9 +19,10 @@
   --ember-hi: #ff8f52;
   --amber: #ffb01f;
   --w: 1.5px;
-  --display: "Archivo Expanded", "Archivo", system-ui, sans-serif;
-  --body: "Archivo", system-ui, sans-serif;
-  --mono: "Plex Mono", ui-monospace, monospace;
+  --display: "Doto", "Red Hat Mono", "Familjen Grotesk", system-ui, sans-serif; /* dot-matrix: 26px and up only */
+  --label: "Familjen Grotesk", system-ui, sans-serif;
+  --body: "Familjen Grotesk", system-ui, sans-serif;
+  --mono: "Red Hat Mono", ui-monospace, monospace;
   color-scheme: dark;
 }
 
@@ -52,7 +54,7 @@ code { font: 400 .88em var(--mono); color: var(--ember-hi); }
   max-width: 1132px; margin: 0 auto; padding: 12px 24px;
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
 }
-.wordmark { font: 800 21px var(--display); color: var(--bone); text-decoration: none; letter-spacing: .01em; }
+.wordmark { font: 800 21px var(--label); color: var(--bone); text-decoration: none; letter-spacing: .01em; }
 .wordmark span { color: var(--ember); }
 .bar nav { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .bar nav a { font: 500 13px var(--mono); color: var(--ash); text-decoration: none; }
@@ -112,7 +114,7 @@ figure { margin: 0; }
 .chap-head { display: flex; align-items: baseline; gap: 18px; margin-bottom: 24px; }
 .chap-no { font: 500 15px var(--mono); color: var(--ember); }
 h2 { font: 800 clamp(30px, 4.2vw, 46px)/1.08 var(--display); color: var(--bone); margin: 0; letter-spacing: -.01em; text-transform: lowercase; }
-h3 { font: 800 20px/1.25 var(--display); color: var(--bone); margin: 56px 0 10px; text-transform: lowercase; }
+h3 { font: 800 20px/1.25 var(--label); color: var(--bone); margin: 56px 0 10px; text-transform: lowercase; }
 .lede { font-size: 21px; line-height: 1.55; color: var(--bone); max-width: 60ch; margin: 0 0 28px; text-wrap: pretty; }
 .chap p { max-width: 68ch; margin: 0 0 18px; text-wrap: pretty; }
 .chap ul, .chap ol { max-width: 68ch; padding-left: 1.2em; margin: 0 0 20px; }

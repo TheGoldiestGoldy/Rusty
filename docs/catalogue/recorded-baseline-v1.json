@@ -59,7 +59,7 @@
   "generator": "rusty_baseline_ledger.py 1",
   "packs": [
     {
-      "accepted_patches": 1,
+      "candidate_patches": 1,
       "index_json_sha256": "9cc69e77d5856e860e584d025fc83770fe941707ba78b1df6c44ec20f3e4b6fb",
       "installed_bytes": 24501225,
       "license_spdx": "CC0-1.0",
@@ -72,7 +72,7 @@
       "source_url": "https://github.com/sfzinstruments/ganjo"
     },
     {
-      "accepted_patches": 4,
+      "candidate_patches": 4,
       "index_json_sha256": "cd187af0670056504c5ec861d38326ecf856dae764f27b75f92bd9c227e5833d",
       "installed_bytes": 345335779,
       "license_spdx": "CC0-1.0",
@@ -85,7 +85,7 @@
       "source_url": "https://github.com/sfzinstruments/karoryfer.fashionbass"
     },
     {
-      "accepted_patches": 7,
+      "candidate_patches": 7,
       "index_json_sha256": "c806a337c462c5c390305925403a35153aa1370b2e1683dee4be7f9a19ac043c",
       "installed_bytes": 190765656,
       "license_spdx": "CC0-1.0",
@@ -98,7 +98,7 @@
       "source_url": "https://github.com/sfzinstruments/karoryfer.growlybass"
     },
     {
-      "accepted_patches": 5,
+      "candidate_patches": 5,
       "index_json_sha256": "671ebca7c87cc5fddcad980543cd0935823c5f2df6eb598c2a5c52549845f8f9",
       "installed_bytes": 174247308,
       "license_spdx": "CC0-1.0",
@@ -111,7 +111,7 @@
       "source_url": "https://github.com/sfzinstruments/karoryfer.swagbass"
     },
     {
-      "accepted_patches": 1,
+      "candidate_patches": 1,
       "index_json_sha256": "b10d9cc0db4c5aab58457791283ce1473a9c8ef3c1173501fff2715488043eb1",
       "installed_bytes": 549978502,
       "license_spdx": "CC0-1.0",
@@ -124,7 +124,7 @@
       "source_url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-nylon-guitar-v1.0.0/meta-open-sound-meta-nylon-guitar-wav.zip"
     },
     {
-      "accepted_patches": 1,
+      "candidate_patches": 1,
       "index_json_sha256": "ac94d3893f23f248956b9495ce5a79ff42279431c8179f10615a776bcc568da0",
       "installed_bytes": 891662004,
       "license_spdx": "CC0-1.0",
@@ -137,7 +137,7 @@
       "source_url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-piano-v1.0.0/meta-open-sound-meta-piano-wav.zip"
     },
     {
-      "accepted_patches": 1,
+      "candidate_patches": 1,
       "index_json_sha256": "eaef996b3902af1a0865dbfee7b07052d03aac6ef3925863fdbcc781592739bc",
       "installed_bytes": 845308614,
       "license_spdx": "CC0-1.0",
@@ -150,7 +150,7 @@
       "source_url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-steel-guitar-v1.0.0/meta-open-sound-meta-steel-guitar-wav.zip"
     },
     {
-      "accepted_patches": 0,
+      "candidate_patches": 0,
       "index_json_sha256": "3376bf8ffb19c4812f15475db3c4565a73d1a2fddac2164deec413b037f2d5aa",
       "installed_bytes": 1535059,
       "license_spdx": "CC0-1.0",
@@ -163,7 +163,7 @@
       "source_url": "https://github.com/octalmusic/octal-samples"
     },
     {
-      "accepted_patches": 0,
+      "candidate_patches": 0,
       "index_json_sha256": "c3ae98e733b65ead07b2dc6db3433a3e472a05925cc7849a2e62d152c37d2e9f",
       "installed_bytes": 415617991,
       "license_spdx": "CC-BY-4.0",
@@ -176,7 +176,7 @@
       "source_url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/oculus-audio-pack-v1.0.0/meta-open-sound-oculus-audio-pack-wav.zip"
     },
     {
-      "accepted_patches": 0,
+      "candidate_patches": 0,
       "index_json_sha256": "dae0298ea5623c099fe1ce5a09bdda54341139b1e8bc39c0324a4ca2a1f6709f",
       "installed_bytes": 9879269,
       "license_spdx": "CC0-1.0",
@@ -189,7 +189,7 @@
       "source_url": "https://github.com/august-byrne/phazite-sounds"
     },
     {
-      "accepted_patches": 8,
+      "candidate_patches": 8,
       "index_json_sha256": "f4d2526e21a0cfb5a822769f460c91a491e78a5b4ef647956cd32dc27f1fb706",
       "installed_bytes": 501996106,
       "license_spdx": "CC-BY-SA-3.0",
@@ -202,7 +202,7 @@
       "source_url": "https://archive.org/download/SalamanderDrumkit/salamanderDrumkit.tar.bz2"
     },
     {
-      "accepted_patches": 2,
+      "candidate_patches": 2,
       "index_json_sha256": "fa8ec4555e936c7389d9505042c3f309092c63fb97c6eefac576339c2620dc8d",
       "installed_bytes": 1961095644,
       "license_spdx": "CC-BY-3.0",
@@ -215,7 +215,7 @@
       "source_url": "https://archive.org/download/SalamanderGrandPianoV3/SalamanderGrandPianoV3_48khz24bit.tar.bz2"
     },
     {
-      "accepted_patches": 0,
+      "candidate_patches": 0,
       "index_json_sha256": "58bb9390368fa5d5caba768ef40de3194c946e30b95df888fee0df4a21f908fa",
       "installed_bytes": 270695534,
       "license_spdx": "CC0-1.0",
@@ -228,7 +228,7 @@
       "source_url": "https://github.com/stargatedaw/stargate-sample-pack"
     },
     {
-      "accepted_patches": 174,
+      "candidate_patches": 174,
       "index_json_sha256": "95b381f4104d3347f866be8619bd31bfd1dd6a480ce8f146405a5ef716780dd8",
       "installed_bytes": 6155673624,
       "license_spdx": "CC0-1.0",
@@ -241,7 +241,7 @@
       "source_url": "https://github.com/sgossner/VCSL"
     },
     {
-      "accepted_patches": 75,
+      "candidate_patches": 75,
       "index_json_sha256": "d9f0f7cb276901d02597d8a6aae4bd7336318f7dd1a8fd35f6fd6da2bb4939af",
       "installed_bytes": 3180992852,
       "license_spdx": "CC0-1.0",
@@ -256,11 +256,11 @@
   ],
   "schema_version": 1,
   "summary": {
-    "accepted_patches": 279,
+    "candidate_patches": 279,
     "excluded_rows": 9,
     "expansion": "deferred: no new source is approved and no download is authorised",
     "gap_to_target_low": 121,
-    "packs_with_accepted_patches": 11,
+    "packs_with_candidate_patches": 11,
     "target_range": [
       400,
       500

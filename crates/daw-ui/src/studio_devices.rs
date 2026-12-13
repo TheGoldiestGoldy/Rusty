@@ -578,7 +578,7 @@ impl Studio {
                         );
                         let title = egui::RichText::new(effect.kind.label().to_uppercase())
                             .font(eg_display(13.0))
-                            .color(if effect.enabled { EG_BONE } else { EG_SMOKE });
+                            .color(if effect.enabled { EG_PHOSPHOR } else { EG_SMOKE });
                         if let Some(order) = &group_order {
                             let key = TrackEffectRef::Builtin(effect.uid);
                             let mut selection = RackCardSelection::read(ui.ctx(), id);

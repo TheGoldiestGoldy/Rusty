@@ -425,7 +425,7 @@ impl Studio {
     fn mixer_editor(&mut self, ui: &mut egui::Ui) {
         let sections_open = self.mixer_sections_open;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("MIXER").font(eg_display(14.0)).color(EG_BONE));
+            eg_heading(ui, "MIXER", eg_display(14.0), EG_PHOSPHOR);
             ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_EMBER));
             ui.add_space(10.0);
             if ui.small_button(eg_legend("+ RETURN")).help("ADD RETURN",

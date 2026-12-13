@@ -5116,14 +5116,15 @@ impl eframe::App for Studio {
                 },
             );
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(if self.view == View::Arrangement {
+                eg_heading(
+                    ui,
+                    if self.view == View::Arrangement {
                         "ARRANGEMENT"
                     } else {
                         "SESSION"
-                    })
-                    .font(eg_display(15.0))
-                    .color(EG_BONE),
+                    },
+                    eg_display(15.0),
+                    EG_PHOSPHOR,
                 );
                 ui.label(
                     egui::RichText::new(if self.view == View::Arrangement {
