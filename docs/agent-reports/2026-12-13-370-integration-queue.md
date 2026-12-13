@@ -27,6 +27,12 @@
 - `EFFECT_PARAM_COUNT` is still 57, `CURRENT_SCHEMA_VERSION` is 18 and `effects/` holds only `spatial.rs`. No ID or kind collision so far.
 - This is not the integration base. The coordinator's SHA is.
 
+### Drift observed on 13 December, 23:05 UTC
+
+- `main` is now `e2a319e6f3abe67a5d9a22250f19c9a19d3fc388` (#166, #169, #170 and #171 merged); the branch still merges cleanly.
+- Shared integration file changed again: `crates/daw-engine/tests/rt_no_alloc.rs` (+41 lines from #170, 340 review repair). No change to `daw-core` sources, `effects.rs` or the three UI device files.
+- Lane status from the owner at 00:59 Kyiv: **not cleared**. 370 stays queued; only the kernel branch is pushed, for visibility.
+
 ## Integration map (contract section 5, refreshed)
 
 | # | Files (shared, owner-cleared for 370) | Work |
