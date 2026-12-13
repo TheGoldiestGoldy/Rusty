@@ -4572,12 +4572,12 @@ impl Studio {
                     ui.ctx().request_repaint();
                 }
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("EDITOR").strong().size(11.0).color(ACCENT));
-                    ui.selectable_value(&mut self.detail, Detail::Clip, eg_legend("PIANO ROLL / CLIP"))
+                    ui.label(egui::RichText::new("EDITOR").font(eg_mono(9.0)).color(EG_ASH));
+                    eg_tab(ui, &mut self.detail, Detail::Clip, eg_legend("PIANO ROLL / CLIP"))
                         .help("CLIP EDITOR", "edit the selected clip's notes or audio.");
-                    ui.selectable_value(&mut self.detail, Detail::Channel, eg_legend("CHANNEL"))
+                    eg_tab(ui, &mut self.detail, Detail::Channel, eg_legend("CHANNEL"))
                         .help("CHANNEL", "what is on the selected track, in signal order: its instrument or input, then its effects and plug-ins. add more from the library.");
-                    ui.selectable_value(&mut self.detail, Detail::Mixer, eg_legend("MIXER"))
+                    eg_tab(ui, &mut self.detail, Detail::Mixer, eg_legend("MIXER"))
                         .help("MIXER", "faders, pan, mute and solo for every track.");
 
                     ui.separator();
@@ -5169,7 +5169,7 @@ impl eframe::App for Studio {
                         "S · PERFORMANCE"
                     })
                     .font(eg_mono(9.0))
-                    .color(EG_EMBER),
+                    .color(EG_ASH),
                 );
             });
             ui.add_space(2.0);

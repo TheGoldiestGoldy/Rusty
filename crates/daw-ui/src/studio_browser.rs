@@ -164,7 +164,7 @@ impl Studio {
                     });
                 });
                 ui.add_space(8.0);
-                ui.add(egui::TextEdit::singleline(&mut self.search)
+                ui.add(egui::TextEdit::singleline(&mut self.search).text_color(EG_BONE)
                     .hint_text(egui::RichText::new("search  ·  ctrl+f").color(EG_ASH))
                     .id(egui::Id::new("source_search"))
                     .desired_width(f32::INFINITY)).help("SEARCH", "filter this category. pick all to search everything.");
@@ -395,7 +395,7 @@ impl Studio {
                                     audition_sample = Some(path.clone());
                                     selected_row = Some(id);
                                 }
-                                row.context_menu(|ui| {
+                                row.context_menu(|ui| { eg_menu_body(ui);
                                     if ui.button("open in sampler")
                                         .on_hover_text("make a new midi track with a SAMPLER playing this file.")
                                         .clicked()

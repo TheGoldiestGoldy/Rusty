@@ -206,7 +206,7 @@ impl Studio {
         let mut open = true;
         let mut export = false;
         eg_window("export arrangement").open(&mut open).collapsible(false).show(ctx, |ui| {
-            egui::ComboBox::from_id_salt("export-format").selected_text(options.format.label()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("export-format").selected_text(options.format.label()).show_ui(ui, |ui| { eg_menu_body(ui);
                 for format in ExportFormat::ALL {
                     if ui.selectable_value(&mut options.format, format, format.label()).changed() {
                         options.dither = if format.bits() == Some(16) { DitherMode::Tpdf } else { DitherMode::Truncation };
@@ -217,17 +217,17 @@ impl Studio {
                 }
             }).response.help("EXPORT FORMAT", "choose pcm, lossless compressed audio, mp3 or standard midi.");
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut options.content, ExportContent::Mix, if options.format == ExportFormat::Midi { "all midi tracks" } else { "mixdown" }).help("MIXDOWN", "export one file from the master output.");
+                eg_tab(ui, &mut options.content, ExportContent::Mix, if options.format == ExportFormat::Midi { "all midi tracks" } else { "mixdown" }).help("MIXDOWN", "export one file from the master output.");
                 if options.format != ExportFormat::Midi {
-                    ui.selectable_value(&mut options.content, ExportContent::Stems, "stems").help("STEMS", "export one file per checked channel.");
+                    eg_tab(ui, &mut options.content, ExportContent::Stems, "stems").help("STEMS", "export one file per checked channel.");
                 }
-                ui.selectable_value(&mut options.content, ExportContent::Selected, if options.format == ExportFormat::Midi { "selected clip" } else { "selected tracks" }).help("SELECTION", "use the current arrangement selection.");
+                eg_tab(ui, &mut options.content, ExportContent::Selected, if options.format == ExportFormat::Midi { "selected clip" } else { "selected tracks" }).help("SELECTION", "use the current arrangement selection.");
             });
             if options.format != ExportFormat::Midi {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut options.range, ExportRange::Song, "whole song").help("WHOLE SONG", "start at the beginning and render all arrangement clips.");
-                    ui.selectable_value(&mut options.range, ExportRange::Loop, "loop bracket").help("LOOP BRACKET", "render between the arrangement loop markers.");
-                    ui.selectable_value(&mut options.range, ExportRange::Selection, "selected clip range").help("SELECTED CLIP RANGE", "render from the earliest selected clip start to the latest selected clip end.");
+                    eg_tab(ui, &mut options.range, ExportRange::Song, "whole song").help("WHOLE SONG", "start at the beginning and render all arrangement clips.");
+                    eg_tab(ui, &mut options.range, ExportRange::Loop, "loop bracket").help("LOOP BRACKET", "render between the arrangement loop markers.");
+                    eg_tab(ui, &mut options.range, ExportRange::Selection, "selected clip range").help("SELECTED CLIP RANGE", "render from the earliest selected clip start to the latest selected clip end.");
                 });
                 if options.content != ExportContent::Mix {
                     ui.checkbox(&mut options.with_master, "include master chain").help("MASTER CHAIN",
@@ -253,7 +253,7 @@ impl Studio {
                     ui.label("sample rate");
                     egui::ComboBox::from_id_salt("export-rate")
                         .selected_text(options.rate.map_or_else(|| "project".into(), |rate| format!("{rate} Hz")))
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { eg_menu_body(ui);
                             ui.selectable_value(&mut options.rate, None, "project");
                             for rate in [44_100, 48_000, 96_000] {
                                 ui.selectable_value(&mut options.rate, Some(rate), format!("{rate} Hz"));
@@ -263,7 +263,7 @@ impl Studio {
                 if options.format == ExportFormat::Mp3Cbr {
                     egui::ComboBox::from_id_salt("export-mp3-bitrate")
                         .selected_text(format!("{} kbps", options.mp3_bitrate))
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { eg_menu_body(ui);
                             for bitrate in [128, 160, 192, 224, 256, 320] {
                                 ui.selectable_value(&mut options.mp3_bitrate, bitrate, format!("{bitrate} kbps"));
                             }
@@ -273,16 +273,16 @@ impl Studio {
                 if options.format.bits().is_some() {
                     ui.horizontal(|ui| {
                         ui.label("dither");
-                        ui.selectable_value(&mut options.dither, DitherMode::Truncation, "off").help("DITHER OFF", "quantize without adding noise.");
-                        ui.selectable_value(&mut options.dither, DitherMode::Tpdf, eg_legend("TPDF")).help("TPDF", "add low-level noise to decorrelate quantization distortion.");
-                        ui.selectable_value(&mut options.dither, DitherMode::TpdfShaped, "noise shaped").help("NOISE SHAPED", "move more of the quantization noise toward higher frequencies.");
+                        eg_tab(ui, &mut options.dither, DitherMode::Truncation, "off").help("DITHER OFF", "quantize without adding noise.");
+                        eg_tab(ui, &mut options.dither, DitherMode::Tpdf, eg_legend("TPDF")).help("TPDF", "add low-level noise to decorrelate quantization distortion.");
+                        eg_tab(ui, &mut options.dither, DitherMode::TpdfShaped, "noise shaped").help("NOISE SHAPED", "move more of the quantization noise toward higher frequencies.");
                     });
                 }
                 ui.horizontal(|ui| {
                     ui.label("normalize");
-                    ui.selectable_value(&mut options.normalize, ExportNormalize::Off, "off").help("NORMALIZE OFF", "keep the rendered level.");
-                    ui.selectable_value(&mut options.normalize, ExportNormalize::Peak, "−0.1 dBTP").help("TRUE PEAK", "set an estimated true peak of −0.1 dbtp.");
-                    ui.selectable_value(&mut options.normalize, ExportNormalize::Loudness, eg_legend("LUFS")).help("LOUDNESS", "match an integrated loudness target within the true-peak ceiling.");
+                    eg_tab(ui, &mut options.normalize, ExportNormalize::Off, "off").help("NORMALIZE OFF", "keep the rendered level.");
+                    eg_tab(ui, &mut options.normalize, ExportNormalize::Peak, "−0.1 dBTP").help("TRUE PEAK", "set an estimated true peak of −0.1 dbtp.");
+                    eg_tab(ui, &mut options.normalize, ExportNormalize::Loudness, eg_legend("LUFS")).help("LOUDNESS", "match an integrated loudness target within the true-peak ceiling.");
                     if options.normalize == ExportNormalize::Loudness {
                         ui.add(egui::DragValue::new(&mut options.target_lufs).range(-70.0..=0.0).speed(0.1).suffix(" LUFS")).help("LOUDNESS TARGET", "set the target integrated loudness.");
                     }

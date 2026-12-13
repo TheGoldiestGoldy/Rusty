@@ -942,7 +942,7 @@ impl Studio {
                 ui.weak("writes a .rustypreset file into your user preset folder. factory presets are never changed.");
                 ui.add_space(4.0);
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut dialog.name)
+                    egui::TextEdit::singleline(&mut dialog.name).text_color(EG_BONE)
                         .hint_text("preset name")
                         .desired_width(260.0),
                 );

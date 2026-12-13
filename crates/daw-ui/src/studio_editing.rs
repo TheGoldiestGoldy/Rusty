@@ -384,7 +384,7 @@ enum GridChoice {
 /// "Grid" submenu shared by every Arrangement right-click menu.
 fn grid_menu(ui: &mut egui::Ui, current: ArrangeGrid, snap: bool, choice: &mut Option<GridChoice>) {
     ui.separator();
-    ui.menu_button(format!("grid · {}", if snap { current.label() } else { "off" }), |ui| {
+    ui.menu_button(format!("grid · {}", if snap { current.label() } else { "off" }), |ui| { eg_menu_body(ui);
         for grid in ARRANGE_GRIDS {
             if ui.radio(snap && grid == current, grid.label()).clicked() {
                 *choice = Some(GridChoice::Spacing(grid));

@@ -140,7 +140,7 @@ impl Studio {
             let old_mode = warp.mode;
             egui::ComboBox::from_id_salt(("audio_warp_mode", clip.id))
                 .selected_text(format!("{:?}", warp.mode).to_lowercase())
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Off, "off");
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Repitch, "repitch");
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Tonal, "tonal");

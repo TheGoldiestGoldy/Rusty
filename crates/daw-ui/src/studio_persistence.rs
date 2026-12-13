@@ -1455,7 +1455,7 @@ impl Studio {
                     ui.horizontal(|ui| {
                         ui.label("name");
                         ui.add(
-                            egui::TextEdit::singleline(&mut ui_state.name)
+                            egui::TextEdit::singleline(&mut ui_state.name).text_color(EG_BONE)
                                 .desired_width(260.0)
                                 .hint_text("template name"),
                         );

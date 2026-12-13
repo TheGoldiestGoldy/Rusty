@@ -172,15 +172,15 @@ impl Studio {
     fn device_editor_compact(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Instrument, "instrument")
+            eg_tab(ui, &mut self.device_tab, DeviceTab::Instrument, "instrument")
                 .help("INSTRUMENT", 
                     "soundfont rack: bank, preset, tone, keyboard.",
                 );
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Lnf1, eg_legend("LNF-1"))
+            eg_tab(ui, &mut self.device_tab, DeviceTab::Lnf1, eg_legend("LNF-1"))
                 .help("LNF-1", "native two-mode piano. original engine, no bundled samples.");
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Native, "built-in")
+            eg_tab(ui, &mut self.device_tab, DeviceTab::Native, "built-in")
                 .help("BUILT-IN", "rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, SYN-1 poly synth and FM-1 synth.");
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Hardware, "audio / midi")
+            eg_tab(ui, &mut self.device_tab, DeviceTab::Hardware, "audio / midi")
                 .help("AUDIO / MIDI", "choose the microphone and the midi interface.");
         });
         ui.separator();
@@ -284,7 +284,7 @@ impl Studio {
                 egui::ComboBox::from_id_salt("mic_input_choice")
                     .width(330.0)
                     .selected_text(&selected_label)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         if ui
                             .selectable_label(
                                 input_id.is_none() && input_label.is_none(),
@@ -341,7 +341,7 @@ impl Studio {
                     egui::ComboBox::from_id_salt("mic_input_channels")
                         .width(153.0)
                         .selected_text(channels.for_source(physical_channels).menu_label())
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { eg_menu_body(ui);
                             for &choice in &choices {
                                 if ui
                                     .selectable_label(
@@ -464,7 +464,7 @@ impl Studio {
                         .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
                         .map_or("choose a track", |track| track.name.as_str()),
                 )
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     for track in &self.project.tracks {
                         ui.selectable_value(&mut self.selected_track, Some(track.id), &track.name);
                     }
@@ -641,7 +641,7 @@ impl Studio {
                             native_lane = Some((effect.uid, param as u16));
                         }
                     }
-                    ui.menu_button("automation", |ui| {
+                    ui.menu_button("automation", |ui| { eg_menu_body(ui);
                         for info in daw_core::params::effect_param_infos(effect.kind) {
                             if lane_actions.iter().any(|(param, _)| *param as u16 == info.index) {
                                 continue;

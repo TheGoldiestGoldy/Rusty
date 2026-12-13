@@ -58,8 +58,8 @@ fn draw_convolution(
         *data.get_temp_mut_or_default::<bool>(ui.id().with(("convolution page", track, effect.uid)))
     });
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut shape, false, "space");
-        ui.selectable_value(&mut shape, true, "shape");
+        eg_tab(ui, &mut shape, false, "space");
+        eg_tab(ui, &mut shape, true, "shape");
     });
     ui.data_mut(|data| {
         data.insert_temp(ui.id().with(("convolution page", track, effect.uid)), shape);
@@ -184,7 +184,7 @@ fn draw_convolution(
         });
     }
     ui.horizontal(|ui| {
-        ui.menu_button("impulse", |ui| {
+        ui.menu_button("impulse", |ui| { eg_menu_body(ui);
             for recipe in FactoryIr::ALL {
                 if ui
                     .selectable_label(*response == ImpulseResponse::Factory(recipe), recipe.name())

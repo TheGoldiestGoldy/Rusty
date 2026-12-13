@@ -58,13 +58,14 @@ fn track_context_menu(
     can_paste: bool,
     action: &mut Option<TrackAction>,
 ) {
+    eg_menu_body(ui);
     channel_clipboard_menu(ui, track_id, kind, can_paste, action);
     ui.separator();
     if ui.button("rename track…").clicked() {
         *action = Some(TrackAction::BeginRename(track_id));
         ui.close();
     }
-    ui.menu_button("track colour", |ui| {
+    ui.menu_button("track colour", |ui| { eg_menu_body(ui);
         for color in daw_core::TimelineColor::ALL {
             if ui.button(color.label()).clicked() {
                 *action = Some(TrackAction::SetColor(track_id, Some(color)));
@@ -120,7 +121,7 @@ fn track_context_menu(
                 && !group.ancestors.contains(&track_id)
         });
         if destinations.clone().next().is_some() {
-            ui.menu_button("move to group", |ui| {
+            ui.menu_button("move to group", |ui| { eg_menu_body(ui);
                 for group in destinations {
                     if ui.button(&group.name).help("MOVE TO GROUP", "route this channel into the selected group.").clicked() {
                         *action = Some(TrackAction::MoveToGroup(track_id, group.id));
@@ -136,7 +137,7 @@ fn track_context_menu(
         }
     }
     if matches!(kind, TrackKind::Midi | TrackKind::Audio | TrackKind::Group | TrackKind::Return) {
-        ui.menu_button("automation", |ui| {
+        ui.menu_button("automation", |ui| { eg_menu_body(ui);
             if ui
                 .button("show last-moved plug-in parameter")
                 .help("PLUG-IN AUTOMATION", "add a lane for the plug-in parameter you moved last on this track.")
@@ -168,6 +169,7 @@ fn track_context_menu(
 }
 
 fn empty_track_context_menu(ui: &mut egui::Ui, action: &mut Option<TrackAction>) {
+    eg_menu_body(ui);
     if ui.button("new midi track").clicked() {
         *action = Some(TrackAction::AddMidi);
         ui.close();
@@ -403,7 +405,7 @@ impl Studio {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label("track / group name");
-                let field = ui.add(egui::TextEdit::singleline(text).desired_width(270.0));
+                let field = ui.add(egui::TextEdit::singleline(text).text_color(EG_BONE).desired_width(270.0));
                 if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     confirm = true;
                 }
@@ -429,7 +431,7 @@ impl Studio {
         let sections_open = self.mixer_sections_open;
         ui.horizontal(|ui| {
             eg_heading(ui, "MIXER", eg_display(14.0), EG_PHOSPHOR);
-            ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_EMBER));
+            ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_ASH));
             ui.add_space(10.0);
             if ui.small_button(eg_legend("+ RETURN")).help("ADD RETURN",
                 "add a return track with a reverb. each channel's send knob feeds it.").clicked() {
