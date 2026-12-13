@@ -7,7 +7,11 @@ export SHOWCASE_DIR="${SHOWCASE_DIR:-/tmp/rusty-showcase}"
 export DISPLAY="${DISPLAY_NUM:-:99}"
 export XDG_RUNTIME_DIR="$SHOWCASE_DIR/xdg"
 export SCALE=2
-export WIN_W=1540 WIN_H=940
+export WIN_W="${WIN_W:-1540}" WIN_H="${WIN_H:-940}"
+# The app keeps its own X11 backend and never reads the desktop session.
+unset WAYLAND_DISPLAY
+export WINIT_UNIX_BACKEND=x11
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$SHOWCASE_DIR/no-bus"
 mkdir -p "$SHOWCASE_DIR" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
 
 stage_up() {
@@ -16,21 +20,29 @@ stage_up() {
     for _ in $(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
   fi
   if ! pactl info >/dev/null 2>&1; then
-    pulseaudio --start --exit-idle-time=-1 -n \
+    # A private sound server in its own home, never the desktop's.
+    HOME="$SHOWCASE_DIR/pulsehome" bash -c 'mkdir -p "$HOME"; pulseaudio --start --exit-idle-time=-1 -n \
       --load="module-null-sink sink_name=null" \
-      --load="module-native-protocol-unix" --load="module-always-sink"
+      --load="module-native-protocol-unix" --load="module-always-sink"'
   fi
 }
 
-# launch_rusty BIN [args...]: start the app and wait for its window.
+# launch_rusty BIN [args...]: start the app and wait for its window. Only the
+# copy started here is ever stopped, so another agent's Rusty keeps running.
+stop_rusty() { [ -n "${APP_PID:-}" ] && kill "$APP_PID" 2>/dev/null; APP_PID=""; sleep 0.5; }
 launch_rusty() {
-  pkill -x "$(basename "$1")" 2>/dev/null || true; sleep 0.5
+  stop_rusty
   setsid nohup env WINIT_X11_SCALE_FACTOR=$SCALE "$@" >"$SHOWCASE_DIR/app.log" 2>&1 &
+  APP_PID=$!
   for _ in $(seq 200); do
-    RUSTY_WIN=$(xdotool search --name "Rusty v" 2>/dev/null | head -1 || true)
+    RUSTY_WIN=$(xdotool search --pid "$APP_PID" --name "Rusty" 2>/dev/null | head -1 || true)
     [ -n "$RUSTY_WIN" ] && break; sleep 0.1
   done
-  export RUSTY_WIN
+  export RUSTY_WIN APP_PID
+  # Resize first and place second, with a pause between: the app re-centres
+  # itself after its first resize, so a taller-than-default window needs the move last.
+  sleep 1
+  xdotool windowsize "$RUSTY_WIN" $((WIN_W * SCALE)) $((WIN_H * SCALE)); sleep 1
   xdotool windowmove "$RUSTY_WIN" 0 0
   sleep 2
   xdotool windowfocus "$RUSTY_WIN"
