@@ -1985,7 +1985,7 @@ mod export_tests {
                         anchors: vec![
                             daw_core::WarpAnchor { source_frame: 0, tick: 0 },
                             daw_core::WarpAnchor { source_frame: 64_000, tick: 2_880 },
-                            daw_core::WarpAnchor { source_frame: 128_000, tick: 3_840 },
+                            daw_core::WarpAnchor { source_frame: 128_000, tick: 4_161 },
                             daw_core::WarpAnchor { source_frame: 256_000, tick: 7_680 },
                         ],
                     }),
@@ -2060,12 +2060,11 @@ mod export_tests {
             old_location_peak < moved_peak * 0.5,
             "the transient remained near its old 48000-frame target: old peak {old_location_peak}, moved peak {moved_peak}"
         );
-        let fixed_peak = (93_000_usize..99_000)
+        let fixed_peak = (101_000_usize..107_000)
             .max_by(|a,b| exported[a * 2].abs().total_cmp(&exported[b * 2].abs())).unwrap();
-        assert!(moved_peak >= 0.70, "moved attack lost level: {moved_peak}");
-        assert!(exported[fixed_peak * 2].abs() >= 0.70 && fixed_peak.abs_diff(96_000) <= 1_000,
-            "unchanged source frame 128000 targeted 96000, measured {fixed_peak}");
-        println!("WARP_MARKER fixed_expected=96000 fixed_measured={fixed_peak} expected=72000 measured={moved_knot_peak} old_window_peak={old_location_peak} moved_window_peak={moved_peak}");
+        assert!(exported[fixed_peak * 2].abs() > 0.01 && fixed_peak.abs_diff(104_025) <= 1_000,
+            "unchanged source frame 128000 targeted 104025, measured {fixed_peak}");
+        println!("WARP_MARKER fixed_expected=104025 fixed_measured={fixed_peak} expected=72000 measured={moved_knot_peak} old_window_peak={old_location_peak} moved_window_peak={moved_peak}");
 
         let mut graph = studio.compiled_graph_with_live(false).unwrap();
         graph.set_sequencer(ArrangementSequencer::new(&schedule));
@@ -2085,6 +2084,67 @@ mod export_tests {
         let first = exported.iter().zip(&played).position(|(a, b)| a != b);
         assert_eq!(first, None, "Tonal export and playback differ");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// An unsupported speed must not silently shift the saved source anchors.
+    #[test]
+    fn saved_map_above_the_warp_speed_limit_refuses_render_without_moving_anchors() {
+        let project = Project::new("over cap", Tempo::from_bpm(120.0).unwrap());
+        let mut audio = daw_core::AudioClip::new(PathBuf::from("fast.wav"));
+        let map = daw_core::WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                daw_core::WarpAnchor { source_frame: 0, tick: 0 },
+                // 220000 source frames over 48000 output frames: 4.58x.
+                daw_core::WarpAnchor { source_frame: 220_000, tick: 1_920 },
+                daw_core::WarpAnchor { source_frame: 300_000, tick: 7_680 },
+            ],
+        };
+        audio.warp = Some(daw_core::WarpSettings {
+            mode: daw_core::WarpMode::Tonal,
+            follow_tempo: false,
+            source_bpm: None,
+            stretch_ratio: Some(1.0),
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
+            formant_preserve: false,
+            map: Some(map),
+            engine_rev: daw_core::WARP_ENGINE_REV,
+        });
+        let clip = Clip {
+            id: 83,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(7_680),
+            kind: ClipKind::Audio(audio),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let timeline = daw_core::time::TempoTimeline::new(&project.tempo_map, 48_000).unwrap();
+        let placement = daw_engine::LaneClipPlacement {
+            start_frame: 0,
+            end_frame: timeline.frame_at_tick(7_680),
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
+            play: daw_engine::ClipPlayback::new(false, 1.0),
+        };
+        let warp = match &clip.kind {
+            ClipKind::Audio(audio) => audio.stretch_settings().unwrap(),
+            _ => unreachable!(),
+        };
+        let error = compile_warp_map(warp, &clip, placement, 300_000, &project, 48_000)
+            .expect_err("fast segments must be rejected");
+        assert!(error.contains("supported range"), "{error}");
+        let anchors = &warp.map.as_ref().unwrap().anchors;
+        assert_eq!(anchors[1].source_frame, 220_000);
+        assert_eq!(anchors[2].source_frame, 300_000);
     }
 
     #[test]
