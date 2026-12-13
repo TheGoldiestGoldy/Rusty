@@ -43,6 +43,9 @@ const FAST_FADE_S: f32 = 0.004;
 const SILENT: f32 = 1.0e-4;
 /// Largest sample accepted: 10 minutes at 96 kHz.
 const MAX_SAMPLE_FRAMES: usize = 10 * 60 * 96_000;
+/// Starting value of the realtime random generator. `reset` restores it so a
+/// saved performance renders the same audio every time.
+const RNG_SEED: u32 = 0x1234_5678;
 
 /// One decoded sample file.
 #[derive(Debug)]
@@ -616,7 +619,7 @@ impl MultiSamplerInstrument {
             bend: 0.0,
             volume: 1.0,
             expression: 1.0,
-            rng: 0x1234_5678,
+            rng: RNG_SEED,
             smooth: smoothing(rate, 0.005),
             level: 1.0,
             frames_rendered: 0,
@@ -1083,10 +1086,15 @@ impl Instrument for MultiSamplerInstrument {
         self.cc64 = 0;
         self.keys_down = 0;
         self.key_vel = [0; 128];
+        self.key_on_at = [0; 128];
         self.bend = 0.0;
         self.volume = 1.0;
         self.expression = 1.0;
         self.switch = self.set.sw_default;
+        // Round robin and random layers restart, so the same saved
+        // performance renders identically after a reset.
+        self.seq = [0; 128];
+        self.rng = RNG_SEED;
     }
 }
 
@@ -1196,6 +1204,137 @@ mod tests {
         assert!((loud - 16_000.0 / 32768.0).abs() < 0.01, "{loud}");
     }
 
+    /// Legacy single-sample presets still load, and key/velocity bounds are
+    /// inclusive at both ends of adjacent zones. A reversed range is rejected
+    /// by the parser rather than silently never playing.
+    #[test]
+    fn multisampler_legacy_preset_and_zone_boundaries() {
+        // An older saved state, written before later fields existed.
+        let legacy = r#"{"sfz":{"type":"file","path":"old.sfz"},"name":"Old Piano","gain":0.5}"#;
+        let state: daw_core::MultiSamplerState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(state.name, "Old Piano");
+        assert_eq!(state.gain, 0.5);
+        assert_eq!(state.tune_st, 0.0);
+        assert_eq!(state.release_scale, 1.0);
+        assert_eq!(state.velocity_sens, 1.0);
+
+        // Adjacent key zones: 60 and 61, nothing outside them.
+        let mut inst = instrument(
+            vec![
+                (region("key=60 amp_veltrack=0"), 0),
+                (region("key=61 amp_veltrack=0"), 1),
+            ],
+            vec![tone(4_800, 48_000, 8_000), tone(4_800, 48_000, 16_000)],
+        );
+        let peak_at = |inst: &mut MultiSamplerInstrument, note: u8| {
+            inst.reset();
+            inst.note_on(note, 100);
+            render(inst, 64);
+            let peak = render(inst, 256) * 32_768.0;
+            peak.round() as i32
+        };
+        assert_eq!(peak_at(&mut inst, 59), 0, "below the first zone");
+        assert_eq!(peak_at(&mut inst, 60), 8_000, "first zone includes 60");
+        assert_eq!(peak_at(&mut inst, 61), 16_000, "second zone includes 61");
+        assert_eq!(peak_at(&mut inst, 62), 0, "above the last zone");
+
+        // Adjacent velocity layers on one key: 1-63 and 64-127.
+        let mut layers = instrument(
+            vec![
+                (region("key=60 lovel=1 hivel=63 amp_veltrack=0"), 0),
+                (region("key=60 lovel=64 hivel=127 amp_veltrack=0"), 1),
+            ],
+            vec![tone(4_800, 48_000, 8_000), tone(4_800, 48_000, 16_000)],
+        );
+        let peak_at_velocity = |inst: &mut MultiSamplerInstrument, velocity: u8| {
+            inst.reset();
+            inst.note_on(60, velocity);
+            render(inst, 64);
+            let peak = render(inst, 256) * 32_768.0;
+            peak.round() as i32
+        };
+        assert_eq!(peak_at_velocity(&mut layers, 1), 8_000, "lowest velocity");
+        assert_eq!(
+            peak_at_velocity(&mut layers, 63),
+            8_000,
+            "top of the soft layer"
+        );
+        assert_eq!(
+            peak_at_velocity(&mut layers, 64),
+            16_000,
+            "bottom of the loud layer"
+        );
+        assert_eq!(
+            peak_at_velocity(&mut layers, 127),
+            16_000,
+            "highest velocity"
+        );
+
+        // Reversed ranges are rejected with a stated reason.
+        for text in [
+            "<region> sample=t.wav lokey=70 hikey=60",
+            "<region> sample=t.wav lovel=100 hivel=50",
+        ] {
+            let parsed = daw_core::sfz::parse_sfz(text, &mut |_| None).unwrap();
+            assert!(
+                parsed.regions.is_empty(),
+                "{text}: reversed range is dropped"
+            );
+            assert!(
+                parsed
+                    .approximations
+                    .iter()
+                    .any(|line| line.contains("invalid zone range")),
+                "{text}: the drop is reported"
+            );
+        }
+    }
+
+    /// One saved performance played twice renders bit-identical audio:
+    /// reset restores the round-robin counters and the random seed.
+    #[test]
+    fn multisampler_round_robin_repeatable_export() {
+        let mut inst = instrument(
+            vec![
+                (
+                    region("key=60 seq_length=2 seq_position=1 amp_veltrack=0"),
+                    0,
+                ),
+                (
+                    region("key=60 seq_length=2 seq_position=2 amp_veltrack=0"),
+                    1,
+                ),
+            ],
+            vec![tone(4_800, 48_000, 8_000), tone(4_800, 48_000, 16_000)],
+        );
+        let performance = |inst: &mut MultiSamplerInstrument| {
+            inst.reset();
+            let mut out = Vec::new();
+            // An odd number of notes leaves the round robin mid-cycle, so a
+            // reset that does not restore the counter is visible.
+            for velocity in [100_u8, 64, 127] {
+                inst.note_on(60, velocity);
+                let mut left = vec![0.0; 512];
+                let mut right = vec![0.0; 512];
+                inst.render(&mut left, &mut right);
+                out.extend(left.iter().map(|value| value.to_bits()));
+                inst.note_off(60);
+            }
+            out
+        };
+        let first = performance(&mut inst);
+        let second = performance(&mut inst);
+        assert_eq!(
+            first, second,
+            "the same saved performance renders identically"
+        );
+        // The first note after a reset is back on the first round-robin zone.
+        inst.reset();
+        inst.note_on(60, 100);
+        let zone = inst.voices.iter().find(|v| v.active).map(|v| v.zone);
+        assert_eq!(zone, Some(0), "reset restarts the round robin");
+    }
+
     #[test]
     fn round_robin_alternates() {
         let mut inst = instrument(
@@ -1213,7 +1352,9 @@ mod tests {
         );
         let mut peaks = Vec::new();
         for _ in 0..4 {
-            inst.reset();
+            // Clear the previous voice without resetting the round robin.
+            inst.all_notes_off();
+            render(&mut inst, 256);
             inst.note_on(60, 100);
             render(&mut inst, 64);
             peaks.push((render(&mut inst, 128) * 32768.0).round() as i32);

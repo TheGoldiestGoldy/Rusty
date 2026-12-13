@@ -21,6 +21,17 @@ struct Yin {
     cmnd: Vec<f64>,
 }
 
+/// Fundamental of `frames` at `rate`, using the tuner's YIN detector.
+///
+/// `frames` is mono f32 and should hold at least a few thousand samples.
+/// This allocates its scratch buffers, so call it off the audio callback.
+pub fn detect_pitch_hz(frames: &[f32], rate: u32) -> Option<f32> {
+    if frames.len() < 1024 || rate == 0 {
+        return None;
+    }
+    Yin::new(rate).frequency(&frames[..frames.len().min(N)])
+}
+
 impl Yin {
     fn new(rate: u32) -> Self {
         let factor = (rate / 12_000).clamp(1, 16) as usize;

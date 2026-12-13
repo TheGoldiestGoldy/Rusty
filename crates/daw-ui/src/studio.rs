@@ -20,9 +20,9 @@ use daw_core::{
     DEFAULT_PRESET, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, FlamDirection,
     InstrumentCategory, InstrumentPreset, MidiClip, MidiEffect, MidiEffectKind, MidiNote,
     MusicalTime, PPQ, PRESETS, PitchClass, Project, ProjectSnapshot, QuantizePart,
-    QuantizeSettings, RandomizeOptions, SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition,
-    ScaleMode, StrumDirection, Tempo, TimeSignature, Track, TrackEffectRef, TrackEffectSlot,
-    TrackKind, load_project_bytes, resolve_preset,
+    QuantizeSettings, RandomizeOptions, RoundRobinMode, SAMPLER_BANK, SampleRef, SamplerSlice,
+    SamplerState, SamplerZone, ScaleDefinition, ScaleMode, StrumDirection, Tempo, TimeSignature,
+    Track, TrackEffectRef, TrackEffectSlot, TrackKind, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,

@@ -1457,9 +1457,50 @@ fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
     });
     let mut sampler =
         SamplerInstrument::new(48_000, Some(one_shot.clone()), sampler_handle.clone());
+    // Zone and slice voices share the same callback: key/velocity layers,
+    // round robin, an explicit slice region and a one-shot.
+    let zone_set = std::sync::Arc::new(daw_engine::SamplerZoneSet::new(
+        vec![
+            daw_engine::SamplerZoneSample {
+                frames: one_shot.clone(),
+                key_low: 60,
+                key_high: 60,
+                vel_low: 0,
+                vel_high: 63,
+                root_note: 60,
+                gain: 0.8,
+                tune_st: 0.0,
+                group: 1,
+                seq_position: 1,
+                region: None,
+                one_shot: false,
+            },
+            daw_engine::SamplerZoneSample {
+                frames: one_shot.clone(),
+                key_low: 60,
+                key_high: 60,
+                vel_low: 64,
+                vel_high: 127,
+                root_note: 60,
+                gain: 0.6,
+                tune_st: 2.0,
+                group: 1,
+                seq_position: 2,
+                region: Some((0.25, 0.75)),
+                one_shot: true,
+            },
+        ],
+        daw_core::RoundRobinMode::Random,
+        9,
+    ));
+    let mut zoned =
+        SamplerInstrument::new(48_000, None, sampler_handle.clone()).with_zones(Some(zone_set));
     let filtered = SamplerParams {
         cutoff_hz: 900.0,
         resonance: 0.6,
+        filter_env_amount: 0.7,
+        lfo_target: daw_core::LfoTarget::Filter,
+        lfo_depth: 0.5,
         ..SamplerParams::default()
     };
     let mut left = [0.0_f32; 1];
@@ -1471,6 +1512,8 @@ fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
                 rack.note_on(note, 110);
                 sampler.note_on(48 + (step / 500 % 24) as u8, 100);
                 sampler.note_off(48 + ((step / 500 + 20) % 24) as u8);
+                zoned.note_on(60, 70);
+                zoned.note_off(60);
             }
             if step == 3_000 {
                 rack_handle.set_params(edited);
@@ -1482,9 +1525,11 @@ fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
             }
             rack.render(&mut left, &mut right);
             sampler.render(&mut left, &mut right);
+            zoned.render(&mut left, &mut right);
         }
         sampler.all_notes_off();
         rack.all_notes_off();
+        zoned.reset();
     });
     assert!(rack_handle.hits(0) > 0);
 }

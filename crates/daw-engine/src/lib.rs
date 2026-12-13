@@ -96,5 +96,8 @@ pub use offline::{
     render_offline_unclamped,
 };
 pub use params::EffectParams;
-pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
+pub use sampler::{
+    SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared, SamplerZoneSample,
+    SamplerZoneSet,
+};
 pub use sequencer::ArrangementSequencer;

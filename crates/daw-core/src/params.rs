@@ -661,6 +661,16 @@ pub fn instrument_param_value(instrument: &crate::BuiltinInstrument, param: u16)
                     P::Mono => f32::from(state.mono),
                     P::Glide => state.glide_s,
                     P::Gain => state.gain,
+                    P::FilterType => f32::from(state.filter_type as u8),
+                    P::FilterSlope => f32::from(state.filter_slope as u8),
+                    P::FilterEnvAmount => state.filter_env_amount,
+                    P::FilterEnvAttack => state.filter_env_attack_s,
+                    P::FilterEnvDecay => state.filter_env_decay_s,
+                    P::FilterEnvSustain => state.filter_env_sustain,
+                    P::FilterEnvRelease => state.filter_env_release_s,
+                    P::LfoTarget => f32::from(state.lfo_target as u8),
+                    P::LfoRate => state.lfo_rate_hz,
+                    P::LfoDepth => state.lfo_depth,
                 })
         }
         crate::DRUM_RACK_BANK => {

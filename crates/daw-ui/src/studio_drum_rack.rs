@@ -214,8 +214,9 @@ fn project_native_samples(project: &Project) -> Vec<SampleRef> {
         if let Some(rack) = &instrument.drum_rack {
             samples.extend(rack.pads.iter().filter_map(|pad| pad.sample.clone()));
         }
-        if let Some(sample) = instrument.sampler.as_ref().and_then(|s| s.sample.clone()) {
-            samples.push(sample);
+        if let Some(sampler) = instrument.sampler.as_ref() {
+            samples.extend(sampler.sample.clone());
+            samples.extend(sampler.zones.iter().map(|zone| zone.sample.clone()));
         }
     };
     for track in &project.tracks {
