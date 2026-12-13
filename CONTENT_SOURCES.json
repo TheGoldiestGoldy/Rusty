@@ -1039,6 +1039,1221 @@
           }
         ]
       }
+    },
+    {
+      "id": "karoryfer-black-and-green-guitars",
+      "name": "Black And Green Guitars",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.black-and-green-guitars",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.black-and-green-guitars",
+        "commit": "b3b3249d37dc977a1a297bd2dc053e6d9b6b805c",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-black-and-green-guitars",
+        "name": "Black And Green Guitars",
+        "category": "Rustie Bass & Guitars",
+        "description": "Gretsch and Hofner electric guitars with twang, staccato and hammer-on programs.",
+        "attribution": "Black And Green Guitars by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.black-and-green-guitars), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Guitar"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Guitar"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/[0-9][0-9]-*.sfz",
+            "family": "Guitar",
+            "preview_role": "lead"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-emilyguitar",
+      "name": "Emilyguitar",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.emilyguitar",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.emilyguitar",
+        "commit": "b4920dc662fd9cad6dcaccdeecffdd91c8725d8c",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "*.sfz",
+          "noises",
+          "notes",
+          "release"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-emilyguitar",
+        "name": "Emilyguitar",
+        "category": "Rustie Bass & Guitars",
+        "description": "Electric guitar sampled direct, with chord and voicing programs.",
+        "attribution": "Emilyguitar by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.emilyguitar), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Guitar"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Guitar"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Guitar",
+            "preview_role": "lead"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-shinyguitar",
+      "name": "Shinyguitar",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.shinyguitar",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.shinyguitar",
+        "commit": "57243cca85277dbcc120ce17c6178032f93c80f3",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-shinyguitar",
+        "name": "Shinyguitar",
+        "category": "Rustie Bass & Guitars",
+        "description": "Archtop guitar played and mapped by D. Smolken.",
+        "attribution": "Shinyguitar by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.shinyguitar), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Guitar"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Guitar"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/main.sfz",
+            "family": "Guitar",
+            "preview_role": "lead"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-big-little-bass",
+      "name": "Big Little Bass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.big-little-bass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.big-little-bass",
+        "commit": "4e92bdf54dcd2d6cfad968cc90542d5461c9b9fc",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-big-little-bass",
+        "name": "Big Little Bass",
+        "category": "Rustie Bass & Guitars",
+        "description": "Plucked electric bass, normal and soft pluck programs.",
+        "attribution": "Big Little Bass by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.big-little-bass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/[0-9][0-9]-*.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-black-and-blue-basses",
+      "name": "Black And Blue Basses",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.black-and-blue-basses",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "license",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.black-and-blue-basses",
+        "commit": "6e7d674cdb41be7a54dbccb15472401ad01099b9",
+        "paths": [
+          "license",
+          "changelog.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-black-and-blue-basses",
+        "name": "Black And Blue Basses",
+        "category": "Rustie Bass & Guitars",
+        "description": "Two electric basses with keyswitch, pluck, ghost, staccato and behind-the-bridge programs.",
+        "attribution": "Black And Blue Basses by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.black-and-blue-basses), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/[0-9][0-9]-*.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-meatbass",
+      "name": "Meatbass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.meatbass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.meatbass",
+        "commit": "ac9e859564bda286ab5ec672d00ff1aa2fef2895",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-meatbass",
+        "name": "Meatbass",
+        "category": "Rustie Bass & Guitars",
+        "description": "1958 Otto Rubner double bass: arco and pizzicato.",
+        "attribution": "Meatbass by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.meatbass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/0[1-4]_*.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-pastabass",
+      "name": "Pastabass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.pastabass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.pastabass",
+        "commit": "90135cd026db5d4fa0fe538240b4203f085f5244",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "*.sfz",
+          "samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-pastabass",
+        "name": "Pastabass",
+        "category": "Rustie Bass & Guitars",
+        "description": "Squier Bass VI samples, several string and pickup mappings.",
+        "attribution": "Pastabass by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.pastabass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "spaghetti.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          },
+          {
+            "sfz_glob": "spaghetti_combo.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          },
+          {
+            "sfz_glob": "fetuccine.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          },
+          {
+            "sfz_glob": "linguine.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          },
+          {
+            "sfz_glob": "tagliatelle.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          },
+          {
+            "sfz_glob": "combo_platter.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          },
+          {
+            "sfz_glob": "combo_platter_enhanced.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          },
+          {
+            "sfz_glob": "combo_platter_full.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-sneakybass",
+      "name": "Sneakybass",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.sneakybass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.sneakybass",
+        "commit": "cc1a67e5c913678b85eaad1a3b5cb180d3be3e2d",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-sneakybass",
+        "name": "Sneakybass",
+        "category": "Rustie Bass & Guitars",
+        "description": "1958 Otto Rubner double bass: keyswitch, pluck, ghost and mute programs.",
+        "attribution": "Sneakybass by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.sneakybass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/0[1-4]-*.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "dsmolken-double-bass",
+      "name": "D. Smolken Double Bass",
+      "publisher": "D. Smolken",
+      "homepage": "https://github.com/sfzinstruments/dsmolken.double-bass",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/dsmolken.double-bass",
+        "commit": "c2985eb647109d2a8f30a70071e3e163339d7396",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "*.sfz",
+          "arco",
+          "pizz"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "dsmolken-double-bass",
+        "name": "D. Smolken Double Bass",
+        "category": "Rustie Bass & Guitars",
+        "description": "1958 Otto Rubner double bass, arco, pizzicato and keyswitched.",
+        "attribution": "D. Smolken Double Bass by D. Smolken (https://github.com/sfzinstruments/dsmolken.double-bass), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Bass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Bass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Bass",
+            "preview_role": "bass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-war-tuba",
+      "name": "War Tuba",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.war-tuba",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.war-tuba",
+        "commit": "5b62dd6ef6b00281bb734769e44a63f5e013018a",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-war-tuba",
+        "name": "War Tuba",
+        "category": "Rustie Orchestral",
+        "description": "Tuba played by Jakub Lewicki: solo, duo and trio, legato and polyphonic.",
+        "attribution": "War Tuba by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.war-tuba), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Brass"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Brass"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/[1-6]-*.sfz",
+            "family": "Brass",
+            "preview_role": "lead"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-bear-sax",
+      "name": "Bear Sax",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.bear-sax",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.bear-sax",
+        "commit": "7abb3c652525a15dfac80e1b5dfbba9964ee568f",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-bear-sax",
+        "name": "Bear Sax",
+        "category": "Rustie Acoustic Instruments",
+        "description": "1926 Conn baritone saxophone: solo and duo, mono and polyphonic.",
+        "attribution": "Bear Sax by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.bear-sax), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Winds"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Winds"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/[1-4]-*.sfz",
+            "family": "Winds",
+            "preview_role": "lead"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-weresax",
+      "name": "Weresax",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.weresax",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.weresax",
+        "commit": "a4d756b21d2a573aca0d840cce7e71ba5effd4c6",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-weresax",
+        "name": "Weresax",
+        "category": "Rustie Acoustic Instruments",
+        "description": "Alto saxophone.",
+        "attribution": "Weresax by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.weresax), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Winds"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Winds"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/Sax.sfz",
+            "family": "Winds",
+            "preview_role": "lead"
+          }
+        ]
+      }
+    },
+    {
+      "id": "mtg-solosax",
+      "name": "MTG Solo Saxophones",
+      "publisher": "kinwie (SFZ); samples by the Music Technology Group",
+      "homepage": "https://github.com/sfzinstruments/MTG.SoloSax",
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "Attribution 4.0 International"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/MTG.SoloSax",
+        "commit": "b494d256549b3d088fdec176ce82867f8a1f58b2",
+        "paths": [
+          "LICENSE",
+          "README.md",
+          "MTG Solo Saxophones"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "mtg-solosax",
+        "name": "MTG Solo Saxophones",
+        "category": "Rustie Acoustic Instruments",
+        "description": "Soprano, alto, tenor and baritone solo saxophones.",
+        "attribution": "MTG Solo Saxophones by kinwie (SFZ); samples by the Music Technology Group (https://github.com/sfzinstruments/MTG.SoloSax), CC BY 4.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Winds"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Winds"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "MTG Solo Saxophones/*.sfz",
+            "family": "Winds",
+            "preview_role": "lead"
+          }
+        ]
+      },
+      "notes": "Samples come from MTG's Freesound packs (shown as licence Attribution on freesound.org); the SFZ mapping is by kinwie. The repository LICENSE file is CC BY 4.0."
+    },
+    {
+      "id": "ixox-flute",
+      "name": "Ixox Flute",
+      "publisher": "Xavier Hosxe (SFZ by kinwie)",
+      "homepage": "https://github.com/sfzinstruments/Ixox.Flute",
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "Attribution 4.0 International"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/Ixox.Flute",
+        "commit": "0cc54468bb0d2d9b32921958585caad65ba8df21",
+        "paths": [
+          "LICENSE",
+          "README.md",
+          "*.sfz",
+          "Data",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "ixox-flute",
+        "name": "Ixox Flute",
+        "category": "Rustie Acoustic Instruments",
+        "description": "Sampled flute, with ARIA-extension mapping converted to FLAC.",
+        "attribution": "Ixox Flute by Xavier Hosxe (SFZ by kinwie) (https://github.com/sfzinstruments/Ixox.Flute), CC BY 4.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Winds"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Winds"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Winds",
+            "preview_role": "lead"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-squidpipes",
+      "name": "Squidpipes",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer.squidpipes",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer.squidpipes",
+        "commit": "b258528c8f49d6389ec2b4ec04a8b10013169dd9",
+        "paths": [
+          "LICENSE",
+          "readme.md",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-squidpipes",
+        "name": "Squidpipes",
+        "category": "Rustie Acoustic Instruments",
+        "description": "Bagpipes with a squid's mantle as the bag, one melody note plus drone.",
+        "attribution": "Squidpipes by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.squidpipes), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Winds"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Winds"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/01-squidpipes.sfz",
+            "family": "Winds",
+            "preview_role": "lead"
+          }
+        ]
+      }
+    },
+    {
+      "id": "karoryfer-bigcat-cello",
+      "name": "Karoryfer x bigcat Cello",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/karoryfer-bigcat.cello",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/karoryfer-bigcat.cello",
+        "commit": "6fd75fbfc1dbb3109bf26220ba1adea46188a18b",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "karoryfer-bigcat-cello",
+        "name": "Karoryfer x bigcat Cello",
+        "category": "Rustie Orchestral",
+        "description": "Cello: bowed with velocity layers, bowed with the mod wheel, and plucked.",
+        "attribution": "Karoryfer x bigcat Cello by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer-bigcat.cello), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Strings"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Strings"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/0[1-3]-*.sfz",
+            "family": "Strings",
+            "preview_role": "keys"
+          }
+        ]
+      }
+    },
+    {
+      "id": "aliexpress-erhu",
+      "name": "Aliexpress Erhu",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/aliexpress-erhu",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/aliexpress-erhu",
+        "commit": "6615047b2fd06126877483e97b8bb4af9d00b080",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "aliexpress-erhu",
+        "name": "Aliexpress Erhu",
+        "category": "Rustie Acoustic Instruments",
+        "description": "Erhu close-miked in stereo: long, short, marcato and sul tasto.",
+        "attribution": "Aliexpress Erhu by Karoryfer Samples (https://github.com/sfzinstruments/aliexpress-erhu), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Strings"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Strings"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/0[1-5]-*.sfz",
+            "family": "Strings",
+            "preview_role": "lead"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cithara-barbarica",
+      "name": "Cithara Barbarica",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/cithara-barbarica",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/cithara-barbarica",
+        "commit": "a47c10dc4a26538a8a56d31d3436488138292ca2",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "cithara-barbarica",
+        "name": "Cithara Barbarica",
+        "category": "Rustie Acoustic Instruments",
+        "description": "Medieval ten-string lyre: finger and nail plucks, muted, sul tasto and strums.",
+        "attribution": "Cithara Barbarica by Karoryfer Samples (https://github.com/sfzinstruments/cithara-barbarica), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Strings"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Strings"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/0[1-7]-*.sfz",
+            "family": "Strings",
+            "preview_role": "keys"
+          }
+        ]
+      }
+    },
+    {
+      "id": "hungarian-zither",
+      "name": "Hungarian Zither",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/hungarian_zither",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/hungarian_zither",
+        "commit": "973d9445ba890661a4f4cd8e417d36134fb5f337",
+        "paths": [
+          "LICENSE",
+          "README.md",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "hungarian-zither",
+        "name": "Hungarian Zither",
+        "category": "Rustie Acoustic Instruments",
+        "description": "Hungarian prime zither in G: strummed and melody strings.",
+        "attribution": "Hungarian Zither by Karoryfer Samples (https://github.com/sfzinstruments/hungarian_zither), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Strings"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Strings"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/hungarian_zither.sfz",
+            "family": "Strings",
+            "preview_role": "keys"
+          },
+          {
+            "sfz_glob": "Programs/hungarian_zither_mel_strings_poly.sfz",
+            "family": "Strings",
+            "preview_role": "keys"
+          }
+        ]
+      }
+    },
+    {
+      "id": "osiris-piano",
+      "name": "Osiris Piano",
+      "publisher": "Karoryfer Lecolds (with Versilian Studios)",
+      "homepage": "https://github.com/sfzinstruments/Osiris_Piano",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/Osiris_Piano",
+        "commit": "18c6afccb60cff458edbf7c394571783e074e1e9",
+        "paths": [
+          "LICENSE",
+          "beta_notes.txt",
+          "Programs",
+          "UC",
+          "UC-Sus",
+          "UC-Sus-noisy",
+          "UC-noisy"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "osiris-piano",
+        "name": "Osiris Piano",
+        "category": "Rustie Pianos & Keys",
+        "description": "Worn Yamaha C2 grand, recorded at half-stick with soft pedal: natural and warm.",
+        "attribution": "Osiris Piano by Karoryfer Lecolds (with Versilian Studios) (https://github.com/sfzinstruments/Osiris_Piano), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Piano"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Piano"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/0[1-2]-*.sfz",
+            "family": "Piano",
+            "preview_role": "keys"
+          }
+        ]
+      }
+    },
+    {
+      "id": "bengtnilsson-headroompiano",
+      "name": "Headroom Piano",
+      "publisher": "Bengt Nilsson (SFZ by kinwie)",
+      "homepage": "https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano",
+      "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "Attribution 4.0 International"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano",
+        "commit": "2a7df3f7252227a3484202c1d61bc1bfe352a971",
+        "paths": [
+          "LICENSE",
+          "README.md",
+          "*.sfz",
+          "Data",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "bengtnilsson-headroompiano",
+        "name": "Headroom Piano",
+        "category": "Rustie Pianos & Keys",
+        "description": "Yamaha C3 grand piano, two microphone positions, five velocity layers.",
+        "attribution": "Headroom Piano by Bengt Nilsson (SFZ by kinwie) (https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano), CC BY 4.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Piano"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Piano"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "*.sfz",
+            "family": "Piano",
+            "preview_role": "keys"
+          }
+        ]
+      },
+      "notes": "Mapped by kinwie with the author's permission, keeping the original instrument name."
+    },
+    {
+      "id": "body-percussion",
+      "name": "Body Percussion",
+      "publisher": "Karoryfer Samples",
+      "homepage": "https://github.com/sfzinstruments/body_percussion",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "license_evidence": {
+        "file": "LICENSE",
+        "must_contain": [
+          "CC0 1.0 Universal"
+        ]
+      },
+      "fetch": {
+        "type": "git",
+        "url": "https://github.com/sfzinstruments/body_percussion",
+        "commit": "4ac9d8966679c648b62fa10a188179e186b97f24",
+        "paths": [
+          "LICENSE",
+          "readme.txt",
+          "Programs",
+          "Samples"
+        ]
+      },
+      "tier": "expansion",
+      "status": "approved",
+      "pack": {
+        "id": "body-percussion",
+        "name": "Body Percussion",
+        "category": "Rustie Acoustic Instruments",
+        "description": "Body percussion: claps, snaps, stomps and chest hits, 4-6 round robins.",
+        "attribution": "Body Percussion by Karoryfer Samples (https://github.com/sfzinstruments/body_percussion), CC0 1.0.",
+        "assets": [
+          {
+            "glob": "**/*.wav",
+            "kind": "zone",
+            "family": "Mallets & Percussion"
+          },
+          {
+            "glob": "**/*.flac",
+            "kind": "zone",
+            "family": "Mallets & Percussion"
+          }
+        ],
+        "instruments": [
+          {
+            "sfz_glob": "Programs/body.sfz",
+            "family": "Mallets & Percussion",
+            "preview_role": "kit"
+          }
+        ]
+      }
     }
   ]
 }
