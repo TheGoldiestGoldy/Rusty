@@ -1,6 +1,7 @@
 # Rusty Agent Report: 2026-12-13 / Agent 370 dynamics kernels (external contribution)
 
-> **Status:** Partial by design. The five native DSP kernels are IMPLEMENTED (kernel only) and TESTED in isolation. Nothing is integrated, REVIEWED, MERGED, INSTALLED or OWNER-ACCEPTED. Shared integration is held by the ownership fence in the 370 handover.
+> **370 status (owner, 13 Dec 21:23 Kyiv): DSP complete, Rusty integration pending. Open** until independent review and the owner's listening pass are complete. Saved-settings changes for all five devices are owner-approved; integration starts when the coordinator confirms the lane and base SHA. Queue package: `2026-12-13-370-integration-queue.md`.
+> **Status at delivery:** Partial by design. The five native DSP kernels are IMPLEMENTED (kernel only) and TESTED in isolation. Nothing is integrated, REVIEWED, MERGED, INSTALLED or OWNER-ACCEPTED. Shared integration is held by the ownership fence in the 370 handover.
 > **Workspace:** fresh public clone in an Anthropic cloud Linux sandbox, not the owner's machine.
 > **Agent and date:** external contributor's Claude (Opus) session, 13 December 2026, 18:36–19:05 UTC.
 
