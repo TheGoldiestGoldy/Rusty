@@ -13,7 +13,7 @@ OLED black, one ember accent, and every control within reach.
 [![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rusty/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rusty/actions)
 [![Status: development preview](https://img.shields.io/badge/status-development%20preview-8b8780?style=flat-square&labelColor=000)](docs/PROJECT_STATUS.md)
 
-[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) ([PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life) · [Press kit](#press-kit)
+[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) ([PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life) · [**Support on Ko-fi**](https://ko-fi.com/rustydaw) · [Press kit](#press-kit)
 
 <br>
 
@@ -152,7 +152,7 @@ Rusty has no price, no tiers and no subscription, and it never will. The licence
 
 Development is funded by people who choose to support it. Donations pay for development time, test hardware and, one day, a small team. Contributions of code, sounds, testing and honest feedback matter just as much.
 - **Sponsor:** _GitHub Sponsors link coming soon_
-- **One-off tip:** https://ko-fi.com/rustydaw
+- **One-off tip:** [Support Rusty on Ko-fi](https://ko-fi.com/rustydaw)
 - **Contribute:** read the [contributing guide](CONTRIBUTING.md), then pick an issue or open one
 - **Spread the word:** a star helps more people find Rusty
 
