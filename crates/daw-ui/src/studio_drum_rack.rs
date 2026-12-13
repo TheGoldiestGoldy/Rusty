@@ -1894,6 +1894,18 @@ mod drum_rack_ui_tests {
                     modifiers: Modifiers::NONE,
                 }]);
         }
+        // Tab reaches a pad outside the 3x3 and Enter auditions it.
+        ctx.memory_mut(|memory| memory.request_focus(grid));
+        frame(&ctx, &mut studio, track, &mut text, &mut text_id, vec![]);
+        for _ in 0..4 {
+            frame(&ctx, &mut studio, track, &mut text, &mut text_id,
+                vec![key_event(Key::Tab, true)]);
+        }
+        frame(&ctx, &mut studio, track, &mut text, &mut text_id,
+            vec![key_event(Key::Enter, true)]);
+        assert_eq!(studio.drum_ui.selected_pad, 3, "Enter plays the tab-focused pad");
+        frame(&ctx, &mut studio, track, &mut text, &mut text_id,
+            vec![key_event(Key::Enter, false)]);
         // A focused text field owns its keys: S types, it does not audition.
         let selected = studio.drum_ui.selected_pad;
         ctx.memory_mut(|memory| memory.request_focus(text_id));
