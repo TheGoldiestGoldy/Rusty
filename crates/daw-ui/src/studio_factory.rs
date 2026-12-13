@@ -122,6 +122,10 @@ struct SamplePreviewer {
     /// the next PLAY recreate it after a device change.
     stream_error: Arc<std::sync::atomic::AtomicBool>,
     error: Option<String>,
+    /// Tempo of the auditioned file, filled in by its decode thread once the
+    /// audio is already playing. Each audition gets a new slot, so a result
+    /// for an earlier file never shows up under a later one. Display only.
+    tempo: Arc<std::sync::Mutex<Option<Option<daw_engine::tempo::TempoEstimate>>>>,
 }
 
 impl Default for SamplePreviewer {
@@ -138,6 +142,7 @@ impl Default for SamplePreviewer {
             looping: false,
             stream_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             error: None,
+            tempo: Arc::default(),
         }
     }
 }
@@ -186,6 +191,8 @@ impl SamplePreviewer {
         let rate = self.rate;
         let (sender, receiver) = mpsc::channel();
         let job = path.clone();
+        let tempo = Arc::default();
+        self.tempo = Arc::clone(&tempo);
         let _ = std::thread::Builder::new().name("rusty-audition".into()).spawn(move || {
             let result = match decode_to_source(&job, rate, 0) {
                 Ok(Source::Samples { frames, .. }) => {
@@ -200,7 +207,14 @@ impl SamplePreviewer {
                 Ok(_) => Err("no audio".to_string()),
                 Err(error) => Err(error.to_string()),
             };
+            let decoded = result.as_ref().ok().cloned();
             let _ = sender.send(result);
+            // Playback has its audio; measure the tempo afterwards.
+            if let Some(frames) = decoded {
+                let estimate = daw_engine::tempo::detect_tempo_chunked(
+                    frames.chunks(TempoAnalyses::CHUNK_FRAMES), rate);
+                *tempo.lock().unwrap() = Some(estimate);
+            }
         });
         self.loading = Some((path, receiver));
         self.error = None;
@@ -221,6 +235,13 @@ impl SamplePreviewer {
         self.stop();
         self.track = None;
         self.peaks = None;
+        self.tempo = Arc::default();
+    }
+
+    /// Detected tempo of the auditioned file: `None` while it is measured,
+    /// `Some(None)` when the file has no clear tempo.
+    fn tempo(&self) -> Option<Option<daw_engine::tempo::TempoEstimate>> {
+        self.tempo.lock().unwrap().clone()
     }
 
     fn set_volume(&self, volume: f32) {
@@ -809,6 +830,9 @@ impl Studio {
         if self.factory.previewer.poll() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
+        if self.poll_import_tempo() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if library_sample && self.factory.previewer.loading.is_none() {
             self.status = if let Some(error) = &self.factory.previewer.error {
                 format!("sample selected · preview unavailable: {error}")
@@ -983,6 +1007,12 @@ impl Studio {
                         looping = !looping;
                         self.factory.previewer.set_loop(looping);
                         ui.ctx().request_repaint();
+                    }
+                    if let Some(Some(tempo)) = self.factory.previewer.tempo() {
+                        ui.label(egui::RichText::new(format!("{:.1} bpm", tempo.bpm)).size(11.0).color(EG_BONE))
+                            .on_hover_text(format!(
+                                "tempo measured from this sound, {:.0}% sure. previewing changes nothing in the project.",
+                                tempo.confidence * 100.0));
                     }
                     let name_color = if self.factory.previewer.error.is_some() { EG_REC } else { EG_BONE };
                     let name = ui.add(
