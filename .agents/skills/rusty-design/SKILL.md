@@ -126,7 +126,7 @@ Device-face controls are bound to position. The owner chose this set on 11 Decem
 
 ## Type, lines and shapes
 
-- **Fonts.** Archivo (`eg_ui`) for labels; IBM Plex Mono (`eg_mono`) for every changing number; Archivo Expanded (`eg_display`) only for the device name or one hero number. `eg_dot_matrix` and segment numerals suit tempo, time and counters.
+- **Fonts.** Familjen Grotesk (`eg_ui`) for labels; Red Hat Mono (`eg_mono`) for every changing number; `eg_display` for the device name or one hero number, which is Doto (dot matrix) at 22 px and up and bold Familjen Grotesk below that, because Doto's dots blur at small sizes. `eg_dot_matrix` and segment numerals suit tempo, time and counters.
 - **Sizes.** At most three per screen. Start from 10 for labels, 12–13 for values, 17 for a title and about 28 for one hero number.
 - **Case.** Labels, page names, messages and device names are lowercase. Uppercase is only for device codes (LNF-1, PNO-1) and legends on hardware-style keys. Units use their standard symbols: dB, Hz, kHz, ms, s, %, st and bpm.
 - **Strokes.** 1 px for the stage and 2 px for actors, with round caps. No other widths.

@@ -835,11 +835,7 @@ impl Studio {
 }
 
 fn piano_tool_heading(ui: &mut egui::Ui, heading: &str) {
-    ui.label(
-        egui::RichText::new(heading)
-            .font(eg_display(14.0))
-            .color(EG_BONE),
-    );
+    eg_heading(ui, heading, eg_display(14.0), EG_PHOSPHOR);
 }
 
 fn piano_tool_rate(ui: &mut egui::Ui, rate: &mut PianoGrid) {
