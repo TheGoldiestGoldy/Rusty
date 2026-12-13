@@ -95,3 +95,47 @@ the daw-ui sampler tests (6 passed).
 Branch `launch/340-sampler-zones`, pushed without force. Commits: `407d32f`
 (validation), `4d0ae89` (Stop/Seek), `9f7c2b0` (round robin), `7d9f992` and
 `f459c0a` (current `origin/main` merges). No canonical-checkout changes.
+
+## Review round 2 (same day, after the first independent review)
+
+The first independent review on `f459c0a` (Codex and Gitar) accepted the
+round-robin fix and raised two defects in the other repairs. Both were
+reproduced and fixed on head `66fe2f66aa2e3c421496e2c3da486fabf24a48a1`.
+
+### A. The Stop/Seek hook never reached the production wrapper
+
+`AutomatedInstrument` (`crates/daw-engine/src/instruments.rs`) is the wrapper
+the production graph installs around every native device, and `Trimmed`
+(`crates/daw-engine/src/native/mod.rs`) wraps the mda ports. Both forwarded
+`reset` and `all_notes_off` but not the new `reset_performance`, so the trait
+no-op ran and Stop/Seek still left the SAMPLER's `seq` and seeded RNG
+untouched in the app. Both wrappers now forward it. The graph regression test
+now builds its node with `AutomatedInstrument::wrap` and a real SAMPLER spec
+(uid 42) instead of a bare instrument. Mutation-checked: removing either the
+`Graph::reset` call or the wrapper forwarder makes the test fail.
+
+### B. Refusing the whole file regressed "keep projects loadable"
+
+The first repair pass refused any project containing an invalid saved zone or
+slice, which an older or externally edited file could not recover from in the
+app. Loading now repairs instead:
+
+- `Project::repair_samplers` drops the invalid zones/slices from the track
+  instrument and from native devices inside racks.
+- `load_project_bytes` (all three paths) returns the dropped reasons in the
+  new `LoadedProject.warnings`; the file on disk is untouched and the UI shows
+  the warning banner.
+- `project_to_json` and the snapshot `to_json` still validate, so a dead
+  mapping is never written, and the repaired project saves again.
+
+Test `invalid_persisted_sampler_zones_are_dropped_on_load_and_refused_on_save`
+covers the openable damaged file, the warning text naming the track and range,
+the guaranteed save of the repaired project, and the refused save of the
+damaged state.
+
+### Gates on `66fe2f6`
+
+fmt clean; workspace clippy `-D warnings` clean; workspace tests under Xvfb
+1578 passed / 0 failed / 45 ignored; release `rt_no_alloc` 73 passed / 1
+ignored; scripts tests 25; licence compliance, notices `--check`, `git diff
+--check` clean; storage 39.35 GB / 60 GB.
