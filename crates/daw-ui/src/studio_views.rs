@@ -340,6 +340,7 @@ struct TopBarMetrics {
     /// Global automation ARM key (190); the RE-ENABLE key appears beside it.
     automation_key: f32,
     position_lcd: f32,
+    position_lcd_height: f32,
     position_pitch: f32,
     clock_pitch: f32,
     tempo_lcd: f32,
@@ -365,20 +366,13 @@ impl TopBarMetrics {
         let inner = lcd.shrink2(Vec2::new(6.0, 3.0));
         let position_units = eg_dot_matrix_width(position, 1.0);
         let clock_units = eg_dot_matrix_width(clock, 1.0);
-        let stacked = position_units * self.position_pitch + 4.0
-            + clock_units * self.clock_pitch > inner.width();
-        let (position_pitch, clock_pitch) = if stacked {
-            // Below the legend, reserve a separate row for each complete readout.
-            (self.position_pitch.min(2.2).min(inner.width() / position_units),
-             self.clock_pitch.min(1.7).min(inner.width() / clock_units))
-        } else {
-            (self.position_pitch, self.clock_pitch)
-        };
-        let position_y = if stacked { 13.0 } else { 16.0 };
-        let clock_y = if stacked { inner.bottom() - 7.0 * clock_pitch }
-            else { lcd.top() + 30.0 - 3.5 * clock_pitch };
-        [(Pos2::new(inner.left(), lcd.top() + position_y), position_pitch),
-         (Pos2::new(inner.right() - clock_units * clock_pitch, clock_y), clock_pitch)]
+        let natural_width = position_units * self.position_pitch + clock_units * self.clock_pitch;
+        let scale = ((inner.width() - 6.0) / natural_width).min(1.0);
+        let bar_pitch = self.position_pitch * scale;
+        let clock_pitch = self.clock_pitch * scale;
+        let baseline = inner.bottom() - 2.0;
+        [(Pos2::new(inner.left(), baseline - 7.0 * bar_pitch), bar_pitch),
+         (Pos2::new(inner.right() - clock_units * clock_pitch, baseline - 7.0 * clock_pitch), clock_pitch)]
     }
 
     fn for_width(row_width: f32) -> Self {
@@ -386,7 +380,7 @@ impl TopBarMetrics {
             Self {
                 mode_key: 44.0, transport_key: 40.0, play_key: 48.0, click_key: 52.0,
                 automation_key: 44.0,
-                position_lcd: 268.0, position_pitch: 3.2, clock_pitch: 2.2,
+                position_lcd: 268.0, position_lcd_height: 46.0, position_pitch: 3.2, clock_pitch: 2.2,
                 tempo_lcd: 108.0, tempo_pitch: 3.0, signature_pitch: 1.8, signature_block: 142.0,
                 scope: 112.0, meter: 112.0, spacing: 5.0, group_gap: EG_GRID,
             }
@@ -394,7 +388,7 @@ impl TopBarMetrics {
             Self {
                 mode_key: 38.0, transport_key: 34.0, play_key: 42.0, click_key: 46.0,
                 automation_key: 40.0,
-                position_lcd: 216.0, position_pitch: 2.6, clock_pitch: 1.75,
+                position_lcd: 216.0, position_lcd_height: 38.0, position_pitch: 2.6, clock_pitch: 1.75,
                 tempo_lcd: 92.0, tempo_pitch: 2.6, signature_pitch: 1.6, signature_block: 130.0,
                 scope: 84.0, meter: 96.0, spacing: 3.0, group_gap: 5.0,
             }
@@ -402,7 +396,7 @@ impl TopBarMetrics {
             Self {
                 mode_key: 30.0, transport_key: 28.0, play_key: 38.0, click_key: 42.0,
                 automation_key: 30.0,
-                position_lcd: 156.0, position_pitch: 2.2, clock_pitch: 1.4,
+                position_lcd: 180.0, position_lcd_height: 32.0, position_pitch: 2.2, clock_pitch: 1.55,
                 tempo_lcd: 84.0, tempo_pitch: 2.4, signature_pitch: 1.4, signature_block: 124.0,
                 scope: 40.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
             }
@@ -802,7 +796,7 @@ impl Studio {
                     let sixteenth = (offset % beat_ticks) * 4 / beat_ticks + 1;
                     let hundredths = u128::from(self.playhead_frame) * 100 / u128::from(self.sample_rate);
                     let clock = format!("{:02}:{:02}.{:02}", hundredths / 6000, hundredths / 100 % 60, hundredths % 100);
-                    let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(metrics.position_lcd, 46.0), Sense::hover());
+                    let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(metrics.position_lcd, metrics.position_lcd_height), Sense::hover());
                     let painter = ui.painter_at(lcd);
                     eg_lcd_backdrop(&painter, lcd);
                     eg_label(&painter, lcd.left_top() + Vec2::new(8.0, 3.0), egui::Align2::LEFT_TOP,
@@ -920,7 +914,9 @@ impl Studio {
                     });
                 });
                 ui.add_space(4.0);
-                // ---- Row 2: menus · track adds · output · project
+                // Keep the narrow layout stable when playback exposes additional controls.
+                let split_controls = ui.available_width() < 1500.0;
+                // ---- Menus, track controls and seek
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     // Menu titles are flat lowercase legends; the key body
@@ -1088,42 +1084,18 @@ impl Studio {
                     }
                     if (response.drag_stopped() || (response.changed() && !response.dragged()))
                         && let Some(target) = self.seek_preview_frame.take() { self.seek_to_frame(target); }
-                    self.grid_selector(ui);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(eg_legend("SAVE")).help("SAVE", "save the project. key: ctrl+s.").clicked() { action = Some("save"); }
-                        ui.add(egui::TextEdit::singleline(&mut self.project.name)
-                            .text_color(EG_EMBER).desired_width(150.0).hint_text("project")).help("PROJECT NAME", "Name of this project. Click to rename it.");
-                        if self.dirty {
-                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            eg_led(ui.painter(), dot.center(), true, EG_EMBER);
-                            help_at(ui, dot, "UNSAVED", "the project has changes that are not saved yet.");
-                        }
-                        let previous = self.backend;
-                        ui.add_enabled_ui(!recording, |ui| {
-                            egui::ComboBox::from_id_salt("slate_output_backend")
-                                .selected_text(match self.backend {
-                                    Backend::Alsa => "ALSA",
-                                    Backend::PulseAudio => "PULSE",
-                                    Backend::Jack => "JACK",
-                                })
-                                .width(72.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.backend, Backend::Alsa,
-                                        "alsa · low latency");
-                                    ui.selectable_value(&mut self.backend, Backend::PulseAudio,
-                                        "pulseaudio · buffered");
-                                    ui.selectable_value(&mut self.backend, Backend::Jack,
-                                        "pipewire / jack");
-                                }).response.help("OUTPUT", "audio system for playback: alsa, pulseaudio or jack.");
-                        });
-                        if self.backend != previous {
-                            // Same path as Settings > AUDIO: saved, then the stream reopens.
-                            let chosen = std::mem::replace(&mut self.backend, previous);
-                            self.set_backend(chosen);
-                        }
-                        ui.label(egui::RichText::new("OUTPUT").font(eg_mono(9.5)).color(EG_ASH));
-                    });
+                    if !split_controls && self.grid_and_project_controls(ui, recording) {
+                        action = Some("save");
+                    }
                 });
+                if split_controls {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if self.grid_and_project_controls(ui, recording) {
+                            action = Some("save");
+                        }
+                    });
+                }
             });
         match action {
             Some("back_to_arrangement") => self.back_to_arrangement(),
@@ -1285,6 +1257,46 @@ impl Studio {
 
     /// Row-2 GRID selector: dot-matrix readout (click for the list, scroll to
     /// step), finer/coarser keys and the SNAP key.
+    fn grid_and_project_controls(&mut self, ui: &mut egui::Ui, recording: bool) -> bool {
+        let mut save = false;
+        self.grid_selector(ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(eg_legend("SAVE")).help("SAVE", "save the project. key: ctrl+s.").clicked() { save = true; }
+            ui.add(egui::TextEdit::singleline(&mut self.project.name)
+                .text_color(EG_EMBER).desired_width(150.0).hint_text("project")).help("PROJECT NAME", "Name of this project. Click to rename it.");
+            if self.dirty {
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                eg_led(ui.painter(), dot.center(), true, EG_EMBER);
+                help_at(ui, dot, "UNSAVED", "the project has changes that are not saved yet.");
+            }
+            let previous = self.backend;
+            ui.add_enabled_ui(!recording, |ui| {
+                egui::ComboBox::from_id_salt("slate_output_backend")
+                    .selected_text(match self.backend {
+                        Backend::Alsa => "ALSA",
+                        Backend::PulseAudio => "PULSE",
+                        Backend::Jack => "JACK",
+                    })
+                    .width(72.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.backend, Backend::Alsa,
+                            "alsa · low latency");
+                        ui.selectable_value(&mut self.backend, Backend::PulseAudio,
+                            "pulseaudio · buffered");
+                        ui.selectable_value(&mut self.backend, Backend::Jack,
+                            "pipewire / jack");
+                    }).response.help("OUTPUT", "audio system for playback: alsa, pulseaudio or jack.");
+            });
+            if self.backend != previous {
+                // Same path as Settings > AUDIO: saved, then the stream reopens.
+                let chosen = std::mem::replace(&mut self.backend, previous);
+                self.set_backend(chosen);
+            }
+            ui.label(egui::RichText::new("OUTPUT").font(eg_mono(9.5)).color(EG_ASH));
+        });
+        save
+    }
+
     fn grid_selector(&mut self, ui: &mut egui::Ui) {
         const GRID_HELP: &str = "arrangement grid: what you see and what clips snap to. does not change any notes. q toggles snap.";
         ui.separator();
@@ -3087,7 +3099,7 @@ mod track_lane_context_tests {
     fn clock_and_position_fit_at_each_transport_width() {
         for width in [1024.0, 1280.0, 1460.0, 1640.0] {
             let metrics = TopBarMetrics::for_width(width);
-            let lcd = Rect::from_min_size(Pos2::ZERO, Vec2::new(metrics.position_lcd, 46.0));
+            let lcd = Rect::from_min_size(Pos2::ZERO, Vec2::new(metrics.position_lcd, metrics.position_lcd_height));
             for (position, clock) in [("001.1.1", "00:00.00"), ("1024.16.4", "125:59.99")] {
                 let [(p, pp), (c, cp)] = metrics.readouts(lcd, position, clock);
                 let dots = |origin, text, pitch| Rect::from_min_size(origin,
@@ -3095,9 +3107,34 @@ mod track_lane_context_tests {
                 let bars = dots(p, position, pp);
                 let elapsed = dots(c, clock, cp);
                 assert!(lcd.shrink(2.0).contains_rect(bars) && lcd.shrink(2.0).contains_rect(elapsed));
-                assert!(!bars.expand(1.0).intersects(elapsed.expand(1.0)));
+                assert!(bars.right() + 5.0 < elapsed.left());
+                assert!((bars.bottom() - elapsed.bottom()).abs() < 0.001);
             }
         }
+    }
+
+    #[test]
+    fn narrow_session_playback_keeps_output_clear_of_grid_controls() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Session;
+        studio.playback_view = View::Session;
+        studio.playing = true;
+        studio.project.tracks = vec![Track::new(73, "Keys", TrackKind::Midi)];
+        studio.selected_track = Some(73);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        }, |ctx| studio.studio_transport(ctx));
+        let label = |name| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == name =>
+                Some(text.visual_bounding_rect()),
+            _ => None,
+        }).unwrap();
+        let adapt = label("ADAPT");
+        let output = label("OUTPUT");
+        assert!(adapt.right() + EG_GRID < output.left());
+        assert!(label("back to arrangement").bottom() < adapt.top());
     }
 
     #[test]
