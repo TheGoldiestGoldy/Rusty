@@ -25,10 +25,20 @@ pub enum SamplerParam {
     Mono,
     Glide,
     Gain,
+    FilterType,
+    FilterSlope,
+    FilterEnvAmount,
+    FilterEnvAttack,
+    FilterEnvDecay,
+    FilterEnvSustain,
+    FilterEnvRelease,
+    LfoTarget,
+    LfoRate,
+    LfoDepth,
 }
 
 impl SamplerParam {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 28] = [
         Self::RootNote,
         Self::Tune,
         Self::Fine,
@@ -47,6 +57,16 @@ impl SamplerParam {
         Self::Mono,
         Self::Glide,
         Self::Gain,
+        Self::FilterType,
+        Self::FilterSlope,
+        Self::FilterEnvAmount,
+        Self::FilterEnvAttack,
+        Self::FilterEnvDecay,
+        Self::FilterEnvSustain,
+        Self::FilterEnvRelease,
+        Self::LfoTarget,
+        Self::LfoRate,
+        Self::LfoDepth,
     ];
 
     /// Engine limits for a single value; start/end require additional paired
@@ -58,10 +78,19 @@ impl SamplerParam {
             Self::Fine => (-100.0, 100.0),
             Self::Start => (0.0, 0.999),
             Self::End => (0.001, 1.0),
-            Self::Attack | Self::Decay | Self::Release => (0.0, 10.0),
+            Self::Attack
+            | Self::Decay
+            | Self::Release
+            | Self::FilterEnvAttack
+            | Self::FilterEnvDecay
+            | Self::FilterEnvRelease => (0.0, 10.0),
             Self::Cutoff => (20.0, 20_000.0),
             Self::Glide => (0.0, 5.0),
             Self::Gain => (0.0, 2.0),
+            Self::FilterType => (0.0, 3.0),
+            Self::FilterSlope => (0.0, 1.0),
+            Self::LfoTarget => (0.0, 3.0),
+            Self::LfoRate => (0.01, 20.0),
             _ => (0.0, 1.0),
         }
     }
@@ -133,6 +162,66 @@ impl SamplerParam {
             ),
             P::Glide => ("Glide", d.glide_s, ParamUnit::Seconds, ParamTaper::Linear),
             P::Gain => ("Gain", d.gain, ParamUnit::Multiplier, ParamTaper::Linear),
+            P::FilterType => (
+                "Filter type",
+                f32::from(d.filter_type as u8),
+                ParamUnit::Choice,
+                ParamTaper::Stepped,
+            ),
+            P::FilterSlope => (
+                "Slope",
+                f32::from(d.filter_slope as u8),
+                ParamUnit::Choice,
+                ParamTaper::Stepped,
+            ),
+            P::FilterEnvAmount => (
+                "Env amount",
+                d.filter_env_amount,
+                ParamUnit::Percent,
+                ParamTaper::Linear,
+            ),
+            P::FilterEnvAttack => (
+                "Filter attack",
+                d.filter_env_attack_s,
+                ParamUnit::Seconds,
+                ParamTaper::Linear,
+            ),
+            P::FilterEnvDecay => (
+                "Filter decay",
+                d.filter_env_decay_s,
+                ParamUnit::Seconds,
+                ParamTaper::Linear,
+            ),
+            P::FilterEnvSustain => (
+                "Filter sustain",
+                d.filter_env_sustain,
+                ParamUnit::Percent,
+                ParamTaper::Linear,
+            ),
+            P::FilterEnvRelease => (
+                "Filter release",
+                d.filter_env_release_s,
+                ParamUnit::Seconds,
+                ParamTaper::Linear,
+            ),
+            P::LfoTarget => (
+                "LFO target",
+                f32::from(d.lfo_target as u8),
+                ParamUnit::Choice,
+                ParamTaper::Stepped,
+            ),
+            P::LfoRate => (
+                "LFO rate",
+                d.lfo_rate_hz,
+                ParamUnit::Hertz,
+                ParamTaper::Logarithmic,
+            ),
+            P::LfoDepth => (
+                "LFO depth",
+                d.lfo_depth,
+                ParamUnit::Percent,
+                ParamTaper::Linear,
+            ),
         };
         let (min, max) = self.range();
         DeviceParamInfo {
@@ -161,5 +250,7 @@ mod tests {
         }
         assert_eq!(SamplerParam::Cutoff as u16, 12);
         assert_eq!(SamplerParam::Gain as u16, 17);
+        assert_eq!(SamplerParam::FilterType as u16, 18);
+        assert_eq!(SamplerParam::LfoDepth as u16, 27);
     }
 }

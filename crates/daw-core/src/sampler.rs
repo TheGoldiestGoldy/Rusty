@@ -122,6 +122,74 @@ impl SamplerZone {
 fn slice_key() -> u8 {
     36
 }
+fn lfo_rate() -> f32 {
+    1.0
+}
+
+/// Filter shape of the SAMPLER.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplerFilterType {
+    #[default]
+    Lowpass,
+    Highpass,
+    Bandpass,
+    Notch,
+}
+
+impl SamplerFilterType {
+    pub fn from_index(value: u8) -> Self {
+        match value {
+            1 => Self::Highpass,
+            2 => Self::Bandpass,
+            3 => Self::Notch,
+            _ => Self::Lowpass,
+        }
+    }
+}
+
+/// Filter steepness.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterSlope {
+    #[default]
+    Twelve,
+    TwentyFour,
+}
+
+impl FilterSlope {
+    pub fn from_index(value: u8) -> Self {
+        match value {
+            1 => Self::TwentyFour,
+            _ => Self::Twelve,
+        }
+    }
+}
+
+/// What the LFO modulates.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LfoTarget {
+    #[default]
+    Off,
+    Pitch,
+    Filter,
+    Amp,
+}
+
+impl LfoTarget {
+    pub fn from_index(value: u8) -> Self {
+        match value {
+            1 => Self::Pitch,
+            2 => Self::Filter,
+            3 => Self::Amp,
+            _ => Self::Off,
+        }
+    }
+}
 
 /// One slice of the SAMPLER's sample, mapped to a key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -238,6 +306,30 @@ pub struct SamplerState {
     /// Seed for random round robin, so a saved performance renders the same.
     #[serde(default)]
     pub round_robin_seed: u32,
+    /// Filter shape and steepness.
+    #[serde(default)]
+    pub filter_type: SamplerFilterType,
+    #[serde(default)]
+    pub filter_slope: FilterSlope,
+    /// How far the filter envelope opens the cutoff, 0..=1.
+    #[serde(default)]
+    pub filter_env_amount: f32,
+    /// Second ADSR, routed to the filter.
+    #[serde(default = "attack")]
+    pub filter_env_attack_s: f32,
+    #[serde(default = "decay")]
+    pub filter_env_decay_s: f32,
+    #[serde(default = "one")]
+    pub filter_env_sustain: f32,
+    #[serde(default = "release")]
+    pub filter_env_release_s: f32,
+    /// LFO destination, rate and depth.
+    #[serde(default)]
+    pub lfo_target: LfoTarget,
+    #[serde(default = "lfo_rate")]
+    pub lfo_rate_hz: f32,
+    #[serde(default)]
+    pub lfo_depth: f32,
 }
 
 impl Default for SamplerState {
@@ -266,6 +358,16 @@ impl Default for SamplerState {
             slices: Vec::new(),
             round_robin: RoundRobinMode::Cycle,
             round_robin_seed: 0,
+            filter_type: SamplerFilterType::Lowpass,
+            filter_slope: FilterSlope::Twelve,
+            filter_env_amount: 0.0,
+            filter_env_attack_s: attack(),
+            filter_env_decay_s: decay(),
+            filter_env_sustain: 1.0,
+            filter_env_release_s: release(),
+            lfo_target: LfoTarget::Off,
+            lfo_rate_hz: lfo_rate(),
+            lfo_depth: 0.0,
         }
     }
 }

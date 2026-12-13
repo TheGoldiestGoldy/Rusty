@@ -28,7 +28,7 @@ pub const SAMPLER_VOICES: usize = 16;
 /// Extra slots that hold stolen voices while they fade out.
 const TAIL_SLOTS: usize = 4;
 const SLOTS: usize = SAMPLER_VOICES + TAIL_SLOTS;
-const CELLS: usize = 19;
+const CELLS: usize = 28;
 const STEAL_FADE_S: f32 = 0.003;
 const END_FADE_FRAMES: f64 = 96.0;
 /// Longest loop-seam crossfade, in frames.
@@ -63,6 +63,16 @@ pub struct SamplerParams {
     pub mono: bool,
     pub glide_s: f32,
     pub gain: f32,
+    pub filter_type: daw_core::SamplerFilterType,
+    pub filter_slope: daw_core::FilterSlope,
+    pub filter_env_amount: f32,
+    pub filter_env_attack_s: f32,
+    pub filter_env_decay_s: f32,
+    pub filter_env_sustain: f32,
+    pub filter_env_release_s: f32,
+    pub lfo_target: daw_core::LfoTarget,
+    pub lfo_rate_hz: f32,
+    pub lfo_depth: f32,
 }
 
 impl Default for SamplerParams {
@@ -100,6 +110,16 @@ impl SamplerParams {
             mono: state.mono,
             glide_s: clamp(P::Glide, state.glide_s),
             gain: clamp(P::Gain, state.gain),
+            filter_type: state.filter_type,
+            filter_slope: state.filter_slope,
+            filter_env_amount: clamp(P::FilterEnvAmount, state.filter_env_amount),
+            filter_env_attack_s: clamp(P::FilterEnvAttack, state.filter_env_attack_s),
+            filter_env_decay_s: clamp(P::FilterEnvDecay, state.filter_env_decay_s),
+            filter_env_sustain: clamp(P::FilterEnvSustain, state.filter_env_sustain),
+            filter_env_release_s: clamp(P::FilterEnvRelease, state.filter_env_release_s),
+            lfo_target: state.lfo_target,
+            lfo_rate_hz: clamp(P::LfoRate, state.lfo_rate_hz),
+            lfo_depth: clamp(P::LfoDepth, state.lfo_depth),
         }
     }
 
@@ -123,7 +143,16 @@ impl SamplerParams {
             if self.mono { 1.0 } else { 0.0 },
             self.glide_s,
             self.gain,
-            0.0,
+            f32::from(self.filter_type as u8),
+            f32::from(self.filter_slope as u8),
+            self.filter_env_amount,
+            self.filter_env_attack_s,
+            self.filter_env_decay_s,
+            self.filter_env_sustain,
+            self.filter_env_release_s,
+            f32::from(self.lfo_target as u8),
+            self.lfo_rate_hz,
+            self.lfo_depth,
         ]
     }
 
@@ -147,6 +176,16 @@ impl SamplerParams {
             mono: cells[15] >= 0.5,
             glide_s: cells[16],
             gain: cells[17],
+            filter_type: daw_core::SamplerFilterType::from_index(cells[18] as u8),
+            filter_slope: daw_core::FilterSlope::from_index(cells[19] as u8),
+            filter_env_amount: cells[20],
+            filter_env_attack_s: cells[21],
+            filter_env_decay_s: cells[22],
+            filter_env_sustain: cells[23],
+            filter_env_release_s: cells[24],
+            lfo_target: daw_core::LfoTarget::from_index(cells[25] as u8),
+            lfo_rate_hz: cells[26],
+            lfo_depth: cells[27],
         }
     }
 }
@@ -285,8 +324,8 @@ struct Voice {
     fade: f32,
     fade_step: f32,
     age: u64,
-    /// SVF integrator state per channel.
-    ic: [[f32; 2]; 2],
+    /// SVF integrator state per channel (two stages for 24 dB).
+    ic: [[f32; 4]; 2],
     /// Index into the instrument's zone set; `None` is the legacy single sample.
     zone: Option<u16>,
     /// Play region and loop of this voice's sample, in frames.
@@ -322,6 +361,10 @@ struct Derived {
     release_coef: f32,
     glide_coef: f32,
     filter: bool,
+    filter_type: daw_core::SamplerFilterType,
+    filter_slope: daw_core::FilterSlope,
+    /// Damping of the SVF, needed for its high-pass and notch outputs.
+    k: f32,
     a1: f32,
     a2: f32,
     a3: f32,
@@ -518,7 +561,13 @@ impl SamplerInstrument {
             } else {
                 1.0
             },
-            filter: p.cutoff_hz < 19_900.0 || p.resonance > 0.01,
+            filter: p.cutoff_hz < 19_900.0
+                || p.resonance > 0.01
+                || p.filter_type != daw_core::SamplerFilterType::Lowpass
+                || p.filter_slope == daw_core::FilterSlope::TwentyFour,
+            filter_type: p.filter_type,
+            filter_slope: p.filter_slope,
+            k,
             a1,
             a2: g * a1,
             a3: g * g * a1,
@@ -619,7 +668,7 @@ impl SamplerInstrument {
             fade: 1.0,
             fade_step: 0.0,
             age,
-            ic: [[0.0; 2]; 2],
+            ic: [[0.0; 4]; 2],
             zone: None,
             region_end: 0.0,
             loop_start: 0.0,
@@ -741,7 +790,7 @@ impl SamplerInstrument {
             fade: 1.0,
             fade_step: 0.0,
             age,
-            ic: [[0.0; 2]; 2],
+            ic: [[0.0; 4]; 2],
             zone: Some(index),
             region_end,
             loop_start,
@@ -795,13 +844,30 @@ impl SamplerInstrument {
         }
     }
 
-    fn filter(derived: &Derived, ic: &mut [f32; 2], input: f32) -> f32 {
-        let v3 = input - ic[1];
-        let v1 = derived.a1 * ic[0] + derived.a2 * v3;
-        let v2 = ic[1] + derived.a2 * ic[0] + derived.a3 * v3;
-        ic[0] = 2.0 * v1 - ic[0];
-        ic[1] = 2.0 * v2 - ic[1];
-        v2
+    fn filter_stage(derived: &Derived, first: &mut f32, second: &mut f32, input: f32) -> f32 {
+        let v3 = input - *second;
+        let v1 = derived.a1 * *first + derived.a2 * v3;
+        let v2 = *second + derived.a2 * *first + derived.a3 * v3;
+        *first = 2.0 * v1 - *first;
+        *second = 2.0 * v2 - *second;
+        match derived.filter_type {
+            daw_core::SamplerFilterType::Lowpass => v2,
+            daw_core::SamplerFilterType::Bandpass => v1,
+            daw_core::SamplerFilterType::Highpass => input - derived.k * v1 - v2,
+            daw_core::SamplerFilterType::Notch => input - derived.k * v1,
+        }
+    }
+
+    fn filter(derived: &Derived, ic: &mut [f32; 4], input: f32) -> f32 {
+        let (first, second) = ic.split_at_mut(2);
+        let (first_0, first_1) = first.split_at_mut(1);
+        let output = Self::filter_stage(derived, &mut first_0[0], &mut first_1[0], input);
+        if derived.filter_slope == daw_core::FilterSlope::TwentyFour {
+            let (second_0, second_1) = second.split_at_mut(1);
+            Self::filter_stage(derived, &mut second_0[0], &mut second_1[0], output)
+        } else {
+            output
+        }
     }
 }
 
@@ -1255,6 +1321,77 @@ mod tests {
         let p = newest_pos(&s);
         render(&mut s, 2_400);
         assert!(newest_pos(&s) > p);
+    }
+
+    fn tone_arc(len: usize, hz: f32) -> Arc<[StereoFrame]> {
+        (0..len)
+            .map(|i| {
+                let value = (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() * 0.5;
+                StereoFrame {
+                    left: value,
+                    right: value,
+                }
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn peak_with(state: daw_core::SamplerState, sample: Arc<[StereoFrame]>) -> f32 {
+        let mut s = SamplerInstrument::new(
+            RATE,
+            Some(sample),
+            SamplerShared::new(SamplerParams::from_state(&state)),
+        );
+        s.note_on(60, 127);
+        render(&mut s, 4_800).0
+    }
+
+    #[test]
+    fn filter_types_keep_their_own_band() {
+        use daw_core::SamplerFilterType as T;
+        let low = tone_arc(9_600, 200.0);
+        let high = tone_arc(9_600, 8_000.0);
+        let base = |filter_type| daw_core::SamplerState {
+            cutoff_hz: 1_000.0,
+            filter_type,
+            ..Default::default()
+        };
+        let lp_low = peak_with(base(T::Lowpass), low.clone());
+        let lp_high = peak_with(base(T::Lowpass), high.clone());
+        assert!(
+            lp_low > lp_high * 4.0,
+            "low-pass keeps 200 Hz: {lp_low} vs {lp_high}"
+        );
+        let hp_low = peak_with(base(T::Highpass), low.clone());
+        let hp_high = peak_with(base(T::Highpass), high.clone());
+        assert!(
+            hp_high > hp_low * 4.0,
+            "high-pass keeps 8 kHz: {hp_high} vs {hp_low}"
+        );
+        let band = peak_with(base(T::Bandpass), low);
+        assert!(band < lp_low, "band-pass rejects the low tone: {band}");
+        let notch = peak_with(base(T::Notch), high.clone());
+        assert!(notch > 0.0);
+        let twelve = peak_with(
+            daw_core::SamplerState {
+                cutoff_hz: 1_000.0,
+                filter_slope: daw_core::FilterSlope::Twelve,
+                ..Default::default()
+            },
+            high.clone(),
+        );
+        let twenty_four = peak_with(
+            daw_core::SamplerState {
+                cutoff_hz: 1_000.0,
+                filter_slope: daw_core::FilterSlope::TwentyFour,
+                ..Default::default()
+            },
+            high,
+        );
+        assert!(
+            twenty_four < twelve * 0.5,
+            "24 dB is steeper than 12 dB: {twenty_four} vs {twelve}"
+        );
     }
 
     #[test]
