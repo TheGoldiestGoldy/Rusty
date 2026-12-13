@@ -4,7 +4,7 @@
 //! (contract section 2.5). Listen plays the band the detector hears.
 
 use super::common::{
-    Ballistic, COEFF_INTERVAL, Frame, KNEE_DB, Lr4, db_to_amp, finite_or, knee, level_db,
+    COEFF_INTERVAL, Frame, KNEE_DB, Lr4, coefficient, db_to_amp, finite_or, knee, level_db,
     linked_peak, safe_frequency,
 };
 
@@ -73,8 +73,8 @@ impl DeEss {
             rate,
             split: Lr4::new(safe_frequency(c.frequency_hz, rate), rate),
             countdown: 0,
-            attack: Ballistic::new(ATTACK_MS, rate).get(ATTACK_MS, rate),
-            release: Ballistic::new(RELEASE_MS, rate).get(RELEASE_MS, rate),
+            attack: coefficient(ATTACK_MS, rate),
+            release: coefficient(RELEASE_MS, rate),
             reduction_db: 0.0,
             peak_reduction_db: 0.0,
         }

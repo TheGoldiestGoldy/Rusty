@@ -47,7 +47,8 @@ for file in "$kernel"/*.rs; do
 done
 
 step "rustfmt --check (kernels)" rustfmt --edition 2024 --check "$kernel/mod.rs"
-step "rustfmt --check (harness)" rustfmt --edition 2024 --check "$harness/rt_guard.rs" "$harness/bench.rs"
+step "rustfmt --check (harness)" rustfmt --edition 2024 --check "$harness/rt_guard.rs" \
+    "$harness/bench.rs" "$harness/characterise.rs"
 step "clippy, kernels as library" clippy-driver --edition 2024 --crate-type lib -D warnings \
     "$kernel/mod.rs" -o "$out/libdynamics370.rlib"
 step "clippy, kernels with tests" clippy-driver --edition 2024 --test -D warnings \
@@ -58,6 +59,10 @@ step "clippy, bench" clippy-driver --edition 2024 -D warnings \
     "$harness/bench.rs" -o "$out/clippy-bench"
 step "build bench (release)" rustc --edition 2024 -C opt-level=3 \
     "$harness/bench.rs" -o "$out/bench"
+step "clippy, characterise" clippy-driver --edition 2024 -D warnings \
+    "$harness/characterise.rs" -o "$out/clippy-characterise"
+step "build characterise (release)" rustc --edition 2024 -C opt-level=3 \
+    "$harness/characterise.rs" -o "$out/characterise"
 step "build kernel tests (debug, overflow checks)" rustc --edition 2024 --test \
     -C debug-assertions=on -C overflow-checks=on "$kernel/mod.rs" -o "$out/kernel-tests-debug"
 step "build kernel tests (release)" rustc --edition 2024 --test -C opt-level=3 \
@@ -67,6 +72,7 @@ step "build allocation guard (release)" rustc --edition 2024 --test -C opt-level
 step "kernel tests (debug)" "$out/kernel-tests-debug"
 step "kernel tests (release)" "$out/kernel-tests-release"
 step "allocation guard (release)" "$out/rt-guard" rt::
+step "measured acceptance values (release)" "$out/characterise"
 if [[ "$bench" == 1 ]]; then
     step "cpu per instance (release)" "$out/bench"
 fi

@@ -231,6 +231,28 @@ impl Gate {
         db
     }
 
+    /// Continue `other`'s state after a graph rebuild without allocating
+    /// (the engine's `copy_state_from` pattern). Returns `false`, copying
+    /// nothing, when the lookahead lines differ in length: a changed
+    /// lookahead is a new latency, so the new unit starts fresh.
+    pub fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.line.len() != other.line.len() || self.rate != other.rate {
+            return false;
+        }
+        self.line.copy_from_slice(&other.line);
+        self.pos = other.pos;
+        self.detector = other.detector;
+        self.state = other.state;
+        self.hold_left = other.hold_left;
+        self.hold_ms = other.hold_ms;
+        self.hold_frames = other.hold_frames;
+        self.gain = other.gain;
+        self.attack = other.attack;
+        self.release = other.release;
+        self.min_gain = other.min_gain;
+        true
+    }
+
     pub fn reset(&mut self) {
         self.line.fill([0.0; 2]);
         self.pos = 0;
@@ -516,6 +538,30 @@ mod tests {
         assert_eq!(bad_frames, rate as usize / 1000);
         let silence: Vec<Frame> = (0..2048).map(|_| gate.process([0.0; 2], &bad)).collect();
         assert!(all_finite(&silence));
+    }
+
+    #[test]
+    fn copied_state_continues_the_stream_exactly_and_refuses_a_new_latency() {
+        let rate = 48_000;
+        let c = controls();
+        let signal = |i: usize| [sine(150.0, rate, i, 0.4), sine(151.0, rate, i, 0.4)];
+        let mut old = Gate::new(rate, 2.0);
+        let mut reference = Gate::new(rate, 2.0);
+        for i in 0..7000 {
+            old.process(signal(i), &c);
+            reference.process(signal(i), &c);
+        }
+        let mut swapped = Gate::new(rate, 2.0);
+        assert!(swapped.copy_state_from(&old));
+        for i in 7000..20_000 {
+            assert_eq!(
+                swapped.process(signal(i), &c),
+                reference.process(signal(i), &c)
+            );
+        }
+        let mut longer = Gate::new(rate, 4.0);
+        assert!(!longer.copy_state_from(&old));
+        assert_eq!(longer.gain(), 0.0);
     }
 
     #[test]

@@ -13,8 +13,9 @@
 //! produces, so there is no second key router.
 //!
 //! Callback rules: only `new` allocates (the GATE lookahead line).
-//! `process*`, `reset` and the meters are allocation-, lock- and
-//! panic-free and O(1) per frame.
+//! `process*`, `reset`, the meters and `Gate::copy_state_from` are
+//! allocation-, lock- and panic-free and O(1) per frame. The other four
+//! kernels are `Copy`, so a state-preserving graph swap is an assignment.
 
 pub mod common;
 pub mod deess;

@@ -103,9 +103,10 @@ mod rt {
     }
 
     #[test]
-    fn rt_gate_moving_controls_lookahead_meter_and_reset_do_not_allocate() {
+    fn rt_gate_moving_controls_lookahead_meter_reset_and_state_copy_do_not_allocate() {
         for rate in RATES {
             let mut gate = Gate::new(rate, 5.0);
+            let mut spare = Gate::new(rate, 5.0);
             guard("gate", rate, |i, p| {
                 let c = GateControls {
                     threshold_db: -60.0 + 50.0 * p,
@@ -126,6 +127,9 @@ mod rt {
                 }
                 if i % 20_000 == 0 {
                     gate.reset();
+                }
+                if i % 10_000 == 7 {
+                    assert!(spare.copy_state_from(&gate));
                 }
                 y
             });
