@@ -4,8 +4,6 @@
 // Pure OLED black panels, one orange that means "alive", square keys.
 const INK_0: Color32 = EG_VOID;
 const INK_1: Color32 = EG_CARBON;
-const INK_2: Color32 = EG_GRAPHITE;
-const INK_3: Color32 = EG_STEEL;
 const STUDIO_BORDER: Color32 = EG_LINE2;
 const STUDIO_TEXT: Color32 = EG_PHOSPHOR;
 const STUDIO_DIM: Color32 = EG_ASH;
@@ -26,25 +24,29 @@ fn install_midnight_ember_theme(ctx: &egui::Context) {
     visuals.override_text_color = Some(STUDIO_TEXT);
     visuals.selection.bg_fill = ACCENT_DARK;
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BRIGHT);
-    visuals.hyperlink_color = ACCENT_BRIGHT;
+    visuals.hyperlink_color = EG_COBALT;
+    // Owner, 13 Dec 2026: black keys with slightly stronger edges, orange for
+    // live, cobalt under the pointer. `bg_fill` of the inactive state is the
+    // slider and checkbox rail, so it stays a visible line colour; buttons and
+    // combo boxes read `weak_bg_fill`, which is black.
     visuals.widgets.noninteractive.bg_fill = INK_0;
+    visuals.widgets.noninteractive.weak_bg_fill = INK_0;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, STUDIO_BORDER);
-    visuals.widgets.inactive.bg_fill = INK_3;
-    visuals.widgets.inactive.weak_bg_fill = INK_2;
+    visuals.widgets.inactive.bg_fill = EG_LINE;
+    visuals.widgets.inactive.weak_bg_fill = INK_1;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, STUDIO_BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, STUDIO_TEXT);
-    // Hover is a neutral lift, as on `eg_key`; orange means live or selected.
-    visuals.widgets.hovered.bg_fill = INK_3;
-    visuals.widgets.hovered.weak_bg_fill = INK_3;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, STUDIO_BORDER);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, STUDIO_TEXT);
+    visuals.widgets.hovered.bg_fill = EG_LINE2;
+    visuals.widgets.hovered.weak_bg_fill = EG_COBALT_LO;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, EG_COBALT);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, EG_BONE);
     visuals.widgets.active.bg_fill = ACCENT_DARK;
     visuals.widgets.active.weak_bg_fill = ACCENT_DARK;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     // Window title bars and open combo boxes: black, not egui's mid gray.
     visuals.widgets.open.weak_bg_fill = INK_1;
     visuals.widgets.open.bg_fill = INK_1;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, STUDIO_BORDER);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, EG_COBALT);
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
         // 8 px grid; keys, not pills.

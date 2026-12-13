@@ -434,24 +434,18 @@ impl Studio {
         let mut tone = self.instrument_tone(track_id);
         let mut changed = false;
 
-        changed |= ui
-            .add(egui::Slider::new(&mut tone.volume, 0..=127).text("volume"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut tone.pan, 0..=127).text("pan"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut tone.modulation, 0..=127).text("modulation"))
-            .changed();
+        // One row of Rusty knobs, cc order: wheel, drag or double-click to reset.
+        let defaults = SoundFontTone::default();
+        ui.horizontal(|ui| {
+            changed |= eg_param_knob_u8(ui, "tone-volume", &mut tone.volume, 0..=127, defaults.volume, "volume", "").changed();
+            changed |= eg_param_knob_u8(ui, "tone-pan", &mut tone.pan, 0..=127, defaults.pan, "pan", "").changed();
+            changed |= eg_param_knob_u8(ui, "tone-mod", &mut tone.modulation, 0..=127, defaults.modulation, "mod", "").changed();
+            changed |= eg_param_knob_u8(ui, "tone-reverb", &mut tone.reverb, 0..=127, defaults.reverb, "reverb", "").changed();
+            changed |= eg_param_knob_u8(ui, "tone-chorus", &mut tone.chorus, 0..=127, defaults.chorus, "chorus", "").changed();
+        });
         let mut sustain = tone.sustain >= 64;
         changed |= ui.checkbox(&mut sustain, "sustain (hold pedal)").changed();
         tone.sustain = if sustain { 127 } else { 0 };
-        changed |= ui
-            .add(egui::Slider::new(&mut tone.reverb, 0..=127).text("reverb"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut tone.chorus, 0..=127).text("chorus"))
-            .changed();
 
         if changed {
             self.instrument_tones.insert(track_id, tone);
@@ -525,7 +519,7 @@ impl Studio {
         for (index, rect) in black_rects.iter().enumerate() {
             let note = (base + black[index].0 as i32) as u8;
             let active = self.keyboard_mouse_note.is_some_and(|(_, held)| held == note);
-            painter.rect_filled(*rect, 2.0, if active { ACCENT_BRIGHT } else { Color32::from_gray(18) });
+            painter.rect_filled(*rect, 2.0, if active { ACCENT_BRIGHT } else { EG_CARBON });
             painter.rect_stroke(*rect, 2.0, egui::Stroke::new(1.0_f32, Color32::BLACK), egui::StrokeKind::Inside);
         }
 

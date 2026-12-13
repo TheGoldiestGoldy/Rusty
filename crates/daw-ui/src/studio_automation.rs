@@ -169,7 +169,7 @@ fn automation_lane_ui(
     let menu = ui.interact(menu_rect,
         egui::Id::new(("automation-menu", owner, lane_index)), Sense::click())
         .help("AUTOMATION POINTS", "select, copy, paste, clear or simplify this lane's points.");
-    painter.rect_filled(menu_rect, 2.0, if menu.hovered() { EG_STEEL } else { EG_GRAPHITE });
+    painter.rect_filled(menu_rect, 2.0, if menu.hovered() { EG_COBALT_LO } else { EG_CARBON });
     painter.rect_stroke(menu_rect, 2.0, Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
     painter.text(menu_rect.center(), egui::Align2::CENTER_CENTER, "…", eg_mono(11.0), EG_ASH);
     menu.context_menu(|ui| {
@@ -217,7 +217,7 @@ fn automation_lane_ui(
             } else {
                 "remove this automation lane and its points."
             });
-        let fill = if response.hovered() { EG_STEEL } else { EG_GRAPHITE };
+        let fill = if response.hovered() { EG_COBALT_LO } else { EG_CARBON };
         painter.rect_filled(key_rect, 2.0, fill);
         painter.rect_stroke(key_rect, 2.0, Stroke::new(1.0_f32,
             if lit { EG_EMBER } else { EG_LINE2 }), egui::StrokeKind::Inside);

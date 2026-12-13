@@ -196,11 +196,12 @@ impl Studio {
                             let painter = ui.painter_at(rect.expand(1.0));
                             let pressed = response.is_pointer_button_down_on();
                             let body = rect.translate(Vec2::new(0.0, if pressed { 1.0 } else { 0.0 }));
-                            let fill = if response.hovered() && !selected { EG_GRAPHITE } else { EG_CARBON };
+                            let hovered = response.hovered() && !selected;
+                            let fill = if selected { EG_EMBER_LO } else if hovered { EG_COBALT_LO } else { EG_CARBON };
                             painter.rect_filled(body, EG_KEY_RADIUS, fill);
                             painter.rect_stroke(body, EG_KEY_RADIUS, Stroke::new(1.0_f32,
-                                if selected { EG_EMBER } else { EG_LINE }), egui::StrokeKind::Inside);
-                            let ink = if selected { EG_EMBER } else if response.hovered() { EG_BONE } else { EG_ASH };
+                                if selected { EG_EMBER } else if hovered { EG_COBALT } else { EG_LINE2 }), egui::StrokeKind::Inside);
+                            let ink = if selected { EG_EMBER } else if hovered { EG_COBALT } else { EG_ASH };
                             // Top row: glyph and real count. Bottom: the name.
                             let icon = Rect::from_min_size(body.left_top() + Vec2::new(7.0, 7.0), Vec2::splat(10.0));
                             eg_glyph_icon(&painter, icon, browser_section_glyph(*value), ink);

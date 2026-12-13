@@ -1131,6 +1131,7 @@ fn eg_device_knob(
     let (min, max) = (*range.start(), *range.end());
     let span = (max - min).max(f32::EPSILON);
     let mut changed = false;
+    let color = eg_next_control_color(ui);
     ui.push_id(id_salt, |ui| {
         // A fixed-width column: a centred layout would otherwise claim the
         // whole row and push the next knob (and a resizable window) outward.
@@ -1138,7 +1139,7 @@ fn eg_device_knob(
             egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.set_width(58.0);
             let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
-            let response = eg_knob(ui, &mut normal, 38.0, false);
+            let response = eg_knob_wired(ui, &mut normal, 38.0, false, color);
             if response.double_clicked() {
                 *value = default.clamp(min, max);
                 changed = true;
