@@ -1,0 +1,5723 @@
+{
+ "catalogue_sha256": "9dd9fbaf971dced69209cfd409476dc2f2d15cdf1a9e7953253f8862c6df9d61",
+ "evidence_sha256": "3a59a9df126bd4d29f477e649468c0ac9abf13d9c5d3f472bcaca245bd0bcbdc",
+ "patches": [
+  {
+   "family": "guitars",
+   "measured": {
+    "decoded_mb": 11.4,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 58,
+    "samples": 58,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "ganjo",
+   "patch_name": "ganjo",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ganjo.sfz",
+   "source_instrument_id": "ganjo:ganjo",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 172.0,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 426,
+    "samples": 426,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-fashionbass",
+   "patch_name": "fashionbass",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "fashionbass.sfz",
+   "source_instrument_id": "karoryfer-fashionbass:fashionbass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 169.3,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 350,
+    "samples": 350,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-fashionbass",
+   "patch_name": "fashionbass clean",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "fashionbass_clean.sfz",
+   "source_instrument_id": "karoryfer-fashionbass:fashionbass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 165.0,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 1215,
+    "samples": 285,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-fashionbass",
+   "patch_name": "fashionbass shifty",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "fashionbass_shifty.sfz",
+   "source_instrument_id": "karoryfer-fashionbass:fashionbass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 167.6,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 324,
+    "samples": 324,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-fashionbass",
+   "patch_name": "fashionbass unison",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "fashionbass_unison.sfz",
+   "source_instrument_id": "karoryfer-fashionbass:fashionbass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 126.3,
+    "max_voices": 14,
+    "missing": 0,
+    "regions": 388,
+    "samples": 380,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-growlybass",
+   "patch_name": "growlybass angry",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "growlybass_angry.sfz",
+   "source_instrument_id": "karoryfer-growlybass:growlybass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 122.0,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 240,
+    "samples": 240,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-growlybass",
+   "patch_name": "growlybass clean",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "growlybass_clean.sfz",
+   "source_instrument_id": "karoryfer-growlybass:growlybass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 123.6,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 310,
+    "samples": 310,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-growlybass",
+   "patch_name": "growlybass dirty",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "growlybass_dirty.sfz",
+   "source_instrument_id": "karoryfer-growlybass:growlybass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 121.3,
+    "max_voices": 45,
+    "missing": 0,
+    "regions": 294,
+    "samples": 294,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-growlybass",
+   "patch_name": "growlybass excessive",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "growlybass_excessive.sfz",
+   "source_instrument_id": "karoryfer-growlybass:growlybass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 118.5,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 592,
+    "samples": 224,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-growlybass",
+   "patch_name": "growlybass shifty",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "growlybass_shifty.sfz",
+   "source_instrument_id": "karoryfer-growlybass:growlybass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 5.0,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 86,
+    "samples": 86,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-growlybass",
+   "patch_name": "growlybass strange",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "growlybass_strange.sfz",
+   "source_instrument_id": "karoryfer-growlybass:growlybass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 6.2,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 86,
+    "samples": 86,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-growlybass",
+   "patch_name": "growlybass vicious",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "growlybass_vicious.sfz",
+   "source_instrument_id": "karoryfer-growlybass:growlybass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 97.6,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 305,
+    "samples": 305,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-swagbass",
+   "patch_name": "swagbass",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "swagbass.sfz",
+   "source_instrument_id": "karoryfer-swagbass:swagbass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 96.5,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 254,
+    "samples": 254,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-swagbass",
+   "patch_name": "swagbass clean",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "swagbass_clean.sfz",
+   "source_instrument_id": "karoryfer-swagbass:swagbass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 96.1,
+    "max_voices": 20,
+    "missing": 0,
+    "regions": 244,
+    "samples": 244,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-swagbass",
+   "patch_name": "swagbass clean things",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "swagbass_clean_things.sfz",
+   "source_instrument_id": "karoryfer-swagbass:swagbass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 72.7,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 206,
+    "samples": 206,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-swagbass",
+   "patch_name": "swagbass shiny",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "swagbass_shiny.sfz",
+   "source_instrument_id": "karoryfer-swagbass:swagbass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "basses",
+   "measured": {
+    "decoded_mb": 72.3,
+    "max_voices": 20,
+    "missing": 0,
+    "regions": 196,
+    "samples": 196,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "karoryfer-swagbass",
+   "patch_name": "swagbass shiny things",
+   "reasons": [],
+   "recording_kind": "recorded_electric",
+   "sfz_path": "swagbass_shiny_things.sfz",
+   "source_instrument_id": "karoryfer-swagbass:swagbass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "guitars",
+   "measured": {
+    "decoded_mb": 135.1,
+    "max_voices": 46,
+    "missing": 0,
+    "regions": 264,
+    "samples": 132,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "meta-nylon-guitar",
+   "patch_name": "meta-nylon-guitar",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "meta-nylon-guitar.sfz",
+   "source_instrument_id": "meta-nylon-guitar:meta-nylon-guitar",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 590.9,
+    "max_voices": 24,
+    "missing": 0,
+    "regions": 352,
+    "samples": 352,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "meta-piano",
+   "patch_name": "meta-piano",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "meta-piano.sfz",
+   "source_instrument_id": "meta-piano:meta-upright-piano",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "guitars",
+   "measured": {
+    "decoded_mb": 211.5,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 135,
+    "samples": 135,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "meta-steel-guitar",
+   "patch_name": "meta-steel-guitar",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "meta-steel-guitar.sfz",
+   "source_instrument_id": "meta-steel-guitar:meta-steel-guitar",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 331.8,
+    "max_voices": 27,
+    "missing": 0,
+    "regions": 532,
+    "samples": 532,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-drumkit",
+   "patch_name": "ALL",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ALL.sfz",
+   "source_instrument_id": "salamander-drumkit:salamander-drumkit",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 93.1,
+    "max_voices": 23,
+    "missing": 0,
+    "regions": 90,
+    "samples": 90,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-drumkit",
+   "patch_name": "crashesFX",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "crashesFX.sfz",
+   "source_instrument_id": "salamander-drumkit:salamander-drumkit",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 80.5,
+    "max_voices": 3,
+    "missing": 0,
+    "regions": 143,
+    "samples": 143,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-drumkit",
+   "patch_name": "hihat",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "hihat.sfz",
+   "source_instrument_id": "salamander-drumkit:salamander-drumkit",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 15.8,
+    "max_voices": 1,
+    "missing": 0,
+    "regions": 31,
+    "samples": 31,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-drumkit",
+   "patch_name": "hitom",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "hitom.sfz",
+   "source_instrument_id": "salamander-drumkit:salamander-drumkit",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 14.3,
+    "max_voices": 2,
+    "missing": 0,
+    "regions": 64,
+    "samples": 64,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-drumkit",
+   "patch_name": "kick",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "kick.sfz",
+   "source_instrument_id": "salamander-drumkit:salamander-drumkit",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 10.1,
+    "max_voices": 1,
+    "missing": 0,
+    "regions": 24,
+    "samples": 24,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-drumkit",
+   "patch_name": "lotom",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "lotom.sfz",
+   "source_instrument_id": "salamander-drumkit:salamander-drumkit",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 83.7,
+    "max_voices": 4,
+    "missing": 0,
+    "regions": 51,
+    "samples": 51,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-drumkit",
+   "patch_name": "ride",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ride.sfz",
+   "source_instrument_id": "salamander-drumkit:salamander-drumkit",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 34.3,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 129,
+    "samples": 129,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-drumkit",
+   "patch_name": "snare",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "snare.sfz",
+   "source_instrument_id": "salamander-drumkit:salamander-drumkit",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 1307.3,
+    "max_voices": 71,
+    "missing": 0,
+    "regions": 641,
+    "samples": 641,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-grand-piano-v3",
+   "patch_name": "SalamanderGrandPianoV3",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "SalamanderGrandPianoV3_48khz24bit/SalamanderGrandPianoV3.sfz",
+   "source_instrument_id": "salamander-grand-piano-v3:salamander-grand-piano",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 1307.3,
+    "max_voices": 71,
+    "missing": 0,
+    "regions": 641,
+    "samples": 641,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "salamander-grand-piano-v3",
+   "patch_name": "SalamanderGrandPianoV3Retuned",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "SalamanderGrandPianoV3_48khz24bit/SalamanderGrandPianoV3Retuned.sfz",
+   "source_instrument_id": "salamander-grand-piano-v3:salamander-grand-piano",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 0.6,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 2,
+    "samples": 2,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Ball Whistle",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Ball Whistle.sfz",
+   "source_instrument_id": "vcsl:ball-whistle",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 56.3,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 36,
+    "samples": 36,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Alto Recorder - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Alto Recorder - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:baroque-alto-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 1.0,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 12,
+    "samples": 12,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Alto Recorder - Staccato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Alto Recorder - Staccato.sfz",
+   "source_instrument_id": "vcsl:baroque-alto-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 25.8,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 12,
+    "samples": 12,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Alto Recorder - SusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Alto Recorder - SusVib.sfz",
+   "source_instrument_id": "vcsl:baroque-alto-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 29.4,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 12,
+    "samples": 12,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Alto Recorder - Sustain",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Alto Recorder - Sustain.sfz",
+   "source_instrument_id": "vcsl:baroque-alto-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 27.3,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 41,
+    "samples": 41,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Bass Recorder - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Bass Recorder - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:baroque-bass-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 1.3,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 15,
+    "samples": 15,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Bass Recorder - Staccato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Bass Recorder - Staccato.sfz",
+   "source_instrument_id": "vcsl:baroque-bass-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 12.2,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 14,
+    "samples": 14,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Bass Recorder - SusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Bass Recorder - SusVib.sfz",
+   "source_instrument_id": "vcsl:baroque-bass-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 13.8,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 12,
+    "samples": 12,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Bass Recorder - Sustain",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Bass Recorder - Sustain.sfz",
+   "source_instrument_id": "vcsl:baroque-bass-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 31.0,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 25,
+    "samples": 25,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Soprano Recorder - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Soprano Recorder - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:baroque-soprano-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 1.1,
+    "max_voices": 6,
+    "missing": 0,
+    "regions": 12,
+    "samples": 12,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Soprano Recorder - Staccato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Soprano Recorder - Staccato.sfz",
+   "source_instrument_id": "vcsl:baroque-soprano-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 29.9,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 13,
+    "samples": 13,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Soprano Recorder - Sustain",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Soprano Recorder - Sustain.sfz",
+   "source_instrument_id": "vcsl:baroque-soprano-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 36.5,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 39,
+    "samples": 39,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Tenor Recorder - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Tenor Recorder - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:baroque-tenor-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 1.1,
+    "max_voices": 6,
+    "missing": 0,
+    "regions": 12,
+    "samples": 12,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Tenor Recorder - Staccato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Tenor Recorder - Staccato.sfz",
+   "source_instrument_id": "vcsl:baroque-tenor-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 14.7,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 14,
+    "samples": 14,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Tenor Recorder - SusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Tenor Recorder - SusVib.sfz",
+   "source_instrument_id": "vcsl:baroque-tenor-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 20.7,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 13,
+    "samples": 13,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Baroque Tenor Recorder - Sustain",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Baroque Tenor Recorder - Sustain.sfz",
+   "source_instrument_id": "vcsl:baroque-tenor-recorder",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 29.1,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 23,
+    "samples": 23,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Ocarina, Small - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Ocarina, Small - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:ocarina-small",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 0.6,
+    "max_voices": 4,
+    "missing": 0,
+    "regions": 13,
+    "samples": 13,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Ocarina, Small - Staccato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Ocarina, Small - Staccato.sfz",
+   "source_instrument_id": "vcsl:ocarina-small",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 28.5,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 10,
+    "samples": 10,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Ocarina, Small - Sustain",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Ocarina, Small - Sustain.sfz",
+   "source_instrument_id": "vcsl:ocarina-small",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 29.7,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 42,
+    "samples": 42,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Ocarina, Typical - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Ocarina, Typical - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:ocarina-typical",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 14.2,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 22,
+    "samples": 22,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Ocarina, Typical - Sus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Ocarina, Typical - Sus.sfz",
+   "source_instrument_id": "vcsl:ocarina-typical",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 15.6,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 20,
+    "samples": 20,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Ocarina, Typical - SusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Ocarina, Typical - SusVib.sfz",
+   "source_instrument_id": "vcsl:ocarina-typical",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 138.5,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 64,
+    "samples": 64,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Pipe Organ - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Pipe Organ - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:pipe-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 24.9,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 11,
+    "samples": 11,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Pipe Organ - Loud Pedal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Pipe Organ - Loud Pedal.sfz",
+   "source_instrument_id": "vcsl:pipe-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 45.5,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 21,
+    "samples": 21,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Pipe Organ - Loud",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Pipe Organ - Loud.sfz",
+   "source_instrument_id": "vcsl:pipe-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 23.3,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 11,
+    "samples": 11,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Pipe Organ - Quiet Pedal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Pipe Organ - Quiet Pedal.sfz",
+   "source_instrument_id": "vcsl:pipe-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 44.9,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 21,
+    "samples": 21,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Pipe Organ - Quiet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Pipe Organ - Quiet.sfz",
+   "source_instrument_id": "vcsl:pipe-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 68.9,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 54,
+    "samples": 54,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Renaissance Organ - 4'+8'",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Renaissance Organ - 4'+8'.sfz",
+   "source_instrument_id": "vcsl:renaissance-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 31.1,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 27,
+    "samples": 27,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Renaissance Organ - 4'",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Renaissance Organ - 4'.sfz",
+   "source_instrument_id": "vcsl:renaissance-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 37.8,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 27,
+    "samples": 27,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Renaissance Organ - 8'",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Renaissance Organ - 8'.sfz",
+   "source_instrument_id": "vcsl:renaissance-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 28.1,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 27,
+    "samples": 27,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Renaissance Organ - Full",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Renaissance Organ - Full.sfz",
+   "source_instrument_id": "vcsl:renaissance-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 97.0,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 135,
+    "samples": 81,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Renaissance Organ - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Renaissance Organ - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:renaissance-organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 2.0,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Train Whistle, Toy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Edge-blown Aerophones/Train Whistle, Toy.sfz",
+   "source_instrument_id": "vcsl:train-whistle-toy",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 14.9,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 58,
+    "samples": 58,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-C - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-C - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-c",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 4.1,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-C - Normal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-C - Normal.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-c",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 5.1,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 20,
+    "samples": 20,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-C - Soft",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-C - Soft.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-c",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 5.7,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 20,
+    "samples": 20,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-C - Vib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-C - Vib.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-c",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 5.4,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 20,
+    "samples": 20,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-F - Accented",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F - Accented.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-f",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 5.5,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 20,
+    "samples": 20,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-F - HandVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F - HandVib.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-f",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 22.4,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 94,
+    "samples": 94,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-F - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-f",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 4.9,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-F - Normal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F - Normal.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-f",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 1.1,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 20,
+    "samples": 20,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-F - Stac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F - Stac.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-f",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 5.6,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Special20-F - Vib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Special20-F - Vib.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-special20-f",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 5.8,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 26,
+    "samples": 26,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Super64 - Accented",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Super64 - Accented.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-super64",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 19.3,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 78,
+    "samples": 78,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Super64 - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Super64 - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-super64",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 6.2,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 26,
+    "samples": 26,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Super64 - Normal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Super64 - Normal.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-super64",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 7.2,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 26,
+    "samples": 26,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harmonica-Hohner-Super64 - Vib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Free Aerophones/Harmonica-Hohner-Super64 - Vib.sfz",
+   "source_instrument_id": "vcsl:harmonica-hohner-super64",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "unclassified",
+   "measured": {
+    "decoded_mb": 5.9,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 5,
+    "samples": 5,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Siren",
+   "reasons": [
+    "recording_kind:unknown",
+    "family:unclassified"
+   ],
+   "recording_kind": "unknown",
+   "sfz_path": "Aerophones/Free Aerophones/Siren.sfz",
+   "source_instrument_id": "vcsl:siren",
+   "status": "rejected",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 18.2,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 12,
+    "samples": 12,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Didgeridoo",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Lip Aerophones/Didgeridoo.sfz",
+   "source_instrument_id": "vcsl:didgeridoo",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 26.9,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 39,
+    "samples": 39,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Saxello - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Reed Aerophones/Saxello - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:saxello",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 15.9,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Saxello - Non-Vibrato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Reed Aerophones/Saxello - Non-Vibrato.sfz",
+   "source_instrument_id": "vcsl:saxello",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 1.4,
+    "max_voices": 7,
+    "missing": 0,
+    "regions": 15,
+    "samples": 15,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Saxello - Staccato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Reed Aerophones/Saxello - Staccato.sfz",
+   "source_instrument_id": "vcsl:saxello",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 9.6,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 8,
+    "samples": 8,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Saxello - Vibrato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Reed Aerophones/Saxello - Vibrato.sfz",
+   "source_instrument_id": "vcsl:saxello",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 93.5,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 105,
+    "samples": 105,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tenor Saxophone - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Reed Aerophones/Tenor Saxophone - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:tenor-saxophone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 66.7,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 46,
+    "samples": 46,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tenor Saxophone - Non-Vibrato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Reed Aerophones/Tenor Saxophone - Non-Vibrato.sfz",
+   "source_instrument_id": "vcsl:tenor-saxophone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 4.3,
+    "max_voices": 7,
+    "missing": 0,
+    "regions": 40,
+    "samples": 40,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tenor Saxophone - Staccato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Reed Aerophones/Tenor Saxophone - Staccato.sfz",
+   "source_instrument_id": "vcsl:tenor-saxophone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 22.5,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 19,
+    "samples": 19,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tenor Saxophone - Vibrato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Aerophones/Reed Aerophones/Tenor Saxophone - Vibrato.sfz",
+   "source_instrument_id": "vcsl:tenor-saxophone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 76.7,
+    "max_voices": 57,
+    "missing": 0,
+    "regions": 45,
+    "samples": 45,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Concert Harp",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Composite Chordophones/Concert Harp.sfz",
+   "source_instrument_id": "vcsl:concert-harp",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 83.2,
+    "max_voices": 44,
+    "missing": 0,
+    "regions": 58,
+    "samples": 58,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Folk Harp",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Composite Chordophones/Folk Harp.sfz",
+   "source_instrument_id": "vcsl:folk-harp",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 59.7,
+    "max_voices": 46,
+    "missing": 0,
+    "regions": 57,
+    "samples": 57,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Strumstick",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Composite Chordophones/Strumstick.sfz",
+   "source_instrument_id": "vcsl:strumstick",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 3.9,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 7,
+    "samples": 7,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Dan Tranh - FX",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Dan Tranh - FX.sfz",
+   "source_instrument_id": "vcsl:dan-tranh",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 9.5,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 12,
+    "samples": 12,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Dan Tranh - Gliss",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Dan Tranh - Gliss.sfz",
+   "source_instrument_id": "vcsl:dan-tranh",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 67.3,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 115,
+    "samples": 115,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Dan Tranh - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Dan Tranh - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:dan-tranh",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 23.6,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 48,
+    "samples": 48,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Dan Tranh - Normal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Dan Tranh - Normal.sfz",
+   "source_instrument_id": "vcsl:dan-tranh",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 17.0,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Dan Tranh - Tremolo",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Dan Tranh - Tremolo.sfz",
+   "source_instrument_id": "vcsl:dan-tranh",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 13.3,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 32,
+    "samples": 32,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Dan Tranh - Vibrato",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Dan Tranh - Vibrato.sfz",
+   "source_instrument_id": "vcsl:dan-tranh",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 201.9,
+    "max_voices": 19,
+    "missing": 0,
+    "regions": 126,
+    "samples": 126,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Grand Piano, Kawai - Legacy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Grand Piano, Kawai - Legacy.sfz",
+   "source_instrument_id": "vcsl:grand-piano-kawai",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 455.9,
+    "max_voices": 20,
+    "missing": 0,
+    "regions": 222,
+    "samples": 222,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Grand Piano, Kawai",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Grand Piano, Kawai.sfz",
+   "source_instrument_id": "vcsl:grand-piano-kawai",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 893.1,
+    "max_voices": 23,
+    "missing": 0,
+    "regions": 351,
+    "samples": 351,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Grand Piano, Steinway B",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Grand Piano, Steinway B.sfz",
+   "source_instrument_id": "vcsl:grand-piano-steinway-b",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 60.5,
+    "max_voices": 20,
+    "missing": 0,
+    "regions": 107,
+    "samples": 107,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, English - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, English - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:harpsichord-english",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 21.5,
+    "max_voices": 16,
+    "missing": 0,
+    "regions": 53,
+    "samples": 53,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, English - Lute",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, English - Lute.sfz",
+   "source_instrument_id": "vcsl:harpsichord-english",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 38.9,
+    "max_voices": 20,
+    "missing": 0,
+    "regions": 54,
+    "samples": 54,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, English - Normal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, English - Normal.sfz",
+   "source_instrument_id": "vcsl:harpsichord-english",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 34.8,
+    "max_voices": 18,
+    "missing": 0,
+    "regions": 52,
+    "samples": 52,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, Flemish - 4'",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, Flemish - 4'.sfz",
+   "source_instrument_id": "vcsl:harpsichord-flemish",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 49.3,
+    "max_voices": 19,
+    "missing": 0,
+    "regions": 56,
+    "samples": 56,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, Flemish - 8'",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, Flemish - 8'.sfz",
+   "source_instrument_id": "vcsl:harpsichord-flemish",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 84.1,
+    "max_voices": 36,
+    "missing": 0,
+    "regions": 108,
+    "samples": 108,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, Flemish - Full",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, Flemish - Full.sfz",
+   "source_instrument_id": "vcsl:harpsichord-flemish",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 84.1,
+    "max_voices": 18,
+    "missing": 0,
+    "regions": 216,
+    "samples": 108,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, Flemish - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, Flemish - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:harpsichord-flemish",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 64.8,
+    "max_voices": 21,
+    "missing": 0,
+    "regions": 58,
+    "samples": 58,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, French",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, French.sfz",
+   "source_instrument_id": "vcsl:harpsichord-french",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 74.9,
+    "max_voices": 32,
+    "missing": 0,
+    "regions": 63,
+    "samples": 63,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, Italian",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, Italian.sfz",
+   "source_instrument_id": "vcsl:harpsichord-italian",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 108.7,
+    "max_voices": 16,
+    "missing": 0,
+    "regions": 122,
+    "samples": 122,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Harpsichord, Unk",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Harpsichord, Unk.sfz",
+   "source_instrument_id": "vcsl:harpsichord-unk",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 279.8,
+    "max_voices": 50,
+    "missing": 0,
+    "regions": 143,
+    "samples": 143,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Upright Piano, Knight",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Upright Piano, Knight.sfz",
+   "source_instrument_id": "vcsl:upright-piano-knight",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 160.3,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 138,
+    "samples": 138,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Upright Piano, Yamaha",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Chordophones/Zithers/Upright Piano, Yamaha.sfz",
+   "source_instrument_id": "vcsl:upright-piano-yamaha",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "unclassified",
+   "measured": {
+    "decoded_mb": 20.5,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 57,
+    "samples": 57,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "TX81Z - Clavisynth",
+   "reasons": [
+    "recording_kind:synthetic",
+    "family:unclassified"
+   ],
+   "recording_kind": "synthetic",
+   "sfz_path": "Electrophones/TX81Z - Clavisynth.sfz",
+   "source_instrument_id": "vcsl:tx81z",
+   "status": "rejected",
+   "warnings": []
+  },
+  {
+   "family": "unclassified",
+   "measured": {
+    "decoded_mb": 45.0,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 66,
+    "samples": 66,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "TX81Z - FM Piano",
+   "reasons": [
+    "recording_kind:synthetic",
+    "family:unclassified"
+   ],
+   "recording_kind": "synthetic",
+   "sfz_path": "Electrophones/TX81Z - FM Piano.sfz",
+   "source_instrument_id": "vcsl:tx81z",
+   "status": "rejected",
+   "warnings": []
+  },
+  {
+   "family": "unclassified",
+   "measured": {
+    "decoded_mb": 89.6,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 189,
+    "samples": 189,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "TX81Z - Keyswitch",
+   "reasons": [
+    "recording_kind:synthetic",
+    "family:unclassified"
+   ],
+   "recording_kind": "synthetic",
+   "sfz_path": "Electrophones/TX81Z - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:tx81z",
+   "status": "rejected",
+   "warnings": []
+  },
+  {
+   "family": "unclassified",
+   "measured": {
+    "decoded_mb": 24.0,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 66,
+    "samples": 66,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "TX81Z - Piano 1",
+   "reasons": [
+    "recording_kind:synthetic",
+    "family:unclassified"
+   ],
+   "recording_kind": "synthetic",
+   "sfz_path": "Electrophones/TX81Z - Piano 1.sfz",
+   "source_instrument_id": "vcsl:tx81z",
+   "status": "rejected",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 15.7,
+    "max_voices": 21,
+    "missing": 0,
+    "regions": 8,
+    "samples": 8,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Wine Glasses - Fast",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Friction Idiophones/Wine Glasses - Fast.sfz",
+   "source_instrument_id": "vcsl:wine-glasses",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 29.1,
+    "max_voices": 21,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Wine Glasses - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Friction Idiophones/Wine Glasses - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:wine-glasses",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 13.5,
+    "max_voices": 21,
+    "missing": 0,
+    "regions": 8,
+    "samples": 8,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Wine Glasses - Slow",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Friction Idiophones/Wine Glasses - Slow.sfz",
+   "source_instrument_id": "vcsl:wine-glasses",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 14.9,
+    "max_voices": 29,
+    "missing": 0,
+    "regions": 15,
+    "samples": 15,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Kalimba, Kenya",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Plucked Idiophones/Kalimba, Kenya.sfz",
+   "source_instrument_id": "vcsl:kalimba-kenya",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 16.1,
+    "max_voices": 28,
+    "missing": 0,
+    "regions": 27,
+    "samples": 27,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Kalimba, Tanzania",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Plucked Idiophones/Kalimba, Tanzania.sfz",
+   "source_instrument_id": "vcsl:kalimba-tanzania",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 25.2,
+    "max_voices": 41,
+    "missing": 0,
+    "regions": 24,
+    "samples": 24,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Mbira Mavembe (Gandanga), Zimbabwe, Low G",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Plucked Idiophones/Mbira Mavembe (Gandanga), Zimbabwe, Low G.sfz",
+   "source_instrument_id": "vcsl:mbira-mavembe-gandanga-zimbabwe-low-g",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 16.7,
+    "max_voices": 36,
+    "missing": 0,
+    "regions": 24,
+    "samples": 24,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Mbira dzaVadzimu Nyamaropa, Zimbabwe, Low B",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Plucked Idiophones/Mbira dzaVadzimu Nyamaropa, Zimbabwe, Low B.sfz",
+   "source_instrument_id": "vcsl:mbira-dzavadzimu-nyamaropa-zimbabwe-low-b",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 13.2,
+    "max_voices": 31,
+    "missing": 0,
+    "regions": 19,
+    "samples": 19,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Nyunga Nyunga, Mozambique, Low F",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Plucked Idiophones/Nyunga Nyunga, Mozambique, Low F.sfz",
+   "source_instrument_id": "vcsl:nyunga-nyunga-mozambique-low-f",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.4,
+    "max_voices": 3,
+    "missing": 0,
+    "regions": 5,
+    "samples": 5,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Agogo Bells",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Agogo Bells.sfz",
+   "source_instrument_id": "vcsl:agogo-bells",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 2.8,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 9,
+    "samples": 9,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Anvil",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Anvil.sfz",
+   "source_instrument_id": "vcsl:anvil",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 3.4,
+    "max_voices": 17,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Balafon - Hard Mallet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Balafon - Hard Mallet.sfz",
+   "source_instrument_id": "vcsl:balafon",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 9.6,
+    "max_voices": 17,
+    "missing": 0,
+    "regions": 54,
+    "samples": 54,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Balafon - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Balafon - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:balafon",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 3.0,
+    "max_voices": 19,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Balafon - Soft Mallet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Balafon - Soft Mallet.sfz",
+   "source_instrument_id": "vcsl:balafon",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 3.2,
+    "max_voices": 18,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Balafon - Traditional Mallet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Balafon - Traditional Mallet.sfz",
+   "source_instrument_id": "vcsl:balafon",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 4.6,
+    "max_voices": 24,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Bell Tree - Individual",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Bell Tree - Individual.sfz",
+   "source_instrument_id": "vcsl:bell-tree",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 12.7,
+    "max_voices": 13,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Bell Tree - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Bell Tree - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:bell-tree",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 3.2,
+    "max_voices": 13,
+    "missing": 0,
+    "regions": 5,
+    "samples": 5,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Bell Tree - Legacy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Bell Tree - Legacy.sfz",
+   "source_instrument_id": "vcsl:bell-tree",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 4.8,
+    "max_voices": 13,
+    "missing": 0,
+    "regions": 5,
+    "samples": 5,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Bell Tree - Stroke",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Bell Tree - Stroke.sfz",
+   "source_instrument_id": "vcsl:bell-tree",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 7.3,
+    "max_voices": 16,
+    "missing": 0,
+    "regions": 17,
+    "samples": 17,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Brake Drum",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Brake Drum.sfz",
+   "source_instrument_id": "vcsl:brake-drum",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.0,
+    "max_voices": 2,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Cabasa",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Cabasa.sfz",
+   "source_instrument_id": "vcsl:cabasa",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 4.2,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Cajon",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Cajon.sfz",
+   "source_instrument_id": "vcsl:cajon",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.1,
+    "max_voices": 2,
+    "missing": 0,
+    "regions": 10,
+    "samples": 10,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Claps",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Claps.sfz",
+   "source_instrument_id": "vcsl:claps",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 14.7,
+    "max_voices": 14,
+    "missing": 0,
+    "regions": 10,
+    "samples": 10,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Clash Cymbals 1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Clash Cymbals 1.sfz",
+   "source_instrument_id": "vcsl:clash-cymbals-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 11.2,
+    "max_voices": 7,
+    "missing": 0,
+    "regions": 5,
+    "samples": 5,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Clash Cymbals 2",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Clash Cymbals 2.sfz",
+   "source_instrument_id": "vcsl:clash-cymbals-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.2,
+    "max_voices": 3,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Claves",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Claves.sfz",
+   "source_instrument_id": "vcsl:claves",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 2.7,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 13,
+    "samples": 13,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Cowbells",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Cowbells.sfz",
+   "source_instrument_id": "vcsl:cowbells",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.1,
+    "max_voices": 6,
+    "missing": 0,
+    "regions": 1,
+    "samples": 1,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Finger Cymbals",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Finger Cymbals.sfz",
+   "source_instrument_id": "vcsl:finger-cymbals",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 7.6,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 8,
+    "samples": 8,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Flexatone",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Flexatone.sfz",
+   "source_instrument_id": "vcsl:flexatone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 17.2,
+    "max_voices": 59,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Glockenspiel",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Glockenspiel.sfz",
+   "source_instrument_id": "vcsl:glockenspiel",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 30.7,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 7,
+    "samples": 7,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Gong 1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Gong 1.sfz",
+   "source_instrument_id": "vcsl:gong-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 10.8,
+    "max_voices": 20,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Gong 2",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Gong 2.sfz",
+   "source_instrument_id": "vcsl:gong-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 2.4,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 14,
+    "samples": 14,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Guiro - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Guiro - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:guiro",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 0.9,
+    "max_voices": 6,
+    "missing": 0,
+    "regions": 9,
+    "samples": 9,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Guiro - Legacy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Guiro - Legacy.sfz",
+   "source_instrument_id": "vcsl:guiro",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.5,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 5,
+    "samples": 5,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Guiro",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Guiro.sfz",
+   "source_instrument_id": "vcsl:guiro",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 1.1,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 3,
+    "samples": 3,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Hand Bells, Nepalese",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Hand Bells, Nepalese.sfz",
+   "source_instrument_id": "vcsl:hand-bells-nepalese",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 28.6,
+    "max_voices": 54,
+    "missing": 0,
+    "regions": 19,
+    "samples": 19,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Hand Chimes",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Hand Chimes.sfz",
+   "source_instrument_id": "vcsl:hand-chimes",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 5.8,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 15,
+    "samples": 15,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Hi-Hat Cymbal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Hi-Hat Cymbal.sfz",
+   "source_instrument_id": "vcsl:hi-hat-cymbal",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 21.4,
+    "max_voices": 67,
+    "missing": 0,
+    "regions": 30,
+    "samples": 30,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Marimba",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Marimba.sfz",
+   "source_instrument_id": "vcsl:marimba",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 13.2,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Mark Trees",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Mark Trees.sfz",
+   "source_instrument_id": "vcsl:mark-trees",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 7.2,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 8,
+    "samples": 8,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Ratchet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Ratchet.sfz",
+   "source_instrument_id": "vcsl:ratchet",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 0.1,
+    "max_voices": 2,
+    "missing": 0,
+    "regions": 2,
+    "samples": 2,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Shaker - Legacy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Shaker - Legacy.sfz",
+   "source_instrument_id": "vcsl:shaker",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.4,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Shaker, Large",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Shaker, Large.sfz",
+   "source_instrument_id": "vcsl:shaker-large",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.8,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Shaker, Small",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Shaker, Small.sfz",
+   "source_instrument_id": "vcsl:shaker-small",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 0.6,
+    "max_voices": 2,
+    "missing": 0,
+    "regions": 5,
+    "samples": 5,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Slapstick",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Slapstick.sfz",
+   "source_instrument_id": "vcsl:slapstick",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 3.4,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Sleigh Bells",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Sleigh Bells.sfz",
+   "source_instrument_id": "vcsl:sleigh-bells",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.5,
+    "max_voices": 3,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Slit Drum",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Slit Drum.sfz",
+   "source_instrument_id": "vcsl:slit-drum",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 50.0,
+    "max_voices": 14,
+    "missing": 0,
+    "regions": 22,
+    "samples": 22,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Suspended Cymbal 1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Suspended Cymbal 1.sfz",
+   "source_instrument_id": "vcsl:suspended-cymbal-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 49.1,
+    "max_voices": 13,
+    "missing": 0,
+    "regions": 23,
+    "samples": 23,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Suspended Cymbal 2",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Suspended Cymbal 2.sfz",
+   "source_instrument_id": "vcsl:suspended-cymbal-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 6.5,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 7,
+    "samples": 7,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tambourine 1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Tambourine 1.sfz",
+   "source_instrument_id": "vcsl:tambourine-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 6.3,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 7,
+    "samples": 7,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tambourine 2",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Tambourine 2.sfz",
+   "source_instrument_id": "vcsl:tambourine-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 0.3,
+    "max_voices": 2,
+    "missing": 0,
+    "regions": 4,
+    "samples": 4,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tambourine 3 - Legacy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Tambourine 3 - Legacy.sfz",
+   "source_instrument_id": "vcsl:tambourine-3",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.6,
+    "max_voices": 4,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tambourine 4 - Legacy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Tambourine 4 - Legacy.sfz",
+   "source_instrument_id": "vcsl:tambourine-4",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 2.5,
+    "max_voices": 2,
+    "missing": 0,
+    "regions": 9,
+    "samples": 9,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tambourine 5 - Legacy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Tambourine 5 - Legacy.sfz",
+   "source_instrument_id": "vcsl:tambourine-5",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 32.5,
+    "max_voices": 13,
+    "missing": 0,
+    "regions": 37,
+    "samples": 37,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Triangles",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Triangles.sfz",
+   "source_instrument_id": "vcsl:triangles",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 43.6,
+    "max_voices": 35,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tubular Bells 1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Tubular Bells 1.sfz",
+   "source_instrument_id": "vcsl:tubular-bells-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 75.5,
+    "max_voices": 37,
+    "missing": 0,
+    "regions": 22,
+    "samples": 22,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tubular Bells 2",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Tubular Bells 2.sfz",
+   "source_instrument_id": "vcsl:tubular-bells-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 24.6,
+    "max_voices": 34,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tubular Bells 3 - Legacy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Tubular Bells 3 - Legacy.sfz",
+   "source_instrument_id": "vcsl:tubular-bells-3",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 14.2,
+    "max_voices": 16,
+    "missing": 0,
+    "regions": 25,
+    "samples": 25,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tubular Glockenspiel",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Tubular Glockenspiel.sfz",
+   "source_instrument_id": "vcsl:tubular-glockenspiel",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 15.4,
+    "max_voices": 44,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Vibraphone - Bowed",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Vibraphone - Bowed.sfz",
+   "source_instrument_id": "vcsl:vibraphone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 42.1,
+    "max_voices": 51,
+    "missing": 0,
+    "regions": 22,
+    "samples": 22,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Vibraphone - Hard Mallets",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Vibraphone - Hard Mallets.sfz",
+   "source_instrument_id": "vcsl:vibraphone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 99.5,
+    "max_voices": 41,
+    "missing": 0,
+    "regions": 50,
+    "samples": 50,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Vibraphone - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Vibraphone - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:vibraphone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 42.1,
+    "max_voices": 51,
+    "missing": 0,
+    "regions": 22,
+    "samples": 22,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Vibraphone - Soft Mallets",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Vibraphone - Soft Mallets.sfz",
+   "source_instrument_id": "vcsl:vibraphone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 2.0,
+    "max_voices": 6,
+    "missing": 0,
+    "regions": 4,
+    "samples": 4,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Vibraslap",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Vibraslap.sfz",
+   "source_instrument_id": "vcsl:vibraslap",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.6,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 10,
+    "samples": 10,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Woodblock",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Woodblock.sfz",
+   "source_instrument_id": "vcsl:woodblock",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 5.2,
+    "max_voices": 34,
+    "missing": 0,
+    "regions": 15,
+    "samples": 15,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Xylophone - Hard Mallets",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Xylophone - Hard Mallets.sfz",
+   "source_instrument_id": "vcsl:xylophone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 17.1,
+    "max_voices": 34,
+    "missing": 0,
+    "regions": 47,
+    "samples": 47,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Xylophone - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Xylophone - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:xylophone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 5.5,
+    "max_voices": 35,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Xylophone - Medium Mallets",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Xylophone - Medium Mallets.sfz",
+   "source_instrument_id": "vcsl:xylophone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 6.5,
+    "max_voices": 30,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Xylophone - Soft Mallets",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Idiophones/Struck Idiophones/Xylophone - Soft Mallets.sfz",
+   "source_instrument_id": "vcsl:xylophone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "world",
+   "measured": {
+    "decoded_mb": 15.1,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 3,
+    "samples": 3,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Ocean Drum",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Other Membranophones/Ocean Drum.sfz",
+   "source_instrument_id": "vcsl:ocean-drum",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 4.6,
+    "max_voices": 4,
+    "missing": 0,
+    "regions": 8,
+    "samples": 8,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Bass Drum 1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Bass Drum 1.sfz",
+   "source_instrument_id": "vcsl:bass-drum-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 54.8,
+    "max_voices": 19,
+    "missing": 0,
+    "regions": 30,
+    "samples": 30,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Bass Drum 2",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Bass Drum 2.sfz",
+   "source_instrument_id": "vcsl:bass-drum-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 40.5,
+    "max_voices": 14,
+    "missing": 0,
+    "regions": 39,
+    "samples": 39,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Bass Drum 3 - Legacy",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Bass Drum 3 - Legacy.sfz",
+   "source_instrument_id": "vcsl:bass-drum-3",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 6.8,
+    "max_voices": 6,
+    "missing": 0,
+    "regions": 28,
+    "samples": 28,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Bongos",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Bongos.sfz",
+   "source_instrument_id": "vcsl:bongos",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 4.9,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 34,
+    "samples": 34,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Conga",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Conga.sfz",
+   "source_instrument_id": "vcsl:conga",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 2.5,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 20,
+    "samples": 20,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Darbuka",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Darbuka.sfz",
+   "source_instrument_id": "vcsl:darbuka",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 6.4,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Frame Drum",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Frame Drum.sfz",
+   "source_instrument_id": "vcsl:frame-drum",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 9.0,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 108,
+    "samples": 108,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Legacy Snares - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Legacy Snares - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:legacy-snares",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 0.7,
+    "max_voices": 2,
+    "missing": 0,
+    "regions": 15,
+    "samples": 15,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Legacy Snares - OldSnare",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Legacy Snares - OldSnare.sfz",
+   "source_instrument_id": "vcsl:legacy-snares",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 3.5,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 40,
+    "samples": 40,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Legacy Snares - drum1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Legacy Snares - drum1.sfz",
+   "source_instrument_id": "vcsl:legacy-snares",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 3.3,
+    "max_voices": 5,
+    "missing": 0,
+    "regions": 36,
+    "samples": 36,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Legacy Snares - drum2",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Legacy Snares - drum2.sfz",
+   "source_instrument_id": "vcsl:legacy-snares",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 1.5,
+    "max_voices": 4,
+    "missing": 0,
+    "regions": 17,
+    "samples": 17,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Legacy Snares - drum3 marching",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Legacy Snares - drum3_marching.sfz",
+   "source_instrument_id": "vcsl:legacy-snares",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 13.1,
+    "max_voices": 4,
+    "missing": 0,
+    "regions": 41,
+    "samples": 41,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Legacy Toms",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Legacy Toms.sfz",
+   "source_instrument_id": "vcsl:legacy-toms",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 14.3,
+    "max_voices": 7,
+    "missing": 0,
+    "regions": 29,
+    "samples": 29,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Snare Drum, Modern 1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Snare Drum, Modern 1.sfz",
+   "source_instrument_id": "vcsl:snare-drum-modern-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 8.3,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 24,
+    "samples": 24,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Snare Drum, Modern 2",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Snare Drum, Modern 2.sfz",
+   "source_instrument_id": "vcsl:snare-drum-modern-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 7.7,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 19,
+    "samples": 19,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Snare Drum, Modern 3",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Snare Drum, Modern 3.sfz",
+   "source_instrument_id": "vcsl:snare-drum-modern-3",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 11.3,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 32,
+    "samples": 32,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Snare Drum, Rope Tension",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Snare Drum, Rope Tension.sfz",
+   "source_instrument_id": "vcsl:snare-drum-rope-tension",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 42.8,
+    "max_voices": 16,
+    "missing": 0,
+    "regions": 30,
+    "samples": 30,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Timpani 1 - Hit",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Timpani 1 - Hit.sfz",
+   "source_instrument_id": "vcsl:timpani-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 81.6,
+    "max_voices": 16,
+    "missing": 0,
+    "regions": 40,
+    "samples": 40,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Timpani 1 - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Timpani 1 - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:timpani-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 38.8,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 10,
+    "samples": 10,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Timpani 1 - Roll",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Timpani 1 - Roll.sfz",
+   "source_instrument_id": "vcsl:timpani-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 194.5,
+    "max_voices": 45,
+    "missing": 0,
+    "regions": 204,
+    "samples": 204,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Timpani 2 - All Samples",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Timpani 2 - All Samples.sfz",
+   "source_instrument_id": "vcsl:timpani-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 194.5,
+    "max_voices": 13,
+    "missing": 0,
+    "regions": 258,
+    "samples": 204,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Timpani 2 - Keyswitch",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Timpani 2 - Keyswitch.sfz",
+   "source_instrument_id": "vcsl:timpani-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 62.5,
+    "max_voices": 26,
+    "missing": 0,
+    "regions": 54,
+    "samples": 54,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Timpani 2 - Scale",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Timpani 2 - Scale.sfz",
+   "source_instrument_id": "vcsl:timpani-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 14.2,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 22,
+    "samples": 22,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tom 1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Tom 1.sfz",
+   "source_instrument_id": "vcsl:tom-1",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 14.0,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 22,
+    "samples": 22,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vcsl",
+   "patch_name": "Tom 2",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Membranophones/Struck Membranophones/Tom 2.sfz",
+   "source_instrument_id": "vcsl:tom-2",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 5.7,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 46,
+    "samples": 46,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "BassoonStac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "BassoonStac.sfz",
+   "source_instrument_id": "vsco-2-ce:bassoon",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 35.2,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 25,
+    "samples": 25,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "BassoonSus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "BassoonSus.sfz",
+   "source_instrument_id": "vsco-2-ce:bassoon",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 28.4,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 21,
+    "samples": 21,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "BassoonVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "BassoonVib.sfz",
+   "source_instrument_id": "vsco-2-ce:bassoon",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 124.0,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 156,
+    "samples": 156,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "CelloEns-KS",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "CelloEns-KS.sfz",
+   "source_instrument_id": "vsco-2-ce:celloens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 23.2,
+    "max_voices": 35,
+    "missing": 0,
+    "regions": 52,
+    "samples": 52,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "CelloEnsPizz",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "CelloEnsPizz.sfz",
+   "source_instrument_id": "vsco-2-ce:celloens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 17.4,
+    "max_voices": 26,
+    "missing": 0,
+    "regions": 52,
+    "samples": 52,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "CelloEnsSpic",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "CelloEnsSpic.sfz",
+   "source_instrument_id": "vsco-2-ce:celloens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 21.3,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 14,
+    "samples": 14,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "CelloEnsSusVib-Quiet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "CelloEnsSusVib-Quiet.sfz",
+   "source_instrument_id": "vsco-2-ce:celloens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 48.4,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 27,
+    "samples": 27,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "CelloEnsSusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "CelloEnsSusVib.sfz",
+   "source_instrument_id": "vsco-2-ce:celloens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 35.0,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 25,
+    "samples": 25,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "CelloEnsTrem",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "CelloEnsTrem.sfz",
+   "source_instrument_id": "vsco-2-ce:celloens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 66.0,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 97,
+    "samples": 97,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "Clarinet-KS",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Clarinet-KS.sfz",
+   "source_instrument_id": "vsco-2-ce:clarinet",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 6.7,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 64,
+    "samples": 64,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ClarinetStac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ClarinetStac.sfz",
+   "source_instrument_id": "vsco-2-ce:clarinet",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 59.3,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 33,
+    "samples": 33,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ClarinetSus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ClarinetSus.sfz",
+   "source_instrument_id": "vsco-2-ce:clarinet",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 155.8,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 152,
+    "samples": 152,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "Contrabass-KS",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Contrabass-KS.sfz",
+   "source_instrument_id": "vsco-2-ce:contrabass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 20.8,
+    "max_voices": 34,
+    "missing": 0,
+    "regions": 40,
+    "samples": 40,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ContrabassPizz",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ContrabassPizz.sfz",
+   "source_instrument_id": "vsco-2-ce:contrabass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 13.0,
+    "max_voices": 24,
+    "missing": 0,
+    "regions": 42,
+    "samples": 42,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ContrabassSpic",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ContrabassSpic.sfz",
+   "source_instrument_id": "vsco-2-ce:contrabass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 52.8,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 28,
+    "samples": 28,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ContrabassSusNV",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ContrabassSusNV.sfz",
+   "source_instrument_id": "vsco-2-ce:contrabass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 21.9,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 13,
+    "samples": 13,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ContrabassSusVB-Quiet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ContrabassSusVB-Quiet.sfz",
+   "source_instrument_id": "vsco-2-ce:contrabass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 48.0,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 26,
+    "samples": 26,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ContrabassSusVB",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ContrabassSusVB.sfz",
+   "source_instrument_id": "vsco-2-ce:contrabass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 21.3,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ContrabassTrem",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ContrabassTrem.sfz",
+   "source_instrument_id": "vsco-2-ce:contrabass",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 20.3,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 17,
+    "samples": 17,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "FHornMute",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "FHornMute.sfz",
+   "source_instrument_id": "vsco-2-ce:fhorn",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 13.2,
+    "max_voices": 18,
+    "missing": 0,
+    "regions": 55,
+    "samples": 54,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "FHornStac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "FHornStac.sfz",
+   "source_instrument_id": "vsco-2-ce:fhorn",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 50.6,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 29,
+    "samples": 29,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "FHornSus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "FHornSus.sfz",
+   "source_instrument_id": "vsco-2-ce:fhorn",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 80.3,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 94,
+    "samples": 94,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "Flute-KS",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Flute-KS.sfz",
+   "source_instrument_id": "vsco-2-ce:flute",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 24.1,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 14,
+    "samples": 14,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "FluteExpVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "FluteExpVib.sfz",
+   "source_instrument_id": "vsco-2-ce:flute",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 6.7,
+    "max_voices": 10,
+    "missing": 0,
+    "regions": 48,
+    "samples": 48,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "FluteStac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "FluteStac.sfz",
+   "source_instrument_id": "vsco-2-ce:flute",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 32.7,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 19,
+    "samples": 19,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "FluteSusNV",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "FluteSusNV.sfz",
+   "source_instrument_id": "vsco-2-ce:flute",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 16.8,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 13,
+    "samples": 13,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "FluteSusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "FluteSusVib.sfz",
+   "source_instrument_id": "vsco-2-ce:flute",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 147.3,
+    "max_voices": 20,
+    "missing": 0,
+    "regions": 220,
+    "samples": 184,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "GM-StylePerc",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "GM-StylePerc.sfz",
+   "source_instrument_id": "vsco-2-ce:gm-styleperc",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 6.4,
+    "max_voices": 30,
+    "missing": 0,
+    "regions": 6,
+    "samples": 6,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "Glockenspiel",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Glockenspiel.sfz",
+   "source_instrument_id": "vsco-2-ce:glockenspiel",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 35.3,
+    "max_voices": 49,
+    "missing": 0,
+    "regions": 23,
+    "samples": 23,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "Harp",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Harp.sfz",
+   "source_instrument_id": "vsco-2-ce:harp",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 7.8,
+    "max_voices": 36,
+    "missing": 0,
+    "regions": 10,
+    "samples": 10,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "Marimba",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Marimba.sfz",
+   "source_instrument_id": "vsco-2-ce:marimba",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 7.1,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 52,
+    "samples": 51,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "OboeStac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "OboeStac.sfz",
+   "source_instrument_id": "vsco-2-ce:oboe",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 34.9,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "OboeSusNV",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "OboeSusNV.sfz",
+   "source_instrument_id": "vsco-2-ce:oboe",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 24.0,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 18,
+    "samples": 18,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "OboeSusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "OboeSusVib.sfz",
+   "source_instrument_id": "vsco-2-ce:oboe",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 45.5,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 21,
+    "samples": 21,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "OrganLoud",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "OrganLoud.sfz",
+   "source_instrument_id": "vsco-2-ce:organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 24.9,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 11,
+    "samples": 11,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "OrganLoudPedal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "OrganLoudPedal.sfz",
+   "source_instrument_id": "vsco-2-ce:organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 44.9,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 21,
+    "samples": 21,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "OrganQuiet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "OrganQuiet.sfz",
+   "source_instrument_id": "vsco-2-ce:organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "organs_accordions",
+   "measured": {
+    "decoded_mb": 23.3,
+    "max_voices": 11,
+    "missing": 0,
+    "regions": 11,
+    "samples": 11,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "OrganQuietPedal",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "OrganQuietPedal.sfz",
+   "source_instrument_id": "vsco-2-ce:organ",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 0.4,
+    "max_voices": 6,
+    "missing": 0,
+    "regions": 5,
+    "samples": 5,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "PiccoloStac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "PiccoloStac.sfz",
+   "source_instrument_id": "vsco-2-ce:piccolo",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "woodwinds",
+   "measured": {
+    "decoded_mb": 7.9,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 5,
+    "samples": 5,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "PiccoloSus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "PiccoloSus.sfz",
+   "source_instrument_id": "vsco-2-ce:piccolo",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 135.5,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 161,
+    "samples": 161,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "SViolin-KS",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "SViolin-KS.sfz",
+   "source_instrument_id": "vsco-2-ce:sviolin",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 13.7,
+    "max_voices": 23,
+    "missing": 0,
+    "regions": 44,
+    "samples": 44,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "SViolinPizz",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "SViolinPizz.sfz",
+   "source_instrument_id": "vsco-2-ce:sviolin",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 13.4,
+    "max_voices": 19,
+    "missing": 0,
+    "regions": 60,
+    "samples": 60,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "SViolinSpic",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "SViolinSpic.sfz",
+   "source_instrument_id": "vsco-2-ce:sviolin",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 34.0,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 27,
+    "samples": 27,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "SViolinTrem",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "SViolinTrem.sfz",
+   "source_instrument_id": "vsco-2-ce:sviolin",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 39.0,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 15,
+    "samples": 15,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "SViolinVib-Quiet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "SViolinVib-Quiet.sfz",
+   "source_instrument_id": "vsco-2-ce:sviolin",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 74.4,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 30,
+    "samples": 30,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "SViolinVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "SViolinVib.sfz",
+   "source_instrument_id": "vsco-2-ce:sviolin",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 36.0,
+    "max_voices": 26,
+    "missing": 0,
+    "regions": 28,
+    "samples": 28,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "Timpani",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Timpani.sfz",
+   "source_instrument_id": "vsco-2-ce:timpani",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "percussion",
+   "measured": {
+    "decoded_mb": 39.2,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 10,
+    "samples": 10,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TimpaniRolls",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TimpaniRolls.sfz",
+   "source_instrument_id": "vsco-2-ce:timpani",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 13.1,
+    "max_voices": 19,
+    "missing": 0,
+    "regions": 55,
+    "samples": 55,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TromboneStac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TromboneStac.sfz",
+   "source_instrument_id": "vsco-2-ce:trombone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 60.1,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 31,
+    "samples": 31,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TromboneSus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TromboneSus.sfz",
+   "source_instrument_id": "vsco-2-ce:trombone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 12.0,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 12,
+    "samples": 12,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TromboneVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TromboneVib.sfz",
+   "source_instrument_id": "vsco-2-ce:trombone",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 18.5,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TrumpetHarmonMuteSus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TrumpetHarmonMuteSus.sfz",
+   "source_instrument_id": "vsco-2-ce:trumpet",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 14.6,
+    "max_voices": 17,
+    "missing": 0,
+    "regions": 66,
+    "samples": 66,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TrumpetStac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TrumpetStac.sfz",
+   "source_instrument_id": "vsco-2-ce:trumpet",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 24.4,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 16,
+    "samples": 16,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TrumpetStraightMuteSus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TrumpetStraightMuteSus.sfz",
+   "source_instrument_id": "vsco-2-ce:trumpet",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 40.5,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 20,
+    "samples": 20,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TrumpetSus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TrumpetSus.sfz",
+   "source_instrument_id": "vsco-2-ce:trumpet",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 21.6,
+    "max_voices": 8,
+    "missing": 0,
+    "regions": 22,
+    "samples": 22,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TrumpetSusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TrumpetSusVib.sfz",
+   "source_instrument_id": "vsco-2-ce:trumpet",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 40.6,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 87,
+    "samples": 87,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "Tuba-KS",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Tuba-KS.sfz",
+   "source_instrument_id": "vsco-2-ce:tuba",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 9.3,
+    "max_voices": 14,
+    "missing": 0,
+    "regions": 64,
+    "samples": 64,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TubaStac",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TubaStac.sfz",
+   "source_instrument_id": "vsco-2-ce:tuba",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "brass",
+   "measured": {
+    "decoded_mb": 31.2,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 23,
+    "samples": 23,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TubaSus",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TubaSus.sfz",
+   "source_instrument_id": "vsco-2-ce:tuba",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 16.0,
+    "max_voices": 37,
+    "missing": 0,
+    "regions": 4,
+    "samples": 4,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "TubularBells",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "TubularBells.sfz",
+   "source_instrument_id": "vsco-2-ce:tubularbells",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 169.1,
+    "max_voices": 9,
+    "missing": 0,
+    "regions": 69,
+    "samples": 69,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "UprightPiano",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "UprightPiano.sfz",
+   "source_instrument_id": "vsco-2-ce:uprightpiano",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "piano_keys",
+   "measured": {
+    "decoded_mb": 154.7,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 82,
+    "samples": 79,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "VSUpright1",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "VSUpright1.sfz",
+   "source_instrument_id": "vsco-2-ce:vsupright",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 114.2,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 144,
+    "samples": 144,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolaEns-KS",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolaEns-KS.sfz",
+   "source_instrument_id": "vsco-2-ce:violaens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 10.0,
+    "max_voices": 23,
+    "missing": 0,
+    "regions": 46,
+    "samples": 46,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolaEnsPizz",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolaEnsPizz.sfz",
+   "source_instrument_id": "vsco-2-ce:violaens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 10.1,
+    "max_voices": 19,
+    "missing": 0,
+    "regions": 48,
+    "samples": 48,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolaEnsSpic",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolaEnsSpic.sfz",
+   "source_instrument_id": "vsco-2-ce:violaens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 20.9,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 13,
+    "samples": 13,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolaEnsSusVib-Quiet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolaEnsSusVib-Quiet.sfz",
+   "source_instrument_id": "vsco-2-ce:violaens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 47.8,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 26,
+    "samples": 26,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolaEnsSusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolaEnsSusVib.sfz",
+   "source_instrument_id": "vsco-2-ce:violaens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 46.3,
+    "max_voices": 15,
+    "missing": 0,
+    "regions": 24,
+    "samples": 24,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolaEnsTrem",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolaEnsTrem.sfz",
+   "source_instrument_id": "vsco-2-ce:violaens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 99.4,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 131,
+    "samples": 131,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolinEns-KS",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolinEns-KS.sfz",
+   "source_instrument_id": "vsco-2-ce:violinens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 9.0,
+    "max_voices": 16,
+    "missing": 0,
+    "regions": 44,
+    "samples": 44,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolinEnsPizz",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolinEnsPizz.sfz",
+   "source_instrument_id": "vsco-2-ce:violinens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 9.3,
+    "max_voices": 17,
+    "missing": 0,
+    "regions": 44,
+    "samples": 44,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolinEnsSpic",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolinEnsSpic.sfz",
+   "source_instrument_id": "vsco-2-ce:violinens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 23.1,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 11,
+    "samples": 11,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolinEnsSusVib-Quiet",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolinEnsSusVib-Quiet.sfz",
+   "source_instrument_id": "vsco-2-ce:violinens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 46.0,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 22,
+    "samples": 22,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolinEnsSusVib",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolinEnsSusVib.sfz",
+   "source_instrument_id": "vsco-2-ce:violinens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "strings",
+   "measured": {
+    "decoded_mb": 35.2,
+    "max_voices": 12,
+    "missing": 0,
+    "regions": 21,
+    "samples": 21,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "ViolinEnsTrem",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "ViolinEnsTrem.sfz",
+   "source_instrument_id": "vsco-2-ce:violinens",
+   "status": "candidate",
+   "warnings": []
+  },
+  {
+   "family": "mallets_bells",
+   "measured": {
+    "decoded_mb": 3.0,
+    "max_voices": 35,
+    "missing": 0,
+    "regions": 8,
+    "samples": 8,
+    "unsupported": []
+   },
+   "missing_sources": [],
+   "pack_id": "vsco-2-ce",
+   "patch_name": "Xylophone",
+   "reasons": [],
+   "recording_kind": "recorded_acoustic",
+   "sfz_path": "Xylophone.sfz",
+   "source_instrument_id": "vsco-2-ce:xylophone",
+   "status": "candidate",
+   "warnings": []
+  }
+ ],
+ "schema_version": 1,
+ "summary": {
+  "by_status": {
+   "candidate": 279,
+   "rejected": 5
+  },
+  "candidate_by_family": {
+   "basses": 16,
+   "brass": 14,
+   "guitars": 3,
+   "mallets_bells": 32,
+   "organs_accordions": 28,
+   "percussion": 71,
+   "piano_keys": 20,
+   "strings": 34,
+   "woodwinds": 45,
+   "world": 16
+  },
+  "candidate_distinct_source_instruments": 132,
+  "patches": 284
+ },
+ "tool_revision": "04b7702bd1f870bf7e4867810d3a32177725b41d"
+}
