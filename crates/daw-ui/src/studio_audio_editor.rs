@@ -189,10 +189,55 @@ impl Studio {
                 self.restart_for_edit();
             }
         });
+        // Detected tempo is a proposal. Only "apply beats" writes markers.
+        let proposals = self.warp_beat_proposals(clip.id);
+        let selected_marker = self.warp_marker_selected
+            .filter(|(id, _)| *id == clip.id)
+            .map(|(_, source_frame)| source_frame);
+        ui.horizontal_wrapped(|ui| {
+            match &proposals {
+                Some((estimate, _)) => {
+                    let related = [("half", estimate.half), ("double", estimate.double)]
+                        .into_iter()
+                        .filter_map(|(name, candidate)| candidate.filter(|c| c.score > 0.0).map(|c| format!(
+                            " {name} tempo {:.1} bpm scores {:.0}%.", c.bpm, c.score * 100.0)))
+                        .collect::<String>();
+                    ui.label(egui::RichText::new(format!("tempo {:.1} bpm · {:.0}% sure",
+                        estimate.bpm, estimate.confidence * 100.0)).size(11.0).color(STUDIO_DIM))
+                        .help("DETECTED TEMPO", format!(
+                            "tempo measured from the audio. nothing changes until you apply it.{related}"));
+                }
+                None => {
+                    ui.label(egui::RichText::new("tempo —").size(11.0).color(STUDIO_DIM))
+                        .help("DETECTED TEMPO", "no clear tempo was found in this audio, or it is still being measured.");
+                }
+            }
+            if ui.add_enabled(proposals.is_some(), egui::Button::new("apply beats"))
+                .help("APPLY BEATS", "add a warp marker on every detected beat that has none. your own markers stay where they are.")
+                .clicked()
+                && let Some((_, beats)) = &proposals {
+                self.warp_apply_beats(clip.id, beats);
+            }
+            ui.separator();
+            if ui.add_enabled(selected_marker.is_some(), egui::Button::new("set 1.1.1 here"))
+                .help("SET 1.1.1 HERE", "make the selected marker the start of the clip. the audio stays where it is on the timeline.")
+                .clicked()
+                && let Some(source_frame) = selected_marker
+                && self.warp_set_downbeat(clip.id, source_frame) {
+                self.warp_marker_selected = None;
+            }
+            if ui.add_enabled(selected_marker.is_some(), egui::Button::new("warp from here"))
+                .help("WARP FROM HERE", "keep the selected marker and everything before it, and play the rest straight to the end of the clip.")
+                .clicked()
+                && let Some(source_frame) = selected_marker {
+                self.warp_straighten_from(clip.id, source_frame);
+            }
+        });
         ui.separator();
         let key_zoom = self.take_key_zoom(ZoomTarget::Detail);
         let pending_scroll = self.pending_audio_scroll.take();
         let mut zoom_result: Option<(f32, f32)> = None;
+        let mut warp_event: Option<(WarpEditorGeometry, WarpPointer)> = None;
         match self.media.get(&audio.source) {
             Some(prepared) if prepared.frames() > 0 => {
                 // Zoom: Ctrl+scroll or Ctrl+= / Ctrl+- over the waveform. At
@@ -211,7 +256,7 @@ impl Studio {
                 };
                 wave_scroll.show(ui, |ui| {
                 let width = fit_width * audio_zoom;
-                let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
                 let visible = ui.clip_rect();
                 if let Some(request) = wheel_zoom_request(ui, ZoomTarget::Detail, visible)
                     .or(key_zoom) {
@@ -221,7 +266,7 @@ impl Studio {
                     zoom_result = Some((new_zoom, zoom_anchor_offset(audio_zoom, new_zoom, 0.0,
                         scroll_x, anchor_view_x)));
                 }
-                response.help("WAVEFORM", "the clip's audio. ctrl+scroll zooms.");
+                let response = response.help("WAVEFORM", "the clip's audio. ctrl+scroll zooms. double-click adds a warp marker, drag one to move the audio, right-click one to delete it.");
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 6.0, INK_0);
                 painter.line_segment([
@@ -246,6 +291,9 @@ impl Studio {
                 } else {
                     None
                 };
+                // A marker being dragged is drawn where it would land, through
+                // the same map that playback compiles.
+                let resolved_map = resolved_map.map(|map| self.warp_preview_map(clip.id, &map));
                 let mapped = resolved_map.as_ref();
                 let audible_frames = if mapped.is_some() {
                     clip_frames
@@ -281,6 +329,65 @@ impl Studio {
                         Pos2::new(px, rect.center().y + h)
                     ], Stroke::new(1.15_f32, ACCENT_BRIGHT));
                 }
+                let geometry = WarpEditorGeometry {
+                    left: rect.left(),
+                    frames_per_pixel,
+                    clip_start_tick: clip.start.ticks(),
+                    duration_ticks: clip.duration.ticks(),
+                };
+                if let Some(map) = mapped {
+                    let interior = &map.anchors[1..map.anchors.len().saturating_sub(1).max(1)];
+                    // Detected beats without a marker: short ticks along the bottom.
+                    if let Some((_, beats)) = &proposals {
+                        for beat in beats {
+                            if interior.iter().any(|anchor| anchor.source_frame == *beat) { continue; }
+                            let Some(tick) = map.source_to_tick(*beat, map.sample_rate) else { continue };
+                            let x = self.warp_x_at_tick(geometry, tick);
+                            painter.line_segment([
+                                Pos2::new(x, rect.bottom() - 9.0),
+                                Pos2::new(x, rect.bottom()),
+                            ], Stroke::new(1.0_f32, STUDIO_DIM));
+                        }
+                    }
+                    for anchor in interior {
+                        let x = self.warp_x_at_tick(geometry, anchor.tick);
+                        let color = if selected_marker == Some(anchor.source_frame) { SUNSET } else { STUDIO_DIM };
+                        painter.line_segment([
+                            Pos2::new(x, rect.top()),
+                            Pos2::new(x, rect.bottom()),
+                        ], Stroke::new(1.0_f32, color));
+                        painter.rect_filled(
+                            Rect::from_center_size(Pos2::new(x, rect.top() + 4.0), Vec2::splat(7.0)),
+                            1.0, color);
+                    }
+                }
+                let primary = egui::PointerButton::Primary;
+                if let Some(x) = response.interact_pointer_pos().map(|pos| pos.x) {
+                    let pointer = if response.double_clicked() {
+                        Some(WarpPointer::DoubleClick(x))
+                    } else if response.secondary_clicked() {
+                        Some(WarpPointer::SecondaryClick(x))
+                    } else if response.drag_started_by(primary) {
+                        // A drag is reported only after the pointer has moved past
+                        // the drag threshold, so grab the marker under the press.
+                        let origin = ui.input(|input| input.pointer.press_origin())
+                            .map_or(x, |pos| pos.x);
+                        Some(WarpPointer::DragStart(origin))
+                    } else if response.dragged_by(primary) {
+                        Some(WarpPointer::DragMove(x))
+                    } else if response.clicked() {
+                        Some(WarpPointer::Click(x))
+                    } else {
+                        None
+                    };
+                    warp_event = pointer.map(|pointer| (geometry, pointer));
+                }
+                if response.drag_stopped_by(primary) {
+                    warp_event = Some((geometry, WarpPointer::DragEnd));
+                }
+                if self.warp_marker_drag.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    warp_event = Some((geometry, WarpPointer::DragCancel));
+                }
                 });
                 ui.label(format!("source audio: {:.2}s · {} Hz · {} frames",
                     prepared.frames() as f64 / self.sample_rate as f64,
@@ -291,6 +398,10 @@ impl Studio {
                 if ui.button("retry decode").clicked()
                     && let Err(err) = self.decode_cached(&audio.source) { self.error = Some(err); }
             }
+        }
+        if let Some((geometry, pointer)) = warp_event {
+            self.warp_pointer(clip.id, geometry, pointer);
+            ui.ctx().request_repaint();
         }
         if let Some((zoom, scroll_x)) = zoom_result
             && (zoom - self.audio_zoom).abs() > f32::EPSILON {
