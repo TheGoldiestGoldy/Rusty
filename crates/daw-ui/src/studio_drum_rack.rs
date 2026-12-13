@@ -371,6 +371,7 @@ fn chassis_knob(
     let (min, max) = (*range.start(), *range.end());
     let span = (max - min).max(f32::EPSILON);
     let mut changed = false;
+    let color = eg_next_control_color(ui);
     ui.push_id(id_salt, |ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(54.0, 70.0),
@@ -380,7 +381,7 @@ fn chassis_knob(
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
                 let before = normal;
-                let response = eg_knob(ui, &mut normal, 36.0, true).on_hover_text(hover);
+                let response = eg_knob_wired(ui, &mut normal, 36.0, true, color).on_hover_text(hover);
                 if response.double_clicked() {
                     *value = default.clamp(min, max);
                     changed = true;

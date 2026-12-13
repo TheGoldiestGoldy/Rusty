@@ -125,11 +125,7 @@ impl Studio {
         // minimum dock height the selected device and Expand stay together.
         let title = midi_fx_title(effects[position].kind);
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(title)
-                    .font(eg_display(18.0))
-                    .color(EG_BONE),
-            );
+            eg_heading(ui, title, eg_display(18.0), EG_PHOSPHOR);
             if let Some(previous) = editor.dock_height {
                 if ui.button("dock editor").clicked() {
                     self.detail_height = previous;
@@ -422,7 +418,7 @@ fn midi_fx_control(
     let info = midi_effect_param_info(kind, param)?;
     ui.push_id(param, |ui| {
         let mut changed = false;
-        eg_panel_frame().fill(EG_GRAPHITE).show(ui, |ui| {
+        eg_panel_frame().fill(EG_CARBON).show(ui, |ui| {
             ui.set_min_height(57.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -465,7 +461,8 @@ fn midi_fx_control(
                         });
                 } else {
                     let mut normalized = info.normalize(value);
-                    let response = eg_knob(ui, &mut normalized, 36.0, false);
+                    let color = eg_next_control_color(ui);
+                    let response = eg_knob_wired(ui, &mut normalized, 36.0, false, color);
                     if response.double_clicked() {
                         value = info.default;
                         changed = true;

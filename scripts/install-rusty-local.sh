@@ -8,28 +8,42 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 2
 fi
 SHA="$(git rev-parse --short=12 HEAD)"
+BUNDLE="$SHA"
+FEATURES=()
+TARGET_DIR="${RUSTY_TARGET_DIR:-$HOME/.cache/rustie-target-integration}"
+if (( $# == 1 )) && [[ "$1" == "--native-pipewire" ]]; then
+  FEATURES=(--features daw-ui/native-pipewire)
+  BUNDLE="$SHA-native-pipewire"
+  TARGET_DIR="$TARGET_DIR/native-pipewire"
+elif (( $# != 0 )); then
+  echo "Usage: $0 [--native-pipewire]" >&2
+  exit 2
+fi
+PREFIX="$HOME/.local/opt/rusty"
+VERSIONS="$PREFIX/versions"
+# Serialize installers sharing the version store through build, activation and pruning.
+mkdir -p "$VERSIONS"
+exec {install_lock}<"$VERSIONS"
+flock --exclusive "$install_lock"
 # This value is a declared Cargo build input, not a post-build guess.
 # Cargo must rebuild whenever the integrated source revision advances.
 export RUSTY_BUILD_REVISION="$SHA"
-TARGET_DIR="${RUSTY_TARGET_DIR:-$HOME/.cache/rustie-target-integration}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 # The licence bundle must match Cargo.lock before anything is installed.
 python3 scripts/generate-third-party-notices.py --check
-cargo build --release -p daw-ui -p daw-plugin-host
+cargo build --locked --release -p daw-ui -p daw-plugin-host "${FEATURES[@]}"
 BIN="$TARGET_DIR/release"
 ACTUAL="$("$BIN/daw-ui" --version)"
 if [[ "$ACTUAL" != *"($SHA)"* ]]; then
   echo "Build identity mismatch: expected $SHA, binary reports $ACTUAL" >&2
   exit 3
 fi
-PREFIX="$HOME/.local/opt/rusty"
-VERSIONS="$PREFIX/versions"
-DEST="$VERSIONS/$SHA"
+DEST="$VERSIONS/$BUNDLE"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 APPS="$DATA_HOME/applications"
 LEGACY_DESKTOP="$DATA_HOME/rusty/legacy-desktop"
-mkdir -p "$VERSIONS" "$HOME/.local/bin" "$APPS" "$LEGACY_DESKTOP"
+mkdir -p "$HOME/.local/bin" "$APPS" "$LEGACY_DESKTOP"
 if [[ ! -d "$DEST" ]]; then
   STAGE="$(mktemp -d "$VERSIONS/.staging-$SHA.XXXXXXXX")"
   trap 'rm -rf -- "$STAGE"' EXIT
@@ -109,7 +123,7 @@ if command -v desktop-file-validate >/dev/null 2>&1; then
 fi
 # Atomic switch only after new executables and desktop-entry syntax are verified.
 NEXT="$PREFIX/.current-next-$$"
-ln -s "versions/$SHA" "$NEXT"
+ln -s "versions/$BUNDLE" "$NEXT"
 mv -Tf -- "$NEXT" "$PREFIX/current"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" || true
 python3 scripts/check-rusty-desktop-entries.py \
@@ -118,7 +132,7 @@ python3 scripts/check-rusty-desktop-entries.py \
   --current-binary "$PREFIX/current/rusty"
 # Keep the new build and the one before it (for a quick rollback); older
 # installed builds are removed so they do not pile up.
-mapfile -t OLD_BUILDS < <(ls -1t "$VERSIONS" | grep -vxF -- "$SHA" | tail -n +2)
+mapfile -t OLD_BUILDS < <(ls -1t "$VERSIONS" | grep -vxF -- "$BUNDLE" | tail -n +2)
 for old_build in "${OLD_BUILDS[@]}"; do
   [[ -n "$old_build" ]] && rm -rf -- "${VERSIONS:?}/$old_build"
 done

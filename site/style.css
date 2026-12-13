@@ -1,10 +1,9 @@
-@font-face{font-family:"Courier Prime";src:url(fonts/CourierPrime-Regular.ttf);font-weight:400}
-@font-face{font-family:"Courier Prime";src:url(fonts/CourierPrime-Bold.ttf);font-weight:700}
 /* Rusty tour site. Ember/Grid tokens, mirrored from crates/daw-ui/src/ember_grid.rs. */
-@font-face { font-family: "Archivo Expanded"; src: url(fonts/ArchivoExpanded-ExtraBold.ttf) format("truetype"); font-weight: 800; font-display: swap; }
-@font-face { font-family: "Archivo"; src: url(fonts/Archivo-Medium.ttf) format("truetype"); font-weight: 500; font-display: swap; }
-@font-face { font-family: "Plex Mono"; src: url(fonts/IBMPlexMono-Regular.ttf) format("truetype"); font-weight: 400; font-display: swap; }
-@font-face { font-family: "Plex Mono"; src: url(fonts/IBMPlexMono-Medium.ttf) format("truetype"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "Doto"; src: url(fonts/Doto-Black.ttf) format("truetype"); font-weight: 100 900; unicode-range: U+0000-002B, U+002D, U+002F-10FFFF; /* Doto draws . and , as plus signs; punctuation falls back */ font-display: swap; }
+@font-face { font-family: "Familjen Grotesk"; src: url(fonts/FamiljenGrotesk-Medium.ttf) format("truetype"); font-weight: 100 599; font-display: swap; }
+@font-face { font-family: "Familjen Grotesk"; src: url(fonts/FamiljenGrotesk-Bold.ttf) format("truetype"); font-weight: 600 900; font-display: swap; }
+@font-face { font-family: "Red Hat Mono"; src: url(fonts/RedHatMono-Regular.ttf) format("truetype"); font-weight: 100 400; font-display: swap; }
+@font-face { font-family: "Red Hat Mono"; src: url(fonts/RedHatMono-Medium.ttf) format("truetype"); font-weight: 500 900; font-display: swap; }
 
 :root {
   --void: #000;
@@ -23,9 +22,10 @@
   --edge: #3a3a3f;
   --chassis: #dcdad3;
   --chassis-ink: #151514;
-  --display: "Archivo Expanded", "Archivo", system-ui, sans-serif;
-  --body: "Courier Prime", "Courier New", monospace;
-  --mono: "Plex Mono", ui-monospace, monospace;
+  --display: "Doto", "Red Hat Mono", "Familjen Grotesk", system-ui, sans-serif; /* dot-matrix: 26px and up only */
+  --label: "Familjen Grotesk", system-ui, sans-serif;
+  --body: "Familjen Grotesk", system-ui, sans-serif;
+  --mono: "Red Hat Mono", ui-monospace, monospace;
   --max: 1180px;
   color-scheme: dark;
 }
@@ -52,20 +52,20 @@ kbd { font: 500 12px var(--mono); border: 1px solid var(--line); padding: 1px 5p
   background: rgba(0,0,0,.86); backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--line);
 }
-.wordmark { font: 800 22px var(--display); color: var(--bone); text-decoration: none; letter-spacing: .02em; }
+.wordmark { font: 800 26px var(--display); color: var(--bone); text-decoration: none; letter-spacing: 0; }
 .wordmark span { color: var(--ember); }
-.wordmark.small { font-size: 15px; }
+.wordmark.small { font: 700 16px var(--label); letter-spacing: .02em; }
 .topbar nav { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .topbar nav a { font: 500 12px var(--mono); letter-spacing: .14em; color: var(--ash); text-decoration: none; }
 .topbar nav a:hover { color: var(--bone); }
 
 main > section { max-width: var(--max); margin: 0 auto; padding: 88px 16px 0; }
 
-h1 { font: 800 clamp(38px, 7vw, 84px)/1.02 var(--display); margin: 28px 0 20px; letter-spacing: -.01em; }
+h1 { font: 800 clamp(38px, 7vw, 84px)/1.02 var(--display); margin: 28px 0 20px; letter-spacing: 0; }
 h2 { font: 500 13px var(--mono); letter-spacing: .22em; color: var(--ash); margin: 0 0 12px; display: flex; align-items: center; gap: 12px; }
 h2::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 h2 .idx { color: var(--ember); }
-h3 { font: 800 19px/1.25 var(--display); margin: 0 0 8px; }
+h3 { font: 700 19px/1.25 var(--label); margin: 0 0 8px; }
 .lede { font-size: clamp(18px, 2.1vw, 22px); color: var(--ash); max-width: 46ch; margin: 0 0 28px; }
 .section-lede { color: var(--ash); max-width: 62ch; margin: 0 0 28px; }
 
@@ -144,7 +144,7 @@ figcaption { font-size: 14px; color: var(--ash); margin-top: 12px; }
   gap: 12px 16px;
 }
 .device-head { padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--carbon); }
-.device-name { font: 800 15px var(--display); color: var(--bone); }
+.device-name { font: 700 15px var(--label); color: var(--bone); }
 .beat-screen {
   min-width: 90px;
   min-height: 42px;
@@ -423,7 +423,7 @@ footer {
 }
 
 /* Editorial typography: the instrument retains its original control lettering. */
-h1 { font-family: var(--display); font-weight: 800; font-size: clamp(36px,6.6vw,76px); line-height: 1.05; letter-spacing: -.035em; }
+h1 { font-family: var(--display); font-weight: 800; font-size: clamp(36px,6.6vw,76px); line-height: 1.05; letter-spacing: 0; }
 h3 { font-family: var(--body); font-weight: 600; letter-spacing: -.015em; }
 .lede { max-width: 52ch; color: var(--bone); }
 .release-note { padding-top: 24px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 24px; font-size: 15px; color: var(--ash); }
@@ -447,3 +447,15 @@ h3 { font-family: var(--body); font-weight: 600; letter-spacing: -.015em; }
   .seq .row-name { font-size: 10px; }
   .seq-scroll { scroll-padding-left: 120px; }
 }
+
+/* Phosphor ink (12 Dec 2026): orange leads, bone steps back. The glow is a tight
+   two-layer text-shadow like a lit OLED segment. Boxed readouts clip it, so
+   nothing bleeds past a border. Doto is used at 26px and up only. */
+:root { --phos: #ff5a1f; --glow: 0 0 1px rgba(255,90,31,.55), 0 0 7px rgba(255,90,31,.38); --glow-soft: 0 0 6px rgba(255,90,31,.28); }
+.wordmark, h1, h2 { color: var(--phos); text-shadow: var(--glow); }
+.wordmark span, h1 em { color: var(--ember-hi); }
+h3, .device-name, .wordmark.small { color: var(--phos); text-shadow: var(--glow-soft); }
+.topbar nav a, h2 .num, .stats b, .lcd-value, .lcd-value.ember { color: var(--phos); text-shadow: var(--glow); }
+.topbar nav a:hover { color: var(--bone); }
+.lcd, .stats > *, .btn, .key { overflow: hidden; }
+@media (prefers-reduced-motion: reduce) { * { text-shadow: none !important; } }

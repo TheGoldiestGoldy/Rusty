@@ -17,7 +17,7 @@ fn spatial_control(
     ui.push_id(label, |ui| {
         ui.vertical(|ui| {
             let mut scaled = ((*value - min) / (max - min)).clamp(0.0, 1.0);
-            let knob = eg_knob(ui, &mut scaled, 38.0, false);
+            let knob = eg_knob_wired(ui, &mut scaled, 38.0, false, color);
             let changed = knob.double_clicked() || knob.changed();
             if knob.double_clicked() {
                 *value = default;

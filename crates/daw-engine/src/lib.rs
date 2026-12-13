@@ -64,9 +64,9 @@ pub use engine::{
 };
 pub use graph::{
     AudioGraph, BeatSlice, BeatsLaneClip, ClipLane, ClipPlayback, GraphBuilder, GraphError,
-    LaneClip, LaneClipPlacement, LaneClipSource, MAX_BLOCK, MAX_OUTPUT_PAIRS, NodeKind, NodeSpec,
-    OfflineLaneClip, Route, Source, StereoFrame, StreamedLaneClip, WarpMapPoint, WarpMode,
-    WarpParams, WarpPlaybackMap, WarpedLaneClip, detect_beat_onsets,
+    LaneClip, LaneClipPlacement, LaneClipSource, MAX_BLOCK, MAX_OUTPUT_PAIRS, MAX_WARP_SPEED,
+    NodeKind, NodeSpec, OfflineLaneClip, Route, Source, StereoFrame, StreamedLaneClip,
+    WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip, detect_beat_onsets,
 };
 pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{

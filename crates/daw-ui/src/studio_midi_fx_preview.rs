@@ -54,11 +54,7 @@ fn midi_fx_preview(
 ) {
     eg_panel_frame().fill(EG_CARBON).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("preview")
-                    .font(eg_display(13.0))
-                    .color(EG_BONE),
-            );
+            eg_heading(ui, "preview", eg_display(13.0), EG_PHOSPHOR);
             if effect.kind == MidiEffectKind::Arp && effect.enabled {
                 let running = editor.preview_started.is_some();
                 if ui

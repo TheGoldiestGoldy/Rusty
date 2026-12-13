@@ -484,11 +484,12 @@ fn rack_chain_controls(
     let (mut level, mut pan, mut mute, mut solo) =
         (chain.volume, chain.pan, chain.mute, chain.solo);
     ui.horizontal_wrapped(|ui| {
-        let mut changed = ui
-            .add(egui::Slider::new(&mut level, 0.0..=2.0).text("level"))
+        let level_text = format!("{:.0}%", level * 100.0);
+        let mut changed = eg_param_knob(ui, "chain-level", &mut level, 0.0..=2.0, 1.0, "level", &level_text, false)
             .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut pan, -1.0..=1.0).text("pan"))
+        let pan_text = if pan.abs() < 0.02 { "C".to_owned() } else if pan < 0.0 {
+            format!("L{:.0}", -pan * 100.0) } else { format!("R{:.0}", pan * 100.0) };
+        changed |= eg_param_knob(ui, "chain-pan", &mut pan, -1.0..=1.0, 0.0, "pan", &pan_text, false)
             .changed();
         changed |= ui.toggle_value(&mut mute, "mute").changed();
         changed |= ui.toggle_value(&mut solo, "solo").changed();

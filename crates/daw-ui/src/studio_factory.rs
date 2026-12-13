@@ -11,6 +11,7 @@
 use daw_core::content::{AssetRecord, ContentLibrary, InstalledPack, content_root};
 use daw_core::preview::{PreviewItem, PreviewManifest, instrument_id, kit_id, native_preset_id};
 use daw_core::{MULTISAMPLER_BANK, MultiSamplerState};
+use daw_core::recorded::{LoadBudget, RecordedCatalogue};
 use daw_engine::multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
     load_multisample,
@@ -325,14 +326,32 @@ impl SamplePreviewer {
 // ------------------------------------------------------------------ multisample cache
 
 enum MultiSlot {
+    /// Waiting its turn: one instrument decodes at a time.
+    Queued,
     Loading(mpsc::Receiver<Result<MultiSampleSet, String>>, Arc<LoadProgress>),
     Ready(Arc<MultiSampleSet>),
     Failed(String),
 }
 
-#[derive(Default)]
+/// Loads factory instruments one at a time under one shared memory budget.
+///
+/// A request is queued, the worker reserves the instrument's decoded size
+/// before it decodes anything, and the reservation is replaced by the measured
+/// size afterwards. Over-budget and failed loads leave no slot holding memory,
+/// and the track keeps whatever it was playing. Instruments no track uses any
+/// more are dropped (queued ones cancelled, an in-flight one discarded on
+/// arrival), so a late result can never take the place of a newer choice.
 struct MultiSampleCache {
     slots: HashMap<SampleRef, MultiSlot>,
+    queue: std::collections::VecDeque<SampleRef>,
+    budget: Arc<std::sync::Mutex<LoadBudget>>,
+    abandoned: HashSet<SampleRef>,
+}
+
+impl Default for MultiSampleCache {
+    fn default() -> Self {
+        Self::with_budget(LoadBudget::detect())
+    }
 }
 
 /// Status of one MULTI-SAMPLER instrument for the UI.
@@ -353,36 +372,136 @@ fn sfz_location(sfz: &SampleRef) -> Option<(PathBuf, Option<PathBuf>)> {
     }
 }
 
+/// Conservative decoded-size estimate for an SFZ that the recorded catalogue
+/// does not know, from the sizes of the sample files it names (WAV is stored
+/// as 16-bit, so its file size is the decoded size; compressed formats expand).
+fn estimate_sfz_decoded_bytes(path: &Path) -> Result<u64, String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut include = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let parsed = daw_core::sfz::parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
+    let mut names: Vec<&str> = parsed.regions.iter()
+        .filter(|r| r.lochan <= 1 && r.hichan >= 1)
+        .map(|r| r.sample.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut total = 0u64;
+    for name in names {
+        // A missing file is reported by the decoder; it adds nothing here.
+        let Ok(meta) = std::fs::metadata(dir.join(name)) else { continue };
+        let factor = match Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("wav") => 1,
+            Some("flac") => 3,
+            _ => 12,
+        };
+        total = total.saturating_add(meta.len().saturating_mul(factor));
+    }
+    Ok(total)
+}
+
+fn budget_key(sfz: &SampleRef) -> String {
+    format!("{sfz:?}")
+}
+
 impl MultiSampleCache {
+    fn with_budget(budget: LoadBudget) -> Self {
+        Self {
+            slots: HashMap::new(),
+            queue: Default::default(),
+            budget: Arc::new(std::sync::Mutex::new(budget)),
+            abandoned: HashSet::new(),
+        }
+    }
+
+    /// Decoded bytes currently reserved or held, and the budget.
+    fn budget_use(&self) -> (u64, u64) {
+        self.budget.lock().map_or((0, 0), |b| (b.in_use(), b.limit()))
+    }
+
     fn request(&mut self, sfz: &SampleRef) {
         if self.slots.contains_key(sfz) {
+            self.abandoned.remove(sfz);
             return;
         }
-        let Some((path, boundary)) = sfz_location(sfz) else {
+        if sfz_location(sfz).is_none() {
             self.slots.insert(sfz.clone(), MultiSlot::Failed("not an sfz file".into()));
             return;
-        };
-        let progress = Arc::new(LoadProgress::default());
-        let (sender, receiver) = mpsc::channel();
-        let job_progress = Arc::clone(&progress);
-        let spawned = std::thread::Builder::new().name("rusty-sfz-load".into()).spawn(move || {
-            let _ = sender.send(load_multisample(&path, boundary.as_deref(), &job_progress));
+        }
+        self.slots.insert(sfz.clone(), MultiSlot::Queued);
+        self.queue.push_back(sfz.clone());
+        self.pump();
+    }
+
+    /// Start the next queued load when none is running.
+    fn pump(&mut self) {
+        if self.slots.values().any(|slot| matches!(slot, MultiSlot::Loading(..))) {
+            return;
+        }
+        while let Some(sfz) = self.queue.pop_front() {
+            if !matches!(self.slots.get(&sfz), Some(MultiSlot::Queued)) {
+                continue; // cancelled while waiting
+            }
+            let Some((path, boundary)) = sfz_location(&sfz) else { continue };
+            let estimate = match &sfz {
+                SampleRef::Content { pack, path } => {
+                    RecordedCatalogue::embedded().get(pack, path).map(|patch| patch.decoded_bytes)
+                }
+                _ => None,
+            };
+            let progress = Arc::new(LoadProgress::default());
+            let (sender, receiver) = mpsc::channel();
+            let job_progress = Arc::clone(&progress);
+            let budget = Arc::clone(&self.budget);
+            let key = budget_key(&sfz);
+            let spawned = std::thread::Builder::new().name("rusty-sfz-load".into()).spawn(move || {
+                let _ = sender.send(load_within_budget(&path, boundary.as_deref(), &job_progress, &budget, &key, estimate));
+            });
+            let slot = match spawned {
+                Ok(_) => MultiSlot::Loading(receiver, progress),
+                Err(error) => MultiSlot::Failed(error.to_string()),
+            };
+            self.slots.insert(sfz, slot);
+            return;
+        }
+    }
+
+    fn settle(&mut self, sfz: &SampleRef, result: Result<MultiSampleSet, String>) {
+        if self.abandoned.remove(sfz) {
+            self.slots.remove(sfz);
+            self.release(sfz);
+            return;
+        }
+        self.slots.insert(sfz.clone(), match result {
+            Ok(set) => MultiSlot::Ready(Arc::new(set)),
+            Err(error) => MultiSlot::Failed(error),
         });
-        let slot = match spawned {
-            Ok(_) => MultiSlot::Loading(receiver, progress),
-            Err(error) => MultiSlot::Failed(error.to_string()),
-        };
-        self.slots.insert(sfz.clone(), slot);
+    }
+
+    fn release(&self, sfz: &SampleRef) {
+        if let Ok(mut budget) = self.budget.lock() {
+            budget.release(&budget_key(sfz));
+        }
+    }
+
+    /// Block until the running load finishes, then start the next.
+    fn wait_loading(&mut self) {
+        let running = self.slots.iter().find_map(|(key, slot)| match slot {
+            MultiSlot::Loading(..) => Some(key.clone()),
+            _ => None,
+        });
+        if let Some(key) = running
+            && let Some(MultiSlot::Loading(receiver, _)) = self.slots.get(&key)
+        {
+            let result = receiver.recv().unwrap_or_else(|_| Err("loader stopped".into()));
+            self.settle(&key, result);
+        }
+        self.pump();
     }
 
     fn get(&mut self, sfz: &SampleRef, wait: bool) -> Option<Arc<MultiSampleSet>> {
         self.request(sfz);
-        if wait && let Some(MultiSlot::Loading(receiver, _)) = self.slots.get(sfz) {
-            let result = receiver.recv().unwrap_or_else(|_| Err("loader stopped".into()));
-            self.slots.insert(sfz.clone(), match result {
-                Ok(set) => MultiSlot::Ready(Arc::new(set)),
-                Err(error) => MultiSlot::Failed(error),
-            });
+        while wait && matches!(self.slots.get(sfz), Some(MultiSlot::Queued | MultiSlot::Loading(..))) {
+            self.wait_loading();
         }
         match self.slots.get(sfz)? {
             MultiSlot::Ready(set) => Some(Arc::clone(set)),
@@ -398,32 +517,95 @@ impl MultiSampleCache {
                 progress.done.load(Ordering::Relaxed),
                 progress.total.load(Ordering::Relaxed),
             ),
-            None => MultiStatus::Loading(0, 0),
+            Some(MultiSlot::Queued) | None => MultiStatus::Loading(0, 0),
         }
     }
 
     fn poll(&mut self) -> (bool, bool) {
         let mut loaded = false;
-        let mut busy = false;
-        for slot in self.slots.values_mut() {
-            let MultiSlot::Loading(receiver, _) = slot else { continue };
-            match receiver.try_recv() {
-                Ok(Ok(set)) => {
-                    *slot = MultiSlot::Ready(Arc::new(set));
-                    loaded = true;
+        let finished: Vec<(SampleRef, Result<MultiSampleSet, String>)> = self.slots.iter()
+            .filter_map(|(key, slot)| {
+                let MultiSlot::Loading(receiver, _) = slot else { return None };
+                match receiver.try_recv() {
+                    Ok(result) => Some((key.clone(), result)),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some((key.clone(), Err("loader stopped".into()))),
                 }
-                Ok(Err(error)) => *slot = MultiSlot::Failed(error),
-                Err(TryRecvError::Empty) => busy = true,
-                Err(TryRecvError::Disconnected) => *slot = MultiSlot::Failed("loader stopped".into()),
-            }
+            })
+            .collect();
+        for (key, result) in finished {
+            loaded |= result.is_ok() && !self.abandoned.contains(&key);
+            self.settle(&key, result);
         }
+        self.pump();
+        let busy = self.slots.values().any(|slot| matches!(slot, MultiSlot::Queued | MultiSlot::Loading(..)));
         (loaded, busy)
     }
 
-    /// Drop instruments no track uses any more, to free their memory.
+    /// Drop instruments no track uses any more, to free their memory. Queued
+    /// ones are cancelled; a running decode is discarded when it finishes.
     fn retain(&mut self, used: &[SampleRef]) {
-        self.slots.retain(|key, slot| used.contains(key) || matches!(slot, MultiSlot::Loading(..)));
+        let unused: Vec<SampleRef> = self.slots.keys().filter(|key| !used.contains(key)).cloned().collect();
+        for key in unused {
+            if matches!(self.slots.get(&key), Some(MultiSlot::Loading(..))) {
+                self.abandoned.insert(key);
+            } else {
+                self.slots.remove(&key);
+                self.release(&key);
+            }
+        }
     }
+}
+
+/// Reserve the instrument's decoded size, decode it, then swap the estimate
+/// for the measured size. Any refusal or failure releases the reservation.
+fn load_within_budget(
+    path: &Path,
+    boundary: Option<&Path>,
+    progress: &LoadProgress,
+    budget: &std::sync::Mutex<LoadBudget>,
+    key: &str,
+    catalogue_estimate: Option<u64>,
+) -> Result<MultiSampleSet, String> {
+    let reserve = |bytes: u64| -> Result<(), String> {
+        budget.lock().map_err(|_| "memory budget unavailable".to_string())?
+            .try_reserve(key, bytes).map_err(|error| error.to_string())
+    };
+    let estimate = match catalogue_estimate {
+        Some(bytes) => bytes,
+        None => estimate_sfz_decoded_bytes(path)?,
+    };
+    reserve(estimate)?;
+    let outcome = load_multisample(path, boundary, progress)
+        .and_then(|set| reserve(set.memory_bytes as u64).map(|()| set));
+    if outcome.is_err() && let Ok(mut budget) = budget.lock() {
+        budget.release(key);
+    }
+    outcome
+}
+
+/// "piano_keys" -> "piano keys" (catalogue families), other names unchanged.
+/// What to tell the user when a track names a pack that is not installed. The
+/// saved reference stays in the project; nothing else is substituted.
+fn missing_pack_notice(pack: &str, sfz_path: &str) -> String {
+    let size = RecordedCatalogue::embedded().get(pack, sfz_path)
+        .map_or(String::new(), |patch| format!(" (about {:.0} MB of audio)", patch.decoded_bytes as f64 / 1e6));
+    format!(
+        "the pack \"{pack}\" is not installed{size}. this track keeps its reference and stays silent until you install it: \
+python3 tools/content/rusty_content.py build {pack}  (sources are listed in CONTENT_SOURCES.json), then reopen the project."
+    )
+}
+
+fn row_index_key(row: FactoryRow) -> (u8, u16, u32) {
+    match row {
+        FactoryRow::Instrument(p, i) => (0, p, u32::from(i)),
+        FactoryRow::Kit(p, k) => (1, p, u32::from(k)),
+        FactoryRow::Sound(p, a) => (2, p, a),
+    }
+}
+
+fn family_label(family: &str) -> String {
+    family.replace('_', " ")
 }
 
 fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
@@ -445,6 +627,8 @@ fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FactoryKind {
     All,
+    /// Verified recorded instruments only (the flagship entry, 400-B).
+    Real,
     Instruments,
     Kits,
     OneShots,
@@ -509,7 +693,7 @@ impl Default for FactoryUi {
             previews: None,
             loading: None,
             index_ms: 0.0,
-            kind: FactoryKind::All,
+            kind: FactoryKind::Real,
             licence: FactoryLicence::Any,
             family: None,
             pack: None,
@@ -631,6 +815,17 @@ impl FactoryUi {
                 continue;
             }
             let pack_text = format!("{} {} {}", m.name, m.category, m.publisher);
+            if self.kind == FactoryKind::Real {
+                let catalogue = RecordedCatalogue::embedded();
+                for (i, inst) in m.instruments.iter().enumerate() {
+                    let Some(patch) = catalogue.get(&m.id, &inst.sfz).filter(|patch| patch.accepted) else { continue };
+                    if self.family.as_ref().is_none_or(|f| f == &patch.family)
+                        && matches(&format!("{} {} {} {pack_text}", inst.name, patch.patch_name, family_label(&patch.family)))
+                    {
+                        self.rows.push(FactoryRow::Instrument(p as u16, i as u16));
+                    }
+                }
+            }
             if matches!(self.kind, FactoryKind::All | FactoryKind::Instruments) {
                 for (i, inst) in m.instruments.iter().enumerate() {
                     if self.family.as_ref().is_none_or(|f| f == &inst.family)
@@ -650,7 +845,7 @@ impl FactoryUi {
                 }
             }
         }
-        if !matches!(self.kind, FactoryKind::Instruments | FactoryKind::Kits) {
+        if !matches!(self.kind, FactoryKind::Instruments | FactoryKind::Kits | FactoryKind::Real) {
             for (p, pack) in library.packs.iter().enumerate() {
                 let m = &pack.manifest;
                 if self.pack.as_ref().is_some_and(|id| id != &m.id) || !self.licence.accepts(&m.license.id) {
@@ -1074,6 +1269,7 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
             for (kind, label, hint) in [
+                (FactoryKind::Real, "REAL", "recorded acoustic and electric instruments that passed the catalogue audit."),
                 (FactoryKind::All, "ALL", "everything in the factory library."),
                 (FactoryKind::Instruments, "INSTR", "playable multisampled instruments (MULTI-SAMPLER)."),
                 (FactoryKind::Kits, "KITS", "ready-made DRUM RACK kits."),
@@ -1083,6 +1279,9 @@ impl Studio {
                 (FactoryKind::Recent, "RECENT", "sounds you used recently."),
             ] {
                 if key(ui, label, self.factory.kind == kind, hint) {
+                    if (kind == FactoryKind::Real) != (self.factory.kind == FactoryKind::Real) {
+                        self.factory.family = None; // the two family vocabularies differ
+                    }
                     self.factory.kind = kind;
                 }
             }
@@ -1113,17 +1312,22 @@ impl Studio {
                     }
                 });
             let mut families: BTreeSet<String> = BTreeSet::new();
-            for pack in &library.packs {
-                families.extend(pack.manifest.instruments.iter().map(|i| i.family.clone()));
-                families.extend(pack.assets.iter().filter(|a| a.kind != "zone").map(|a| a.family.clone()));
+            if self.factory.kind == FactoryKind::Real {
+                families.extend(RecordedCatalogue::embedded().families_present().into_iter().map(String::from));
+            } else {
+                for pack in &library.packs {
+                    families.extend(pack.manifest.instruments.iter().map(|i| i.family.clone()));
+                    families.extend(pack.assets.iter().filter(|a| a.kind != "zone").map(|a| a.family.clone()));
+                }
             }
             egui::ComboBox::from_id_salt("factory_family")
-                .selected_text(self.factory.family.clone().unwrap_or_else(|| "all families".into()))
+                .selected_text(self.factory.family.as_deref().map_or("all families".to_string(), family_label))
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.factory.family, None, "all families");
                     for family in families.into_iter().filter(|f| !f.is_empty()) {
-                        ui.selectable_value(&mut self.factory.family, Some(family.clone()), family);
+                        let label = family_label(&family);
+                        ui.selectable_value(&mut self.factory.family, Some(family), label);
                     }
                 });
         });
@@ -1318,6 +1522,37 @@ impl Studio {
                     ui.label(egui::RichText::new(error).size(9.5).color(EG_REC));
                 }
             }
+            if let FactoryRow::Instrument(_, i) = row {
+                let inst = &m.instruments[i as usize];
+                let name = format!("{} {}", m.name, inst.name);
+                match RecordedCatalogue::embedded().get(&m.id, &inst.sfz) {
+                    Some(patch) => {
+                        ui.label(egui::RichText::new(format!("{} · {} · {:.0} MB · up to {} voices",
+                            family_label(&patch.family), patch.recording_kind.replace('_', " "),
+                            patch.decoded_bytes as f64 / 1e6, patch.max_voices.max(1)))
+                            .font(eg_mono(9.0)).color(EG_ASH));
+                        if !patch.accepted {
+                            ui.label(egui::RichText::new(format!("not in REAL: {}", patch.reasons.join("; ")))
+                                .size(9.5).color(EG_REC));
+                        }
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("not in the recorded catalogue: shown under ALL only.")
+                            .size(9.5).color(STUDIO_DIM));
+                    }
+                }
+                let (used, limit) = self.multi_samples.budget_use();
+                ui.label(egui::RichText::new(format!("INSTRUMENT MEMORY {:.0} / {:.0} MB",
+                    used as f64 / 1e6, limit as f64 / 1e6)).font(eg_mono(9.0)).color(EG_ASH));
+                if eg_key(ui, ("factory-load", row_index_key(row)), Vec2::new(150.0, 22.0), "LOAD ON TRACK",
+                    false, EgKeyStyle::Toggle)
+                    .on_hover_text("put this instrument on the selected midi track, or on a new one. undo restores the previous sound.")
+                    .clicked()
+                {
+                    let target = self.selected_track;
+                    self.load_factory_instrument(target, &m.id, &inst.sfz, name.trim());
+                }
+            }
             let lic = &m.license;
             let licence_line = if lic.id == "CC0-1.0" {
                 "cc0: public domain. no conditions; credit is welcome.".to_string()
@@ -1462,7 +1697,14 @@ the people named, each under its own licence. Rusty does not put any licence on 
                 }
                 Some(MultiStatus::Failed(error)) => {
                     ui.colored_label(EG_REC, format!("could not load: {error}"));
-                    ui.label(egui::RichText::new("install or repair the pack with tools/content/rusty_content.py, then reopen the project.").size(10.0).color(CHASSIS_DIM));
+                    let missing = match (&state.sfz, &self.factory.library) {
+                        (Some(SampleRef::Content { pack, path }), Some(library)) if library.pack(pack).is_none() => {
+                            Some(missing_pack_notice(pack, path))
+                        }
+                        _ => None,
+                    };
+                    let advice = missing.unwrap_or_else(|| "install or repair the pack with tools/content/rusty_content.py, then reopen the project.".into());
+                    ui.label(egui::RichText::new(advice).size(10.0).color(CHASSIS_DIM));
                 }
                 _ => {}
             }
@@ -1530,6 +1772,7 @@ mod factory_tests {
         let ctx = eg_test_context();
         install_midnight_ember_theme(&ctx);
         let mut studio = Studio::with_sample_rate(44_100);
+        studio.factory.kind = FactoryKind::All;
         studio.factory.library = Some(Arc::new(ContentLibrary {
             root: PathBuf::from("/test"),
             packs: vec![InstalledPack {
@@ -1746,7 +1989,7 @@ mod factory_tests {
             }],
             errors: Vec::new(),
         };
-        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi::default() };
+        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi { kind: FactoryKind::All, ..FactoryUi::default() } };
         let started = std::time::Instant::now();
         ui.refresh_rows("kick 19");
         let elapsed = started.elapsed();
@@ -1784,5 +2027,202 @@ mod factory_tests {
         let text = project_credits(&project, &library);
         assert!(text.contains("Share Kit by Someone"), "{text}");
         assert!(text.contains("ShareAlike"), "{text}");
+    }
+
+    // ---------------------------------------------------------- 400-B load budget
+
+    fn wav_bytes(frames: usize) -> Vec<u8> {
+        let data = (frames * 2) as u32;
+        let mut out = Vec::new();
+        out.extend(b"RIFF");
+        out.extend((36 + data).to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend(16u32.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(44_100u32.to_le_bytes());
+        out.extend(88_200u32.to_le_bytes());
+        out.extend(2u16.to_le_bytes());
+        out.extend(16u16.to_le_bytes());
+        out.extend(b"data");
+        out.extend(data.to_le_bytes());
+        out.extend((0..frames).flat_map(|i| (((i % 50) as i16 - 25) * 300).to_le_bytes()));
+        out
+    }
+
+    /// A one-sample instrument whose decoded size is exactly 1000 bytes.
+    fn fixture_instrument(dir: &Path, name: &str) -> SampleRef {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.wav")), wav_bytes(500)).unwrap();
+        let sfz = dir.join(format!("{name}.sfz"));
+        std::fs::write(&sfz, format!("<region> sample={name}.wav key=60\n")).unwrap();
+        SampleRef::File { path: sfz }
+    }
+
+    fn fixture_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rusty-400b-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn settle_all(cache: &mut MultiSampleCache) {
+        while cache.slots.values().any(|s| matches!(s, MultiSlot::Queued | MultiSlot::Loading(..))) {
+            cache.wait_loading();
+        }
+    }
+
+    #[test]
+    fn over_budget_load_fails_before_decoding_and_holds_no_memory() {
+        let dir = fixture_dir("over");
+        let big = fixture_instrument(&dir, "big");
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(500));
+        assert!(cache.get(&big, true).is_none());
+        let MultiStatus::Failed(error) = cache.status(&big) else { panic!("expected failure") };
+        assert!(error.contains("nothing was loaded"), "{error}");
+        assert_eq!(cache.budget_use().0, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aggregate_over_budget_refuses_the_second_and_keeps_the_first_playing() {
+        let dir = fixture_dir("aggregate");
+        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1500));
+        assert!(cache.get(&a, true).is_some());
+        assert_eq!(cache.budget_use().0, 1000, "the estimate is replaced by the measured size");
+        assert!(cache.get(&b, true).is_none());
+        assert!(matches!(cache.status(&b), MultiStatus::Failed(_)));
+        assert!(matches!(cache.status(&a), MultiStatus::Ready(_)), "an active set is never evicted");
+        assert_eq!(cache.budget_use().0, 1000);
+        // Freeing the first makes room for the second.
+        cache.retain(&[]);
+        assert_eq!(cache.budget_use().0, 0);
+        assert!(cache.get(&b, true).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_run_one_at_a_time_in_request_order() {
+        let dir = fixture_dir("serial");
+        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
+        cache.request(&a);
+        cache.request(&b);
+        let loading = cache.slots.values().filter(|s| matches!(s, MultiSlot::Loading(..))).count();
+        assert_eq!(loading, 1);
+        assert!(matches!(cache.slots.get(&b), Some(MultiSlot::Queued)));
+        settle_all(&mut cache);
+        assert!(matches!(cache.status(&a), MultiStatus::Ready(_)));
+        assert!(matches!(cache.status(&b), MultiStatus::Ready(_)));
+        assert_eq!(cache.budget_use().0, 2000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_that_is_dropped_never_lands_and_frees_its_reservation() {
+        let dir = fixture_dir("stale");
+        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
+        cache.request(&a);
+        cache.request(&b);
+        cache.retain(std::slice::from_ref(&b)); // the track moved on from a while it decodes
+        settle_all(&mut cache);
+        assert!(!cache.slots.contains_key(&a), "the stale result is discarded");
+        assert!(matches!(cache.status(&b), MultiStatus::Ready(_)));
+        assert_eq!(cache.budget_use().0, 1000);
+        let c = fixture_instrument(&dir, "c");
+        let d = fixture_instrument(&dir, "d");
+        cache.request(&c); // starts decoding at once
+        cache.request(&d); // waits behind it
+        cache.retain(std::slice::from_ref(&b));
+        assert!(!cache.slots.contains_key(&d), "a queued request that is dropped never starts");
+        settle_all(&mut cache);
+        assert!(!cache.slots.contains_key(&c), "the running one is discarded on arrival");
+        assert_eq!(cache.budget_use().0, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_load_releases_its_reservation() {
+        let missing = SampleRef::File { path: PathBuf::from("/nonexistent/rusty-400b/none.sfz") };
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
+        assert!(cache.get(&missing, true).is_none());
+        assert!(matches!(cache.status(&missing), MultiStatus::Failed(_)));
+        assert_eq!(cache.budget_use().0, 0);
+    }
+
+    fn library_with(instruments: Vec<(&str, &str, &str)>) -> ContentLibrary {
+        let mut by_pack: Vec<(String, Vec<InstrumentDef>)> = Vec::new();
+        for (pack, name, sfz) in instruments {
+            let def = InstrumentDef { name: name.into(), sfz: sfz.into(), family: "Piano".into(), preview_role: String::new() };
+            match by_pack.iter_mut().find(|(id, _)| id == pack) {
+                Some((_, list)) => list.push(def),
+                None => by_pack.push((pack.into(), vec![def])),
+            }
+        }
+        ContentLibrary {
+            root: PathBuf::from("/c"),
+            packs: by_pack.into_iter().map(|(id, instruments)| InstalledPack {
+                dir: PathBuf::from(format!("/c/{id}")),
+                manifest: daw_core::content::PackManifest { id: id.clone(), name: id, instruments, ..Default::default() },
+                assets: Vec::new(),
+            }).collect(),
+            errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn real_mode_lists_only_accepted_catalogued_patches_and_filters_by_family() {
+        let rejected = RecordedCatalogue::embedded().patches().iter().find(|p| !p.accepted).expect("a rejected patch");
+        let library = library_with(vec![
+            ("ganjo", "ganjo", "ganjo.sfz"),
+            ("ganjo", "not catalogued", "other.sfz"),
+            (rejected.pack_id.as_str(), "rejected", rejected.sfz_path.as_str()),
+        ]);
+        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi::default() };
+        assert_eq!(ui.kind, FactoryKind::Real, "the flagship browser opens on REAL");
+        ui.refresh_rows("");
+        assert_eq!(ui.rows.len(), 1, "{:?}", ui.rows);
+        ui.family = Some("guitars".into());
+        ui.refresh_rows("");
+        assert_eq!(ui.rows.len(), 1);
+        ui.family = Some("brass".into());
+        ui.refresh_rows("");
+        assert!(ui.rows.is_empty());
+        ui.family = None;
+        ui.kind = FactoryKind::All;
+        ui.refresh_rows("");
+        assert!(ui.rows.len() > 1, "ALL still shows what the catalogue does not list");
+    }
+
+    #[test]
+    fn loading_a_real_patch_is_one_undoable_assignment() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let before = studio.project.clone();
+        studio.load_factory_instrument(Some(1), "ganjo", "ganjo.sfz", "Ganjo");
+        let after = studio.project.clone();
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        studio.history_step(false);
+        assert_eq!(studio.project, before, "one undo restores the previous instrument");
+        studio.history_step(true);
+        assert_eq!(studio.project, after, "redo brings the patch back");
+        let loaded = studio.project.track_mut(1).and_then(|t| t.instrument.clone()).and_then(|i| i.multisampler);
+        let state = loaded.expect("a MULTI-SAMPLER was assigned");
+        assert_eq!(state.sfz, Some(SampleRef::Content { pack: "ganjo".into(), path: "ganjo.sfz".into() }));
+        assert_eq!(state.name, "Ganjo");
+    }
+
+    #[test]
+    fn a_missing_pack_names_the_pack_size_and_install_command() {
+        let notice = missing_pack_notice("ganjo", "ganjo.sfz");
+        assert!(notice.contains("\"ganjo\" is not installed"), "{notice}");
+        assert!(notice.contains("MB of audio"), "{notice}");
+        assert!(notice.contains("rusty_content.py build ganjo"), "{notice}");
+        assert!(!missing_pack_notice("unknown-pack", "x.sfz").contains("MB of audio"));
     }
 }
