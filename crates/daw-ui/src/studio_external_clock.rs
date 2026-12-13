@@ -27,6 +27,26 @@ impl Studio {
             .unwrap_or(0)
     }
 
+    /// The Arrangement loop bracket in frames of `map`, or `None` when the
+    /// loop does not apply (inactive, Session view, or a take owns the pass).
+    fn projected_loop_range(&self, map: &daw_core::TempoMap) -> Option<(u64, u64)> {
+        if self.active_loop_pass().is_some()
+            || self.playback_view != View::Arrangement
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+        {
+            return None;
+        }
+        let range = self.project.arrangement_loop.filter(|r| r.active())?;
+        let start = map
+            .sample_frame_at(MusicalTime::from_ticks(range.start.ticks()), self.sample_rate)
+            .ok()?;
+        let end = map
+            .sample_frame_at(MusicalTime::from_ticks(range.end.ticks()), self.sample_rate)
+            .ok()?;
+        (end > start).then_some((start, end))
+    }
+
     fn adopt_followed_map(&mut self, map: daw_core::TempoMap) {
         if let Some(take) = self.midi_take.as_mut() {
             take.tempo_map = map.clone();
@@ -160,10 +180,15 @@ impl Studio {
         ) else {
             return;
         };
+        // A running Arrangement loop is measured in frames, so rebase it on
+        // the same map and boundary as the rest of the transport. An active
+        // loop pass belongs to the take recorder and keeps its own frames.
+        let loop_range = self.projected_loop_range(&projected);
+        let packet = packet.external(seq).with_loop_range(loop_range);
         if let Some(driver) = self.driver.as_mut()
             && driver
                 .controller()
-                .schedule_session_scene(packet.external(seq))
+                .schedule_session_scene(packet)
                 .is_ok()
         {
             self.external_clock.pending = Some((ticket, projected));
@@ -175,6 +200,30 @@ impl Studio {
 #[cfg(test)]
 mod external_clock_tests {
     use super::*;
+    #[test]
+    fn projected_loop_range_rebases_the_musical_loop_on_the_incoming_map() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.playback_view = View::Arrangement;
+        studio.project.arrangement_loop = Some(daw_core::ArrangementLoop {
+            start: MusicalTime::ZERO,
+            end: MusicalTime::from_ticks(PPQ * 4),
+            enabled: true,
+        });
+        let opening = studio.project.tempo_map.clone();
+        let slow = daw_engine::midi_clock::followed_map(
+            &opening,
+            MusicalTime::ZERO,
+            Tempo::from_bpm(60.).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(studio.projected_loop_range(&opening), Some((0, 96_000)));
+        let slow_end = slow
+            .sample_frame_at(MusicalTime::from_ticks(PPQ * 4), 48_000)
+            .unwrap();
+        assert!(slow_end > 96_000);
+        assert_eq!(studio.projected_loop_range(&slow), Some((0, slow_end)));
+    }
+
     #[test]
     fn held_midi_note_and_audio_take_span_a_tempo_change_without_modifying_the_saved_map() {
         let mut studio = Studio::with_sample_rate(48_000);

@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 13 December 2026: External clock rebases a running loop (brief 420 follow-up)
+
+- A MIDI-clock tempo change now moves an active Arrangement loop to the same musical start and end on the incoming map, at the same pulse boundary as the shared transport update. The loop no longer keeps frames measured under the old tempo.
+- The loop range travels with the prepared clock packet and is applied only when that packet is accepted at its exact frame. An active take-recorder loop pass keeps its own frames.
+- No project schema change; the authored tempo map and saved loop are untouched.
+
 ## 13 December 2026: Recorded catalogue baseline (brief 400-C)
 
 - Add `docs/catalogue/recorded-baseline-v1.json`: every installed pack with its pinned revision, licence, hashes and candidate patch count (279 candidates; none is accepted until the 400-B sweeps pass), plus the nine excluded rows with reasons. `tools/content/rusty_baseline_ledger.py --check` keeps it in step with the catalogue.
