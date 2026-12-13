@@ -4832,6 +4832,9 @@ impl eframe::App for Studio {
                 key_period,
                 key_z,
             ) = keys;
+            // The drum pad grid's audition map owns its letters while it has
+            // keyboard focus, so the global editing letters stand down.
+            let audition_focus = self.drum_ui.keyboard_focus && !self.computer_keyboard;
             if command {
                 self.edit_shortcut(key_c, key_v, key_x, key_d);
                 // Ctrl+Up / Ctrl+Down repitch the selected audio clips by a
@@ -4861,10 +4864,10 @@ impl eframe::App for Studio {
                         self.delete_selected_clip();
                     }
                 }
-                if key_s && self.view == View::Arrangement {
+                if key_s && self.view == View::Arrangement && !audition_focus {
                     self.split_selected_clip();
                 }
-                if key_q {
+                if key_q && !audition_focus {
                     self.snap = !self.snap;
                 }
                 // R reverses the selected audio clips (R is a note while the
@@ -4889,7 +4892,7 @@ impl eframe::App for Studio {
                 if (key_comma || key_period) && !typing_keyboard {
                     self.step_marker(if key_comma { -1 } else { 1 });
                 }
-                if key_z && self.view == View::Arrangement && !typing_keyboard {
+                if key_z && self.view == View::Arrangement && !typing_keyboard && !audition_focus {
                     if shift {
                         self.zoom_to_arrangement_selection();
                     } else {

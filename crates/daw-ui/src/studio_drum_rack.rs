@@ -758,7 +758,6 @@ fn draw_peaks_lcd(painter: &egui::Painter, rect: Rect, peaks: Option<&[f32]>, di
 
 // -------------------------------------------------------------- UI state
 
-#[derive(Default)]
 struct DrumRackUi {
     track: Option<u64>,
     selected_pad: usize,
@@ -770,6 +769,55 @@ struct DrumRackUi {
     /// A pad swing edit waits for the pointer to lift before the note
     /// schedule is rebuilt, so a knob drag refreshes playback once.
     swing_refresh: bool,
+    /// The pad grid owns the keyboard this frame, so its audition map and
+    /// the conflicting global letter shortcuts can be resolved.
+    keyboard_focus: bool,
+    /// Stable id of the pad grid and where each pad was drawn, for focus and
+    /// pointer routing.
+    grid_id: Option<egui::Id>,
+    pad_rects: [Rect; DRUM_PADS],
+    /// The pad held by an audition key, so its release stops the note.
+    keyboard_audition: Option<(egui::Key, usize)>,
+}
+
+impl Default for DrumRackUi {
+    fn default() -> Self {
+        Self {
+            track: None,
+            selected_pad: 0,
+            bank: DrumBank::default(),
+            seen_hits: [0; DRUM_PADS],
+            lit_until: [0.0; DRUM_PADS],
+            pressed: None,
+            swing_refresh: false,
+            keyboard_focus: false,
+            grid_id: None,
+            pad_rects: [Rect::NOTHING; DRUM_PADS],
+            keyboard_audition: None,
+        }
+    }
+}
+
+/// The lower-left 3x3 pads, played by the numeric keypad or QWERTY:
+/// `7 8 9 / 4 5 6 / 1 2 3` or `Q W E / A S D / Z X C`.
+const AUDITION_MAP: [(usize, &str, egui::Key, &str, egui::Key); 9] = [
+    (8, "7", egui::Key::Num7, "Q", egui::Key::Q),
+    (9, "8", egui::Key::Num8, "W", egui::Key::W),
+    (10, "9", egui::Key::Num9, "E", egui::Key::E),
+    (4, "4", egui::Key::Num4, "A", egui::Key::A),
+    (5, "5", egui::Key::Num5, "S", egui::Key::S),
+    (6, "6", egui::Key::Num6, "D", egui::Key::D),
+    (0, "1", egui::Key::Num1, "Z", egui::Key::Z),
+    (1, "2", egui::Key::Num2, "X", egui::Key::X),
+    (2, "3", egui::Key::Num3, "C", egui::Key::C),
+];
+
+/// The printed key caps of one pad, e.g. `Z·1`, for the lower-left 3x3.
+fn pad_binding(pad: usize) -> Option<String> {
+    AUDITION_MAP
+        .iter()
+        .find(|(mapped, ..)| *mapped == pad)
+        .map(|(_, number, _, letter, _)| format!("{letter}·{number}"))
 }
 
 /// Which native device the selected MIDI track carries.
@@ -1076,6 +1124,7 @@ impl Studio {
         }
         let selected = self.drum_ui.selected_pad.min(DRUM_PADS - 1);
         let mut press: Option<usize> = None;
+        let mut key_press: Option<usize> = None;
         let mut pad_down = false;
         let mut new_sample: Option<(usize, Option<SampleRef>)> = None;
         let mut toggle_mute: Option<usize> = None;
@@ -1125,6 +1174,11 @@ impl Studio {
                     Vec2::new(pad_size.x * 4.0 + gap * 3.0, pad_size.y * 4.0 + gap * 3.0),
                     Sense::hover(),
                 );
+                let grid_id = ui.id().with(("drum-pad-grid", track_id));
+                self.drum_ui.grid_id = Some(grid_id);
+                // A real widget so the grid can own keyboard focus; the pads
+                // drawn over it take their own pointer hits first.
+                let grid_response = ui.interact(grid, grid_id, Sense::click());
                 for (pad, info) in pads.iter().enumerate() {
                     let column = (pad % 4) as f32;
                     let row = 3.0 - (pad / 4) as f32;
@@ -1134,6 +1188,17 @@ impl Studio {
                     );
                     let response = ui.interact(rect, ui.id().with(("drum-pad", track_id, pad)),
                         Sense::click_and_drag());
+                    self.drum_ui.pad_rects[pad] = rect;
+                    if response.is_pointer_button_down_on() {
+                        grid_response.request_focus();
+                    }
+                    // The seven pads outside the 3x3 map still play from the
+                    // keyboard once focus reaches them with Tab.
+                    if response.has_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        key_press = Some(pad);
+                    }
                     let status = info.audible_sample().map(|sample| self.native_samples.status(sample));
                     let name = pad_display_name(info, pad);
                     let hover = match &status {
@@ -1183,6 +1248,10 @@ impl Studio {
                     painter.rect_filled(body, 4.0, fill);
                     painter.rect_stroke(body, 4.0, Stroke::new(1.0_f32,
                         if is_selected { EG_EMBER_HI } else { CHASSIS_EDGE }), egui::StrokeKind::Inside);
+                    if response.has_focus() {
+                        painter.rect_stroke(body.shrink(1.0), 3.0, Stroke::new(1.0_f32, EG_BONE),
+                            egui::StrokeKind::Inside);
+                    }
                     let lit = self.drum_ui.lit_until[pad] > now;
                     eg_led(&painter, Pos2::new(body.right() - 8.0, body.top() + 8.0), lit,
                         if is_selected { Color32::WHITE } else { EG_EMBER });
@@ -1216,6 +1285,53 @@ impl Studio {
                                 if is_selected { EG_VOID } else { EG_EMBER });
                         }
                     }
+                    if let Some(binding) = pad_binding(pad) {
+                        painter.text(body.right_center() + Vec2::new(-6.0, 0.0),
+                            egui::Align2::RIGHT_CENTER, binding, eg_mono(8.5),
+                            if is_selected { EG_VOID } else { EG_BONE.gamma_multiply(0.7) });
+                    }
+                }
+
+                // ---- audition map: the lower-left 3x3 plays from the keyboard
+                // while the pad grid owns focus. The explicit computer-keyboard
+                // MIDI mode keeps its own A-K map.
+                let focused = grid_response.has_focus();
+                self.drum_ui.keyboard_focus = focused;
+                let mut audition_start: Option<(egui::Key, usize)> = None;
+                // Any focused widget makes `wants_keyboard_input` true, the
+                // grid itself included, so the map keys off focus alone: a
+                // focused text field takes focus away from the grid.
+                let typing = self.computer_keyboard;
+                if focused && !typing {
+                    ui.input(|input| {
+                        for (pad, _, number, _, letter) in AUDITION_MAP {
+                            for key in [number, letter] {
+                                if input.key_pressed(key) {
+                                    audition_start = Some((key, pad));
+                                }
+                            }
+                        }
+                    });
+                }
+                if let Some(pad) = key_press {
+                    audition_start = Some((egui::Key::Enter, pad));
+                }
+                if let Some((key, pad)) = audition_start {
+                    if let Some(held) = self.drum_ui.pressed.take() {
+                        self.stop_audition_note(held);
+                    }
+                    self.drum_ui.selected_pad = pad;
+                    self.drum_ui.keyboard_audition = Some((key, pad));
+                    self.drum_ui.pressed =
+                        self.start_audition_note_velocity(pads[pad].note, 110);
+                }
+                if let Some((key, _)) = self.drum_ui.keyboard_audition
+                    && ui.input(|input| input.key_released(key))
+                {
+                    if let Some(held) = self.drum_ui.pressed.take() {
+                        self.stop_audition_note(held);
+                    }
+                    self.drum_ui.keyboard_audition = None;
                 }
                 ui.add_space(14.0);
 
@@ -1354,6 +1470,7 @@ impl Studio {
             }
         }
         if !pad_down
+            && self.drum_ui.keyboard_audition.is_none()
             && let Some(held) = self.drum_ui.pressed.take()
         {
             self.stop_audition_note(held);
@@ -1672,6 +1789,89 @@ mod drum_rack_ui_tests {
         assert!(!studio.soundfont_rebuild_pending);
         let handle = &studio.drum_rack_handles[&studio.instrument_key(track_id).unwrap()];
         assert_eq!(handle.params().pads[2].tune_st, 5.0);
+    }
+
+    /// The lower-left 3x3 plays from both key maps, every other pad still
+    /// plays from the pointer, and a focused text field keeps its keys.
+    #[test]
+    fn audition_map_plays_pads_and_text_input_keeps_keys() {
+        use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+
+        fn key_event(key: Key, pressed: bool) -> Event {
+            Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
+        }
+
+        fn frame(
+            ctx: &egui::Context,
+            studio: &mut Studio,
+            track: u64,
+            text: &mut String,
+            text_id: &mut egui::Id,
+            events: Vec<Event>,
+        ) {
+            let _ = ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    studio.draw_drum_rack_device(ui, track);
+                    let response = ui.add(
+                        egui::TextEdit::singleline(text).id(egui::Id::new("audition-text")),
+                    );
+                    *text_id = response.id;
+                });
+            });
+        }
+
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track = studio.selected_track.unwrap();
+        let mut text = String::new();
+        let mut text_id = egui::Id::NULL;
+        frame(&ctx, &mut studio, track, &mut text, &mut text_id, vec![]);
+        let grid = studio.drum_ui.grid_id.expect("the pad grid is drawn");
+        ctx.memory_mut(|memory| memory.request_focus(grid));
+        // Both nine-key maps reach their pads, and a release ends the note.
+        for (pad, _, number, _, letter) in AUDITION_MAP {
+            for key in [number, letter] {
+                frame(&ctx, &mut studio, track, &mut text, &mut text_id,
+                    vec![key_event(key, true)]);
+                assert_eq!(studio.drum_ui.selected_pad, pad, "{key:?} plays pad {pad}");
+                assert_eq!(studio.drum_ui.keyboard_audition, Some((key, pad)));
+                frame(&ctx, &mut studio, track, &mut text, &mut text_id,
+                    vec![key_event(key, false)]);
+                assert_eq!(studio.drum_ui.keyboard_audition, None, "{key:?} released");
+                ctx.memory_mut(|memory| memory.request_focus(grid));
+            }
+        }
+        // The seven remaining pads still answer the pointer.
+        for pad in [3, 7, 11, 12, 13, 14, 15] {
+            let pos = studio.drum_ui.pad_rects[pad].center();
+            frame(&ctx, &mut studio, track, &mut text, &mut text_id,
+                vec![Event::PointerMoved(pos)]);
+            frame(&ctx, &mut studio, track, &mut text, &mut text_id,
+                vec![Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed: true,
+                    modifiers: Modifiers::NONE,
+                }]);
+            assert_eq!(studio.drum_ui.selected_pad, pad, "pad {pad} plays from the pointer");
+            frame(&ctx, &mut studio, track, &mut text, &mut text_id,
+                vec![Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+        }
+        // A focused text field owns its keys: S types, it does not audition.
+        let selected = studio.drum_ui.selected_pad;
+        ctx.memory_mut(|memory| memory.request_focus(text_id));
+        frame(&ctx, &mut studio, track, &mut text, &mut text_id, vec![]);
+        frame(&ctx, &mut studio, track, &mut text, &mut text_id,
+            vec![key_event(Key::S, true), Event::Text("s".into())]);
+        assert_eq!(text, "s", "the text field receives the key");
+        assert_eq!(studio.drum_ui.keyboard_audition, None);
+        assert_eq!(studio.drum_ui.selected_pad, selected);
     }
 
     #[test]
