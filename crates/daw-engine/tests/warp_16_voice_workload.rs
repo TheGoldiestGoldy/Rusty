@@ -149,8 +149,9 @@ fn paced_sixteen_voices(
             },
             WarpParams {
                 speed: 4.0 / 3.0,
-                semitones: 0.0,
+                semitones: if cfg!(debug_assertions) { 0.0 } else { -12.0 },
                 seed,
+                accurate_pitch: !cfg!(debug_assertions),
                 tonality_hz: 0.0,
             },
             Arc::clone(&schedule),

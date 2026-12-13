@@ -642,6 +642,7 @@ fn warp_params(
         },
         semitones: warp.pitch_semitones.clamp(-24.0, 24.0)
             + warp.fine_cents.clamp(-50.0, 50.0) / 100.0,
+        accurate_pitch: warp.engine_rev == 2,
         seed: clip_id as u32,
         // Texture keeps only the content below this limit in tune; Tonal shifts all.
         // Starting value, not yet tuned by ear (see the PR's open items).

@@ -112,6 +112,8 @@ pub struct WarpParams {
     pub speed: f64,
     /// Pitch shift in semitones, independent of `speed`.
     pub semitones: f32,
+    /// Selects the 20 ms Signalsmith interval for pitch-shifted audio.
+    pub accurate_pitch: bool,
     /// Seed of the phase randomisation beyond a 2x slow-down; must be a pure
     /// function of saved project data.
     pub seed: u32,
@@ -679,12 +681,21 @@ impl WarpedLaneClip {
             ));
         }
         let length = placement.end_frame.saturating_sub(placement.start_frame);
-        let mut adapter = GridStretcher::new(2, sample_rate, params.seed)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let mut seam_adapter = GridStretcher::new(2, sample_rate, params.seed)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        adapter.set_tonality_hz(params.tonality_hz);
-        seam_adapter.set_tonality_hz(params.tonality_hz);
+        let make_adapter = || {
+            let preset =
+                if params.accurate_pitch && params.semitones.is_finite() && params.semitones != 0.0
+                {
+                    daw_stretch::Preset::PitchAccurate
+                } else {
+                    daw_stretch::Preset::DefaultSplit
+                };
+            let mut adapter = GridStretcher::with_preset(2, sample_rate, params.seed, preset)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            adapter.set_tonality_hz(params.tonality_hz);
+            Ok::<_, io::Error>(adapter)
+        };
+        let adapter = make_adapter()?;
+        let seam_adapter = make_adapter()?;
         let initial_speed = map
             .as_ref()
             .map_or(params.speed, |map| map.speed_for_quantum(0));
@@ -1378,6 +1389,7 @@ mod tests {
             speed,
             semitones,
             seed: 3,
+            accurate_pitch: false,
             tonality_hz: 0.0,
         };
         WarpedLaneClip::build(
@@ -1469,6 +1481,7 @@ mod tests {
             speed: 0.8,
             semitones: 1.0,
             seed: 3,
+            accurate_pitch: false,
             tonality_hz: 0.0,
         };
         let build = |playhead| {
@@ -1540,6 +1553,7 @@ mod tests {
                     speed: 1.0,
                     semitones: 0.0,
                     seed: 3,
+                    accurate_pitch: false,
                     tonality_hz: 0.0,
                 },
                 WarpMode::Offline,
@@ -1627,6 +1641,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 3,
+                accurate_pitch: false,
                 tonality_hz: 0.0,
             },
             WarpMode::Realtime,
@@ -1656,6 +1671,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 3,
+                accurate_pitch: false,
                 tonality_hz: 0.0,
             },
             WarpMode::Realtime,
@@ -1847,6 +1863,7 @@ mod tests {
                     speed: 1.0,
                     semitones: 0.0,
                     seed: 9,
+                    accurate_pitch: false,
                     tonality_hz: hz,
                 },
                 WarpMode::Offline,
@@ -1871,6 +1888,7 @@ mod tests {
                     speed: 1.0,
                     semitones: 5.0,
                     seed: 9,
+                    accurate_pitch: false,
                     tonality_hz: hz,
                 },
                 WarpMode::Offline,
@@ -1910,6 +1928,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 1,
+                accurate_pitch: false,
                 tonality_hz: 0.0,
             },
             WarpMode::Offline,
@@ -2044,12 +2063,14 @@ mod tests {
             speed: 1.3,
             semitones: 2.0,
             seed: 5,
+            accurate_pitch: true,
             tonality_hz: 0.0,
         };
         let mapped = WarpParams {
             speed: 1.0,
-            semitones: 0.0,
+            semitones: 2.0,
             seed: 7,
+            accurate_pitch: true,
             tonality_hz: 0.0,
         };
         let cases = [
@@ -2143,6 +2164,7 @@ mod tests {
             speed: 1.3,
             semitones: 0.0,
             seed: 5,
+            accurate_pitch: false,
             tonality_hz: 0.0,
         };
         // Export: the seeded lead reads fine, later reads fail.

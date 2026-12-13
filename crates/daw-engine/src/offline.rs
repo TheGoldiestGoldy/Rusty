@@ -229,6 +229,7 @@ mod tests {
                 speed: 1.0,
                 semitones: 0.0,
                 seed: 9,
+                accurate_pitch: false,
                 tonality_hz: 0.0,
             },
             WarpMode::Offline,

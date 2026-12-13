@@ -420,7 +420,7 @@ fn the_seed_matters_only_beyond_a_two_times_slow_down() {
 fn the_process_path_makes_no_heap_calls() {
     // Positive control first: the counter must see a deliberate allocation.
     assert!(probe::count_cpp_heap_calls(probe::allocate_once) >= 2);
-    for preset in [Preset::DefaultSplit, Preset::Cheaper] {
+    for preset in [Preset::DefaultSplit, Preset::Cheaper, Preset::PitchAccurate] {
         let mut stretcher = Stretcher::new(2, 48_000, preset, SEED).unwrap();
         let src = source(48_000 * 4, 48_000);
         let preroll = vec![0.0f32; stretcher.preroll_frames()];

@@ -180,6 +180,14 @@ impl Studio {
                 changed = true;
             }
             }); });
+            if stretch_mode && warp.engine_rev == 1
+                && ui.button("upgrade pitch")
+                    .on_hover_text("use the more accurate pitch preset. changes this clip's rendered audio.")
+                    .clicked()
+            {
+                warp.engine_rev = daw_core::WARP_ENGINE_REV;
+                changed = true;
+            }
             if changed && self.arrangement_tracks_editable([track_id])
                 && let Some(target) = self.project.track_mut(track_id)
                     .and_then(|t| t.all_clips_mut().find(|c| c.id == clip.id))
