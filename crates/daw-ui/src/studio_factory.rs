@@ -11,6 +11,7 @@
 use daw_core::content::{AssetRecord, ContentLibrary, InstalledPack, content_root};
 use daw_core::preview::{PreviewItem, PreviewManifest, instrument_id, kit_id, native_preset_id};
 use daw_core::{MULTISAMPLER_BANK, MultiSamplerState};
+use daw_core::recorded::{LoadBudget, RecordedCatalogue};
 use daw_engine::multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
     load_multisample,
@@ -325,14 +326,32 @@ impl SamplePreviewer {
 // ------------------------------------------------------------------ multisample cache
 
 enum MultiSlot {
+    /// Waiting its turn: one instrument decodes at a time.
+    Queued,
     Loading(mpsc::Receiver<Result<MultiSampleSet, String>>, Arc<LoadProgress>),
     Ready(Arc<MultiSampleSet>),
     Failed(String),
 }
 
-#[derive(Default)]
+/// Loads factory instruments one at a time under one shared memory budget.
+///
+/// A request is queued, the worker reserves the instrument's decoded size
+/// before it decodes anything, and the reservation is replaced by the measured
+/// size afterwards. Over-budget and failed loads leave no slot holding memory,
+/// and the track keeps whatever it was playing. Instruments no track uses any
+/// more are dropped (queued ones cancelled, an in-flight one discarded on
+/// arrival), so a late result can never take the place of a newer choice.
 struct MultiSampleCache {
     slots: HashMap<SampleRef, MultiSlot>,
+    queue: std::collections::VecDeque<SampleRef>,
+    budget: Arc<std::sync::Mutex<LoadBudget>>,
+    abandoned: HashSet<SampleRef>,
+}
+
+impl Default for MultiSampleCache {
+    fn default() -> Self {
+        Self::with_budget(LoadBudget::detect())
+    }
 }
 
 /// Status of one MULTI-SAMPLER instrument for the UI.
@@ -353,36 +372,136 @@ fn sfz_location(sfz: &SampleRef) -> Option<(PathBuf, Option<PathBuf>)> {
     }
 }
 
+/// Conservative decoded-size estimate for an SFZ that the recorded catalogue
+/// does not know, from the sizes of the sample files it names (WAV is stored
+/// as 16-bit, so its file size is the decoded size; compressed formats expand).
+fn estimate_sfz_decoded_bytes(path: &Path) -> Result<u64, String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut include = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let parsed = daw_core::sfz::parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
+    let mut names: Vec<&str> = parsed.regions.iter()
+        .filter(|r| r.lochan <= 1 && r.hichan >= 1)
+        .map(|r| r.sample.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut total = 0u64;
+    for name in names {
+        // A missing file is reported by the decoder; it adds nothing here.
+        let Ok(meta) = std::fs::metadata(dir.join(name)) else { continue };
+        let factor = match Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("wav") => 1,
+            Some("flac") => 3,
+            _ => 12,
+        };
+        total = total.saturating_add(meta.len().saturating_mul(factor));
+    }
+    Ok(total)
+}
+
+fn budget_key(sfz: &SampleRef) -> String {
+    format!("{sfz:?}")
+}
+
 impl MultiSampleCache {
+    fn with_budget(budget: LoadBudget) -> Self {
+        Self {
+            slots: HashMap::new(),
+            queue: Default::default(),
+            budget: Arc::new(std::sync::Mutex::new(budget)),
+            abandoned: HashSet::new(),
+        }
+    }
+
+    /// Decoded bytes currently reserved or held, and the budget.
+    fn budget_use(&self) -> (u64, u64) {
+        self.budget.lock().map_or((0, 0), |b| (b.in_use(), b.limit()))
+    }
+
     fn request(&mut self, sfz: &SampleRef) {
         if self.slots.contains_key(sfz) {
+            self.abandoned.remove(sfz);
             return;
         }
-        let Some((path, boundary)) = sfz_location(sfz) else {
+        if sfz_location(sfz).is_none() {
             self.slots.insert(sfz.clone(), MultiSlot::Failed("not an sfz file".into()));
             return;
-        };
-        let progress = Arc::new(LoadProgress::default());
-        let (sender, receiver) = mpsc::channel();
-        let job_progress = Arc::clone(&progress);
-        let spawned = std::thread::Builder::new().name("rusty-sfz-load".into()).spawn(move || {
-            let _ = sender.send(load_multisample(&path, boundary.as_deref(), &job_progress));
+        }
+        self.slots.insert(sfz.clone(), MultiSlot::Queued);
+        self.queue.push_back(sfz.clone());
+        self.pump();
+    }
+
+    /// Start the next queued load when none is running.
+    fn pump(&mut self) {
+        if self.slots.values().any(|slot| matches!(slot, MultiSlot::Loading(..))) {
+            return;
+        }
+        while let Some(sfz) = self.queue.pop_front() {
+            if !matches!(self.slots.get(&sfz), Some(MultiSlot::Queued)) {
+                continue; // cancelled while waiting
+            }
+            let Some((path, boundary)) = sfz_location(&sfz) else { continue };
+            let estimate = match &sfz {
+                SampleRef::Content { pack, path } => {
+                    RecordedCatalogue::embedded().get(pack, path).map(|patch| patch.decoded_bytes)
+                }
+                _ => None,
+            };
+            let progress = Arc::new(LoadProgress::default());
+            let (sender, receiver) = mpsc::channel();
+            let job_progress = Arc::clone(&progress);
+            let budget = Arc::clone(&self.budget);
+            let key = budget_key(&sfz);
+            let spawned = std::thread::Builder::new().name("rusty-sfz-load".into()).spawn(move || {
+                let _ = sender.send(load_within_budget(&path, boundary.as_deref(), &job_progress, &budget, &key, estimate));
+            });
+            let slot = match spawned {
+                Ok(_) => MultiSlot::Loading(receiver, progress),
+                Err(error) => MultiSlot::Failed(error.to_string()),
+            };
+            self.slots.insert(sfz, slot);
+            return;
+        }
+    }
+
+    fn settle(&mut self, sfz: &SampleRef, result: Result<MultiSampleSet, String>) {
+        if self.abandoned.remove(sfz) {
+            self.slots.remove(sfz);
+            self.release(sfz);
+            return;
+        }
+        self.slots.insert(sfz.clone(), match result {
+            Ok(set) => MultiSlot::Ready(Arc::new(set)),
+            Err(error) => MultiSlot::Failed(error),
         });
-        let slot = match spawned {
-            Ok(_) => MultiSlot::Loading(receiver, progress),
-            Err(error) => MultiSlot::Failed(error.to_string()),
-        };
-        self.slots.insert(sfz.clone(), slot);
+    }
+
+    fn release(&self, sfz: &SampleRef) {
+        if let Ok(mut budget) = self.budget.lock() {
+            budget.release(&budget_key(sfz));
+        }
+    }
+
+    /// Block until the running load finishes, then start the next.
+    fn wait_loading(&mut self) {
+        let running = self.slots.iter().find_map(|(key, slot)| match slot {
+            MultiSlot::Loading(..) => Some(key.clone()),
+            _ => None,
+        });
+        if let Some(key) = running
+            && let Some(MultiSlot::Loading(receiver, _)) = self.slots.get(&key)
+        {
+            let result = receiver.recv().unwrap_or_else(|_| Err("loader stopped".into()));
+            self.settle(&key, result);
+        }
+        self.pump();
     }
 
     fn get(&mut self, sfz: &SampleRef, wait: bool) -> Option<Arc<MultiSampleSet>> {
         self.request(sfz);
-        if wait && let Some(MultiSlot::Loading(receiver, _)) = self.slots.get(sfz) {
-            let result = receiver.recv().unwrap_or_else(|_| Err("loader stopped".into()));
-            self.slots.insert(sfz.clone(), match result {
-                Ok(set) => MultiSlot::Ready(Arc::new(set)),
-                Err(error) => MultiSlot::Failed(error),
-            });
+        while wait && matches!(self.slots.get(sfz), Some(MultiSlot::Queued | MultiSlot::Loading(..))) {
+            self.wait_loading();
         }
         match self.slots.get(sfz)? {
             MultiSlot::Ready(set) => Some(Arc::clone(set)),
@@ -398,32 +517,71 @@ impl MultiSampleCache {
                 progress.done.load(Ordering::Relaxed),
                 progress.total.load(Ordering::Relaxed),
             ),
-            None => MultiStatus::Loading(0, 0),
+            Some(MultiSlot::Queued) | None => MultiStatus::Loading(0, 0),
         }
     }
 
     fn poll(&mut self) -> (bool, bool) {
         let mut loaded = false;
-        let mut busy = false;
-        for slot in self.slots.values_mut() {
-            let MultiSlot::Loading(receiver, _) = slot else { continue };
-            match receiver.try_recv() {
-                Ok(Ok(set)) => {
-                    *slot = MultiSlot::Ready(Arc::new(set));
-                    loaded = true;
+        let finished: Vec<(SampleRef, Result<MultiSampleSet, String>)> = self.slots.iter()
+            .filter_map(|(key, slot)| {
+                let MultiSlot::Loading(receiver, _) = slot else { return None };
+                match receiver.try_recv() {
+                    Ok(result) => Some((key.clone(), result)),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some((key.clone(), Err("loader stopped".into()))),
                 }
-                Ok(Err(error)) => *slot = MultiSlot::Failed(error),
-                Err(TryRecvError::Empty) => busy = true,
-                Err(TryRecvError::Disconnected) => *slot = MultiSlot::Failed("loader stopped".into()),
-            }
+            })
+            .collect();
+        for (key, result) in finished {
+            loaded |= result.is_ok() && !self.abandoned.contains(&key);
+            self.settle(&key, result);
         }
+        self.pump();
+        let busy = self.slots.values().any(|slot| matches!(slot, MultiSlot::Queued | MultiSlot::Loading(..)));
         (loaded, busy)
     }
 
-    /// Drop instruments no track uses any more, to free their memory.
+    /// Drop instruments no track uses any more, to free their memory. Queued
+    /// ones are cancelled; a running decode is discarded when it finishes.
     fn retain(&mut self, used: &[SampleRef]) {
-        self.slots.retain(|key, slot| used.contains(key) || matches!(slot, MultiSlot::Loading(..)));
+        let unused: Vec<SampleRef> = self.slots.keys().filter(|key| !used.contains(key)).cloned().collect();
+        for key in unused {
+            if matches!(self.slots.get(&key), Some(MultiSlot::Loading(..))) {
+                self.abandoned.insert(key);
+            } else {
+                self.slots.remove(&key);
+                self.release(&key);
+            }
+        }
     }
+}
+
+/// Reserve the instrument's decoded size, decode it, then swap the estimate
+/// for the measured size. Any refusal or failure releases the reservation.
+fn load_within_budget(
+    path: &Path,
+    boundary: Option<&Path>,
+    progress: &LoadProgress,
+    budget: &std::sync::Mutex<LoadBudget>,
+    key: &str,
+    catalogue_estimate: Option<u64>,
+) -> Result<MultiSampleSet, String> {
+    let reserve = |bytes: u64| -> Result<(), String> {
+        budget.lock().map_err(|_| "memory budget unavailable".to_string())?
+            .try_reserve(key, bytes).map_err(|error| error.to_string())
+    };
+    let estimate = match catalogue_estimate {
+        Some(bytes) => bytes,
+        None => estimate_sfz_decoded_bytes(path)?,
+    };
+    reserve(estimate)?;
+    let outcome = load_multisample(path, boundary, progress)
+        .and_then(|set| reserve(set.memory_bytes as u64).map(|()| set));
+    if outcome.is_err() && let Ok(mut budget) = budget.lock() {
+        budget.release(key);
+    }
+    outcome
 }
 
 fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
@@ -1784,5 +1942,127 @@ mod factory_tests {
         let text = project_credits(&project, &library);
         assert!(text.contains("Share Kit by Someone"), "{text}");
         assert!(text.contains("ShareAlike"), "{text}");
+    }
+
+    // ---------------------------------------------------------- 400-B load budget
+
+    fn wav_bytes(frames: usize) -> Vec<u8> {
+        let data = (frames * 2) as u32;
+        let mut out = Vec::new();
+        out.extend(b"RIFF");
+        out.extend((36 + data).to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend(16u32.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(44_100u32.to_le_bytes());
+        out.extend(88_200u32.to_le_bytes());
+        out.extend(2u16.to_le_bytes());
+        out.extend(16u16.to_le_bytes());
+        out.extend(b"data");
+        out.extend(data.to_le_bytes());
+        out.extend((0..frames).flat_map(|i| (((i % 50) as i16 - 25) * 300).to_le_bytes()));
+        out
+    }
+
+    /// A one-sample instrument whose decoded size is exactly 1000 bytes.
+    fn fixture_instrument(dir: &Path, name: &str) -> SampleRef {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.wav")), wav_bytes(500)).unwrap();
+        let sfz = dir.join(format!("{name}.sfz"));
+        std::fs::write(&sfz, format!("<region> sample={name}.wav key=60\n")).unwrap();
+        SampleRef::File { path: sfz }
+    }
+
+    fn fixture_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rusty-400b-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn settle_all(cache: &mut MultiSampleCache) {
+        while cache.slots.values().any(|s| matches!(s, MultiSlot::Queued | MultiSlot::Loading(..))) {
+            cache.wait_loading();
+        }
+    }
+
+    #[test]
+    fn over_budget_load_fails_before_decoding_and_holds_no_memory() {
+        let dir = fixture_dir("over");
+        let big = fixture_instrument(&dir, "big");
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(500));
+        assert!(cache.get(&big, true).is_none());
+        let MultiStatus::Failed(error) = cache.status(&big) else { panic!("expected failure") };
+        assert!(error.contains("nothing was loaded"), "{error}");
+        assert_eq!(cache.budget_use().0, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aggregate_over_budget_refuses_the_second_and_keeps_the_first_playing() {
+        let dir = fixture_dir("aggregate");
+        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1500));
+        assert!(cache.get(&a, true).is_some());
+        assert_eq!(cache.budget_use().0, 1000, "the estimate is replaced by the measured size");
+        assert!(cache.get(&b, true).is_none());
+        assert!(matches!(cache.status(&b), MultiStatus::Failed(_)));
+        assert!(matches!(cache.status(&a), MultiStatus::Ready(_)), "an active set is never evicted");
+        assert_eq!(cache.budget_use().0, 1000);
+        // Freeing the first makes room for the second.
+        cache.retain(&[]);
+        assert_eq!(cache.budget_use().0, 0);
+        assert!(cache.get(&b, true).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_run_one_at_a_time_in_request_order() {
+        let dir = fixture_dir("serial");
+        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
+        cache.request(&a);
+        cache.request(&b);
+        let loading = cache.slots.values().filter(|s| matches!(s, MultiSlot::Loading(..))).count();
+        assert_eq!(loading, 1);
+        assert!(matches!(cache.slots.get(&b), Some(MultiSlot::Queued)));
+        settle_all(&mut cache);
+        assert!(matches!(cache.status(&a), MultiStatus::Ready(_)));
+        assert!(matches!(cache.status(&b), MultiStatus::Ready(_)));
+        assert_eq!(cache.budget_use().0, 2000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_that_is_dropped_never_lands_and_frees_its_reservation() {
+        let dir = fixture_dir("stale");
+        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
+        cache.request(&a);
+        cache.request(&b);
+        cache.retain(&[b.clone()]); // the track moved on from a while it decodes
+        settle_all(&mut cache);
+        assert!(!cache.slots.contains_key(&a), "the stale result is discarded");
+        assert!(matches!(cache.status(&b), MultiStatus::Ready(_)));
+        assert_eq!(cache.budget_use().0, 1000);
+        let c = fixture_instrument(&dir, "c");
+        let d = fixture_instrument(&dir, "d");
+        cache.request(&c); // starts decoding at once
+        cache.request(&d); // waits behind it
+        cache.retain(&[b.clone()]);
+        assert!(!cache.slots.contains_key(&d), "a queued request that is dropped never starts");
+        settle_all(&mut cache);
+        assert!(!cache.slots.contains_key(&c), "the running one is discarded on arrival");
+        assert_eq!(cache.budget_use().0, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_load_releases_its_reservation() {
+        let missing = SampleRef::File { path: PathBuf::from("/nonexistent/rusty-400b/none.sfz") };
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
+        assert!(cache.get(&missing, true).is_none());
+        assert!(matches!(cache.status(&missing), MultiStatus::Failed(_)));
+        assert_eq!(cache.budget_use().0, 0);
     }
 }
