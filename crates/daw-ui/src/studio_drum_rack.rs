@@ -776,6 +776,8 @@ struct DrumRackUi {
     /// pointer routing.
     grid_id: Option<egui::Id>,
     pad_rects: [Rect; DRUM_PADS],
+    /// Where the selected-pad editor was drawn, for the wide/narrow layout.
+    editor_rect: Rect,
     /// The pad held by an audition key, so its release stops the note.
     keyboard_audition: Option<(egui::Key, usize)>,
 }
@@ -793,6 +795,7 @@ impl Default for DrumRackUi {
             keyboard_focus: false,
             grid_id: None,
             pad_rects: [Rect::NOTHING; DRUM_PADS],
+            editor_rect: Rect::NOTHING,
             keyboard_audition: None,
         }
     }
@@ -1166,7 +1169,14 @@ impl Studio {
                 }
             });
             ui.add_space(8.0);
-            ui.horizontal_top(|ui| {
+            // Beside the pads when there is room, stacked when narrow.
+            let wide = ui.available_width() >= 700.0;
+            let layout = if wide {
+                egui::Layout::left_to_right(egui::Align::TOP)
+            } else {
+                egui::Layout::top_down(egui::Align::Min)
+            };
+            ui.with_layout(layout, |ui| {
                 // ---- 4 x 4 pads, pad 1 bottom-left like a hardware grid.
                 let pad_size = Vec2::new(78.0, 38.0);
                 let gap = 5.0;
@@ -1336,7 +1346,7 @@ impl Studio {
                 ui.add_space(14.0);
 
                 // ---- selected pad editor.
-                ui.vertical(|ui| {
+                let editor = ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     let info = &pads[selected];
                     let title = format!("PAD {:02} · {} · NOTE {} {}", selected + 1,
@@ -1452,6 +1462,7 @@ impl Studio {
                         }
                     });
                 });
+                self.drum_ui.editor_rect = editor.response.rect;
             });
             ui.add_space(4.0);
             ui.label(egui::RichText::new("CLICK A PAD TO PLAY · DRAG LIBRARY SAMPLES ONTO PADS · RIGHT-CLICK TO CLEAR")
@@ -1872,6 +1883,33 @@ mod drum_rack_ui_tests {
         assert_eq!(text, "s", "the text field receives the key");
         assert_eq!(studio.drum_ui.keyboard_audition, None);
         assert_eq!(studio.drum_ui.selected_pad, selected);
+    }
+
+    #[test]
+    fn pad_editor_sits_beside_wide_and_below_narrow() {
+        use egui::RawInput;
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track = studio.selected_track.unwrap();
+        let draw = |studio: &mut Studio, width: f32| {
+            let _ = ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    studio.draw_drum_rack_device(ui, track);
+                });
+            });
+        };
+        draw(&mut studio, 1400.0);
+        let pads_right = studio.drum_ui.pad_rects.iter()
+            .map(|rect| rect.right()).fold(f32::MIN, f32::max);
+        assert!(studio.drum_ui.editor_rect.left() >= pads_right, "editor is beside the pads");
+        draw(&mut studio, 520.0);
+        let pads_bottom = studio.drum_ui.pad_rects.iter()
+            .map(|rect| rect.bottom()).fold(f32::MIN, f32::max);
+        assert!(studio.drum_ui.editor_rect.top() >= pads_bottom, "editor stacks below the pads");
     }
 
     #[test]
