@@ -40,6 +40,11 @@ mod backup_tests {
         serde_json::to_vec(&saved).unwrap()
     }
 
+    fn bytes_with_missing_audio_and_invalid_zone(mut project: Project, missing: PathBuf) -> Vec<u8> {
+        project.tracks[0].clips.push(audio_clip(100, missing));
+        bytes_with_invalid_zone(project)
+    }
+
     fn audio_clip(id: u64, path: PathBuf) -> Clip {
         Clip {
             id,
@@ -106,7 +111,7 @@ mod backup_tests {
     fn a_repaired_autosave_still_requires_save_as() {
         let root = profile("repair-autosave");
         let path = root.join("autosave-100.rusty");
-        let bytes = bytes_with_invalid_zone(project_named("Recovered kit", 1));
+        let bytes = bytes_with_missing_audio_and_invalid_zone(project_named("Recovered kit", 1), root.join("missing.wav"));
         fs::write(&path, &bytes).unwrap();
 
         let mut studio = studio_in(&root);
@@ -114,6 +119,8 @@ mod backup_tests {
         assert_eq!(studio.project.name, "Recovered kit");
         let warning = studio.error.as_deref().unwrap();
         assert!(warning.contains("key range 80..=72"), "{warning}");
+        assert!(warning.contains("unavailable"), "{warning}");
+        assert_eq!(studio.missing_media.len(), 1);
         assert!(studio.project_path.is_none() && studio.dirty, "recovery must require Save As");
         assert_eq!(fs::read(path).unwrap(), bytes);
         fs::remove_dir_all(root).unwrap();
@@ -503,7 +510,7 @@ mod backup_tests {
     fn opening_a_live_session_read_only_leaves_its_lock_alone() {
         let root = profile("live-readonly");
         let saved = root.join("Live.rusty");
-        let bytes = bytes_with_invalid_zone(project_named("Live", 1));
+        let bytes = bytes_with_missing_audio_and_invalid_zone(project_named("Live", 1), root.join("missing.wav"));
         fs::write(&saved, &bytes).unwrap();
         let mut studio = studio_in(&root);
         let parent = std::os::unix::process::parent_id();
@@ -516,6 +523,8 @@ mod backup_tests {
         let session = StaleSession { dir: dir.clone(), lock: owner.clone(), newest: None, live: true };
         studio.open_session_read_only(&session);
         assert!(studio.error.as_deref().unwrap().contains("key range 80..=72"));
+        assert!(studio.error.as_deref().unwrap().contains("unavailable"));
+        assert_eq!(studio.missing_media.len(), 1);
         assert!(studio.read_only.is_some(), "{:?}", studio.error);
         studio.start_save(saved.clone());
         assert!(studio.save_job.is_none(), "read-only must disallow overwriting");

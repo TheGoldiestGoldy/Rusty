@@ -1535,6 +1535,47 @@ fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
 }
 
 #[test]
+fn dense_sampler_group_bursts_do_not_allocate() {
+    let frames: std::sync::Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.1,
+            right: 0.1
+        };
+        128
+    ]
+    .into();
+    let zones = (1..=255)
+        .map(|group| daw_engine::SamplerZoneSample {
+            frames: frames.clone(),
+            key_low: 60,
+            key_high: 72,
+            vel_low: 1,
+            vel_high: 127,
+            root_note: 60,
+            gain: 1.0,
+            tune_st: 0.0,
+            group,
+            seq_position: 1,
+            region: None,
+            one_shot: false,
+        })
+        .collect();
+    let set = std::sync::Arc::new(daw_engine::SamplerZoneSet::new(
+        zones,
+        daw_core::RoundRobinMode::Random,
+        7,
+    ));
+    let mut sampler =
+        SamplerInstrument::new(48_000, None, SamplerShared::new(SamplerParams::default()))
+            .with_zones(Some(set));
+    assert_no_alloc(|| {
+        for hit in 0..128 {
+            sampler.note_on(60 + (hit % 13) as u8, 100);
+        }
+    });
+}
+
+#[test]
 fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbacks() {
     use daw_core::{Clip, ClipKind, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap};
     use daw_engine::session::{
