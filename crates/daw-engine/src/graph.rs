@@ -5803,15 +5803,16 @@ mod soundfont_graph_routing_tests {
         let build = || {
             let mut builder = GraphBuilder::new(48_000);
             let mut node = NodeSpec::midi(7);
+            // Production wraps every native device in `AutomatedInstrument`,
+            // so build the node exactly that way and let the test prove the
+            // wrapper forwards the Stop/Seek hook to the sampler inside.
+            let mut spec = daw_core::BuiltinInstrument::sampler(Default::default());
+            spec.uid = 42;
+            let sampler =
+                SamplerInstrument::new(48_000, None, SamplerShared::new(SamplerParams::default()))
+                    .with_zones(Some(zones()));
             node.source = Source::SoundFont {
-                instrument: Box::new(
-                    SamplerInstrument::new(
-                        48_000,
-                        None,
-                        SamplerShared::new(SamplerParams::default()),
-                    )
-                    .with_zones(Some(zones())),
-                ),
+                instrument: crate::instruments::AutomatedInstrument::wrap(&spec, Box::new(sampler)),
             };
             builder.add_node(node).add_node(NodeSpec::master(99));
             builder.route(7, 99, 1.0);

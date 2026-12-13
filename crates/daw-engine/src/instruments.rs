@@ -254,6 +254,12 @@ impl Instrument for AutomatedInstrument {
     fn reset(&mut self) {
         self.inner.reset();
     }
+    fn reset_performance(&mut self) {
+        // The wrapper is what the production graph installs for every native
+        // device (SAMPLER, MULTI-SAMPLER, ...), so Stop/Seek only reaches the
+        // sampler's round robin when this is forwarded.
+        self.inner.reset_performance();
+    }
     fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
         if matches!(command & 0xF0, 0x80 | 0x90) && self.curves.iter().any(Option::is_some) {
             self.publish(false);
