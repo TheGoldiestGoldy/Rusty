@@ -29,6 +29,28 @@ policy is in [`FACTORY_CONTENT_LICENSES.md`](FACTORY_CONTENT_LICENSES.md).
 | Growlybass | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.growlybass |
 | Swagbass | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.swagbass |
 | Ganjo | itsclipping | CC0-1.0 | expansion | https://github.com/sfzinstruments/ganjo |
+| Black And Green Guitars | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.black-and-green-guitars |
+| Emilyguitar | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.emilyguitar |
+| Shinyguitar | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.shinyguitar |
+| Big Little Bass | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.big-little-bass |
+| Black And Blue Basses | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.black-and-blue-basses |
+| Meatbass | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.meatbass |
+| Pastabass | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.pastabass |
+| Sneakybass | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.sneakybass |
+| D. Smolken Double Bass | D. Smolken | CC0-1.0 | expansion | https://github.com/sfzinstruments/dsmolken.double-bass |
+| War Tuba | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.war-tuba |
+| Bear Sax | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.bear-sax |
+| Weresax | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.weresax |
+| MTG Solo Saxophones | kinwie (SFZ); samples by the Music Technology Group | CC-BY-4.0 | expansion | https://github.com/sfzinstruments/MTG.SoloSax |
+| Ixox Flute | Xavier Hosxe (SFZ by kinwie) | CC-BY-4.0 | expansion | https://github.com/sfzinstruments/Ixox.Flute |
+| Squidpipes | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer.squidpipes |
+| Karoryfer x bigcat Cello | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/karoryfer-bigcat.cello |
+| Aliexpress Erhu | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/aliexpress-erhu |
+| Cithara Barbarica | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/cithara-barbarica |
+| Hungarian Zither | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/hungarian_zither |
+| Osiris Piano | Karoryfer Lecolds (with Versilian Studios) | CC0-1.0 | expansion | https://github.com/sfzinstruments/Osiris_Piano |
+| Headroom Piano | Bengt Nilsson (SFZ by kinwie) | CC-BY-4.0 | expansion | https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano |
+| Body Percussion | Karoryfer Samples | CC0-1.0 | expansion | https://github.com/sfzinstruments/body_percussion |
 
 ## Required credits
 
@@ -50,6 +72,28 @@ Paste these lines into the credits of anything you release that uses these sound
 - Growlybass by Karoryfer Samples (D. Smolken) (https://github.com/sfzinstruments/karoryfer.growlybass), CC0 1.0.
 - Swagbass by Karoryfer Samples (D. Smolken) (https://github.com/sfzinstruments/karoryfer.swagbass), CC0 1.0.
 - Ganjo by itsclipping (https://github.com/sfzinstruments/ganjo), CC0 1.0.
+- Black And Green Guitars by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.black-and-green-guitars), CC0 1.0.
+- Emilyguitar by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.emilyguitar), CC0 1.0.
+- Shinyguitar by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.shinyguitar), CC0 1.0.
+- Big Little Bass by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.big-little-bass), CC0 1.0.
+- Black And Blue Basses by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.black-and-blue-basses), CC0 1.0.
+- Meatbass by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.meatbass), CC0 1.0.
+- Pastabass by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.pastabass), CC0 1.0.
+- Sneakybass by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.sneakybass), CC0 1.0.
+- D. Smolken Double Bass by D. Smolken (https://github.com/sfzinstruments/dsmolken.double-bass), CC0 1.0.
+- War Tuba by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.war-tuba), CC0 1.0.
+- Bear Sax by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.bear-sax), CC0 1.0.
+- Weresax by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.weresax), CC0 1.0.
+- MTG Solo Saxophones by kinwie (SFZ); samples by the Music Technology Group (https://github.com/sfzinstruments/MTG.SoloSax), CC BY 4.0.
+- Ixox Flute by Xavier Hosxe (SFZ by kinwie) (https://github.com/sfzinstruments/Ixox.Flute), CC BY 4.0.
+- Squidpipes by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer.squidpipes), CC0 1.0.
+- Karoryfer x bigcat Cello by Karoryfer Samples (https://github.com/sfzinstruments/karoryfer-bigcat.cello), CC0 1.0.
+- Aliexpress Erhu by Karoryfer Samples (https://github.com/sfzinstruments/aliexpress-erhu), CC0 1.0.
+- Cithara Barbarica by Karoryfer Samples (https://github.com/sfzinstruments/cithara-barbarica), CC0 1.0.
+- Hungarian Zither by Karoryfer Samples (https://github.com/sfzinstruments/hungarian_zither), CC0 1.0.
+- Osiris Piano by Karoryfer Lecolds (with Versilian Studios) (https://github.com/sfzinstruments/Osiris_Piano), CC0 1.0.
+- Headroom Piano by Bengt Nilsson (SFZ by kinwie) (https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano), CC BY 4.0.
+- Body Percussion by Karoryfer Samples (https://github.com/sfzinstruments/body_percussion), CC0 1.0.
 
 CC0 packs need no credit; the lines above credit their contributors voluntarily.
 
@@ -83,3 +127,25 @@ licence mentions NonCommercial or NoDerivatives terms.
 - **Growlybass**: `LICENSE` must contain “CC0 1.0 Universal”. The LICENSE file in the pinned commit is CC0 1.0; the older readme's 'royalty-free' wording is consistent with it.
 - **Swagbass**: `LICENSE` must contain “CC0 1.0 Universal”. The LICENSE file in the pinned commit is CC0 1.0; the older readme's 'royalty-free' wording is consistent with it.
 - **Ganjo**: `LICENSE.md` must contain “CC0 1.0 Universal”.
+- **Black And Green Guitars**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Emilyguitar**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Shinyguitar**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Big Little Bass**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Black And Blue Basses**: `license` must contain “CC0 1.0 Universal”.
+- **Meatbass**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Pastabass**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Sneakybass**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **D. Smolken Double Bass**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **War Tuba**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Bear Sax**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Weresax**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **MTG Solo Saxophones**: `LICENSE` must contain “Attribution 4.0 International”.
+- **Ixox Flute**: `LICENSE` must contain “Attribution 4.0 International”.
+- **Squidpipes**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Karoryfer x bigcat Cello**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Aliexpress Erhu**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Cithara Barbarica**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Hungarian Zither**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Osiris Piano**: `LICENSE` must contain “CC0 1.0 Universal”.
+- **Headroom Piano**: `LICENSE` must contain “Attribution 4.0 International”.
+- **Body Percussion**: `LICENSE` must contain “CC0 1.0 Universal”.

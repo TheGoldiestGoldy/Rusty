@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 13 December 2026: Recorded catalogue batch 1 (brief 400-C)
+
+- Add 22 recorded-instrument sources (guitars, basses, brass, woodwinds, strings, pianos, world, body percussion), each pinned to a commit with its CC0 or CC BY 4.0 licence file read. Packs are built on the user's machine; no third-party audio is in Git.
+- The catalogue lists 379 patches and 290 pass the audit as candidates (279 before). 61 need engine support for opcodes the multisampler does not play yet and 28 failed to load, so the 400 target is not reached.
+- Fix: a patch the checker could not load (`"measured": null`) made the whole embedded catalogue fail to parse, which would have left REAL empty.
+
 ## 13 December 2026: Recorded catalogue baseline (brief 400-C)
 
 - Add `docs/catalogue/recorded-baseline-v1.json`: every installed pack with its pinned revision, licence, hashes and candidate patch count (279 candidates; none is accepted until the 400-B sweeps pass), plus the nine excluded rows with reasons. `tools/content/rusty_baseline_ledger.py --check` keeps it in step with the catalogue.
