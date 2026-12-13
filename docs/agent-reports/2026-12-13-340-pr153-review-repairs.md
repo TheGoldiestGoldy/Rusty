@@ -100,7 +100,7 @@ Branch `launch/340-sampler-zones`, pushed without force. Commits: `407d32f`
 
 The first independent review on `f459c0a` (Codex and Gitar) accepted the
 round-robin fix and raised two defects in the other repairs. Both were
-reproduced and fixed on head `66fe2f66aa2e3c421496e2c3da486fabf24a48a1`.
+reproduced and fixed on head `75101ca21df3ea49a5c244b219dd6e22c6bdecfc` (code tree `66fe2f6`).
 
 ### A. The Stop/Seek hook never reached the production wrapper
 
@@ -139,3 +139,11 @@ fmt clean; workspace clippy `-D warnings` clean; workspace tests under Xvfb
 1578 passed / 0 failed / 45 ignored; release `rt_no_alloc` 73 passed / 1
 ignored; scripts tests 25; licence compliance, notices `--check`, `git diff
 --check` clean; storage 39.35 GB / 60 GB.
+
+### Final head
+
+`75101ca21df3ea49a5c244b219dd6e22c6bdecfc` adds one UI-only commit so a
+newer-schema file that also needed a sampler repair shows both messages
+instead of hiding the warning. The full local gates were rerun on this tree:
+fmt and workspace clippy clean, workspace tests 1578 passed / 0 failed / 45
+ignored, release `rt_no_alloc` 73 passed / 1 ignored.
