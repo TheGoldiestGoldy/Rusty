@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 13 December 2026: Real instruments browser (brief 400-B)
+
+- The library opens on REAL: only recorded acoustic and electric patches that passed the catalogue audit (279 of 284 factory patches), filtered by instrument family. ALL still shows everything installed.
+- Selecting a patch shows its family, recording kind, memory use and voices. LOAD ON TRACK assigns the existing MULTI-SAMPLER in one undoable step. Nothing is downloaded or substituted.
+- Instrument loads now run one at a time under a shared memory budget (the smaller of 4 GiB and a quarter of RAM, or 1 GiB when RAM is unknown). A load that does not fit is refused before decoding, with a message, and instruments already on tracks are never evicted.
+- A track that names a pack that is not installed keeps its reference and shows the pack, its size and the install command.
+- No project schema change.
+
 ## 12 December 2026: Beats warp mode (brief 240 slice 7)
 
 - Audio clips gain a `beats` warp mode. It cuts the clip at its transients and plays every slice at its original speed and pitch from its warped position, with 5 ms fades between cut slices and a looped, fading tail where a slice has time to spare. It follows the stretch ratio, follow tempo and saved warp maps. At ratio 1 it renders exactly like the unwarped clip.
