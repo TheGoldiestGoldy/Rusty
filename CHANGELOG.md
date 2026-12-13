@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 13 December 2026: Recorded catalogue baseline (brief 400-C)
+
+- Add `docs/catalogue/recorded-baseline-v1.json`: every installed pack with its pinned revision, licence, hashes and candidate patch count (279 candidates; none is accepted until the 400-B sweeps pass), plus the nine excluded rows with reasons. `tools/content/rusty_baseline_ledger.py --check` keeps it in step with the catalogue.
+- Add a dry run of 25 candidate repositories and the expansion status. Growth toward 400 patches waits on a source and size decision; nothing was downloaded.
 ## 13 December 2026: Real instruments browser (brief 400-B)
 
 - The library opens on REAL: only recorded acoustic and electric patches that passed the catalogue audit (279 of 284 factory patches), filtered by instrument family. ALL still shows everything installed.
