@@ -437,7 +437,7 @@ fn draw_native_lcd(
     for (index, &param) in page.params.iter().enumerate() {
         let x = bars.left() + slot * index as f32 + slot * 0.2;
         let full = Rect::from_min_max(Pos2::new(x, bars.top()), Pos2::new(x + slot * 0.6, bars.bottom()));
-        painter.rect_filled(full, 1.0, Color32::from_rgb(16, 16, 17));
+        painter.rect_filled(full, 1.0, EG_CARBON);
         let height = full.height() * values[param].clamp(0.0, 1.0);
         let lit = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - height), full.max);
         let colour = if Some(param) == focus { EG_EMBER } else { EG_ASH };
@@ -472,7 +472,7 @@ fn draw_native_knob(
     let before = *value;
     let mut normal = before;
     let response = ui
-        .push_id(("native-knob", slot, spec.name), |ui| eg_knob(ui, &mut normal, 48.0, true))
+        .push_id(("native-knob", slot, spec.name), |ui| eg_knob_wired(ui, &mut normal, 48.0, true, eg_control_color(slot)))
         .inner
         .on_hover_text(format!(
             "{}: {}. drag up or down; shift drags finely; double-click resets.",

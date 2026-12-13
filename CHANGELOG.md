@@ -1,5 +1,15 @@
 # Rusty changelog
 
+## 13 December 2026: Final UI retouch, part 1 (brief 310)
+
+- Blue joins orange: the pack's cobalt (#4C7DFF) is the accent for the pointer (hover and focus rings on keys, buttons, combo boxes and library tiles), list selection brackets, links, the pan knobs and control 1 on every device face. Orange stays primary and white secondary.
+- Knobs: every Rusty knob now turns with the mouse wheel (2% a notch, 0.5% with Shift) without scrolling the panel under it, Shift-drag is fine, and the glow stays inside the knob. Device-face knobs take their control colour by position (cobalt, amber, bone, ember), fixing design deviation 1. Pan knobs draw from the centre.
+- Track headers in the Arrangement use volume and pan knobs instead of sliders (double-click resets to 100% and centre). The SoundFont tone, rack chain level and pan, chain selector, slice sensitivity, quantize, strum and arpeggiate controls are labelled knobs too.
+- Keys and buttons are black glass with slightly stronger edges; a lit toggle glows from the inside and the Play key's bloom no longer spills past the key. LED blooms are tighter.
+- No grey panels: library tiles, automation menus, mixer strips and clip bodies are black or tinted by their own colour. Clips get a hairline in their colour. The default track palette gains cobalt.
+- Doto (dot matrix) is used from 26 px up; smaller headings use bold Familjen Grotesk.
+- The output meter legend reads `out · peak` and no longer runs past the window edge.
+
 ## 13 December 2026: Recorded catalogue batch 1 (brief 400-C)
 
 - Add 22 recorded-instrument sources (guitars, basses, brass, woodwinds, strings, pianos, world, body percussion), each pinned to a commit with its CC0 or CC BY 4.0 licence file read. Packs are built on the user's machine; no third-party audio is in Git.

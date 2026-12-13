@@ -21,6 +21,7 @@ fn eg_mapped_knob(
     hover: &str,
 ) -> bool {
     let mut changed = false;
+    let color = eg_next_control_color(ui);
     ui.push_id(id_salt, |ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(58.0, 84.0),
@@ -28,7 +29,7 @@ fn eg_mapped_knob(
             |ui| {
                 ui.set_width(58.0);
                 let mut normal = to_normal(*value).clamp(0.0, 1.0);
-                let response = eg_knob(ui, &mut normal, 38.0, false);
+                let response = eg_knob_wired(ui, &mut normal, 38.0, false, color);
                 if response.double_clicked() {
                     if *value != default {
                         *value = default;

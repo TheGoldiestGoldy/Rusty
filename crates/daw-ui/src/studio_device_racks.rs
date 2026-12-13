@@ -523,7 +523,7 @@ impl Studio {
                         |ui| {
                             ui.set_width(56.0);
                             let response = ui
-                                .add_enabled_ui(enabled, |ui| eg_knob(ui, &mut value, 30.0, false))
+                                .add_enabled_ui(enabled, |ui| eg_knob_wired(ui, &mut value, 30.0, false, eg_control_color(usize::from(param))))
                                 .inner;
                             ui.label(eg_legend(info.name));
                             let response = response.on_hover_text(format!(
@@ -545,10 +545,12 @@ impl Studio {
             });
             let mut selector = rack.selector;
             let selector_enabled = control_enabled(SELECTOR_PARAM);
-            let response = ui.add_enabled(
-                selector_enabled,
-                egui::Slider::new(&mut selector, 0..=127).text("chain selector"),
-            );
+            let response = ui
+                .add_enabled_ui(selector_enabled, |ui| {
+                    eg_param_knob_u8(ui, "chain-selector", &mut selector, 0..=127, 0, "selector", "")
+                })
+                .inner
+                .on_hover_text("chain selector: picks which chains play, 0 to 127.");
             if response.changed() {
                 edited = Some((SELECTOR_PARAM, f32::from(selector) / 127.0));
             }

@@ -545,7 +545,7 @@ impl Studio {
                                             .font(eg_ui(11.5)).color(if selected == Some(id) {
                                                 EG_EMBER
                                             } else { EG_BONE }))
-                                            .fill(EG_GRAPHITE)).help("CHANNEL", format!(
+                                            .fill(EG_CARBON)).help("CHANNEL", format!(
                                                 "{label}. double-click opens its channel. right-click for track actions."));
                                     if name.clicked() { select = Some(id); }
                                     if name.double_clicked() { open_channel = Some(id); }
@@ -708,7 +708,7 @@ impl Studio {
                                     egui::Button::new(egui::RichText::new("MASTER")
                                         .font(eg_mono(12.0))
                                         .color(if master_selected { EG_EMBER } else { EG_BONE }))
-                                        .fill(EG_GRAPHITE))
+                                        .fill(EG_CARBON))
                                     .help("MASTER", "click to show the master's effects in the CHANNEL tab. drop an effect here to put it on the master.");
                                 if name.clicked() { master_click = true; }
                                 ui.label(egui::RichText::new("STEREO OUT")

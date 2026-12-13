@@ -890,7 +890,9 @@ impl Studio {
                         let (meter_rect, meter_response) = ui.allocate_exact_size(Vec2::new(metrics.meter, 40.0), Sense::hover());
                         self.top_bar_meter_rect = meter_rect;
                         let painter = ui.painter_at(meter_rect.expand(2.0));
-                        eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out l/r · peak", EG_ASH);
+                        // The L and R letters sit beside the ladders, so the legend only names
+                        // the meter; "out l/r · peak" ran past the window edge.
+                        eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out · peak", EG_ASH);
                         let ladder = Vec2::new(metrics.meter - 10.0, 7.0);
                         for (row, meter, letter) in [(0.0, self.master_meter_left, "L"), (1.0, self.master_meter_right, "R")] {
                             let rect = Rect::from_min_size(meter_rect.left_top() + Vec2::new(0.0, 16.0 + row * 10.0), ladder);
@@ -1872,39 +1874,64 @@ impl Studio {
                         solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                         changed_tracks.push(track.id);
                     }
-                    painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 46.0),
-                        egui::Align2::LEFT_CENTER, "VOL", eg_mono(9.0), EG_ASH);
-                    if ui.put(Rect::from_min_size(
-                        Pos2::new(row_rect.left() + 41.0, row_y + 35.0),
-                        Vec2::new(120.0, 22.0)),
-                        egui::Slider::new(&mut track.volume, 0.0..=1.5)
-                            .show_value(false).trailing_fill(true))
-                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
-                        .changed() {
+                    // Two Rusty knobs, volume and pan: drag, Shift-drag for
+                    // fine, the mouse wheel, double-click resets. Each knob
+                    // has its label and value beside it in one 88 px cell.
+                    let knob_cell = |ui: &mut egui::Ui, x: f32, id: egui::Id, normal: &mut f32, color: Color32, bipolar: bool| {
+                        ui.put(Rect::from_min_size(Pos2::new(row_rect.left() + x, row_y + 36.0), Vec2::splat(34.0)),
+                            |ui: &mut egui::Ui| ui.push_id(id, |ui| if bipolar {
+                                eg_knob_bipolar(ui, normal, 28.0, color)
+                            } else {
+                                eg_knob_wired(ui, normal, 28.0, false, color)
+                            }).inner)
+                    };
+                    let mut volume_normal = (track.volume / 1.5).clamp(0.0, 1.0);
+                    let volume_response = knob_cell(ui, 8.0, egui::Id::new(("head-vol", track.id)), &mut volume_normal, EG_EMBER, false)
+                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain. wheel or drag; double-click resets.", track.volume * 100.0));
+                    let volume_changed = if volume_response.double_clicked() {
+                        track.volume = 1.0;
+                        true
+                    } else if volume_response.changed() {
+                        track.volume = volume_normal * 1.5;
+                        true
+                    } else {
+                        false
+                    };
+                    if volume_changed {
                         changed_tracks.push(track.id);
                         automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
                     }
-                    painter.text(Pos2::new(row_rect.left() + 169.0, row_y + 46.0),
+                    painter.text(Pos2::new(row_rect.left() + 46.0, row_y + 46.0),
+                        egui::Align2::LEFT_CENTER, "VOL", eg_mono(9.0),
+                        if volume_response.hovered() { EG_COBALT } else { EG_ASH });
+                    painter.text(Pos2::new(row_rect.left() + 46.0, row_y + 61.0),
                         egui::Align2::LEFT_CENTER, format!("{:.0}%", track.volume * 100.0),
-                        eg_mono(10.0), EG_BONE);
-                    painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 67.0),
-                        egui::Align2::LEFT_CENTER, "PAN", eg_mono(9.0), EG_ASH);
-                    if ui.put(Rect::from_min_size(
-                        Pos2::new(row_rect.left() + 41.0, row_y + 56.0),
-                        Vec2::new(120.0, 22.0)),
-                        egui::Slider::new(&mut track.pan, -1.0..=1.0)
-                            .show_value(false))
-                        .help("PAN", "place the track between the left and right speakers.")
-                        .changed() {
+                        eg_mono(11.0), EG_BONE);
+                    let mut pan_normal = ((track.pan + 1.0) * 0.5).clamp(0.0, 1.0);
+                    let pan_response = knob_cell(ui, 100.0, egui::Id::new(("head-pan", track.id)), &mut pan_normal, EG_COBALT, true)
+                        .help("PAN", "place the track between the left and right speakers. wheel or drag; double-click centres.");
+                    let pan_changed = if pan_response.double_clicked() {
+                        track.pan = 0.0;
+                        true
+                    } else if pan_response.changed() {
+                        track.pan = pan_normal * 2.0 - 1.0;
+                        true
+                    } else {
+                        false
+                    };
+                    if pan_changed {
                         changed_tracks.push(track.id);
                         automation_changes.push((track.id, AutomationTarget::Pan, track.pan));
                     }
-                    painter.text(Pos2::new(row_rect.left() + 169.0, row_y + 67.0),
+                    painter.text(Pos2::new(row_rect.left() + 138.0, row_y + 46.0),
+                        egui::Align2::LEFT_CENTER, "PAN", eg_mono(9.0),
+                        if pan_response.hovered() { EG_COBALT } else { EG_ASH });
+                    painter.text(Pos2::new(row_rect.left() + 138.0, row_y + 61.0),
                         egui::Align2::LEFT_CENTER,
                         if track.pan.abs() < 0.02 { "C".into() } else if track.pan < 0.0 {
                             format!("L{:.0}", track.pan.abs() * 100.0)
                         } else { format!("R{:.0}", track.pan * 100.0) },
-                        eg_mono(10.0), EG_BONE);
+                        eg_mono(11.0), EG_BONE);
                     // Real post-fader level of this track's graph nodes.
                     let meter_rect = Rect::from_min_max(
                         Pos2::new(head_rect.right() - 10.0, row_y + 36.0),
@@ -1974,7 +2001,9 @@ impl Studio {
                         let tone = if track.muted { EG_SMOKE }
                             else if is_selected { EG_EMBER } else { clip_color };
                         let ink = if track.muted { EG_ASH } else { tone };
-                        painter.rect_filled(clip_rect, 2.0, EG_GRAPHITE);
+                        painter.rect_filled(clip_rect, 2.0, eg_shade(tone, 0.13));
+                        painter.rect_stroke(clip_rect, 2.0, Stroke::new(1.0_f32, tone.gamma_multiply(if is_selected { 0.9 } else { 0.45 })),
+                            egui::StrokeKind::Inside);
                         let band = Rect::from_min_size(clip_rect.min,
                             Vec2::new(clip_rect.width(), 14.0));
                         painter.rect_filled(band, egui::CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 },
