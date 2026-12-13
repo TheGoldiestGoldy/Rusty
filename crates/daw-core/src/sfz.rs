@@ -504,6 +504,15 @@ fn parse_expanded(text: &str) -> SfzInstrument {
         }
         let joined = format!("{default_path}{}", r.sample).replace('\\', "/");
         r.sample = joined;
+        // A reversed range can never match a key or velocity, so the region
+        // would silently never play. Drop it and say so instead.
+        if r.lokey > r.hikey || r.lovel > r.hivel {
+            inst.approximations.push(format!(
+                "{}: invalid zone range key {}-{}, velocity {}-{}; region skipped",
+                r.sample, r.lokey, r.hikey, r.lovel, r.hivel
+            ));
+            return;
+        }
         inst.regions.push(r);
     };
 

@@ -1196,6 +1196,74 @@ mod tests {
         assert!((loud - 16_000.0 / 32768.0).abs() < 0.01, "{loud}");
     }
 
+    /// Legacy single-sample presets still load, and key/velocity bounds are
+    /// inclusive at both ends of adjacent zones. A reversed range is rejected
+    /// by the parser rather than silently never playing.
+    #[test]
+    fn multisampler_legacy_preset_and_zone_boundaries() {
+        // An older saved state, written before later fields existed.
+        let legacy = r#"{"sfz":{"type":"file","path":"old.sfz"},"name":"Old Piano","gain":0.5}"#;
+        let state: daw_core::MultiSamplerState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(state.name, "Old Piano");
+        assert_eq!(state.gain, 0.5);
+        assert_eq!(state.tune_st, 0.0);
+        assert_eq!(state.release_scale, 1.0);
+        assert_eq!(state.velocity_sens, 1.0);
+
+        // Adjacent key zones: 60 and 61, nothing outside them.
+        let mut inst = instrument(
+            vec![
+                (region("key=60 amp_veltrack=0"), 0),
+                (region("key=61 amp_veltrack=0"), 1),
+            ],
+            vec![tone(4_800, 48_000, 8_000), tone(4_800, 48_000, 16_000)],
+        );
+        let peak_at = |inst: &mut MultiSamplerInstrument, note: u8| {
+            inst.reset();
+            inst.note_on(note, 100);
+            render(inst, 64);
+            let peak = render(inst, 256) * 32_768.0;
+            peak.round() as i32
+        };
+        assert_eq!(peak_at(&mut inst, 59), 0, "below the first zone");
+        assert_eq!(peak_at(&mut inst, 60), 8_000, "first zone includes 60");
+        assert_eq!(peak_at(&mut inst, 61), 16_000, "second zone includes 61");
+        assert_eq!(peak_at(&mut inst, 62), 0, "above the last zone");
+
+        // Adjacent velocity layers on one key: 1-63 and 64-127.
+        let mut layers = instrument(
+            vec![
+                (region("key=60 lovel=1 hivel=63 amp_veltrack=0"), 0),
+                (region("key=60 lovel=64 hivel=127 amp_veltrack=0"), 1),
+            ],
+            vec![tone(4_800, 48_000, 8_000), tone(4_800, 48_000, 16_000)],
+        );
+        let peak_at_velocity = |inst: &mut MultiSamplerInstrument, velocity: u8| {
+            inst.reset();
+            inst.note_on(60, velocity);
+            render(inst, 64);
+            let peak = render(inst, 256) * 32_768.0;
+            peak.round() as i32
+        };
+        assert_eq!(peak_at_velocity(&mut layers, 1), 8_000, "lowest velocity");
+        assert_eq!(peak_at_velocity(&mut layers, 63), 8_000, "top of the soft layer");
+        assert_eq!(peak_at_velocity(&mut layers, 64), 16_000, "bottom of the loud layer");
+        assert_eq!(peak_at_velocity(&mut layers, 127), 16_000, "highest velocity");
+
+        // Reversed ranges are rejected with a stated reason.
+        for text in [
+            "<region> sample=t.wav lokey=70 hikey=60",
+            "<region> sample=t.wav lovel=100 hivel=50",
+        ] {
+            let parsed = daw_core::sfz::parse_sfz(text, &mut |_| None).unwrap();
+            assert!(parsed.regions.is_empty(), "{text}: reversed range is dropped");
+            assert!(
+                parsed.approximations.iter().any(|line| line.contains("invalid zone range")),
+                "{text}: the drop is reported"
+            );
+        }
+    }
+
     #[test]
     fn round_robin_alternates() {
         let mut inst = instrument(
