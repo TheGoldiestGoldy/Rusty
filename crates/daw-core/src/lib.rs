@@ -24,6 +24,7 @@ pub mod params;
 pub mod plugin_state;
 pub mod preset;
 pub mod preview;
+pub mod recorded;
 pub mod rack_params;
 pub mod sampler;
 pub mod sampler_params;
