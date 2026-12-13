@@ -125,7 +125,7 @@ impl Studio {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     finished.push(bank.clone());
-                    self.soundfont_error = Some(format!("SoundFont loader stopped: {bank}"));
+                    self.soundfont_error = Some(format!("soundfont loader stopped: {bank}"));
                 }
             }
         }
@@ -133,20 +133,33 @@ impl Studio {
             self.soundfont_loads.remove(&bank);
         }
         if loaded_any {
-            self.status = "SoundFont bank loaded".into();
+            self.status = "soundfont bank loaded".into();
             self.soundfont_rebuild_pending = true;
         }
     }
 
+    fn project_soundfont_banks(&self) -> std::collections::BTreeSet<String> {
+        let mut banks = std::collections::BTreeSet::new();
+        let mut collect = |device: &BuiltinInstrument| {
+            if device.native_device().is_none() {
+                banks.insert(device.bank.clone());
+            }
+        };
+        for track in &self.project.tracks {
+            track.instrument.iter().for_each(&mut collect);
+            for rack in &track.racks {
+                rack.visit_native_instruments(&mut collect);
+            }
+        }
+        banks
+    }
+
     fn load_project_soundfonts(&mut self) {
-        let banks = self.project.tracks.iter()
-            .filter_map(|track| track.instrument.as_ref().map(|instrument| instrument.bank.clone()))
-            .collect::<std::collections::BTreeSet<_>>();
-        for bank in banks {
-            if self.soundfont_path(&bank).is_some() {
+        for bank in self.project_soundfont_banks() {
+            if self.soundfonts.contains_key(&bank) || self.soundfont_path(&bank).is_some() {
                 self.ensure_soundfont_loaded(&bank);
             } else {
-                self.soundfont_error = Some(format!("Missing SoundFont bank: {bank}"));
+                self.soundfont_error = Some(format!("missing soundfont bank: {bank}"));
             }
         }
     }
@@ -182,6 +195,9 @@ impl Studio {
     /// needed; once loaded, a running track swaps its synthesizer through the
     /// lock-free handle without rebuilding the graph.
     fn assign_instrument(&mut self, track_id: u64, bank: &str, preset: InstrumentPreset) {
+        if !self.can_assign_flat_instrument(track_id) {
+            return;
+        }
         {
             let Some(track) = self.project.track_mut(track_id) else { return };
             track.instrument = Some(BuiltinInstrument::new(bank, preset.name));
@@ -191,7 +207,7 @@ impl Studio {
         let Some(sound_font) = self.soundfonts.get(bank).cloned() else {
             // Bank is still loading; poll_soundfont_loads triggers a rebuild.
             self.soundfont_rebuild_pending = true;
-            self.status = format!("Loading {bank}…");
+            self.status = format!("loading {bank}…");
             return;
         };
         if self.driver.is_none() {
@@ -242,7 +258,10 @@ impl Studio {
     /// Start the audio callback in stopped-transport monitoring mode so the
     /// on-screen/computer keyboard and hardware MIDI can audition instruments.
     fn start_monitor_driver(&mut self) {
-        if self.playing || self.driver.is_some() {
+        if self.settings.calibration_job.is_some() {
+            return;
+        }
+        if self.playing || self.driver.is_some() || self.session_performance.is_some() {
             return;
         }
         self.midi_reset_routing();
@@ -264,7 +283,7 @@ impl Studio {
             .immediate(EngineCommand::SetMonitoring(true))
             .is_err()
         {
-            self.error = Some("Monitor command queue unavailable".into());
+            self.error = Some("monitor command queue unavailable".into());
             return;
         }
         self.driver = Some(driver);
@@ -322,7 +341,7 @@ impl Studio {
                 .iter()
                 .any(|track| track.id == *id && track.kind == TrackKind::Midi)
         }) else {
-            ui.weak("Select a MIDI track to assign and play its built-in instrument.");
+            ui.weak("select a midi track to assign and play its built-in instrument.");
             return;
         };
 
@@ -346,8 +365,8 @@ impl Studio {
 
         ui.label(egui::RichText::new("SOUNDFONT BANK").size(10.0).color(STUDIO_DIM));
         if self.soundfont_banks.is_empty() {
-            ui.colored_label(SUNSET, "No .sf2 banks found. Drop one into assets/soundfonts/ and press Rescan.");
-            if ui.button("Rescan").clicked() {
+            ui.colored_label(SUNSET, "no .sf2 banks found. drop one into assets/soundfonts/ and press rescan.");
+            if ui.button("rescan").clicked() {
                 self.rescan_soundfonts();
             }
         } else {
@@ -411,27 +430,27 @@ impl Studio {
 
     fn draw_instrument_tone(&mut self, ui: &mut egui::Ui, track_id: u64) {
         ui.label(egui::RichText::new("TONE").size(10.0).color(STUDIO_DIM));
-        ui.weak("These map to GM control changes the SoundFont synthesizer honors.");
+        ui.weak("these map to gm control changes the soundfont synthesizer honors.");
         let mut tone = self.instrument_tone(track_id);
         let mut changed = false;
 
         changed |= ui
-            .add(egui::Slider::new(&mut tone.volume, 0..=127).text("Volume"))
+            .add(egui::Slider::new(&mut tone.volume, 0..=127).text("volume"))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut tone.pan, 0..=127).text("Pan"))
+            .add(egui::Slider::new(&mut tone.pan, 0..=127).text("pan"))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut tone.modulation, 0..=127).text("Modulation"))
+            .add(egui::Slider::new(&mut tone.modulation, 0..=127).text("modulation"))
             .changed();
         let mut sustain = tone.sustain >= 64;
-        changed |= ui.checkbox(&mut sustain, "Sustain (hold pedal)").changed();
+        changed |= ui.checkbox(&mut sustain, "sustain (hold pedal)").changed();
         tone.sustain = if sustain { 127 } else { 0 };
         changed |= ui
-            .add(egui::Slider::new(&mut tone.reverb, 0..=127).text("Reverb"))
+            .add(egui::Slider::new(&mut tone.reverb, 0..=127).text("reverb"))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut tone.chorus, 0..=127).text("Chorus"))
+            .add(egui::Slider::new(&mut tone.chorus, 0..=127).text("chorus"))
             .changed();
 
         if changed {
@@ -449,14 +468,14 @@ impl Studio {
     fn draw_mini_keyboard(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("MINI KEYBOARD").size(10.0).color(STUDIO_DIM));
         ui.horizontal(|ui| {
-            if ui.small_button("Octave -").help("OCTAVE DOWN", "Move the computer keyboard down one octave.").clicked() {
+            if ui.small_button("octave -").help("OCTAVE DOWN", "move the computer keyboard down one octave.").clicked() {
                 self.keyboard_octave = (self.keyboard_octave - 1).clamp(-2, 3);
             }
             ui.label(format!("C{}", 4 + self.keyboard_octave));
-            if ui.small_button("Octave +").help("OCTAVE UP", "Move the computer keyboard up one octave.").clicked() {
+            if ui.small_button("octave +").help("OCTAVE UP", "move the computer keyboard up one octave.").clicked() {
                 self.keyboard_octave = (self.keyboard_octave + 1).clamp(-2, 3);
             }
-            ui.weak("Hold a key to play. Computer keys: Z X C V B N M , . / (white) · A D G H J L ; (black) · [ ] octave.");
+            ui.weak("hold a key to play. computer keys: z x c v b n m , . / (white) · a d g h j l ; (black) · [ ] octave.");
         });
 
         let base: i32 = 60 + i32::from(self.keyboard_octave) * 12;
@@ -609,7 +628,7 @@ impl Studio {
 
     fn assign_preset_to_selected_or_new(&mut self, preset: InstrumentPreset) {
         let Some(bank) = self.default_bank_name() else {
-            self.error = Some("Install a SoundFont bank before assigning a preset.".into());
+            self.error = Some("install a soundfont bank before assigning a preset.".into());
             return;
         };
         let track_id = match self.selected_track.filter(|id| {
@@ -639,9 +658,10 @@ impl Studio {
         rescan: &mut bool,
     ) {
         if self.soundfont_banks.is_empty() {
-            ui.colored_label(SUNSET, "No SoundFont bank installed.");
-            ui.weak("Drop a .sf2 into assets/soundfonts/ (see its README) and rescan.");
-            if ui.button("Rescan SoundFonts").help("RESCAN", "Look again for SoundFont banks.").clicked() {
+            // Not an error: SoundFonts are optional. A quiet object, one line.
+            if eg_empty_state(ui, EgGlyph::Crate, "no soundfont banks. add .sf2 files to assets/soundfonts.", Some("rescan"))
+                .is_some_and(|key| key.help("RESCAN", "look again for soundfont banks.").clicked())
+            {
                 *rescan = true;
             }
             return;
@@ -661,32 +681,35 @@ impl Studio {
             if presets.is_empty() {
                 continue;
             }
-            let shown = egui::CollapsingHeader::new(category.label())
-                .id_salt(("sf_category", category as usize))
-                .default_open(category == InstrumentCategory::PianosKeys)
-                .show(ui, |ui| {
-                    for preset in presets {
-                        let label = if preset.is_drum() {
-                            format!("{}   ·   drum kit", preset.name)
-                        } else {
-                            preset.name.to_string()
-                        };
-                        let preset_id = format!("soundfont:{}:{}", category.label(), preset.name);
-                        let button = ui
-                            .add(egui::Button::new(egui::RichText::new(label).size(11.5))
-                                .selected(selected == Some(preset_id.as_str()))
-                                .sense(Sense::click_and_drag()))
-                            .help(preset.name, format!(
-                                "Select {} (GM program {}), then drag it onto a MIDI track or empty space to assign it.",
-                                preset.name, preset.program
-                            ));
-                        button.dnd_set_drag_payload(LibraryItem::Instrument(preset));
-                        if button.clicked() {
-                            *select = Some(preset_id);
-                        }
+            let fold = egui::Id::new(("sf_category", category as usize));
+            let category_name = category.label().to_lowercase();
+            if eg_disclosure_row(ui, fold, &category_name, presets.len(), (!query.is_empty()).then_some(true)) {
+                for preset in presets {
+                    let label = if preset.is_drum() {
+                        format!("{}  drum kit", preset.name)
+                    } else {
+                        preset.name.to_string()
+                    };
+                    let preset_id = format!("soundfont:{}:{}", category.label(), preset.name);
+                    let button = eg_row(ui, EgRow {
+                        glyph: if preset.is_drum() { EgGlyph::Dots } else { EgGlyph::Keys },
+                        name: &label,
+                        tag: "SF2",
+                        selected: selected == Some(preset_id.as_str()),
+                        enabled: true,
+                        nested: true,
+                        progress: None,
+                    })
+                    .help(preset.name, format!(
+                        "select {} (gm program {}), then drag it onto a midi track or empty space to assign it.",
+                        preset.name, preset.program
+                    ));
+                    button.dnd_set_drag_payload(LibraryItem::Instrument(preset));
+                    if button.clicked() {
+                        *select = Some(preset_id);
                     }
-                });
-            shown.header_response.help("INSTRUMENTS", format!("{}. Click to open or close the list.", category.label()));
+                }
+            }
         }
     }
 }
@@ -710,7 +733,7 @@ pub(crate) fn probe_soundfont(path: &Path, sample_rate: u32) -> Result<f32, Stri
     }
     synth.note_off(0, 60);
     if !peak.is_finite() || peak <= 0.001 {
-        return Err(format!("rendered peak {peak} too low; is the bank a valid GM SoundFont?"));
+        return Err(format!("rendered peak {peak} too low; is the bank a valid gm soundfont?"));
     }
     Ok(peak)
 }

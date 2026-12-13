@@ -13,7 +13,7 @@ OLED black, one ember accent, and every control within reach.
 [![CI](https://img.shields.io/github/actions/workflow/status/TheGoldiestGoldy/Rusty/ci.yml?style=flat-square&labelColor=000&label=CI)](https://github.com/TheGoldiestGoldy/Rusty/actions)
 [![Status: development preview](https://img.shields.io/badge/status-development%20preview-8b8780?style=flat-square&labelColor=000)](docs/PROJECT_STATUS.md)
 
-[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) ([PDF](site/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life)
+[**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) ([PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life) · [Press kit](#press-kit)
 
 <br>
 
@@ -29,11 +29,19 @@ OLED black, one ember accent, and every control within reach.
 
 Making music on Linux shouldn't mean choosing between a tool that feels like a spreadsheet and one that only runs under Wine. Rusty is our answer: a DAW built for Linux from the first line, designed like a piece of hardware, and free for everyone, for good.
 
-Its first code was written on 16 November 2026. Two weeks later it records audio, plays MIDI through its own pianos, synths and drum rack, swings a groove, ducks a pad under the kick, launches clips, automates the mix, hosts CLAP and VST3 plug-ins in separate processes, and saves everything to a readable project file. The 1 December settings PR reports 498 passing tests (five ignored); hardware acceptance remains separate. It's not finished, and we say exactly where it falls short [further down](#where-it-stands-today). But it already feels like an instrument, and that's the part we care about most.
+Rusty began on 16 November 2026 with a native audio engine and a musical time model. Today you can record takes, build a song in Arrangement or Session, play built-in instruments, automate a mix, host supported CLAP, VST3 and LV2 plug-ins, and save, reopen and export your work. The [development update](#development-update--12-december-2026) covers the latest additions and the [release decision](docs/BETA1_RELEASE_DECISION.md) tracks Beta 1 acceptance.
 
 > **Try it in your browser.** The [interactive tour](https://thegoldiestgoldy.github.io/Rusty/) has a playable drum rack built from Rusty's own factory voices, sound previews of every built-in instrument, and a clickable walk through the interface.
 
 <br>
+
+## Press kit
+
+Rusty is a free digital audio workstation written in Rust for Linux. It is available as a development preview. The [release decision](docs/BETA1_RELEASE_DECISION.md) tracks the physical recording and listening checks for Beta 1.
+
+- **Hear the workstation.** *Ember Night* is a six-track piece made with Rusty’s drum rack, synths and pianos. [Listen to the recording (MP3)](https://thegoldiestgoldy.github.io/Rusty/media/ember-night.mp3) or [watch the arrangement play (MP4)](https://thegoldiestgoldy.github.io/Rusty/media/rusty-playing.mp4).
+- **Play the drum sounds.** Pick a kit, press Play and switch steps on or off to build a beat in the [browser drum sequencer](https://thegoldiestgoldy.github.io/Rusty/#play).
+- **See the desktop app.** The [arrangement](site/media/arrangement.png), [mixer](site/media/mixer.png) and [drum rack](site/media/closeup-drumrack.png) screenshots were captured from Rusty. [Instrument and asset credits](THIRD_PARTY_NOTICES.md).
 
 ## A closer look
 
@@ -92,6 +100,21 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 
 <br>
 
+## Development update — 12 December 2026
+
+Rusty is a **Linux development preview**. These changes are on `main`.
+
+| Workflow | What you can do | Work on GitHub |
+|---|---|---|
+| Record and edit | Record a separate take on each loop pass, drag across your best sections to combine them, and keep the originals. Add markers, adjust crossfades, insert or delete time across tracks, and consolidate audio or MIDI clips. Set tempo ramps and time signatures from the timeline. | [Loop takes](https://github.com/TheGoldiestGoldy/Rusty/pull/112) · [Arrangement](https://github.com/TheGoldiestGoldy/Rusty/pull/107) · [Tempo and meter](https://github.com/TheGoldiestGoldy/Rusty/pull/104) |
+| Play in Session | Record audio and MIDI into slots, overdub MIDI, edit clip envelopes, and set how clips and scenes launch and what plays next. | [Launching](https://github.com/TheGoldiestGoldy/Rusty/pull/120) · [Slot recording](https://github.com/TheGoldiestGoldy/Rusty/pull/127) · [Clip envelopes](https://github.com/TheGoldiestGoldy/Rusty/pull/130) |
+| Shape sound and automate | Draw automation or record knob and fader moves. Map a hardware controller with MIDI Learn or send live MIDI to external gear. Use seven MIDI effects, device presets and A/B comparison, mixer utility and metering, chorus, reverbs, a spectrum display and a tuner. | [Automation](https://github.com/TheGoldiestGoldy/Rusty/pull/111) · [MIDI Learn](https://github.com/TheGoldiestGoldy/Rusty/pull/109) · [Presets](https://github.com/TheGoldiestGoldy/Rusty/pull/118) · [Mixer](https://github.com/TheGoldiestGoldy/Rusty/pull/114) · [Spatial effects](https://github.com/TheGoldiestGoldy/Rusty/pull/129) |
+| Work with plug-ins | Scan and manage supported CLAP and VST3 plug-ins, route sidechains into compatible effects, and use supported LV2 effects and instruments with saved state and offline export. LV2 uses Rusty’s parameter card. | [Plug-in Manager](https://github.com/TheGoldiestGoldy/Rusty/pull/100) · [Sidechains](https://github.com/TheGoldiestGoldy/Rusty/pull/110) · [LV2](https://github.com/TheGoldiestGoldy/Rusty/pull/124) |
+| Save, recover and share | Collect project audio, relink missing files, restore a newer backup, start from a template and jump through labelled undo history. Bounce or freeze Arrangement tracks, export aligned stems, and mix down to WAV, FLAC or optional MP3. MIDI export is also available. | [Media](https://github.com/TheGoldiestGoldy/Rusty/pull/113) · [Recovery](https://github.com/TheGoldiestGoldy/Rusty/pull/125) · [Export](https://github.com/TheGoldiestGoldy/Rusty/pull/70) |
+| Record longer sessions | Stream long audio from disk, set a media memory budget, choose physical ALSA/JACK channels, calibrate recording timing and preserve an interrupted take. A 30-minute recording fixture and a 20-minute export comparison exercised the streaming paths. | [Long takes](https://github.com/TheGoldiestGoldy/Rusty/pull/84) · [Streaming export](https://github.com/TheGoldiestGoldy/Rusty/pull/87) · [Recovery](https://github.com/TheGoldiestGoldy/Rusty/pull/90) · [Routing](https://github.com/TheGoldiestGoldy/Rusty/pull/91) |
+
+The desktop Library and menus share a consistent layout and controls. The browser drum sequencer now has step editing with undo, per-pad controls and two recorded kits. [Desktop design](https://github.com/TheGoldiestGoldy/Rusty/pull/123) · [Drum sequencer](https://github.com/TheGoldiestGoldy/Rusty/pull/131) · [Recorded kits](https://github.com/TheGoldiestGoldy/Rusty/pull/133)
+
 ## Development progress
 
 | Date | Milestone |
@@ -105,8 +128,8 @@ Its first code was written on 16 November 2026. Two weeks later it records audio
 | **29 Nov** | **Ember/Grid redesign**, loop bracket, automation lanes, compressor, drag-and-drop editing and a GPL-3.0 licence. Then built-in PNO-1, EPN-1, SYN-1 and FM-1, the drum rack and sampler, groove and swing, sidechain, MIDI controller lanes, a velocity editor, MIDI file import and export, and hover help |
 | 30 Nov | Open factory sound library work, a Wayland launch fix, and a maturity plan built from an outside-style audit |
 | **1 Dec** | **Engine 2.0 lands.** Tracks as engine nodes, block rendering across several cores (bit-identical to one core), edits while playing without stopping, sequencing on the audio thread, exports that match playback sample for sample, loop crossfades, sidechain latency compensation and on-time live MIDI. Also project versions with migrations and background saves, xrun and device-loss handling, several plug-ins per track, non-destructive clip trim, a Settings window, a grid selector and split time signature, per-pad swing, channel copy and paste, and a stereo master meter with a real scope |
-
-| **1 Dec** | **Engine maturity and workflow:** block-based multi-core rendering, live graph swaps, engine-owned sequencing, shared offline export, background saving, shared undo snapshots, device recovery, multiple live inserts, MIDI timing improvements, clip trimming, channel clipboard, per-pad swing, master metering and Settings. |
+| 2–9 Dec | Plug-in editors and automation, sends and returns, factory previews, piano-roll tools, disk streaming, physical audio routing and recovery, plug-in timing, MIDI effects, and bounce/freeze/stems. |
+| 10–12 Dec | Tempo and meter maps, loop takes, Arrangement editing, Session recording, controller mapping, LV2, presets, recovery and portable projects. |
 
 The full record, with every report and screenshot, is in the [development story](docs/DEVELOPMENT_STORY.md) and [agent reports](docs/agent-reports/README.md).
 
@@ -114,15 +137,10 @@ The full record, with every report and screenshot, is in the [development story]
 
 ## Where it's going
 
-We want Rusty to become the DAW people reach for first, on Linux and then everywhere. Not by copying the big names feature for feature, but by being the one that feels best to play, never gets in the way, and never asks for money to unlock your own music.
-
-1. **Beta 1: make and save a song.** Record, edit, mix, save, reopen and export on real hardware. Most of the work is done; what's left is hardware listening and packaging. ([release decision](docs/BETA1_RELEASE_DECISION.md))
-2. **Beta 2: make it dependable.** Device recovery, measured latency, long sessions, clean installs on more than one distribution.
-3. **Engine 2.0: scale to real sessions.** Core milestones are merged: track-based graph nodes, block processing, multi-core rendering, engine-owned Arrangement sequencing and shared offline rendering. Next: knobs and edits that keep every other sound playing, a Session View without the 48-clip limit, disk streaming for long audio and a native PipeWire backend, then hardware validation.
-4. **v1: a production tool.** Plug-in editor windows and parameter automation, sends and returns, time-stretching, MIDI and stem interchange, automation in exports.
-5. **Beyond.** More instruments, macOS and Windows builds, and [Autonatural](docs/AUTONATURAL.md), our research into pitch correction that keeps a singer's expression.
-
-[Full roadmap](docs/ROADMAP.md)
+1. **Audio stretch and pitch.** The processing foundation has merged. Engine integration is in review, with saved clip settings and editing controls still ahead. [Active work](https://github.com/TheGoldiestGoldy/Rusty/pull/134)
+2. **Capture a Session performance into Arrangement.** The open change records launches, stops and mixer moves. Review found playback differences when capture starts during a clip or crossfade, and those cases need to match before merge. [Active work](https://github.com/TheGoldiestGoldy/Rusty/pull/132)
+3. **Native PipeWire.** An opt-in stereo backend with fallback is in an open change. [Active work](https://github.com/TheGoldiestGoldy/Rusty/pull/81)
+4. **Beta 1 and beyond.** Verify physical recording through export, headphone listening, latency, recovery and packaging. Later roadmap work includes device racks, expanded sampler and drum workflows, MIDI clock, Library search and accessibility. Beta 2 adds long-session and cross-distribution testing. [Roadmap](docs/ROADMAP.md) · [Beta 1 decision](docs/BETA1_RELEASE_DECISION.md)
 
 <br>
 
@@ -142,12 +160,12 @@ Development is funded by people who choose to support it. Donations pay for deve
 
 ## Where it stands today
 
-Rusty is a **development preview**. Here is what it can't do yet, so nobody is surprised:
+Rusty is a **development preview**. These are the current compatibility and release limits.
 
-- **Mid-size sessions.** Up to 128 tracks and 4,096 Arrangement clips (48 in the Session view). The engine renders blocks across real-time workers when scheduling permits, falling back to one core otherwise. Session playback and recording edits can still restart playback.
-- **Plug-in support is partial.** Live CLAP/VST3 instruments and effects, including multiple inserts on audio tracks and groups, are implemented for limited tested combinations. Native editor windows, parameter control and automation remain unfinished.
-- **Export compatibility is still narrow.** WAV export follows the Arrangement graph, automation and enabled CLAP/VST3 inserts with fresh isolated instances, summed latency compensation and finite reported tails. Only named LSP/Surge fixtures have passed headless PCM tests; this is not a broad plug-in or heard-audio parity claim.
-- Linux only for now. Beta 1 is waiting on hardware listening tests. ([status](docs/PROJECT_STATUS.md) · [known limitations](docs/KNOWN_LIMITATIONS.md))
+- **Mid-size sessions.** Up to 128 tracks and 4,096 Arrangement clips; Session has 1,024 scenes and 8,192 slots. The engine renders blocks across real-time workers when scheduling permits, falling back to one core otherwise. Session playback and recording edits can still restart playback.
+- **Plug-in compatibility.** CLAP and VST3 editor windows and parameter controls work with tested combinations. Supported LV2 plug-ins use the generic parameter card. Production listening and low-buffer qualification remain open.
+- **Export compatibility is still being qualified.** Arrangement bounce, freeze, flatten and stem export are merged, with WAV, FLAC, optional system LAME MP3 and MIDI. Freeze is Arrangement-only; some external sidechain and post-fader combinations are restricted. Named fixtures do not establish broad compatibility or heard-audio parity.
+- **Linux preview.** Beta 1 still requires physical recording, listening, reliability and packaging acceptance. [Release decision](docs/BETA1_RELEASE_DECISION.md) · [Known limitations](docs/KNOWN_LIMITATIONS.md)
 
 <br>
 
@@ -185,9 +203,9 @@ cargo test --workspace --locked
 
 ## Architecture explainer
 
-[**Read the illustrated 27-page architecture guide**](docs/ARCHITECTURE_EXPLAINER.md) · [Open the PDF](docs/rusty-architecture-explainer.pdf)
+[**Read the illustrated architecture guide**](docs/ARCHITECTURE_EXPLAINER.md) · [Open the current PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf) · [Archived Edition 02 PDF](docs/rusty-architecture-explainer.pdf)
 
-Edition 01 explains the audio graph, real-time contract, multi-core renderer, plug-in isolation, recording, instruments and Ember/Grid interface. It is a dated snapshot (1 December 2026, commit `3f9cbd8`), not the latest feature matrix. The companion page records subsequent merged work and remaining release gates.
+Edition 02 explains the audio graph, real-time contract, multi-core renderer, plug-in isolation, recording, instruments and Ember/Grid interface. The original Edition 02 is a dated 3 December snapshot of `5f67737`; the December 8 development supplement records later merged work separately. The companion page records subsequent merged work and remaining release gates.
 
 <br>
 
@@ -212,7 +230,7 @@ Rusty is free software under the [GNU General Public License v3.0 or later](LICE
 
 For every binary release, the corresponding source is the repository tree at the same release tag on [TheGoldiestGoldy/Rusty](https://github.com/TheGoldiestGoldy/Rusty/tags). Release archives must keep `LICENSE`, `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY_LICENSES.txt` beside the binaries.
 
-PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by **Paul Kellett**, via **Matthijs Hollemans**' JUCE edition. The factory drum kits are original synthesis. Interface fonts are Archivo and IBM Plex Mono under the SIL Open Font License. Every dependency is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10 by **Paul Kellett**, via **Matthijs Hollemans**' JUCE edition. The factory drum kits are original synthesis. Interface fonts are Familjen Grotesk, Doto and Red Hat Mono under the SIL Open Font License. Every dependency is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 

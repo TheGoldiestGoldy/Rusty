@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Phase 2 native Linux audio engine. No WINE or proprietary plugin code.
 //! Graph is compiled off-thread; one RT thread exclusively owns the render state.
+pub mod analysis;
 pub mod arrangement_schedule;
 pub mod audio_file;
 pub mod beat_effects;
+pub mod dither;
 pub mod driver;
 #[cfg(feature = "native-pipewire")]
 pub mod driver_pipewire;
@@ -18,14 +20,19 @@ pub mod live_midi;
 pub mod live_plugin;
 pub mod live_shm;
 pub mod lnf1;
+pub mod loudness;
 pub mod media;
 pub mod midi_capture;
+pub mod midi_clock;
+pub mod midi_fx;
 pub mod monitor;
 pub mod multisample;
 pub mod native;
 pub mod offline;
+pub mod onset_flux;
 pub mod parallel;
 pub mod params;
+pub mod plugin_editor;
 pub mod plugin_params;
 pub mod preview_render;
 pub mod realtime;
@@ -33,24 +40,33 @@ pub mod sampler;
 pub mod sequencer;
 pub mod session;
 pub mod slicing;
+pub mod spatial;
+pub mod tempo;
 pub mod track_capture;
 
+/// Canonical render quantum used by the shared warp schedule and adapter.
+pub const WARP_QUANTUM: usize = daw_stretch::QUANTUM;
+
 pub use arrangement_schedule::{
-    ArrangementSchedule, AutomationCurve, AutomationParam, ScheduleCursor, TimedCommand,
+    ArrangementAction, ArrangementSchedule, AutomationCurve, AutomationParam, ScheduleCursor,
+    TimedArrangementAction, TimedCommand,
 };
 pub use audio_file::{AudioLoadError, decode_to_source};
 pub use daw_core::time::{MusicalTime, TempoMap};
+pub use dither::Dither;
 pub use driver::{AudioDriver, DriverConfig, DriverError, DriverInfo};
 pub use drum_rack::{
     DrumPadParams, DrumRackHandle, DrumRackInstrument, DrumRackParams, DrumRackShared,
 };
 pub use engine::{
-    Controller, EngineCommand, EngineTelemetry, NodePeaks, QueueError, RenderEngine,
-    ScheduledCommand, ScopeRing, create_engine,
+    Controller, EngineCommand, EngineTelemetry, MasterLoudness, NodePeaks, QueueError,
+    RenderEngine, ScheduledCommand, ScopeRing, create_engine,
 };
 pub use graph::{
-    AudioGraph, ClipLane, ClipPlayback, GraphBuilder, GraphError, LaneClip, MAX_BLOCK, NodeKind,
-    NodeSpec, Route, Source, StereoFrame,
+    AudioGraph, BeatSlice, BeatsLaneClip, ClipLane, ClipPlayback, GraphBuilder, GraphError,
+    LaneClip, LaneClipPlacement, LaneClipSource, MAX_BLOCK, MAX_OUTPUT_PAIRS, NodeKind, NodeSpec,
+    OfflineLaneClip, Route, Source, StereoFrame, StreamedLaneClip, WarpMapPoint, WarpMode,
+    WarpParams, WarpPlaybackMap, WarpedLaneClip, detect_beat_onsets,
 };
 pub use health::{StreamHealth, XrunDetector};
 pub use instruments::{
@@ -65,6 +81,8 @@ pub use lnf1::{
     LNF1_INSTRUMENT_BANK, Lnf1Instrument, Lnf1Page, Lnf1ParamHandle, Lnf1ParamId, Lnf1ParamSpec,
     Lnf1ParamStore, Lnf1Params, PARAM_SPECS,
 };
+pub use loudness::{LoudnessMeter, TruePeakMeter};
+pub use midi_fx::{MidiFxChain, MidiFxEvent, MidiFxEventBuffer};
 pub use multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
     load_multisample,
@@ -73,7 +91,10 @@ pub use native::{
     MAX_NATIVE_PARAMS, NativeCredit, NativeKind, NativePage, NativeParamHandle, NativeParamSpec,
     NativeParamStore, NativePreset, build_native_instrument,
 };
-pub use offline::{OFFLINE_BLOCK, render_offline};
+pub use offline::{
+    OFFLINE_BLOCK, OfflineRenderError, render_offline, render_offline_checked,
+    render_offline_unclamped,
+};
 pub use params::EffectParams;
 pub use sampler::{SamplerHandle, SamplerInstrument, SamplerParams, SamplerShared};
 pub use sequencer::ArrangementSequencer;

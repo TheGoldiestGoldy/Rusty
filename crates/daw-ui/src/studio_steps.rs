@@ -10,8 +10,8 @@
 // edits use, when the pointer lifts. One press-drag-release is one undo
 // step because the history coalesces while a pointer is down.
 
-/// Width of the pad name column (name, M key).
-const STEP_HEADER_W: f32 = 136.0;
+/// Width of the pad name column (name, half-fill ON and OFF keys, M key).
+const STEP_HEADER_W: f32 = 180.0;
 /// Height of the velocity strip under the rows.
 const STEP_VEL_H: f32 = 54.0;
 /// Gap between the last row and the velocity strip.
@@ -95,6 +95,7 @@ impl StepGeometry {
 
 #[derive(Debug)]
 struct StepUi {
+    duration: StepDivision,
     selected_row: usize,
     /// Bars that fit the view: the 1-4 page keys.
     page_bars: u32,
@@ -109,6 +110,7 @@ struct StepUi {
 impl Default for StepUi {
     fn default() -> Self {
         Self {
+            duration: StepDivision::default(),
             selected_row: 0,
             page_bars: 2,
             paint: None,
@@ -119,22 +121,60 @@ impl Default for StepUi {
     }
 }
 
-/// Step length for the arrangement GRID choice: 1/4 to 1/32 as chosen;
-/// bar-sized choices fall back to 1/16, the drum default.
-fn step_grid_ticks(grid: ArrangeGrid, bar_ticks: i64) -> i64 {
-    match grid {
-        ArrangeGrid::Quarter | ArrangeGrid::Eighth | ArrangeGrid::Sixteenth
-        | ArrangeGrid::ThirtySecond => grid.ticks(bar_ticks),
-        _ => PPQ / 4,
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StepDivision {
+    Quarter,
+    Eighth,
+    #[default]
+    Sixteenth,
+    ThirtySecond,
 }
 
-fn step_grid_label(step_ticks: i64) -> &'static str {
-    match step_ticks {
-        t if t == PPQ => "1/4",
-        t if t == PPQ / 2 => "1/8",
-        t if t == PPQ / 8 => "1/32",
-        _ => "1/16",
+impl StepDivision {
+    const FILE: &str = "drum-step-grid";
+    const ALL: [Self; 4] = [Self::Quarter, Self::Eighth, Self::Sixteenth, Self::ThirtySecond];
+
+    fn edit_division(self) -> EditDivision {
+        match self {
+            Self::Quarter => EditDivision::Quarter,
+            Self::Eighth => EditDivision::Eighth,
+            Self::Sixteenth => EditDivision::Sixteenth,
+            Self::ThirtySecond => EditDivision::ThirtySecond,
+        }
+    }
+
+    fn from_legacy_arrange_grid(grid: ArrangeGrid) -> Self {
+        match grid {
+            ArrangeGrid::Quarter => Self::Quarter,
+            ArrangeGrid::Eighth => Self::Eighth,
+            ArrangeGrid::ThirtySecond => Self::ThirtySecond,
+            _ => Self::Sixteenth,
+        }
+    }
+
+    fn ticks(self) -> i64 {
+        self.edit_division().ticks()
+    }
+
+    fn label(self) -> &'static str {
+        self.edit_division().label()
+    }
+
+    fn load(settings: &AppSettings, legacy: ArrangeGrid) -> (Self, Result<(), String>) {
+        if let Some(text) = read_pref(settings.config_dir.as_deref(), Self::FILE) {
+            let division = EditDivision::parse(text.trim());
+            let step = Self::ALL.into_iter()
+                .find(|step| Some(step.edit_division()) == division)
+                .unwrap_or_default();
+            (step, Ok(()))
+        } else {
+            let step = Self::from_legacy_arrange_grid(legacy);
+            (step, step.save(settings))
+        }
+    }
+
+    fn save(self, settings: &AppSettings) -> Result<(), String> {
+        settings.save(Self::FILE, self.label())
     }
 }
 
@@ -197,6 +237,53 @@ fn apply_step_op(notes: &mut Vec<MidiNote>, pitch: u8, start: i64, len: i64, cli
     }
 }
 
+/// Half fill: whether `pitch` is exactly every other step of the clip, the
+/// even steps (`odd == false`: steps 1, 3, 5...) or the odd ones (steps 2, 4,
+/// 6...), each as one on-grid hit and nothing else.
+fn half_fill_matches(notes: &[MidiNote], pitch: u8, step_ticks: i64, clip_ticks: i64, odd: bool) -> bool {
+    if step_ticks <= 0 || clip_ticks <= 0 {
+        return false;
+    }
+    let steps = ((clip_ticks - 1) / step_ticks + 1) as usize;
+    // One pass over the notes: count hits per step; any off-grid or doubled
+    // hit inside the clip means the pad is not a clean half fill.
+    let mut hits = vec![0u8; steps];
+    for note in notes.iter().filter(|n| n.pitch == pitch && n.start.ticks() < clip_ticks) {
+        let tick = note.start.ticks();
+        if tick < 0 || tick % step_ticks != 0 {
+            return false;
+        }
+        let slot = &mut hits[(tick / step_ticks) as usize];
+        *slot = slot.saturating_add(1);
+    }
+    hits.iter().enumerate().all(|(step, &count)| count == u8::from((step % 2 == 1) == odd))
+}
+
+/// Half fill: replace the pad's notes in the clip with every other step
+/// (one hit of `velocity` per lit step). Pressing the same fill again
+/// clears the pad. Returns whether the notes changed.
+fn apply_half_fill(notes: &mut Vec<MidiNote>, pitch: u8, step_ticks: i64, clip_ticks: i64, odd: bool, velocity: u8) -> bool {
+    if step_ticks <= 0 || clip_ticks <= 0 {
+        return false;
+    }
+    let clear = half_fill_matches(notes, pitch, step_ticks, clip_ticks, odd);
+    let before = notes.clone();
+    notes.retain(|n| n.pitch != pitch || n.start.ticks() >= clip_ticks);
+    if !clear {
+        let steps = (clip_ticks - 1) / step_ticks + 1;
+        for step in (0..steps).filter(|step| (step % 2 == 1) == odd) {
+            notes.push(MidiNote {
+                pitch,
+                start: MusicalTime::from_ticks(step * step_ticks),
+                duration: MusicalTime::from_ticks(step_ticks),
+                velocity,
+                muted: false,
+            });
+        }
+    }
+    *notes != before
+}
+
 /// Set the velocity of every `pitch` note starting in the step.
 fn set_step_velocity(notes: &mut [MidiNote], pitch: u8, start: i64, len: i64, clip_ticks: i64, velocity: u8) -> bool {
     let mut changed = false;
@@ -245,11 +332,11 @@ impl Studio {
         let steps = self.clip_shows_steps(&clip);
         let size = Vec2::new(64.0, 22.0);
         if eg_key(ui, "editor-view-piano", size, "PIANO", !steps, EgKeyStyle::Toggle)
-            .help("PIANO ROLL", "Show this drum clip as a piano roll with pad names.").clicked() {
+            .help("PIANO ROLL", "show this drum clip as a piano roll with pad names.").clicked() {
             self.set_clip_step_view(clip.id, false);
         }
         if eg_key(ui, "editor-view-steps", size, "STEPS", steps, EgKeyStyle::Toggle)
-            .help("STEP SEQUENCER", "Show this drum clip as a step grid: one row per pad, one column per grid step.").clicked() {
+            .help("STEP SEQUENCER", "show this drum clip as a step grid: one row per pad, one column per grid step.").clicked() {
             self.set_clip_step_view(clip.id, true);
         }
     }
@@ -262,6 +349,20 @@ impl Studio {
         let clip_ticks = target.duration.ticks();
         let ClipKind::Midi(midi) = &mut target.kind else { return false };
         let changed = apply_step_op(&mut midi.notes, pitch, start, len, clip_ticks, op);
+        if changed {
+            self.piano_selected = None;
+            self.piano_selection.clear();
+            self.dirty = true;
+        }
+        changed
+    }
+
+    fn step_half_fill(&mut self, clip_id: u64, pitch: u8, step_ticks: i64, odd: bool) -> bool {
+        let Some(target) = self.project.tracks.iter_mut()
+            .flat_map(|track| track.all_clips_mut()).find(|c| c.id == clip_id) else { return false };
+        let clip_ticks = target.duration.ticks();
+        let ClipKind::Midi(midi) = &mut target.kind else { return false };
+        let changed = apply_half_fill(&mut midi.notes, pitch, step_ticks, clip_ticks, odd, STEP_VELOCITY);
         if changed {
             self.piano_selected = None;
             self.piano_selection.clear();
@@ -301,6 +402,13 @@ impl Studio {
         (0..clip_ticks).contains(&tick).then_some(tick)
     }
 
+    fn set_step_division(&mut self, duration: StepDivision) {
+        self.step_ui.duration = duration;
+        if let Err(error) = duration.save(&self.settings) {
+            self.error = Some(format!("could not remember step size: {error}"));
+        }
+    }
+
     /// The step grid for a MIDI clip on a DRUM RACK track.
     fn step_editor(&mut self, ui: &mut egui::Ui, track_id: u64, clip: &Clip) {
         let ClipKind::Midi(midi) = &clip.kind else { return };
@@ -319,27 +427,35 @@ impl Studio {
         }
         self.step_ui.selected_row = self.step_ui.selected_row.min(rows - 1);
         let bar_ticks = self.bar_ticks().max(1);
-        let step_ticks = step_grid_ticks(self.grid, bar_ticks).max(1);
-        let steps = ((clip_ticks + step_ticks - 1) / step_ticks).max(1) as usize;
-        let steps_per_beat = (PPQ / step_ticks).max(1) as usize;
+        let mut duration = self.step_ui.duration;
+        let editing = self.step_ui.paint.is_some() || self.step_ui.vel_drag.is_some();
         let mut mute_pad: Option<usize> = None;
+        let mut half_fill: Option<(usize, bool)> = None;
 
         // ---- toolbar
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("STEP SEQUENCER").font(eg_display(13.0)).color(EG_BONE));
+            eg_heading(ui, "STEP SEQUENCER", eg_display(13.0), EG_PHOSPHOR);
             let count = notes.iter().filter(|n| visible_note_span(n, clip_ticks).is_some()).count();
             ui.label(egui::RichText::new(format!("{count:02} NOTES")).font(eg_mono(9.5)).color(EG_ASH))
-                .help("NOTES", "Number of notes in this clip.");
+                .help("NOTES", "number of notes in this clip.");
             ui.add_space(EG_GRID);
-            ui.label(egui::RichText::new("STEP").font(eg_mono(9.0)).color(EG_ASH));
-            ui.label(egui::RichText::new(step_grid_label(step_ticks)).font(eg_mono(11.0)).color(EG_EMBER))
-                .help("STEP SIZE", "One column per step of the top bar GRID (1/4 to 1/32). Bar-sized grids use 1/16.");
+            ui.add_enabled_ui(!editing, |ui| {
+                egui::ComboBox::from_label("STEP")
+                    .selected_text(duration.label())
+                    .show_ui(ui, |ui| {
+                        for step in StepDivision::ALL {
+                            ui.selectable_value(&mut duration, step, step.label());
+                        }
+                    })
+                    .response
+                    .help("STEP SIZE", "choose the length of one drum step.");
+            });
             ui.add_space(EG_GRID);
             ui.label(egui::RichText::new("VIEW").font(eg_mono(9.0)).color(EG_ASH));
             for bars in 1..=4_u32 {
                 if eg_key(ui, ("step-page", bars), Vec2::new(22.0, 22.0), &bars.to_string(),
                     self.step_ui.page_bars == bars, EgKeyStyle::Toggle)
-                    .help("BARS IN VIEW", format!("Fit {bars} bar{} across the view. Scroll sideways for the rest of the clip.",
+                    .help("BARS IN VIEW", format!("fit {bars} bar{} across the view. scroll sideways for the rest of the clip.",
                         if bars == 1 { "" } else { "s" })).clicked() {
                     self.step_ui.page_bars = bars;
                 }
@@ -350,6 +466,13 @@ impl Studio {
         });
         ui.label(egui::RichText::new("CLICK TO TOGGLE · DRAG TO PAINT · SHIFT-CLICK ACCENTS · CLICK A PAD NAME TO HEAR IT · DRAG THE VELOCITY BARS")
             .font(eg_mono(8.5)).color(EG_SMOKE));
+
+        if duration != self.step_ui.duration {
+            self.set_step_division(duration);
+        }
+        let step_ticks = self.step_ui.duration.ticks();
+        let steps = ((clip_ticks - 1) / step_ticks + 1) as usize;
+        let steps_per_beat = (PPQ / step_ticks).max(1) as usize;
 
         // ---- sizes
         let grid_h = (ui.available_height() - STEP_VEL_H - STEP_VEL_GAP - 14.0).max(rows as f32 * 12.0);
@@ -370,9 +493,9 @@ impl Studio {
             for (row, (note, name, muted)) in pads.iter().enumerate() {
                 let y = header.top() + row as f32 * row_h;
                 let name_rect = Rect::from_min_size(Pos2::new(header.left(), y),
-                    Vec2::new(STEP_HEADER_W - 26.0, row_h - 1.0));
+                    Vec2::new(STEP_HEADER_W - 94.0, row_h - 1.0));
                 let response = ui.interact(name_rect, egui::Id::new(("step_pad", track_id, row)), Sense::click_and_drag())
-                    .help("PAD", format!("Pad {} · {name} · note {note}. Click to hear it and to show its velocities.", row + 1));
+                    .help("PAD", format!("pad {} · {name} · note {note}. click to hear it and to show its velocities.", row + 1));
                 let selected = row == selected_row;
                 painter.rect_filled(name_rect, 0.0, if selected { EG_EMBER_LO } else { EG_CARBON });
                 painter.rect_filled(Rect::from_min_size(name_rect.min, Vec2::new(3.0, name_rect.height())),
@@ -388,8 +511,24 @@ impl Studio {
                 }
                 let mut key_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
                     Pos2::new(header.right() - 24.0, y + 1.0), Vec2::new(22.0, row_h - 2.0))));
+                let pitch = *note;
+                for (odd, label, x) in [(false, "ON", 90.0_f32), (true, "OFF", 58.0)] {
+                    let width = if odd { 30.0 } else { 28.0 };
+                    let mut half_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                        Pos2::new(header.right() - x, y + 1.0), Vec2::new(width, row_h - 2.0))));
+                    let lit = half_fill_matches(&notes, pitch, step_ticks, clip_ticks, odd);
+                    let (title, body) = if odd {
+                        ("HALF FILL · OFF-BEAT", format!("fill {name} on every other step, 2 4 6 8 (1 off, 1 on). replaces this pad's notes. click again to clear."))
+                    } else {
+                        ("HALF FILL · ON-BEAT", format!("fill {name} on every other step, 1 3 5 7 (1 on, 1 off). replaces this pad's notes. click again to clear."))
+                    };
+                    if eg_key(&mut half_ui, ("step-half", row, odd), Vec2::new(width, (row_h - 3.0).max(10.0)), label, lit, EgKeyStyle::Toggle)
+                        .help(title, body).clicked() {
+                        half_fill = Some((row, odd));
+                    }
+                }
                 if eg_key(&mut key_ui, ("step-mute", row), Vec2::new(22.0, (row_h - 3.0).max(10.0)), "M", *muted, EgKeyStyle::Toggle)
-                    .help("MUTE PAD", "Silence or restore this pad (the same mute as the drum rack's pad menu).").clicked() {
+                    .help("MUTE PAD", "silence or restore this pad (the same mute as the drum rack's pad menu).").clicked() {
                     mute_pad = Some(row);
                 }
             }
@@ -400,7 +539,7 @@ impl Studio {
             let selected_name: String = pads[selected_row].1.to_uppercase().chars().take(14).collect();
             painter.text(vel_rect.left_top() + Vec2::new(8.0, 26.0), egui::Align2::LEFT_CENTER,
                 selected_name, eg_mono(9.0), EG_EMBER);
-            help_at(ui, vel_rect, "VELOCITY", "Velocities of the selected pad's steps. Drag across the bars to set them.");
+            help_at(ui, vel_rect, "VELOCITY", "velocities of the selected pad's steps. drag across the bars to set them.");
 
             // ---- grid + velocity strip
             let scroll = egui::ScrollArea::horizontal()
@@ -418,7 +557,7 @@ impl Studio {
                 };
                 self.step_ui.geometry = geometry;
                 help_at(ui, Rect::from_min_size(rect.min, Vec2::new(width, rows as f32 * row_h)), "STEP GRID",
-                    "Click a step to add or remove a hit. Drag to paint. Shift-click accents (velocity 127). Dim steps are off the grid: click to delete them.");
+                    "click a step to add or remove a hit. drag to paint. shift-click accents (velocity 127). dim steps are off the grid: click to delete them.");
                 let visible = ui.clip_rect();
                 let first = ((visible.left() - rect.left()) / cell_w).floor().max(0.0) as usize;
                 let last = (((visible.right() - rect.left()) / cell_w).ceil() as usize).min(steps);
@@ -552,6 +691,13 @@ impl Studio {
             });
         });
 
+        if let Some((row, odd)) = half_fill {
+            let step_ticks = self.step_ui.duration.ticks();
+            if self.step_half_fill(clip.id, pads[row].0, step_ticks, odd) {
+                self.step_ui.selected_row = row;
+                self.restart_for_edit();
+            }
+        }
         if let Some(row) = mute_pad {
             self.edit_drum_rack(track_id, false, |rack| {
                 if let Some(pad) = rack.pads.get_mut(row) {
@@ -601,7 +747,11 @@ mod step_sequencer_tests {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip::default()),
             scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
             groove: None,
+            color: None,
         });
         studio.select_arrangement_clip(track_id, clip_id, false, false);
         studio.history.observe(&mut studio.project, EditorSelection::default(), false);
@@ -700,6 +850,53 @@ mod step_sequencer_tests {
     }
 
     #[test]
+    fn half_fill_lights_every_other_step_and_a_second_press_clears() {
+        let step = PPQ / 4;
+        let clip = 16 * step;
+        let mut notes = vec![MidiNote {
+            pitch: 36, start: MusicalTime::from_ticks(3 * step), duration: MusicalTime::from_ticks(step),
+            velocity: 90, muted: false,
+        }, MidiNote {
+            pitch: 38, start: MusicalTime::from_ticks(0), duration: MusicalTime::from_ticks(step),
+            velocity: 90, muted: false,
+        }];
+        assert!(apply_half_fill(&mut notes, 36, step, clip, false, STEP_VELOCITY));
+        let mine: Vec<i64> = notes.iter().filter(|n| n.pitch == 36).map(|n| n.start.ticks() / step).collect();
+        assert_eq!(mine.len(), 8, "8 of 16 lit");
+        assert!(mine.iter().all(|s| s % 2 == 0), "on-beat: steps 1, 3, 5...");
+        assert_eq!(notes.iter().filter(|n| n.pitch == 38).count(), 1, "other pads are untouched");
+        assert!(half_fill_matches(&notes, 36, step, clip, false) && !half_fill_matches(&notes, 36, step, clip, true));
+        // The other variant replaces it with the odd steps.
+        assert!(apply_half_fill(&mut notes, 36, step, clip, true, STEP_VELOCITY));
+        let mine: Vec<i64> = notes.iter().filter(|n| n.pitch == 36).map(|n| n.start.ticks() / step).collect();
+        assert_eq!(mine.len(), 8);
+        assert!(mine.iter().all(|s| s % 2 == 1), "off-beat: steps 2, 4, 6...");
+        // Pressing it again clears the pad.
+        assert!(apply_half_fill(&mut notes, 36, step, clip, true, STEP_VELOCITY));
+        assert!(notes.iter().all(|n| n.pitch != 36));
+    }
+
+    #[test]
+    fn half_fill_keys_in_the_pad_row_fill_the_clip_and_undo_in_one_step() {
+        let (mut studio, ctx, _, clip_id) = drum_studio();
+        let none = egui::Modifiers::NONE;
+        frame(&ctx, &mut studio, vec![], none);
+        let g = studio.step_ui.geometry;
+        let key_y = g.origin.y + 2.5 * g.row_h;
+        // Row 3 (note 38): the ON key, then the OFF key.
+        click(&ctx, &mut studio, Pos2::new(g.origin.x - 76.0, key_y), none);
+        let on = notes(&studio, clip_id);
+        assert_eq!(on.len(), 16, "two bars of 1/16 = 32 steps, half lit");
+        assert!(on.iter().all(|n| n.pitch == 38 && (n.start.ticks() / (PPQ / 4)) % 2 == 0));
+        observe(&mut studio);
+        click(&ctx, &mut studio, Pos2::new(g.origin.x - 43.0, key_y), none);
+        assert!(notes(&studio, clip_id).iter().all(|n| (n.start.ticks() / (PPQ / 4)) % 2 == 1));
+        observe(&mut studio);
+        studio.history.undo(&mut studio.project, EditorSelection::default());
+        assert_eq!(notes(&studio, clip_id), on, "one undo step per press");
+    }
+
+    #[test]
     fn shift_click_accents_and_paint_over_eight_cells_is_one_undo_step() {
         let (mut studio, ctx, _, clip_id) = drum_studio();
         let none = egui::Modifiers::NONE;
@@ -764,9 +961,9 @@ mod step_sequencer_tests {
 
     #[test]
     fn grid_1_32_and_1_8_map_clicks_to_the_right_ticks() {
-        for (grid, step_ticks, steps) in [(ArrangeGrid::ThirtySecond, PPQ / 8, 64), (ArrangeGrid::Eighth, PPQ / 2, 16)] {
+        for (grid, step_ticks, steps) in [(StepDivision::ThirtySecond, PPQ / 8, 64), (StepDivision::Eighth, PPQ / 2, 16)] {
             let (mut studio, ctx, _, clip_id) = drum_studio();
-            studio.grid = grid;
+            studio.set_step_division(grid);
             let none = egui::Modifiers::NONE;
             frame(&ctx, &mut studio, vec![], none);
             let geometry = studio.step_ui.geometry;
@@ -779,9 +976,48 @@ mod step_sequencer_tests {
             assert_eq!(added[0].duration.ticks(), step_ticks, "{grid:?}");
             assert_eq!(added[0].pitch, 37);
         }
-        // Bar-sized grids fall back to 1/16 steps.
-        assert_eq!(step_grid_ticks(ArrangeGrid::Bar, 4 * PPQ), PPQ / 4);
-        assert_eq!(step_grid_ticks(ArrangeGrid::Quarter, 4 * PPQ), PPQ);
+    }
+
+    #[test]
+    fn step_density_is_independent_of_arrangement_grid() {
+        let dir = std::env::temp_dir().join(format!("rusty-step-density-{}", std::process::id()));
+        let (mut studio, ctx, track_id, clip_id) = drum_studio();
+        studio.settings = AppSettings::load(Some(dir.clone()));
+        let (migrated, result) = StepDivision::load(&studio.settings, ArrangeGrid::ThirtySecond);
+        result.unwrap();
+        assert_eq!(migrated, StepDivision::ThirtySecond);
+
+        let clip = studio.project.track_mut(track_id).unwrap().clips.iter_mut()
+            .find(|clip| clip.id == clip_id).unwrap();
+        clip.duration = MusicalTime::from_ticks(4 * PPQ);
+        let before = serde_json::to_vec(&studio.project).unwrap();
+        let undo_len = studio.history.undo_len();
+        studio.set_step_division(migrated);
+        for grid in [ArrangeGrid::Bar, ArrangeGrid::Quarter] {
+            studio.grid = grid;
+            frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+            assert_eq!(studio.step_ui.geometry.step_ticks, 120);
+            assert_eq!(studio.step_ui.geometry.steps, 32);
+        }
+        let reopened = AppSettings::load(Some(dir.clone()));
+        assert_eq!(StepDivision::load(&reopened, ArrangeGrid::Quarter).0, migrated);
+        assert_eq!(serde_json::to_vec(&studio.project).unwrap(), before);
+        assert_eq!(studio.history.undo_len(), undo_len);
+
+        studio.set_step_division(StepDivision::Sixteenth);
+        for (numerator, denominator, columns) in [(4, 4, 16), (6, 8, 12), (7, 8, 14)] {
+            let meter = TimeSignature::new(numerator, denominator).unwrap();
+            let clip = studio.project.track_mut(track_id).unwrap().clips.iter_mut()
+                .find(|clip| clip.id == clip_id).unwrap();
+            clip.duration = MusicalTime::from_ticks(bar_ticks_for(meter));
+            frame(&ctx, &mut studio, vec![], egui::Modifiers::NONE);
+            assert_eq!(studio.step_ui.geometry.steps, columns);
+        }
+
+        write_pref(Some(&dir), StepDivision::FILE, "invalid").unwrap();
+        assert_eq!(StepDivision::load(&reopened, ArrangeGrid::Quarter).0, StepDivision::Sixteenth);
+        assert_eq!(StepDivision::from_legacy_arrange_grid(ArrangeGrid::Half), StepDivision::Sixteenth);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -841,7 +1077,7 @@ mod step_sequencer_tests {
             let frame_at = studio.project.tempo_map
                 .sample_frame_at(MusicalTime::from_ticks(step * PPQ / 4), studio.sample_rate).unwrap();
             studio.compiled_arrangement_schedule().events().iter().any(|(at, command)| *at == frame_at
-                && matches!(command, EngineCommand::NoteOn { node: n, note: 38, .. } if *n == node))
+                && matches!(command.engine_command(), Some(EngineCommand::NoteOn { node: n, note: 38, .. }) if n == node))
         };
         assert!(!has_snare_at(&studio, 4));
         click(&ctx, &mut studio, g.cell_center(2, 4), none);
@@ -858,6 +1094,6 @@ mod step_sequencer_tests {
         let frame_at = studio.project.tempo_map
             .sample_frame_at(MusicalTime::from_ticks(12 * PPQ / 4), studio.sample_rate).unwrap();
         assert!(studio.schedule.events().iter().any(|(at, command)| *at == frame_at
-            && matches!(command, EngineCommand::NoteOn { note: 38, .. })));
+            && matches!(command.engine_command(), Some(EngineCommand::NoteOn { note: 38, .. }))));
     }
 }

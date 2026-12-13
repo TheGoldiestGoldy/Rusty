@@ -1,0 +1,1360 @@
+{
+  "ab_sides": [
+    {
+      "device": 0,
+      "side": "b",
+      "track": 5
+    }
+  ],
+  "arrangement_loop": {
+    "enabled": true,
+    "end": 7680,
+    "start": 0
+  },
+  "count_in_bars": 2,
+  "global_scale": {
+    "mode": "NaturalMinor",
+    "root": 9
+  },
+  "groove": {
+    "grid": "Sixteenth",
+    "swing_percent": 60.0
+  },
+  "master": {
+    "automation": [
+      {
+        "enabled": true,
+        "points": [
+          {
+            "time": 0,
+            "value": 0.699999988079071
+          }
+        ],
+        "target": "MasterVolume"
+      },
+      {
+        "enabled": true,
+        "points": [
+          {
+            "time": 0,
+            "value": 0.699999988079071
+          }
+        ],
+        "target": {
+          "MasterDevice": {
+            "device_uid": 106,
+            "param": 39
+          }
+        }
+      }
+    ],
+    "effects": [
+      {
+        "attack_ms": 10.0,
+        "decay_s": 1.7999999523162842,
+        "enabled": true,
+        "gains_db": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "kind": "Limiter",
+        "makeup_db": 0.0,
+        "ratio": 4.0,
+        "release_ms": 100.0,
+        "threshold_db": -18.0,
+        "tone": 0.5,
+        "uid": 106,
+        "wet": 0.2199999988079071
+      },
+      {
+        "attack_ms": 10.0,
+        "decay_s": 1.7999999523162842,
+        "enabled": true,
+        "gains_db": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "kind": "Convolution",
+        "makeup_db": 0.0,
+        "ratio": 4.0,
+        "release_ms": 120.0,
+        "spatial": {
+          "eq_overlay": false,
+          "predelay_ms": 0.0,
+          "response": {
+            "wav": "media/impulse.wav"
+          },
+          "size": 1.0,
+          "spectrum": {
+            "average": 0.550000011920929,
+            "peak_hold": false,
+            "slope": 0.0
+          },
+          "trim": 1.0,
+          "voice": "plate",
+          "width": 0.6000000238418579
+        },
+        "threshold_db": -18.0,
+        "tone": 0.25,
+        "uid": 7009,
+        "wet": 0.30000001192092896
+      }
+    ],
+    "volume": 0.8999999761581421
+  },
+  "meter_changes": [
+    [
+      4,
+      {
+        "denominator": 8,
+        "numerator": 7
+      }
+    ]
+  ],
+  "metronome_enabled": true,
+  "metronome_volume": 0.6000000238418579,
+  "name": "Fixture Song",
+  "punch_range": {
+    "enabled": true,
+    "end": 1920,
+    "start": 960
+  },
+  "schema_version": 14,
+  "session": {
+    "quantization": "Bar",
+    "scenes": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ]
+  },
+  "tempo_map": {
+    "changes": {
+      "0": {
+        "micro_bpm": 97000000
+      },
+      "15360": {
+        "micro_bpm": 120000000
+      }
+    },
+    "ramp_starts": [
+      0
+    ]
+  },
+  "time_signature": {
+    "denominator": 4,
+    "numerator": 4
+  },
+  "tracks": [
+    {
+      "clips": [],
+      "color": "Mint",
+      "effects": [
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "Eq3",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "threshold_db": -18.0,
+          "tone": 0.5,
+          "uid": 101,
+          "wet": 0.2199999988079071
+        },
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "Utility",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "threshold_db": -18.0,
+          "tone": 0.5,
+          "uid": 102,
+          "utility": {
+            "bass_mono_hz": 120.0,
+            "dc_filter": true,
+            "gain_db": -6.0,
+            "mono": false,
+            "pan": 0.25,
+            "phase": "InvertLeft",
+            "swap": true,
+            "width": 0.5
+          },
+          "wet": 0.2199999988079071
+        },
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "Convolution",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "spatial": {
+            "eq_overlay": false,
+            "predelay_ms": 0.0,
+            "response": {
+              "wav": "media/impulse.wav"
+            },
+            "size": 1.0,
+            "spectrum": {
+              "average": 0.550000011920929,
+              "peak_hold": false,
+              "slope": 0.0
+            },
+            "trim": 1.0,
+            "voice": "plate",
+            "width": 0.6000000238418579
+          },
+          "threshold_db": -18.0,
+          "tone": 0.25,
+          "uid": 7008,
+          "wet": 0.30000001192092896
+        }
+      ],
+      "id": 1,
+      "kind": "Group",
+      "muted": false,
+      "name": "Drums bus",
+      "pan": 0.0,
+      "sends": [
+        {
+          "level": 0.25,
+          "return_id": 7
+        }
+      ],
+      "solo": false,
+      "volume": 1.0
+    },
+    {
+      "armed": true,
+      "clips": [
+        {
+          "duration": 3840,
+          "groove": {
+            "amount_percent": 70.0,
+            "seed": 7,
+            "template": "Swing16"
+          },
+          "id": 20,
+          "kind": {
+            "Midi": {
+              "controllers": [
+                {
+                  "points": [
+                    {
+                      "step": true,
+                      "time": 0,
+                      "value": 0.5
+                    }
+                  ],
+                  "target": "PitchBend"
+                },
+                {
+                  "points": [],
+                  "target": {
+                    "Cc": 1
+                  }
+                }
+              ],
+              "notes": [
+                {
+                  "duration": 240,
+                  "muted": false,
+                  "pitch": 36,
+                  "start": 0,
+                  "velocity": 110
+                }
+              ]
+            }
+          },
+          "scale_override": {
+            "mode": "Major",
+            "root": 0
+          },
+          "start": 0
+        }
+      ],
+      "group_id": 1,
+      "id": 2,
+      "instrument": {
+        "bank": "drum-rack",
+        "drum_rack": {
+          "kit": "Boom",
+          "pads": [
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 36,
+              "pan": 0.0,
+              "sample": {
+                "kit": "Boom",
+                "type": "factory",
+                "voice": "Kick"
+              },
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 37,
+              "pan": 0.0,
+              "sample": {
+                "path": "samples/snare.wav",
+                "type": "file"
+              },
+              "tune_st": 0.0
+            },
+            {
+              "choke": 1,
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": true,
+              "note": 38,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 39,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 40,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 41,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 42,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 43,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 44,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 45,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 46,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 47,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 48,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 49,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 50,
+              "pan": 0.0,
+              "tune_st": 0.0
+            },
+            {
+              "decay_s": 0.0,
+              "gain": 1.0,
+              "muted": false,
+              "note": 51,
+              "pan": 0.0,
+              "tune_st": 0.0
+            }
+          ]
+        },
+        "preset": "Boom",
+        "uid": 701
+      },
+      "kind": "Midi",
+      "muted": true,
+      "name": "Drums",
+      "pan": 0.0,
+      "pitch_bend_range": 12,
+      "session_slots": {
+        "1": {
+          "duration": 3840,
+          "envelopes": [
+            {
+              "lane": {
+                "enabled": true,
+                "points": [
+                  {
+                    "time": 0,
+                    "value": -0.5
+                  },
+                  {
+                    "time": 960,
+                    "value": 0.5
+                  }
+                ],
+                "target": "Pan"
+              },
+              "loop_ticks": 1920
+            },
+            {
+              "lane": {
+                "enabled": true,
+                "points": [
+                  {
+                    "time": 0,
+                    "value": 0.699999988079071
+                  }
+                ],
+                "target": "Volume"
+              }
+            }
+          ],
+          "id": 21,
+          "kind": {
+            "Midi": {
+              "controllers": [
+                {
+                  "points": [
+                    {
+                      "step": true,
+                      "time": 0,
+                      "value": 0.5
+                    }
+                  ],
+                  "target": "PitchBend"
+                },
+                {
+                  "points": [],
+                  "target": {
+                    "Cc": 1
+                  }
+                }
+              ],
+              "notes": [
+                {
+                  "duration": 240,
+                  "muted": false,
+                  "pitch": 36,
+                  "start": 0,
+                  "velocity": 110
+                }
+              ]
+            }
+          },
+          "scale_override": null,
+          "start": 0
+        }
+      },
+      "solo": false,
+      "volume": 1.0
+    },
+    {
+      "automation": [
+        {
+          "enabled": true,
+          "points": [
+            {
+              "segment": {
+                "curve": {
+                  "bend": 0.5
+                }
+              },
+              "time": 0,
+              "value": 0.5
+            },
+            {
+              "time": 480,
+              "value": 0.75
+            }
+          ],
+          "target": {
+            "DeviceParam": {
+              "device_uid": 7004,
+              "param": 0
+            }
+          }
+        }
+      ],
+      "clips": [],
+      "device_chain": {
+        "effects": [
+          {
+            "plugin": 7002
+          },
+          {
+            "builtin": 7003
+          }
+        ]
+      },
+      "effects": [
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "Filter",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "threshold_db": -18.0,
+          "tone": 0.5,
+          "uid": 7003,
+          "wet": 0.2199999988079071
+        }
+      ],
+      "id": 3,
+      "instrument": {
+        "bank": "sampler",
+        "preset": "Pad",
+        "sampler": {
+          "attack_s": 0.0020000000949949026,
+          "cutoff_hz": 20000.0,
+          "decay_s": 0.30000001192092896,
+          "end": 1.0,
+          "fine_ct": 0.0,
+          "gain": 1.0,
+          "glide_s": 0.0,
+          "loop_end": 1.0,
+          "loop_on": false,
+          "loop_start": 0.25,
+          "mono": false,
+          "release_s": 0.25,
+          "resonance": 0.0,
+          "root_note": 60,
+          "sample": {
+            "path": "samples/pad.wav",
+            "type": "file"
+          },
+          "start": 0.0,
+          "sustain": 1.0,
+          "tune_st": 0.0,
+          "velocity_sens": 0.800000011920929
+        },
+        "uid": 703
+      },
+      "kind": "Midi",
+      "live_inserts": [
+        {
+          "bundle": "/usr/lib/clap/Example Effect.clap",
+          "class_id": "org.rusty.fixture.effect",
+          "enabled": false,
+          "uid": 7002
+        }
+      ],
+      "midi_effects": [
+        {
+          "enabled": true,
+          "kind": "Pitch",
+          "params": [
+            7.0,
+            0.0,
+            127.0
+          ],
+          "uid": 7004
+        },
+        {
+          "enabled": false,
+          "kind": "Random",
+          "params": [
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "uid": 7005
+        }
+      ],
+      "muted": false,
+      "name": "Keys",
+      "pan": 0.0,
+      "solo": false,
+      "volume": 1.0
+    },
+    {
+      "clips": [],
+      "id": 4,
+      "instrument": {
+        "bank": "lnf-1",
+        "lnf1_params": [
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ],
+        "preset": "lnf-1",
+        "uid": 704
+      },
+      "kind": "Midi",
+      "muted": false,
+      "name": "Piano",
+      "pan": 0.0,
+      "solo": false,
+      "volume": 1.0
+    },
+    {
+      "automation": [
+        {
+          "enabled": true,
+          "points": [
+            {
+              "time": 0,
+              "value": 0.20000000298023224
+            },
+            {
+              "time": 3840,
+              "value": 0.8999999761581421
+            }
+          ],
+          "target": {
+            "PluginParam": {
+              "insert_uid": 7001,
+              "param_id": 42
+            }
+          }
+        },
+        {
+          "enabled": true,
+          "points": [
+            {
+              "time": 0,
+              "value": 0.6000000238418579
+            }
+          ],
+          "target": {
+            "DeviceParam": {
+              "device_uid": 702,
+              "param": 0
+            }
+          }
+        },
+        {
+          "enabled": true,
+          "points": [
+            {
+              "time": 0,
+              "value": 0.30000001192092896
+            }
+          ],
+          "target": {
+            "Send": {
+              "return_id": 7
+            }
+          }
+        }
+      ],
+      "clips": [],
+      "device_chain": {
+        "instrument": 7001
+      },
+      "id": 5,
+      "instrument": {
+        "bank": "rusty-syn-1",
+        "native_params": [
+          0.25,
+          0.25,
+          0.25,
+          0.25,
+          0.25,
+          0.25,
+          0.25,
+          0.25
+        ],
+        "preset": "Init",
+        "uid": 702
+      },
+      "kind": "Midi",
+      "live_inserts": [
+        {
+          "bundle": "/usr/lib/clap/Surge XT.clap",
+          "class_id": "org.surge-synth-team.surge-xt",
+          "enabled": false,
+          "last_touched": 42,
+          "state": {
+            "data_hex": "7374617465",
+            "format": "clap",
+            "plugin_uid": "org.surge-synth-team.surge-xt",
+            "sample_rate": 48000,
+            "version": 1
+          },
+          "uid": 7001
+        }
+      ],
+      "muted": false,
+      "name": "Synth",
+      "pan": 0.0,
+      "sends": [
+        {
+          "level": 0.30000001192092896,
+          "return_id": 7
+        }
+      ],
+      "solo": false,
+      "volume": 1.0
+    },
+    {
+      "automation": [
+        {
+          "enabled": true,
+          "points": [
+            {
+              "segment": "hold",
+              "time": 0,
+              "value": 0.5
+            },
+            {
+              "segment": {
+                "curve": {
+                  "bend": 0.5
+                }
+              },
+              "time": 960,
+              "value": 1.0
+            },
+            {
+              "time": 1920,
+              "value": 0.75
+            }
+          ],
+          "target": "Volume"
+        },
+        {
+          "enabled": true,
+          "points": [],
+          "target": "Pan"
+        }
+      ],
+      "clips": [
+        {
+          "duration": 1920,
+          "id": 60,
+          "kind": {
+            "Audio": {
+              "fade_in_ms": 10,
+              "fade_out_ms": 25,
+              "gain": 0.8999999761581421,
+              "source": "Recordings/take-1.wav",
+              "source_offset_frames": 4410,
+              "warped": false
+            }
+          },
+          "scale_override": null,
+          "start": 960
+        }
+      ],
+      "effects": [
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "Compressor",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "sidechain": {
+            "hpf_hz": 80.0,
+            "key_gain_db": 3.0,
+            "listen": true,
+            "source_track": 2
+          },
+          "threshold_db": -18.0,
+          "tone": 0.5,
+          "uid": 103,
+          "wet": 0.2199999988079071
+        },
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "VocalReverb",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "threshold_db": -18.0,
+          "tone": 0.5,
+          "uid": 104,
+          "wet": 0.2199999988079071
+        }
+      ],
+      "id": 6,
+      "kind": "Audio",
+      "muted": false,
+      "name": "Vocal",
+      "pan": -0.25,
+      "record_input": "AIR 192|6",
+      "record_input_channels": "Mono2",
+      "record_input_id": "alsa_input.usb-AIR",
+      "sends": [
+        {
+          "level": 0.5,
+          "return_id": 7
+        }
+      ],
+      "solo": true,
+      "volume": 0.800000011920929
+    },
+    {
+      "automation": [
+        {
+          "enabled": true,
+          "points": [
+            {
+              "time": 0,
+              "value": 0.4000000059604645
+            }
+          ],
+          "target": {
+            "PluginParam": {
+              "insert_uid": 7101,
+              "param_id": 3
+            }
+          }
+        }
+      ],
+      "clips": [],
+      "effects": [
+        {
+          "attack_ms": 10.0,
+          "decay_s": 1.7999999523162842,
+          "enabled": true,
+          "gains_db": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "kind": "VocalReverb",
+          "makeup_db": 0.0,
+          "ratio": 4.0,
+          "release_ms": 120.0,
+          "threshold_db": -18.0,
+          "tone": 0.5,
+          "uid": 105,
+          "wet": 1.0
+        }
+      ],
+      "id": 7,
+      "kind": "Return",
+      "live_inserts": [
+        {
+          "bundle": "/usr/lib/clap/Dragonfly Room Reverb.clap",
+          "class_id": "michaelwillis.dragonfly-room-reverb",
+          "enabled": true,
+          "last_touched": 3,
+          "sidechain": {
+            "source_track": 1
+          },
+          "uid": 7101
+        }
+      ],
+      "muted": false,
+      "name": "A Return",
+      "pan": 0.0,
+      "solo": false,
+      "volume": 1.0
+    },
+    {
+      "clips": [
+        {
+          "duration": 1920,
+          "id": 8021,
+          "kind": {
+            "Audio": {
+              "fade_in_ms": 0,
+              "fade_out_ms": 0,
+              "gain": 1.0,
+              "source": "Recordings/loop-pass-1.wav",
+              "source_offset_frames": 0,
+              "warped": false
+            }
+          },
+          "scale_override": null,
+          "start": 0,
+          "take_id": 8001
+        },
+        {
+          "duration": 1920,
+          "id": 8022,
+          "kind": {
+            "Audio": {
+              "crossfade_in_ms": 5,
+              "fade_in_ms": 0,
+              "fade_out_ms": 0,
+              "gain": 1.0,
+              "source": "Recordings/loop-pass-2.wav",
+              "source_offset_frames": 0,
+              "warped": false
+            }
+          },
+          "scale_override": null,
+          "start": 1920,
+          "take_id": 8002
+        },
+        {
+          "duration": 3840,
+          "id": 8023,
+          "kind": {
+            "Audio": {
+              "crossfade_in_ms": 5,
+              "fade_in_ms": 0,
+              "fade_out_ms": 0,
+              "gain": 1.0,
+              "source": "Recordings/loop-pass-3.wav",
+              "source_offset_frames": 0,
+              "warped": false
+            }
+          },
+          "scale_override": null,
+          "start": 3840,
+          "take_id": 8003
+        }
+      ],
+      "id": 8,
+      "kind": "Audio",
+      "muted": false,
+      "name": "Loop guitar",
+      "pan": 0.0,
+      "solo": false,
+      "take_lanes": [
+        {
+          "id": 8001,
+          "take": {
+            "duration": 7680,
+            "id": 8011,
+            "kind": {
+              "Audio": {
+                "fade_in_ms": 0,
+                "fade_out_ms": 0,
+                "gain": 1.0,
+                "source": "Recordings/loop-pass-1.wav",
+                "source_offset_frames": 0,
+                "warped": false
+              }
+            },
+            "scale_override": null,
+            "start": 0
+          }
+        },
+        {
+          "id": 8002,
+          "take": {
+            "duration": 7680,
+            "id": 8012,
+            "kind": {
+              "Audio": {
+                "fade_in_ms": 0,
+                "fade_out_ms": 0,
+                "gain": 1.0,
+                "source": "Recordings/loop-pass-2.wav",
+                "source_offset_frames": 0,
+                "warped": false
+              }
+            },
+            "scale_override": null,
+            "start": 0
+          }
+        },
+        {
+          "id": 8003,
+          "partial": true,
+          "take": {
+            "duration": 7680,
+            "id": 8013,
+            "kind": {
+              "Audio": {
+                "fade_in_ms": 0,
+                "fade_out_ms": 0,
+                "gain": 1.0,
+                "source": "Recordings/loop-pass-3.wav",
+                "source_offset_frames": 0,
+                "warped": false
+              }
+            },
+            "scale_override": null,
+            "start": 0
+          }
+        }
+      ],
+      "take_lanes_collapsed": true,
+      "volume": 1.0
+    },
+    {
+      "clips": [],
+      "device_chain": {
+        "effects": [
+          {
+            "rack": 7130
+          }
+        ],
+        "instrument_rack": 7100
+      },
+      "id": 199,
+      "kind": "Midi",
+      "muted": false,
+      "name": "Rack fixture",
+      "pan": 0.0,
+      "racks": [
+        {
+          "chains": [
+            {
+              "devices": [
+                {
+                  "rack": {
+                    "chains": [
+                      {
+                        "devices": [
+                          {
+                            "builtin": {
+                              "attack_ms": 10.0,
+                              "decay_s": 1.7999999523162842,
+                              "enabled": true,
+                              "gains_db": [
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0
+                              ],
+                              "kind": "Filter",
+                              "makeup_db": 0.0,
+                              "ratio": 4.0,
+                              "release_ms": 120.0,
+                              "threshold_db": -18.0,
+                              "tone": 0.5,
+                              "uid": 7120,
+                              "wet": 0.2199999988079071
+                            }
+                          }
+                        ],
+                        "mute": false,
+                        "name": "Filter",
+                        "pan": 0.0,
+                        "solo": false,
+                        "uid": 7111,
+                        "volume": 1.0
+                      }
+                    ],
+                    "kind": "audio",
+                    "macros": [
+                      {
+                        "mappings": [],
+                        "value": 0.0
+                      },
+                      {
+                        "mappings": [],
+                        "value": 0.0
+                      },
+                      {
+                        "mappings": [],
+                        "value": 0.0
+                      },
+                      {
+                        "mappings": [],
+                        "value": 0.0
+                      },
+                      {
+                        "mappings": [],
+                        "value": 0.0
+                      },
+                      {
+                        "mappings": [],
+                        "value": 0.0
+                      },
+                      {
+                        "mappings": [],
+                        "value": 0.0
+                      },
+                      {
+                        "mappings": [],
+                        "value": 0.0
+                      }
+                    ],
+                    "selector": 0,
+                    "uid": 7110
+                  }
+                }
+              ],
+              "instrument": "sine",
+              "key_zone": [
+                24,
+                84
+              ],
+              "mute": false,
+              "name": "Keys",
+              "pan": 0.0,
+              "selector_zone": [
+                8,
+                24
+              ],
+              "solo": false,
+              "uid": 7101,
+              "velocity_zone": [
+                1,
+                120
+              ],
+              "volume": 1.0
+            }
+          ],
+          "kind": "instrument",
+          "macros": [
+            {
+              "mappings": [
+                {
+                  "max": 0.20000000298023224,
+                  "min": 0.800000011920929,
+                  "target": {
+                    "native": {
+                      "param": 27,
+                      "uid": 7120
+                    }
+                  }
+                }
+              ],
+              "value": 0.5
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            }
+          ],
+          "selector": 16,
+          "uid": 7100
+        },
+        {
+          "chains": [
+            {
+              "devices": [],
+              "mute": false,
+              "name": "Dry",
+              "pan": 0.0,
+              "solo": false,
+              "uid": 7131,
+              "volume": 1.0
+            }
+          ],
+          "kind": "audio",
+          "macros": [
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            },
+            {
+              "mappings": [],
+              "value": 0.0
+            }
+          ],
+          "selector": 0,
+          "uid": 7130
+        }
+      ],
+      "solo": false,
+      "volume": 1.0
+    }
+  ]
+}

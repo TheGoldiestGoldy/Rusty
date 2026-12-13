@@ -7,6 +7,28 @@
 // structural edits (add, remove, reorder, bypass, kind or sidechain source)
 // rebuild.
 
+struct SpatialBuildBudget {
+    available: usize,
+    reserved: usize,
+}
+
+impl SpatialBuildBudget {
+    fn new(available: usize) -> Self {
+        Self { available, reserved: 0 }
+    }
+
+    fn reserve(&mut self, effects: &[BuiltinEffect], sample_rate: u32) -> Result<(), String> {
+        let request = EffectRack::spatial_memory(effects, sample_rate);
+        if request.resident == 0 { return Ok(()); }
+        let resident = self.reserved.saturating_add(request.resident);
+        if resident.saturating_add(request.transient) > self.available {
+            return Err("spatial devices exceed the available audio memory. reduce ir size or raise the media budget in settings.".into());
+        }
+        self.reserved = resident;
+        Ok(())
+    }
+}
+
 /// The effect rack for one track's inserts. Live graphs share the track's
 /// parameter banks (created on first use, refreshed from the project);
 /// offline renders get private banks so a knob turned during an export
@@ -18,17 +40,19 @@ fn effect_rack(
     effects: &[BuiltinEffect],
     sample_rate: u32,
     tempo: daw_engine::beat_effects::RackTempo,
-) -> EffectRack {
+    spatial_budget: &mut SpatialBuildBudget,
+) -> Result<EffectRack, String> {
+    spatial_budget.reserve(effects, sample_rate)?;
     if !shared {
-        return EffectRack::prepare_with_tempo(effects, sample_rate, tempo);
+        return Ok(EffectRack::prepare_with_tempo(effects, sample_rate, tempo));
     }
-    EffectRack::prepare_shared_with_tempo(effects, sample_rate, tempo, |_, effect| {
+    Ok(EffectRack::prepare_shared_with_tempo(effects, sample_rate, tempo, |_, effect| {
         let bank = banks
             .entry((track_id, effect.uid))
             .or_insert_with(|| Arc::new(daw_engine::EffectParams::from_effect(effect)));
         bank.store_effect(effect);
         Arc::clone(bank)
-    })
+    }))
 }
 
 /// Structural identity of a MIDI track node's instrument for
@@ -46,44 +70,61 @@ fn midi_source_state_key(
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     track.id.hash(&mut hasher);
+    if let Some(rack) = Studio::instrument_rack(track) {
+        rack.uid.hash(&mut hasher);
+    }
     track.pitch_bend_range.hash(&mut hasher);
+    for effect in &track.midi_effects {
+        effect.uid.hash(&mut hasher);
+        effect.kind.hash(&mut hasher);
+        effect.enabled.hash(&mut hasher);
+    }
     match &track.instrument {
         None => "sine".hash(&mut hasher),
         Some(instrument) if instrument.native_device().is_some() => {
-            instrument.uid.hash(&mut hasher);
-            instrument.bank.hash(&mut hasher);
-            let mut sample = |reference: Option<&SampleRef>,
-                              region: Option<daw_core::PadRegion>| {
-                let frames = reference.and_then(|r| samples.frames(r, !enable_live));
-                frames
-                    .map_or(0, |frames| frames.as_ptr() as usize)
-                    .hash(&mut hasher);
-                // A sliced pad plays a span of a shared buffer: moving the
-                // span must replace the running node.
-                region.hash(&mut hasher);
-            };
-            if let Some(rack) = &instrument.drum_rack {
-                for pad in &rack.pads {
-                    sample(pad.sample.as_ref(), pad.region);
-                }
-            }
-            if let Some(sampler) = &instrument.sampler {
-                sample(sampler.sample.as_ref(), None);
-            }
+            hash_native_source(instrument, samples, enable_live, &mut hasher);
         }
         Some(_) => return daw_engine::graph::STATE_KEY_NEVER,
     }
-    match hasher.finish() {
+    nonzero_midi_state_key(hasher.finish())
+}
+
+fn hash_native_source(
+    instrument: &BuiltinInstrument,
+    samples: &mut NativeSampleCache,
+    enable_live: bool,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    instrument.uid.hash(hasher);
+    instrument.bank.hash(hasher);
+    let mut sample = |reference: Option<&SampleRef>, region: Option<daw_core::PadRegion>| {
+        reference.hash(hasher);
+        let frames = reference.and_then(|r| samples.frames(r, !enable_live));
+        frames.map_or(0, |frames| frames.as_ptr() as usize).hash(hasher);
+        // A sliced pad plays a span of a shared buffer.
+        region.hash(hasher);
+    };
+    if let Some(rack) = &instrument.drum_rack {
+        for pad in &rack.pads {
+            sample(pad.sample.as_ref(), pad.region);
+        }
+    }
+    if let Some(sampler) = &instrument.sampler {
+        sample(sampler.sample.as_ref(), None);
+    }
+}
+
+fn nonzero_midi_state_key(key: u64) -> u64 {
+    match key {
         0 | daw_engine::graph::STATE_KEY_NEVER => 1,
         key => key,
     }
 }
 
 /// What about a track's effect chain needs a rebuild when it changes.
-fn effect_chain_structure(
-    effects: &[BuiltinEffect],
-) -> Vec<(u64, BuiltinEffectKind, bool, Option<u64>)> {
-    effects.iter().map(BuiltinEffect::structure).collect()
+fn effect_chain_structure(effects: &[BuiltinEffect]) -> Vec<BuiltinEffect> {
+    effects.iter().map(BuiltinEffect::without_live_params).collect()
 }
 
 impl Studio {
@@ -102,6 +143,13 @@ impl Studio {
                 .iter()
                 .map(|effect| (MASTER_CHANNEL_KEY, effect.uid)),
         );
+        for track in &self.project.tracks {
+            for rack in &track.racks {
+                rack.visit_audio_effects(&mut |effect| {
+                    live.insert((track.id, effect.uid));
+                });
+            }
+        }
         self.effect_params.retain(|key, _| live.contains(key));
     }
 
@@ -110,9 +158,15 @@ impl Studio {
         let Some(effects) = self.effect_chain(track_id) else {
             return;
         };
-        for effect in effects {
+        let mut push = |effect: &BuiltinEffect| {
             if let Some(bank) = self.effect_params.get(&(track_id, effect.uid)) {
                 bank.store_effect(effect);
+            }
+        };
+        effects.iter().for_each(&mut push);
+        if let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) {
+            for rack in &track.racks {
+                rack.visit_audio_effects(&mut push);
             }
         }
     }
@@ -131,7 +185,7 @@ impl Studio {
     fn effect_chain_edited(
         &mut self,
         track_id: u64,
-        before: &[(u64, BuiltinEffectKind, bool, Option<u64>)],
+        before: &[BuiltinEffect],
     ) {
         self.dirty = true;
         let structural = self
@@ -165,6 +219,10 @@ impl Studio {
             for effect in &mut copy.master.effects {
                 *effect = effect.without_live_params();
             }
+            // Which A/B side is active is bookkeeping, not graph shape. Undo
+            // and redo clear the comparison slots, so ignore the persisted
+            // side here too or a knob-only A/B switch takes the rebuild path.
+            copy.ab_sides.clear();
             copy
         }
         before.tracks.len() == self.project.tracks.len()

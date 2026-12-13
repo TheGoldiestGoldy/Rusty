@@ -2,6 +2,12 @@
 
 **2026-12-03 07A local checkpoint:** Inherited FILTER resonance and BITCRUSHER wet automation overlays plus device lane authoring are in the isolated 07A working tree. Workspace 713 passed / 16 ignored, strict Clippy and release allocation 40 passed; headless graph handover matched an uninterrupted render after the crossfade. A 64-lane CPU comparison missed 443/11,250 deadlines even in the manual baseline on a loaded host; realtime capacity and human listening remain unqualified. Shared Git metadata is read-only, blocking fetch/commit/push. Schema 5 remains unmerged and owner-gated. See `docs/agent-reports/2026-12-03-07a-native-implementation-report.md`.
 
+**2026-12-07 VST3 integration checkpoint:** The retained plug-in branch has a scoped, owner-approved VST3 host patch. In-tree dual- and single-component Xvfb fixtures passed 20 editor cycles each for effects and instruments, with zero late or substituted blocks. See the [VST3 verification record](docs/agent-reports/2026-12-07-vst3-live-host-split.md).
+
+**2026-12-10 launch 290 LV2 checkpoint:** The isolated `daw-plugin-host` now discovers LV2 bundles with Lilv and hosts audio effects and MIDI instruments with Atom MIDI, `time:Position` transport, URID/options/worker/log, control-port parameters and POD state over the existing pipe bridge. `.lv2` bundles are listed and assignable in the Library. In-tree fixture tests, LSP Compressor Stereo and x42-dpl probes had zero fallback blocks; workspace 1068 passed / 36 ignored, strict Clippy and release `rt_no_alloc` 55 passed. Editors, file-backed state and export remain brief 300. Not merged or installed; independent review pending. See [the launch report](docs/agent-reports/2026-12-10-launch-290-lv2-hosting.md).
+
+**2026-12-03 isolated launch 03A:** Draft PR #55 integrates main `2c395230`. A VST3 worker checkpoint bounds editor-mutex acquisition and preserves the latest skipped automation values. Dry/silent blocks and VST3 controller ownership remain unresolved. See the [03A contention report](docs/agent-reports/2026-12-03-launch-03a-vst3-contention.md) for gates and reproduction.
+
 This public checkout includes the completed mic implementation and unfinished seek working state. Independent combined checks passed 164 tests including nine realtime allocation guards, with two opt-in tests ignored. The seek agent stopped before desktop/audio acceptance; mic headphone acceptance remains open. Beta 1 remains NO-GO. Read [current status](docs/PROJECT_STATUS.md) and [verification](docs/VERIFICATION.md) before historical handoff notes below. Local source-worktree paths describe provenance, not the public checkout location.
 
 **2026-12-01 isolated stage 03c (`resume/03c-export`):** Arrangement WAV export now compiles enabled CLAP/VST3 instruments and effects into the playback graph with fresh isolated instances restored from captured/current project state. The offline-only bridge waits with bounded deadlines; the writer trims the longest summed latency and extends by the longest summed finite track/group tail. Missing/hung/fallback workers and infinite tails fail without retaining a partial WAV. Workspace gates passed 502 tests with 10 opt-in tests ignored; release `rt_no_alloc` passed 26. Real headless PCM tests passed the installed LSP Limiter Stereo CLAP and checksum-verified official Surge XT 1.3.4 CLAP/VST3 fixtures, including a VST3 Arrangement export with a 96,000-frame tail at 48 kHz. No speaker listening or universal audio parity was established. Parameters/automation, editor windows and deep-clean profiling remain after this gate. The source worktree is isolated, but the commit attempt was blocked because the shared Git worktree metadata is mounted read-only; nothing was pushed, merged or installed.
@@ -22,6 +28,14 @@ You are an engineering agent working on **Rusty**, a native Rust-based Linux dig
 
 Project on connected workstation: `~/Projects/rust-daw/`.
 Known public repository intended for handoff: `https://github.com/TheGoldiestGoldy/Rustie`. The local checkout was observed with uncommitted files and no Git remote configured in the prior session; do not assume all work is on GitHub.
+
+## Design standard: read before any user-visible change
+
+Every design decision in Rusty follows the **rusty-design skill** at [`.agents/skills/rusty-design/SKILL.md`](.agents/skills/rusty-design/SKILL.md). That covers device and plug-in faces, menus, browsers, settings, dialogs, meters, icons, motion, UI copy, the website and the visuals in docs. The skill applies to every harness and model. Read it before you draw or change anything the user sees. Fill in its spec card for every device face, and put its rubric score and a screenshot of the running app in your report.
+
+The skill adapts the owner's Teenage Engineering design book ([`references/te-design-book.md`](.agents/skills/rusty-design/references/te-design-book.md)) to egui and the Ember/Grid tokens. Each page has one job and at most four controls, each wired by colour to the part it moves. Drawings move only with real state, and each screen has one idle detail. Shapes stay simple with no gradients, shadows or blur, and copy is lowercase and plain. Idle screens cost almost nothing to draw. Device faces use the control colours cobalt, amber, bone and ember (the owner's decision of 11 December 2026). Where the skill differs from older design notes in this file, the skill wins. Owner instructions and audio-thread safety still come first.
+
+Skill-aware harnesses discover the skill in `.agents/skills/` (Codex and others) and `.claude/skills/` (Claude Code), and in the local library at `~/.agents/skills/rusty-design/`. Agents in any other harness open the file directly.
 
 ## Historical milestones and verification notes
 
@@ -87,7 +101,7 @@ Known public repository intended for handoff: `https://github.com/TheGoldiestGol
 8. Improve effects, automation, warping, streaming/resampling and production-ready metering after the minimum recording/playback path is stable.
 
 **P2: visual polish matching the approved concept.**
-9. Maintain near-black/orange Midnight Ember. Improve original vector icons, waveform drawing, track meters, responsiveness, panel splits, keyboard shortcuts, hover/selected states and accessibility. Optional GPU blur/glow must be performant and must not compromise audio deadlines. Never copy Ableton logos, proprietary artwork, exact branding, bundled sounds, code or trade dress.
+9. Maintain near-black/orange Midnight Ember, now governed by the [rusty-design skill](.agents/skills/rusty-design/SKILL.md). Improve original vector icons, waveform drawing, track meters, responsiveness, panel splits, keyboard shortcuts, hover/selected states and accessibility. Do not add blur; glow follows the skill's rule (only on the one bright moving thing) and must not compromise audio deadlines. Never copy Ableton logos, proprietary artwork, exact branding, bundled sounds, code or trade dress.
 10. Do not claim the concept mockup is the actual app. When presenting visuals, provide **verified captures of the running compiled application**, with a working file/URL. Screenshots are evidence of appearance, not of correct audio or interactions.
 
 ## How to begin a session

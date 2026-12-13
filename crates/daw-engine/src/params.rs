@@ -136,7 +136,7 @@ impl Linear {
 }
 
 /// Graph-local segment ramp layered over a knob's existing manual glide.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct AutomatedLinear {
     manual: Linear,
     automation: Option<Linear>,
@@ -174,6 +174,21 @@ impl AutomatedLinear {
 
     pub fn copy_manual_from(&mut self, other: &Self) {
         self.manual = other.manual;
+    }
+
+    pub fn current(&self) -> f32 {
+        self.automation
+            .as_ref()
+            .map_or(self.manual.value, |ramp| ramp.value)
+    }
+
+    pub fn is_automated(&self) -> bool {
+        self.automation.is_some()
+    }
+
+    /// True while either the manual glide or an automation ramp is in motion.
+    pub fn moving(&self) -> bool {
+        self.manual.moving() || self.automation.as_ref().is_some_and(|ramp| ramp.moving())
     }
 
     #[inline]
@@ -228,6 +243,99 @@ impl Geometric {
             };
         }
         self.value
+    }
+}
+
+/// Preserve the original manual gain glide while automating in dB
+/// (geometric amplitude). The overlay never writes the shared UI bank.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AutomatedGain {
+    manual: GainGlide,
+    automation: Option<Geometric>,
+}
+#[derive(Clone, Copy, Debug)]
+enum GainGlide {
+    Geometric(Geometric),
+    Linear(Linear),
+}
+impl GainGlide {
+    fn value(self) -> f32 {
+        match self {
+            Self::Geometric(r) => r.value,
+            Self::Linear(r) => r.value,
+        }
+    }
+    fn target(self) -> f32 {
+        match self {
+            Self::Geometric(r) => r.target,
+            Self::Linear(r) => r.target,
+        }
+    }
+    fn set_target(&mut self, value: f32, frames: u32) {
+        match self {
+            Self::Geometric(r) => r.set_target(value, frames),
+            Self::Linear(r) => r.set_target(value, frames),
+        }
+    }
+    fn reset(&mut self, value: f32) {
+        *self = match self {
+            Self::Geometric(_) => Self::Geometric(Geometric::new(value)),
+            Self::Linear(_) => Self::Linear(Linear::new(value)),
+        };
+    }
+    fn next(&mut self) -> f32 {
+        match self {
+            Self::Geometric(r) => r.next(),
+            Self::Linear(r) => r.next(),
+        }
+    }
+}
+impl AutomatedGain {
+    pub fn new(value: f32) -> Self {
+        Self {
+            manual: GainGlide::Geometric(Geometric::new(value)),
+            automation: None,
+        }
+    }
+    pub fn linear(value: f32) -> Self {
+        Self {
+            manual: GainGlide::Linear(Linear::new(value)),
+            automation: None,
+        }
+    }
+    pub fn set_manual(&mut self, value: f32, frames: u32) {
+        self.manual.set_target(value, frames);
+    }
+    pub fn automate(&mut self, value: f32, frames: u32) {
+        if frames == 0 {
+            self.automation = Some(Geometric::new(value));
+        } else {
+            self.automation
+                .get_or_insert_with(|| Geometric::new(self.manual.value()))
+                .set_target(value, frames);
+        }
+    }
+    pub fn clear(&mut self, frames: u32) {
+        if let Some(ramp) = self.automation.take() {
+            let target = self.manual.target();
+            self.manual.reset(ramp.value);
+            self.manual.set_target(target, frames);
+        }
+    }
+    pub fn copy_manual_from(&mut self, other: &Self) {
+        self.manual = other.manual;
+    }
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> f32 {
+        self.automation
+            .as_ref()
+            .map_or_else(|| self.manual.value(), |ramp| ramp.value)
+    }
+
+    #[inline]
+    pub fn next(&mut self) -> f32 {
+        let manual = self.manual.next();
+        self.automation.as_mut().map_or(manual, Geometric::next)
     }
 }
 

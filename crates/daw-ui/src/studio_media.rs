@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use daw_engine::media::{AssetId, MediaMemory, StreamedAsset};
+
+enum LiveMediaClip {
+    Arrangement { id: u64, placement: daw_engine::LaneClipPlacement },
+    Session(Box<Clip>),
+}
+
+#[derive(Default)]
+struct PreparedLiveMedia {
+    arrangement: HashMap<u64, daw_engine::StreamedLaneClip>,
+    session: HashMap<u64, daw_engine::session::SessionVoice>,
+}
+
+impl PreparedLiveMedia {
+    fn account_windows(&self, memory: &mut MediaMemory) {
+        for clip in self.arrangement.values() {
+            clip.account_windows(memory);
+        }
+        for clip in self.session.values() {
+            clip.account_windows(memory);
+        }
+    }
+
+    fn include(&mut self, other: Self) {
+        self.arrangement.extend(other.arrangement);
+        self.session.extend(other.session);
+    }
+}
+
+impl Studio {
+    fn arrangement_audio_placement(
+        &self,
+        clip: &Clip,
+        audio: &AudioClip,
+    ) -> Result<daw_engine::LaneClipPlacement, String> {
+        let start_frame = self
+            .project
+            .tempo_map
+            .sample_frame_at(clip.start, self.sample_rate)
+            .map_err(|error| error.to_string())?
+            .saturating_add_signed(audio_placement_offset_frames(audio, self.sample_rate));
+        let saved_map = audio.warp.as_ref().and_then(|warp| warp.map.as_ref());
+        let musical_end = self.tick_to_frame(clip.start.ticks().saturating_add(clip.duration.ticks()));
+        let mut end_frame = musical_end;
+        let mut offset = audio.source_offset_frames;
+        if saved_map.is_some() || audio.timing_warp_settings().is_some_and(|warp| warp.follow_tempo) {
+            // Mapped trims are stored at the map reference rate. Translate the
+            // complete mapped window together when the clip has a sample nudge.
+            let musical_start = self.tick_to_frame(clip.start.ticks());
+            end_frame = start_frame.saturating_add(musical_end.saturating_sub(musical_start));
+        }
+        if let Some(map) = saved_map {
+            offset = map.tick_to_source(0, self.sample_rate).ok_or("invalid mapped source offset")?;
+        }
+        Ok(daw_engine::LaneClipPlacement {
+            start_frame,
+            end_frame,
+            source_offset_frames: offset,
+            gain: audio.gain,
+            fade_in_frames: u64::from(audio.fade_in_ms) * u64::from(self.sample_rate) / 1000,
+            fade_out_frames: u64::from(audio.fade_out_ms) * u64::from(self.sample_rate) / 1000,
+            // No stored fade keeps the legacy plain sum. Some(0) asks for the
+            // whole overlap; a positive value picks a shorter fade ending at
+            // the overlap's end.
+            crossfade_frames: match audio.crossfade_in_ms {
+                None => 0,
+                Some(0) => u64::MAX,
+                Some(ms) => u64::from(ms) * u64::from(self.sample_rate) / 1000,
+            },
+            crossfade_curve: audio.crossfade_curve,
+            play: daw_engine::ClipPlayback::new(audio.reversed, audio.playback_rate()),
+        })
+    }
+
+    fn session_audio_placement(
+        &self,
+        clip: &Clip,
+        audio: &AudioClip,
+    ) -> daw_engine::LaneClipPlacement {
+        let loop_frames = self.tick_to_frame(clip.session_loop_ticks()).max(1);
+        let min_fade = 32.min(loop_frames / 2);
+        daw_engine::LaneClipPlacement {
+            start_frame: self.playhead_frame,
+            end_frame: self.playhead_frame.saturating_add(loop_frames),
+            source_offset_frames: audio.source_offset_frames,
+            gain: audio.gain,
+            fade_in_frames: (u64::from(audio.fade_in_ms) * u64::from(self.sample_rate) / 1000)
+                .max(min_fade),
+            fade_out_frames: (u64::from(audio.fade_out_ms) * u64::from(self.sample_rate) / 1000)
+                .max(min_fade),
+            crossfade_frames: 0,
+            crossfade_curve: audio.crossfade_curve,
+            play: daw_engine::ClipPlayback::new(audio.reversed, audio.playback_rate()),
+        }
+    }
+
+    fn frozen_placement(end_frame: u64) -> daw_engine::LaneClipPlacement {
+        daw_engine::LaneClipPlacement {
+            start_frame: 0,
+            end_frame,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+            play: daw_engine::ClipPlayback::NORMAL,
+        }
+    }
+
+    fn prepare_streamed_clips(
+        &self,
+        path: &Path,
+        clips: &[LiveMediaClip],
+        asset: &Arc<StreamedAsset>,
+    ) -> Result<PreparedLiveMedia, String> {
+        let mut prepared = PreparedLiveMedia::default();
+        if clips.is_empty() {
+            return Ok(prepared);
+        }
+        let (_, transport) = self
+            .media_transport
+            .as_ref()
+            .ok_or("audio media reader is unavailable")?;
+        let loop_start = self
+            .project
+            .arrangement_loop
+            .filter(|range| range.active())
+            .map(|range| self.tick_to_frame(range.start.ticks()));
+        let error = |error| format!("{}: {error}", path.display());
+        for clip in clips {
+            match clip {
+                LiveMediaClip::Session(clip) => {
+                    let ClipKind::Audio(audio) = &clip.kind else { continue };
+                    let placement = self.session_audio_placement(clip, audio);
+                    let voice = daw_engine::session::SessionVoice::new(clip)
+                        .with_streamed_audio(asset, transport, placement)
+                        .map_err(error)?;
+                    prepared.session.insert(clip.id, voice);
+                }
+                LiveMediaClip::Arrangement { id, placement } => {
+                    let voice = daw_engine::StreamedLaneClip::new(
+                        *placement,
+                        asset,
+                        transport,
+                        self.playhead_frame,
+                        loop_start,
+                    )
+                    .map_err(error)?;
+                    prepared.arrangement.insert(*id, voice);
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// Plan the candidate's actual windows before building effects or posting
+    /// the graph. Every alias of demoted PCM changes together on success.
+    fn prepare_live_media(&mut self, session: bool) -> Result<PreparedLiveMedia, String> {
+        let mut clips = HashMap::<AssetId, Vec<LiveMediaClip>>::new();
+        for track in &self.project.tracks {
+            if !session && let Some(frozen) = &track.frozen {
+                let path = self.frozen_media_path(frozen);
+                let Some(media) = self.media.get(&path) else {
+                    continue;
+                };
+                clips.entry(media.asset.id()).or_default().push(LiveMediaClip::Arrangement {
+                    id: track.id,
+                    placement: Self::frozen_placement(media.frames()),
+                });
+                continue;
+            }
+            if track.kind != TrackKind::Audio {
+                continue;
+            }
+            for clip in track.playback_clips(session) {
+                if let ClipKind::Audio(audio) = &clip.kind
+                    && let Some(media) = self.media.get(&audio.source)
+                {
+                    let clip = if session || clip.session_capture.is_some() {
+                        LiveMediaClip::Session(Box::new(clip.clone()))
+                    } else {
+                        LiveMediaClip::Arrangement {
+                            id: clip.id,
+                            placement: self.arrangement_audio_placement(clip, audio)?,
+                        }
+                    };
+                    clips.entry(media.asset.id()).or_default().push(clip);
+                }
+            }
+        }
+        let mut prepared = PreparedLiveMedia::default();
+        let mut assets = HashMap::new();
+        for (path, media) in &self.media {
+            let id = media.asset.id();
+            assets
+                .entry(id)
+                .and_modify(|(saved_path, asset): &mut (PathBuf, Arc<AudioAsset>)| {
+                    if matches!(asset.as_ref(), AudioAsset::Resident(_))
+                        && matches!(media.asset.as_ref(), AudioAsset::Streamed(_))
+                    {
+                        saved_path.clone_from(path);
+                        Arc::clone_from(asset, &media.asset);
+                    }
+                })
+                .or_insert_with(|| (path.clone(), Arc::clone(&media.asset)));
+        }
+        let budget = self.settings.media_budget_bytes();
+        let streaming_enabled = self.media_loader.streaming_enabled();
+        let will_stream = clips
+            .keys()
+            .any(|id| matches!(assets[id].1.as_ref(), AudioAsset::Streamed(_)));
+        if will_stream
+            && self.media_transport.as_ref().map(|(rate, _)| *rate) != Some(self.sample_rate)
+        {
+            self.media_transport = Some((self.sample_rate, MediaTransport::new(self.sample_rate)));
+        }
+        for (id, clip_group) in &clips {
+            let (path, asset) = &assets[id];
+            if let AudioAsset::Streamed(asset) = asset.as_ref() {
+                prepared.include(self.prepare_streamed_clips(path, clip_group, asset)?);
+            }
+        }
+        if !streaming_enabled {
+            return Ok(prepared);
+        }
+        let mut memory = Self::candidate_media_memory(&assets, &prepared);
+        let mut demotion_error = None;
+        let mut replacements = HashMap::new();
+        for media in self.media.values() {
+            let (_, asset) = &assets[&media.asset.id()];
+            if matches!(media.asset.as_ref(), AudioAsset::Resident(_))
+                && matches!(asset.as_ref(), AudioAsset::Streamed(_))
+            {
+                replacements.insert(
+                    media.asset.id(),
+                    Self::prepare_audio_asset(Arc::clone(asset)),
+                );
+            }
+        }
+        if memory.bytes() > budget {
+            let mut candidates: Vec<_> = assets
+                .iter()
+                .filter_map(|(&id, (path, asset))| {
+                    if let AudioAsset::Resident(resident) = asset.as_ref()
+                        && resident.frames.len() as u64 > u64::from(self.sample_rate) * 2
+                    {
+                        return Some((
+                            std::cmp::Reverse(resident.frames.len()),
+                            path.clone(),
+                            id,
+                            Arc::clone(resident),
+                        ));
+                    }
+                    None
+                })
+                .collect();
+            // Asset paths break ties deterministically. Clip copies do not
+            // change an asset's position in this ordering.
+            candidates.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+            for (_, path, id, resident) in candidates {
+                if memory.bytes() <= budget {
+                    break;
+                }
+                let replacement = match self.media_loader.demote(&path, &resident) {
+                    Ok(replacement) => replacement,
+                    Err(error) => {
+                        demotion_error =
+                            Some(format!("could not stream {}: {error}.", path.display()));
+                        continue;
+                    }
+                };
+                if clips.contains_key(&id)
+                    && self.media_transport.as_ref().map(|(rate, _)| *rate)
+                        != Some(self.sample_rate)
+                {
+                    self.media_transport =
+                        Some((self.sample_rate, MediaTransport::new(self.sample_rate)));
+                }
+                let AudioAsset::Streamed(asset) = replacement.as_ref() else {
+                    unreachable!("demotion produces a disk asset")
+                };
+                let extra = self.prepare_streamed_clips(
+                    &path,
+                    clips.get(&id).map_or(&[], Vec::as_slice),
+                    asset,
+                )?;
+                let old = assets
+                    .insert(id, (path.clone(), Arc::clone(&replacement)))
+                    .expect("resident candidate exists");
+                let mut next = Self::candidate_media_memory(&assets, &prepared);
+                extra.account_windows(&mut next);
+                if next.bytes() < memory.bytes() {
+                    replacements.insert(id, Self::prepare_audio_asset(replacement));
+                    memory = next;
+                    prepared.include(extra);
+                } else {
+                    assets.insert(id, old);
+                }
+            }
+        }
+        if memory.bytes() > budget {
+            let budget_error = format!(
+                "prepared audio needs {:.1} MB. raise the media budget in settings > audio ({} MB).",
+                memory.bytes() as f64 / (1024.0 * 1024.0),
+                self.settings.media_budget_mb
+            );
+            return Err(demotion_error.map_or_else(
+                || budget_error.clone(),
+                |error| format!("{budget_error} {error}"),
+            ));
+        }
+        for replacement in replacements.values() {
+            self.media_loader.remember_demotion(&replacement.asset);
+        }
+        for media in self.media.values_mut() {
+            if let Some(replacement) = replacements.get(&media.asset.id()) {
+                *media = replacement.clone();
+            }
+        }
+        if let Some((_, previous)) = &self.media_other_rate {
+            for media in previous.values() {
+                memory.include_asset(&media.asset);
+            }
+            if memory.bytes() > budget {
+                self.media_other_rate = None;
+            }
+        }
+        Ok(prepared)
+    }
+
+    fn candidate_media_memory(
+        assets: &HashMap<AssetId, (PathBuf, Arc<AudioAsset>)>,
+        voices: &PreparedLiveMedia,
+    ) -> MediaMemory {
+        let mut memory = MediaMemory::default();
+        for (_, asset) in assets.values() {
+            memory.include_asset(asset);
+        }
+        voices.account_windows(&mut memory);
+        memory
+    }
+
+    fn media_retained_bytes(&self) -> std::io::Result<usize> {
+        let previous = self
+            .media_other_rate
+            .iter()
+            .flat_map(|(_, media)| media.values());
+        let mut resident = MediaMemory::default();
+        let mut streamed = std::collections::HashSet::new();
+        let mut bytes = 0_usize;
+        for media in self.media.values().chain(previous) {
+            match media.asset.as_ref() {
+                AudioAsset::Resident(_) => resident.include_asset(&media.asset),
+                AudioAsset::Streamed(_) if streamed.insert(media.asset.id()) => {
+                    bytes = bytes.saturating_add(media.asset.retained_pcm_bytes()?);
+                }
+                AudioAsset::Streamed(_) => {}
+            }
+        }
+        Ok(bytes.saturating_add(resident.bytes()))
+    }
+
+    fn set_media_streaming(&mut self, streaming: bool) -> Result<(), String> {
+        if streaming == self.settings.media_streaming {
+            return Ok(());
+        }
+        let mut loader = Self::new_media_loader(streaming);
+        let mut media = HashMap::new();
+        // Stage reloads before changing the preference or the running graph.
+        for path in self.media.keys() {
+            media.insert(
+                path.clone(),
+                Self::prepare_audio_file(&mut loader, path, self.sample_rate)?,
+            );
+        }
+        self.settings
+            .save("media-streaming", if streaming { "1\n" } else { "0\n" })?;
+        self.settings.media_streaming = streaming;
+        self.media_loader = loader;
+        self.media = media;
+        self.media_other_rate = None;
+        self.restart_for_edit();
+        Ok(())
+    }
+
+    fn settings_media(&mut self, ui: &mut egui::Ui) {
+        eg_group_row(ui, "media", None);
+        ui.add_space(4.0);
+        let recording = self.recorder.is_some() || self.midi_take.is_some();
+        let forced_resident = std::env::var_os("RUSTIE_STREAMING").as_deref() == Some("0".as_ref());
+        let active = self.media_loader.streaming_enabled();
+        let streaming = ui.add_enabled_ui(!forced_resident && !recording, |ui| {
+            eg_key(ui, "settings-streaming", Vec2::new(150.0, 28.0),
+                if active { "DISK STREAMING ON" } else { "DISK STREAMING OFF" }, active, EgKeyStyle::Toggle)
+                .help("DISK STREAMING", "stream long files and demote resident media at the budget. turning this off keeps decoded audio in ram.")
+        }).inner;
+        self.settings_anchor(ui, "disk streaming", streaming.rect);
+        if streaming.clicked()
+            && let Err(error) = self.set_media_streaming(!active)
+        {
+            self.error = Some(error);
+        }
+        if forced_resident {
+            ui.label("rustie_streaming=0 forces resident audio.");
+        }
+        let mut budget = self.settings.media_budget_mb;
+        let budget_response = ui.add_enabled_ui(self.media_loader.streaming_enabled() && !recording, |ui| {
+            egui::ComboBox::from_id_salt("settings-media-budget").selected_text(format!("{budget} MB"))
+                .show_ui(ui, |ui| for mb in MEDIA_BUDGET_MB { ui.selectable_value(&mut budget, mb, format!("{mb} MB")); })
+                .response.help("MEDIA BUDGET", "limit shared resident pcm and prepared heads at the next live graph compilation. read-ahead rings are separate.")
+        }).inner;
+        self.settings_anchor(ui, "media budget", budget_response.rect);
+        if budget != self.settings.media_budget_mb {
+            match self
+                .settings
+                .save("media-budget-mb", &format!("{budget}\n"))
+            {
+                Ok(()) => self.settings.media_budget_mb = budget,
+                Err(error) => self.error = Some(error),
+            }
+        }
+        let usage = self.media_retained_bytes().map_or_else(
+            |_| "audio ram unavailable".into(),
+            |bytes| {
+                let mb = bytes as f64 / (1024.0 * 1024.0);
+                if self.media_loader.streaming_enabled() {
+                    format!(
+                        "audio ram {mb:.1} MB / {} MB",
+                        self.settings.media_budget_mb
+                    )
+                } else {
+                    format!("audio ram {mb:.1} MB")
+                }
+            },
+        );
+        let ram = ui.label(egui::RichText::new(usage).font(eg_mono(11.0)))
+            .help("AUDIO RAM", "unique resident pcm and prepared streaming windows. read-ahead rings, effects and offline renders are separate.");
+        self.settings_anchor(ui, "audio ram", ram.rect);
+    }
+}
+
+#[derive(Clone)]
+struct CachedPeaks {
+    bucket_frames: u64,
+    first_bucket: u64,
+    peaks: Arc<[f32]>,
+}
+
+impl CachedPeaks {
+    fn amplitude(&self, first: u64, last: u64) -> f32 {
+        let start = (first / self.bucket_frames).saturating_sub(self.first_bucket) as usize;
+        let end = (last / self.bucket_frames)
+            .saturating_sub(self.first_bucket)
+            .saturating_add(1) as usize;
+        self.peaks
+            .get(start..end.min(self.peaks.len()))
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .fold(0.0, f32::max)
+    }
+}
+
+impl PreparedAudio {
+    /// Choose a mip for the visible source interval. Cache a bounded padded
+    /// window so a small scroll or an unchanged repaint reuses the same read.
+    fn waveform_peaks(&self, first: u64, last: u64, columns: usize) -> Option<CachedPeaks> {
+        let (first, last) = (first.min(last), first.max(last));
+        let frames_per_column = last
+            .saturating_sub(first)
+            .saturating_add(1)
+            .div_ceil(columns.max(1) as u64);
+        let AudioAsset::Streamed(asset) = self.asset.as_ref() else {
+            return Some(CachedPeaks {
+                bucket_frames: (self.frames() / 1200).max(1),
+                first_bucket: 0,
+                peaks: Arc::clone(&self.peaks),
+            });
+        };
+        let file = asset.peaks();
+        let level = (0..file.level_count())
+            .rev()
+            .find(|&level| {
+                file.frames_per_bucket(level)
+                    .is_some_and(|span| span <= frames_per_column)
+            })
+            .unwrap_or(0);
+        let bucket_frames = file.frames_per_bucket(level)?;
+        let first_bucket = first / bucket_frames;
+        let last_bucket = last / bucket_frames;
+        let mut windows = self.peak_windows.borrow_mut();
+        if let Some(index) = windows.iter().position(|window| {
+            window.bucket_frames == bucket_frames
+                && window.first_bucket <= first_bucket
+                && last_bucket < window.first_bucket + window.peaks.len() as u64
+        }) {
+            let window = windows.remove(index);
+            windows.push(window.clone());
+            return Some(window);
+        }
+        const ALIGN: u64 = 64;
+        const WINDOWS: usize = 8;
+        let start = first_bucket / ALIGN * ALIGN;
+        let end = last_bucket
+            .saturating_add(1)
+            .div_ceil(ALIGN)
+            .saturating_mul(ALIGN)
+            .min(file.peak_count(level)?);
+        let mut peaks = vec![Peak::default(); usize::try_from(end.saturating_sub(start)).ok()?];
+        let read = file.read(level, start, &mut peaks).ok()?;
+        let window = CachedPeaks {
+            bucket_frames,
+            first_bucket: start,
+            peaks: peaks[..read].iter().map(peak_amplitude).collect(),
+        };
+        if windows.len() == WINDOWS {
+            windows.remove(0);
+        }
+        windows.push(window.clone());
+        Some(window)
+    }
+}
+
+fn peak_amplitude(peak: &Peak) -> f32 {
+    peak.left_min
+        .abs()
+        .max(peak.left_max.abs())
+        .max(peak.right_min.abs())
+        .max(peak.right_max.abs())
+}
+
+/// Visible source columns, including source offset, reverse and varispeed.
+/// Both views draw from the same resident overview or streamed pyramid.
+fn clip_waveform_columns(
+    media: &PreparedAudio,
+    audio: &AudioClip,
+    visible: std::ops::Range<f32>,
+    clip_x: f32,
+    frames_per_pixel: f64,
+    length_frames: u64,
+) -> Vec<(f32, f32)> {
+    let width = visible.end - visible.start;
+    if media.frames() == 0 || !width.is_finite() || width <= 0.0 {
+        return Vec::new();
+    }
+    let columns = ((width / 3.0) as usize).clamp(1, 550);
+    let step = width / columns as f32;
+    let span = (f64::from(step) * frames_per_pixel * audio.playback_rate()).ceil() as u64;
+    let ranges: Vec<_> = (0..columns)
+        .filter_map(|column| {
+            let x = visible.start + column as f32 * step;
+            let start = audio_clip_preview_source_frame(
+                audio,
+                x,
+                clip_x,
+                frames_per_pixel,
+                length_frames,
+                media.frames(),
+            )?;
+            let extent = span.saturating_sub(1);
+            let (first, last) = if audio.reversed {
+                (start.saturating_sub(extent), start)
+            } else {
+                (start, start.saturating_add(extent).min(media.frames() - 1))
+            };
+            Some((x, first, last))
+        })
+        .collect();
+    let Some(first) = ranges.iter().map(|&(_, first, _)| first).min() else {
+        return Vec::new();
+    };
+    let last = ranges
+        .iter()
+        .map(|&(_, _, last)| last)
+        .max()
+        .unwrap_or(first);
+    let window = media.waveform_peaks(first, last, ranges.len());
+    ranges
+        .iter()
+        .map(|&(x, first, last)| {
+            (
+                x,
+                window
+                    .as_ref()
+                    .map_or(0.0, |peaks| peaks.amplitude(first, last)),
+            )
+        })
+        .collect()
+}
+
+struct WaveformViewport {
+    visible: std::ops::Range<f32>,
+    clip_x: f32,
+    frames_per_pixel: f64,
+    length_frames: u64,
+}
+
+/// Waveform placement for a mapped warp clip. The saved source/tick map and
+/// project TempoMap define the same source frame that the render schedule uses.
+fn mapped_clip_waveform_columns(
+    media: &PreparedAudio,
+    map: &daw_core::WarpMap,
+    clip_start: MusicalTime,
+    tempo_map: &daw_core::TempoMap,
+    sample_rate: u32,
+    viewport: WaveformViewport,
+) -> Vec<(f32, f32)> {
+    let WaveformViewport { visible, clip_x, frames_per_pixel, length_frames } = viewport;
+    let width = visible.end - visible.start;
+    if media.frames() == 0 || !width.is_finite() || width <= 0.0 || sample_rate == 0 {
+        return Vec::new();
+    }
+    let clip_frame = match tempo_map.sample_frame_at(clip_start, sample_rate) {
+        Ok(frame) => frame,
+        Err(_) => return Vec::new(),
+    };
+    let columns = ((width / 3.0) as usize).clamp(1, 550);
+    let step = width / columns as f32;
+    let source_at = |x: f32| -> Option<u64> {
+        let relative = (f64::from(x - clip_x) * frames_per_pixel).round();
+        if !relative.is_finite() || relative < 0.0 || relative > length_frames as f64 {
+            return None;
+        }
+        let frame = clip_frame.checked_add(relative as u64)?;
+        let tick = tempo_map.tick_at_frame(frame, sample_rate).ok()?;
+        map.tick_to_source(tick.checked_sub(clip_start.ticks())?, sample_rate)
+    };
+    let ranges: Vec<_> = (0..columns).filter_map(|column| {
+        let x = visible.start + column as f32 * step;
+        let start = source_at(x)?;
+        let end = source_at((x + step).min(visible.end)).unwrap_or(start);
+        let first = start.min(end).min(media.frames() - 1);
+        let last = start.max(end).min(media.frames() - 1);
+        Some((x, first, last))
+    }).collect();
+    let Some(first) = ranges.iter().map(|&(_, first, _)| first).min() else {
+        return Vec::new();
+    };
+    let last = ranges.iter().map(|&(_, _, last)| last).max().unwrap_or(first);
+    let window = media.waveform_peaks(first, last, ranges.len());
+    ranges.iter().map(|&(x, first, last)| (
+        x,
+        window.as_ref().map_or(0.0, |peaks| peaks.amplitude(first, last)),
+    )).collect()
+}
+
+fn arrangement_warp_supported(audio: &AudioClip, prepared: &PreparedAudio) -> bool {
+    audio.stretch_settings().is_some()
+        || (audio.beats_settings().is_some()
+            && matches!(prepared.asset.as_ref(), AudioAsset::Resident(_)))
+}
+
+/// True when a requested timing warp cannot render in Arrangement.
+fn warp_unavailable(media: &HashMap<PathBuf, PreparedAudio>, audio: &AudioClip) -> bool {
+    audio.warp_requested()
+        && !media
+            .get(&audio.source)
+            .is_some_and(|prepared| arrangement_warp_supported(audio, prepared))
+}

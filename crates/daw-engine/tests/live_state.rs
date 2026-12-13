@@ -320,7 +320,11 @@ fn session_graph(b_clips: u64, a_never: bool) -> AudioGraph {
             muted: false,
         }])),
         scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
         groove: None,
+        color: None,
     };
     let mut builder = GraphBuilder::new(48_000);
     // The UI resumes the playing clip from the playhead at every compile;

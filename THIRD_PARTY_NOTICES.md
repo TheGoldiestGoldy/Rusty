@@ -22,11 +22,16 @@ python3 scripts/generate-third-party-notices.py
 
 | Asset | Licence | Source | Licence file |
 |---|---|---|---|
-| Archivo Medium, Archivo Expanded ExtraBold | SIL OFL 1.1 | The Archivo Project Authors (Omnibus-Type), via Google Fonts | `assets/fonts/OFL-Archivo.txt` |
-| IBM Plex Mono Regular and Medium | SIL OFL 1.1 | IBM Corp., via Google Fonts | `assets/fonts/OFL-IBMPlexMono.txt` |
+| Familjen Grotesk Medium and Bold | SIL OFL 1.1 | The Familjen Grotesk Project Authors, via Google Fonts | `assets/fonts/OFL-FamiljenGrotesk.txt` |
+| Doto Black | SIL OFL 1.1 | The Doto Project Authors (Oliver Lalan), via Google Fonts | `assets/fonts/OFL-Doto.txt` |
+| Red Hat Mono Regular and Medium | SIL OFL 1.1 | The Red Hat Project Authors, via Google Fonts | `assets/fonts/OFL-RedHatMono.txt` |
 | egui default fonts (Hack, Ubuntu Light, Noto Emoji, emoji-icon-font) | MIT/Apache-2.0, OFL-1.1, Ubuntu Font Licence 1.0 | `epaint_default_fonts` crate | in `THIRD_PARTY_LICENSES.txt` |
 
 The fonts are unmodified, and none is sold on its own. See `assets/fonts/README.md`.
+
+## Time stretch and pitch shift: Signalsmith Stretch (MIT)
+
+`crates/daw-stretch` vendors the header-only **Signalsmith Stretch** by Geraint Luff / Signalsmith Audio Ltd (https://github.com/Signalsmith-Audio/signalsmith-stretch, commit `88061fd`) and its **Signalsmith Linear** FFT headers (https://github.com/Signalsmith-Audio/linear, commit `7bb1c8f`), both MIT. The headers are unmodified; the licence texts travel with them in `crates/daw-stretch/vendor/`, and the commit and SHA-256 record is `crates/daw-stretch/vendor/VENDORED.md`. The crate is linked into shipped binaries through `daw-engine`; libstdc++ is linked statically (`cpp_link_stdlib_static(true)`), so release binaries need no system libstdc++ at run time. The GCC Runtime Library Exception applies to the linked runtime.
 
 ## Built-in instruments: mda plug-ins (MIT)
 
@@ -59,6 +64,10 @@ The five drum kits (Boom, Punch, Tight, Dust, Steel) are synthesised in code by 
 ## MPL-2.0 components
 
 Rusty uses the Symphonia audio decoders (`symphonia` and `symphonia-*` 0.5.5), which are licensed under MPL-2.0. They are used unmodified from crates.io. Their source is available at https://github.com/pdeljanov/Symphonia and on crates.io at the exact versions pinned in `Cargo.lock`. The MPL-2.0 text is included in `THIRD_PARTY_LICENSES.txt`.
+
+## Patched VST3 host
+
+Rusty builds the `vst3-host` 0.11.1 MIT-licensed source with a local scoped processor/controller patch. Upstream provenance and the original licence are recorded in [the vendored copy](third_party/vst3-host/RUSTY-PATCH.md).
 
 ## Public-domain components
 

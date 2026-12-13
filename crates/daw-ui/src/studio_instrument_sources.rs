@@ -20,9 +20,14 @@ impl Studio {
     }
 
     fn prune_instrument_handles(&mut self) {
-        let keys: std::collections::HashSet<_> = self.project.tracks.iter()
+        let mut keys: std::collections::HashSet<_> = self.project.tracks.iter()
             .filter_map(|track| Some((track.id, track.instrument.as_ref()?.uid)))
             .collect();
+        for track in &self.project.tracks {
+            for rack in &track.racks {
+                rack.visit_native_instruments(&mut |device| { keys.insert((track.id, device.uid)); });
+            }
+        }
         self.lnf1_handles.retain(|key, _| keys.contains(key));
         self.native_handles.retain(|key, _| keys.contains(key));
         self.drum_rack_handles.retain(|key, _| keys.contains(key));
@@ -36,6 +41,15 @@ impl Studio {
         self.drum_rack_handles.clear();
         self.sampler_handles.clear();
         self.multi_handles.clear();
+    }
+
+    fn can_assign_flat_instrument(&mut self, track_id: u64) -> bool {
+        let uses_rack = self.project.tracks.iter().find(|track| track.id == track_id)
+            .and_then(Self::instrument_rack).is_some();
+        if uses_rack {
+            self.status = "select a chain inside the instrument rack to choose an instrument".into();
+        }
+        !uses_rack
     }
 }
 
@@ -56,6 +70,65 @@ struct InstrumentSources<'a> {
 }
 
 impl InstrumentSources<'_> {
+    fn build_rack_instrument(
+        &mut self,
+        track: &Track,
+        instrument: &RackInstrument,
+        id: u32,
+        enable_live: bool,
+    ) -> Result<NodeSpec, String> {
+        let mut node = NodeSpec::midi(id);
+        match instrument {
+            RackInstrument::Sine => {}
+            RackInstrument::Native(device) => {
+                // Rack SoundFonts have no flat UI preset handle to repoint.
+                let source = self.build(track.id, device, id, enable_live && device.native_device().is_some());
+                let source = match source {
+                    Some(source) => source,
+                    // This is the flat MIDI instrument's existing live fallback.
+                    // Keep the lane running while its real instrument loads.
+                    None if enable_live => Source::midi_sine(),
+                    None => return Err(format!("could not prepare {} in the rack on '{}'", device.preset, track.name)),
+                };
+                node.state_key = self.rack_source_state_key(track, device, enable_live);
+                node.source = match source {
+                    Source::SoundFont { instrument } if device.native_device().is_some() => Source::SoundFont {
+                        instrument: daw_engine::instruments::AutomatedInstrument::wrap(device, instrument),
+                    },
+                    source => source,
+                };
+            }
+            RackInstrument::Plugin(_) => return Err("this rack needs the external plug-in adapter".into()),
+            RackInstrument::Rack(_) => unreachable!("nested racks expand before source preparation"),
+        }
+        if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
+            node.apply_pitch_bend_range(track.pitch_bend_range);
+        }
+        Ok(node)
+    }
+
+    fn rack_source_state_key(&mut self, track: &Track, device: &BuiltinInstrument, enable_live: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        track.pitch_bend_range.hash(&mut hasher);
+        if device.native_device().is_some() {
+            hash_native_source(device, self.native_samples, enable_live, &mut hasher);
+            if let Some(sfz) = device.multisampler.as_ref().and_then(|state| state.sfz.as_ref()) {
+                sfz.hash(&mut hasher);
+                let set = self.multi_samples.get(sfz, !enable_live);
+                set.map_or(0, |set| Arc::as_ptr(&set) as usize).hash(&mut hasher);
+            }
+        } else {
+            device.bank.hash(&mut hasher);
+            device.preset.hash(&mut hasher);
+            self.soundfonts.get(&device.bank)
+                .map_or(0, |bank| Arc::as_ptr(bank) as usize).hash(&mut hasher);
+            let tone = self.instrument_tones.get(&track.id).copied().unwrap_or_default();
+            [tone.volume, tone.pan, tone.modulation, tone.sustain, tone.reverb, tone.chorus].hash(&mut hasher);
+        }
+        nonzero_midi_state_key(hasher.finish())
+    }
+
     /// Build the sound source for one MIDI node of track `track_id`, or `None`
     /// to keep the node's default (the legacy sine voice). `node_id` is the
     /// graph node the source will live in; `enable_live` is false for offline
@@ -282,6 +355,99 @@ mod instrument_source_isolation_tests {
         let _offline = drum.compiled_graph_with_live(false).unwrap();
         assert_eq!(std::sync::Arc::strong_count(&handle), before);
         assert_eq!(handle.params().pads[0].gain, 0.123);
+    }
+
+    #[test]
+    fn native_instrument_families_render_automation_identically_live_and_offline() {
+        use daw_core::{AutomationSegment, rack_params::{DrumField, MultiSamplerParam}, sampler_params::SamplerParam};
+        use daw_engine::multisample::ZoneSample;
+        let sample_ref = SampleRef::File { path: "native-automation-fixture.wav".into() };
+        let sfz = SampleRef::File { path: "native-automation-fixture.sfz".into() };
+        let mut drum = daw_core::DrumRackState::default();
+        drum.pads[0].sample = Some(sample_ref.clone());
+        let mut fixtures: Vec<_> = daw_engine::NativeKind::ALL.into_iter().map(|kind| {
+            (BuiltinInstrument::native(kind.bank(), kind.presets()[0].name, kind.default_values()), 0, 60)
+        }).collect();
+        fixtures.extend([
+            (BuiltinInstrument::lnf1(*daw_engine::Lnf1Params::default().values()), daw_engine::Lnf1ParamId::OutputLevel as u16, 60),
+            (BuiltinInstrument::sampler(SamplerState { sample: Some(sample_ref.clone()), ..Default::default() }), SamplerParam::Gain as u16, 60),
+            (BuiltinInstrument::drum_rack(drum), DrumField::Gain.index(0).unwrap(), daw_core::DRUM_FIRST_NOTE),
+            (BuiltinInstrument::multisampler(MultiSamplerState { sfz: Some(sfz.clone()), ..Default::default() }), MultiSamplerParam::Gain as u16, 60),
+        ]);
+        let pcm: Vec<i16> = (0..24_000).map(|i| (8_000.0 * (i as f32 * 0.057).sin()) as i16).collect();
+        let stereo: Arc<[StereoFrame]> = pcm.iter().map(|&sample| {
+            let value = f32::from(sample) / 32_768.0;
+            StereoFrame { left: value, right: value }
+        }).collect::<Vec<_>>().into();
+        let regions = daw_core::sfz::parse_sfz("<region> sample=a.wav lokey=0 hikey=127", &mut |_| None)
+            .unwrap().regions.into_iter().map(|region| (region, 0)).collect();
+        let zone = ZoneSample { path: "a.wav".into(), frames: pcm.len(), data: pcm.into(), channels: 1, rate: 48_000, file_loop: None };
+        let multisample = Arc::new(MultiSampleSet::from_parts("populated", regions, vec![zone]));
+        let shaped = AutomationSegment::Curve { bend: 0.75.try_into().unwrap() };
+        for (instrument, param, pitch) in fixtures {
+            let uid = instrument.uid;
+            let bank = instrument.bank.clone();
+            let mut studio = studio_with(instrument);
+            studio.view = View::Arrangement;
+            studio.project.metronome_enabled = false;
+            studio.project.tracks.truncate(1);
+            studio.native_samples.set_rate(48_000);
+            studio.native_samples.slots.insert(sample_ref.clone(), NativeSampleSlot::Ready(NativeSample {
+                frames: stereo.clone(), peaks: native_sample_peaks(&stereo),
+            }));
+            studio.multi_samples.slots.insert(sfz.clone(), MultiSlot::Ready(multisample.clone()));
+            let track = &mut studio.project.tracks[0];
+            let track_id = track.id;
+            track.muted = false;
+            track.clips = vec![Clip {
+                id: 713, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
+                kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                    pitch, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ), velocity: 100, muted: false,
+                }])), scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None,
+                color: None,
+            }];
+            track.automation.clear();
+            studio.show_native_instrument_lane(&egui::Context::default(), track_id, uid, param);
+            let points = [(0, 0.98, shaped), (17, 0.15, AutomationSegment::Hold),
+                (43, 0.8, shaped), (77, 0.3, AutomationSegment::Linear)];
+            let lane = &mut studio.project.track_mut(track_id).unwrap().automation[0];
+            for (tick, value, segment) in points {
+                let index = lane.set_point(MusicalTime::from_ticks(tick), value);
+                lane.points[index].segment = segment;
+            }
+            let schedule = studio.compiled_arrangement_schedule();
+            assert_eq!(schedule.curves().len(), 1, "{bank}");
+            let frame_count = studio.tick_to_frame(100);
+            let render = |graph, schedule: &ArrangementSchedule| {
+                let mut graph: daw_engine::AudioGraph = graph;
+                graph.set_sequencer(ArrangementSequencer::new(schedule));
+                let mut exported = Vec::new();
+                daw_engine::offline::render_offline(graph, frame_count, &[], |chunk| {
+                    exported.extend_from_slice(chunk);
+                    Ok::<(), ()>(())
+                }).unwrap();
+                exported
+            };
+            let exported = render(studio.compiled_graph_with_live(false).unwrap(), &schedule);
+            assert!(exported.iter().any(|sample| sample.abs() > 0.0001), "{bank} rendered silence");
+            studio.project.track_mut(track_id).unwrap().automation[0].enabled = false;
+            let manual = studio.compiled_arrangement_schedule();
+            assert!(manual.curves().is_empty());
+            assert_ne!(exported, render(studio.compiled_graph_with_live(false).unwrap(), &manual), "{bank} automation produced manual PCM");
+            studio.project.track_mut(track_id).unwrap().automation[0].enabled = true;
+            let mut graph = studio.compiled_graph_with_live(true).unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0; 257 * 2];
+            for (at, expected) in exported.chunks(block.len()).enumerate() {
+                engine.process_interleaved(&mut block[..expected.len()], 2);
+                for (offset, (&expected, &actual)) in expected.iter().zip(&block).enumerate() {
+                    assert_eq!(expected.to_bits(), actual.to_bits(), "{bank} sample {}: {expected} vs {actual}", at * block.len() + offset);
+                }
+            }
+        }
     }
 
     #[test]

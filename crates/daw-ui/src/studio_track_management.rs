@@ -3,6 +3,13 @@
 // actual graph return buses, not labels or duplicated child faders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TrackAction {
+    Print(u64, TrackPrint),
+    Unfreeze(u64),
+    Flatten(u64),
+    /// Render the take comp into one new clip; takes stay (brief 210).
+    FlattenComp(u64),
+    /// Show or hide the take lanes under a track.
+    ToggleTakeLanes(u64),
     AddMidi,
     AddAudio,
     ImportAudioToTrack(u64),
@@ -22,6 +29,8 @@ enum TrackAction {
     PasteChannel(u64),
     /// A new return channel ("A Return" …) with a wet reverb.
     AddReturn,
+    /// Persisted strip/clip/Session colour (`None` follows the palette).
+    SetColor(u64, Option<daw_core::TimelineColor>),
 }
 
 struct GroupMenuEntry {
@@ -51,45 +60,58 @@ fn track_context_menu(
 ) {
     channel_clipboard_menu(ui, track_id, kind, can_paste, action);
     ui.separator();
-    if ui.button("Rename track…").clicked() {
+    if ui.button("rename track…").clicked() {
         *action = Some(TrackAction::BeginRename(track_id));
         ui.close();
     }
+    ui.menu_button("track colour", |ui| {
+        for color in daw_core::TimelineColor::ALL {
+            if ui.button(color.label()).clicked() {
+                *action = Some(TrackAction::SetColor(track_id, Some(color)));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("default").clicked() {
+            *action = Some(TrackAction::SetColor(track_id, None));
+            ui.close();
+        }
+    }).response.help("TRACK COLOUR", "colour this channel's clips, mixer strip and session column.");
     ui.separator();
-    if ui.button("＋ New MIDI track").clicked() {
+    if ui.button("new midi track").clicked() {
         *action = Some(TrackAction::AddMidi);
         ui.close();
     }
-    if ui.button("＋ New audio track…").clicked() {
+    if ui.button("new audio track…").clicked() {
         *action = Some(TrackAction::AddAudio);
         ui.close();
     }
-    if ui.button("＋ Add return track")
-        .help("ADD RETURN", "A shared effect channel with a reverb. Feed it with each channel's send knob.")
+    if ui.button("add return track")
+        .help("ADD RETURN", "a shared effect channel with a reverb. feed it with each channel's send knob.")
         .clicked() {
         *action = Some(TrackAction::AddReturn);
         ui.close();
     }
-    if kind == TrackKind::Audio && ui.button("Import audio clip into this track…").clicked() {
+    if kind == TrackKind::Audio && ui.button("import audio clip into this track…").clicked() {
         *action = Some(TrackAction::ImportAudioToTrack(track_id));
         ui.close();
     }
     if kind == TrackKind::Group {
-        if ui.button("＋ MIDI track in this group").clicked() {
+        if ui.button("midi track in this group").clicked() {
             *action = Some(TrackAction::AddMidiToGroup(track_id));
             ui.close();
         }
-        if ui.button("＋ Audio track in this group…").clicked() {
+        if ui.button("audio track in this group…").clicked() {
             *action = Some(TrackAction::AddAudioToGroup(track_id));
             ui.close();
         }
     }
     if matches!(kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Group) {
         if ui.button(if kind == TrackKind::Group {
-            "Group this bus into new bus"
+            "group this bus into new bus"
         } else {
-            "Group this track into new bus"
-        }).help("NEW GROUP", "Route this channel through a new group at its current position.").clicked() {
+            "group this track into new bus"
+        }).help("NEW GROUP", "route this channel through a new group at its current position.").clicked() {
             *action = Some(TrackAction::NewGroup(Some(track_id)));
             ui.close();
         }
@@ -98,34 +120,34 @@ fn track_context_menu(
                 && !group.ancestors.contains(&track_id)
         });
         if destinations.clone().next().is_some() {
-            ui.menu_button("Move to group ▸", |ui| {
+            ui.menu_button("move to group", |ui| {
                 for group in destinations {
-                    if ui.button(&group.name).help("MOVE TO GROUP", "Route this channel into the selected group.").clicked() {
+                    if ui.button(&group.name).help("MOVE TO GROUP", "route this channel into the selected group.").clicked() {
                         *action = Some(TrackAction::MoveToGroup(track_id, group.id));
                         ui.close();
                     }
                 }
             });
         }
-        if current_group.is_some() && ui.button("Remove from group")
-            .help("REMOVE FROM GROUP", "Route this channel directly to the master.").clicked() {
+        if current_group.is_some() && ui.button("remove from group")
+            .help("REMOVE FROM GROUP", "route this channel directly to the master.").clicked() {
             *action = Some(TrackAction::Ungroup(track_id));
             ui.close();
         }
     }
     if matches!(kind, TrackKind::Midi | TrackKind::Audio | TrackKind::Group | TrackKind::Return) {
-        ui.menu_button("Automation ▸", |ui| {
+        ui.menu_button("automation", |ui| {
             if ui
-                .button("Show last-moved plug-in parameter")
-                .help("PLUG-IN AUTOMATION", "Add a lane for the plug-in parameter you moved last on this track.")
+                .button("show last-moved plug-in parameter")
+                .help("PLUG-IN AUTOMATION", "add a lane for the plug-in parameter you moved last on this track.")
                 .clicked()
             {
                 *action = Some(TrackAction::AddLastTouchedAutomation(track_id));
                 ui.close();
             }
             for (target, label) in [
-                (daw_core::AutomationTarget::Volume, "Show volume automation"),
-                (daw_core::AutomationTarget::Pan, "Show pan automation"),
+                (daw_core::AutomationTarget::Volume, "show volume automation"),
+                (daw_core::AutomationTarget::Pan, "show pan automation"),
             ] {
                 if ui.button(label).clicked() {
                     *action = Some(TrackAction::AddAutomation(track_id, target));
@@ -136,9 +158,9 @@ fn track_context_menu(
     }
     ui.separator();
     if ui.button(match kind {
-        TrackKind::Group => "Delete group (keep its tracks)",
-        TrackKind::Return => "Delete return (and the sends to it)",
-        _ => "Delete track",
+        TrackKind::Group => "delete group (keep its tracks)",
+        TrackKind::Return => "delete return (and the sends to it)",
+        _ => "delete track",
     }).clicked() {
         *action = Some(TrackAction::Remove(track_id));
         ui.close();
@@ -146,20 +168,20 @@ fn track_context_menu(
 }
 
 fn empty_track_context_menu(ui: &mut egui::Ui, action: &mut Option<TrackAction>) {
-    if ui.button("＋ New MIDI track").clicked() {
+    if ui.button("new midi track").clicked() {
         *action = Some(TrackAction::AddMidi);
         ui.close();
     }
-    if ui.button("＋ New empty audio track").clicked() {
+    if ui.button("new empty audio track").clicked() {
         *action = Some(TrackAction::AddAudio);
         ui.close();
     }
-    if ui.button("＋ New empty group bus").clicked() {
+    if ui.button("new empty group bus").clicked() {
         *action = Some(TrackAction::NewGroup(None));
         ui.close();
     }
-    if ui.button("＋ Add return track")
-        .help("ADD RETURN", "A shared effect channel with a reverb. Feed it with each channel's send knob.")
+    if ui.button("add return track")
+        .help("ADD RETURN", "a shared effect channel with a reverb. feed it with each channel's send knob.")
         .clicked() {
         *action = Some(TrackAction::AddReturn);
         ui.close();
@@ -174,8 +196,31 @@ impl Studio {
             TrackAction::CopyChannel(id) => self.copy_channel(id),
             TrackAction::DuplicateChannel(id) => self.duplicate_channel(id),
             TrackAction::PasteChannel(id) => self.paste_channel(Some(id)),
+            TrackAction::Print(id, purpose) => {
+                if let Err(error) = self.print_track(id, purpose) { self.error = Some(error); }
+            }
+            TrackAction::Unfreeze(id) | TrackAction::Flatten(id) => {
+                if let Err(error) = self.change_frozen_track(id, matches!(action, TrackAction::Flatten(_))) {
+                    self.error = Some(error);
+                }
+            }
+            TrackAction::FlattenComp(id) => {
+                if let Err(error) = self.flatten_comp(id) { self.error = Some(error); }
+            }
+            TrackAction::ToggleTakeLanes(id) => {
+                if let Some(track) = self.project.track_mut(id) {
+                    track.take_lanes_collapsed = !track.take_lanes_collapsed;
+                    self.dirty = true;
+                }
+            }
             TrackAction::AddMidi => self.add_midi_track(),
             TrackAction::AddReturn => self.add_return_track(),
+            TrackAction::SetColor(id, color) => {
+                if let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id) {
+                    track.color = color;
+                    self.dirty = true;
+                }
+            }
             TrackAction::AddAutomation(id, target) => self.add_automation_lane(id, target),
             TrackAction::AddLastTouchedAutomation(id) => self.add_last_touched_automation(id),
             TrackAction::AddAudio => self.add_audio_track(),
@@ -198,7 +243,7 @@ impl Studio {
             }
             TrackAction::NewGroup(member) => {
                 if self.project.tracks.len() >= MAX_TRACKS {
-                    self.error = Some(format!("Maximum {MAX_TRACKS} tracks and groups"));
+                    self.error = Some(format!("maximum {MAX_TRACKS} tracks and groups"));
                     return;
                 }
                 let index = if let Some(member) = member {
@@ -236,7 +281,7 @@ impl Studio {
 
     fn remove_track_confirmed(&mut self, id: u64) {
         if self.recorder.is_some() {
-            self.error = Some("Finish the current WAV take before deleting tracks; otherwise its destination could disappear.".into());
+            self.error = Some("finish the current wav take before deleting tracks; otherwise its destination could disappear.".into());
             return;
         }
         let Some(index) = self.project.tracks.iter().position(|t| t.id == id) else { return };
@@ -267,22 +312,22 @@ impl Studio {
         let name = track.name.clone();
         let mut confirmed = false;
         let mut cancelled = false;
-        egui::Window::new("Confirm track removal")
+        eg_window("confirm track removal")
             .id(egui::Id::new("slate_delete_track"))
             .collapsible(false).resizable(false)
             .show(ctx, |ui| {
-                ui.label(format!("Remove ‘{name}’?"));
+                ui.label(format!("remove ‘{name}’?"));
                 if is_group {
-                    ui.weak("Its channels will feed this group’s current output directly.");
+                    ui.weak("its channels will feed this group’s current output directly.");
                 } else if is_return {
-                    ui.weak("Every send to this return is removed too. Undo brings both back.");
+                    ui.weak("every send to this return is removed too. undo brings both back.");
                 } else {
                     ui.colored_label(ACCENT_BRIGHT,
-                        "This deletes the track and its clips. Undo is not yet available.");
+                        "this deletes the track and its clips. undo is not yet available.");
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Remove").clicked() { confirmed = true; }
-                    if ui.button("Cancel").clicked() { cancelled = true; }
+                    if ui.button("remove").clicked() { confirmed = true; }
+                    if ui.button("cancel").clicked() { cancelled = true; }
                 });
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) { cancelled = true; }
             });
@@ -304,7 +349,7 @@ impl Studio {
             let Some(parent) = self.project.tracks.iter().find(|t| t.id == id && t.kind == TrackKind::Group)
                 else { return };
             if id == track_id || self.project.group_ancestors(parent).any(|group| group.id == track_id) {
-                self.error = Some("That group assignment would create a routing cycle.".into());
+                self.error = Some("that group assignment would create a routing cycle.".into());
                 return;
             }
         }
@@ -349,19 +394,19 @@ impl Studio {
         let id = *id;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new("Rename track")
+        eg_window("rename track")
             .id(egui::Id::new("slate_track_rename"))
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("Track / group name");
+                ui.label("track / group name");
                 let field = ui.add(egui::TextEdit::singleline(text).desired_width(270.0));
                 if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     confirm = true;
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Save name").clicked() { confirm = true; }
-                    if ui.button("Cancel").clicked() { cancel = true; }
+                    if ui.button("save name").clicked() { confirm = true; }
+                    if ui.button("cancel").clicked() { cancel = true; }
                 });
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) { cancel = true; }
             });
@@ -378,22 +423,38 @@ impl Studio {
     }
 
     fn mixer_editor(&mut self, ui: &mut egui::Ui) {
+        let sections_open = self.mixer_sections_open;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("MIXER").font(eg_display(14.0)).color(EG_BONE));
+            eg_heading(ui, "MIXER", eg_display(14.0), EG_PHOSPHOR);
             ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_EMBER));
             ui.add_space(10.0);
-            if ui.small_button("+ RETURN").help("ADD RETURN",
-                "Add a return track with a reverb. Each channel's send knob feeds it.").clicked() {
+            if ui.small_button(eg_legend("+ RETURN")).help("ADD RETURN",
+                "add a return track with a reverb. each channel's send knob feeds it.").clicked() {
                 self.add_return_track();
+            }
+            if ui.small_button(eg_legend(if sections_open { "SECTIONS -" } else { "SECTIONS +" }))
+                .help("STRIP SECTIONS",
+                    "show or hide each strip's input, output and sends. the inserts summary, rec arm, fader, meters and mute/solo stay visible.")
+                .clicked()
+            {
+                self.mixer_sections_open = !sections_open;
             }
         });
         ui.add_space(4.0);
 
         let mut changed = false;
+        let mut gesture_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
+        let mut arm_click = None;
         let mut select = None;
         let meters = self.track_meters.clone();
+        let rms_meters = self.track_rms_meters.clone();
+        let clip_latches = self.track_clips.clone();
         let master_meters = (self.master_meter_left, self.master_meter_right);
+        let loudness = self.master_loudness;
+        let master_clip = self.master_clip;
+        let mut master_clip_reset = false;
+        let mut clip_reset = None;
         let mut action = None;
         let groups = group_menu_entries(&self.project);
         let selected = self.selected_track;
@@ -414,6 +475,9 @@ impl Studio {
         let tap_sources = input_tap_sources(&self.project);
         let input_editable = self.recorder.is_none();
         let mut input_pick: Option<(u64, InputChoice)> = None;
+        let mut output_pick = None;
+        let output_pairs = self.hardware_output_device().map_or(0, |(_, pairs)| pairs);
+        let output_editable = input_editable && self.midi_take.is_none() && self.settings.calibration_job.is_none();
         // One send knob per return on every channel that can send.
         let returns: Vec<(u64, String)> = self.project.returns().enumerate()
             .map(|(index, ret)| (ret.id, return_letter(&ret.name, index))).collect();
@@ -450,8 +514,10 @@ impl Studio {
                         let kind = track.kind;
                         let id = track.id;
                         let group_id = track.group_id;
-                        let color = eg_track_color(kind, index);
+                        let color = eg_track_color_of(track, index);
                         let meter = meters.get(&id).copied().unwrap_or_default();
+                        let rms = rms_meters.get(&id).copied().unwrap_or_default();
+                        let clipped = clip_latches.contains(&id);
                         let strip = egui::Frame::new()
                             .fill(if selected == Some(id) { EG_EMBER_LO } else { EG_CARBON })
                             .stroke(Stroke::new(1.0_f32, if selected == Some(id) {
@@ -480,7 +546,7 @@ impl Studio {
                                                 EG_EMBER
                                             } else { EG_BONE }))
                                             .fill(EG_GRAPHITE)).help("CHANNEL", format!(
-                                                "{label}. Double-click opens its channel. Right-click for track actions."));
+                                                "{label}. double-click opens its channel. right-click for track actions."));
                                     if name.clicked() { select = Some(id); }
                                     if name.double_clicked() { open_channel = Some(id); }
                                     name.context_menu(|ui| track_context_menu(
@@ -489,8 +555,27 @@ impl Studio {
                                         else if is_return { "RETURN" }
                                         else if kind == TrackKind::Midi { "INSTRUMENT" }
                                         else { "AUDIO" }).font(eg_mono(8.5)).color(EG_ASH));
-                                    if kind == TrackKind::Audio {
-                                        let view = TrackInputView::of(track);
+                                    let mut insert_names: Vec<String> = track.effects.iter()
+                                        .map(|effect| effect.kind.label().to_uppercase())
+                                        .collect();
+                                    if !track.live_inserts.is_empty() {
+                                        insert_names.push(format!("{} PLUG", track.live_inserts.len()));
+                                    }
+                                    let inserts = if insert_names.is_empty() {
+                                        "NO INSERTS".to_owned()
+                                    } else {
+                                        insert_names.join(" · ")
+                                    };
+                                    ui.add(egui::Label::new(egui::RichText::new(inserts)
+                                        .font(eg_mono(7.5))
+                                        .color(if insert_names.is_empty() { EG_SMOKE } else { EG_ASH }))
+                                        .truncate())
+                                        .help("INSERTS", "devices on this channel, in signal order. double-click the name to edit them.");
+                                    if sections_open && kind == TrackKind::Audio {
+                                        let mut view = TrackInputView::of(track);
+                                        if let Some(&channels) = self.session_input_channels.get(&track.id) {
+                                            view.channels = channels;
+                                        }
                                         if let Some(choice) = input_dropdown(ui, ("mixer-input", id),
                                             &view, input_devices.as_ref(), &tap_sources, input_editable) {
                                             input_pick = Some((id, choice));
@@ -500,22 +585,33 @@ impl Studio {
                                             .map(|(_, elapsed)| elapsed.as_str());
                                         paint_input_meter(ui, meter_rect, id, input_meter.as_ref(), elapsed);
                                     }
+                                    if sections_open
+                                        && let Some(pair) = hardware_output_picker(ui, ("mixer-output", id),
+                                        self.hardware_outputs.tracks.get(&id).copied(), output_pairs, "to master", output_editable)
+                                    {
+                                        output_pick = Some((Some(id), pair));
+                                    }
                                     ui.add_space(5.0);
                                     ui.horizontal(|ui| {
-                                        if eg_key(ui, ("mixer-mute", id), Vec2::new(49.0, 24.0), "M",
+                                        if eg_key(ui, ("mixer-mute", id), Vec2::new(32.0, 24.0), "M",
                                             track.muted, EgKeyStyle::Toggle)
-                                            .help("MUTE", "Silence this channel.").clicked() {
+                                            .help("MUTE", "silence this channel.").clicked() {
                                             track.muted = !track.muted;
                                             changed = true;
                                         }
-                                        if eg_key(ui, ("mixer-solo", id), Vec2::new(49.0, 24.0), "S",
+                                        if eg_key(ui, ("mixer-solo", id), Vec2::new(32.0, 24.0), "S",
                                             track.solo, EgKeyStyle::Toggle)
-                                            .help("SOLO", "Solo this channel. Ctrl-click adds or removes it from the solo set.").clicked() {
+                                            .help("SOLO", "solo this channel. ctrl-click adds or removes it from the solo set.").clicked() {
                                             solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                                             changed = true;
                                         }
+                                        if eg_key(ui, ("mixer-arm", id), Vec2::new(32.0, 24.0), "R",
+                                            track.armed, EgKeyStyle::Toggle)
+                                            .help("REC ARM", "arm this channel for recording.").clicked() {
+                                            arm_click = Some(track.id);
+                                        }
                                     });
-                                    if !returns.is_empty() {
+                                    if sections_open && !returns.is_empty() {
                                         ui.add_space(5.0);
                                         if sends_to_returns(kind) {
                                             if let Some(edit) = mixer_send_knobs(ui, id, &track.sends, &returns) {
@@ -538,40 +634,57 @@ impl Studio {
                                             });
                                         }
                                     }
-                                    ui.add_space(7.0);
-                                    ui.label(egui::RichText::new("LEVEL")
-                                        .font(eg_mono(8.5)).color(EG_ASH));
+                                    ui.add_space(5.0);
+                                    if eg_key(ui, ("mixer-clip", id), Vec2::new(58.0, 12.0),
+                                        "CLIP", clipped, EgKeyStyle::Toggle)
+                                        .help("CLIP", "lit when this channel reached 0 dBFS. click to clear all clip leds.")
+                                        .clicked()
+                                    {
+                                        clip_reset = Some(id);
+                                    }
+                                    ui.label(egui::RichText::new("LEVEL · PEAK / RMS")
+                                        .font(eg_mono(8.0)).color(EG_ASH));
                                     ui.horizontal(|ui| {
-                                        ui.add_space(30.0);
+                                        ui.add_space(26.0);
                                         if ui.add_sized([34.0, fader_height],
                                             egui::Slider::new(&mut track.volume, 0.0..=1.5)
                                                 .vertical().show_value(false).trailing_fill(true))
-                                            .help("LEVEL", format!("Channel fader, now {:.0}%. 100% is unity gain.", track.volume * 100.0)).changed() {
+                                            .help("LEVEL", format!("channel fader, now {:.0}%. 100% is unity gain.", track.volume * 100.0)).changed() {
                                             changed = true;
+                                            gesture_changes.push((id, AutomationTarget::Volume, track.volume));
                                         }
                                         ui.add_space(4.0);
                                         let (meter_rect, meter_response) = ui.allocate_exact_size(
-                                            Vec2::new(8.0, fader_height), Sense::hover());
-                                        eg_segment_meter(ui.painter(), meter_rect, meter, 24, true);
+                                            Vec2::new(20.0, fader_height), Sense::hover());
+                                        let half = Vec2::new((meter_rect.width() - 3.0) / 2.0, meter_rect.height());
+                                        eg_segment_meter(ui.painter(), Rect::from_min_size(meter_rect.min, half),
+                                            meter, 24, true);
+                                        eg_segment_meter(ui.painter(), Rect::from_min_size(
+                                            meter_rect.min + Vec2::new(half.x + 3.0, 0.0), half),
+                                            rms, 24, true);
                                         meter_response.help("CHANNEL METER",
-                                            "Level of this channel after its fader.");
+                                            "left bar: block peak after the fader. right bar: rms. a peak at 0 dBFS latches clip.");
                                     });
                                     ui.label(egui::RichText::new(format!("{:.0}%", track.volume * 100.0))
                                         .font(eg_mono(11.0)).color(EG_BONE));
                                     ui.add_space(5.0);
-                                    changed |= eg_device_knob(ui, ("mixer-pan", id), "PAN",
+                                    let pan_changed = eg_device_knob(ui, ("mixer-pan", id), "PAN",
                                         &mut track.pan, -1.0..=1.0, 0.0,
                                         |pan| if pan.abs() < 0.02 { "C".to_string() }
                                             else if pan < 0.0 { format!("L{:.0}", pan.abs() * 100.0) }
                                             else { format!("R{:.0}", pan * 100.0) },
-                                        "Left to right. Double-click centres.");
+                                        "left to right. double-click centres.");
+                                    changed |= pan_changed;
+                                    if pan_changed {
+                                        gesture_changes.push((id, AutomationTarget::Pan, track.pan));
+                                    }
                                     ui.add_space(3.0);
                                     ui.label(egui::RichText::new(if group_id.is_some() {
                                         "→ GROUP"
                                     } else if is_group { "BUS → MASTER" }
                                     else if is_return { "RETURN → MASTER" }
                                     else { "→ MASTER" }).font(eg_mono(8.5)).color(EG_SMOKE))
-                                        .help("ROUTING", "Where this channel's audio goes.");
+                                        .help("ROUTING", "where this channel's audio goes.");
                                 });
                             }).response.rect;
                         strip_size.get_or_insert(strip.size());
@@ -593,13 +706,19 @@ impl Studio {
                                 ui.add_space(6.0);
                                 let name = ui.add_sized([115.0, 28.0],
                                     egui::Button::new(egui::RichText::new("MASTER")
-                                        .font(eg_display(14.0))
+                                        .font(eg_mono(12.0))
                                         .color(if master_selected { EG_EMBER } else { EG_BONE }))
                                         .fill(EG_GRAPHITE))
-                                    .help("MASTER", "Click to show the master's effects in the CHANNEL tab. Drop an effect here to put it on the master.");
+                                    .help("MASTER", "click to show the master's effects in the CHANNEL tab. drop an effect here to put it on the master.");
                                 if name.clicked() { master_click = true; }
                                 ui.label(egui::RichText::new("STEREO OUT")
                                     .font(eg_mono(8.5)).color(EG_ASH));
+                                if (output_pairs > 1 || self.hardware_outputs.master.is_some())
+                                    && let Some(pair) = hardware_output_picker(ui, "master-output",
+                                        self.hardware_outputs.master, output_pairs, "out 1–2", output_editable)
+                                {
+                                    output_pick = Some((None, pair));
+                                }
                                 ui.add_space(14.0);
                                 ui.label(egui::RichText::new("LEVEL · PEAK")
                                     .font(eg_mono(8.5)).color(EG_ASH));
@@ -610,7 +729,7 @@ impl Studio {
                                         egui::Slider::new(&mut master_volume, 0.0..=1.5)
                                             .vertical().show_value(false).trailing_fill(true))
                                         .help("MASTER LEVEL", format!(
-                                            "Master fader, now {:.0}%. 100% is unity gain. Master effects come before it.",
+                                            "master fader, now {:.0}%. 100% is unity gain. master effects come before it.",
                                             master_volume * 100.0))
                                         .changed() {
                                         master_changed = true;
@@ -624,12 +743,32 @@ impl Studio {
                                         master_meters.0, 32, true);
                                     eg_segment_meter(ui.painter(), Rect::from_min_size(
                                         r.min + Vec2::new(half.x + 2.0, 0.0), half), master_meters.1, 32, true);
-                                    resp.help("MASTER PEAK", "Peak level of the master output, left and right.");
+                                    resp.help("MASTER PEAK", "peak level of the master output, left and right.");
                                 });
                                 ui.label(egui::RichText::new(if peak > 0.0 {
                                     format!("{:.1} dB", 20.0 * peak.log10())
                                 } else { "-INF".to_string() })
                                     .font(eg_mono(11.0)).color(EG_BONE));
+                                ui.add_space(5.0);
+                                ui.label(egui::RichText::new(format!(
+                                    "LUFS M {}  S {}  I {}",
+                                    Self::lufs_text(loudness.momentary),
+                                    Self::lufs_text(loudness.short_term),
+                                    Self::lufs_text(loudness.integrated)))
+                                    .font(eg_mono(8.0)).color(EG_BONE))
+                                    .help("LOUDNESS",
+                                        "live ebu r128 loudness: momentary (400 ms), short-term (3 s) and integrated since play from stop.");
+                                ui.label(egui::RichText::new(format!(
+                                    "TRUE PEAK {} dBTP", Self::true_peak_text(loudness.true_peak)))
+                                    .font(eg_mono(8.0)).color(EG_ASH))
+                                    .help("TRUE PEAK", "4x oversampled master peak. above 0 dbtp latches clip.");
+                                if eg_key(ui, "master-clip", Vec2::new(58.0, 12.0),
+                                    "CLIP", master_clip, EgKeyStyle::Toggle)
+                                    .help("CLIP", "lit when the master reached 0 dBFS or 0 dbtp. click to clear all clip leds.")
+                                    .clicked()
+                                {
+                                    master_clip_reset = true;
+                                }
                                 ui.add_space(8.0);
                                 let fx = if master_fx.is_empty() {
                                     "NO MASTER FX".to_string()
@@ -637,7 +776,7 @@ impl Studio {
                                 ui.add(egui::Label::new(egui::RichText::new(fx)
                                     .font(eg_mono(8.5)).color(if master_fx.is_empty() { EG_SMOKE } else { EG_EMBER }))
                                     .truncate())
-                                    .help("MASTER FX", "Effects on the whole mix, in order. Click MASTER to edit them.");
+                                    .help("MASTER FX", "effects on the whole mix, in order. click master to edit them.");
                             });
                         }).response.rect;
                     master_drop = library_drop_on(ui, master_strip, Some(TrackKind::Master));
@@ -648,6 +787,11 @@ impl Studio {
             self.project.master.volume = master_volume;
             self.dirty = true;
             self.push_mixer_routes();
+            self.automation_knob_change(
+                MASTER_CHANNEL_KEY,
+                AutomationTarget::MasterVolume,
+                master_volume,
+            );
         }
         if let Some(item) = master_drop { self.apply_master_drop(item); }
         if let Some((track, ret, level)) = send_edit { self.set_send_level(track, ret, level); }
@@ -661,10 +805,28 @@ impl Studio {
         if let Some((id, additive)) = solo_click {
             self.project.toggle_track_solo(id, additive);
         }
+        if clip_reset.is_some() || master_clip_reset {
+            self.reset_clip_meters();
+        }
+        if let Some(id) = arm_click {
+            if self.recorder.is_some() || self.midi_take.is_some() {
+                self.status = "stop the current take before changing the armed track".into();
+            } else {
+                self.toggle_arm(id);
+                let armed = self.project.tracks.iter().find(|t| t.id == id)
+                    .filter(|t| t.armed).map(|t| t.name.clone());
+                self.status = armed.map_or_else(|| "record arm off".into(),
+                    |name| format!("{name} armed • press rec to record"));
+            }
+        }
+        for (track, target, value) in gesture_changes.drain(..) {
+            self.automation_knob_change(track, target, value);
+        }
         if changed { self.volume_changed(self.selected_track.unwrap_or(0)); }
         if let Some(action) = action { self.apply_track_action(action); }
         if let Some((id, item)) = strip_drop { self.apply_library_drop(Some(id), item); }
         if let Some((id, choice)) = input_pick { self.apply_track_input(id, choice); }
+        if let Some((track, pair)) = output_pick { self.set_hardware_output(track, pair); }
     }
 
 }
@@ -751,6 +913,29 @@ mod group_mixer_tests {
     }
 
     #[test]
+    fn track_colour_override_reaches_the_strip_palette() {
+        let mut studio = Studio::with_sample_rate(44_100);
+        let id = studio.project.tracks[0].id;
+        let default = eg_track_color_of(&studio.project.tracks[0], 0);
+        studio.apply_track_action(TrackAction::SetColor(
+            id,
+            Some(daw_core::TimelineColor::Sky),
+        ));
+        assert_eq!(
+            studio.project.tracks[0].color,
+            Some(daw_core::TimelineColor::Sky)
+        );
+        assert_ne!(
+            eg_track_color_of(&studio.project.tracks[0], 0),
+            default,
+            "the saved colour must win over the position palette"
+        );
+        studio.apply_track_action(TrackAction::SetColor(id, None));
+        assert_eq!(studio.project.tracks[0].color, None);
+        assert_eq!(eg_track_color_of(&studio.project.tracks[0], 0), default);
+    }
+
+    #[test]
     fn mixer_header_keeps_returns_without_duplicate_track_add_keys() {
         let ctx = eg_test_context();
         install_midnight_ember_theme(&ctx);
@@ -767,6 +952,8 @@ mod group_mixer_tests {
         }).collect::<Vec<_>>();
         assert!(labels.iter().any(|label| label == "MIXER"));
         assert!(labels.iter().any(|label| label == "+ RETURN"), "return controls stay");
+        assert!(labels.iter().any(|label| label == "NO INSERTS"), "inserts summary shows");
+        assert!(labels.iter().any(|label| label.starts_with("SECTIONS")), "sections toggle shows");
         for duplicate in ["+ MIDI", "+ AUDIO", "+ GROUP"] {
             assert!(!labels.iter().any(|label| label == duplicate),
                 "Mixer must not duplicate {duplicate}");

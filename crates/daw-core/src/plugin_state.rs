@@ -16,6 +16,7 @@ pub const MAX_PLUGIN_STATE_BYTES: usize = 262_144;
 
 pub const FORMAT_CLAP: &str = "clap";
 pub const FORMAT_VST3: &str = "vst3";
+pub const FORMAT_LV2: &str = "lv2";
 
 /// Opaque, plugin-owned state serialized into a project file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,7 +24,8 @@ pub struct PluginStateBlob {
     /// Representation version, not the plugin's own version.
     #[serde(default = "default_version")]
     pub version: u16,
-    /// `clap` or `vst3`; prevents handing a blob to the wrong host format.
+    /// `clap`, `vst3` or `lv2`; prevents handing a blob to the wrong host
+    /// format.
     #[serde(default)]
     pub format: String,
     /// Best-effort plugin identity (CLAP class id or VST3 class uid).
@@ -51,7 +53,7 @@ impl PluginStateBlob {
         data: &[u8],
     ) -> Result<Self, String> {
         let format = format.into();
-        if format != FORMAT_CLAP && format != FORMAT_VST3 {
+        if format != FORMAT_CLAP && format != FORMAT_VST3 && format != FORMAT_LV2 {
             return Err(format!("Unsupported plugin state format: {format}"));
         }
         if data.len() > MAX_PLUGIN_STATE_BYTES {
@@ -158,6 +160,15 @@ mod tests {
         assert_eq!(blob.version, PLUGIN_STATE_VERSION);
         assert_eq!(blob.decode(FORMAT_VST3).unwrap(), raw);
         assert!(blob.decode(FORMAT_CLAP).is_err());
+    }
+
+    #[test]
+    fn lv2_state_is_distinct_from_clap_and_vst3() {
+        let blob =
+            PluginStateBlob::from_bytes(FORMAT_LV2, "urn:test:plugin", 48_000, b"state").unwrap();
+        assert_eq!(blob.decode(FORMAT_LV2).unwrap(), b"state");
+        assert!(blob.decode(FORMAT_CLAP).is_err());
+        assert!(blob.decode(FORMAT_VST3).is_err());
     }
 
     #[test]

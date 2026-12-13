@@ -80,7 +80,7 @@ impl Studio {
         self.native_samples.request(&sample);
         let name = sample.label();
         self.edit_sampler(track_id, true, |state| state.sample = Some(sample));
-        self.status = format!("Sampler: {name}");
+        self.status = format!("sampler: {name}");
     }
 
     /// Library "Open in Sampler": a new MIDI track with a sampler on `path`.
@@ -144,27 +144,27 @@ impl Studio {
                     playhead.is_some());
                 ui.add_space(12.0);
                 if chassis_key(ui, "LOAD", false, 50.0)
-                    .on_hover_text("Choose an audio file to play across the keyboard. You can also drop a Library sample here.")
+                    .on_hover_text("choose an audio file to play across the keyboard. you can also drop a library sample here.")
                     .clicked()
                 {
                     load = true;
                 }
                 if chassis_key(ui, "CLEAR", false, 52.0)
-                    .on_hover_text("Remove the sample from the sampler.")
+                    .on_hover_text("remove the sample from the sampler.")
                     .clicked()
                 {
                     clear = true;
                 }
                 ui.add_space(8.0);
                 if chassis_key(ui, "LOOP", edited.loop_on, 52.0)
-                    .on_hover_text("Loop between the L flags while the key is held.")
+                    .on_hover_text("loop between the l flags while the key is held.")
                     .clicked()
                 {
                     edited.loop_on = !edited.loop_on;
                     changed = true;
                 }
                 if chassis_key(ui, "MONO", edited.mono, 52.0)
-                    .on_hover_text("Play one note at a time, legato, with GLIDE.")
+                    .on_hover_text("play one note at a time, legato, with glide.")
                     .clicked()
                 {
                     edited.mono = !edited.mono;
@@ -186,7 +186,7 @@ impl Studio {
                 let width = (ui.available_width() - 340.0).clamp(300.0, 560.0);
                 let (lcd, response) = ui.allocate_exact_size(Vec2::new(width, 142.0), Sense::click_and_drag());
                 let response = response.on_hover_text(
-                    "Drag the S and E flags to set where playback starts and ends. With LOOP on, drag the L flags to set the sustain loop.");
+                    "drag the s and e flags to set where playback starts and ends. with loop on, drag the l flags to set the sustain loop.");
                 let painter = ui.painter_at(lcd);
                 draw_peaks_lcd(&painter, lcd, ready.as_ref().map(|r| &r.peaks[..]), None);
                 let inner = lcd.shrink2(Vec2::new(8.0, 10.0));
@@ -269,36 +269,36 @@ impl Studio {
                         let mut root = f32::from(edited.root_note);
                         if chassis_knob(ui, "smp-root", "ROOT", &mut root, 0.0..=127.0, 60.0,
                             |v| midi_note_name(v.round() as u8),
-                            "The key that plays the sample at its original pitch.")
+                            "the key that plays the sample at its original pitch.")
                         {
                             edited.root_note = root.round().clamp(0.0, 127.0) as u8;
                             changed = true;
                         }
                         changed |= chassis_knob(ui, "smp-tune", "TUNE", &mut edited.tune_st, -24.0..=24.0, 0.0,
-                            |v| format!("{:+.0} st", v.round()), "Coarse pitch in semitones.");
+                            |v| format!("{:+.0} st", v.round()), "coarse pitch in semitones.");
                         if changed {
                             edited.tune_st = edited.tune_st.round();
                         }
                         changed |= chassis_knob(ui, "smp-fine", "FINE", &mut edited.fine_ct, -100.0..=100.0, 0.0,
-                            |v| format!("{v:+.0} ct"), "Fine pitch in cents.");
+                            |v| format!("{v:+.0} ct"), "fine pitch in cents.");
                         changed |= chassis_knob(ui, "smp-gain", "GAIN", &mut edited.gain, 0.0..=2.0, 1.0,
                             |v| if v <= 0.0001 { "-INF".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) },
-                            "Output level of the sampler.");
+                            "output level of the sampler.");
                         changed |= chassis_knob(ui, "smp-vel", "VEL", &mut edited.velocity_sens, 0.0..=1.0, 0.8,
-                            |v| format!("{:.0}%", v * 100.0), "How much key velocity changes the level.");
+                            |v| format!("{:.0}%", v * 100.0), "how much key velocity changes the level.");
                         changed |= chassis_knob(ui, "smp-glide", "GLIDE", &mut edited.glide_s, 0.0..=1.0, 0.0,
                             |v| if v <= 0.0 { "OFF".into() } else { format!("{:.0} ms", v * 1000.0) },
-                            "In MONO, how long the pitch slides between notes.");
+                            "in mono, how long the pitch slides between notes.");
                     });
                     ui.horizontal(|ui| {
                         changed |= chassis_knob(ui, "smp-a", "ATTACK", &mut edited.attack_s, 0.0..=2.0, 0.002,
-                            |v| format!("{:.0} ms", v * 1000.0), "Time to reach full level after a key press.");
+                            |v| format!("{:.0} ms", v * 1000.0), "time to reach full level after a key press.");
                         changed |= chassis_knob(ui, "smp-d", "DECAY", &mut edited.decay_s, 0.0..=4.0, 0.3,
-                            |v| format!("{:.0} ms", v * 1000.0), "Time to fall from full level to the sustain level.");
+                            |v| format!("{:.0} ms", v * 1000.0), "time to fall from full level to the sustain level.");
                         changed |= chassis_knob(ui, "smp-s", "SUSTAIN", &mut edited.sustain, 0.0..=1.0, 1.0,
-                            |v| format!("{:.0}%", v * 100.0), "Level held while the key stays down.");
+                            |v| format!("{:.0}%", v * 100.0), "level held while the key stays down.");
                         changed |= chassis_knob(ui, "smp-r", "RELEASE", &mut edited.release_s, 0.0..=4.0, 0.25,
-                            |v| format!("{:.0} ms", v * 1000.0), "Fade time after the key is released.");
+                            |v| format!("{:.0} ms", v * 1000.0), "fade time after the key is released.");
                         // Cutoff knob is logarithmic: 20 Hz .. 20 kHz.
                         let mut cutoff = (edited.cutoff_hz.clamp(20.0, 20_000.0) / 20.0).log10() / 3.0;
                         if chassis_knob(ui, "smp-cut", "CUTOFF", &mut cutoff, 0.0..=1.0, 1.0,
@@ -306,13 +306,13 @@ impl Studio {
                                 let hz = 20.0 * 10.0_f32.powf(v * 3.0);
                                 if hz >= 19_900.0 { "OPEN".into() } else if hz >= 1000.0 { format!("{:.1} k", hz / 1000.0) } else { format!("{hz:.0} Hz") }
                             },
-                            "Low-pass filter cutoff. Turn down to darken the sound.")
+                            "low-pass filter cutoff. turn down to darken the sound.")
                         {
                             edited.cutoff_hz = 20.0 * 10.0_f32.powf(cutoff * 3.0);
                             changed = true;
                         }
                         changed |= chassis_knob(ui, "smp-res", "RES", &mut edited.resonance, 0.0..=1.0, 0.0,
-                            |v| format!("{:.0}%", v * 100.0), "Filter resonance: a peak at the cutoff.");
+                            |v| format!("{:.0}%", v * 100.0), "filter resonance: a peak at the cutoff.");
                     });
                 });
             });
@@ -350,7 +350,7 @@ impl Studio {
                 painter.rect_filled(*rect, 2.0, if held == Some(*note) { EG_EMBER } else { EG_CHASSIS_INK });
             }
             let response = ui.interact(area, ui.id().with(("sampler-keys", track_id)), Sense::click_and_drag())
-                .on_hover_text("Click or drag along the keys to play the sampler. The orange bar marks the root key.");
+                .on_hover_text("click or drag along the keys to play the sampler. the orange bar marks the root key.");
             if response.is_pointer_button_down_on()
                 && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
             {

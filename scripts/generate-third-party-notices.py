@@ -36,8 +36,9 @@ NESTED_NAME = re.compile(r"(LICEN[CS]E|COPYING|NOTICE|OFL|UFL)", re.I)
 EXTRA_FILES = {"epaint_default_fonts": ["fonts/Hack-Regular.txt"]}
 SPDX_TEXTS = {"MIT", "Apache-2.0", "MPL-2.0", "CC0-1.0", "Unlicense"}
 EMBEDDED_ASSETS = [
-    ("Archivo Medium, Archivo Expanded ExtraBold", "OFL-1.1", "assets/fonts/OFL-Archivo.txt"),
-    ("IBM Plex Mono Regular and Medium", "OFL-1.1", "assets/fonts/OFL-IBMPlexMono.txt"),
+    ("Familjen Grotesk Medium and Bold", "OFL-1.1", "assets/fonts/OFL-FamiljenGrotesk.txt"),
+    ("Doto Black", "OFL-1.1", "assets/fonts/OFL-Doto.txt"),
+    ("Red Hat Mono Regular and Medium", "OFL-1.1", "assets/fonts/OFL-RedHatMono.txt"),
 ]
 NON_CARGO_COMPONENTS = [
     {
@@ -46,6 +47,26 @@ NON_CARGO_COMPONENTS = [
         "linkage": "Ported/vendored source and two sample tables compiled into rusty",
         "source": "https://github.com/hollance/mda-plugins-juce/tree/5527024",
         "notice": "crates/daw-engine/assets/mda/LICENSE.txt",
+    },
+    {
+        "component": "Signalsmith Stretch (time-stretch and pitch-shift algorithm, header-only C++)",
+        "licence": "MIT",
+        "linkage": "Vendored headers compiled into crates/daw-stretch (brief 240 slice 1; linked into a shipped binary once the engine uses it)",
+        "source": "https://github.com/Signalsmith-Audio/signalsmith-stretch/tree/88061fd4eda56a2353c5d65c74aa3f4ccf76f9da",
+        "notice": "crates/daw-stretch/vendor/LICENSE-signalsmith-stretch.txt",
+    },
+    {
+        "component": "Signalsmith Linear (FFT and STFT headers used by Signalsmith Stretch)",
+        "licence": "MIT",
+        "linkage": "Vendored headers compiled into crates/daw-stretch (brief 240 slice 1)",
+        "source": "https://github.com/Signalsmith-Audio/linear/tree/7bb1c8f36794d6980080ce817c91f8da8fe56a66",
+        "notice": "crates/daw-stretch/vendor/LICENSE-signalsmith-linear.txt",
+    },
+    {
+        "component": "GNU C++ standard library (libstdc++)",
+        "licence": "GPL-3.0-or-later WITH GCC-exception-3.1",
+        "linkage": "Statically linked into shipped binaries (daw-stretch build.rs, cpp_link_stdlib_static); the GCC Runtime Library Exception permits this without copyleft spread to Rusty code",
+        "source": "https://gcc.gnu.org/",
     },
     {
         "component": "ALSA libasound",
@@ -64,6 +85,24 @@ NON_CARGO_COMPONENTS = [
         "licence": "LGPL-2.1-or-later",
         "linkage": "System dynamic client library reached through cpal/jack-sys",
         "source": "https://jackaudio.org/",
+    },
+    {
+        "component": "LAME MP3 encoder (libmp3lame)",
+        "licence": "LGPL-2.0-or-later",
+        "linkage": "Optional system dynamic library loaded for MP3 export",
+        "source": "https://lame.sourceforge.io/",
+    },
+    {
+        "component": "Lilv (liblilv-0)",
+        "licence": "ISC (individual Serd/Sord files also BSD-3-Clause)",
+        "linkage": "System dynamic library linked by daw-plugin-host for LV2 discovery and hosting (launch 290)",
+        "source": "https://github.com/lv2/lilv",
+    },
+    {
+        "component": "LV2 headers and specification bundles",
+        "licence": "ISC",
+        "linkage": "Build/runtime data for the LV2 worker and in-tree test plug-ins; not linked into the UI",
+        "source": "https://github.com/lv2/lv2",
     },
     {
         "component": "X11 client libraries (Xlib, Xcursor, Xi, Xinerama, Xrandr)",

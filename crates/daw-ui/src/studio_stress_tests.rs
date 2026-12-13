@@ -89,11 +89,14 @@ mod studio_stress_tests {
                     ClipKind::Audio(AudioClip {
                         source: wav.to_path_buf(),
                         warped: false,
+                        warp: None,
                         source_offset_frames: 0,
                         placement_offset_ns: 0,
                         gain: 1.0,
                         fade_in_ms: 2,
                         fade_out_ms: 2, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                        crossfade_in_ms: None,
+                        crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                     })
                 } else {
                     ClipKind::Midi(MidiClip::new(
@@ -114,7 +117,11 @@ mod studio_stress_tests {
                     duration: bar(1),
                     kind,
                     scale_override: None,
+                    envelopes: Vec::new(),
+                    session_capture: None,
+                    take_id: None,
                     groove: None,
+                    color: None,
                 });
                 next_clip += 1;
             }
@@ -128,6 +135,7 @@ mod studio_stress_tests {
                     .map(|i| daw_core::AutomationPoint {
                         time: MusicalTime::from_ticks(i as i64 * 2 * PPQ),
                         value: if i % 2 == 0 { 0.2 } else { 0.8 },
+                        segment: Default::default(),
                     })
                     .collect();
                 track.automation.push(lane);

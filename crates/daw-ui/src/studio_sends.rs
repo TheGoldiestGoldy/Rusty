@@ -24,6 +24,7 @@ struct LiveRoute {
     gain: f32,
     pre_fader: bool,
     automation_audible: Option<bool>,
+    session_audible: Option<bool>,
 }
 
 impl LiveRoute {
@@ -84,6 +85,38 @@ fn return_letter(name: &str, index: usize) -> String {
 }
 
 impl Studio {
+    fn defer_session_mixer_update(&mut self) -> bool {
+        if self.playing && self.playback_view == View::Session && self.driver.is_some() {
+            self.session_mixer_pending = true;
+            return true;
+        }
+        false
+    }
+
+    fn flush_session_mixer(&mut self) {
+        if !self.session_mixer_pending {
+            return;
+        }
+        let Some(mut driver) = self.driver.take() else { return };
+        let sent = self.submit_session_mixer(driver.controller());
+        self.driver = Some(driver);
+        self.session_mixer_pending = !sent;
+    }
+
+    fn submit_session_mixer(&mut self, controller: &mut daw_engine::Controller) -> bool {
+        let previous = self.live_routes.clone();
+        let mut commands = self.mixer_fader_commands();
+        commands.extend(self.mixer_route_commands());
+        if controller.update_session_mixer(commands).is_ok() {
+            true
+        } else {
+            // The batch is all-or-nothing. Retry using the latest project
+            // values and the cache of the last accepted batch.
+            self.live_routes = previous;
+            false
+        }
+    }
+
     /// Gain of the graph route from `node` (one of `track`'s nodes) to the
     /// node of return `return_id`.
     fn send_route_gain(project: &Project, track: &Track, return_id: u64, node: u32) -> f32 {
@@ -108,7 +141,7 @@ impl Studio {
     fn push_mixer_routes(&mut self) {
         // Without a running graph there is nothing to move; the next
         // compile reads the project.
-        if self.driver.is_none() {
+        if self.defer_session_mixer_update() || self.driver.is_none() {
             return;
         }
         let commands = self.mixer_route_commands();
@@ -138,6 +171,13 @@ impl Studio {
             });
         }
         for route in &mut self.live_routes {
+            if self.playing && self.playback_view == View::Session && route.send.is_some() && route.pre_fader {
+                let audible = route.send_audible(&self.project);
+                if route.session_audible != Some(audible) {
+                    commands.push(EngineCommand::SetSessionSendAudible { from: route.from, to: route.to, audible });
+                    route.session_audible = Some(audible);
+                }
+            }
             if self.playing && self.playback_view == View::Arrangement
                 && self.schedule.curves().iter().any(|curve| {
                     curve.node == route.from && curve.param == AutomationParam::Send { to: route.to }
@@ -194,6 +234,7 @@ impl Studio {
             None if level > 0.0 => track.sends.push(daw_core::TrackSend::post_fader(return_id, level)),
             None => return,
         }
+        self.automation_knob_change(track_id, AutomationTarget::Send { return_id }, level);
         self.dirty = true;
         self.push_mixer_routes();
     }
@@ -229,15 +270,15 @@ impl Studio {
     /// VOCAL REVERB fully wet, selected so its chain shows at once.
     fn add_return_track(&mut self) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before adding a return".into();
+            self.status = "finish the take before adding a return".into();
             return;
         }
         if self.project.tracks.len() >= MAX_TRACKS {
-            self.error = Some(format!("Maximum {MAX_TRACKS} tracks and groups"));
+            self.error = Some(format!("maximum {MAX_TRACKS} tracks and groups"));
             return;
         }
         let Some(name) = self.project.next_return_name() else {
-            self.status = format!("A project has at most {} returns", daw_core::MAX_RETURNS);
+            self.status = format!("a project has at most {} returns", daw_core::MAX_RETURNS);
             return;
         };
         let id = self.next_id;
@@ -252,15 +293,16 @@ impl Studio {
         self.selected_tracks = vec![id];
         self.master_focus = None;
         self.dirty = true;
-        self.status = format!("Added {name}. Turn a channel's send knob to feed it.");
+        self.status = format!("added {name}. turn a channel's send knob to feed it.");
         self.restart_for_edit();
     }
 
     /// The MASTER strip was clicked: its chain shows in the CHANNEL tab.
     fn select_master(&mut self) {
+        self.automation_selected.clear();
         self.master_focus = Some(self.selected_track);
         self.detail = Detail::Channel;
-        self.status = "Master: channel".into();
+        self.status = "master: channel".into();
     }
 
     fn master_selected(&self) -> bool {
@@ -300,7 +342,7 @@ impl Studio {
     /// A Library item dropped on the MASTER strip or the master's CHANNEL tab.
     fn apply_master_drop(&mut self, item: LibraryItem) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before changing devices".into();
+            self.status = "finish the take before changing devices".into();
             return;
         }
         match item {
@@ -310,9 +352,9 @@ impl Studio {
             }
             LibraryItem::Plugin(_) => {
                 self.status =
-                    "The master takes built-in effects. Put plug-ins on a return or group.".into();
+                    "the master takes built-in effects. put plug-ins on a return or group.".into();
             }
-            _ => self.status = "Drop effects onto the master".into(),
+            _ => self.status = "drop effects onto the master".into(),
         }
     }
 
@@ -325,7 +367,7 @@ impl Studio {
         let mut volume = self.project.master.volume;
         eg_panel_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("MASTER").font(eg_display(13.0)).color(EG_BONE));
+                eg_heading(ui, "MASTER", eg_display(13.0), EG_PHOSPHOR);
                 ui.label(
                     egui::RichText::new("STEREO OUT · EFFECTS BEFORE THE OUTPUT CLAMP")
                         .font(eg_mono(9.0))
@@ -340,17 +382,22 @@ impl Studio {
                     0.0..=1.5,
                     1.0,
                     |v| format!("{:.0}%", v * 100.0),
-                    "Master fader. 100% is unity gain. Double-click resets.",
+                    "master fader. 100% is unity gain. double-click resets.",
                 ) {
                     self.project.master.volume = volume;
                     self.dirty = true;
                     self.push_mixer_routes();
+                    self.automation_knob_change(
+                        MASTER_CHANNEL_KEY,
+                        AutomationTarget::MasterVolume,
+                        volume,
+                    );
                 }
             });
         });
         if self.project.master.effects.is_empty() {
             ui.add_space(6.0);
-            ui.weak("Drop an effect from the Library, for example LIMITER");
+            ui.weak("drop an effect from the library, for example LIMITER");
         } else {
             ui.label(egui::RichText::new("↓").font(eg_mono(12.0)).color(EG_ASH));
             self.draw_effect_chain(ui);
@@ -410,18 +457,18 @@ fn mixer_send_knobs(
                         let readout = if level > 0.0 {
                             format!("{:.1} dB", send_db(level))
                         } else {
-                            "-INF (off)".to_string()
+                            "-inf (off)".to_string()
                         };
                         let response = response.help(
                             &format!("SEND {letter}"),
                             format!(
-                                "{readout}, {}. Feeds return {letter}. Drag to set, double-click turns it off, right-click for pre-fader.",
+                                "{readout}, {}. feeds return {letter}. drag to set, double-click turns it off, right-click for pre-fader.",
                                 if pre { "pre-fader" } else { "post-fader" }
                             ),
                         );
                         response.context_menu(|ui| {
-                            if ui.button("Show send automation")
-                                .help("SEND AUTOMATION", "Add this send's level lane in the Arrangement.")
+                            if ui.button("show send automation")
+                                .help("SEND AUTOMATION", "add this send's level lane in the arrangement.")
                                 .clicked()
                             {
                                 edit = Some(SendEdit::ShowAutomation(*return_id));
@@ -429,10 +476,10 @@ fn mixer_send_knobs(
                             }
                             let mut checked = pre;
                             if ui
-                                .checkbox(&mut checked, "Pre-fader")
+                                .checkbox(&mut checked, "pre-fader")
                                 .help(
                                     "PRE-FADER",
-                                    "Send the signal before this channel's fader, so the fader does not change the send. Mute and solo still apply.",
+                                    "send the signal before this channel's fader, so the fader does not change the send. mute and solo still apply.",
                                 )
                                 .clicked()
                             {
@@ -469,6 +516,98 @@ fn master_gain(master: &daw_core::MasterChannel) -> f32 {
 #[cfg(test)]
 mod send_return_tests {
     use super::*;
+
+    #[test]
+    fn session_mixer_retries_a_full_batch_and_gates_all_routes() {
+        const SOURCES: u64 = 120;
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Session mixer saturation", Tempo::default());
+        let returns = SOURCES + 1..=SOURCES + daw_core::MAX_RETURNS as u64;
+        for id in 1..=SOURCES {
+            let mut track = Track::new(id, format!("MIDI {id}"), TrackKind::Midi);
+            track.volume = 0.1;
+            track.sends = returns.clone().map(|return_id| daw_core::TrackSend {
+                return_id, level: 0.1, pre_fader: true,
+            }).collect();
+            track.session_slots.insert(1, Clip {
+                id: 1000 + id,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(4 * PPQ),
+                kind: ClipKind::Midi(MidiClip::default()),
+                scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+                groove: None,
+                color: None,
+            });
+            studio.project.tracks.push(track);
+        }
+        for id in returns.clone() {
+            studio.project.tracks.push(Track::new(id, format!("Return {id}"), TrackKind::Return));
+        }
+        let last = studio.project.track_mut(SOURCES).unwrap().session_slots.get_mut(&1).unwrap();
+        last.kind = ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            pitch: 67,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            velocity: 127,
+            muted: false,
+        }]));
+        let mut send = AutomationLane::new(AutomationTarget::Send { return_id: *returns.end() });
+        send.set_point(MusicalTime::ZERO, 0.1);
+        last.envelopes.push(daw_core::ClipEnvelope { lane: send, loop_ticks: None });
+        studio.session_active.insert(SOURCES, last.id);
+        studio.view = View::Session;
+        studio.playback_view = View::Session;
+        studio.playing = true;
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        studio.live_routes = std::mem::take(&mut studio.offline_routes);
+        assert_eq!(graph.session_lanes().count(), SOURCES as usize);
+        let (mut control, mut engine) = daw_engine::create_engine(graph);
+        let monitor = Studio::track_midi_node(SOURCES).unwrap();
+        let lane = Studio::session_midi_node(SOURCES).unwrap();
+        let mut output = [0.0; 257 * 2];
+        control.immediate(EngineCommand::Play).unwrap();
+        control.immediate(EngineCommand::NoteOn { node: monitor, note: 60, velocity: 127 }).unwrap();
+        engine.process_interleaved(&mut output, 2);
+        assert!(output.iter().any(|sample| sample.abs() > 0.001));
+
+        let initial = studio.live_routes.clone();
+        studio.project.track_mut(1).unwrap().solo = true;
+        assert!(studio.mixer_route_commands().iter().filter(|command| matches!(
+            command, EngineCommand::SetSessionSendAudible { audible: false, .. }
+        )).count() > 1024);
+        studio.live_routes = initial.clone();
+        control.update_session_mixer(Vec::new()).unwrap();
+        assert!(!studio.submit_session_mixer(&mut control));
+        assert_eq!(studio.live_routes, initial);
+        engine.process_interleaved(&mut output, 2);
+        assert!(output.iter().any(|sample| sample.abs() > 0.001));
+
+        assert!(studio.submit_session_mixer(&mut control));
+        for _ in 0..5 {
+            engine.process_interleaved(&mut output, 2);
+        }
+        assert!(output.iter().all(|sample| sample.abs() < 0.00001));
+        assert_eq!(engine.graph().gain_of(monitor), Some(0.0));
+        assert_eq!(engine.graph().gain_of(lane), Some(0.0));
+
+        studio.project.track_mut(1).unwrap().solo = false;
+        studio.project.track_mut(*returns.end()).unwrap().solo = true;
+        assert!(studio.submit_session_mixer(&mut control));
+        for _ in 0..5 {
+            engine.process_interleaved(&mut output, 2);
+        }
+        assert!(output.iter().any(|sample| sample.abs() > 0.001));
+
+        studio.project.track_mut(SOURCES).unwrap().muted = true;
+        assert!(studio.submit_session_mixer(&mut control));
+        for _ in 0..5 {
+            engine.process_interleaved(&mut output, 2);
+        }
+        assert!(output.iter().all(|sample| sample.abs() < 0.00001));
+    }
 
     fn project_with_send(level: Option<f32>, volume: f32, through_group: bool) -> Project {
         let mut project = Project::new("Send test", Tempo::default());
@@ -597,7 +736,11 @@ mod send_return_tests {
                 muted: false,
             }])),
             scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
             groove: None,
+            color: None,
         });
         let mut reverb = BuiltinEffect::new(BuiltinEffectKind::VocalReverb);
         reverb.wet = 1.0;
@@ -941,7 +1084,11 @@ mod send_return_tests {
                 muted: false,
             }])),
             scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
             groove: None,
+            color: None,
         });
         let mut delay = BuiltinEffect::new(BuiltinEffectKind::Delay);
         delay.wet = 0.8;

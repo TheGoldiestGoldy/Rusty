@@ -5,7 +5,7 @@
 // engine wraps its project clock at the loop end; automation becomes one gain
 // or pan ramp per segment plus a chase at every play, seek and loop start.
 
-use daw_core::{ArrangementLoop, AutomationLane, AutomationTarget};
+use daw_core::{ArrangementLoop, AutomationLane, AutomationSegment, AutomationTarget};
 use daw_engine::{AutomationCurve, AutomationParam};
 
 /// Height of one automation lane under its track row.
@@ -22,7 +22,7 @@ fn automation_lanes_height(track: &Track) -> f32 {
 
 /// Clip row plus its automation lanes.
 fn arrangement_row_total_height(track: &Track) -> f32 {
-    arrangement_track_height(track) + automation_lanes_height(track)
+    arrangement_track_height(track) + under_track_height(track)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,14 +40,27 @@ struct LoopDrag {
     kind: LoopDragKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum AutomationEdit {
     /// `hold` keeps dragging the new point (it was dropped by a drag).
     Add { track: u64, lane: usize, tick: i64, value: f32, hold: bool },
     Move { track: u64, lane: usize, point: usize, tick: i64, value: f32 },
     Remove { track: u64, lane: usize, point: usize },
+    Segment { track: u64, lane: usize, point: usize, shape: AutomationSegment, commit: bool },
     ToggleLane { track: u64, lane: usize },
     RemoveLane { track: u64, lane: usize },
+    /// Replace the point selection of one lane (box select, select all).
+    Select { track: u64, lane: usize, points: Vec<usize> },
+    /// Delete only the selected points of one lane.
+    DeleteSelection { track: u64, lane: usize },
+    /// Remove every point of a lane (the lane itself stays).
+    ClearLane { track: u64, lane: usize },
+    /// Drop points the current curve can imply within 0.5% of range.
+    Simplify { track: u64, lane: usize },
+    /// Copy the selected points (or every point) into the automation clipboard.
+    CopyPoints { track: u64, lane: usize },
+    /// Paste the clipboard into a lane at the playhead tick.
+    PastePoints { track: u64, lane: usize, tick: i64 },
     /// A drag ended: refresh playback once rather than every frame.
     Commit,
 }
@@ -86,6 +99,27 @@ fn automation_value_text(target: AutomationTarget, value: f32) -> String {
     }
 }
 
+fn automation_device_value_text(info: daw_core::params::DeviceParamInfo, normalized: f32) -> String {
+    use daw_core::params::ParamUnit;
+    let value = info.denormalize(normalized);
+    match info.unit {
+        ParamUnit::Percent => format!("{:.1}%", value * 100.0),
+        ParamUnit::PercentPoints => format!("{value:.1}%"),
+        ParamUnit::Decibels => format!("{value:+.1} dB"),
+        ParamUnit::Seconds => format!("{value:.2} s"),
+        ParamUnit::Milliseconds => format!("{value:.1} ms"),
+        ParamUnit::Hertz => format!("{value:.1} Hz"),
+        ParamUnit::Ratio => format!("{value:.2}:1"),
+        ParamUnit::Boolean => if value > 0.0 { "on" } else { "off" }.into(),
+        ParamUnit::Choice => format!("{value:.0}"),
+        ParamUnit::Bits => format!("{value:.0} bit"),
+        ParamUnit::Multiplier => format!("×{value:.2}"),
+        ParamUnit::Cents => format!("{value:+.0} ct"),
+        ParamUnit::Semitones => format!("{value:+.0} st"),
+        ParamUnit::Unitless => format!("{value:.2}"),
+    }
+}
+
 /// Draw one automation lane and turn pointer input into an edit.
 /// `lane_left` is the x of beat zero; the header occupies the TRACK_HEADER_W
 /// columns to its left.
@@ -103,6 +137,8 @@ fn automation_lane_ui(
     snap: bool,
     drag: &mut Option<(u64, usize, usize)>,
     parameter: Option<daw_core::params::DeviceParamInfo>,
+    selected: &[usize],
+    playhead_tick: i64,
 ) -> Option<AutomationEdit> {
     let header = Rect::from_min_max(rect.min, Pos2::new(lane_left, rect.bottom()));
     let body = Rect::from_min_max(Pos2::new(lane_left, rect.top()), rect.max);
@@ -122,11 +158,54 @@ fn automation_lane_ui(
         format!("{:02} PTS", lane.points.len()), eg_mono(9.0), EG_SMOKE);
 
     let mut edit = None;
-    // Header keys: ON toggles playback of the lane, X removes it.
+    // Header keys: ON toggles playback of the lane, … edits its points, X
+    // removes it.
+    let menu_rect = Rect::from_min_size(Pos2::new(header.right() - 92.0, rect.top() + 18.0),
+        Vec2::new(20.0, 18.0));
     let on_rect = Rect::from_min_size(Pos2::new(header.right() - 64.0, rect.top() + 18.0),
         Vec2::new(28.0, 18.0));
     let x_rect = Rect::from_min_size(Pos2::new(header.right() - 30.0, rect.top() + 18.0),
         Vec2::new(20.0, 18.0));
+    let menu = ui.interact(menu_rect,
+        egui::Id::new(("automation-menu", owner, lane_index)), Sense::click())
+        .help("AUTOMATION POINTS", "select, copy, paste, clear or simplify this lane's points.");
+    painter.rect_filled(menu_rect, 2.0, if menu.hovered() { EG_STEEL } else { EG_GRAPHITE });
+    painter.rect_stroke(menu_rect, 2.0, Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
+    painter.text(menu_rect.center(), egui::Align2::CENTER_CENTER, "…", eg_mono(11.0), EG_ASH);
+    menu.context_menu(|ui| {
+        if ui.button("select all points").help("BOX SELECT", "select every point of this lane.").clicked() {
+            edit = Some(AutomationEdit::Select {
+                track: owner,
+                lane: lane_index,
+                points: (0..lane.points.len()).collect(),
+            });
+            ui.close();
+        }
+        if ui.button("clear lane").help("CLEAR LANE", "delete every point. the lane stays and keeps playing the manual value.").clicked() {
+            edit = Some(AutomationEdit::ClearLane { track: owner, lane: lane_index });
+            ui.close();
+        }
+        if ui.button("simplify").help("SIMPLIFY", "drop points the curve can imply within 0.5% of the parameter range.").clicked() {
+            edit = Some(AutomationEdit::Simplify { track: owner, lane: lane_index });
+            ui.close();
+        }
+        if ui.button("copy points").help("COPY POINTS", "copy the selected points, or the whole lane when nothing is selected.").clicked() {
+            edit = Some(AutomationEdit::CopyPoints { track: owner, lane: lane_index });
+            ui.close();
+        }
+        if ui.button("paste at playhead").help("PASTE POINTS", "paste the copied points starting at the playhead.").clicked() {
+            edit = Some(AutomationEdit::PastePoints {
+                track: owner,
+                lane: lane_index,
+                tick: playhead_tick,
+            });
+            ui.close();
+        }
+        if !selected.is_empty() && ui.button("delete selected points").clicked() {
+            edit = Some(AutomationEdit::DeleteSelection { track: owner, lane: lane_index });
+            ui.close();
+        }
+    });
     for (key_rect, label, lit, salt) in [
         (on_rect, "ON", lane.enabled, "on"),
         (x_rect, "X", false, "x"),
@@ -134,9 +213,9 @@ fn automation_lane_ui(
         let response = ui.interact(key_rect,
             egui::Id::new(("automation-key", owner, lane_index, salt)), Sense::click())
             .help(if salt == "on" { "AUTOMATION ON" } else { "REMOVE LANE" }, if salt == "on" {
-                "Play this automation lane. Off restores the manual setting."
+                "play this automation lane. off restores the manual setting."
             } else {
-                "Remove this automation lane and its points."
+                "remove this automation lane and its points."
             });
         let fill = if response.hovered() { EG_STEEL } else { EG_GRAPHITE };
         painter.rect_filled(key_rect, 2.0, fill);
@@ -181,7 +260,24 @@ fn automation_lane_ui(
     if let (Some(first), Some(last)) = (points.first(), points.last()) {
         let mut path = Vec::with_capacity(points.len() + 2);
         path.push(Pos2::new(body.left(), first.y));
-        path.extend(points.iter().copied());
+        path.push(*first);
+        for (index, pair) in points.windows(2).enumerate() {
+            let (left, right) = (pair[0], pair[1]);
+            match lane.points[index].segment {
+                AutomationSegment::Linear => {}
+                AutomationSegment::Hold => path.push(Pos2::new(right.x, left.y)),
+                shape @ AutomationSegment::Curve { .. } if left.x <= painter.clip_rect().right()
+                    && right.x >= painter.clip_rect().left() => {
+                    for step in 1..16 {
+                        let fraction = step as f32 / 16.0;
+                        let value = shape.interpolate(lane.points[index].value, lane.points[index + 1].value, fraction);
+                        path.push(Pos2::new(egui::lerp(left.x..=right.x, fraction), automation_value_to_y(lane.target, value, rect)));
+                    }
+                }
+                AutomationSegment::Curve { .. } => {}
+            }
+            path.push(right);
+        }
         path.push(Pos2::new(body.right(), last.y));
         let clipped = painter.with_clip_rect(body.intersect(painter.clip_rect()));
         if lane.enabled {
@@ -196,8 +292,15 @@ fn automation_lane_ui(
 
     let response = ui.interact(body, egui::Id::new(("automation-lane", owner, lane_index)),
         Sense::click_and_drag());
-    help_at(ui, header, "AUTOMATION", format!("{label} changes over time in the Arrangement."));
-    help_at(ui, body, "AUTOMATION", "Click adds a point, drag moves, right-click removes.");
+    help_at(ui, header, "AUTOMATION", format!("{label} changes over time in the arrangement."));
+    help_at(ui, body, "AUTOMATION", "click adds a point. drag to move it. alt-drag a segment to bend it. right-click a segment to select hold or linear, or right-click a point to remove it.");
+    let bend_key = response.id.with("bend-drag");
+    let box_key = response.id.with("point-box");
+    let menu_key = response.id.with("segment-menu");
+    let segment_at = |x: f32| {
+        let next = points.partition_point(|point| point.x <= x);
+        if next < points.len() { next.checked_sub(1) } else { None }
+    };
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
     let hit = pointer.and_then(|pos| {
         points.iter().position(|p| p.distance(pos) <= GRAB_PX)
@@ -205,24 +308,24 @@ fn automation_lane_ui(
     let dragging = drag.filter(|(t, l, _)| *t == owner && *l == lane_index).map(|(_, _, p)| p);
     for (index, point) in points.iter().enumerate() {
         let active = Some(index) == dragging || (Some(index) == hit && response.hovered());
+        let is_selected = selected.contains(&index);
         let size = if active { 4.5 } else { 3.0 };
         let square = Rect::from_center_size(*point, Vec2::splat(size * 2.0));
-        if active {
-            painter.rect_filled(square.expand(3.0), 1.0, accent.gamma_multiply(0.18));
+        if active || is_selected {
+            painter.rect_filled(square.expand(3.0), 1.0,
+                if is_selected { EG_AMBER } else { accent }.gamma_multiply(0.18));
         }
         painter.rect_filled(square, 0.0, EG_VOID);
-        painter.rect_stroke(square, 0.0, Stroke::new(1.2_f32, accent), egui::StrokeKind::Inside);
+        painter.rect_stroke(square, 0.0,
+            Stroke::new(1.2_f32, if is_selected { EG_AMBER } else { accent }),
+            egui::StrokeKind::Inside);
     }
     if let Some(index) = dragging.or(hit.filter(|_| response.hovered()))
         && let Some(p) = lane.points.get(index)
         && let Some(screen) = points.get(index)
     {
-        let value = match parameter {
-            Some(info) if info.unit == daw_core::params::ParamUnit::Hertz => {
-                format!("{:.0} Hz", info.denormalize(p.value))
-            }
-            _ => automation_value_text(lane.target, p.value),
-        };
+        let value = parameter.map_or_else(|| automation_value_text(lane.target, p.value),
+            |info| automation_device_value_text(info, p.value));
         painter.text(*screen + Vec2::new(8.0, -9.0), egui::Align2::LEFT_CENTER,
             value, eg_mono(9.0), EG_BONE);
     }
@@ -231,6 +334,28 @@ fn automation_lane_ui(
         // egui reports a drag after the pointer has moved past its
         // threshold; grab whatever was under the press, not the pointer now.
         let origin = ui.input(|i| i.pointer.press_origin()).or(pointer);
+        if ui.input(|input| input.modifiers.shift) {
+            // Shift-drag from the lane body box-selects points.
+            if let Some(origin) = origin {
+                ui.data_mut(|data| data.insert_temp(box_key, origin));
+                *drag = None;
+                return edit;
+            }
+        }
+        if ui.input(|input| input.modifiers.alt) {
+            if let Some(index) = origin.and_then(|pos| segment_at(pos.x)) {
+                let initial = match lane.points[index].segment {
+                    AutomationSegment::Curve { bend } => f32::from(bend),
+                    _ => 0.0,
+                };
+                ui.data_mut(|data| data.insert_temp(bend_key, initial));
+                *drag = Some((owner, lane_index, index));
+                let bend = (initial - response.total_drag_delta().unwrap_or_default().y / 55.0).clamp(-1.0, 1.0);
+                return Some(AutomationEdit::Segment { track: owner, lane: lane_index, point: index,
+                    shape: AutomationSegment::Curve { bend: bend.try_into().expect("finite pointer delta") }, commit: false });
+            }
+            return edit;
+        }
         let grabbed = origin.and_then(|pos| points.iter().position(|p| p.distance(pos) <= GRAB_PX));
         *drag = grabbed.map(|index| (owner, lane_index, index));
         if drag.is_none()
@@ -246,9 +371,22 @@ fn automation_lane_ui(
             });
         }
     } else if response.dragged()
+        && let Some(origin) = ui.data(|data| data.get_temp::<Pos2>(box_key))
+        && let Some(pos) = pointer
+    {
+        // Draw the selection marquee while the shift-drag is in progress.
+        let marquee = Rect::from_two_pos(origin, pos);
+        painter.rect_filled(marquee, 0.0, EG_EMBER.gamma_multiply(0.10));
+        painter.rect_stroke(marquee, 0.0, Stroke::new(1.0_f32, EG_EMBER), egui::StrokeKind::Inside);
+    } else if response.dragged()
         && let Some(index) = dragging
         && let Some(pos) = pointer
     {
+        if let Some(initial) = ui.data(|data| data.get_temp::<f32>(bend_key)) {
+            let bend = (initial - response.total_drag_delta().unwrap_or_default().y / 55.0).clamp(-1.0, 1.0);
+            return Some(AutomationEdit::Segment { track: owner, lane: lane_index, point: index,
+                shape: AutomationSegment::Curve { bend: bend.try_into().expect("finite pointer delta") }, commit: false });
+        }
         // Keep the point between its neighbours so its index stays stable.
         let lo = index.checked_sub(1).and_then(|i| lane.points.get(i))
             .map_or(0, |p| p.time.ticks() + 1);
@@ -263,7 +401,37 @@ fn automation_lane_ui(
     }
     if response.drag_stopped() {
         *drag = None;
+        ui.data_mut(|data| data.remove::<f32>(bend_key));
+        if let Some(origin) = ui.data(|data| data.get_temp::<Pos2>(box_key)) {
+            ui.data_mut(|data| data.remove::<Pos2>(box_key));
+            if let Some(pos) = pointer {
+                let marquee = Rect::from_two_pos(origin, pos);
+                let inside = points.iter().enumerate()
+                    .filter(|(_, point)| marquee.contains(**point))
+                    .map(|(index, _)| index)
+                    .collect();
+                return Some(AutomationEdit::Select {
+                    track: owner,
+                    lane: lane_index,
+                    points: inside,
+                });
+            }
+        }
         edit = Some(AutomationEdit::Commit);
+    }
+    if response.secondary_clicked() {
+        let index = if hit.is_none() { pointer.and_then(|pos| segment_at(pos.x)) } else { None };
+        ui.data_mut(|data| data.insert_temp(menu_key, index));
+    }
+    if let Some(Some(index)) = ui.data(|data| data.get_temp::<Option<usize>>(menu_key)) {
+        response.context_menu(|ui| {
+            for (label, shape) in [("linear", AutomationSegment::Linear), ("hold", AutomationSegment::Hold)] {
+                if ui.selectable_label(lane.points.get(index).is_some_and(|point| point.segment == shape), label).clicked() {
+                    edit = Some(AutomationEdit::Segment { track: owner, lane: lane_index, point: index, shape, commit: true });
+                    ui.close();
+                }
+            }
+        });
     }
     if response.double_clicked() || response.secondary_clicked() {
         if let Some(index) = hit {
@@ -295,14 +463,14 @@ fn loop_bracket_ui(
     ruler: Rect,
     lane_left: f32,
     zoom: f32,
-    beat_grid: f32,
+    snap_beat: impl Fn(f32) -> f32,
+    adjacent_beat: impl Fn(f32, i64) -> f32,
     drag: &mut Option<LoopDrag>,
     punch: bool,
     editable: bool,
 ) -> (Option<Option<ArrangementLoop>>, bool) {
     let beat_x = |beat: f32| lane_left + beat * zoom;
     let to_beat = |x: f32| ((x - lane_left) / zoom.max(1.0)).max(0.0);
-    let snap_beat = |beat: f32| (beat / beat_grid).round() * beat_grid;
     let beats = |t: MusicalTime| t.ticks() as f32 / PPQ as f32;
     let zone = Rect::from_min_max(Pos2::new(lane_left, ruler.top()),
         Pos2::new(ruler.right(), ruler.top() + LOOP_ZONE_H));
@@ -318,9 +486,9 @@ fn loop_bracket_ui(
     }
     if !editable { return (None, false); }
     let (id, name, help) = if punch {
-        ("arrangement_punch_zone", "PUNCH BRACKET", "Drag to set the punch-in and punch-out points. Double-click to enable or disable.")
+        ("arrangement_punch_zone", "PUNCH BRACKET", "drag to set the punch-in and punch-out points. double-click to enable or disable.")
     } else {
-        ("arrangement_loop_zone", "LOOP BRACKET", "Drag to draw or move the loop. Double-click: on/off.")
+        ("arrangement_loop_zone", "LOOP BRACKET", "drag to draw or move the loop. double-click: on/off.")
     };
     let response = ui.interact(zone, egui::Id::new(id), Sense::click_and_drag()).help(name, help);
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
@@ -360,14 +528,13 @@ fn loop_bracket_ui(
         && let (Some(active), Some(pos)) = (*drag, pointer)
     {
         let at = snap_beat(to_beat(pos.x));
-        let min_len = beat_grid.max(0.25);
         let enabled = current.is_none_or(|r| r.enabled) || matches!(active.kind, LoopDragKind::Create { .. });
         let (start, end) = match (active.kind, current) {
             (LoopDragKind::Create { anchor }, _) => {
-                if at >= anchor { (anchor, at.max(anchor + min_len)) } else { (at, anchor) }
+                if at >= anchor { (anchor, at.max(adjacent_beat(anchor, 1))) } else { (at, anchor) }
             }
-            (LoopDragKind::Start, Some(r)) => (at.min(beats(r.end) - min_len), beats(r.end)),
-            (LoopDragKind::End, Some(r)) => (beats(r.start), at.max(beats(r.start) + min_len)),
+            (LoopDragKind::Start, Some(r)) => (at.min(adjacent_beat(beats(r.end), -1)), beats(r.end)),
+            (LoopDragKind::End, Some(r)) => (beats(r.start), at.max(adjacent_beat(beats(r.start), 1))),
             (LoopDragKind::Move { grab }, Some(r)) => {
                 let len = beats(r.end) - beats(r.start);
                 let start = snap_beat(to_beat(pos.x) - grab).max(0.0);
@@ -393,7 +560,174 @@ fn loop_bracket_ui(
     (next, finished)
 }
 
+fn automation_effect_picker(ui: &mut egui::Ui, effects: &[BuiltinEffect], master: bool) -> Option<AutomationTarget> {
+    let mut selected = None;
+    if effects.iter().any(|effect| effect.enabled) {
+        ui.menu_button("effects", |ui| {
+            for (slot, effect) in effects.iter().enumerate().filter(|(_, effect)| effect.enabled) {
+                ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| {
+                    for info in daw_core::params::effect_param_infos(effect.kind).filter(|info| {
+                        daw_engine::effects::supports_native_effect_automation(effect.kind, info.index)
+                            && (effect.sidechain.is_some() || !(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index))
+                    }) {
+                        if ui.button(info.name).clicked() {
+                            let (device_uid, param) = (effect.uid, info.index);
+                            selected = Some(if master { AutomationTarget::MasterDevice { device_uid, param } }
+                                else { AutomationTarget::DeviceParam { device_uid, param } });
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+    }
+    selected
+}
+
+fn automation_instrument_picker(ui: &mut egui::Ui, instrument: &daw_core::BuiltinInstrument) -> Option<u16> {
+    let mut selected = None;
+    if instrument.bank == daw_core::DRUM_RACK_BANK {
+        use daw_core::rack_params::DrumField;
+        for pad in 0..daw_core::DRUM_PADS {
+            ui.menu_button(format!("pad {}", pad + 1), |ui| {
+                for field in DrumField::ALL {
+                    if let Some(info) = field.info(pad) && ui.button(info.name).clicked() {
+                        selected = Some(info.index);
+                        ui.close();
+                    }
+                }
+            });
+        }
+    } else {
+        for info in (0..=u16::MAX).map_while(|param| daw_core::params::instrument_param_info(instrument, param)) {
+            if ui.button(info.name).clicked() {
+                selected = Some(info.index);
+                ui.close();
+            }
+        }
+    }
+    selected
+}
+
+fn automation_track_picker(
+    ui: &mut egui::Ui,
+    track: &Track,
+    returns: &[(u64, String)],
+    plugin_control: impl Fn(usize) -> Option<LivePluginControl>,
+) -> Option<AutomationTarget> {
+    let mut selected = None;
+    ui.menu_button(eg_legend("+ AUTOMATION"), |ui| {
+        ui.menu_button("mixer", |ui| {
+            for target in [AutomationTarget::Volume, AutomationTarget::Pan] {
+                if ui.button(target.label()).clicked() {
+                    selected = Some(target);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(target) = automation_effect_picker(ui, &track.effects, false) {
+            selected = Some(target);
+        }
+        for rack in &track.racks {
+            let title = match rack.kind {
+                RackKind::Audio => "rack",
+                RackKind::Instrument => "instrument rack",
+            };
+            ui.push_id(rack.uid, |ui| ui.menu_button(title, |ui| {
+                for param in 0..=SELECTOR_PARAM {
+                    let Some(info) = daw_core::params::rack_control_info(param) else { continue };
+                    if rack.has_mapping(MacroTarget::Native { uid: rack.uid, param }) { continue; }
+                    if ui.button(info.name).clicked() {
+                        selected = Some(AutomationTarget::DeviceParam { device_uid: rack.uid, param });
+                        ui.close();
+                    }
+                }
+            }));
+        }
+        if track.kind == TrackKind::Midi && track.midi_effects.iter().any(|effect| effect.enabled) {
+            ui.menu_button(eg_legend("MIDI FX"), |ui| {
+                for (slot, effect) in track.midi_effects.iter().enumerate().filter(|(_, effect)| effect.enabled) {
+                    ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| {
+                        for &(param, name, _, _) in daw_core::params::midi_effect_params(effect.kind) {
+                            if ui.button(name).clicked() {
+                                selected = Some(AutomationTarget::DeviceParam { device_uid: effect.uid, param });
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(instrument) = track.instrument.as_ref().filter(|instrument| instrument.native_device().is_some()) {
+            ui.menu_button("instrument", |ui| {
+                if let Some(param) = automation_instrument_picker(ui, instrument) {
+                    selected = Some(AutomationTarget::DeviceParam { device_uid: instrument.uid, param });
+                }
+            });
+        }
+        if sends_to_returns(track.kind) && !returns.is_empty() {
+            ui.menu_button("sends", |ui| {
+                for (return_id, name) in returns {
+                    if ui.button(name).clicked() {
+                        selected = Some(AutomationTarget::Send { return_id: *return_id });
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if Studio::plugin_node(track).is_some() && track.live_inserts.iter().any(|insert| insert.enabled) {
+            ui.menu_button("plug-ins", |ui| {
+                for (slot, insert) in track.live_inserts.iter().enumerate().filter(|(_, insert)| insert.enabled) {
+                    let name = insert.bundle.file_stem().and_then(|name| name.to_str()).unwrap_or(&insert.class_id);
+                    ui.menu_button(format!("{}  {name}", slot + 1), |ui| {
+                        let Some(control) = plugin_control(slot) else {
+                            ui.label("open the plug-in to discover its parameters.");
+                            return;
+                        };
+                        let _ = control.with_params(|table| {
+                            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                                for param in table.params.iter().filter(|param| param.info.automatable() && !param.info.hidden()) {
+                                    if ui.button(&param.info.name).clicked() {
+                                        selected = Some(AutomationTarget::PluginParam { insert_uid: insert.uid, param_id: param.info.id });
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+        }
+    });
+    selected
+}
+
 impl Studio {
+    fn show_automation_target(&mut self, ctx: &egui::Context, owner: u64, target: AutomationTarget) {
+        match target {
+            AutomationTarget::DeviceParam { device_uid, .. } if self.rack_control_owner(device_uid).is_some_and(|track| track.id == owner) => {
+                self.add_automation_lane(owner, target);
+                self.change_view(View::Arrangement);
+                self.detail = Detail::Channel;
+                ctx.data_mut(|data| data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target)));
+            }
+            AutomationTarget::DeviceParam { device_uid, param } if self.project.tracks.iter()
+                .find(|track| track.id == owner)
+                .is_some_and(|track| track.midi_effects.iter().any(|effect| effect.uid == device_uid)) =>
+                self.show_midi_effect_lane(ctx, owner, device_uid, param),
+            AutomationTarget::DeviceParam { device_uid, param } if self.project.tracks.iter()
+                .find(|track| track.id == owner).and_then(|track| track.instrument.as_ref())
+                .is_some_and(|instrument| instrument.uid == device_uid) =>
+                self.show_native_instrument_lane(ctx, owner, device_uid, param),
+            AutomationTarget::DeviceParam { device_uid, param } | AutomationTarget::MasterDevice { device_uid, param } =>
+                self.show_native_effect_lane_index(ctx, owner, device_uid, param),
+            _ => {
+                self.add_automation_lane(owner, target);
+                ctx.data_mut(|data| data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target)));
+            }
+        }
+    }
+
     fn device_automation_info(
         &self,
         owner: u64,
@@ -414,25 +748,29 @@ impl Studio {
         }
     }
 
+    #[cfg(test)]
     fn show_native_effect_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: daw_core::EffectParam) {
+        self.show_native_effect_lane_index(ctx, owner, device_uid, param as u16);
+    }
+
+    fn show_native_effect_lane_index(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: u16) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             return;
         }
         let target = if owner == MASTER_CHANNEL_KEY {
-            AutomationTarget::MasterDevice { device_uid, param: param as u16 }
+            AutomationTarget::MasterDevice { device_uid, param }
         } else {
-            AutomationTarget::DeviceParam { device_uid, param: param as u16 }
+            AutomationTarget::DeviceParam { device_uid, param }
         };
         let Some(info) = self.device_automation_info(owner, target) else { return };
         let Some(effect) = self.effect_chain(owner).and_then(|chain| {
-            chain.iter().find(|effect| effect.uid == device_uid && daw_engine::effects::supports_native_effect_automation(effect.kind, param as u16))
+            chain.iter().find(|effect| effect.uid == device_uid && daw_engine::effects::supports_native_effect_automation(effect.kind, param))
         }) else { return };
-        let raw = match param {
-            daw_core::EffectParam::Cutoff => effect.beat.cutoff_hz,
-            daw_core::EffectParam::Resonance => effect.beat.resonance,
-            daw_core::EffectParam::Wet => effect.wet,
-            _ => return,
-        };
+        if (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param)
+            && effect.sidechain.is_none() {
+            return;
+        }
+        let Some(raw) = effect.param_values().get(usize::from(param)).copied() else { return };
         let value = info.normalize(raw);
         let tick = self.tick_at_frame(self.playhead_frame).max(0);
         let Some(lanes) = self.automation_lanes_mut(owner) else { return };
@@ -451,9 +789,85 @@ impl Studio {
         });
     }
 
+    fn show_midi_effect_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: u16) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            return;
+        }
+        let target = AutomationTarget::DeviceParam { device_uid, param };
+        let Some(info) = self.device_automation_info(owner, target) else { return };
+        let Some(effect) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == owner)
+            .and_then(|track| track.midi_effects.iter().find(|effect| effect.uid == device_uid))
+        else {
+            return;
+        };
+        let value = info.normalize(effect.value(usize::from(param)));
+        let tick = self.tick_at_frame(self.playhead_frame).max(0);
+        let Some(lanes) = self.automation_lanes_mut(owner) else { return };
+        if !lanes.iter().any(|lane| lane.target == target) {
+            let mut lane = AutomationLane::new(target);
+            lane.set_point(MusicalTime::from_ticks(tick), value);
+            lanes.push(lane);
+            self.dirty = true;
+            self.refresh_arrangement_schedule();
+        }
+        self.change_view(View::Arrangement);
+        self.detail = Detail::Channel;
+        self.status = format!("{} automation · click to add points, drag to move", info.name);
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target));
+        });
+    }
+
+    /// One shared picker for the existing native instrument device panels.
+    /// Pad parameters stay grouped by pad, instead of a 112-item flat menu.
+    fn native_instrument_automation_menu(&mut self, ui: &mut egui::Ui, owner: u64) {
+        let Some(instrument) = self.project.tracks.iter().find(|track| track.id == owner)
+            .and_then(|track| track.instrument.as_ref()).filter(|instrument| instrument.native_device().is_some())
+        else { return };
+        let uid = instrument.uid;
+        let selected = ui.menu_button("instrument automation", |ui| {
+            automation_instrument_picker(ui, instrument)
+        });
+        selected.response.help("INSTRUMENT AUTOMATION", "show a parameter lane at its current manual value.");
+        let selected = selected.inner.flatten();
+        if let Some(param) = selected {
+            self.show_native_instrument_lane(ui.ctx(), owner, uid, param);
+        }
+    }
+
+    fn show_native_instrument_lane(&mut self, ctx: &egui::Context, owner: u64, device_uid: u64, param: u16) {
+        if self.recorder.is_some() || self.midi_take.is_some() { return; }
+        let target = AutomationTarget::DeviceParam { device_uid, param };
+        let Some(info) = self.device_automation_info(owner, target) else { return };
+        let Some(raw) = self.project.tracks.iter().find(|track| track.id == owner)
+            .and_then(|track| track.instrument.as_ref()).filter(|instrument| instrument.uid == device_uid)
+            .and_then(|instrument| daw_core::params::instrument_param_value(instrument, param))
+        else { return };
+        let tick = self.tick_at_frame(self.playhead_frame).max(0);
+        let Some(lanes) = self.automation_lanes_mut(owner) else { return };
+        if !lanes.iter().any(|lane| lane.target == target) {
+            let mut lane = AutomationLane::new(target);
+            lane.set_point(MusicalTime::from_ticks(tick), info.normalize(raw));
+            lanes.push(lane);
+            self.dirty = true;
+            self.refresh_arrangement_schedule();
+        }
+        self.change_view(View::Arrangement);
+        self.detail = Detail::Channel;
+        self.status = format!("{} automation", info.name);
+        ctx.data_mut(|data| { data.insert_temp(egui::Id::new(REVEAL_AUTOMATION_LANE), (owner, target)); });
+    }
+
     /// Loop bracket in project frames for the running Arrangement playback.
     /// Takes never loop: recording across a wrap would overwrite the take.
     fn playback_loop_frames(&self) -> Option<(u64, u64)> {
+        if let Some(pass) = self.active_loop_pass() {
+            return Some(pass);
+        }
         if self.playback_view != View::Arrangement
             || self.recorder.is_some()
             || self.midi_take.is_some()
@@ -486,15 +900,11 @@ impl Studio {
         let mut curves = self.compiled_automation_curves();
         curves.extend(routes.iter().filter_map(|route| {
             let lane = route.send_lane(&self.project)?;
-            Some(AutomationCurve {
-                node: route.from,
-                param: AutomationParam::Send { to: route.to },
-                points: lane.points.iter()
-                    .map(|point| (self.tick_to_frame(point.time.ticks()), lane.target.clamp(point.value)))
-                    .collect(),
-            })
+            Some(self.compile_automation_lane(lane, route.from, AutomationParam::Send { to: route.to }))
         }));
-        ArrangementSchedule::new(self.compiled_midi_events(), curves)
+        let mut commands = self.compiled_midi_events();
+        commands.extend(self.performance_mixer_commands(routes));
+        ArrangementSchedule::new(commands, curves)
             .with_setup(self.pitch_bend_range_setup())
     }
 
@@ -503,7 +913,7 @@ impl Studio {
     fn pitch_bend_range_setup(&self) -> Vec<EngineCommand> {
         let mut out = Vec::new();
         for track in &self.project.tracks {
-            if track.kind != TrackKind::Midi
+            if track.kind != TrackKind::Midi || track.frozen.is_some()
                 || track.pitch_bend_range == daw_core::DEFAULT_PITCH_BEND_RANGE
             {
                 continue;
@@ -523,10 +933,7 @@ impl Studio {
     /// Graph nodes that carry a track's fader gain and pan in Arrangement.
     fn automation_nodes(track: &Track) -> Vec<u32> {
         match track.kind {
-            TrackKind::Midi => Self::track_midi_node(track.id).ok().into_iter().collect(),
-            TrackKind::Audio if Self::audio_uses_insert_bus(track) =>
-                Self::live_audio_bus_node(track.id).ok().into_iter().collect(),
-            TrackKind::Audio => Self::track_audio_node(track.id).ok().into_iter().collect(),
+            TrackKind::Audio | TrackKind::Midi => Self::track_mix_nodes(track, false),
             TrackKind::Group => Self::group_node(track.id).ok().into_iter().collect(),
             TrackKind::Return => Self::return_node(track.id).ok().into_iter().collect(),
             TrackKind::Master => Vec::new(),
@@ -538,13 +945,7 @@ impl Studio {
         if let Some(lane) = self.project.master.automation.iter().find(|lane| {
             lane.enabled && lane.target == AutomationTarget::MasterVolume && !lane.points.is_empty()
         }) {
-            curves.push(AutomationCurve {
-                node: MASTER_ID,
-                param: AutomationParam::Gain,
-                points: lane.points.iter()
-                    .map(|point| (self.tick_to_frame(point.time.ticks()), lane.target.clamp(point.value)))
-                    .collect(),
-            });
+            curves.push(self.compile_automation_lane(lane, MASTER_ID, AutomationParam::Gain));
         }
         for lane in &self.project.master.automation {
             self.compile_native_effect_lane(
@@ -565,43 +966,55 @@ impl Studio {
                     AutomationTarget::PluginParam { insert_uid, param_id } => {
                         // The lane drives the insert's running bridge on the
                         // node that carries the track's plug-ins.
-                        if !track.live_inserts.iter().any(|i| i.uid == insert_uid && i.enabled) {
+                        if track.frozen.is_some() || !track.live_inserts.iter().any(|i| i.uid == insert_uid && i.enabled) {
                             continue;
                         }
                         let Some(node) = Self::plugin_node(track) else { continue };
-                        let points: Vec<(u64, f32)> = lane.points.iter()
-                            .map(|p| (self.tick_to_frame(p.time.ticks()), lane.target.clamp(p.value)))
-                            .collect();
-                        curves.push(AutomationCurve {
-                            node,
-                            param: AutomationParam::Plugin { insert: insert_uid, param: param_id },
-                            points,
-                        });
+                        curves.push(self.compile_automation_lane(lane, node,
+                            AutomationParam::Plugin { insert: insert_uid, param: param_id }));
                         continue;
                     }
                     AutomationTarget::DeviceParam { .. } => {
-                        let nodes = if track.kind == TrackKind::Audio {
+                        if track.frozen.is_some() {
+                            continue;
+                        }
+                        if !track.racks.is_empty()
+                            && let AutomationTarget::DeviceParam { device_uid, param } = lane.target
+                        {
+                            let nodes = Self::rack_native_automation_nodes(track, device_uid, param);
+                            curves.extend(nodes.into_iter().map(|node| self.compile_automation_lane(
+                                lane, node, AutomationParam::NativeEffect { device: device_uid, param },
+                            )));
+                            continue;
+                        }
+                        let nodes = if track.kind == TrackKind::Audio && !track.has_interleaved_effects() {
                             [Self::track_audio_node(track.id), Self::monitor_node(track.id)]
                                 .into_iter().filter_map(Result::ok).collect()
                         } else {
                             Self::automation_nodes(track)
                         };
-                        self.compile_native_effect_lane(
-                            lane, Some(track.id), &track.effects, nodes, &mut curves,
-                        );
+                        let AutomationTarget::DeviceParam { device_uid, param } = lane.target else { unreachable!() };
+                        if track.midi_effects.iter().any(|effect| effect.uid == device_uid) {
+                            self.compile_midi_effect_lane(lane, track.id, &track.midi_effects, nodes, &mut curves);
+                        } else if track.kind == TrackKind::Midi
+                            && track.instrument.as_ref().is_some_and(|instrument| instrument.uid == device_uid && instrument.native_device().is_some())
+                            && self.device_automation_info(track.id, lane.target).is_some()
+                        {
+                            curves.extend(nodes.into_iter().map(|node| self.compile_automation_lane(
+                                lane, node, AutomationParam::NativeEffect { device: device_uid, param },
+                            )));
+                        } else {
+                            self.compile_native_effect_lane(
+                                lane, Some(track.id), &track.effects, nodes, &mut curves,
+                            );
+                        }
                         continue;
                     }
                     // Send curves use the graph's routed endpoints.
                     _ => continue,
                 };
-                let points: Vec<(u64, f32)> = lane
-                    .points
-                    .iter()
-                    .map(|p| (self.tick_to_frame(p.time.ticks()), lane.target.clamp(p.value)))
-                    .collect();
-                for node in Self::automation_nodes(track) {
-                    curves.push(AutomationCurve { node, param, points: points.clone() });
-                }
+                curves.extend(Self::automation_nodes(track).into_iter()
+                    .map(|node| self.compile_automation_lane(lane, node, param)));
             }
         }
         curves
@@ -625,26 +1038,60 @@ impl Studio {
             || !effects.iter().any(|effect| {
                 effect.uid == device && effect.enabled
                     && daw_engine::effects::supports_native_effect_automation(effect.kind, param)
+                    && (!(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param) || effect.sidechain.is_some())
             })
             || daw_core::params::automation_device_param_info(&self.project, owner, lane.target)
                 .is_none()
         {
             return;
         }
-        let points: Vec<_> = lane
-            .points
-            .iter()
-            .map(|point| {
+        curves.extend(nodes.into_iter().map(|node| self.compile_automation_lane(
+            lane, node, AutomationParam::NativeEffect { device, param },
+        )));
+    }
+
+    fn compile_automation_lane(&self, lane: &AutomationLane, node: u32, param: AutomationParam) -> AutomationCurve {
+        let shaped_points = lane.points.iter().rposition(|point| point.segment != AutomationSegment::Linear)
+            .map_or(0, |index| index + 1);
+        AutomationCurve {
+            node,
+            param,
+            points: lane.points.iter().map(|point| {
                 (self.tick_to_frame(point.time.ticks()), lane.target.clamp(point.value))
-            })
-            .collect();
-        for node in nodes {
-            curves.push(AutomationCurve {
-                node,
-                param: AutomationParam::NativeEffect { device, param },
-                points: points.clone(),
-            });
+            }).collect(),
+            segments: lane.points[..shaped_points].iter().map(|point| point.segment).collect(),
         }
+    }
+
+    fn compile_midi_effect_lane(
+        &self,
+        lane: &AutomationLane,
+        track_id: u64,
+        effects: &[MidiEffect],
+        nodes: impl IntoIterator<Item = u32>,
+        curves: &mut Vec<AutomationCurve>,
+    ) {
+        let AutomationTarget::DeviceParam { device_uid, param } = lane.target else {
+            return;
+        };
+        if !lane.enabled
+            || lane.points.is_empty()
+            || !effects.iter().any(|effect| {
+                effect.uid == device_uid && effect.enabled
+                    && daw_core::params::midi_effect_param_info(effect.kind, param).is_some()
+            })
+            || daw_core::params::automation_device_param_info(
+                &self.project,
+                Some(track_id),
+                lane.target,
+            )
+            .is_none()
+        {
+            return;
+        }
+        curves.extend(nodes.into_iter().map(|node| self.compile_automation_lane(
+            lane, node, AutomationParam::NativeEffect { device: device_uid, param },
+        )));
     }
 
     /// Value an enabled lane gives `target` at the playhead, for fader
@@ -674,6 +1121,16 @@ impl Studio {
         if self.recorder.is_some() || self.midi_take.is_some() {
             return;
         }
+        if self.playback_loop_frames() != self.display_loop
+            && self.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| {
+                matches!(&clip.kind, ClipKind::Audio(audio) if self.media.get(&audio.source)
+                    .is_some_and(|prepared| matches!(prepared.asset.as_ref(), AudioAsset::Streamed(_))))
+            })
+        {
+            // The new loop's off-thread PCM windows travel with the graph.
+            self.restart_for_edit();
+            return;
+        }
         let visible = self.view;
         self.view = self.playback_view;
         let schedule = self.compiled_arrangement_schedule();
@@ -689,6 +1146,7 @@ impl Studio {
                 return;
             }
             self.schedule = schedule;
+            self.update_mixer_faders();
             self.push_mixer_routes();
         }
         let command = self.arrangement_loop_command();
@@ -711,40 +1169,47 @@ impl Studio {
         }
     }
 
+    fn playhead_bar_range(&self, bars: u64) -> ArrangementLoop {
+        let changes = &self.project.meter_changes;
+        let initial_meter = self.project.time_signature;
+        let tick = self.tick_at_frame(self.playhead_frame);
+        let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial_meter, tick);
+        ArrangementLoop {
+            start: MusicalTime::from_ticks(tick - offset),
+            end: MusicalTime::from_ticks(daw_core::meter::bar_start_tick(changes, initial_meter, bar + bars)),
+            enabled: true,
+        }
+    }
+
     /// Transport LOOP key: switch the bracket on or off, creating a
     /// four-bar loop at the playhead's bar when there is none yet.
     fn toggle_arrangement_loop(&mut self) {
         let range = match self.project.arrangement_loop.filter(|r| r.is_valid()) {
             Some(range) => ArrangementLoop { enabled: !range.enabled, ..range },
-            None => {
-                let bar = self.bar_ticks().max(1);
-                let start = self.tick_at_frame(self.playhead_frame).div_euclid(bar) * bar;
-                ArrangementLoop {
-                    start: MusicalTime::from_ticks(start),
-                    end: MusicalTime::from_ticks(start + 4 * bar),
-                    enabled: true,
-                }
-            }
+            None => self.playhead_bar_range(4),
         };
         self.set_arrangement_loop(Some(range), true);
         self.status = if range.enabled {
-            format!("Loop on: {}", self.loop_label())
+            format!("loop on: {}", self.loop_label())
         } else {
-            "Loop off".into()
+            "loop off".into()
         };
     }
 
     /// "02 → 10" style bar label for the loop key and toolbar.
     fn loop_label(&self) -> String {
-        let bar = self.bar_ticks().max(1) as f64;
+        let changes = &self.project.meter_changes;
+        let initial_meter = self.project.time_signature;
         match self.project.arrangement_loop.filter(|r| r.is_valid()) {
             Some(range) => {
                 let fmt = |t: MusicalTime| {
-                    let bars = t.ticks() as f64 / bar;
-                    if (bars - bars.round()).abs() < 1e-6 {
-                        format!("{:02}", bars.round() as i64 + 1)
+                    let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial_meter, t.ticks());
+                    if offset == 0 {
+                        format!("{:02}", bar + 1)
                     } else {
-                        format!("{:.2}", bars + 1.0)
+                        let meter = daw_core::meter::meter_at(changes, initial_meter, bar);
+                        let fraction = offset as f64 / daw_core::meter::bar_ticks(meter) as f64;
+                        format!("{:.2}", bar as f64 + fraction + 1.0)
                     }
                 };
                 format!("{} → {}", fmt(range.start), fmt(range.end))
@@ -754,10 +1219,22 @@ impl Studio {
     }
 
     fn add_automation_lane(&mut self, track_id: u64, target: AutomationTarget) {
+        if self.recorder.is_some() || self.midi_take.is_some() { return; }
         let playhead = self.tick_at_frame(self.playhead_frame);
         if let AutomationTarget::Send { return_id } = target
             && !self.project.returns().any(|track| track.id == return_id)
         {
+            return;
+        }
+        if target == AutomationTarget::MasterVolume && track_id == MASTER_CHANNEL_KEY {
+            let master = &mut self.project.master;
+            if !master.automation.iter().any(|lane| lane.target == target) {
+                let mut lane = AutomationLane::new(target);
+                lane.set_point(MusicalTime::from_ticks(playhead.max(0)), master.volume);
+                master.automation.push(lane);
+                self.dirty = true;
+                self.refresh_arrangement_schedule();
+            }
             return;
         }
         let plugin_value = match target {
@@ -778,6 +1255,11 @@ impl Studio {
             AutomationTarget::Volume => track.volume,
             AutomationTarget::Pan => track.pan,
             AutomationTarget::PluginParam { .. } => plugin_value.unwrap_or(0.5),
+            AutomationTarget::DeviceParam { device_uid, param } => {
+                if track.racks.iter().any(|rack| rack.has_mapping(MacroTarget::Native { uid: device_uid, param })) { return; }
+                let Some(value) = Self::rack_control_value(track, device_uid, param) else { return };
+                value
+            }
             AutomationTarget::Send { return_id } if sends_to_returns(track.kind) => track.sends.iter()
                 .find(|send| send.return_id == return_id).map_or(0.0, |send| send.clamped_level()),
             _ => return,
@@ -787,17 +1269,30 @@ impl Studio {
         self.selected_track = Some(track_id);
         self.dirty = true;
         self.status = format!(
-            "Added {} automation",
+            "added {} automation",
             self.automation_lane_label(track_id, target).to_lowercase()
         );
         self.refresh_arrangement_schedule();
     }
 
     fn apply_automation_edit(&mut self, edit: AutomationEdit) {
+        let editing_envelope = self.view == View::Session && self.show_clip_envelopes
+            && self.detail == Detail::Clip;
+        // Any lane interaction makes automation the edit focus, so Delete and
+        // the clipboard shortcuts act on points until a clip or channel is
+        // selected again.
+        if !matches!(edit, AutomationEdit::Commit) {
+            self.edit_focus = EditFocus::Automation;
+        }
         let refresh = match edit {
             AutomationEdit::Commit => true,
             AutomationEdit::Add { track, lane, tick, value, hold } => {
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
+                // Inserting a point can shift every index after it.
+                self.automation_selected.clear();
+                let tick = self.selected_envelope(track, lane).map_or(tick, |(clip, envelope)| {
+                    tick.min(envelope.length(clip.duration.ticks()) - 1)
+                });
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     let index = l.set_point(MusicalTime::from_ticks(tick), value);
                     if hold {
                         self.automation_drag = Some((track, lane, index));
@@ -806,8 +1301,38 @@ impl Studio {
                 !hold
             }
             AutomationEdit::Move { track, lane, point, tick, value } => {
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
+                let length = self.selected_envelope(track, lane)
+                    .map_or(i64::MAX, |(clip, envelope)| envelope.length(clip.duration.ticks()) - 1);
+                let tick = tick.min(length);
+                // Dragging a selected point moves the whole selection; the
+                // grabbed point follows the pointer exactly.
+                let selection: Vec<usize> = self.automation_selected.iter()
+                    .filter(|(t, l, _)| *t == track && *l == lane)
+                    .map(|(_, _, index)| *index)
+                    .collect();
+                let multi = selection.len() > 1 && selection.contains(&point);
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     let target = l.target;
+                    if let Some(origin) = l.points.get(point).copied() {
+                        let tick_delta = tick - origin.time.ticks();
+                        let value_delta = value - origin.value;
+                        if multi {
+                            for &index in &selection {
+                                if index == point {
+                                    continue;
+                                }
+                                let lo = index.checked_sub(1).and_then(|i| l.points.get(i))
+                                    .map_or(0, |p| p.time.ticks() + 1);
+                                let hi = l.points.get(index + 1)
+                                    .map_or(length, |p| (p.time.ticks() - 1).min(length));
+                                let Some(other) = l.points.get_mut(index) else { continue };
+                                other.time = MusicalTime::from_ticks(
+                                    other.time.ticks().saturating_add(tick_delta).clamp(lo, hi.max(lo)),
+                                );
+                                other.value = target.clamp(other.value + value_delta);
+                            }
+                        }
+                    }
                     if let Some(p) = l.points.get_mut(point) {
                         p.time = MusicalTime::from_ticks(tick.max(0));
                         p.value = target.clamp(value);
@@ -815,35 +1340,187 @@ impl Studio {
                 }
                 false
             }
+            AutomationEdit::Segment { track, lane, point, shape, commit } => {
+                if let Some(lane) = self.automation_edit_lane_mut(track, lane)
+                    && point + 1 < lane.points.len()
+                {
+                    lane.points[point].segment = shape;
+                }
+                commit
+            }
             AutomationEdit::Remove { track, lane, point } => {
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane))
+                if let Some(l) = self.automation_edit_lane_mut(track, lane)
                     && point < l.points.len()
                 {
                     l.points.remove(point);
                 }
+                self.automation_selected.retain(|(t, l, _)| *t != track || *l != lane);
                 true
             }
             AutomationEdit::ToggleLane { track, lane } => {
-                if let Some(l) = self.automation_lanes_mut(track).and_then(|lanes| lanes.get_mut(lane)) {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
                     l.enabled = !l.enabled;
                 }
                 true
             }
             AutomationEdit::RemoveLane { track, lane } => {
-                if let Some(lanes) = self.automation_lanes_mut(track)
+                if let Some(clip) = self.session_envelope_clip_mut(track) {
+                    if lane < clip.envelopes.len() {
+                        clip.envelopes.remove(lane);
+                    }
+                } else if let Some(lanes) = self.automation_lanes_mut(track)
                     && lane < lanes.len()
                 {
                     lanes.remove(lane);
                 }
+                self.automation_selected.clear();
                 self.automation_drag = None;
-                // Without the lane the fader owns the gain again.
-                self.volume_changed(track);
+                true
+            }
+            AutomationEdit::Select { track, lane, points } => {
+                self.automation_selected.clear();
+                self.automation_selected.extend(
+                    points.into_iter().map(|point| (track, lane, point)),
+                );
+                let count = self.automation_selected.len();
+                self.status = format!("{count} automation point(s) selected");
+                false
+            }
+            AutomationEdit::DeleteSelection { track, lane } => {
+                let mut indices: Vec<usize> = self.automation_selected.iter()
+                    .filter(|(t, l, _)| *t == track && *l == lane)
+                    .map(|(_, _, index)| *index)
+                    .collect();
+                indices.sort_unstable();
+                indices.dedup();
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
+                    for index in indices.into_iter().rev() {
+                        if index < l.points.len() {
+                            l.points.remove(index);
+                        }
+                    }
+                }
+                self.automation_selected.retain(|(t, l, _)| *t != track || *l != lane);
+                true
+            }
+            AutomationEdit::ClearLane { track, lane } => {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
+                    l.points.clear();
+                }
+                self.automation_selected.retain(|(t, l, _)| *t != track || *l != lane);
+                true
+            }
+            AutomationEdit::Simplify { track, lane } => {
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
+                    let samples: Vec<(i64, f32)> = l.points.iter()
+                        .map(|point| (point.time.ticks(), point.value))
+                        .collect();
+                    let (lo, hi) = l.target.range();
+                    let tolerance = 0.005 * (hi - lo).max(f32::EPSILON);
+                    let thinned = daw_core::thinned_envelope_points(&samples, 1, tolerance);
+                    let before = l.points.len();
+                    if thinned != samples {
+                        // Keep the original shapes on the surviving points
+                        // where a point still exists.
+                        let mut points = Vec::with_capacity(thinned.len());
+                        for &(tick, value) in &thinned {
+                            let segment = l.points.iter()
+                                .find(|point| point.time.ticks() == tick)
+                                .map_or(AutomationSegment::Linear, |point| point.segment);
+                            points.push(daw_core::AutomationPoint {
+                                time: MusicalTime::from_ticks(tick),
+                                value,
+                                segment,
+                            });
+                        }
+                        l.points = points;
+                    }
+                    self.status = format!(
+                        "simplified automation from {before} to {} points",
+                        l.points.len()
+                    );
+                }
+                self.automation_selected.retain(|(t, l, _)| *t != track || *l != lane);
+                true
+            }
+            AutomationEdit::CopyPoints { track, lane } => {
+                let selection: Vec<usize> = self.automation_selected.iter()
+                    .filter(|(t, l, _)| *t == track && *l == lane)
+                    .map(|(_, _, index)| *index)
+                    .collect();
+                if let Some(l) = self.automation_edit_lane_mut(track, lane) {
+                    let mut chosen: Vec<usize> = if selection.is_empty() {
+                        (0..l.points.len()).collect()
+                    } else {
+                        selection
+                    };
+                    chosen.sort_unstable();
+                    chosen.dedup();
+                    let points: Vec<(i64, f32, AutomationSegment)> = chosen.iter()
+                        .filter_map(|&index| l.points.get(index))
+                        .map(|point| (point.time.ticks(), point.value, point.segment))
+                        .collect();
+                    if !points.is_empty() {
+                        self.automation_clipboard = Some(AutomationClipboard {
+                            target: l.target,
+                            points,
+                        });
+                        self.status = format!(
+                            "copied {} automation point(s)",
+                            self.automation_clipboard.as_ref().map_or(0, |c| c.points.len())
+                        );
+                    }
+                }
+                false
+            }
+            AutomationEdit::PastePoints { track, lane, tick } => {
+                // Sorting the pasted points reorders the lane's indices.
+                self.automation_selected.clear();
+                let Some(clipboard) = self.automation_clipboard.clone() else {
+                    self.status = "copy automation points first".into();
+                    return;
+                };
+                let length = self.selected_envelope(track, lane)
+                    .map_or(i64::MAX, |(clip, envelope)| envelope.length(clip.duration.ticks()));
+                let Some(l) = self.automation_edit_lane_mut(track, lane) else {
+                    return;
+                };
+                if l.target != clipboard.target {
+                    self.status = "copied points target a different parameter".into();
+                    return;
+                }
+                let anchor = clipboard.points.first().map_or(0, |point| point.0);
+                for &(at, value, segment) in &clipboard.points {
+                    let time = tick.saturating_add(at.saturating_sub(anchor)).max(0);
+                    if time >= length {
+                        continue;
+                    }
+                    let time = MusicalTime::from_ticks(time);
+                    if let Some(existing) = l.points.iter_mut().find(|point| point.time == time) {
+                        existing.value = l.target.clamp(value);
+                        existing.segment = segment;
+                    } else {
+                        l.points.push(daw_core::AutomationPoint {
+                            time,
+                            value: l.target.clamp(value),
+                            segment,
+                        });
+                    }
+                }
+                l.sort();
+                self.status = format!("pasted {} automation point(s)", clipboard.points.len());
                 true
             }
         };
         self.dirty = true;
         if refresh {
-            self.refresh_arrangement_schedule();
+            if editing_envelope {
+                if let Some(clip) = self.selected_clip {
+                    self.session_envelope_changed(clip);
+                }
+            } else {
+                self.refresh_arrangement_schedule();
+            }
         }
     }
 }
@@ -851,6 +1528,40 @@ impl Studio {
 #[cfg(test)]
 mod automation_and_loop_tests {
     use super::*;
+
+    #[test]
+    fn mixer_updates_restore_disabled_lanes_and_leave_active_lanes_in_control() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        let track = &mut studio.project.tracks[0];
+        let id = track.id;
+        let node = Studio::track_midi_node(id).unwrap();
+        track.volume = 0.7;
+        track.pan = -0.3;
+        studio.add_automation_lane(id, AutomationTarget::Volume);
+        studio.add_automation_lane(id, AutomationTarget::Pan);
+        studio.playing = true;
+        studio.playback_view = View::Arrangement;
+        let commands = |studio: &Studio| studio.mixer_fader_commands().into_iter().filter(|command| {
+            matches!(command, EngineCommand::RampGain { node: target, .. } | EngineCommand::SetPan { node: target, .. } if *target == node)
+        }).collect::<Vec<_>>();
+        assert!(commands(&studio).is_empty());
+        studio.schedule = studio.compiled_arrangement_schedule();
+        assert!(!studio.volume_automation_ownership_changed());
+        studio.project.track_mut(id).unwrap().muted = true;
+        assert!(studio.volume_automation_ownership_changed());
+        studio.schedule = studio.compiled_arrangement_schedule();
+        assert!(!studio.volume_automation_ownership_changed());
+        studio.project.track_mut(id).unwrap().muted = false;
+        assert!(studio.volume_automation_ownership_changed());
+        studio.schedule = studio.compiled_arrangement_schedule();
+        assert!(!studio.volume_automation_ownership_changed());
+        studio.apply_automation_edit(AutomationEdit::ToggleLane { track: id, lane: 0 });
+        assert_eq!(commands(&studio), vec![EngineCommand::RampGain { node, target_gain: 0.7, duration_frames: 128 }]);
+        studio.apply_automation_edit(AutomationEdit::ToggleLane { track: id, lane: 1 });
+        assert_eq!(commands(&studio), vec![EngineCommand::RampGain { node, target_gain: 0.7, duration_frames: 128 },
+            EngineCommand::SetPan { node, pan: -0.3 }]);
+    }
 
     #[test]
     fn automation_compiles_to_one_curve_per_track_node_and_skips_muted_volume() {

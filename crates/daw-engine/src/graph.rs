@@ -2,21 +2,47 @@
 //! Precompiled DAG for track/return/master routing. Construct or edit ONLY off the audio thread.
 //! Every buffer, edge delay, and node is allocated before the processor starts.
 
+use crate::arrangement_schedule::AutomationSpan;
 use crate::effects::{EffectRack, KEY_SLOTS, KeyInputs};
 use crate::instruments::Instrument;
-use crate::live_plugin::LiveMidiMessage;
-use crate::monitor::RecordingMonitor;
+use crate::live_plugin::{LiveMidiMessage, PluginTransportTimeline};
+use crate::midi_fx::{MidiFxChain, MidiFxEventBuffer};
+use crate::monitor::{MonitorCursor, RecordingMonitor};
+use daw_core::{TempoMap, TimeSignature};
 use std::f32::consts::TAU;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+mod beats_clip;
+mod device_rack;
+mod instrument_rack;
+pub use device_rack::{PreparedRack, RackInsertNode};
+use instrument_rack::{MidiRackBlock, MidiRackLink, MidiRackMessage};
+mod offline_clip;
+#[path = "graph_pdc.rs"]
+pub(crate) mod pdc;
+mod spatial;
+mod streamed_clip;
+mod warped_clip;
+pub use beats_clip::{BeatSlice, BeatsLaneClip, detect_onsets as detect_beat_onsets};
+pub use offline_clip::OfflineLaneClip;
+pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
+pub use warped_clip::{WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip};
 
 // A track may need clip and monitor nodes, an insert bus, and a tap
 // bus. The two remaining slots are for the metronome and master.
-pub(crate) const MAX_NODES: usize = 4 * daw_core::session::MAX_TRACKS + 2;
+/// Maximum direct stereo pairs exposed by the supported desktop drivers.
+pub const MAX_OUTPUT_PAIRS: usize = 32;
+pub(crate) const MAX_NODES: usize = 4 * daw_core::session::MAX_TRACKS + 2 + MAX_OUTPUT_PAIRS;
 const MAX_VOICES: usize = 16;
 /// Longest block [`AudioGraph::render_block`] renders in one node-major pass.
 pub const MAX_BLOCK: usize = 128;
+const _: () = assert!(MAX_BLOCK <= crate::live_plugin::LIVE_BLOCK);
 /// `AudioGraph::key_out_index` value for nodes that key nothing.
 const NO_KEY: usize = usize::MAX;
-const MAX_DELAY_SAMPLES: usize = 262_144;
+pub(crate) const MAX_DELAY_SAMPLES: usize = 262_144;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StereoFrame {
@@ -97,11 +123,13 @@ impl ClipPlayback {
 #[derive(Debug)]
 pub enum Source {
     Silence,
+    /// A MIDI track's event source when its instruments live on rack branches.
+    RackMidi(Box<instrument_rack::RackMidiSource>),
     /// Input-to-output monitoring only while armed. The raw microphone path
     /// never overwrites recorded WAV data and is disabled by default.
     LiveInput {
         monitor: std::sync::Arc<RecordingMonitor>,
-        cursor: u64,
+        cursor: MonitorCursor,
     },
     #[cfg(feature = "native-pipewire")]
     PipeWireInput {
@@ -117,6 +145,10 @@ pub enum Source {
         bpm: f64,
         beats_per_bar: u8,
         beat_denominator: u8,
+    },
+    TimelineMetronome {
+        timeline: PluginTransportTimeline,
+        click: (u64, u64, bool),
     },
     /// Lightweight built-in diagnostic generator; no disk or allocations on RT.
     Tone {
@@ -185,6 +217,8 @@ pub struct LaneClip {
     pub gain: f32,
     pub fade_in_frames: u64,
     pub fade_out_frames: u64,
+    pub crossfade_frames: u64,
+    pub crossfade_curve: daw_core::CrossfadeCurve,
     pub play: ClipPlayback,
 }
 
@@ -204,17 +238,79 @@ impl LaneClip {
     }
 }
 
+/// A prepared source on an Arrangement track.
+#[derive(Debug)]
+pub enum LaneClipSource {
+    Resident(LaneClip),
+    Streamed(Box<StreamedLaneClip>),
+    Offline(Box<OfflineLaneClip>),
+    /// Time-stretched and/or pitch-shifted by a worker thread (brief 240).
+    Warped(Box<WarpedLaneClip>),
+    /// Beats warp: transient slices at original speed (brief 240 slice 7).
+    Beats(Box<BeatsLaneClip>),
+}
+
+impl LaneClipSource {
+    fn warp_worker_failed(&self) -> bool {
+        matches!(self, Self::Warped(clip) if clip.worker_failed())
+    }
+
+    fn placement(&self) -> LaneClipPlacement {
+        match self {
+            Self::Resident(clip) => LaneClipPlacement {
+                start_frame: clip.start_frame,
+                end_frame: clip.end_frame,
+                source_offset_frames: clip.source_offset_frames,
+                gain: clip.gain,
+                fade_in_frames: clip.fade_in_frames,
+                fade_out_frames: clip.fade_out_frames,
+                crossfade_frames: clip.crossfade_frames,
+                crossfade_curve: clip.crossfade_curve,
+                play: clip.play,
+            },
+            Self::Streamed(clip) => clip.placement,
+            Self::Offline(clip) => clip.placement,
+            Self::Warped(clip) => clip.placement,
+            Self::Beats(clip) => clip.placement,
+        }
+    }
+
+    fn sample(&mut self, position: u64, block: u64, wrapped: bool) -> StereoFrame {
+        match self {
+            Self::Resident(clip) => clip.sample(position),
+            Self::Streamed(clip) => clip.sample(position, block, wrapped),
+            Self::Offline(clip) => clip.sample(position, false),
+            Self::Warped(clip) => clip.sample(position, block),
+            Self::Beats(clip) => clip.sample(position),
+        }
+    }
+
+    fn seam_sample(&mut self, position: u64) -> StereoFrame {
+        match self {
+            Self::Resident(clip) => clip.sample(position),
+            Self::Streamed(clip) => clip.seam_sample(position),
+            Self::Offline(clip) => clip.sample(position, true),
+            Self::Warped(clip) => clip.seam_sample(position),
+            Self::Beats(clip) => clip.sample(position),
+        }
+    }
+}
+
 /// Clips sorted by start, with a running maximum of their ends so the render
 /// thread skips finished clips in amortised constant time. Overlapping clips
 /// are summed, as separate clip nodes were.
 #[derive(Debug)]
 pub struct ClipLane {
-    clips: Box<[LaneClip]>,
+    clips: Box<[LaneClipSource]>,
+    /// Per-clip overlap-fade gains, in the same sorted order as `clips`.
+    gains: Box<[CrossfadeGain]>,
     /// `max_end[i]` = latest end among `clips[..=i]`.
     max_end: Box<[u64]>,
     /// First clip that may still sound at the last rendered position.
     cursor: usize,
     last_position: u64,
+    /// Each voice refreshes its read-ahead budget once per render block.
+    block: u64,
     /// Arrangement loop to smooth at its wrap, if one is active.
     seam: Option<LoopSeam>,
 }
@@ -229,24 +325,140 @@ struct LoopSeam {
     frames: u64,
 }
 
+/// The gain shape two overlapping clips share. `in_*` fades the later clip
+/// up; `out_*` fades the earlier clip down. Both run over the same window.
+#[derive(Debug, Clone, Copy)]
+struct CrossfadeGain {
+    in_start: u64,
+    in_len: u64,
+    out_start: u64,
+    out_len: u64,
+    curve: daw_core::CrossfadeCurve,
+}
+
+impl CrossfadeGain {
+    const UNITY: Self = Self {
+        in_start: 0,
+        in_len: 0,
+        out_start: 0,
+        out_len: 0,
+        curve: daw_core::CrossfadeCurve::EqualPower,
+    };
+
+    #[inline]
+    fn gain(&self, position: u64) -> f32 {
+        let incoming = fade_shape(position, self.in_start, self.in_len, self.curve, false);
+        let outgoing = fade_shape(position, self.out_start, self.out_len, self.curve, true);
+        incoming * outgoing
+    }
+}
+
+/// One side of a crossfade. `remaining` selects the outgoing (1 -> 0) shape;
+/// otherwise the incoming clip rises from 0 to 1. An empty window is unity.
+#[inline]
+fn fade_shape(
+    position: u64,
+    start: u64,
+    len: u64,
+    curve: daw_core::CrossfadeCurve,
+    remaining: bool,
+) -> f32 {
+    if len == 0 {
+        return 1.0;
+    }
+    let x = (position.saturating_sub(start) as f32 / len as f32).clamp(0.0, 1.0);
+    let x = if remaining { 1.0 - x } else { x };
+    match curve {
+        // sin/cos pair: equal power for uncorrelated material, +3 dB when the
+        // two clips carry correlated material at the midpoint.
+        daw_core::CrossfadeCurve::EqualPower => (x * std::f32::consts::FRAC_PI_2).sin(),
+        daw_core::CrossfadeCurve::Linear => x,
+    }
+}
+
 impl ClipLane {
-    fn new(mut clips: Vec<LaneClip>) -> Self {
-        clips.sort_by_key(|clip| clip.start_frame);
+    fn warp_worker_failed(&self) -> bool {
+        self.clips.iter().any(LaneClipSource::warp_worker_failed)
+    }
+
+    fn prepare_warp_jump(&mut self, (loop_start, loop_end): (u64, u64)) {
+        for clip in self.clips.iter_mut() {
+            if let LaneClipSource::Warped(voice) = clip {
+                let start = voice.placement.start_frame;
+                if (start..voice.placement.end_frame).contains(&loop_start) {
+                    voice.prepare_jump_to(loop_start - start);
+                } else if (loop_start..loop_end).contains(&start) {
+                    // A clip that starts inside the loop is entered at its start
+                    // on every lap; prepare that entry.
+                    voice.prepare_jump_to(0);
+                }
+            }
+        }
+    }
+
+    fn new(mut clips: Vec<LaneClipSource>) -> Self {
+        clips.sort_by_key(|clip| clip.placement().start_frame);
+        let gains = Self::crossfade_gains(&clips);
         let mut latest = 0;
         let max_end = clips
             .iter()
             .map(|clip| {
-                latest = latest.max(clip.end_frame);
+                latest = latest.max(clip.placement().end_frame);
                 latest
             })
             .collect();
         Self {
             clips: clips.into(),
+            gains: gains.into(),
             max_end,
             cursor: 0,
             last_position: 0,
+            block: 0,
             seam: None,
         }
+    }
+
+    /// Pair each clip with the latest-starting earlier clip it overlaps. The
+    /// fade window ends at the overlap's end so a shorter fade joins later.
+    fn crossfade_gains(clips: &[LaneClipSource]) -> Vec<CrossfadeGain> {
+        let placements: Vec<_> = clips.iter().map(LaneClipSource::placement).collect();
+        let mut gains = vec![CrossfadeGain::UNITY; placements.len()];
+        for index in 1..placements.len() {
+            let current = placements[index];
+            let mut previous: Option<usize> = None;
+            for earlier in 0..index {
+                let candidate = placements[earlier];
+                if candidate.start_frame < current.start_frame
+                    && candidate.end_frame > current.start_frame
+                    && previous
+                        .is_none_or(|best| candidate.start_frame >= placements[best].start_frame)
+                {
+                    previous = Some(earlier);
+                }
+            }
+            let Some(earlier) = previous else { continue };
+            let overlap_end = placements[earlier].end_frame.min(current.end_frame);
+            let overlap = overlap_end.saturating_sub(current.start_frame);
+            if overlap == 0 {
+                continue;
+            }
+            let len = match current.crossfade_frames {
+                0 => continue,
+                u64::MAX => overlap,
+                frames => frames.min(overlap),
+            };
+            if len == 0 {
+                continue;
+            }
+            let start = overlap_end - len;
+            gains[index].in_start = start;
+            gains[index].in_len = len;
+            gains[index].curve = current.crossfade_curve;
+            gains[earlier].out_start = start;
+            gains[earlier].out_len = len;
+            gains[earlier].curve = current.crossfade_curve;
+        }
+        gains
     }
 
     pub fn len(&self) -> usize {
@@ -258,11 +470,14 @@ impl ClipLane {
     }
 
     fn sample(&mut self, position: u64) -> StereoFrame {
-        let out = self.sample_tracked(position);
+        let wrapped = self.seam.is_some_and(|seam| {
+            position == seam.start && self.last_position == seam.end.saturating_sub(1)
+        });
+        let out = self.sample_tracked(position, wrapped);
         let Some(seam) = self.seam else {
             return out;
         };
-        if position >= seam.end || position + seam.frames < seam.end {
+        if position >= seam.end || position.saturating_add(seam.frames) < seam.end {
             return out;
         }
         // `ahead` runs from `frames` down to 1 across the fade.
@@ -280,24 +495,24 @@ impl ClipLane {
 
     /// Lane output at `position` without moving the cursor (for the seam's
     /// look-back). Walks back from the last clip starting at or before it.
-    fn sample_at(&self, position: u64) -> StereoFrame {
+    fn sample_at(&mut self, position: u64) -> StereoFrame {
         let mut out = StereoFrame::ZERO;
         let started = self
             .clips
-            .partition_point(|clip| clip.start_frame <= position);
+            .partition_point(|clip| clip.placement().start_frame <= position);
         for index in (0..started).rev() {
             if self.max_end[index] <= position {
                 break;
             }
-            let clip = &self.clips[index];
-            if position < clip.end_frame {
-                out.add(clip.sample(position));
+            if position < self.clips[index].placement().end_frame {
+                let sample = self.clips[index].seam_sample(position);
+                out.add(sample.scaled(self.gains[index].gain(position)));
             }
         }
         out
     }
 
-    fn sample_tracked(&mut self, position: u64) -> StereoFrame {
+    fn sample_tracked(&mut self, position: u64, wrapped: bool) -> StereoFrame {
         if position < self.last_position {
             self.cursor = 0; // Seek or loop back: rescan once.
         }
@@ -306,12 +521,14 @@ impl ClipLane {
             self.cursor += 1;
         }
         let mut out = StereoFrame::ZERO;
-        for clip in &self.clips[self.cursor..] {
-            if clip.start_frame > position {
+        for index in self.cursor..self.clips.len() {
+            let placement = self.clips[index].placement();
+            if placement.start_frame > position {
                 break;
             }
-            if position < clip.end_frame {
-                out.add(clip.sample(position));
+            if position < placement.end_frame {
+                let sample = self.clips[index].sample(position, self.block, wrapped);
+                out.add(sample.scaled(self.gains[index].gain(position)));
             }
         }
         out
@@ -339,18 +556,15 @@ fn read_clip_frame(
             .copied()
             .unwrap_or(StereoFrame::ZERO);
     }
-    let available = (frames.len() as u64).saturating_sub(source_offset) as f64;
-    let region = (timeline_len as f64 * play.rate).min(available);
-    let travelled = relative as f64 * play.rate;
-    let within = if play.reversed {
-        region - 1.0 - travelled
-    } else {
-        travelled
-    };
-    if within < 0.0 || travelled >= region {
+    let Some(position) = clip_source_position(
+        frames.len() as u64,
+        source_offset,
+        relative,
+        timeline_len,
+        play,
+    ) else {
         return StereoFrame::ZERO;
-    }
-    let position = source_offset as f64 + within;
+    };
     if play.rate == 1.0 {
         return frames
             .get(position as usize)
@@ -358,6 +572,25 @@ fn read_clip_frame(
             .unwrap_or(StereoFrame::ZERO);
     }
     crate::drum_rack::read_interpolated(frames, position)
+}
+
+#[inline]
+pub(crate) fn clip_source_position(
+    source_frames: u64,
+    source_offset: u64,
+    relative: u64,
+    timeline_len: u64,
+    play: ClipPlayback,
+) -> Option<f64> {
+    let available = source_frames.saturating_sub(source_offset) as f64;
+    let region = (timeline_len as f64 * play.rate).min(available);
+    let travelled = relative as f64 * play.rate;
+    let within = if play.reversed {
+        region - 1.0 - travelled
+    } else {
+        travelled
+    };
+    (within >= 0.0 && travelled < region).then_some(source_offset as f64 + within)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,7 +621,7 @@ pub struct MidiVoice(Voice);
 
 /// All operations are scalar and realtime-safe. A linear envelope decays
 /// before each clip boundary, avoiding abrupt jumps when editing vocals.
-fn envelope_gain(
+pub(crate) fn envelope_gain(
     gain: f32,
     cursor: u64,
     duration: u64,
@@ -424,12 +657,18 @@ pub(crate) fn metronome_click(
     }
     let beat = (position as f64 / frames_per_beat).floor() as u64;
     let beat_start = (beat as f64 * frames_per_beat).round() as u64;
-    let local = position.saturating_sub(beat_start);
+    metronome_sample(
+        position.saturating_sub(beat_start),
+        sample_rate,
+        beat.is_multiple_of(u64::from(beats_per_bar.max(1))),
+    )
+}
+
+fn metronome_sample(local: u64, sample_rate: u32, accent: bool) -> StereoFrame {
     let duration = (sample_rate as f64 * 0.035) as u64;
     if local >= duration {
         return StereoFrame::ZERO;
     }
-    let accent = beat.is_multiple_of(u64::from(beats_per_bar.max(1)));
     let freq = if accent { 1600.0_f32 } else { 1050.0_f32 };
     let decay = (-8.0 * local as f32 / duration.max(1) as f32).exp();
     let click = (std::f32::consts::TAU * freq * local as f32 / sample_rate as f32).sin()
@@ -442,9 +681,37 @@ pub(crate) fn metronome_click(
 }
 
 impl Source {
+    fn offline_lane_clips(&self) -> impl Iterator<Item = &OfflineLaneClip> {
+        match self {
+            Self::ClipLane(lane) => Some(lane.clips.iter()),
+            _ => None,
+        }
+        .into_iter()
+        .flatten()
+        .filter_map(|clip| match clip {
+            LaneClipSource::Offline(clip) => Some(clip.as_ref()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn has_blocking_media(&self) -> bool {
+        self.offline_lane_clips().next().is_some()
+    }
+
     /// One node's worth of Arrangement clips (see [`ClipLane`]).
     pub fn clip_lane(clips: Vec<LaneClip>) -> Self {
+        Self::prepared_clip_lane(clips.into_iter().map(LaneClipSource::Resident).collect())
+    }
+
+    /// One track's prepared Arrangement clips in in-track order.
+    pub fn prepared_clip_lane(clips: Vec<LaneClipSource>) -> Self {
         Self::ClipLane(ClipLane::new(clips))
+    }
+
+    fn begin_block(&mut self) {
+        if let Self::ClipLane(lane) = self {
+            lane.block = lane.block.wrapping_add(1);
+        }
     }
 
     pub fn midi_sine() -> Self {
@@ -459,8 +726,8 @@ impl Source {
 
     pub(crate) fn sample(&mut self, position: u64, sample_rate: u32) -> StereoFrame {
         match self {
-            Self::Silence => StereoFrame::ZERO,
-            Self::LiveInput { monitor, cursor } => monitor.take(cursor),
+            Self::Silence | Self::RackMidi(_) => StereoFrame::ZERO,
+            Self::LiveInput { monitor, cursor } => monitor.take_clocked(cursor),
             #[cfg(feature = "native-pipewire")]
             Self::PipeWireInput {
                 capture,
@@ -492,6 +759,12 @@ impl Source {
                 let frames_per_beat = sample_rate as f64 * 60.0 / *bpm
                     * (4.0 / f64::from((*beat_denominator).max(1)));
                 metronome_click(position, sample_rate, frames_per_beat, *beats_per_bar)
+            }
+            Self::TimelineMetronome { timeline, click } => {
+                if !(click.0..click.1).contains(&position) {
+                    *click = timeline.click_at(position);
+                }
+                metronome_sample(position.saturating_sub(click.0), sample_rate, click.2)
             }
             Self::Tone {
                 frequency_hz,
@@ -642,6 +915,9 @@ impl Source {
     }
 
     pub(crate) fn all_notes_off(&mut self) {
+        if let Self::RackMidi(source) = self {
+            source.clear();
+        }
         if let Self::MidiSine { voices, .. } = self {
             for voice in voices.iter_mut() {
                 voice.0.active = false;
@@ -716,6 +992,10 @@ pub(crate) fn deliver_live_midi(
     message: LiveMidiMessage,
     sample_rate: u32,
 ) {
+    if let Source::RackMidi(source) = source {
+        source.push(MidiRackMessage::Midi(channel, message));
+        return;
+    }
     match message {
         LiveMidiMessage::NoteOn(note, velocity) => {
             source.midi_message(channel, 0x90, note, velocity, sample_rate);
@@ -735,6 +1015,9 @@ pub(crate) fn deliver_live_midi(
         LiveMidiMessage::Panic => source.all_notes_off(),
         LiveMidiMessage::ControlChange(controller, value) => {
             source.midi_message(channel, 0xB0, controller & 0x7F, value & 0x7F, sample_rate)
+        }
+        LiveMidiMessage::PolyPressure(key, value) => {
+            source.midi_message(channel, 0xA0, key, value, sample_rate)
         }
         LiveMidiMessage::ChannelPressure(value) => {
             source.midi_message(channel, 0xD0, value & 0x7F, 0, sample_rate)
@@ -757,9 +1040,19 @@ pub struct NodeSpec {
     pub kind: NodeKind,
     pub gain: f32,
     pub pan: f32,
+    /// Mute/solo still gate a clip envelope driving this channel's fader.
+    pub session_fader_audible: bool,
+    session_gain: Option<crate::session::SessionFaderValue>,
+    session_pan: Option<crate::session::SessionFaderValue>,
+    /// External audition/input can leave MIDI or DSP history outside the
+    /// recorded slot timeline. Kept until a freshly compiled graph plays.
+    live_monitor_history: bool,
     pub latency_samples: usize,
     pub source: Source,
     pub effects: EffectRack,
+    /// Fixed-capacity MIDI processors before this node's instrument.
+    /// Prepared by the control thread for tracks with MIDI effects.
+    pub midi_fx: Option<Box<MidiFxChain>>,
     /// Session playback: every slot clip of one track (see `session.rs`).
     pub session: Option<crate::session::SessionLane>,
     /// Structural identity of this node's sound source for state-preserving
@@ -832,6 +1125,7 @@ impl Source {
                 beats_per_bar.hash(h);
                 beat_denominator.hash(h);
             }),
+            Self::TimelineMetronome { .. } => STATE_KEY_NEVER,
             Self::Tone { frequency_hz, .. } => hash_key(|h| {
                 3_u8.hash(h);
                 frequency_hz.to_bits().hash(h);
@@ -839,8 +1133,57 @@ impl Source {
             Self::ClipLane(lane) => hash_key(|h| {
                 4_u8.hash(h);
                 for clip in lane.clips.iter() {
-                    (clip.frames.as_ptr() as usize).hash(h);
-                    clip.frames.len().hash(h);
+                    match clip {
+                        LaneClipSource::Resident(clip) => {
+                            0_u8.hash(h);
+                            (clip.frames.as_ptr() as usize).hash(h);
+                            clip.frames.len().hash(h);
+                        }
+                        LaneClipSource::Streamed(clip) => {
+                            1_u8.hash(h);
+                            clip.asset_id.hash(h);
+                            clip.loop_start.hash(h);
+                        }
+                        LaneClipSource::Offline(clip) => {
+                            2_u8.hash(h);
+                            clip.asset_id.hash(h);
+                        }
+                        LaneClipSource::Warped(clip) => {
+                            3_u8.hash(h);
+                            clip.source_id.hash(h);
+                            let params = clip.params();
+                            params.speed.to_bits().hash(h);
+                            params.semitones.to_bits().hash(h);
+                            params.accurate_pitch.hash(h);
+                            params.seed.hash(h);
+                            params.tonality_hz.to_bits().hash(h);
+                            clip.mode().hash(h);
+                            if let Some(points) = clip.map_points() {
+                                for anchor in clip.authored_anchors() {
+                                    anchor.output_frame.hash(h);
+                                }
+                                points.len().hash(h);
+                                for point in points {
+                                    point.output_frame.hash(h);
+                                    point.source_frame.hash(h);
+                                }
+                            } else {
+                                0_usize.hash(h);
+                            }
+                        }
+                        LaneClipSource::Beats(clip) => {
+                            4_u8.hash(h);
+                            clip.source_id.hash(h);
+                            clip.slices().len().hash(h);
+                            for slice in clip.slices() {
+                                slice.source_start.hash(h);
+                                slice.source_len.hash(h);
+                                slice.output_start.hash(h);
+                                slice.output_len.hash(h);
+                            }
+                        }
+                    }
+                    let clip = clip.placement();
                     clip.start_frame.hash(h);
                     clip.end_frame.hash(h);
                     clip.source_offset_frames.hash(h);
@@ -858,6 +1201,7 @@ impl Source {
             Self::Samples { .. }
             | Self::TrimmedSamples { .. }
             | Self::LoopedSamples { .. }
+            | Self::RackMidi(_)
             | Self::SoundFont { .. } => STATE_KEY_NEVER,
         }
     }
@@ -870,22 +1214,120 @@ impl NodeSpec {
             kind: NodeKind::AudioTrack,
             gain: 1.0,
             pan: 0.0,
+            session_fader_audible: true,
+            session_gain: None,
+            session_pan: None,
+            live_monitor_history: false,
             latency_samples: 0,
             source,
             effects: EffectRack::default(),
+            midi_fx: None,
             session: None,
             state_key: 0,
         }
     }
-    /// Deliver one MIDI message to this node's instrument and live plug-ins.
+
+    fn fader_at(&self, frame: u64, gain: f32, pan: f32) -> (f32, f32) {
+        let gain = self.session_gain.map_or(gain, |envelope| {
+            if self.session_fader_audible {
+                envelope.at(frame)
+            } else {
+                0.0
+            }
+        });
+        let pan = self.session_pan.map_or(pan, |envelope| envelope.at(frame));
+        (gain, pan)
+    }
+
+    #[inline]
+    fn observe_live_monitor(
+        &mut self,
+        input: StereoFrame,
+        pre_fx: StereoFrame,
+        post_fx: StereoFrame,
+        has_pre_fx_tap: bool,
+    ) {
+        if self.live_monitor_history {
+            return;
+        }
+        self.live_monitor_history = if matches!(self.source, Source::LiveInput { .. }) {
+            input != StereoFrame::ZERO
+        } else if self.kind == NodeKind::MidiTrack && self.session.is_none() {
+            // A routed CC may also operate a mapped mixer control. Observe
+            // actual monitor-channel sound so its silent Track route alone
+            // does not invalidate the recorded Remote move.
+            // An armed track can hear a Pre FX tap before an insert produces
+            // any output on the monitor's own channel.
+            post_fx != StereoFrame::ZERO || has_pre_fx_tap && pre_fx != StereoFrame::ZERO
+        } else {
+            false
+        };
+    }
+
     pub(crate) fn live_midi(&mut self, channel: u8, message: LiveMidiMessage, sample_rate: u32) {
-        deliver_live_midi(
-            &mut self.source,
-            &mut self.effects,
-            channel,
-            message,
-            sample_rate,
-        );
+        self.live_midi_at(0, channel, message, sample_rate);
+    }
+
+    pub(crate) fn live_midi_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+    ) {
+        self.live_midi_with_scale_at(frame, channel, message, sample_rate, None);
+    }
+
+    pub(crate) fn live_midi_with_scale_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+        scale: Option<daw_core::ScaleDefinition>,
+    ) {
+        let Some(chain) = &mut self.midi_fx else {
+            deliver_live_midi(
+                &mut self.source,
+                &mut self.effects,
+                channel,
+                message,
+                sample_rate,
+            );
+            return;
+        };
+        let mut output = MidiFxEventBuffer::default();
+        chain.input_with_scale(frame, channel, message, scale, &mut output);
+        for event in output.as_slice() {
+            if let Some(message) = event.message {
+                deliver_live_midi(
+                    &mut self.source,
+                    &mut self.effects,
+                    event.channel,
+                    message,
+                    sample_rate,
+                );
+            }
+        }
+    }
+
+    fn process_midi_frame(&mut self, frame: u64, sample_rate: u32) {
+        let Some(chain) = &mut self.midi_fx else {
+            return;
+        };
+        let mut output = MidiFxEventBuffer::default();
+        chain.process_frame(frame, &mut output);
+        for event in output.as_slice() {
+            if let Some(message) = event.message {
+                deliver_live_midi(
+                    &mut self.source,
+                    &mut self.effects,
+                    event.channel,
+                    message,
+                    sample_rate,
+                );
+            }
+        }
     }
 
     /// Send the pitch-bend range as RPN 0 to this node's instrument and live
@@ -901,41 +1343,20 @@ impl NodeSpec {
 
     pub fn midi(id: u32) -> Self {
         Self {
-            id,
             kind: NodeKind::MidiTrack,
-            gain: 1.0,
-            pan: 0.0,
-            latency_samples: 0,
-            source: Source::midi_sine(),
-            effects: EffectRack::default(),
-            session: None,
-            state_key: 0,
+            ..Self::audio(id, Source::midi_sine())
         }
     }
     pub fn returns(id: u32) -> Self {
         Self {
-            id,
             kind: NodeKind::Return,
-            gain: 1.0,
-            pan: 0.0,
-            latency_samples: 0,
-            source: Source::Silence,
-            effects: EffectRack::default(),
-            session: None,
-            state_key: 0,
+            ..Self::audio(id, Source::Silence)
         }
     }
     pub fn master(id: u32) -> Self {
         Self {
-            id,
             kind: NodeKind::Master,
-            gain: 1.0,
-            pan: 0.0,
-            latency_samples: 0,
-            source: Source::Silence,
-            effects: EffectRack::default(),
-            session: None,
-            state_key: 0,
+            ..Self::audio(id, Source::Silence)
         }
     }
 }
@@ -974,8 +1395,11 @@ pub enum GraphError {
     RoutingCycle,
     ExcessiveLatency,
     NonFiniteParameter,
+    /// An offline-only clip source in a Session lane.
+    BlockingSessionMedia(u32),
     /// Sidechain to or from an unknown node, a self-key, or a bad slot.
     InvalidSidechain,
+    InvalidRackMidiRoute,
 }
 
 #[derive(Debug)]
@@ -983,6 +1407,8 @@ struct DelayLine {
     buffer: Box<[StereoFrame]>,
     cursor: usize,
     valid_frames: usize,
+    delay: usize,
+    taps: Option<Box<[u32; MAX_BLOCK]>>,
 }
 
 impl DelayLine {
@@ -991,19 +1417,52 @@ impl DelayLine {
             buffer: vec![StereoFrame::ZERO; samples].into(),
             cursor: 0,
             valid_frames: 0,
+            delay: samples,
+            taps: None,
+        }
+    }
+
+    fn reserve_history(&mut self, capacity: usize) {
+        self.buffer = vec![StereoFrame::ZERO; capacity.max(self.delay)].into();
+        self.taps = Some(Box::new([self.delay as u32; MAX_BLOCK]));
+    }
+
+    fn plan(&mut self, at: usize, delay: Option<usize>, exceeded: &mut bool) {
+        if let Some(taps) = &mut self.taps {
+            let delay = delay.filter(|&delay| {
+                *exceeded |= delay > self.buffer.len();
+                delay <= self.buffer.len()
+            });
+            taps[at] = delay.map_or(u32::MAX, |delay| delay as u32);
+            self.delay = delay.unwrap_or(0);
         }
     }
 
     fn process(&mut self, input: StereoFrame) -> StereoFrame {
+        self.process_at(input, 0)
+    }
+
+    fn process_at(&mut self, input: StereoFrame, at: usize) -> StereoFrame {
         if self.buffer.is_empty() {
             return input;
         }
-        let output = if self.valid_frames == self.buffer.len() {
-            self.buffer[self.cursor]
+        let delay = self
+            .taps
+            .as_ref()
+            .map_or(self.delay, |taps| taps[at] as usize);
+        let output = if delay == 0 {
+            input
+        } else if self.valid_frames >= delay {
+            let read = if self.cursor >= delay {
+                self.cursor - delay
+            } else {
+                self.cursor + self.buffer.len() - delay
+            };
+            self.buffer[read]
         } else {
-            self.valid_frames += 1;
             StereoFrame::ZERO
         };
+        self.valid_frames = (self.valid_frames + 1).min(self.buffer.len());
         self.buffer[self.cursor] = input;
         self.cursor += 1;
         if self.cursor == self.buffer.len() {
@@ -1013,33 +1472,37 @@ impl DelayLine {
     }
 
     fn delay_samples(&self) -> usize {
-        self.buffer.len()
+        self.delay
     }
 
-    /// Continue exactly where an equally long line is. Never allocates.
-    /// When the lengths differ (latency compensation changed), the newest
-    /// frames that fit carry over in order: a shorter line continues
-    /// without a gap; a longer one can only wait for the extra frames it
-    /// never saw.
+    /// Keep the newest history needed for the destination's active delay.
+    /// The retiring graph retains its own history for the crossfade.
     fn copy_state_from(&mut self, other: &Self) {
         let (len, from_len) = (self.buffer.len(), other.buffer.len());
-        if len == from_len {
-            self.buffer.copy_from_slice(&other.buffer);
-            self.cursor = other.cursor;
-            self.valid_frames = other.valid_frames;
-            return;
-        }
         if len == 0 {
             return;
         }
-        let kept = other.valid_frames.min(from_len).min(len);
-        for i in 0..kept {
-            // Oldest of the `kept` newest frames first; the newest sits
-            // just before `other.cursor`.
-            self.buffer[i] = other.buffer[(other.cursor + from_len - kept + i) % from_len];
+        let kept = other.valid_frames.min(self.delay.max(other.delay)).min(len);
+        if kept != 0 {
+            let start = (other.cursor + from_len - kept) % from_len;
+            let first = kept.min(from_len - start);
+            self.buffer[..first].copy_from_slice(&other.buffer[start..start + first]);
+            self.buffer[first..kept].copy_from_slice(&other.buffer[..kept - first]);
         }
         self.cursor = kept % len;
         self.valid_frames = kept;
+    }
+
+    /// Transfer the retained PCM that a migrated phase timeline may still
+    /// address. The fading graph keeps the ordinary fade history.
+    fn inherit_timing_from(&mut self, old: &mut Self) {
+        self.copy_state_from(old);
+        // Keep a larger new reservation when the edit increases required delay.
+        if self.taps.is_some() && old.taps.is_some() && self.buffer.len() <= old.buffer.len() {
+            std::mem::swap(&mut self.buffer, &mut old.buffer);
+            std::mem::swap(&mut self.cursor, &mut old.cursor);
+            std::mem::swap(&mut self.valid_frames, &mut old.valid_frames);
+        }
     }
 
     /// Constant-time reset: stale buffer values are ignored until re-primed.
@@ -1058,7 +1521,11 @@ struct Edge {
     target: f32,
     ramp_step: f32,
     ramp_remaining: u32,
+    curve: Option<AutomationSpan>,
     gated: bool,
+    rack_selector: Option<device_rack::RackSelector>,
+    session_send_audible: bool,
+    session_send: Option<crate::session::SessionFaderValue>,
     tap: RouteTap,
     delay: DelayLine,
 }
@@ -1068,6 +1535,10 @@ impl Edge {
     /// call in the frame and block paths keeps them bit-identical.
     #[inline]
     fn next_gain(&mut self) -> f32 {
+        if let Some(span) = &mut self.curve {
+            self.gain = span.next();
+            return if self.gated { 0.0 } else { self.gain };
+        }
         let gain = self.gain;
         if self.ramp_remaining != 0 {
             self.ramp_remaining -= 1;
@@ -1096,11 +1567,49 @@ impl Edge {
         }
         if self.gated { 0.0 } else { gain }
     }
+
+    fn gain_at(&mut self, frame: u64) -> f32 {
+        let manual = self.next_gain();
+        self.session_send.map_or(manual, |envelope| {
+            if self.session_send_audible {
+                envelope.at(frame)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    /// Selector branches keep advancing their PDC histories while unselected.
+    /// Every branch responds to a split change at the aligned sum sample.
+    fn select_aligned_rack_branch(&mut self, frame: StereoFrame) -> StereoFrame {
+        if self
+            .rack_selector
+            .as_mut()
+            .is_some_and(|selector| !selector.selected())
+        {
+            StereoFrame::ZERO
+        } else {
+            frame
+        }
+    }
 }
 
 pub struct AudioGraph {
+    rack_macros: Vec<device_rack::CompiledMacro>,
+    spatial_reservation: usize,
+    has_blocking_media: bool,
     sample_rate: u32,
+    plugin_transport: PluginTransportTimeline,
+    media_underruns: Option<Arc<AtomicU64>>,
     nodes: Vec<NodeSpec>,
+    midi_rack_blocks: Vec<MidiRackBlock>,
+    midi_rack_block_indices: Vec<usize>,
+    midi_rack_inputs: Vec<Option<MidiRackLink>>,
+    midi_rack_leaves: Vec<Vec<usize>>,
+    midi_rack_adoption: Vec<bool>,
+    session_curve_nodes: Vec<usize>,
+    session_mix_trace: Option<crate::session::SessionMixerTraceWriter>,
+    session_curve_actions: Vec<crate::session::SessionEnvelopeAction>,
     edges: Vec<Edge>,
     outgoing: Vec<Vec<usize>>,
     /// Sidechain taps per source node: `(destination index, key slot,
@@ -1120,6 +1629,13 @@ pub struct AudioGraph {
     scratch: Vec<StereoFrame>,
     /// Post-fader peak of each node since the last publish. Sized at build time.
     node_peaks: Vec<f32>,
+    /// Sum of squared post-fader samples per node since the last publish,
+    /// with the frame count, for an RMS meter without extra state on the UI.
+    node_energy: Vec<f64>,
+    node_frames: Vec<u32>,
+    /// Latched per-node clip flags. Set at 0 dBFS and cleared only by
+    /// [`AudioGraph::reset_clip_meters`], so a UI repaint cannot miss one.
+    node_clip_latched: Vec<bool>,
     /// Block rendering pulls: each node reads its inputs from the outputs of
     /// earlier nodes, so nodes of one level never write shared memory.
     /// `MAX_BLOCK` post-fader output frames per node.
@@ -1130,6 +1646,15 @@ pub struct AudioGraph {
     pre_fx_out_index: Vec<usize>,
     /// Project-frame delay to each node's post-mixer output.
     output_latency: Vec<usize>,
+    timings: Vec<pdc::NodeTiming>,
+    live_nodes: Vec<usize>,
+    timing_clock: usize,
+    timing_active: bool,
+    /// Export retains enough delay to keep dry routes present through a
+    /// wet path's phase jump. This state is unused during interactive play.
+    export_input_latency: Option<Vec<usize>>,
+    master_latency_curve: [u64; MAX_BLOCK],
+    excessive_live_latency: bool,
     /// Per-frame fader gain and pan for the next block of each node with a
     /// running ramp (`MAX_BLOCK` per node), so ramps render inside blocks.
     gain_curves: Vec<f32>,
@@ -1148,10 +1673,17 @@ pub struct AudioGraph {
     /// levels, so the nodes of one level can render in parallel.
     levels: Vec<Vec<usize>>,
     master: usize,
+    master_output_pair: usize,
+    /// `(physical pair index, resolved bus index)`, prepared by the builder.
+    hardware_outputs: Vec<(usize, usize)>,
+    hardware_master_delay: DelayLine,
+    hardware_output_delays: Vec<DelayLine>,
     /// Set by `Controller::replace_graph_live`: adopt without stopping the
     /// transport, crossfading from the old graph. Carries the arrangement
     /// revision the UI uses to recognise the rebase point.
     pub(crate) live_swap: Option<u64>,
+    /// When supplied, change the loop together with its prepared graph.
+    pub(crate) live_arrangement_loop: Option<Option<(u64, u64)>>,
     /// Arrangement events this graph plays (see `sequencer.rs`).
     sequencer: Option<Box<crate::sequencer::ArrangementSequencer>>,
     /// Per node: index of the node with the same id in the graph this one
@@ -1170,10 +1702,441 @@ pub struct AudioGraph {
 }
 
 impl AudioGraph {
+    /// Prepare transport metadata for the worker blocks starting in this
+    /// render span. Insert boundaries can differ after worker adoption.
+    pub(crate) fn prepare_plugin_transport(
+        &mut self,
+        frame: u64,
+        frames: usize,
+        playing: bool,
+        recording: bool,
+        loop_range: Option<(u64, u64)>,
+    ) {
+        let timeline = &self.plugin_transport;
+        for node in &mut self.nodes {
+            node.effects.prepare_plugin_transport(frames, |offset| {
+                let frame = if playing {
+                    frame.saturating_add(offset as u64)
+                } else {
+                    frame
+                };
+                timeline.at(frame, playing, recording, loop_range)
+            });
+        }
+    }
+
+    pub(crate) fn limit_latency_span(&self, len: usize) -> usize {
+        self.live_nodes.iter().fold(len, |len, &index| {
+            self.nodes[index].effects.limit_latency_span(len)
+        })
+    }
+
+    pub(crate) fn session_curve_boundary(&self) -> u64 {
+        self.session_curve_nodes
+            .iter()
+            .filter_map(|&index| {
+                self.nodes[index]
+                    .session
+                    .as_ref()
+                    .map(crate::session::SessionLane::envelope_boundary)
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn take_session_curve_actions(
+        &mut self,
+        frame: u64,
+    ) -> Option<Vec<crate::session::SessionEnvelopeAction>> {
+        if frame < self.session_curve_boundary() {
+            return None;
+        }
+        let mut actions = std::mem::take(&mut self.session_curve_actions);
+        for &index in &self.session_curve_nodes {
+            let node = &mut self.nodes[index];
+            if let Some(lane) = &mut node.session {
+                lane.prepare_events(
+                    frame,
+                    self.sample_rate,
+                    &mut node.source,
+                    &mut node.effects,
+                    &mut node.midi_fx,
+                    true,
+                );
+                lane.restore_envelopes(frame, &mut actions);
+            }
+        }
+        // All released targets restore before any active target takes over.
+        // Track order settles simultaneous claims to a shared master target.
+        for &index in &self.session_curve_nodes {
+            if let Some(lane) = &mut self.nodes[index].session {
+                lane.chase_envelopes(frame, &mut actions);
+            }
+        }
+        Some(actions)
+    }
+
+    pub(crate) fn put_session_curve_actions(
+        &mut self,
+        mut actions: Vec<crate::session::SessionEnvelopeAction>,
+    ) {
+        actions.clear();
+        self.session_curve_actions = actions;
+    }
+
+    pub(crate) fn set_session_fader(
+        &mut self,
+        id: u32,
+        pan: bool,
+        value: Option<crate::session::SessionFaderValue>,
+    ) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            if pan {
+                node.session_pan = value;
+            } else {
+                node.session_gain = value;
+            }
+        }
+    }
+
+    pub(crate) fn set_session_fader_audible(&mut self, id: u32, audible: bool) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.session_fader_audible = audible;
+        }
+    }
+
+    pub(crate) fn set_session_send(
+        &mut self,
+        from: u32,
+        to: u32,
+        envelope: Option<crate::session::SessionFaderValue>,
+    ) {
+        self.edit_route(from, to, |edge| edge.session_send = envelope);
+    }
+
+    pub fn set_session_send_audible(&mut self, from: u32, to: u32, audible: bool) {
+        self.edit_route(from, to, |edge| edge.session_send_audible = audible);
+    }
+
+    pub(crate) fn release_session_mixer(&mut self) {
+        for node in &mut self.nodes {
+            node.session_gain = None;
+            node.session_pan = None;
+        }
+        for edge in &mut self.edges {
+            edge.session_send = None;
+        }
+    }
+
+    /// Keep a continuous mix clock through plug-in latency decreases. This
+    /// preserves parallel dry audio in the interval the wet output skipped.
+    pub(crate) fn keep_export_mix_clock(&mut self) {
+        self.export_input_latency = Some(
+            self.nodes
+                .iter()
+                .zip(&self.output_latency)
+                .map(|(node, arrival)| arrival - node.latency_samples)
+                .collect(),
+        );
+    }
+
+    fn prepare_live_latency(&mut self, len: usize) {
+        if self.live_nodes.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for &index in &self.live_nodes {
+            changed |= self.timings[index].prepare(&mut self.nodes[index]);
+        }
+        if !self.timing_active {
+            if !changed {
+                self.master_latency_curve[..len].fill(
+                    (self.output_latency[self.master] + self.hardware_master_delay.delay_samples())
+                        as u64,
+                );
+                self.timing_clock += len;
+                return;
+            }
+            self.timing_active = true;
+            for timing in &mut self.timings {
+                timing.begin_transition(self.timing_clock);
+            }
+        }
+        for at in 0..len {
+            let clock = self.timing_clock + at;
+            for &index in &self.topological_order {
+                let audio = self.incoming[index]
+                    .iter()
+                    .map(|&id| {
+                        let edge = &self.edges[id];
+                        self.timings[edge.source].tap(edge.tap).arrival
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let mut input = self.key_incoming[index]
+                    .iter()
+                    .map(|&(source, _)| self.timings[source].output.arrival)
+                    .fold(audio, usize::max);
+                if let Some(previous) = &mut self.export_input_latency {
+                    previous[index] = previous[index].max(input);
+                    input = previous[index];
+                }
+                self.source_delays[index].plan(
+                    at,
+                    Some(input - audio),
+                    &mut self.excessive_live_latency,
+                );
+                for &id in &self.incoming[index] {
+                    let edge = &mut self.edges[id];
+                    let delay = self.timings[edge.source]
+                        .tap(edge.tap)
+                        .delay_to(clock, input);
+                    edge.delay.plan(at, delay, &mut self.excessive_live_latency);
+                }
+                for (&(source, _), delay) in self.key_incoming[index]
+                    .iter()
+                    .zip(&mut self.key_delays[index])
+                {
+                    let tap = self.timings[source].output.delay_to(clock, input);
+                    delay.plan(at, tap, &mut self.excessive_live_latency);
+                }
+                let timing = &mut self.timings[index];
+                timing.arrive(clock, input, &mut self.excessive_live_latency);
+                self.output_latency[index] = timing.output.arrival;
+            }
+            let master = &self.timings[self.master].output;
+            let hardware = self
+                .hardware_outputs
+                .iter()
+                .map(|&(_, node)| self.timings[node].output.arrival)
+                .fold(master.arrival, usize::max);
+            self.hardware_master_delay.plan(
+                at,
+                master.delay_to(clock, hardware),
+                &mut self.excessive_live_latency,
+            );
+            for (&(_, node), delay) in self
+                .hardware_outputs
+                .iter()
+                .zip(&mut self.hardware_output_delays)
+            {
+                let tap = self.timings[node].output.delay_to(clock, hardware);
+                delay.plan(at, tap, &mut self.excessive_live_latency);
+            }
+            self.master_latency_curve[at] = hardware as u64;
+        }
+        self.timing_clock += len;
+    }
+
+    pub(crate) fn copy_master_latency(&self, latency: &mut [u64]) {
+        if self.has_live_latency() {
+            latency.copy_from_slice(&self.master_latency_curve[..latency.len()]);
+        } else {
+            latency.fill(
+                (self.output_latency[self.master] + self.hardware_master_delay.delay_samples())
+                    as u64,
+            );
+        }
+    }
+
+    /// Whether a worker can change the project delay while this graph renders.
+    pub fn has_live_latency(&self) -> bool {
+        !self.live_nodes.is_empty()
+    }
+
+    pub(crate) fn excessive_live_latency(&self) -> bool {
+        self.excessive_live_latency
+    }
+
+    /// Allocated PCM windows and reader scratch for checked offline media.
+    /// Excludes prepared asset heads, effects and output buffers.
+    pub fn offline_media_scratch_bytes(&self) -> usize {
+        self.offline_media_sources()
+            .map(OfflineLaneClip::scratch_bytes)
+            .sum()
+    }
+
+    pub(crate) fn has_blocking_media(&self) -> bool {
+        self.has_blocking_media
+    }
+
+    pub(crate) fn media_read_error(&self) -> Option<&std::io::Error> {
+        if !self.has_blocking_media {
+            return None;
+        }
+        self.offline_media_sources()
+            .find_map(OfflineLaneClip::error)
+    }
+
+    pub(crate) fn warp_worker_failed(&self) -> bool {
+        self.nodes.iter().any(|node| match &node.source {
+            Source::ClipLane(lane) => lane.warp_worker_failed(),
+            _ => false,
+        })
+    }
+
+    fn offline_media_sources(&self) -> impl Iterator<Item = &OfflineLaneClip> {
+        self.nodes.iter().flat_map(|node| {
+            node.source.offline_lane_clips().chain(
+                node.session
+                    .iter()
+                    .flat_map(crate::session::SessionLane::offline_media),
+            )
+        })
+    }
+
+    /// Bind the reader's episode counter before handing the graph to playback.
+    pub fn set_media_underruns(&mut self, counter: Arc<AtomicU64>) {
+        self.media_underruns = Some(counter);
+    }
+
+    pub(crate) fn media_underruns(&self) -> u64 {
+        self.media_underruns
+            .as_ref()
+            .map_or(0, |counter| counter.load(Ordering::Relaxed))
+    }
     pub(crate) fn queue_session(&mut self, launch: &crate::session::SessionLaunch, now: u64) {
         for node in &mut self.nodes {
             node.queue_session(launch, now);
         }
+    }
+
+    pub(crate) fn apply_session_scene_clock(
+        &mut self,
+        update: &mut crate::session::SessionSceneClockUpdate,
+    ) {
+        update.old_transport = Some(std::mem::replace(
+            &mut self.plugin_transport,
+            update.transport.clone(),
+        ));
+        for node in &mut self.nodes {
+            if matches!(
+                node.source,
+                Source::Metronome { .. } | Source::TimelineMetronome { .. }
+            ) {
+                update.old_clicks.push(std::mem::replace(
+                    &mut node.source,
+                    Source::TimelineMetronome {
+                        timeline: update.transport.clone(),
+                        click: (0, 0, false),
+                    },
+                ));
+            }
+            if let Some(lane) = &mut node.session {
+                update
+                    .old_clocks
+                    .push(lane.replace_scene_clock(std::sync::Arc::clone(&update.clock)));
+                if !update.external {
+                    lane.queue_at(&update.launch, update.frame, Some(update.tick));
+                }
+            }
+        }
+    }
+
+    pub fn enable_session_mix_trace(&mut self) -> crate::session::SessionMixerTrace {
+        let (writer, reader) = crate::session::SessionMixerTraceWriter::new();
+        self.session_mix_trace = Some(writer);
+        reader
+    }
+
+    pub(crate) fn trace_session_mixer(&mut self, frame: u64, command: crate::EngineCommand) {
+        if let Some(trace) = &mut self.session_mix_trace {
+            trace.write(frame, command);
+        }
+    }
+
+    pub(crate) fn set_session_trace(&mut self, frame: u64, enabled: bool) {
+        if let Some(trace) = &mut self.session_mix_trace {
+            use crate::EngineCommand;
+            trace.enabled(enabled);
+            if enabled {
+                for node in &self.nodes {
+                    trace.write(
+                        frame,
+                        EngineCommand::SetGain {
+                            node: node.id,
+                            gain: node.gain,
+                        },
+                    );
+                    trace.write(
+                        frame,
+                        EngineCommand::SetPan {
+                            node: node.id,
+                            pan: node.pan,
+                        },
+                    );
+                    trace.write(
+                        frame,
+                        EngineCommand::SetSessionFaderAudible {
+                            node: node.id,
+                            audible: node.session_fader_audible,
+                        },
+                    );
+                }
+                for edge in &self.edges {
+                    let from = self.nodes[edge.source].id;
+                    let to = self.nodes[edge.destination].id;
+                    trace.write(
+                        frame,
+                        EngineCommand::AutomateRouteGain {
+                            from,
+                            to,
+                            gain: edge.gain,
+                            frames: 0,
+                        },
+                    );
+                    if edge.target != edge.gain {
+                        trace.write(
+                            frame,
+                            EngineCommand::SetRouteGain {
+                                from,
+                                to,
+                                gain: edge.target,
+                            },
+                        );
+                    }
+                    if edge.tap == RouteTap::PostFx {
+                        trace.write(
+                            frame,
+                            EngineCommand::SetSessionSendAudible {
+                                from,
+                                to,
+                                audible: edge.session_send_audible,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        for node in &mut self.nodes {
+            if let Some(lane) = &mut node.session {
+                lane.set_performance_trace(frame, enabled);
+            }
+        }
+    }
+
+    /// A loop reader can restore its own PCM position. MIDI instruments and
+    /// racks further down the graph may still hold runtime state from an
+    /// earlier clip, including a tail after the last lane stopped.
+    pub(crate) fn session_trace_opening_supported(&self) -> bool {
+        !self
+            .nodes
+            .iter()
+            .filter_map(|node| node.session.as_ref())
+            .any(|lane| lane.has_midi_history())
+            && !(self
+                .nodes
+                .iter()
+                .any(|node| node.effects.needs_performance_preroll())
+                && self
+                    .nodes
+                    .iter()
+                    .filter_map(|node| node.session.as_ref())
+                    .any(|lane| lane.has_audio_history()))
+    }
+
+    pub(crate) fn has_live_monitor_history(&self) -> bool {
+        self.nodes.iter().any(|node| node.live_monitor_history)
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -1192,6 +2155,12 @@ impl AudioGraph {
         self.sequencer.as_ref().and_then(|s| s.next_frame())
     }
 
+    /// Carry a loop change on a live replacement so playback cannot enter a
+    /// new loop using the outgoing graph's prepared PCM.
+    pub fn set_live_arrangement_loop(&mut self, range: Option<(u64, u64)>) {
+        self.live_arrangement_loop = Some(range.filter(|(start, end)| start < end));
+    }
+
     /// Crossfade audio clip lanes over `frames` frames before the loop's end
     /// into the audio before its start (`None` or 0 frames: hard wrap).
     /// Realtime-safe.
@@ -1206,6 +2175,19 @@ impl AudioGraph {
         for node in &mut self.nodes {
             if let Source::ClipLane(lane) = &mut node.source {
                 lane.seam = seam;
+            }
+        }
+    }
+
+    /// Hints a loop range to the warped voices: a voice whose clip covers the
+    /// loop start gets that jump prepared, and a clip that starts inside the
+    /// loop gets its entry prepared, so each wrap can play from a prepared seam
+    /// buffer. Only stores atomics, so the command path may call it without
+    /// allocating.
+    pub fn prepare_warp_jumps(&mut self, loop_range: (u64, u64)) {
+        for node in &mut self.nodes {
+            if let Source::ClipLane(lane) = &mut node.source {
+                lane.prepare_warp_jump(loop_range);
             }
         }
     }
@@ -1228,40 +2210,59 @@ impl AudioGraph {
         self.sequencer = Some(sequencer);
     }
 
-    /// Store each node's peak since the last call into `slots` as
-    /// `(node id << 32) | peak bits`, mark unused slots empty, and reset.
-    /// Realtime-safe: no allocation, relaxed atomics only.
+    /// Store each node's peak and RMS since the last call into `slots` and
+    /// `rms` as `(node id << 32) | value bits`, mark unused slots empty, and
+    /// reset. Realtime-safe: no allocation, relaxed atomics only.
     pub(crate) fn publish_node_peaks(
         &mut self,
         slots: &crate::engine::NodePeaks,
+        rms: &crate::engine::NodePeaks,
         reduction: &crate::engine::NodePeaks,
         key_levels: &crate::engine::NodePeaks,
     ) {
         let slots = slots.slots();
+        let rms = rms.slots();
         let reduction = reduction.slots();
         let key_levels = key_levels.slots();
         for (index, slot) in slots.iter().enumerate() {
-            let (value, gr, key) = match (self.nodes.get_mut(index), self.node_peaks.get_mut(index))
-            {
-                (Some(node), Some(peak)) => {
-                    let id = u64::from(node.id) << 32;
-                    let packed = id | u64::from(peak.to_bits());
-                    *peak = 0.0;
-                    let gr = node.effects.take_gain_reduction_db();
-                    let key = node.effects.take_key_level();
-                    (
-                        packed,
-                        id | u64::from(gr.to_bits()),
-                        id | u64::from(key.to_bits()),
-                    )
-                }
-                _ => (
-                    crate::engine::NodePeaks::EMPTY,
-                    crate::engine::NodePeaks::EMPTY,
-                    crate::engine::NodePeaks::EMPTY,
-                ),
-            };
+            let (value, rms_value, gr, key) =
+                match (self.nodes.get_mut(index), self.node_peaks.get_mut(index)) {
+                    (Some(node), Some(peak)) => {
+                        let id = u64::from(node.id) << 32;
+                        let packed = id | u64::from(peak.to_bits());
+                        *peak = 0.0;
+                        let frames = self.node_frames.get(index).copied().unwrap_or(0).max(1);
+                        // Root of the mean power across both channels: a
+                        // correlated stereo tone reads its own RMS, not twice
+                        // its power.
+                        let mean = self.node_energy.get(index).copied().unwrap_or(0.0)
+                            / (2.0 * f64::from(frames));
+                        if let Some(energy) = self.node_energy.get_mut(index) {
+                            *energy = 0.0;
+                        }
+                        if let Some(frames) = self.node_frames.get_mut(index) {
+                            *frames = 0;
+                        }
+                        let gr = node.effects.take_gain_reduction_db();
+                        let key = node.effects.take_key_level();
+                        (
+                            packed,
+                            id | u64::from((mean.max(0.0).sqrt() as f32).to_bits()),
+                            id | u64::from(gr.to_bits()),
+                            id | u64::from(key.to_bits()),
+                        )
+                    }
+                    _ => (
+                        crate::engine::NodePeaks::EMPTY,
+                        crate::engine::NodePeaks::EMPTY,
+                        crate::engine::NodePeaks::EMPTY,
+                        crate::engine::NodePeaks::EMPTY,
+                    ),
+                };
             slot.store(value, std::sync::atomic::Ordering::Relaxed);
+            if let Some(rms_slot) = rms.get(index) {
+                rms_slot.store(rms_value, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(gr_slot) = reduction.get(index) {
                 gr_slot.store(gr, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1269,6 +2270,30 @@ impl AudioGraph {
                 key_slot.store(key, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+
+    /// Publish each node's latched clip flag as `(node id << 32) | 1.0/0.0`.
+    pub(crate) fn publish_node_clips(&self, slots: &crate::engine::NodePeaks) {
+        for (index, slot) in slots.slots().iter().enumerate() {
+            let value = self
+                .nodes
+                .get(index)
+                .map_or(crate::engine::NodePeaks::EMPTY, |node| {
+                    let id = u64::from(node.id) << 32;
+                    let flag = if self.node_clip_latched.get(index).copied().unwrap_or(false) {
+                        1.0_f32
+                    } else {
+                        0.0
+                    };
+                    id | u64::from(flag.to_bits())
+                });
+            slot.store(value, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Clear every latched node clip flag.
+    pub(crate) fn reset_clip_meters(&mut self) {
+        self.node_clip_latched.fill(false);
     }
 
     /// Whether a sidechain key is routed from node `from` into node `to`.
@@ -1382,6 +2407,7 @@ impl AudioGraph {
         self.edit_route(from, to, |edge| {
             edge.target = gain.clamp(0.0, 4.0);
             edge.ramp_remaining = 0;
+            edge.curve = None;
             edge.gated = false;
         });
     }
@@ -1393,11 +2419,20 @@ impl AudioGraph {
         self.edit_route(from, to, |edge| {
             edge.target = gain.clamp(0.0, 1.0);
             edge.ramp_remaining = frames;
+            edge.curve = None;
             if frames == 0 {
                 edge.gain = edge.target;
             } else {
                 edge.ramp_step = (edge.target - edge.gain) / frames as f32;
             }
+        });
+    }
+
+    pub(crate) fn curve_route_gain(&mut self, from: u32, to: u32, span: AutomationSpan) {
+        self.edit_route(from, to, |edge| {
+            edge.target = span.target();
+            edge.ramp_remaining = 0;
+            edge.curve = Some(span);
         });
     }
 
@@ -1423,8 +2458,48 @@ impl AudioGraph {
         self.live_midi(id, 0, LiveMidiMessage::NoteOn(note, velocity));
     }
 
+    pub(crate) fn note_on_at(&mut self, frame: u64, id: u32, note: u8, velocity: u8) {
+        self.live_midi_at(frame, id, 0, LiveMidiMessage::NoteOn(note, velocity));
+    }
+
+    pub(crate) fn note_on_with_scale_at(
+        &mut self,
+        frame: u64,
+        id: u32,
+        note: u8,
+        velocity: u8,
+        scale: daw_core::ScaleDefinition,
+    ) {
+        let rate = self.sample_rate;
+        if let Some(node) = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id && node.kind == NodeKind::MidiTrack)
+        {
+            node.live_midi_with_scale_at(
+                frame,
+                0,
+                LiveMidiMessage::NoteOn(note, velocity),
+                rate,
+                Some(scale),
+            );
+        }
+    }
+
+    pub(crate) fn rebase_midi_fx_clock(&mut self, from: u64, to: u64) {
+        for node in &mut self.nodes {
+            if let Some(chain) = &mut node.midi_fx {
+                chain.rebase_clock(from, to);
+            }
+        }
+    }
+
     pub fn note_off(&mut self, id: u32, note: u8) {
         self.live_midi(id, 0, LiveMidiMessage::NoteOff(note));
+    }
+
+    pub(crate) fn note_off_at(&mut self, frame: u64, id: u32, note: u8) {
+        self.live_midi_at(frame, id, 0, LiveMidiMessage::NoteOff(note));
     }
 
     /// Kill only this MIDI clip's voices when a Session slot switches.
@@ -1433,13 +2508,23 @@ impl AudioGraph {
     }
 
     pub fn live_midi(&mut self, id: u32, channel: u8, message: LiveMidiMessage) {
+        self.live_midi_at(0, id, channel, message);
+    }
+
+    pub(crate) fn live_midi_at(
+        &mut self,
+        frame: u64,
+        id: u32,
+        channel: u8,
+        message: LiveMidiMessage,
+    ) {
         let rate = self.sample_rate;
         if let Some(node) = self
             .nodes
             .iter_mut()
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
-            node.live_midi(channel, message, rate);
+            node.live_midi_at(frame, channel, message, rate);
         }
     }
 
@@ -1447,6 +2532,12 @@ impl AudioGraph {
     pub fn plugin_param(&mut self, id: u32, insert: u64, param: u32, value: f32, frames: u32) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             node.effects.plugin_param(insert, param, value, frames);
+        }
+    }
+
+    pub(crate) fn mark_session_plugin_automation(&self, node: u32, insert: u64) {
+        if let Some(node) = self.nodes.iter().find(|candidate| candidate.id == node) {
+            node.effects.mark_session_plugin_automation(insert);
         }
     }
 
@@ -1458,16 +2549,113 @@ impl AudioGraph {
         value: f32,
         frames: u32,
     ) {
+        if self.set_rack_macro(id, device, param, value, frames) {
+            return;
+        }
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             node.effects
                 .automate_native_effect(device, param, value, frames);
+            if let Some(chain) = &mut node.midi_fx {
+                chain.automate_param(device, param, value, frames);
+            }
+            if let Source::SoundFont { instrument } = &mut node.source {
+                instrument.automate_native_parameter(device, param, value, frames);
+            }
+        }
+    }
+
+    pub(crate) fn curve_native_parameter(
+        &mut self,
+        id: u32,
+        device: u64,
+        param: u16,
+        span: AutomationSpan,
+    ) {
+        if self.curve_rack_macro(id, device, param, span) {
+            return;
+        }
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.effects.curve_native_parameter(device, param, span);
+            if let Some(chain) = &mut node.midi_fx {
+                chain.curve_param(device, param, span);
+            }
+            if let Source::SoundFont { instrument } = &mut node.source {
+                instrument.curve_native_parameter(device, param, span);
+            }
+        }
+    }
+
+    pub(crate) fn release_session_native_parameter(&mut self, id: u32, device: u64, param: u16) {
+        if self.release_rack_control(id, device, param) {
+            return;
+        }
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            // The Session graph clears owners before chasing any remaining
+            // curves. Other targets on this insert are reinstalled at the
+            // same sample, even when two clips target the master effect.
+            node.effects.release_session_effect(device);
+            if let Some(chain) = &mut node.midi_fx {
+                chain.release_param(device, param);
+            }
+            if let Source::SoundFont { instrument } = &mut node.source {
+                instrument.release_native_parameter(device, param);
+            }
+        }
+    }
+
+    pub(crate) fn curve_plugin_parameter(
+        &mut self,
+        id: u32,
+        insert: u64,
+        param: u32,
+        span: AutomationSpan,
+    ) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.effects.curve_plugin_parameter(insert, param, span);
+        }
+    }
+
+    pub(crate) fn retain_plugin_automation(
+        &mut self,
+        schedule: Option<&crate::sequencer::ArrangementSequencer>,
+    ) {
+        for node in &mut self.nodes {
+            node.effects.retain_plugin_automation(|insert, param| {
+                schedule
+                    .is_some_and(|schedule| schedule.owns_plugin_parameter(node.id, insert, param))
+                    || self
+                        .rack_macros
+                        .iter()
+                        .any(|control| control.owns_plugin_parameter(node.id, insert, param))
+            });
+        }
+    }
+
+    pub(crate) fn release_plugin_parameter(&mut self, id: u32, insert: u64, param: u32) {
+        if self
+            .rack_macros
+            .iter()
+            .any(|control| control.owns_plugin_parameter(id, insert, param))
+        {
+            return;
+        }
+        if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.effects
+                .retain_plugin_automation(|owner, key| owner != insert || key != param);
         }
     }
 
     pub(crate) fn clear_native_effect_automation(&mut self) {
         for node in &mut self.nodes {
             node.effects.clear_native_effect_automation();
+            if let Some(chain) = &mut node.midi_fx {
+                chain.clear_automation();
+            }
+            if let Source::SoundFont { instrument } = &mut node.source {
+                instrument.clear_native_automation();
+            }
         }
+        self.restore_rack_values();
     }
 
     pub fn control_change(&mut self, id: u32, channel: u8, controller: u8, value: u8) {
@@ -1486,7 +2674,7 @@ impl AudioGraph {
         for node in self
             .nodes
             .iter_mut()
-            .filter(|n| n.kind == NodeKind::MidiTrack)
+            .filter(|n| n.kind == NodeKind::MidiTrack && !matches!(n.source, Source::RackMidi(_)))
         {
             for message in REST_CONTROLLERS {
                 node.live_midi(0, message, rate);
@@ -1500,8 +2688,12 @@ impl AudioGraph {
             .iter_mut()
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
-            node.source
-                .midi_message(channel, 0xC0, program, 0, self.sample_rate);
+            if let Source::RackMidi(source) = &mut node.source {
+                source.push(MidiRackMessage::Program(channel, program));
+            } else {
+                node.source
+                    .midi_message(channel, 0xC0, program, 0, self.sample_rate);
+            }
         }
     }
 
@@ -1518,6 +2710,9 @@ impl AudioGraph {
     pub fn reset(&mut self) {
         for node in &mut self.nodes {
             node.source.all_notes_off();
+            if let Some(chain) = &mut node.midi_fx {
+                chain.reset();
+            }
             node.effects.reset();
         }
         self.reset_controllers();
@@ -1533,41 +2728,100 @@ impl AudioGraph {
         for key in &mut self.keys {
             key.frames = [StereoFrame::ZERO; KEY_SLOTS];
         }
+        self.hardware_master_delay.clear();
+        for timing in &mut self.timings {
+            timing.clear(self.timing_clock);
+        }
+        for delay in &mut self.hardware_output_delays {
+            delay.clear();
+        }
+    }
+
+    /// Generated notes and queued strums/gates belong to the old loop lap.
+    /// Leave other tracks and audio effect tails alone.
+    pub(crate) fn release_midi_fx_notes(&mut self) {
+        for node in &mut self.nodes {
+            if node
+                .midi_fx
+                .as_deref()
+                .is_some_and(MidiFxChain::has_enabled_devices)
+            {
+                node.live_midi(0, LiveMidiMessage::Panic, self.sample_rate);
+            }
+        }
     }
 
     /// Render `out.len()` (at most [`MAX_BLOCK`]) consecutive frames starting
     /// at `project_frame`, node by node: each node runs its whole block before
     /// the next, keeping its DSP state hot in cache. Bit-identical to calling
-    /// [`Self::render_frame`] once per frame. Realtime-safe: buffers are sized
-    /// at build time.
+    /// [`Self::render_frame`] once per frame. Realtime graphs use buffers
+    /// sized at build time. Offline clip sources can read files here.
     pub fn render_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
-        self.render_block_scoped(project_frame, out, true);
+        self.render_block_scoped(project_frame, project_frame, out, true);
     }
 
     /// Block version of [`Self::render_midi_frame`].
     pub fn render_midi_block(&mut self, project_frame: u64, out: &mut [StereoFrame]) {
-        self.render_block_scoped(project_frame, out, false);
+        self.render_midi_block_at(project_frame, project_frame, out);
     }
 
-    fn render_block_scoped(&mut self, start: u64, out: &mut [StereoFrame], with_audio: bool) {
+    pub(crate) fn render_midi_block_at(
+        &mut self,
+        project_frame: u64,
+        midi_frame: u64,
+        out: &mut [StereoFrame],
+    ) {
+        self.render_block_scoped(project_frame, midi_frame, out, false);
+    }
+
+    fn render_block_scoped(
+        &mut self,
+        start: u64,
+        midi_start: u64,
+        out: &mut [StereoFrame],
+        with_audio: bool,
+    ) {
         let len = out.len().min(MAX_BLOCK);
-        let job = self.block_job(start, len, with_audio);
-        for level in &self.levels {
-            for &index in level {
-                // SAFETY: `job` points into `self`, which is not otherwise
-                // used until the loop ends; nodes run one at a time here, and
-                // each level only reads outputs of finished earlier levels.
-                unsafe { job.run_node(index) };
+        let mut done = 0;
+        while done < len {
+            let span = self.limit_latency_span(len - done);
+            let job = self.block_job_at(
+                start + done as u64,
+                midi_start + done as u64,
+                span,
+                with_audio,
+            );
+            for level in &self.levels {
+                for &index in level {
+                    // SAFETY: the graph is otherwise untouched, and a node only
+                    // reads outputs of finished earlier levels.
+                    unsafe { job.run_node(index) };
+                }
             }
+            let master = self.master * MAX_BLOCK;
+            out[done..done + span].copy_from_slice(&self.node_out[master..master + span]);
+            done += span;
         }
-        let master = self.master * MAX_BLOCK;
-        out[..len].copy_from_slice(&self.node_out[master..master + len]);
     }
 
     /// Raw view of the per-node state one block touches. See [`BlockJob`].
     pub(crate) fn block_job(&mut self, start: u64, len: usize, with_audio: bool) -> BlockJob {
+        self.block_job_at(start, start, len, with_audio)
+    }
+
+    pub(crate) fn block_job_at(
+        &mut self,
+        start: u64,
+        midi_start: u64,
+        len: usize,
+        with_audio: bool,
+    ) -> BlockJob {
+        self.prepare_live_latency(len.min(MAX_BLOCK));
         BlockJob {
             nodes: self.nodes.as_mut_ptr(),
+            midi_rack_blocks: self.midi_rack_blocks.as_mut_ptr(),
+            midi_rack_block_indices: self.midi_rack_block_indices.as_ptr(),
+            midi_rack_inputs: self.midi_rack_inputs.as_ptr(),
             edges: self.edges.as_mut_ptr(),
             incoming: self.incoming.as_ptr(),
             key_incoming: self.key_incoming.as_ptr(),
@@ -1580,11 +2834,15 @@ impl AudioGraph {
             pre_fx_out: self.pre_fx_out.as_mut_ptr(),
             pre_fx_out_index: self.pre_fx_out_index.as_ptr(),
             node_peaks: self.node_peaks.as_mut_ptr(),
+            node_energy: self.node_energy.as_mut_ptr(),
+            node_frames: self.node_frames.as_mut_ptr(),
+            node_clip_latched: self.node_clip_latched.as_mut_ptr(),
             gain_curves: self.gain_curves.as_ptr(),
             pan_curves: self.pan_curves.as_ptr(),
             curve_flags: self.curve_flags.as_ptr(),
             sample_rate: self.sample_rate,
             start,
+            midi_start,
             len: len.min(MAX_BLOCK),
             with_audio,
         }
@@ -1600,6 +2858,68 @@ impl AudioGraph {
         let len = out.len().min(MAX_BLOCK);
         let master = self.master * MAX_BLOCK;
         out[..len].copy_from_slice(&self.node_out[master..master + len]);
+    }
+
+    pub fn required_output_channels(&self) -> usize {
+        let pairs = self.aux_output_pairs().max(self.master_output_pair + 1);
+        if self.master_output_pair == 0 && self.hardware_outputs.is_empty() {
+            1
+        } else {
+            pairs * 2
+        }
+    }
+
+    pub(crate) fn master_output_pair(&self) -> usize {
+        self.master_output_pair
+    }
+
+    pub(crate) fn aux_output_pairs(&self) -> usize {
+        self.hardware_outputs
+            .last()
+            .map_or(0, |&(pair, _)| pair + 1)
+    }
+
+    pub(crate) fn aux_output_nodes(&self) -> &[(usize, usize)] {
+        &self.hardware_outputs
+    }
+
+    /// Align all live physical pairs to the slowest hardware destination.
+    /// This happens after internal recording taps have read their graph nodes.
+    pub(crate) fn align_hardware_master(&mut self, master: StereoFrame) -> StereoFrame {
+        self.hardware_master_delay.process(master)
+    }
+
+    pub(crate) fn auxiliary_frame(&mut self, out: &mut [StereoFrame]) {
+        for (&(pair, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
+            out[pair].add(delay.process(self.scratch[node]));
+        }
+    }
+
+    pub(crate) fn align_hardware_block(&mut self, master: &mut [StereoFrame]) {
+        if !self.hardware_master_delay.buffer.is_empty() {
+            for (at, frame) in master.iter_mut().enumerate() {
+                *frame = self.hardware_master_delay.process_at(*frame, at);
+            }
+        }
+        for (&(_, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
+            if !delay.buffer.is_empty() {
+                let start = node * MAX_BLOCK;
+                for (at, frame) in self.node_out[start..start + master.len()]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *frame = delay.process_at(*frame, at);
+                }
+            }
+        }
     }
 
     /// Delay from project time to a node's rendered output, including PDC.
@@ -1632,18 +2952,23 @@ impl AudioGraph {
         node_ns: &mut [u64],
     ) {
         let len = out.len().min(MAX_BLOCK);
-        let job = self.block_job(project_frame, len, true);
-        for level in &self.levels {
-            for &index in level {
-                let started = std::time::Instant::now();
-                // SAFETY: as in `render_block_scoped`.
-                unsafe { job.run_node(index) };
-                if let Some(total) = node_ns.get_mut(index) {
-                    *total += u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let mut done = 0;
+        while done < len {
+            let span = self.limit_latency_span(len - done);
+            let job = self.block_job(project_frame + done as u64, span, true);
+            for level in &self.levels {
+                for &index in level {
+                    let started = std::time::Instant::now();
+                    // SAFETY: as in `render_block_scoped`.
+                    unsafe { job.run_node(index) };
+                    if let Some(total) = node_ns.get_mut(index) {
+                        *total += u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    }
                 }
             }
+            self.master_block(&mut out[done..done + span]);
+            done += span;
         }
-        self.master_block(&mut out[..len]);
     }
 
     /// Node ids in the graph's internal order (the order of
@@ -1655,7 +2980,7 @@ impl AudioGraph {
     /// One frame of signal flow, no allocation, file IO, locks, or sleeping.
     /// The graph and all routes must remain structurally unchanged while rendering.
     pub fn render_frame(&mut self, project_frame: u64) -> StereoFrame {
-        self.render_frame_scoped(project_frame, true, None)
+        self.render_frame_scoped(project_frame, project_frame, true, None)
     }
 
     /// [`Self::render_frame`] for the graph fading out after a live swap:
@@ -1667,7 +2992,17 @@ impl AudioGraph {
         with_audio: bool,
         lender: &[StereoFrame],
     ) -> StereoFrame {
-        self.render_frame_scoped(project_frame, with_audio, Some(lender))
+        self.render_frame_lent_at(project_frame, project_frame, with_audio, lender)
+    }
+
+    pub(crate) fn render_frame_lent_at(
+        &mut self,
+        project_frame: u64,
+        midi_frame: u64,
+        with_audio: bool,
+        lender: &[StereoFrame],
+    ) -> StereoFrame {
+        self.render_frame_scoped(project_frame, midi_frame, with_audio, Some(lender))
     }
 
     /// Source frames of the last `render_frame`, by node index.
@@ -1703,6 +3038,49 @@ impl AudioGraph {
             .is_some_and(|index| self.inherited[index])
     }
 
+    fn can_inherit_source(&self, index: usize, old: &Self) -> bool {
+        let from = self.previous_index[index];
+        self.inherit_source[index]
+            && old.nodes.get(from).is_some_and(|previous| {
+                let node = &self.nodes[index];
+                previous.id == node.id
+                    && previous.state_key == node.state_key
+                    && previous.kind == node.kind
+                    && previous.session.is_some() == node.session.is_some()
+                    && matching_midi_fx(node, previous)
+            })
+    }
+
+    /// A shared Arrangement note is chased once through the input. Preserve
+    /// either every instrument voice and the upstream MIDI FX, or none of them.
+    fn prepare_midi_rack_adoption(&mut self, old: &Self) {
+        self.midi_rack_adoption.fill(true);
+        for (root, leaves) in self.midi_rack_leaves.iter().enumerate() {
+            if leaves.is_empty() {
+                continue;
+            }
+            let previous_root = self.previous_index[root];
+            self.midi_rack_adoption[root] = self.can_inherit_source(root, old)
+                && old
+                    .midi_rack_leaves
+                    .get(previous_root)
+                    .is_some_and(|previous| previous.len() == leaves.len())
+                && leaves.iter().all(|&leaf| {
+                    self.can_inherit_source(leaf, old)
+                        && self.midi_rack_inputs[leaf]
+                            .zip(
+                                old.midi_rack_inputs
+                                    .get(self.previous_index[leaf])
+                                    .copied()
+                                    .flatten(),
+                            )
+                            .is_some_and(|(current, previous)| {
+                                previous.from == previous_root && current.route == previous.route
+                            })
+                });
+        }
+    }
+
     /// Take over `old`'s state at a live swap, before the first faded frame
     /// (audio thread; no allocation, no frees). For each node with a
     /// counterpart in `old` (same id): effect units with a surviving uid,
@@ -1712,6 +3090,61 @@ impl AudioGraph {
     /// and `old` plays its frames from here until it retires. Returns the
     /// number of sources taken over.
     pub(crate) fn adopt_state_from(&mut self, old: &mut AudioGraph) -> usize {
+        self.prepare_midi_rack_adoption(old);
+        let inherit_timing = old.has_live_latency()
+            && self.has_live_latency()
+            && self.export_input_latency.is_none()
+            && old.export_input_latency.is_none()
+            && (old.timing_active
+                || self
+                    .previous_index
+                    .iter()
+                    .enumerate()
+                    .any(|(index, &from)| {
+                        old.nodes
+                            .get(from)
+                            .is_some_and(|node| node.id == self.nodes[index].id)
+                            && self.timings[index].live_delay_changed(&old.timings[from])
+                    }));
+        if inherit_timing {
+            self.timing_clock = old.timing_clock;
+            self.timing_active = true;
+            if !old.timing_active {
+                for timing in &mut old.timings {
+                    timing.begin_transition(self.timing_clock);
+                }
+            }
+            old.timing_active = false;
+            for timing in &mut self.timings {
+                timing.clear(self.timing_clock);
+            }
+        }
+        let adopt_delay = |new: &mut DelayLine, old: &mut DelayLine| {
+            if inherit_timing {
+                new.inherit_timing_from(old);
+            } else {
+                new.copy_state_from(old);
+            }
+        };
+        adopt_delay(
+            &mut self.hardware_master_delay,
+            &mut old.hardware_master_delay,
+        );
+        for (&(pair, node), delay) in self
+            .hardware_outputs
+            .iter()
+            .zip(&mut self.hardware_output_delays)
+        {
+            if let Some(position) = old
+                .hardware_outputs
+                .iter()
+                .position(|&(old_pair, old_node)| {
+                    pair == old_pair && self.nodes[node].id == old.nodes[old_node].id
+                })
+            {
+                adopt_delay(delay, &mut old.hardware_output_delays[position]);
+            }
+        }
         old.lend_to.fill(NONE);
         self.inherited.fill(false);
         let mut taken = 0;
@@ -1720,27 +3153,47 @@ impl AudioGraph {
             if from >= old.nodes.len() || old.nodes[from].id != self.nodes[index].id {
                 continue;
             }
+            if inherit_timing {
+                self.timings[index].inherit(&mut old.timings[from], self.timing_clock);
+            }
             self.nodes[index]
                 .effects
                 .copy_state_from(&old.nodes[from].effects);
+            self.nodes[index]
+                .effects
+                .adopt_spatial_state_from(&mut old.nodes[from].effects);
             // A live plug-in whose running-worker identity is unchanged keeps
             // its worker process and bridge across the swap, whatever else
             // changed in the node (clips, devices, track name).
-            self.nodes[index]
+            let adopted_live = self.nodes[index]
                 .effects
                 .adopt_live_from(&mut old.nodes[from].effects);
-            if self.inherit_source[index]
-                && old.nodes[from].state_key == self.nodes[index].state_key
-                && old.nodes[from].kind == self.nodes[index].kind
-                && old.nodes[from].session.is_some() == self.nodes[index].session.is_some()
-            {
+            let source_owner = self.midi_rack_inputs[index]
+                .filter(|link| matches!(link.route, instrument_rack::MidiRackRoute::Instrument(_)))
+                .map_or(index, |link| link.from);
+            let rack_compatible = self.midi_rack_adoption[source_owner];
+            let same_midi_fx = matching_midi_fx(&self.nodes[index], &old.nodes[from]);
+            if (!same_midi_fx || !rack_compatible) && adopted_live != 0 {
+                // The worker survived the edit, but the new chain cannot
+                // release notes generated by the old one.
+                self.nodes[index].effects.all_notes_off();
+            }
+            if rack_compatible && self.can_inherit_source(index, old) {
                 std::mem::swap(&mut self.nodes[index].source, &mut old.nodes[from].source);
+                if let (Some(current), Some(previous)) =
+                    (&mut self.nodes[index].midi_fx, &old.nodes[from].midi_fx)
+                {
+                    current.adopt_state_from(previous);
+                }
+                if let Source::SoundFont { instrument } = &mut self.nodes[index].source {
+                    instrument.clear_native_automation();
+                }
                 if let (Some(lane), Some(old_lane)) =
-                    (&mut self.nodes[index].session, &old.nodes[from].session)
+                    (&mut self.nodes[index].session, &mut old.nodes[from].session)
                 {
                     lane.take_state_from(old_lane);
                 }
-                self.source_delays[index].copy_state_from(&old.source_delays[from]);
+                adopt_delay(&mut self.source_delays[index], &mut old.source_delays[from]);
                 old.lend_to[from] = index;
                 self.inherited[index] = true;
                 taken += 1;
@@ -1751,10 +3204,7 @@ impl AudioGraph {
                     old.nodes[old.edges[e].source].id == source_id
                         && old.edges[e].tap == self.edges[edge].tap
                 }) {
-                    let (new_edges, old_edges) = (&mut self.edges, &old.edges);
-                    new_edges[edge]
-                        .delay
-                        .copy_state_from(&old_edges[old_edge].delay);
+                    adopt_delay(&mut self.edges[edge].delay, &mut old.edges[old_edge].delay);
                 }
             }
             for (route, &(key_from, slot)) in self.key_incoming[index].iter().enumerate() {
@@ -1763,35 +3213,51 @@ impl AudioGraph {
                     .iter()
                     .position(|&(f, s)| s == slot && old.nodes[f].id == source_id)
                 {
-                    self.key_delays[index][route].copy_state_from(&old.key_delays[from][old_route]);
+                    adopt_delay(
+                        &mut self.key_delays[index][route],
+                        &mut old.key_delays[from][old_route],
+                    );
                 }
             }
         }
+        self.restore_rack_values();
         taken
     }
 
     /// Audition live MIDI when transport is stopped. Route synths through
     /// groups and master, but never play an audio clip or advance its clock.
     pub fn render_midi_frame(&mut self, project_frame: u64) -> StereoFrame {
-        self.render_frame_scoped(project_frame, false, None)
+        self.render_midi_frame_at(project_frame, project_frame)
+    }
+
+    pub(crate) fn render_midi_frame_at(
+        &mut self,
+        project_frame: u64,
+        midi_frame: u64,
+    ) -> StereoFrame {
+        self.render_frame_scoped(project_frame, midi_frame, false, None)
     }
 
     fn render_frame_scoped(
         &mut self,
         project_frame: u64,
+        midi_frame: u64,
         with_audio: bool,
         lender: Option<&[StereoFrame]>,
     ) -> StereoFrame {
+        self.prepare_live_latency(1);
         self.scratch.fill(StereoFrame::ZERO);
         for &index in &self.topological_order {
             let node = &mut self.nodes[index];
             let (gate, lane_audio) = if let Some(session) = &mut node.session {
                 if with_audio {
+                    session.begin_block();
                     session.advance(
                         project_frame,
                         self.sample_rate,
                         &mut node.source,
                         &mut node.effects,
+                        &mut node.midi_fx,
                     )
                 } else {
                     (0.0, StereoFrame::ZERO)
@@ -1799,32 +3265,67 @@ impl AudioGraph {
             } else {
                 (1.0, StereoFrame::ZERO)
             };
+            // Session events can enqueue generated MIDI at this frame, so
+            // drain the chain after Session input and before sampling.
+            node.process_midi_frame(midi_frame, self.sample_rate);
+            let gate = if let Some(input) = self.midi_rack_inputs[index] {
+                input.deliver(
+                    &self.midi_rack_blocks[input.block],
+                    node,
+                    0,
+                    self.sample_rate,
+                ) * gate
+            } else {
+                gate
+            };
+            if let Source::RackMidi(source) = &mut node.source {
+                let block = &mut self.midi_rack_blocks[self.midi_rack_block_indices[index]];
+                block.clear();
+                block.record(source, 0, gate);
+            }
             // Live input monitors play while stopped too: an armed track is
             // heard as soon as it is armed, not only once the song runs.
-            let mut source =
-                if with_audio || node.kind == NodeKind::MidiTrack || node.source.is_live_input() {
-                    // A source handed to the next graph plays there; its frames
-                    // come back from that graph during the swap's fade.
-                    match (lender, self.lend_to[index]) {
-                        (Some(lender), to) if to != NONE => {
-                            lender.get(to).copied().unwrap_or(StereoFrame::ZERO)
-                        }
-                        _ => node.source.sample(project_frame, self.sample_rate),
+            let suppress_arrangement = matches!(node.source, Source::ClipLane(_))
+                && node
+                    .session
+                    .as_ref()
+                    .is_some_and(crate::session::SessionLane::suppresses_arrangement_audio);
+            let mut source = if (!suppress_arrangement && with_audio)
+                || node.kind == NodeKind::MidiTrack
+                || node.source.is_live_input()
+            {
+                // A source handed to the next graph plays there; its frames
+                // come back from that graph during the swap's fade.
+                match (lender, self.lend_to[index]) {
+                    (Some(lender), to) if to != NONE => {
+                        lender.get(to).copied().unwrap_or(StereoFrame::ZERO)
                     }
-                } else {
-                    StereoFrame::ZERO
-                };
+                    _ => {
+                        node.source.begin_block();
+                        node.source.sample(project_frame, self.sample_rate)
+                    }
+                }
+            } else {
+                StereoFrame::ZERO
+            };
             if lender.is_none() || self.lend_to[index] == NONE {
                 // A lent lane's audio is already in the lender's frame.
                 source.add(lane_audio);
             }
             self.src_frame[index] = source;
+            let monitor_input = source;
             let source = self.source_delays[index].process(source);
             node.effects.begin_block_at(project_frame);
             let mut result = self.scratch[index];
             result.add(source);
             let keys = &mut self.keys[index];
             let (pre_fx, post_fx) = node.effects.process_tapped(result, keys);
+            node.observe_live_monitor(
+                monitor_input,
+                pre_fx,
+                post_fx,
+                self.pre_fx_out_index[index] != NO_KEY,
+            );
             keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
             let pre_fx = pre_fx.scaled(gate);
             result = post_fx.scaled(gate);
@@ -1836,12 +3337,19 @@ impl AudioGraph {
             }
             // The same tap feeds pre-fader sends.
             let pre_fader = result;
-            result.left *= node.gain * if node.pan > 0.0 { 1.0 - node.pan } else { 1.0 };
-            result.right *= node.gain * if node.pan < 0.0 { 1.0 + node.pan } else { 1.0 };
+            let (gain, pan) = node.fader_at(project_frame, node.gain, node.pan);
+            result.left *= gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
+            result.right *= gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
             self.scratch[index] = result;
+            self.node_energy[index] += f64::from(result.left) * f64::from(result.left)
+                + f64::from(result.right) * f64::from(result.right);
+            self.node_frames[index] += 1;
             let peak = result.left.abs().max(result.right.abs());
             if peak.is_finite() && peak > self.node_peaks[index] {
                 self.node_peaks[index] = peak;
+            }
+            if peak >= 1.0 {
+                self.node_clip_latched[index] = true;
             }
             for &edge_id in &self.outgoing[index] {
                 let edge = &mut self.edges[edge_id];
@@ -1850,12 +3358,21 @@ impl AudioGraph {
                     RouteTap::PostFx => pre_fader,
                     RouteTap::PostMixer => result,
                 };
-                let gain = edge.next_gain();
-                let signal = edge.delay.process(input.scaled(gain));
+                let gain = edge.gain_at(project_frame);
+                let aligned = edge.delay.process(input.scaled(gain));
+                let signal = edge.select_aligned_rack_branch(aligned);
                 self.scratch[edge.destination].add(signal);
             }
         }
         self.scratch[self.master]
+    }
+}
+
+fn matching_midi_fx(current: &NodeSpec, previous: &NodeSpec) -> bool {
+    match (&current.midi_fx, &previous.midi_fx) {
+        (Some(current), Some(previous)) => current.same_layout(previous),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -1870,13 +3387,16 @@ const CURVE_PAN: u8 = 2;
 /// rendered by exactly one thread. That thread alone touches the node, its
 /// incoming edges (each edge has one destination), its key and source delay
 /// lines (`key_delays[index]`, `source_delays[index]`), its
-/// `node_out`/`key_out`/`pre_fx_out` block and its peak. Everything else it reads (`incoming`, `key_incoming`,
-/// `keys[..].connected`, other nodes' outputs) is either never written during
+/// `node_out`/`key_out`/`pre_fx_out` block, MIDI block and peak. Everything else it reads (`incoming`, `key_incoming`,
+/// `keys[..].connected`, MIDI links, other nodes' outputs) is either never written during
 /// the job or was written by an earlier level that finished before this
 /// level started (the caller orders levels with acquire/release).
 #[derive(Clone, Copy)]
 pub(crate) struct BlockJob {
     nodes: *mut NodeSpec,
+    midi_rack_blocks: *mut MidiRackBlock,
+    midi_rack_block_indices: *const usize,
+    midi_rack_inputs: *const Option<MidiRackLink>,
     edges: *mut Edge,
     incoming: *const Vec<usize>,
     key_incoming: *const Vec<(usize, usize)>,
@@ -1889,11 +3409,15 @@ pub(crate) struct BlockJob {
     pre_fx_out: *mut StereoFrame,
     pre_fx_out_index: *const usize,
     node_peaks: *mut f32,
+    node_energy: *mut f64,
+    node_frames: *mut u32,
+    node_clip_latched: *mut bool,
     gain_curves: *const f32,
     pan_curves: *const f32,
     curve_flags: *const u8,
     sample_rate: u32,
     start: u64,
+    midi_start: u64,
     len: usize,
     with_audio: bool,
 }
@@ -1910,13 +3434,15 @@ impl BlockJob {
     ///
     /// # Safety
     /// `index` must be a node of the job's graph, rendered by no other thread
-    /// during this job, and every node it reads (its edge and key sources)
+    /// during this job, and every node it reads (its audio, key and MIDI sources)
     /// must have finished this block before the call (an earlier level).
     pub(crate) unsafe fn run_node(&self, index: usize) {
         // SAFETY (whole body): exclusive per the caller contract and the
         // ownership rule on `BlockJob`.
         unsafe {
             let node = &mut *self.nodes.add(index);
+            let midi_input = *self.midi_rack_inputs.add(index);
+            let midi_output = *self.midi_rack_block_indices.add(index);
             let incoming = &*self.incoming.add(index);
             let key_incoming = &*self.key_incoming.add(index);
             let key_delays = &mut *self.key_delays.add(index);
@@ -1926,8 +3452,16 @@ impl BlockJob {
             let own_pre_fx = *self.pre_fx_out_index.add(index);
             let base = index * MAX_BLOCK;
             let mut peak = *self.node_peaks.add(index);
+            let mut energy = 0.0_f64;
             let flags = *self.curve_flags.add(index);
             node.effects.begin_block_at(self.start);
+            node.source.begin_block();
+            if let Some(session) = &mut node.session {
+                session.begin_block();
+            }
+            if midi_output != NONE {
+                (*self.midi_rack_blocks.add(midi_output)).clear();
+            }
             for i in 0..self.len {
                 let project_frame = self.start + i as u64;
                 // Pull inputs in the order the frame path pushes them.
@@ -1945,8 +3479,9 @@ impl BlockJob {
                         }
                         RouteTap::PostMixer => *self.node_out.add(edge.source * MAX_BLOCK + i),
                     };
-                    let gain = edge.next_gain();
-                    result.add(edge.delay.process(input.scaled(gain)));
+                    let gain = edge.gain_at(project_frame);
+                    let aligned = edge.delay.process_at(input.scaled(gain), i);
+                    result.add(edge.select_aligned_rack_branch(aligned));
                 }
                 let (gate, lane_audio) = if let Some(session) = &mut node.session {
                     if self.with_audio {
@@ -1955,6 +3490,7 @@ impl BlockJob {
                             self.sample_rate,
                             &mut node.source,
                             &mut node.effects,
+                            &mut node.midi_fx,
                         )
                     } else {
                         (0.0, StereoFrame::ZERO)
@@ -1962,8 +3498,28 @@ impl BlockJob {
                 } else {
                     (1.0, StereoFrame::ZERO)
                 };
+                node.process_midi_frame(self.midi_start.saturating_add(i as u64), self.sample_rate);
+                let gate = if let Some(input) = midi_input {
+                    // This input is read only after its producer's level finished.
+                    input.deliver(
+                        &*self.midi_rack_blocks.add(input.block),
+                        node,
+                        i,
+                        self.sample_rate,
+                    ) * gate
+                } else {
+                    gate
+                };
+                if let Source::RackMidi(source) = &mut node.source {
+                    (*self.midi_rack_blocks.add(midi_output)).record(source, i, gate);
+                }
                 // As in the frame path: armed inputs are heard while stopped.
-                let mut source = if self.with_audio
+                let suppress_arrangement = matches!(node.source, Source::ClipLane(_))
+                    && node
+                        .session
+                        .as_ref()
+                        .is_some_and(crate::session::SessionLane::suppresses_arrangement_audio);
+                let mut source = if (!suppress_arrangement && self.with_audio)
                     || node.kind == NodeKind::MidiTrack
                     || node.source.is_live_input()
                 {
@@ -1972,7 +3528,7 @@ impl BlockJob {
                     StereoFrame::ZERO
                 };
                 source.add(lane_audio);
-                result.add(source_delay.process(source));
+                result.add(source_delay.process_at(source, i));
                 let mut keys = KeyInputs {
                     frames: [StereoFrame::ZERO; KEY_SLOTS],
                     connected,
@@ -1980,9 +3536,10 @@ impl BlockJob {
                 for (route, &(from, slot)) in key_incoming.iter().enumerate() {
                     let block = *self.key_out_index.add(from);
                     let key = *self.key_out.add(block * MAX_BLOCK + i);
-                    keys.frames[slot].add(key_delays[route].process(key));
+                    keys.frames[slot].add(key_delays[route].process_at(key, i));
                 }
                 let (pre_fx, post_fx) = node.effects.process_tapped(result, &keys);
+                node.observe_live_monitor(source, pre_fx, post_fx, own_pre_fx != NO_KEY);
                 result = post_fx.scaled(gate);
                 if own_pre_fx != NO_KEY {
                     *self.pre_fx_out.add(own_pre_fx * MAX_BLOCK + i) = pre_fx.scaled(gate);
@@ -2002,34 +3559,70 @@ impl BlockJob {
                 } else {
                     node.pan
                 };
+                let (gain, pan) = node.fader_at(project_frame, gain, pan);
                 result.left *= gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
                 result.right *= gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
                 *self.node_out.add(base + i) = result;
+                energy += f64::from(result.left) * f64::from(result.left)
+                    + f64::from(result.right) * f64::from(result.right);
                 let frame_peak = result.left.abs().max(result.right.abs());
                 if frame_peak.is_finite() && frame_peak > peak {
                     peak = frame_peak;
                 }
             }
             *self.node_peaks.add(index) = peak;
+            if peak >= 1.0 {
+                *self.node_clip_latched.add(index) = true;
+            }
+            *self.node_energy.add(index) += energy;
+            *self.node_frames.add(index) += self.len as u32;
         }
     }
 }
 
 pub struct GraphBuilder {
+    rack_macros: Vec<device_rack::CompiledMacro>,
+    rack_selectors: Vec<(u32, u32, device_rack::RackSelector)>,
+    midi_rack_routes: Vec<(u32, u32, instrument_rack::MidiRackRoute)>,
     sample_rate: u32,
+    plugin_transport: PluginTransportTimeline,
     nodes: Vec<NodeSpec>,
     routes: Vec<(Route, RouteTap)>,
     sidechains: Vec<(u32, u32, usize)>,
+    master_output_pair: usize,
+    hardware_outputs: Vec<(usize, u32)>,
 }
 
 impl GraphBuilder {
     pub fn new(sample_rate: u32) -> Self {
         Self {
+            rack_macros: Vec::new(),
+            rack_selectors: Vec::new(),
+            midi_rack_routes: Vec::new(),
             sample_rate,
+            plugin_transport: PluginTransportTimeline::new(
+                sample_rate,
+                &TempoMap::default(),
+                TimeSignature::default(),
+            ),
             nodes: Vec::new(),
             routes: Vec::new(),
             sidechains: Vec::new(),
+            master_output_pair: 0,
+            hardware_outputs: Vec::new(),
         }
+    }
+
+    /// Route the existing master to a zero-based stereo pair on live output.
+    /// Offline render and capture taps still read the stereo master node.
+    pub fn set_master_output_pair(&mut self, pair: usize) {
+        self.master_output_pair = pair;
+    }
+
+    /// Mark a terminal bus as an auxiliary direct output. Multiple buses may
+    /// feed the same physical pair, in graph-declaration order.
+    pub fn add_hardware_output(&mut self, pair: usize, node: u32) {
+        self.hardware_outputs.push((pair, node));
     }
 
     /// Add a node. The built-in effects' own delay (LIMITER lookahead,
@@ -2039,6 +3632,44 @@ impl GraphBuilder {
         node.latency_samples += node.effects.latency_samples();
         self.nodes.push(node);
         self
+    }
+
+    /// Compile the project's tempo/signature map for live plug-in transport.
+    pub fn plugin_transport(
+        &mut self,
+        tempo_map: &TempoMap,
+        time_signature: TimeSignature,
+    ) -> &mut Self {
+        self.plugin_transport =
+            PluginTransportTimeline::new(self.sample_rate, tempo_map, time_signature);
+        self
+    }
+
+    pub fn project_timeline(
+        &mut self,
+        tempo_map: &TempoMap,
+        time_signature: TimeSignature,
+        meters: &[(u32, TimeSignature)],
+    ) -> Source {
+        self.plugin_transport = PluginTransportTimeline::with_meter_changes(
+            self.sample_rate,
+            tempo_map,
+            time_signature,
+            meters,
+        );
+        if meters.is_empty() && tempo_map.changes().count() == 1 {
+            return Source::Metronome {
+                bpm: tempo_map
+                    .tempo_at(daw_core::MusicalTime::ZERO)
+                    .map_or(120.0, |tempo| tempo.bpm()),
+                beats_per_bar: time_signature.numerator,
+                beat_denominator: time_signature.denominator,
+            };
+        }
+        Source::TimelineMetronome {
+            timeline: self.plugin_transport.clone(),
+            click: (0, 0, false),
+        }
     }
 
     pub fn route(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
@@ -2102,6 +3733,13 @@ impl GraphBuilder {
 
     pub fn build(mut self) -> Result<AudioGraph, GraphError> {
         for node in &mut self.nodes {
+            if node
+                .session
+                .as_ref()
+                .is_some_and(crate::session::SessionLane::has_blocking_media)
+            {
+                return Err(GraphError::BlockingSessionMedia(node.id));
+            }
             if node.state_key == 0 {
                 node.state_key = node.source.derived_state_key();
             }
@@ -2155,6 +3793,35 @@ impl GraphBuilder {
             }
         }
 
+        if self.master_output_pair >= MAX_OUTPUT_PAIRS {
+            return Err(GraphError::InvalidRoute);
+        }
+        let mut hardware_outputs = self
+            .hardware_outputs
+            .iter()
+            .map(|&(pair, id)| {
+                let index = self
+                    .nodes
+                    .iter()
+                    .position(|node| node.id == id)
+                    .filter(|&node| node != master && pair < MAX_OUTPUT_PAIRS)
+                    .ok_or(GraphError::InvalidRoute)?;
+                Ok((pair, index))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        hardware_outputs.sort_by_key(|&(pair, _)| pair);
+        if hardware_outputs
+            .iter()
+            .enumerate()
+            .any(|(index, &(_, node))| {
+                hardware_outputs[..index]
+                    .iter()
+                    .any(|&(_, previous)| previous == node)
+            })
+        {
+            return Err(GraphError::InvalidRoute);
+        }
+
         let mut degrees = vec![0_usize; count];
         let mut outgoing = vec![Vec::<usize>::new(); count];
         let mut routes = Vec::new();
@@ -2204,7 +3871,50 @@ impl GraphBuilder {
             }
             degrees[b] += 1;
             key_pairs[a].push((b, slot));
-            keys[b].connected |= 1 << slot;
+            keys[b].connected |= 1u16 << slot;
+        }
+        let mut midi_rack_blocks = Vec::new();
+        let midi_rack_block_indices: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                if matches!(node.source, Source::RackMidi(_)) {
+                    let index = midi_rack_blocks.len();
+                    midi_rack_blocks.push(MidiRackBlock::new());
+                    index
+                } else {
+                    NONE
+                }
+            })
+            .collect();
+        let mut midi_rack_inputs = vec![None; count];
+        let mut midi_rack_children = vec![Vec::new(); count];
+        let mut midi_rack_leaves = vec![Vec::new(); count];
+        for (from, to, route) in self.midi_rack_routes {
+            let a = self
+                .nodes
+                .iter()
+                .position(|node| node.id == from)
+                .ok_or(GraphError::InvalidRackMidiRoute)?;
+            let b = self
+                .nodes
+                .iter()
+                .position(|node| node.id == to)
+                .ok_or(GraphError::InvalidRackMidiRoute)?;
+            let block = midi_rack_block_indices[a];
+            if block == NONE || a == b || midi_rack_inputs[b].is_some() {
+                return Err(GraphError::InvalidRackMidiRoute);
+            }
+            midi_rack_inputs[b] = Some(MidiRackLink {
+                from: a,
+                block,
+                route,
+            });
+            midi_rack_children[a].push(b);
+            if matches!(route, instrument_rack::MidiRackRoute::Instrument(_)) {
+                midi_rack_leaves[a].push(b);
+            }
+            degrees[b] += 1;
         }
 
         // Kahn's DAG ordering, deterministic based on user node insertion order.
@@ -2219,7 +3929,10 @@ impl GraphBuilder {
             order.push(a);
             let audio = outgoing[a].iter().map(|&edge| routes[edge].1);
             let key = key_pairs[a].iter().map(|&(b, _)| b);
-            for b in audio.chain(key) {
+            for b in audio
+                .chain(key)
+                .chain(midi_rack_children[a].iter().copied())
+            {
                 degrees[b] -= 1;
                 if degrees[b] == 0 {
                     queue.push_back(b);
@@ -2257,11 +3970,16 @@ impl GraphBuilder {
                 input[b] = input[b].max(arrival[a]);
             }
         }
-        let source_delays = (0..count)
+        let mut source_delays: Vec<_> = (0..count)
             .map(|node| DelayLine::new(input[node] - audio_input[node]))
             .collect();
         // Each destination is aligned to the slowest incoming path.
         let mut edges = Vec::with_capacity(routes.len());
+        let mut rack_selectors: std::collections::HashMap<_, _> = self
+            .rack_selectors
+            .into_iter()
+            .map(|(from, to, selector)| ((from, to), selector))
+            .collect();
         for (a, b, gain, tap) in routes {
             let destination_input_latency = arrival[b]
                 .checked_sub(self.nodes[b].latency_samples)
@@ -2281,7 +3999,11 @@ impl GraphBuilder {
                 target: gain,
                 ramp_step: 0.0,
                 ramp_remaining: 0,
+                curve: None,
                 gated: false,
+                rack_selector: rack_selectors.remove(&(self.nodes[a].id, self.nodes[b].id)),
+                session_send_audible: true,
+                session_send: None,
                 tap,
                 delay: DelayLine::new(compensation),
             });
@@ -2325,7 +4047,7 @@ impl GraphBuilder {
             list.sort_by_key(|&(from, _)| position[from]);
         }
         // Each key waits until the destination's input catches up with it.
-        let key_delays: Vec<Vec<DelayLine>> = key_incoming
+        let mut key_delays: Vec<Vec<DelayLine>> = key_incoming
             .iter()
             .enumerate()
             .map(|(to, list)| {
@@ -2355,6 +4077,7 @@ impl GraphBuilder {
             let from_keys = key_incoming[node].iter().map(|&(from, _)| from);
             depth[node] = from_edges
                 .chain(from_keys)
+                .chain(midi_rack_inputs[node].iter().map(|input| input.from))
                 .map(|from| depth[from] + 1)
                 .max()
                 .unwrap_or(0);
@@ -2363,14 +4086,132 @@ impl GraphBuilder {
         for &node in &order {
             levels[depth[node]].push(node);
         }
-        Ok(AudioGraph {
+        let has_blocking_media = self.nodes.iter().any(|node| {
+            node.source.has_blocking_media()
+                || node
+                    .session
+                    .as_ref()
+                    .is_some_and(|lane| lane.offline_media().next().is_some())
+        });
+        let hardware_latency = hardware_outputs
+            .iter()
+            .map(|&(_, node)| arrival[node])
+            .fold(arrival[master], usize::max);
+        let mut hardware_output_delays: Vec<_> = hardware_outputs
+            .iter()
+            .map(|&(_, node)| DelayLine::new(hardware_latency - arrival[node]))
+            .collect();
+        let mut hardware_master_delay = DelayLine::new(hardware_latency - arrival[master]);
+        let live_nodes: Vec<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| node.effects.has_live().then_some(index))
+            .collect();
+        let mut timings = Vec::new();
+        if !live_nodes.is_empty() {
+            let history = pdc::history_capacity(arrival.iter().copied().max().unwrap_or(0));
+            let mut variable_input = vec![false; count];
+            let mut variable_output = vec![false; count];
+            let mut variable_pre_fx = vec![false; count];
+            for &index in &order {
+                let variable_audio = incoming[index].iter().any(|&id| {
+                    let edge = &edges[id];
+                    match edge.tap {
+                        RouteTap::PreFx => variable_pre_fx[edge.source],
+                        _ => variable_output[edge.source],
+                    }
+                });
+                variable_input[index] = variable_audio
+                    || key_incoming[index]
+                        .iter()
+                        .any(|&(from, _)| variable_output[from]);
+                variable_output[index] =
+                    variable_input[index] || self.nodes[index].effects.has_live();
+                variable_pre_fx[index] = variable_input[index]
+                    || (self.nodes[index].effects.has_live()
+                        && self.nodes[index].effects.input_instrument_latency() != 0);
+                if variable_input[index] {
+                    for &id in &incoming[index] {
+                        edges[id].delay.reserve_history(history);
+                    }
+                    for delay in &mut key_delays[index] {
+                        delay.reserve_history(history);
+                    }
+                    if !key_incoming[index].is_empty() {
+                        source_delays[index].reserve_history(history);
+                    }
+                }
+            }
+            if !hardware_outputs.is_empty()
+                && (variable_output[master]
+                    || hardware_outputs
+                        .iter()
+                        .any(|&(_, node)| variable_output[node]))
+            {
+                hardware_master_delay.reserve_history(history);
+                for delay in &mut hardware_output_delays {
+                    delay.reserve_history(history);
+                }
+            }
+
+            timings = self
+                .nodes
+                .iter_mut()
+                .enumerate()
+                .map(|(index, node)| {
+                    pdc::NodeTiming::new(
+                        node,
+                        input[index],
+                        arrival[index],
+                        variable_input[index],
+                        variable_pre_fx[index],
+                        variable_output[index],
+                        history,
+                    )
+                })
+                .collect();
+        }
+        let mut session_curve_nodes = Vec::new();
+        let mut session_curve_capacity = 0;
+        for (index, node) in self.nodes.iter().enumerate() {
+            let capacity = node
+                .session
+                .as_ref()
+                .map_or(0, crate::session::SessionLane::envelope_capacity);
+            if capacity > 0 {
+                session_curve_nodes.push(index);
+                session_curve_capacity += capacity;
+            }
+        }
+        let mut graph = AudioGraph {
+            rack_macros: self.rack_macros,
+            spatial_reservation: 0,
+            midi_rack_inputs,
+            midi_rack_blocks,
+            midi_rack_block_indices,
+            midi_rack_leaves,
+            midi_rack_adoption: vec![true; count],
+            session_curve_nodes,
+            session_mix_trace: None,
+            session_curve_actions: Vec::with_capacity(session_curve_capacity),
+            has_blocking_media,
+            media_underruns: None,
             sample_rate: self.sample_rate,
+            plugin_transport: self.plugin_transport,
             scratch: vec![StereoFrame::ZERO; count],
             node_out: vec![StereoFrame::ZERO; count * MAX_BLOCK],
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
             pre_fx_out: vec![StereoFrame::ZERO; pre_fx_sources * MAX_BLOCK],
             pre_fx_out_index,
             output_latency: arrival,
+            timings,
+            live_nodes,
+            timing_clock: MAX_DELAY_SAMPLES + 1,
+            timing_active: false,
+            export_input_latency: None,
+            master_latency_curve: [0; MAX_BLOCK],
+            excessive_live_latency: false,
             gain_curves: vec![0.0; count * MAX_BLOCK],
             pan_curves: vec![0.0; count * MAX_BLOCK],
             curve_flags: vec![0; count],
@@ -2380,6 +4221,9 @@ impl GraphBuilder {
             key_incoming,
             levels,
             node_peaks: vec![0.0; count],
+            node_energy: vec![0.0; count],
+            node_frames: vec![0; count],
+            node_clip_latched: vec![false; count],
             nodes: self.nodes,
             edges,
             outgoing,
@@ -2389,14 +4233,21 @@ impl GraphBuilder {
             keys,
             topological_order: order,
             master,
+            master_output_pair: self.master_output_pair,
+            hardware_outputs,
+            hardware_master_delay,
+            hardware_output_delays,
             live_swap: None,
+            live_arrangement_loop: None,
             sequencer: None,
             previous_index: vec![NONE; count],
             inherit_source: vec![false; count],
             inherited: vec![false; count],
             lend_to: vec![NONE; count],
             src_frame: vec![StereoFrame::ZERO; count],
-        })
+        };
+        graph.restore_rack_values();
+        Ok(graph)
     }
 }
 
@@ -2420,6 +4271,8 @@ mod tests {
             fade_in_frames: 0,
             fade_out_frames: 4,
             play: ClipPlayback::NORMAL,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         }
     }
 
@@ -2460,7 +4313,59 @@ mod tests {
             fade_in_frames: 0,
             fade_out_frames: 0,
             play,
+            crossfade_frames: 0,
+            crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         }])
+    }
+
+    #[test]
+    fn timeline_metronome_accents_the_seven_eight_bar_and_uses_ramp_beats_after_seek() {
+        use daw_core::{MusicalTime, PPQ, Tempo};
+        let mut map = TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+        map.insert(
+            MusicalTime::from_ticks(8 * PPQ),
+            Tempo::from_bpm(140.0).unwrap(),
+        )
+        .unwrap();
+        map.set_ramp(MusicalTime::ZERO, true);
+        let mut builder = GraphBuilder::new(48_000);
+        let mut click = builder.project_timeline(
+            &map,
+            TimeSignature::default(),
+            &[(1, TimeSignature::new(7, 8).unwrap())],
+        );
+        for (tick, accent) in [
+            (4 * PPQ, true),
+            (4 * PPQ + PPQ / 2, false),
+            (4 * PPQ + 3 * PPQ, false),
+            (4 * PPQ + 7 * PPQ / 2, true),
+        ] {
+            let frame = map
+                .sample_frame_at(MusicalTime::from_ticks(tick), 48_000)
+                .unwrap();
+            assert_eq!(click.sample(frame - 1, 48_000), StereoFrame::ZERO);
+            assert_eq!(
+                click.sample(frame + 4, 48_000),
+                metronome_sample(4, 48_000, accent)
+            );
+        }
+        let frame = map
+            .sample_frame_at(MusicalTime::from_ticks(4 * PPQ), 48_000)
+            .unwrap();
+        assert_eq!(
+            click.sample(frame + 5, 48_000),
+            metronome_sample(5, 48_000, true)
+        );
+        let transport = builder.plugin_transport.at(frame, true, false, None);
+        assert_eq!(
+            (
+                transport.time_signature_numerator,
+                transport.time_signature_denominator
+            ),
+            (7, 8)
+        );
+        assert_eq!(transport.bar_number, 1);
+        assert!((transport.tempo - 120.0).abs() < 0.001);
     }
 
     #[test]
@@ -2609,6 +4514,95 @@ mod tests {
         }
     }
 
+    fn constant_clip(
+        start: u64,
+        end: u64,
+        crossfade_frames: u64,
+        curve: daw_core::CrossfadeCurve,
+    ) -> LaneClip {
+        LaneClip {
+            frames: vec![
+                StereoFrame {
+                    left: 1.0,
+                    right: 1.0
+                };
+                256
+            ]
+            .into(),
+            start_frame: start,
+            end_frame: end,
+            source_offset_frames: 0,
+            gain: 1.0,
+            fade_in_frames: 0,
+            fade_out_frames: 0,
+            crossfade_frames,
+            crossfade_curve: curve,
+            play: ClipPlayback::NORMAL,
+        }
+    }
+
+    #[test]
+    fn overlap_crossfade_is_equal_power_and_documents_the_correlated_boost() {
+        let mut lane = Source::clip_lane(vec![
+            constant_clip(0, 100, 0, daw_core::CrossfadeCurve::EqualPower),
+            constant_clip(50, 150, u64::MAX, daw_core::CrossfadeCurve::EqualPower),
+        ]);
+        // Outside the overlap one clip plays alone.
+        assert!((lane.sample(49, 48_000).left - 1.0).abs() < 1e-6);
+        // At the overlap start the outgoing clip is still at unity.
+        assert!((lane.sample(50, 48_000).left - 1.0).abs() < 1e-6);
+        // Correlated material sums to sin + cos: +3.01 dB at the midpoint.
+        let mid = lane.sample(75, 48_000).left;
+        assert!(
+            (mid - std::f32::consts::SQRT_2).abs() < 1e-5,
+            "midpoint {mid}"
+        );
+        // The sine/cosine pair is continuous at the overlap's start. One sample
+        // before the cut the correlated boost is still present; at the cut the
+        // incoming clip is alone and unity.
+        let near_cut = (49.0_f32 / 50.0 * std::f32::consts::FRAC_PI_2).sin()
+            + (1.0_f32 / 50.0 * std::f32::consts::FRAC_PI_2).sin();
+        assert!((lane.sample(99, 48_000).left - near_cut).abs() < 1e-4);
+        assert!((lane.sample(100, 48_000).left - 1.0).abs() < 1e-6);
+        assert!((lane.sample(149, 48_000).left - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn linear_crossfade_sums_correlated_material_to_unity_at_the_midpoint() {
+        let mut lane = Source::clip_lane(vec![
+            constant_clip(0, 100, 0, daw_core::CrossfadeCurve::Linear),
+            constant_clip(50, 150, u64::MAX, daw_core::CrossfadeCurve::Linear),
+        ]);
+        assert!((lane.sample(50, 48_000).left - 1.0).abs() < 1e-6);
+        let at75 = lane.sample(75, 48_000).left;
+        assert!((at75 - 1.0).abs() < 1e-5, "at75 {at75}");
+        assert!((lane.sample(99, 48_000).left - 1.0).abs() < 2e-3);
+    }
+
+    #[test]
+    fn a_shorter_crossfade_joins_later_and_ends_at_the_overlap_end() {
+        let mut lane = Source::clip_lane(vec![
+            constant_clip(0, 100, 0, daw_core::CrossfadeCurve::EqualPower),
+            // Overlap is 50..100; a 20-frame fade runs 80..100.
+            constant_clip(50, 150, 20, daw_core::CrossfadeCurve::EqualPower),
+        ]);
+        assert!(
+            (lane.sample(60, 48_000).left - 1.0).abs() < 1e-6,
+            "incoming clip waits for its fade window"
+        );
+        assert!((lane.sample(90, 48_000).left - std::f32::consts::SQRT_2).abs() < 1e-5);
+        assert!((lane.sample(100, 48_000).left - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zero_crossfade_frames_keep_the_plain_sum_semantics() {
+        let mut lane = Source::clip_lane(vec![
+            constant_clip(0, 100, 0, daw_core::CrossfadeCurve::EqualPower),
+            constant_clip(50, 150, 0, daw_core::CrossfadeCurve::EqualPower),
+        ]);
+        assert!((lane.sample(75, 48_000).left - 2.0).abs() < 1e-6);
+    }
+
     /// Tone, MIDI synth and a clip lane into a delayed return and a keyed
     /// compressor: rendering in blocks must match rendering frame by frame.
     fn mixed_graph() -> AudioGraph {
@@ -2707,6 +4701,137 @@ mod tests {
         let mut lane = Source::clip_lane(Vec::new());
         assert_eq!(lane.sample(0, 48_000), StereoFrame::ZERO);
         assert_eq!(lane.sample(1_000, 48_000), StereoFrame::ZERO);
+    }
+
+    /// N1: a warped lane's state key must change with its warp mode, so a live
+    /// swap never reuses a realtime voice's state for an offline one (or the
+    /// reverse), while identical warped lanes keep their key.
+    /// The loop hint must reach the voices in the graph: a clip inside the loop
+    /// gets its entry prepared, a clip covering the loop start gets that jump,
+    /// and an untouched clip gets nothing.
+    #[test]
+    fn loop_hint_is_wired_to_the_graph_voices() {
+        use std::sync::Arc;
+        let source: Arc<[StereoFrame]> = (0..8192)
+            .map(|i| StereoFrame {
+                left: (i as f32 * 0.01).sin(),
+                right: (i as f32 * 0.01).sin(),
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let requested = |loop_range: (u64, u64)| {
+            let placement = LaneClipPlacement {
+                start_frame: 5000,
+                end_frame: 9000,
+                source_offset_frames: 0,
+                gain: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                crossfade_frames: 0,
+                crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+                play: ClipPlayback::NORMAL,
+            };
+            let params = WarpParams {
+                speed: 1.0,
+                semitones: 0.0,
+                seed: 1,
+                accurate_pitch: false,
+                tonality_hz: 0.0,
+            };
+            let voice = WarpedLaneClip::new(
+                placement,
+                Arc::clone(&source),
+                48_000,
+                params,
+                WarpMode::Realtime,
+                0,
+            )
+            .unwrap();
+            let mut b = GraphBuilder::new(48_000);
+            b.add_node(NodeSpec::audio(
+                1,
+                Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]),
+            ));
+            b.add_node(NodeSpec::master(99));
+            b.route(1, 99, 1.0);
+            let mut graph = b.build().unwrap();
+            graph.prepare_warp_jumps(loop_range);
+            graph.nodes.iter().find_map(|node| match &node.source {
+                Source::ClipLane(lane) => lane.clips.iter().find_map(|clip| match clip {
+                    LaneClipSource::Warped(voice) => voice.requested_seam_target(),
+                    _ => None,
+                }),
+                _ => None,
+            })
+        };
+        // The clip starts inside the loop: its entry (clip-relative 0) is prepared.
+        assert_eq!(
+            requested((4000, 8000)),
+            Some(0),
+            "loop-entry hint is not wired"
+        );
+        // The loop starts inside the clip: the jump to the loop start is prepared.
+        assert_eq!(requested((6000, 8000)), Some(1000));
+        // A loop the clip does not touch prepares nothing.
+        assert_eq!(requested((100, 200)), None);
+    }
+
+    #[test]
+    fn warp_mode_is_part_of_the_warped_lane_state_key() {
+        use std::sync::Arc;
+        let source: Arc<[StereoFrame]> = (0..4096)
+            .map(|i| StereoFrame {
+                left: (i as f32 * 0.01).sin(),
+                right: (i as f32 * 0.01).sin(),
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let warped_key = |mode: WarpMode, tonality_hz: f32, source: &Arc<[StereoFrame]>| {
+            let placement = LaneClipPlacement {
+                start_frame: 0,
+                end_frame: 2048,
+                source_offset_frames: 0,
+                gain: 1.0,
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                crossfade_frames: 0,
+                crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+                play: ClipPlayback::NORMAL,
+            };
+            let params = WarpParams {
+                speed: 1.0,
+                semitones: 0.0,
+                seed: 1,
+                accurate_pitch: false,
+                tonality_hz,
+            };
+            let voice = WarpedLaneClip::new(placement, Arc::clone(source), 48_000, params, mode, 0)
+                .unwrap();
+            let mut b = GraphBuilder::new(48_000);
+            b.add_node(NodeSpec::audio(
+                1,
+                Source::prepared_clip_lane(vec![LaneClipSource::Warped(Box::new(voice))]),
+            ));
+            b.add_node(NodeSpec::master(99));
+            b.route(1, 99, 1.0);
+            let graph = b.build().unwrap();
+            graph
+                .node_keys()
+                .into_iter()
+                .find(|(id, _)| *id == 1)
+                .unwrap()
+                .1
+        };
+        let realtime = warped_key(WarpMode::Realtime, 0.0, &source);
+        let offline = warped_key(WarpMode::Offline, 0.0, &source);
+        assert_ne!(realtime, offline, "warp mode must change the state key");
+        assert_eq!(realtime, warped_key(WarpMode::Realtime, 0.0, &source));
+        assert_eq!(offline, warped_key(WarpMode::Offline, 0.0, &source));
+        // The tonality limit changes the rendered sound, so it must change the key.
+        let plain = warped_key(WarpMode::Realtime, 0.0, &source);
+        let texture = warped_key(WarpMode::Realtime, 1500.0, &source);
+        assert_ne!(plain, texture, "tonality limit must change the state key");
+        assert_eq!(texture, warped_key(WarpMode::Realtime, 1500.0, &source));
     }
 
     fn tone_graph() -> AudioGraph {
@@ -3353,7 +5478,13 @@ mod live_input_graph_regressions {
         });
         let mut builder = GraphBuilder::new(44_100);
         builder
-            .add_node(NodeSpec::audio(5, Source::LiveInput { monitor, cursor: 0 }))
+            .add_node(NodeSpec::audio(
+                5,
+                Source::LiveInput {
+                    monitor,
+                    cursor: MonitorCursor::default(),
+                },
+            ))
             .add_node(NodeSpec::master(10));
         builder.route(5, 10, 1.0);
         let mut graph = builder.build().unwrap();

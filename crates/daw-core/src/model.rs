@@ -22,7 +22,7 @@ pub struct Project {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_meter_changes"
+        deserialize_with = "crate::meter::deserialize_changes"
     )]
     pub meter_changes: Vec<(u32, TimeSignature)>,
     pub global_scale: Option<ScaleDefinition>,
@@ -38,6 +38,9 @@ pub struct Project {
     pub punch_range: Option<ArrangementLoop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<crate::session::Session>,
+    /// Recorded mixer changes associated with Arrangement performance clips.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_mixes: Vec<crate::session_capture::CapturedSessionMix>,
     /// Arrangement loop bracket. Older projects have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrangement_loop: Option<ArrangementLoop>,
@@ -51,27 +54,122 @@ pub struct Project {
     /// transparent unity-gain master with no inserts.
     #[serde(default)]
     pub master: MasterChannel,
+    /// Arrangement locators. Old projects have none. Kept in musical ticks so
+    /// they follow tempo changes; the UI sorts them when drawing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
+    /// MIDI-learn mappings saved with the project (controller to normalized
+    /// parameter or transport action). Older projects have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_mappings: Vec<crate::midi_map::MidiMapping>,
+    /// Which A/B side is active per device (schema 11). The comparison
+    /// slots themselves are session state; only the active side is saved,
+    /// so a reopened project shows the same side it was left on. Older
+    /// projects have none and read as side A.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ab_sides: Vec<DeviceAbSide>,
     pub tracks: Vec<Track>,
+}
+
+/// One side of a device's live A/B comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbSide {
+    #[default]
+    A,
+    B,
+}
+
+impl AbSide {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
+
+/// Persisted active A/B side for one device on one track.
+///
+/// `device` is the effect, MIDI-effect or plug-in stable uid; a track's
+/// instrument uses [`crate::INSTRUMENT_DEVICE`] (0). A missing entry means
+/// side A, so old projects need no data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAbSide {
+    pub track: u64,
+    pub device: u64,
+    #[serde(default)]
+    pub side: AbSide,
+}
+
+/// A named Arrangement locator. The stable `id` survives renames and moves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: u64,
+    /// Musical position, so a marker stays with the bar it was placed on.
+    pub at: MusicalTime,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: TimelineColor,
+}
+
+/// The Midnight Ember timeline palette shared by markers and clip overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimelineColor {
+    #[default]
+    Ember,
+    Amber,
+    Sky,
+    Mint,
+    Rose,
+}
+
+impl TimelineColor {
+    pub const ALL: [Self; 5] = [Self::Ember, Self::Amber, Self::Sky, Self::Mint, Self::Rose];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ember => "Ember",
+            Self::Amber => "Amber",
+            Self::Sky => "Sky",
+            Self::Mint => "Mint",
+            Self::Rose => "Rose",
+        }
+    }
+
+    /// Next colour in the palette (used when adding markers without a picker).
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Ember => Self::Amber,
+            Self::Amber => Self::Sky,
+            Self::Sky => Self::Mint,
+            Self::Mint => Self::Rose,
+            Self::Rose => Self::Ember,
+        }
+    }
+}
+
+/// Crossfade gain law between two overlapping audio clips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrossfadeCurve {
+    /// Sine/cosine pair. Sums to unity for uncorrelated material; correlated
+    /// material sums to a documented boost of up to +3 dB at the midpoint.
+    #[default]
+    EqualPower,
+    /// Straight complementary ramps.
+    Linear,
 }
 
 fn is_zero_u8(value: &u8) -> bool {
     *value == 0
-}
-
-fn deserialize_meter_changes<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<(u32, TimeSignature)>, D::Error> {
-    use serde::de::Error;
-
-    let mut changes = Vec::<(u32, TimeSignature)>::deserialize(deserializer)?;
-    for (_, signature) in &changes {
-        TimeSignature::new(signature.numerator, signature.denominator).map_err(D::Error::custom)?;
-    }
-    changes.sort_by_key(|entry| entry.0);
-    if changes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(D::Error::custom("two time signatures at the same bar"));
-    }
-    Ok(changes)
 }
 
 /// At most this many return channels ("A Return" … "H Return").
@@ -129,9 +227,10 @@ fn default_metronome_volume() -> f32 {
 
 impl Project {
     pub fn new(name: impl Into<String>, initial_tempo: Tempo) -> Self {
+        let name = name.into();
         Self {
             schema_version: crate::migrate::CURRENT_SCHEMA_VERSION,
-            name: name.into(),
+            name,
             tempo_map: TempoMap::new(initial_tempo),
             time_signature: TimeSignature::default(),
             meter_changes: Vec::new(),
@@ -141,11 +240,92 @@ impl Project {
             count_in_bars: 0,
             punch_range: None,
             session: Some(crate::session::Session::default()),
+            session_mixes: Vec::new(),
             arrangement_loop: None,
             groove: crate::groove::GrooveSettings::default(),
             master: MasterChannel::default(),
+            markers: Vec::new(),
+            midi_mappings: Vec::new(),
+            ab_sides: Vec::new(),
             tracks: Vec::new(),
         }
+    }
+
+    /// The saved A/B side of one device (A when it has never been switched).
+    pub fn ab_side(&self, track: u64, device: u64) -> AbSide {
+        self.ab_sides
+            .iter()
+            .find(|entry| entry.track == track && entry.device == device)
+            .map_or(AbSide::A, |entry| entry.side)
+    }
+
+    /// Persist the active A/B side of one device. Unchanged sides do not
+    /// create an edit, so pressing the already-active side is a no-op. Side A
+    /// is the default and keeps no entry, so untouched projects stay small.
+    pub fn set_ab_side(&mut self, track: u64, device: u64, side: AbSide) -> bool {
+        if let Some(position) = self
+            .ab_sides
+            .iter()
+            .position(|entry| entry.track == track && entry.device == device)
+        {
+            if self.ab_sides[position].side == side {
+                return false;
+            }
+            if side == AbSide::A {
+                self.ab_sides.remove(position);
+            } else {
+                self.ab_sides[position].side = side;
+            }
+            return true;
+        }
+        if side == AbSide::A {
+            return false;
+        }
+        self.ab_sides.push(DeviceAbSide {
+            track,
+            device,
+            side,
+        });
+        true
+    }
+
+    /// Drop A/B sides whose track or device no longer exists. Called after a
+    /// load so deleted devices do not leave stale state.
+    pub fn prune_ab_sides(&mut self) {
+        self.ab_sides.retain(|entry| {
+            self.tracks.iter().any(|track| {
+                track.id == entry.track
+                    && (track
+                        .effects
+                        .iter()
+                        .any(|effect| effect.uid == entry.device)
+                        || track
+                            .midi_effects
+                            .iter()
+                            .any(|effect| effect.uid == entry.device)
+                        || track
+                            .live_inserts
+                            .iter()
+                            .any(|insert| insert.uid == entry.device)
+                        || track
+                            .racks
+                            .iter()
+                            .any(|rack| rack.contains_device(entry.device))
+                        || (entry.device == crate::params::INSTRUMENT_DEVICE
+                            && track.instrument.is_some()))
+            }) || self
+                .master
+                .effects
+                .iter()
+                .any(|effect| effect.uid == entry.device)
+        });
+    }
+
+    /// Stable seed shared by MIDI randomizers in playback and export.
+    /// It is derived from the project identity rather than persisted, keeping
+    /// old project JSON byte-compatible when no MIDI FX are present.
+    pub fn midi_fx_seed(&self) -> u64 {
+        midi_fx_seed_for_name(&self.name)
     }
 
     pub fn track_mut(&mut self, id: u64) -> Option<&mut Track> {
@@ -158,9 +338,30 @@ impl Project {
         let mut changed = false;
         for track in &mut self.tracks {
             let mut seen = std::collections::HashSet::new();
+            let mut ambiguous = std::collections::HashSet::new();
+            let mut reserved = std::collections::HashSet::new();
+            if let Some(order) = &track.device_chain {
+                for insert in &track.live_inserts {
+                    if !reserved.insert(insert.uid) {
+                        ambiguous.insert(insert.uid);
+                    }
+                }
+                reserved.extend(order.instrument);
+                reserved.extend(order.effects.iter().filter_map(|effect| match effect {
+                    TrackEffectRef::Plugin(uid) => Some(*uid),
+                    TrackEffectRef::Builtin(_) | TrackEffectRef::Rack(_) => None,
+                }));
+            }
+            for rack in &track.racks {
+                rack.visit_ids(&mut |uid| {
+                    reserved.insert(uid);
+                });
+            }
             for insert in &mut track.live_inserts {
-                while insert.uid == 0 || !seen.insert(insert.uid) {
-                    insert.uid = fresh_effect_uid();
+                if insert.uid == 0 || ambiguous.contains(&insert.uid) || !seen.insert(insert.uid) {
+                    insert.uid = std::iter::repeat_with(fresh_effect_uid)
+                        .find(|uid| !reserved.contains(uid) && seen.insert(*uid))
+                        .unwrap();
                     changed = true;
                 }
             }
@@ -190,6 +391,7 @@ impl Project {
                     .effects
                     .iter_mut()
                     .map(|effect| &mut effect.uid)
+                    .chain(track.midi_effects.iter_mut().map(|effect| &mut effect.uid))
                     .chain(
                         track
                             .instrument
@@ -211,18 +413,46 @@ impl Project {
     }
 
     fn reserved_device_uids(&self) -> std::collections::HashSet<u64> {
-        self.tracks
+        let mut reserved: std::collections::HashSet<_> = self
+            .tracks
             .iter()
             .flat_map(Track::native_device_uids)
             .chain(self.master.effects.iter().map(|effect| effect.uid))
             .chain(
                 self.tracks
                     .iter()
-                    .flat_map(|track| &track.automation)
+                    .flat_map(|track| {
+                        track.automation.iter().chain(
+                            track
+                                .clips
+                                .iter()
+                                .chain(track.session_slots.values())
+                                .flat_map(|clip| {
+                                    clip.envelopes.iter().map(|envelope| &envelope.lane)
+                                }),
+                        )
+                    })
                     .chain(&self.master.automation)
                     .filter_map(|lane| lane.target.device_uid()),
             )
-            .collect()
+            .chain(
+                self.tracks
+                    .iter()
+                    .filter_map(|track| track.device_chain.as_ref())
+                    .flat_map(|chain| &chain.effects)
+                    .filter_map(|entry| match entry {
+                        TrackEffectRef::Builtin(uid) => Some(*uid),
+                        TrackEffectRef::Plugin(_) => None,
+                        TrackEffectRef::Rack(uid) => Some(*uid),
+                    }),
+            )
+            .collect();
+        for rack in self.tracks.iter().flat_map(|track| &track.racks) {
+            rack.visit_ids(&mut |uid| {
+                reserved.insert(uid);
+            });
+        }
+        reserved
     }
 
     pub(crate) fn has_unique_native_device_uid(&self, uid: u64) -> bool {
@@ -246,12 +476,18 @@ impl Project {
                 .filter_map(|lane| lane.target.device_uid()),
         );
         let mut remap = std::collections::HashMap::new();
-        for uid in copy.effects.iter_mut().map(|effect| &mut effect.uid).chain(
-            copy.instrument
-                .iter_mut()
-                .filter(|instrument| instrument.native_device().is_some())
-                .map(|instrument| &mut instrument.uid),
-        ) {
+        for uid in copy
+            .effects
+            .iter_mut()
+            .map(|effect| &mut effect.uid)
+            .chain(copy.midi_effects.iter_mut().map(|effect| &mut effect.uid))
+            .chain(
+                copy.instrument
+                    .iter_mut()
+                    .filter(|instrument| instrument.native_device().is_some())
+                    .map(|instrument| &mut instrument.uid),
+            )
+        {
             let fresh = std::iter::repeat_with(fresh_effect_uid)
                 .find(|candidate| reserved.insert(*candidate))
                 .unwrap();
@@ -261,12 +497,66 @@ impl Project {
                 .or_insert(Some(fresh));
             *uid = fresh;
         }
-        for lane in &mut copy.automation {
-            if let AutomationTarget::DeviceParam { device_uid, .. } = &mut lane.target
-                && *device_uid != 0
-                && let Some(Some(fresh)) = remap.get(device_uid)
+        let mut rack_remap = std::collections::HashMap::new();
+        reserved.extend(copy.live_inserts.iter().map(|insert| insert.uid));
+        for rack in &copy.racks {
+            rack.visit_ids(&mut |uid| {
+                let fresh = std::iter::repeat_with(fresh_effect_uid)
+                    .find(|candidate| reserved.insert(*candidate))
+                    .expect("an unused device ID");
+                rack_remap.insert(uid, fresh);
+            });
+        }
+        for rack in &mut copy.racks {
+            rack.rekey(&rack_remap);
+        }
+        if let Some(order) = &mut copy.device_chain {
+            if let Some(uid) = &mut order.instrument_rack
+                && let Some(fresh) = rack_remap.get(uid)
             {
-                *device_uid = *fresh;
+                *uid = *fresh;
+            }
+            order.effects.retain_mut(|entry| match entry {
+                TrackEffectRef::Builtin(uid) => {
+                    if let Some(Some(fresh)) = remap.get(uid) {
+                        *uid = *fresh;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                TrackEffectRef::Plugin(_) => true,
+                TrackEffectRef::Rack(uid) => {
+                    if let Some(fresh) = rack_remap.get(uid) {
+                        *uid = *fresh;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            });
+        }
+        let clip_lanes = copy
+            .clips
+            .iter_mut()
+            .chain(copy.session_slots.values_mut())
+            .flat_map(|clip| clip.envelopes.iter_mut().map(|envelope| &mut envelope.lane));
+        for lane in copy.automation.iter_mut().chain(clip_lanes) {
+            match &mut lane.target {
+                AutomationTarget::DeviceParam { device_uid, .. } if *device_uid != 0 => {
+                    if let Some(fresh) = rack_remap
+                        .get(device_uid)
+                        .or_else(|| remap.get(device_uid).and_then(Option::as_ref))
+                    {
+                        *device_uid = *fresh;
+                    }
+                }
+                AutomationTarget::PluginParam { insert_uid, .. } => {
+                    if let Some(fresh) = rack_remap.get(insert_uid) {
+                        *insert_uid = *fresh;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -522,6 +812,66 @@ impl Project {
             0.0
         }
     }
+
+    /// Previous marker strictly before `tick`, for the `,` navigation key.
+    pub fn previous_marker_tick(&self, tick: i64) -> Option<i64> {
+        self.markers
+            .iter()
+            .map(|marker| marker.at.ticks())
+            .filter(|at| *at < tick)
+            .max()
+    }
+
+    /// Next marker strictly after `tick`, for the `.` navigation key.
+    pub fn next_marker_tick(&self, tick: i64) -> Option<i64> {
+        self.markers
+            .iter()
+            .map(|marker| marker.at.ticks())
+            .filter(|at| *at > tick)
+            .min()
+    }
+
+    /// The marker pair surrounding `tick`, used by "Loop between markers".
+    /// A rejected pair leaves the transport's loop untouched.
+    pub fn marker_loop_around(&self, tick: i64) -> Option<(i64, i64)> {
+        let mut before: Option<i64> = None;
+        let mut after: Option<i64> = None;
+        for marker in &self.markers {
+            let at = marker.at.ticks();
+            if at <= tick {
+                before = Some(before.map_or(at, |current: i64| current.max(at)));
+            } else {
+                after = Some(after.map_or(at, |current: i64| current.min(at)));
+            }
+        }
+        match (before, after) {
+            (Some(start), Some(end)) if end > start => Some((start, end)),
+            _ => None,
+        }
+    }
+
+    /// Delete markers in `[start, end)` and shift later markers left by the
+    /// deleted span, matching the insert/delete-time transaction.
+    pub fn shift_markers_for_insert(&mut self, at: i64, length: i64) {
+        for marker in &mut self.markers {
+            if marker.at.ticks() >= at {
+                marker.at = MusicalTime::from_ticks(marker.at.ticks().saturating_add(length));
+            }
+        }
+    }
+
+    pub fn shift_markers_for_delete(&mut self, start: i64, end: i64) {
+        let length = end.saturating_sub(start);
+        self.markers.retain(|marker| {
+            let at = marker.at.ticks();
+            at < start || at >= end
+        });
+        for marker in &mut self.markers {
+            if marker.at.ticks() >= end {
+                marker.at = MusicalTime::from_ticks(marker.at.ticks().saturating_sub(length));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,6 +943,10 @@ pub struct Track {
     pub session_slots: std::collections::BTreeMap<u64, Clip>,
     pub volume: f32,
     pub pan: f32,
+    /// Strip, clip and Session colour override. `None` follows the
+    /// kind-and-position palette so old projects look unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TimelineColor>,
     /// Optional routing to a group bus; old projects omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<u64>,
@@ -605,6 +959,10 @@ pub struct Track {
     /// as a transparent empty rack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<BuiltinEffect>,
+    /// MIDI processors, in signal order before the instrument. Old projects
+    /// deserialize as an empty chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_effects: Vec<MidiEffect>,
     /// Persisted capture source for this Audio track. `None` asks the app to
     /// choose the preferred physical input when a take starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -619,8 +977,9 @@ pub struct Track {
     pub input_tap: Option<AudioInputTap>,
     /// Isolated CLAP/VST3 inserts, in signal order. Bundle/class and optional
     /// opaque native state survive save/reopen, subject to plugin format
-    /// support. On a MIDI track the first insert is the instrument and any
-    /// others are effects after it. Projects written before maturity 3 stored
+    /// support. When `device_chain` is absent, the first insert on a MIDI
+    /// track is its instrument and the remaining inserts are effects.
+    /// Projects written before maturity 3 stored
     /// one optional insert under `live_clap`; it loads as a one-item list.
     #[serde(
         default,
@@ -630,6 +989,13 @@ pub struct Track {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub live_inserts: Vec<ClapLiveInsert>,
+    /// Explicit instrument identity and mixed effect order. Absent for
+    /// pre-v7 chains and for edits that can preserve their implicit order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<TrackDeviceChain>,
+    /// Rack payloads. The device chain defines each top-level rack's signal position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub racks: Vec<crate::device_rack::DeviceRack>,
     /// Built-in instrument rack assignment for MIDI tracks (SoundFont preset).
     /// `None` keeps the legacy built-in sine synth. Old projects deserialize as
     /// `None`.
@@ -638,6 +1004,14 @@ pub struct Track {
     /// Arrangement automation lanes. Old projects have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<AutomationLane>,
+    /// Per-track MIDI input filter: a port and/or channel. `None` follows the
+    /// selected port on every channel. Old projects deserialize as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_input: Option<crate::midi_map::TrackMidiInput>,
+    /// Hardware MIDI output for this track, with an optional external
+    /// instrument return and its latency offset. Old projects have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_out: Option<crate::midi_map::MidiOutRoute>,
     /// Record arm. REC captures into the armed Audio or MIDI track. Old
     /// projects have no armed track.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -653,6 +1027,44 @@ pub struct Track {
     /// `pre_fader` is persisted for the dedicated tap slice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sends: Vec<TrackSend>,
+    /// Frozen device-chain render, played instead of this track's devices.
+    /// `None` is a normal live track; old projects load as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<FrozenRender>,
+    /// Loop-recorded passes on an Audio track, oldest first (schema 10).
+    /// The main lane plays the comp: ordinary clips whose `take_id` names
+    /// the pass they were cut from. Old projects have no take lanes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub take_lanes: Vec<TakeLane>,
+    /// Arrangement hides the take lanes under the track when set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub take_lanes_collapsed: bool,
+}
+
+/// One recorded loop pass. Its source file is never overwritten or reused
+/// by another pass; comping and flattening only read it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TakeLane {
+    /// Stable take identity, never reused within the project.
+    pub id: u64,
+    /// The pass as an ordinary audio clip over its project range.
+    pub take: Clip,
+    /// The pass was cut short by Stop or an input failure.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial: bool,
+}
+
+/// A frozen track's rendered device chain. The file holds the track's
+/// pre-fader signal (instrument, effects and plug-ins, unity gain, centre
+/// pan, no sends); playback runs it through the track's mixer as usual and
+/// the devices stay unloaded. Old projects have none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrozenRender {
+    /// Hidden media file, relative to the project file when possible.
+    pub path: PathBuf,
+    /// Rendered stereo frames; the clip's length when the track was frozen.
+    #[serde(default)]
+    pub frames: u64,
 }
 
 /// The position of a track's recording source in its signal chain.
@@ -680,13 +1092,17 @@ pub struct TrackSend {
 }
 
 impl Track {
-    fn native_device_uids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.effects.iter().map(|effect| effect.uid).chain(
-            self.instrument
-                .iter()
-                .filter(|instrument| instrument.native_device().is_some())
-                .map(|instrument| instrument.uid),
-        )
+    pub(crate) fn native_device_uids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.effects
+            .iter()
+            .map(|effect| effect.uid)
+            .chain(self.midi_effects.iter().map(|effect| effect.uid))
+            .chain(
+                self.instrument
+                    .iter()
+                    .filter(|instrument| instrument.native_device().is_some())
+                    .map(|instrument| instrument.uid),
+            )
     }
 }
 
@@ -721,7 +1137,7 @@ fn is_default_bend_range(value: &u8) -> bool {
 }
 
 /// Parameters a track automation lane can drive during Arrangement playback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AutomationTarget {
     /// Track fader gain, the same linear scale as `Track::volume` (0..=2).
     Volume,
@@ -782,14 +1198,72 @@ impl AutomationTarget {
     }
 }
 
+/// Signed curvature in [-1, 1]. Zero gives a straight line.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f32", into = "f32")]
+pub struct AutomationBend(f32);
+
+impl TryFrom<f32> for AutomationBend {
+    type Error = &'static str;
+
+    fn try_from(bend: f32) -> Result<Self, Self::Error> {
+        if (-1.0..=1.0).contains(&bend) {
+            Ok(Self(bend))
+        } else {
+            Err("automation bend must be finite and between -1 and 1")
+        }
+    }
+}
+
+impl From<AutomationBend> for f32 {
+    fn from(bend: AutomationBend) -> Self {
+        bend.0
+    }
+}
+
+/// Shape from this point to the following point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationSegment {
+    #[default]
+    Linear,
+    Hold,
+    Curve {
+        bend: AutomationBend,
+    },
+}
+
+impl AutomationSegment {
+    fn is_linear(&self) -> bool {
+        *self == Self::Linear
+    }
+
+    /// Interpolate between two points at progress in [0, 1]. Positive bends
+    /// move earlier in the segment and negative bends move later.
+    pub fn interpolate(self, left: f32, right: f32, progress: f32) -> f32 {
+        match self {
+            Self::Linear => left + (right - left) * progress,
+            Self::Curve { bend } if bend.0 == 0.0 => left + (right - left) * progress,
+            Self::Hold if progress < 1.0 => left,
+            Self::Curve { bend } if progress < 1.0 => {
+                let shaped = progress + bend.0 * progress * (1.0 - progress);
+                left + (right - left) * shaped
+            }
+            _ => right,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutomationPoint {
     pub time: MusicalTime,
     pub value: f32,
+    #[serde(default, skip_serializing_if = "AutomationSegment::is_linear")]
+    pub segment: AutomationSegment,
 }
 
-/// Breakpoint envelope with straight segments between points. Before the
-/// first point the first value holds, after the last point the last holds.
+/// Breakpoint envelope. Before the first point the first value holds, and
+/// after the last point the last value holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutomationLane {
     pub target: AutomationTarget,
@@ -821,7 +1295,14 @@ impl AutomationLane {
                 index
             }
             Err(index) => {
-                self.points.insert(index, AutomationPoint { time, value });
+                self.points.insert(
+                    index,
+                    AutomationPoint {
+                        time,
+                        value,
+                        segment: AutomationSegment::Linear,
+                    },
+                );
                 index
             }
         }
@@ -844,11 +1325,162 @@ impl AutomationLane {
             if t <= b.time.ticks() {
                 let span = (b.time.ticks() - a.time.ticks()).max(1) as f32;
                 let f = (t - a.time.ticks()) as f32 / span;
-                return Some(a.value + (b.value - a.value) * f);
+                // A Hold jumps on the right point, even when f32 rounding
+                // would round an earlier tick's progress up to one.
+                if a.segment == AutomationSegment::Hold && t < b.time.ticks() {
+                    return Some(a.value);
+                }
+                return Some(a.segment.interpolate(a.value, b.value, f));
             }
         }
         self.points.last().map(|p| p.value)
     }
+
+    /// Replace the recorded region `[start_tick, end_tick]` with `thinned`
+    /// points, leaving every baseline point outside that region untouched
+    /// (a touch write reconnects to the pre-existing curve on release).
+    /// The segment shapes around the join survive: the approach into the
+    /// region keeps the baseline shape, and the last recorded point takes
+    /// the baseline shape of the approach out of it.
+    pub fn merge_recorded_region(
+        &mut self,
+        baseline: &[AutomationPoint],
+        start_tick: i64,
+        end_tick: i64,
+        thinned: &[(i64, f32)],
+    ) {
+        let mut points: Vec<AutomationPoint> = Vec::with_capacity(baseline.len() + thinned.len());
+        let pre = baseline
+            .iter()
+            .filter(|point| point.time.ticks() < start_tick)
+            .cloned()
+            .collect::<Vec<_>>();
+        let post = baseline
+            .iter()
+            .filter(|point| point.time.ticks() > end_tick)
+            .cloned()
+            .collect::<Vec<_>>();
+        points.extend_from_slice(&pre);
+        // The baseline point just before the region defines the shape that
+        // approaches it; keep that shape on the last recorded point so a
+        // Hold plateau reconnects as a hold instead of a surprise ramp.
+        let approach = baseline
+            .iter()
+            .rev()
+            .find(|point| point.time.ticks() <= end_tick)
+            .map_or(AutomationSegment::Linear, |point| point.segment);
+        let mut recorded: Vec<AutomationPoint> = thinned
+            .iter()
+            .map(|&(tick, value)| AutomationPoint {
+                time: MusicalTime::from_ticks(tick.max(0)),
+                value: self.target.clamp(value),
+                segment: AutomationSegment::Linear,
+            })
+            .collect();
+        if let Some(last) = recorded.last_mut() {
+            last.segment = approach;
+        }
+        points.extend(recorded);
+        points.extend_from_slice(&post);
+        self.points = points;
+        self.sort();
+    }
+}
+
+/// Thin a recorded envelope of `(tick, value)` samples into the fewest points
+/// that still stay within `tolerance` (in the value's own units) of every
+/// input sample, at most one point per `min_tick_gap` ticks where the error
+/// bound allows it. The first and last sample are always kept.
+///
+/// When a fast discontinuity cannot satisfy both constraints, the error bound
+/// wins and a kept pair may sit closer than the gap: callers must preserve
+/// that semantics instead of hiding the jump. Samples must be in
+/// non-decreasing tick order.
+///
+/// This is the shared recording/thinning primitive behind Arrangement
+/// automation gestures and the reuse hook for clip-owned envelope capture
+/// (session clip envelopes are owned by a later assignment).
+pub fn thinned_envelope_points(
+    samples: &[(i64, f32)],
+    min_tick_gap: i64,
+    tolerance: f32,
+) -> Vec<(i64, f32)> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    // Collapse repeated ticks, keeping the newest value.
+    let mut points: Vec<(i64, f32)> = Vec::with_capacity(samples.len());
+    for &(tick, value) in samples {
+        match points.last_mut() {
+            Some(last) if last.0 == tick => last.1 = value,
+            Some(last) => {
+                debug_assert!(tick >= last.0, "recorded samples must be time ordered");
+                points.push((tick, value));
+            }
+            None => points.push((tick, value)),
+        }
+    }
+    if points.len() <= 2 {
+        return points;
+    }
+    // Douglas-Peucker: keep the fewest points within `tolerance`.
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut stack = vec![(0_usize, points.len() - 1)];
+    while let Some((lo, hi)) = stack.pop() {
+        if hi - lo < 2 {
+            continue;
+        }
+        let (t0, v0) = points[lo];
+        let (t1, v1) = points[hi];
+        let span = (t1 - t0).max(1) as f32;
+        let mut worst = lo + 1;
+        let mut worst_err = 0.0_f32;
+        for (offset, &(tick, value)) in points.iter().enumerate().take(hi).skip(lo + 1) {
+            let fraction = (tick - t0) as f32 / span;
+            let error = (value - (v0 + (v1 - v0) * fraction)).abs();
+            if error > worst_err {
+                worst_err = error;
+                worst = offset;
+            }
+        }
+        if worst_err > tolerance {
+            keep[worst] = true;
+            stack.push((lo, worst));
+            stack.push((worst, hi));
+        }
+    }
+    let mut kept: Vec<(i64, f32)> = points
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| keep[*index])
+        .map(|(_, point)| *point)
+        .collect();
+    // Minimum spacing pass: drop a kept point only when the tolerance still
+    // covers every input sample it described.
+    let deviation_ok = |from: (i64, f32), to: (i64, f32)| {
+        let span = (to.0 - from.0).max(1) as f32;
+        points.iter().all(|&(tick, value)| {
+            tick < from.0 || tick > to.0 || {
+                let fraction = (tick - from.0) as f32 / span;
+                (value - (from.1 + (to.1 - from.1) * fraction)).abs() <= tolerance
+            }
+        })
+    };
+    let mut index = 1;
+    while index + 1 < kept.len() {
+        if kept[index].0 - kept[index - 1].0 < min_tick_gap
+            && deviation_ok(kept[index - 1], kept[index + 1])
+        {
+            kept.remove(index);
+            // The removal changed the pair on the left: re-check it.
+            index = (index - 1).max(1);
+        } else {
+            index += 1;
+        }
+    }
+    kept
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -872,6 +1504,12 @@ pub struct ClapLiveInsert {
     /// automation). The parameter values themselves live in `state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_touched: Option<u32>,
+    /// Optional key source for the plug-in's second audio input (CLAP) or
+    /// aux input bus (VST3). Only `source_track` is used by the host: the key
+    /// is sent unchanged on a separate input, never mixed into primary audio.
+    /// Absent in projects written before external sidechains; no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain: Option<SidechainConfig>,
 }
 
 fn default_enabled() -> bool {
@@ -940,15 +1578,198 @@ where
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackDeviceChain {
+    /// A native or SoundFont instrument lives in `Track::instrument`, not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_rack: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<TrackEffectRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackEffectRef {
+    Builtin(u64),
+    Plugin(u64),
+    Rack(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrackEffectSlot {
+    Builtin(usize),
+    Plugin(usize),
+    Rack(usize),
+}
+
+impl TrackDeviceChain {
+    pub fn insert_effect(&mut self, effect: TrackEffectRef, before: Option<TrackEffectRef>) {
+        let at = before
+            .and_then(|before| self.effects.iter().position(|entry| *entry == before))
+            .unwrap_or(self.effects.len());
+        self.effects.insert(at, effect);
+    }
+}
+
 impl Track {
-    /// The first live insert: the instrument of a MIDI track, otherwise the
-    /// first plug-in effect.
+    /// Optional external instrument, selected by explicit identity for v7
+    /// chains and by slot zero only for legacy MIDI chains.
+    pub fn live_instrument_index(&self) -> Option<usize> {
+        if self.kind != TrackKind::Midi {
+            return None;
+        }
+        let Some(chain) = &self.device_chain else {
+            return (!self.live_inserts.is_empty()).then_some(0);
+        };
+        if chain.instrument_rack.is_some() {
+            return None;
+        }
+        let uid = chain.instrument.filter(|uid| *uid != 0)?;
+        if chain.effects.contains(&TrackEffectRef::Plugin(uid)) {
+            return None;
+        }
+        let mut matches = self
+            .live_inserts
+            .iter()
+            .enumerate()
+            .filter(|(_, insert)| insert.uid == uid);
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+
+    /// Legacy helper: the external instrument on MIDI, first insert otherwise.
     pub fn live_clap(&self) -> Option<&ClapLiveInsert> {
-        self.live_inserts.first()
+        let slot = if self.kind == TrackKind::Midi {
+            self.live_instrument_index()?
+        } else {
+            0
+        };
+        self.live_inserts.get(slot)
     }
 
     pub fn live_clap_mut(&mut self) -> Option<&mut ClapLiveInsert> {
-        self.live_inserts.first_mut()
+        let slot = if self.kind == TrackKind::Midi {
+            self.live_instrument_index()?
+        } else {
+            0
+        };
+        self.live_inserts.get_mut(slot)
+    }
+
+    pub fn effect_ref(&self, slot: TrackEffectSlot) -> TrackEffectRef {
+        match slot {
+            TrackEffectSlot::Builtin(index) => TrackEffectRef::Builtin(self.effects[index].uid),
+            TrackEffectSlot::Plugin(index) => TrackEffectRef::Plugin(self.live_inserts[index].uid),
+            TrackEffectSlot::Rack(index) => TrackEffectRef::Rack(self.racks[index].uid),
+        }
+    }
+
+    /// Resolve saved references against current devices. Stale and duplicate
+    /// references are ignored. Unlisted devices append in legacy order, and
+    /// unlisted plug-ins never become instruments on an explicit chain.
+    pub fn effect_slots(&self) -> Vec<TrackEffectSlot> {
+        let instrument = self.live_instrument_index();
+        let existing = (0..self.effects.len())
+            .map(TrackEffectSlot::Builtin)
+            .chain(
+                (0..self.live_inserts.len())
+                    .filter(|index| Some(*index) != instrument)
+                    .map(TrackEffectSlot::Plugin),
+            )
+            .chain(
+                self.racks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rack)| rack.kind == crate::device_rack::RackKind::Audio)
+                    .map(|(index, _)| TrackEffectSlot::Rack(index)),
+            );
+        let Some(chain) = &self.device_chain else {
+            return existing.collect();
+        };
+        let mut used = std::collections::HashSet::new();
+        let by_ref = existing
+            .clone()
+            .map(|slot| (self.effect_ref(slot), slot))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut slots: Vec<_> = chain
+            .effects
+            .iter()
+            .filter_map(|entry| by_ref.get(entry).copied())
+            .filter(|slot| used.insert(*slot))
+            .collect();
+        slots.extend(existing.filter(|slot| used.insert(*slot)));
+        slots
+    }
+
+    pub fn resolved_device_chain(&self) -> TrackDeviceChain {
+        TrackDeviceChain {
+            instrument: self
+                .live_instrument_index()
+                .map(|index| self.live_inserts[index].uid),
+            instrument_rack: self
+                .device_chain
+                .as_ref()
+                .and_then(|chain| chain.instrument_rack),
+            effects: self
+                .effect_slots()
+                .into_iter()
+                .map(|slot| self.effect_ref(slot))
+                .collect(),
+        }
+    }
+
+    pub fn has_interleaved_effects(&self) -> bool {
+        if self.device_chain.is_none() {
+            return false;
+        }
+        let mut saw_plugin = false;
+        for slot in self.effect_slots() {
+            match slot {
+                TrackEffectSlot::Plugin(_) => saw_plugin = true,
+                TrackEffectSlot::Builtin(_) if saw_plugin => return true,
+                TrackEffectSlot::Builtin(_) | TrackEffectSlot::Rack(_) => {}
+            }
+        }
+        false
+    }
+
+    pub fn remove_live_insert(&mut self, index: usize) {
+        if index >= self.live_inserts.len() {
+            return;
+        }
+        if Some(index) == self.live_instrument_index() && self.live_inserts.len() > 1 {
+            self.device_chain = Some(self.resolved_device_chain());
+        }
+        let uid = self.live_inserts.remove(index).uid;
+        if let Some(chain) = &mut self.device_chain {
+            if chain.instrument == Some(uid) {
+                chain.instrument = None;
+            }
+            chain
+                .effects
+                .retain(|entry| *entry != TrackEffectRef::Plugin(uid));
+        }
+    }
+
+    pub fn validate_warp_maps(&self) -> Result<(), &'static str> {
+        for clip in self
+            .all_clips()
+            .chain(self.take_lanes.iter().map(|lane| &lane.take))
+        {
+            if let ClipKind::Audio(audio) = &clip.kind
+                && let Some(map) = audio.warp.as_ref().and_then(|warp| warp.map.as_ref())
+            {
+                let last = map.anchors.last().ok_or("warp map has no endpoints")?;
+                map.validate(
+                    audio.source_offset_frames,
+                    last.source_frame,
+                    clip.duration.ticks(),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn all_clips(&self) -> impl Iterator<Item = &Clip> {
@@ -956,6 +1777,12 @@ impl Track {
     }
     pub fn all_clips_mut(&mut self) -> impl Iterator<Item = &mut Clip> {
         self.clips.iter_mut().chain(self.session_slots.values_mut())
+    }
+    /// Take identities and their clip IDs, which share the project ID space.
+    pub fn take_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.take_lanes
+            .iter()
+            .flat_map(|lane| [lane.id, lane.take.id])
     }
     pub fn playback_clips(&self, session: bool) -> impl Iterator<Item = &Clip> {
         self.clips
@@ -973,20 +1800,29 @@ impl Track {
             session_slots: Default::default(),
             volume: 1.0,
             pan: 0.0,
+            color: None,
             group_id: None,
             muted: false,
             solo: false,
             effects: Vec::new(),
+            midi_effects: Vec::new(),
             record_input: None,
             record_input_id: None,
             record_input_channels: RecordInputChannels::default(),
             input_tap: None,
             live_inserts: Vec::new(),
+            device_chain: None,
             instrument: None,
             automation: Vec::new(),
+            midi_input: None,
+            midi_out: None,
             armed: false,
             pitch_bend_range: default_bend_range(),
             sends: Vec::new(),
+            frozen: None,
+            take_lanes: Vec::new(),
+            take_lanes_collapsed: false,
+            racks: Vec::new(),
         }
     }
 }
@@ -1011,6 +1847,125 @@ pub enum BuiltinEffectKind {
     Limiter,
     /// Bit depth and sample-rate reducer.
     Bitcrusher,
+    Chorus,
+    /// Channel utility: gain, balance, width, mono, bass mono, phase,
+    /// L/R swap and a DC filter.
+    Utility,
+    Convolution,
+    PlateHall,
+    Spectrum,
+    Tuner,
+}
+
+/// MIDI processors that run before a MIDI track's instrument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiEffectKind {
+    Arp,
+    Chord,
+    Scale,
+    NoteLength,
+    Random,
+    Velocity,
+    Pitch,
+}
+
+impl MidiEffectKind {
+    pub const ALL: [Self; 7] = [
+        Self::Arp,
+        Self::Chord,
+        Self::Scale,
+        Self::NoteLength,
+        Self::Random,
+        Self::Velocity,
+        Self::Pitch,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Arp => "ARP",
+            Self::Chord => "CHORD",
+            Self::Scale => "SCALE",
+            Self::NoteLength => "NOTE LEN",
+            Self::Random => "RANDOM",
+            Self::Velocity => "VELOCITY",
+            Self::Pitch => "PITCH",
+        }
+    }
+}
+
+/// A persisted MIDI-FX device. Values are physical values described by
+/// [`crate::params::midi_effect_params`]; the engine copies them to a fixed
+/// real-time representation when the graph is compiled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MidiEffect {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub uid: u64,
+    pub kind: MidiEffectKind,
+    #[serde(default = "default_effect_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<f32>,
+}
+
+impl MidiEffect {
+    pub fn new(kind: MidiEffectKind) -> Self {
+        Self {
+            uid: fresh_effect_uid(),
+            kind,
+            enabled: true,
+            params: Self::default_params(kind).to_vec(),
+        }
+    }
+
+    pub fn param_values(&self) -> Vec<f32> {
+        let defaults = Self::default_params(self.kind);
+        let mut values = defaults.to_vec();
+        for (value, input) in values.iter_mut().zip(&self.params) {
+            if input.is_finite() {
+                *value = *input;
+            }
+        }
+        values
+    }
+
+    pub fn value(&self, index: usize) -> f32 {
+        self.param_values().get(index).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn default_params(kind: MidiEffectKind) -> &'static [f32] {
+        match kind {
+            // rate division index (4 = 1/16), mode, gate, octaves, steps,
+            // transpose, swing, hold, latch, velocity mode
+            MidiEffectKind::Arp => &[
+                4.0, 0.0, 0.8, 1.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 125.0, 0.0, 100.0, 0.2, 0.0,
+            ],
+            // Six semitone intervals followed by in-key and strum ms.
+            MidiEffectKind::Chord => &[
+                4.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+            ],
+            // root, scale index (0 = chromatic), fold nearest, project scale.
+            MidiEffectKind::Scale => &[0.0, 0.0, 1.0, 0.0],
+            // free length ms, sync division index, note-off trigger, gate.
+            MidiEffectKind::NoteLength => &[100.0, 4.0, 0.0, 1.0, 0.0],
+            // chance, choices, interval, random/alternate mode, scale-aware.
+            MidiEffectKind::Random => &[1.0, 1.0, 0.0, 0.0, 0.0],
+            // drive, compand, output low, output high, random, curve.
+            MidiEffectKind::Velocity => &[0.0, 0.0, 1.0, 127.0, 0.0, 0.0],
+            // transpose, range low, range high.
+            MidiEffectKind::Pitch => &[0.0, 0.0, 127.0],
+        }
+    }
+}
+
+const DEFAULT_MIDI_FX_SEED: u64 = 0x5255_5354_594d_4944;
+
+pub(crate) fn midi_fx_seed_for_name(name: &str) -> u64 {
+    let mut seed = DEFAULT_MIDI_FX_SEED;
+    for byte in name.bytes() {
+        seed ^= u64::from(byte);
+        seed = seed.wrapping_mul(0x100_0000_01b3);
+    }
+    seed
 }
 
 impl BuiltinEffectKind {
@@ -1026,6 +1981,12 @@ impl BuiltinEffectKind {
             Self::Saturator => "SATURATOR",
             Self::Limiter => "LIMITER",
             Self::Bitcrusher => "BITCRUSH",
+            Self::Chorus => "CHORUS",
+            Self::Utility => "UTILITY",
+            Self::Convolution => "convolution",
+            Self::PlateHall => "plate / hall",
+            Self::Spectrum => "spectrum",
+            Self::Tuner => "tuner",
         }
     }
 }
@@ -1069,6 +2030,15 @@ pub struct BuiltinEffect {
     /// when changed; older files load the defaults.
     #[serde(default, skip_serializing_if = "crate::BeatFxParams::is_default")]
     pub beat: crate::BeatFxParams,
+    /// UTILITY device knobs. Written only when changed.
+    #[serde(default, skip_serializing_if = "crate::UtilityParams::is_default")]
+    pub utility: crate::UtilityParams,
+    /// Prepared spatial controls and an optional project-owned IR.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::spatial_fx::SpatialFxParams::is_default"
+    )]
+    pub spatial: crate::spatial_fx::SpatialFxParams,
 }
 
 /// External key for a compressor. The key is the source track's signal
@@ -1179,16 +2149,24 @@ impl BuiltinEffect {
             enabled: true,
             gains_db: [0.0; 8],
             wet: match kind {
-                BuiltinEffectKind::GuitarReverb => 0.30,
+                BuiltinEffectKind::GuitarReverb
+                | BuiltinEffectKind::Convolution
+                | BuiltinEffectKind::PlateHall => 0.30,
                 BuiltinEffectKind::Delay => 0.25,
+                BuiltinEffectKind::Chorus => 0.40,
                 BuiltinEffectKind::Saturator | BuiltinEffectKind::Bitcrusher => 1.0,
                 _ => 0.22,
             },
             decay_s: match kind {
                 BuiltinEffectKind::GuitarReverb => 2.1,
+                BuiltinEffectKind::PlateHall => 1.3,
                 _ => 1.8,
             },
-            tone: 0.5,
+            tone: if kind == BuiltinEffectKind::Convolution {
+                0.25
+            } else {
+                0.5
+            },
             threshold_db: default_comp_threshold(),
             ratio: default_comp_ratio(),
             attack_ms: default_comp_attack(),
@@ -1199,7 +2177,25 @@ impl BuiltinEffect {
             makeup_db: 0.0,
             sidechain: None,
             beat: crate::BeatFxParams::default(),
+            utility: crate::UtilityParams::default(),
+            spatial: crate::spatial_fx::SpatialFxParams::default(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipEnvelope {
+    pub lane: AutomationLane,
+    /// Omitted for a curve linked to the length of its clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_ticks: Option<std::num::NonZeroU64>,
+}
+
+impl ClipEnvelope {
+    pub fn length(&self, clip_ticks: i64) -> i64 {
+        self.loop_ticks.map_or(clip_ticks.max(1), |ticks| {
+            i64::try_from(ticks.get()).unwrap_or(i64::MAX)
+        })
     }
 }
 
@@ -1213,12 +2209,266 @@ pub struct Clip {
     /// Per-clip groove; when present it wins over the project swing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groove: Option<crate::groove::ClipGroove>,
+    /// Per-clip colour override. `None` follows the track colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TimelineColor>,
+    /// Clip-local automation, copied along with this clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub envelopes: Vec<ClipEnvelope>,
+    /// Session lane playback retained by an Arrangement performance clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_capture: Option<crate::session_capture::CapturedSessionClip>,
+    /// The take lane this comp segment was cut from (schema 10). `None` for
+    /// every other clip, including a flattened comp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_id: Option<u64>,
+}
+
+impl Clip {
+    /// The clip editor and playback share the original Session loop length
+    /// even when the recorded region spans several loops or cuts one short.
+    pub fn session_loop_ticks(&self) -> i64 {
+        self.session_capture.as_ref().map_or_else(
+            || self.duration.ticks().max(1),
+            crate::session_capture::CapturedSessionClip::loop_duration,
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClipKind {
     Audio(AudioClip),
     Midi(MidiClip),
+}
+
+/// Time-stretch mode for an Audio clip. `Off` and `Repitch` keep the
+/// varispeed path, bit-identical to before warp existed. `Tonal` and
+/// `Texture` (a preset of the same stretcher) change length only through
+/// the stretch ratio. `Beats` (schema 18) slices the source at its
+/// transients and plays every slice at its original speed and pitch from
+/// its warped position; it does not use the stretcher. The legacy
+/// `AudioClip::warped` flag is not migrated to `Beats`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WarpMode {
+    #[default]
+    Off,
+    Repitch,
+    Tonal,
+    Texture,
+    Beats,
+}
+
+/// Optional per-clip warp block, omitted when absent. Older builds ignore
+/// it and play the clip unstretched, so a project with warp settings must
+/// not be opened and saved by them without losing the block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WarpSettings {
+    pub mode: WarpMode,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow_tempo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bpm: Option<f64>,
+    /// Source frames consumed per timeline frame, used when not following
+    /// tempo. The clip's saved timeline length does not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch_ratio: Option<f64>,
+    /// Warp-owned pitch shift. Kept separate from the varispeed
+    /// `AudioClip::pitch_semitones`, which keeps its meaning.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub pitch_semitones: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub fine_cents: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub formant_preserve: bool,
+    /// Optional piecewise source-to-clip timeline map (schema 17). When absent,
+    /// legacy ratio/follow-tempo behavior is preserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<WarpMap>,
+    /// Ties a saved warp to the frozen algorithm, preset, quantum and seed.
+    /// A newer engine revision must never silently change saved output.
+    #[serde(default = "default_warp_engine_rev")]
+    pub engine_rev: u32,
+}
+
+/// Absolute source-frame / clip-local musical-time anchors for a warped clip.
+/// The first and last anchors define the half-open source and timeline ranges.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WarpMap {
+    pub sample_rate: u32,
+    pub anchors: Vec<WarpAnchor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpAnchor {
+    pub source_frame: u64,
+    pub tick: i64,
+}
+
+impl WarpMap {
+    /// Validate endpoints and strict monotonicity before storing or publishing.
+    pub fn validate(
+        &self,
+        source_start: u64,
+        source_end: u64,
+        duration_ticks: i64,
+    ) -> Result<(), &'static str> {
+        if self.sample_rate == 0 {
+            return Err("warp map sample rate must be positive");
+        }
+        if self.anchors.len() < 2 {
+            return Err("warp map needs both endpoints");
+        }
+        if self.anchors[0]
+            != (WarpAnchor {
+                source_frame: source_start,
+                tick: 0,
+            })
+            || self.anchors.last().copied()
+                != Some(WarpAnchor {
+                    source_frame: source_end,
+                    tick: duration_ticks,
+                })
+        {
+            return Err("warp map endpoints must match the clip trim and duration");
+        }
+        if source_end <= source_start || duration_ticks <= 0 {
+            return Err("warp map range must be positive");
+        }
+        if self
+            .anchors
+            .windows(2)
+            .any(|w| w[0].source_frame >= w[1].source_frame || w[0].tick >= w[1].tick)
+        {
+            return Err("warp map anchors must increase strictly on both axes");
+        }
+        Ok(())
+    }
+
+    /// Convert an absolute source frame at `rate` to clip-local ticks.
+    pub fn source_to_tick(&self, source_frame: u64, rate: u32) -> Option<i64> {
+        if rate == 0 || self.sample_rate == 0 {
+            return None;
+        }
+        let rate = i128::from(rate);
+        let x = i128::from(source_frame) * i128::from(self.sample_rate);
+        let upper = self
+            .anchors
+            .partition_point(|a| i128::from(a.source_frame) * rate < x);
+        let (a, b) = self.segment(upper)?;
+        let x0 = i128::from(a.source_frame) * rate;
+        let x1 = i128::from(b.source_frame) * rate;
+        if !(x0..=x1).contains(&x) {
+            return None;
+        }
+        let delta = (x - x0).checked_mul(i128::from(b.tick) - i128::from(a.tick))?;
+        i64::try_from(i128::from(a.tick) + round_ratio(delta, x1 - x0)?).ok()
+    }
+
+    fn segment(&self, upper: usize) -> Option<(&WarpAnchor, &WarpAnchor)> {
+        let end = upper.max(1);
+        Some((self.anchors.get(end - 1)?, self.anchors.get(end)?))
+    }
+
+    /// Convert clip-local ticks to absolute source frames at `rate`.
+    pub fn tick_to_source(&self, tick: i64, rate: u32) -> Option<u64> {
+        if rate == 0 || self.sample_rate == 0 {
+            return None;
+        }
+        let upper = self.anchors.partition_point(|a| a.tick < tick);
+        let (a, b) = self.segment(upper)?;
+        if !(a.tick..=b.tick).contains(&tick) {
+            return None;
+        }
+        let span = i128::from(b.tick) - i128::from(a.tick);
+        let delta = (i128::from(tick) - i128::from(a.tick))
+            .checked_mul(i128::from(b.source_frame) - i128::from(a.source_frame))?;
+        let source = i128::from(a.source_frame)
+            .checked_mul(span)?
+            .checked_add(delta)?;
+        let scaled = source.checked_mul(i128::from(rate))?;
+        u64::try_from(round_ratio(scaled, span * i128::from(self.sample_rate))?).ok()
+    }
+
+    /// Rebase a trimmed interval to tick zero, continuing the nearest edge slope
+    /// when a trim reveals more source audio. The caller checks the media length.
+    pub fn trimmed(&self, begin: i64, end: i64) -> Option<Self> {
+        let duration = end.checked_sub(begin)?;
+        let first = self.anchors.first()?;
+        let last = self.anchors.last()?;
+        self.validate(first.source_frame, last.source_frame, last.tick)
+            .ok()?;
+        let frame = |tick| {
+            if (0..=last.tick).contains(&tick) {
+                return self.tick_to_source(tick, self.sample_rate);
+            }
+            let (a, b) = if tick < 0 {
+                self.segment(1)?
+            } else {
+                self.segment(self.anchors.len() - 1)?
+            };
+            let n = (i128::from(tick) - i128::from(a.tick))
+                .checked_mul(i128::from(b.source_frame) - i128::from(a.source_frame))?;
+            let shift = n.signum()
+                * round_ratio(n.checked_abs()?, i128::from(b.tick) - i128::from(a.tick))?;
+            u64::try_from(i128::from(a.source_frame) + shift).ok()
+        };
+        let source_start = frame(begin)?;
+        let source_end = frame(end)?;
+        let mut anchors = vec![WarpAnchor {
+            source_frame: source_start,
+            tick: 0,
+        }];
+        anchors.extend(
+            self.anchors
+                .iter()
+                .filter(|a| a.tick > begin && a.tick < end)
+                .map(|a| WarpAnchor {
+                    source_frame: a.source_frame,
+                    tick: a.tick - begin,
+                }),
+        );
+        anchors.push(WarpAnchor {
+            source_frame: source_end,
+            tick: duration,
+        });
+        let result = Self {
+            sample_rate: self.sample_rate,
+            anchors,
+        };
+        result.validate(source_start, source_end, duration).ok()?;
+        Some(result)
+    }
+
+    /// Fractional counterpart used when compiling a tempo-ramp render schedule.
+    pub fn source_at_tick(&self, tick: f64, rate: u32) -> Option<f64> {
+        if self.sample_rate == 0 || rate == 0 || !tick.is_finite() {
+            return None;
+        }
+        let pair = self
+            .anchors
+            .windows(2)
+            .find(|pair| tick >= pair[0].tick as f64 && tick <= pair[1].tick as f64)?;
+        let t = (tick - pair[0].tick as f64) / (pair[1].tick - pair[0].tick) as f64;
+        let source =
+            pair[0].source_frame as f64 + t * (pair[1].source_frame - pair[0].source_frame) as f64;
+        let scaled = source * f64::from(rate) / f64::from(self.sample_rate);
+        (scaled.is_finite() && scaled >= 0.0).then_some(scaled)
+    }
+}
+
+fn round_ratio(n: i128, d: i128) -> Option<i128> {
+    if n < 0 || d <= 0 {
+        return None;
+    }
+    Some(n.checked_add(d / 2)? / d)
+}
+
+/// Engine revision that saved warp settings were written against.
+pub const WARP_ENGINE_REV: u32 = 2;
+
+fn default_warp_engine_rev() -> u32 {
+    // Files that omit the revision predate the pitch accuracy preset.
+    1
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1252,6 +2502,21 @@ pub struct AudioClip {
     /// Varispeed fine tune in cents, -50..=50.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub fine_cents: f32,
+    /// Crossfade against the previous overlapping clip on the same track.
+    /// `None` (old projects) keeps the plain overlap sum, `Some(0)` fades the
+    /// whole overlap and `Some(ms)` uses a shorter fade ending at the
+    /// overlap's end. The editor enables it when a user creates an overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossfade_in_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_equal_power")]
+    pub crossfade_curve: CrossfadeCurve,
+    /// Time-stretch settings. Omitted for ordinary clips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<WarpSettings>,
+}
+
+fn is_equal_power(curve: &CrossfadeCurve) -> bool {
+    *curve == CrossfadeCurve::EqualPower
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1271,6 +2536,7 @@ impl AudioClip {
         Self {
             source,
             warped: false,
+            warp: None,
             source_offset_frames: 0,
             placement_offset_ns: 0,
             gain: 1.0,
@@ -1279,12 +2545,62 @@ impl AudioClip {
             reversed: false,
             pitch_semitones: 0.0,
             fine_cents: 0.0,
+            crossfade_in_ms: None,
+            crossfade_curve: CrossfadeCurve::EqualPower,
         }
     }
 
     /// True when the clip plays forward at the source speed.
     pub fn is_plain_playback(&self) -> bool {
         !self.reversed && self.playback_rate() == 1.0
+    }
+
+    /// Warp settings the engine can render for this clip. Only `Tonal`
+    /// stretches, and only for a forward clip with no varispeed. Tempo
+    /// following requires a valid source BPM; the caller applies project BPM.
+    /// `None` keeps the clip on its existing path. The caller still needs a resident source.
+    pub fn stretch_settings(&self) -> Option<&WarpSettings> {
+        let warp = self.warp.as_ref()?;
+        (matches!(warp.mode, WarpMode::Tonal | WarpMode::Texture)
+            && (!warp.follow_tempo
+                || warp
+                    .source_bpm
+                    .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0))
+            && !self.reversed
+            && self.playback_rate() == 1.0)
+            .then_some(warp)
+    }
+
+    /// Beats settings the engine can render for this clip: a forward clip
+    /// with no varispeed and, when following tempo, a valid source BPM.
+    /// `None` keeps the clip on its existing path. Beats never uses the
+    /// stretcher, so it is not part of [`Self::stretch_settings`].
+    pub fn beats_settings(&self) -> Option<&WarpSettings> {
+        let warp = self.warp.as_ref()?;
+        (warp.mode == WarpMode::Beats
+            && (!warp.follow_tempo
+                || warp
+                    .source_bpm
+                    .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0))
+            && !self.reversed
+            && self.playback_rate() == 1.0)
+            .then_some(warp)
+    }
+
+    /// Warp settings that move the clip's audio against the timeline (ratio,
+    /// follow tempo or a saved map): a renderable stretch or Beats clip.
+    pub fn timing_warp_settings(&self) -> Option<&WarpSettings> {
+        self.stretch_settings().or_else(|| self.beats_settings())
+    }
+
+    /// True when the clip asks for a warp mode that changes its timing. If
+    /// the clip's path cannot render it, the user is told and the clip plays
+    /// unwarped.
+    pub fn warp_requested(&self) -> bool {
+        matches!(
+            self.warp.as_ref().map(|warp| warp.mode),
+            Some(WarpMode::Tonal | WarpMode::Texture | WarpMode::Beats)
+        )
     }
 
     /// Source frames consumed per timeline frame: 2^((st + cents/100)/12).
@@ -1374,6 +2690,237 @@ pub struct MidiNote {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn warp_map_interpolates_both_directions_and_scales_sample_rate() {
+        use super::{WarpAnchor, WarpMap};
+        let map = WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 64_000,
+                    tick: 2_880,
+                },
+                WarpAnchor {
+                    source_frame: 128_000,
+                    tick: 3_840,
+                },
+                WarpAnchor {
+                    source_frame: 256_000,
+                    tick: 7_680,
+                },
+            ],
+        };
+        map.validate(0, 256_000, 7_680).unwrap();
+        assert_eq!(map.source_to_tick(64_000, 48_000), Some(2_880));
+        assert_eq!(map.tick_to_source(2_880, 48_000), Some(64_000));
+        assert_eq!(map.source_to_tick(58_800, 44_100), Some(2_880));
+        assert_eq!(map.tick_to_source(2_880, 44_100), Some(58_800));
+        assert_eq!(map.tick_to_source(2, 44_100), Some(41));
+        let right = map.trimmed(2_880, 7_680).unwrap();
+        right.validate(64_000, 256_000, 4_800).unwrap();
+        assert_eq!(right.tick_to_source(960, 48_000), Some(128_000));
+        assert_eq!(map.tick_to_source(1_920, 48_000), Some(42_667));
+    }
+
+    #[test]
+    fn warp_map_rejects_non_monotone_or_wrong_endpoints() {
+        use super::{WarpAnchor, WarpMap};
+        let mut map = WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 100,
+                    tick: 50,
+                },
+                WarpAnchor {
+                    source_frame: 200,
+                    tick: 100,
+                },
+            ],
+        };
+        assert!(map.validate(0, 200, 100).is_ok());
+        map.anchors[1].tick = 0;
+        assert!(map.validate(0, 200, 100).is_err());
+        map.anchors[1].tick = 50;
+        assert!(map.validate(1, 200, 100).is_err());
+    }
+
+    #[test]
+    fn warp_map_survives_serialization_and_rejects_zero_rate_conversion() {
+        use super::{WarpAnchor, WarpMap};
+        let map = WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 96_000,
+                    tick: 3_840,
+                },
+            ],
+        };
+        let bytes = serde_json::to_vec(&map).unwrap();
+        let reopened: WarpMap = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reopened, map);
+        assert_eq!(map.source_to_tick(1, 0), None);
+        assert_eq!(map.tick_to_source(1, 0), None);
+    }
+
+    #[test]
+    fn audio_clip_warp_map_round_trips_as_an_optional_saved_field() {
+        use super::{WarpAnchor, WarpMap};
+        let mut clip = warp_clip(WarpMode::Tonal);
+        let map = WarpMap {
+            sample_rate: 48_000,
+            anchors: vec![
+                WarpAnchor {
+                    source_frame: 0,
+                    tick: 0,
+                },
+                WarpAnchor {
+                    source_frame: 96_000,
+                    tick: 3_840,
+                },
+            ],
+        };
+        clip.warp.as_mut().unwrap().map = Some(map.clone());
+        let saved = serde_json::to_vec(&clip).unwrap();
+        let reopened: AudioClip = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened.warp.unwrap().map, Some(map));
+
+        let mut legacy = warp_clip(WarpMode::Tonal);
+        legacy.warp.as_mut().unwrap().map = None;
+        let saved = serde_json::to_vec(&legacy).unwrap();
+        assert!(
+            !String::from_utf8(saved.clone())
+                .unwrap()
+                .contains("\"map\"")
+        );
+        let reopened: AudioClip = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened.warp.unwrap().map, None);
+    }
+
+    fn warp_clip(mode: WarpMode) -> AudioClip {
+        AudioClip {
+            source: PathBuf::from("a.wav"),
+            warped: false,
+            warp: Some(WarpSettings {
+                mode,
+                follow_tempo: false,
+                source_bpm: None,
+                stretch_ratio: Some(1.5),
+                pitch_semitones: 3.0,
+                fine_cents: 0.0,
+                formant_preserve: false,
+                map: None,
+                engine_rev: WARP_ENGINE_REV,
+            }),
+            source_offset_frames: 0,
+            placement_offset_ns: 0,
+            gain: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            reversed: false,
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
+            crossfade_in_ms: None,
+            crossfade_curve: CrossfadeCurve::EqualPower,
+        }
+    }
+
+    #[test]
+    fn only_forward_tonal_clips_without_varispeed_stretch() {
+        let tonal = warp_clip(WarpMode::Tonal);
+        assert!(tonal.stretch_settings().is_some());
+        assert!(tonal.warp_requested());
+
+        let mut reversed = warp_clip(WarpMode::Tonal);
+        reversed.reversed = true;
+        assert!(reversed.stretch_settings().is_none());
+
+        let mut varispeed = warp_clip(WarpMode::Tonal);
+        varispeed.pitch_semitones = 2.0;
+        assert!(varispeed.stretch_settings().is_none());
+
+        let mut following = warp_clip(WarpMode::Tonal);
+        following.warp.as_mut().unwrap().follow_tempo = true;
+        following.warp.as_mut().unwrap().source_bpm = Some(90.0);
+        assert!(following.stretch_settings().is_some());
+        assert!(following.warp_requested());
+
+        let mut missing_bpm = warp_clip(WarpMode::Tonal);
+        missing_bpm.warp.as_mut().unwrap().follow_tempo = true;
+        assert!(missing_bpm.stretch_settings().is_none());
+
+        // Texture renders through the same voice with a tonality limit.
+        let texture = warp_clip(WarpMode::Texture);
+        assert!(texture.stretch_settings().is_some());
+        assert!(texture.warp_requested());
+        let mut texture_reversed = warp_clip(WarpMode::Texture);
+        texture_reversed.reversed = true;
+        assert!(texture_reversed.stretch_settings().is_none());
+
+        for mode in [WarpMode::Off, WarpMode::Repitch] {
+            let plain = warp_clip(mode);
+            assert!(plain.stretch_settings().is_none());
+            assert!(plain.timing_warp_settings().is_none());
+            assert!(!plain.warp_requested());
+        }
+    }
+
+    #[test]
+    fn beats_clips_slice_instead_of_stretching_and_round_trip() {
+        let beats = warp_clip(WarpMode::Beats);
+        assert!(
+            beats.stretch_settings().is_none(),
+            "Beats never uses the stretcher"
+        );
+        assert!(beats.beats_settings().is_some());
+        assert!(beats.timing_warp_settings().is_some());
+        assert!(beats.warp_requested());
+        assert!(warp_clip(WarpMode::Tonal).beats_settings().is_none());
+
+        let mut reversed = warp_clip(WarpMode::Beats);
+        reversed.reversed = true;
+        assert!(reversed.beats_settings().is_none());
+        let mut varispeed = warp_clip(WarpMode::Beats);
+        varispeed.fine_cents = 10.0;
+        assert!(varispeed.beats_settings().is_none());
+        let mut missing_bpm = warp_clip(WarpMode::Beats);
+        missing_bpm.warp.as_mut().unwrap().follow_tempo = true;
+        assert!(missing_bpm.beats_settings().is_none());
+        missing_bpm.warp.as_mut().unwrap().source_bpm = Some(90.0);
+        assert!(missing_bpm.beats_settings().is_some());
+
+        let json = serde_json::to_string(&beats).unwrap();
+        assert!(json.contains("\"mode\":\"Beats\""), "{json}");
+        assert_eq!(serde_json::from_str::<AudioClip>(&json).unwrap(), beats);
+        // The legacy flag keeps its meaning: it does not select Beats.
+        let legacy: AudioClip =
+            serde_json::from_str(r#"{"source":"a.wav","warped":true}"#).unwrap();
+        assert!(legacy.warp.is_none() && !legacy.warp_requested());
+    }
+
+    #[test]
+    fn warp_block_is_omitted_when_absent_and_keeps_varispeed_fields() {
+        let mut plain = warp_clip(WarpMode::Off);
+        plain.warp = None;
+        plain.pitch_semitones = -2.0;
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("\"warp\""));
+        assert!(json.contains("pitch_semitones"));
+    }
+
     use super::*;
 
     #[test]
@@ -1383,7 +2930,12 @@ mod tests {
         assert_eq!(audio.gain, 1.0);
         assert_eq!(audio.fade_in_ms, 0);
         assert_eq!(audio.fade_out_ms, 0);
+        assert_eq!(
+            audio.crossfade_in_ms, None,
+            "legacy overlaps keep the plain sum"
+        );
         let serialized = serde_json::to_string(&audio).unwrap();
+        assert!(!serialized.contains("crossfade"));
         let restored: AudioClip = serde_json::from_str(&serialized).unwrap();
         assert_eq!(restored, audio);
     }
@@ -1580,6 +3132,44 @@ mod tests {
     }
 
     #[test]
+    fn nested_group_child_keeps_its_send_audible_when_a_track_or_return_is_soloed() {
+        let mut p = Project::new("Nested solo", Tempo::default());
+        let outer = Track::new(1, "Beat", TrackKind::Group);
+        let mut inner = Track::new(2, "Drums", TrackKind::Group);
+        inner.group_id = Some(1);
+        let mut kick = Track::new(3, "Kick", TrackKind::Midi);
+        kick.group_id = Some(2);
+        kick.sends.push(TrackSend::post_fader(5, 0.4));
+        let a = Track::new(5, "A Return", TrackKind::Return);
+        let b = Track::new(6, "B Return", TrackKind::Return);
+        p.tracks = vec![outer, inner, kick, a, b];
+
+        // The nested child's return path is solo-safe.
+        p.toggle_track_solo(3, false);
+        assert!(p.track_audible(&p.tracks[2]));
+        assert!(p.track_audible(&p.tracks[3]));
+        assert!(p.track_audible(&p.tracks[4]));
+        assert!(!p.direct_outputs_cut());
+        assert_eq!(p.send_gain(&p.tracks[2], &p.tracks[2].sends[0]), 0.4);
+
+        // Soloing the return cuts the direct group path but leaves the send.
+        p.toggle_track_solo(5, false);
+        assert!(p.direct_outputs_cut());
+        assert!(
+            p.track_audible(&p.tracks[0]),
+            "the group still feeds the send"
+        );
+        assert!(p.track_audible(&p.tracks[1]));
+        assert!(p.track_audible(&p.tracks[2]));
+        assert!(!p.track_audible(&p.tracks[4]), "the other return is silent");
+        assert_eq!(p.send_gain(&p.tracks[2], &p.tracks[2].sends[0]), 0.4);
+
+        // Muting an ancestor still wins over solo and over the safe return.
+        p.tracks[0].muted = true;
+        assert!(!p.track_audible(&p.tracks[2]));
+    }
+
+    #[test]
     fn returns_are_named_a_to_h_and_kept_below_the_tracks() {
         let mut p = Project::new("Returns", Tempo::default());
         assert_eq!(p.next_return_name().as_deref(), Some("A Return"));
@@ -1641,6 +3231,115 @@ mod tests {
         assert!(p.track_mut(17).is_none());
         assert_eq!(p.time_signature, TimeSignature::default());
     }
+
+    #[test]
+    fn thinning_keeps_endpoints_and_stays_within_tolerance() {
+        // A smooth ramp collapses to its endpoints; a wobble keeps just
+        // enough points for the tolerance, endpoints survive, and any pair
+        // closer than the gap must be forced by the error bound.
+        let ramp: Vec<(i64, f32)> = (0..=2_000)
+            .step_by(20)
+            .map(|tick| (tick, tick as f32 / 2_000.0))
+            .collect();
+        let thinned = thinned_envelope_points(&ramp, 96, 0.005);
+        assert_eq!(thinned, [(0, 0.0), (2_000, 1.0)]);
+
+        let wobble: Vec<(i64, f32)> = (0..=2_000)
+            .step_by(25)
+            .map(|tick| {
+                let phase = tick as f32 / 2_000.0 * std::f32::consts::TAU;
+                (tick, 0.5 + 0.5 * phase.sin())
+            })
+            .collect();
+        let thinned = thinned_envelope_points(&wobble, 96, 0.005);
+        assert_eq!(thinned.first(), wobble.first());
+        assert_eq!(thinned.last(), wobble.last());
+        assert!(thinned.len() < wobble.len() / 2);
+        let deviation = |from: (i64, f32), to: (i64, f32)| {
+            let span = (to.0 - from.0).max(1) as f32;
+            wobble
+                .iter()
+                .filter(|(tick, _)| *tick >= from.0 && *tick <= to.0)
+                .map(|&(tick, value)| {
+                    let fraction = (tick - from.0) as f32 / span;
+                    (value - (from.1 + (to.1 - from.1) * fraction)).abs()
+                })
+                .fold(0.0, f32::max)
+        };
+        for &(tick, value) in &wobble {
+            let mut worst = f32::INFINITY;
+            for pair in thinned.windows(2) {
+                if tick >= pair[0].0 && tick <= pair[1].0 {
+                    let span = (pair[1].0 - pair[0].0).max(1) as f32;
+                    let fraction = (tick - pair[0].0) as f32 / span;
+                    worst =
+                        worst.min((value - (pair[0].1 + (pair[1].1 - pair[0].1) * fraction)).abs());
+                }
+            }
+            assert!(
+                worst <= 0.005,
+                "sample at {tick} misses the polyline by {worst}"
+            );
+        }
+        for (index, pair) in thinned.windows(2).enumerate() {
+            if pair[1].0 - pair[0].0 < 96 {
+                let is_endpoint = index + 1 == thinned.len() - 1;
+                assert!(
+                    is_endpoint || deviation(pair[0], thinned[index + 2]) > 0.005,
+                    "dense pair {pair:?} is not forced by the error bound"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thinning_preserves_a_discontinuity_over_the_spacing_rule() {
+        // A step from 0 to 1 inside 40 ticks: removing either side breaks
+        // the error bound, so both points stay even below the 96-tick gap.
+        let samples = [(0, 0.0_f32), (40, 1.0_f32), (200, 1.0_f32)];
+        let thinned = thinned_envelope_points(&samples, 96, 0.005);
+        assert_eq!(thinned, samples);
+    }
+
+    #[test]
+    fn merge_recorded_region_keeps_outside_points_and_shapes() {
+        let mut lane = AutomationLane::new(AutomationTarget::Volume);
+        lane.set_point(MusicalTime::from_ticks(0), 1.0);
+        lane.set_point(MusicalTime::from_ticks(1_000), 1.0);
+        lane.points[0].segment = AutomationSegment::Hold;
+        lane.set_point(MusicalTime::from_ticks(9_000), 0.5);
+        lane.points[2].segment = AutomationSegment::Curve {
+            bend: 0.25.try_into().unwrap(),
+        };
+        let baseline = lane.points.clone();
+        let recorded = [(2_000, 0.8_f32), (2_500, 0.2_f32), (3_000, 0.6_f32)];
+        lane.merge_recorded_region(&baseline, 2_000, 3_000, &recorded);
+        assert_eq!(lane.points[0], baseline[0], "outside point untouched");
+        assert_eq!(lane.points[1], baseline[1]);
+        assert_eq!(lane.points[2].time.ticks(), 2_000);
+        assert_eq!(lane.points[2].value, 0.8);
+        assert_eq!(lane.points[3].time.ticks(), 2_500);
+        assert_eq!(lane.points[4].time.ticks(), 3_000);
+        assert_eq!(lane.points[5], baseline[2], "outside point untouched");
+        assert_eq!(lane.value_at(MusicalTime::from_ticks(9_500)), Some(0.5));
+    }
+
+    #[test]
+    fn merge_recorded_region_keeps_a_hold_approach_at_the_release() {
+        let mut lane = AutomationLane::new(AutomationTarget::Volume);
+        lane.set_point(MusicalTime::from_ticks(0), 0.25);
+        lane.set_point(MusicalTime::from_ticks(1_000), 0.25);
+        lane.points[1].segment = AutomationSegment::Hold;
+        lane.set_point(MusicalTime::from_ticks(9_000), 1.0);
+        let baseline = lane.points.clone();
+        lane.merge_recorded_region(&baseline, 2_000, 3_000, &[(2_000, 0.9), (3_000, 0.4)]);
+        // The held plateau before the region reconnects as a hold after the
+        // release, so the value stays put until the next untouched point.
+        assert_eq!(lane.points[3].time.ticks(), 3_000);
+        assert_eq!(lane.points[3].segment, AutomationSegment::Hold);
+        assert_eq!(lane.value_at(MusicalTime::from_ticks(5_000)), Some(0.4));
+        assert_eq!(lane.value_at(MusicalTime::from_ticks(9_000)), Some(1.0));
+    }
 }
 
 #[cfg(test)]
@@ -1697,6 +3396,72 @@ mod new_effect_persistence_tests {
             RecordInputChannels::Stereo
         );
         assert!(recovered.tracks[0].instrument.is_none());
+    }
+
+    #[test]
+    fn chorus_settings_round_trip_and_old_effects_omit_the_block() {
+        let mut chorus = BuiltinEffect::new(BuiltinEffectKind::Chorus);
+        chorus.beat.chorus.voices = 4;
+        chorus.beat.chorus.ensemble = true;
+        chorus.beat.chorus.feedback = -0.5;
+        let json = serde_json::to_string(&chorus).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BuiltinEffect>(&json).unwrap(),
+            chorus
+        );
+
+        let mut legacy = BuiltinEffect::new(BuiltinEffectKind::Delay);
+        legacy.beat.delay_ms = 120.0;
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert!(!json.contains(r#""chorus""#));
+        assert_eq!(
+            serde_json::from_str::<BuiltinEffect>(&json).unwrap(),
+            legacy
+        );
+    }
+
+    #[test]
+    fn utility_settings_round_trip_and_defaults_stay_out_of_the_file() {
+        let mut utility = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        utility.utility.gain_db = -6.0;
+        utility.utility.width = 0.5;
+        utility.utility.bass_mono_hz = 120.0;
+        utility.utility.phase = crate::UtilityPhase::InvertLeft;
+        utility.utility.swap = true;
+        let json = serde_json::to_string(&utility).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BuiltinEffect>(&json).unwrap(),
+            utility
+        );
+
+        let untouched = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        assert!(
+            serde_json::to_value(&untouched)
+                .unwrap()
+                .get("utility")
+                .is_none(),
+            "defaults must not grow every effect store"
+        );
+        let old = r#"{"kind":"Utility"}"#;
+        let legacy: BuiltinEffect = serde_json::from_str(old).unwrap();
+        assert_eq!(legacy.utility, crate::UtilityParams::default());
+    }
+
+    #[test]
+    fn track_colour_round_trips_and_old_tracks_use_the_palette() {
+        let mut track = Track::new(1, "Colour", TrackKind::Audio);
+        track.color = Some(TimelineColor::Mint);
+        let json = serde_json::to_string(&track).unwrap();
+        let recovered: Track = serde_json::from_str(&json).unwrap();
+        assert_eq!(recovered.color, Some(TimelineColor::Mint));
+        track.color = None;
+        let json = serde_json::to_string(&track).unwrap();
+        assert!(!json.contains("\"color\""), "default colour stays out");
+        let old: Track = serde_json::from_str(
+            r#"{"id":1,"name":"Old","kind":"Audio","clips":[],"volume":1.0,"pan":0.0}"#,
+        )
+        .unwrap();
+        assert_eq!(old.color, None);
     }
 
     #[test]
@@ -1802,7 +3567,11 @@ mod controller_persistence_tests {
             duration: MusicalTime::from_ticks(3840),
             kind: ClipKind::Midi(midi),
             scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
         let text = serde_json::to_string(&project).unwrap();
@@ -1902,6 +3671,7 @@ mod live_clap_persistence_tests {
                 .unwrap(),
             ),
             last_touched: None,
+            sidechain: None,
         });
         project.tracks.push(track);
         let text = serde_json::to_string(&project).unwrap();
@@ -1942,6 +3712,7 @@ mod live_clap_persistence_tests {
             enabled: true,
             state: None,
             last_touched: None,
+            sidechain: None,
         };
         let key = insert.runtime_key(7, 0);
         let mut tweaked = insert.clone();
@@ -1983,6 +3754,7 @@ mod live_clap_persistence_tests {
                 .unwrap(),
             ),
             last_touched: None,
+            sidechain: None,
         };
         track.live_inserts.push(insert.clone());
         project.tracks.push(track);
@@ -2042,5 +3814,68 @@ mod live_clap_persistence_tests {
         assert!((at(0.0, 50.0) - 2.0_f64.powf(0.5 / 12.0)).abs() < 1e-12);
         assert!((at(100.0, 0.0) - 4.0).abs() < 1e-12, "clamped to +24");
         assert_eq!(at(f32::NAN, f32::INFINITY), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    fn marker(id: u64, tick: i64, name: &str) -> Marker {
+        Marker {
+            id,
+            at: MusicalTime::from_ticks(tick),
+            name: name.into(),
+            color: TimelineColor::Ember,
+        }
+    }
+
+    #[test]
+    fn markers_navigate_strictly_previous_and_next_and_loop_between() {
+        let mut project = Project::new("Markers", Tempo::default());
+        project.markers = vec![marker(2, 4 * 960, "Chorus"), marker(1, 960, "Verse")];
+        assert_eq!(project.previous_marker_tick(4 * 960), Some(960));
+        assert_eq!(project.previous_marker_tick(960), None, "strictly before");
+        assert_eq!(project.next_marker_tick(0), Some(960));
+        assert_eq!(project.next_marker_tick(960), Some(4 * 960));
+        assert_eq!(project.next_marker_tick(4 * 960), None);
+        assert_eq!(project.marker_loop_around(2 * 960), Some((960, 4 * 960)));
+        assert_eq!(project.marker_loop_around(0), None);
+        assert_eq!(project.marker_loop_around(9 * 960), None);
+    }
+
+    #[test]
+    fn marker_loop_shifts_and_deletes_with_time_edits() {
+        let mut project = Project::new("Marker shift", Tempo::default());
+        project.markers = vec![marker(1, 960, "A"), marker(2, 1920, "B")];
+        project.shift_markers_for_insert(2 * 960, 4 * 960);
+        assert_eq!(project.markers[0].at.ticks(), 960);
+        assert_eq!(project.markers[1].at.ticks(), 6 * 960);
+        project.markers.push(marker(3, 5 * 960, "Inside"));
+        project.shift_markers_for_delete(3 * 960, 6 * 960);
+        assert_eq!(
+            project.markers.len(),
+            2,
+            "the marker inside the cut is removed"
+        );
+        assert_eq!(project.markers[0].at.ticks(), 960);
+        assert_eq!(project.markers[1].at.ticks(), 3 * 960);
+    }
+
+    #[test]
+    fn old_projects_without_markers_or_colour_load_and_round_trip_unchanged() {
+        let mut project = Project::new("Old", Tempo::default());
+        project
+            .tracks
+            .push(Track::new(1, "Audio", TrackKind::Audio));
+        let mut text = serde_json::to_value(&project).unwrap();
+        text.as_object_mut().unwrap().remove("markers");
+        let loaded: Project = serde_json::from_value(text.clone()).unwrap();
+        assert!(loaded.markers.is_empty());
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            text,
+            "missing optional fields stay absent on save"
+        );
     }
 }

@@ -267,6 +267,8 @@ pub struct BeatFxParams {
     pub bits: f32,
     /// Sample-and-hold factor, 1..=50.
     pub downsample: f32,
+    #[serde(skip_serializing_if = "ChorusParams::is_default")]
+    pub chorus: ChorusParams,
 }
 
 impl Default for BeatFxParams {
@@ -295,12 +297,48 @@ impl Default for BeatFxParams {
             limiter_gain_db: 0.0,
             bits: 8.0,
             downsample: 1.0,
+            chorus: ChorusParams::default(),
         }
     }
 }
 
 impl BeatFxParams {
     pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Native chorus controls. Beat-effect stores omit the default block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChorusParams {
+    pub voices: u8,
+    pub sync: LfoSync,
+    pub rate_hz: f32,
+    pub depth: f32,
+    pub delay_ms: f32,
+    pub spread: f32,
+    pub feedback: f32,
+    pub ensemble: bool,
+}
+
+impl Default for ChorusParams {
+    fn default() -> Self {
+        Self {
+            voices: 2,
+            sync: LfoSync::Free,
+            rate_hz: 0.45,
+            depth: 0.35,
+            delay_ms: 15.0,
+            spread: 0.7,
+            feedback: 0.1,
+            ensemble: false,
+        }
+    }
+}
+
+impl ChorusParams {
+    fn is_default(&self) -> bool {
         *self == Self::default()
     }
 }

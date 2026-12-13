@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+
+<urn:rusty:test:lv2:unsupported>
+    a lv2:Plugin ;
+    doap:name "Rusty Test Unsupported Port" ;
+    lv2:port [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 0 ; lv2:symbol "in" ; lv2:name "Input"
+    ], [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 1 ; lv2:symbol "out" ; lv2:name "Output"
+    ], [
+        a lv2:InputPort ;
+        lv2:index 2 ; lv2:symbol "weird" ; lv2:name "Weird required port"
+    ] .

@@ -23,12 +23,18 @@ impl Studio {
 
     /// Stop the transport but keep the device stream open for the next Play.
     fn park_driver(&mut self) {
+        self.observe_clock_adoption();
         let Some(mut driver) = self.driver.take() else {
             return;
         };
         let controller = driver.controller();
-        let _ = controller.immediate(EngineCommand::Stop);
-        let _ = controller.immediate(EngineCommand::SetMonitoring(false));
+        controller.cancel_external_clock();
+        if let Some(take) = &self.session_performance {
+            controller.stop_session_capture(take.ticket);
+        } else {
+            let _ = controller.immediate(EngineCommand::Stop);
+            let _ = controller.immediate(EngineCommand::SetMonitoring(false));
+        }
         controller.collect_retired();
         let callbacks_at_park = driver.telemetry().callbacks.load(Ordering::Relaxed);
         self.parked_driver = Some(ParkedDriver {
@@ -43,8 +49,17 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     fn drop_all_drivers(&mut self) {
+        if self.session_performance.take().is_some() {
+            self.error = Some("arrangement recording interrupted by the audio device".into());
+        }
+        self.pending_performance_scene = None;
         self.driver = None;
         self.parked_driver = None;
+        self.spatial_ui.readers.clear();
+        self.spatial_ui.resident_bytes = 0;
+        self.spatial_ui.previous_bytes = 0;
+        self.spatial_ui.workload_frames = 0;
+        self.settings.confirmed_input_calibrations.clear();
         self.sync_live_midi();
     }
 
@@ -55,7 +70,11 @@ impl Studio {
         graph: daw_engine::AudioGraph,
         config: &DriverConfig,
     ) -> Result<AudioDriver, String> {
-        let mut graph: daw_engine::AudioGraph = graph;
+        if let Some(lost) = &self.audio_health.lost_device {
+            return Err(format!("waiting for playback output {}. reconnect it or choose another audio route.", lost.label));
+        }
+        let mut graph = graph;
+        let spatial = SpatialGraphUi::take(&mut graph);
         if let Some(parked) = self.parked_driver.take() {
             let callbacks = parked.driver.telemetry().callbacks.load(Ordering::Relaxed);
             let alive = callbacks > parked.callbacks_at_park
@@ -63,25 +82,52 @@ impl Studio {
             let health = &parked.driver.telemetry().health;
             let healthy = !health.panicked.load(Ordering::Relaxed)
                 && !health.device_lost.load(Ordering::Relaxed);
+            if !alive || !healthy {
+                self.settings.confirmed_input_calibrations.clear();
+            }
             if alive
                 && healthy
                 && parked.buffer_frames == config.buffer_frames
                 && parked.backend == config.backend_preference
+                && (parked.backend != Backend::Jack || parked.driver.info().backend == "Jack")
                 && parked.driver.info().sample_rate == config.sample_rate
+                && config.device_id.as_ref().is_none_or(|id| parked.driver.info().device_id == id.to_string())
             {
+                if let Err(error) = parked.driver.check_spatial_workload(spatial.workload) {
+                    self.parked_driver = Some(parked);
+                    return Err(error.to_string());
+                }
                 let mut driver = parked.driver;
                 match driver.replace_graph(graph) {
-                    Ok(()) => return Ok(driver),
+                    Ok(()) => {
+                        self.spatial_ui.activate(spatial, true);
+                        return Ok(driver);
+                    },
                     Err(returned) => graph = *returned,
                 }
             }
         }
-        AudioDriver::start(graph, config).map_err(|error| error.to_string())
+        let driver = self.open_playback_route(graph, config)?;
+        self.spatial_ui.activate(spatial, false);
+        Ok(driver)
+    }
+
+    fn open_playback_route(&mut self, graph: daw_engine::AudioGraph, config: &DriverConfig) -> Result<AudioDriver, String> {
+        let driver = AudioDriver::start(graph, config).map_err(|error| error.to_string())?;
+        if let Some(previous) = &self.audio_health.jack_output_to_restore {
+            let current = driver.info().jack_route.as_ref().ok_or("cannot reopen the previous jack playback route")?;
+            current.restore(previous, false)?;
+            self.audio_health.jack_output_to_restore = None;
+        }
+        if config.backend_preference == Backend::Jack {
+            self.audio_health.pinned_output = None;
+        }
+        Ok(driver)
     }
 
     /// Open a silent stream once at startup so the first Play reuses it.
     fn warm_output_once(&mut self) {
-        if self.output_warm_attempted {
+        if self.output_warm_attempted || self.settings.calibration_job.is_some() || self.audio_health.lost_device.is_some() {
             return;
         }
         self.output_warm_attempted = true;
@@ -101,7 +147,7 @@ impl Studio {
         };
         let config = self.driver_config();
         // Best effort: if no device is available the first Play reports it.
-        if let Ok(driver) = AudioDriver::start(graph, &config) {
+        if let Ok(driver) = self.open_playback_route(graph, &config) {
             self.parked_driver = Some(ParkedDriver {
                 driver,
                 backend: self.backend,
@@ -114,11 +160,15 @@ impl Studio {
 
     /// Free graphs the audio callback has swapped out. Called every frame.
     fn collect_retired_graphs(&mut self) {
+        let mut retired = 0;
         if let Some(driver) = self.driver.as_mut() {
-            driver.controller().collect_retired();
+            retired += driver.controller().collect_retired();
         }
         if let Some(parked) = self.parked_driver.as_mut() {
-            parked.driver.controller().collect_retired();
+            retired += parked.driver.controller().collect_retired();
+        }
+        if retired != 0 {
+            self.spatial_ui.previous_bytes = 0;
         }
     }
 }

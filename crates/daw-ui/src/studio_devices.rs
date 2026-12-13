@@ -8,7 +8,7 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
+const BUILTIN_EFFECTS: [BuiltinEffectKind; 16] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
     BuiltinEffectKind::Compressor,
@@ -19,29 +19,77 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 10] = [
     BuiltinEffectKind::Saturator,
     BuiltinEffectKind::Limiter,
     BuiltinEffectKind::Bitcrusher,
+    BuiltinEffectKind::Chorus,
+    BuiltinEffectKind::Utility,
+    BuiltinEffectKind::Convolution,
+    BuiltinEffectKind::PlateHall,
+    BuiltinEffectKind::Spectrum,
+    BuiltinEffectKind::Tuner,
 ];
 
+const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
 const EQ3_BANDS: [&str; 3] = ["LOW", "MID", "HIGH"];
-const EQ3_BAND_HELP: &str = "0 dB is flat. Double-click resets.";
+const EQ3_BAND_HELP: &str = "0 dB is flat. double-click resets.";
 
 fn effect_description(kind: BuiltinEffectKind) -> &'static str {
     match kind {
-        BuiltinEffectKind::Eq3 => "Three-band EQ: low, mid and high gain.",
-        BuiltinEffectKind::Eq8 => "Eight bell filters at fixed frequencies with draggable gains.",
-        BuiltinEffectKind::VocalReverb => "Room for vocals with mix, decay and damping.",
-        BuiltinEffectKind::GuitarReverb => "Room for guitar with mix, decay and damping.",
+        BuiltinEffectKind::Eq3 => "three-band eq: low, mid and high gain.",
+        BuiltinEffectKind::Eq8 => "eight bell filters at fixed frequencies with draggable gains.",
+        BuiltinEffectKind::VocalReverb => "room for vocals with mix, decay and damping.",
+        BuiltinEffectKind::GuitarReverb => "room for guitar with mix, decay and damping.",
         BuiltinEffectKind::Compressor => {
-            "Evens out levels. Can be keyed from another track."
+            "evens out levels. can be keyed from another track."
         }
         BuiltinEffectKind::Delay => {
-            "Tempo-synced echo with feedback filters and ping-pong."
+            "tempo-synced echo with feedback filters and ping-pong."
         }
         BuiltinEffectKind::Filter => {
-            "Resonant low, high, band or notch filter with a song-synced LFO."
+            "resonant low, high, band or notch filter with a song-synced lfo."
         }
-        BuiltinEffectKind::Saturator => "Warmth and grit: soft, hard or tape curve.",
-        BuiltinEffectKind::Limiter => "Brickwall limiter for the master: nothing passes the ceiling.",
-        BuiltinEffectKind::Bitcrusher => "Lo-fi: fewer bits and a lower sample rate.",
+        BuiltinEffectKind::Saturator => "warmth and grit: soft, hard or tape curve.",
+        BuiltinEffectKind::Limiter => "brickwall limiter for the master: nothing passes the ceiling.",
+        BuiltinEffectKind::Bitcrusher => "lo-fi: fewer bits and a lower sample rate.",
+        BuiltinEffectKind::Chorus => "stereo chorus with two to four modulated delay voices.",
+        BuiltinEffectKind::Utility => "gain, balance, width, mono, phase, swap and a dc filter.",
+        BuiltinEffectKind::Convolution => "reverb shaped by an impulse response.",
+        BuiltinEffectKind::PlateHall => "modulated plate and hall reverb.",
+        BuiltinEffectKind::Spectrum => "frequency levels on a logarithmic scale.",
+        BuiltinEffectKind::Tuner => "note and cents for one pitch from 50 Hz to 2 kHz.",
+    }
+}
+
+fn midi_fx_display(kind: MidiEffectKind, param: u16, value: f32) -> String {
+    use MidiEffectKind::*;
+    let index = value.round().max(0.0) as usize;
+    let choice = match (kind, param) {
+        (Arp, 0) | (NoteLength, 1) => daw_core::params::MIDI_FX_DIVISION_NAMES.get(index).copied(),
+        (Arp, 1) => ["up", "down", "up-down", "down-up", "converge", "diverge",
+            "played", "random", "chord"].get(index).copied(),
+        (Arp, 9) => ["played", "fixed", "decay"].get(index).copied(),
+        (Arp, 10) | (NoteLength, 4) => ["Free", "Sync"].get(index).copied(),
+        (Arp, 12) => ["off", "note", "beat"].get(index).copied(),
+        (Scale, 0) => ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"].get(index).copied(),
+        (Scale, 1) => ["Chromatic", "Major", "Natural minor", "Harmonic minor", "Melodic minor",
+            "Dorian", "Phrygian", "Lydian", "Mixolydian", "Locrian", "Major pentatonic",
+            "Minor pentatonic", "Blues"].get(index).copied(),
+        (Scale, 2) => ["skip", "fold"].get(index).copied(),
+        (Random, 3) => ["random", "alternate"].get(index).copied(),
+        _ => None,
+    };
+    // ARP clock 0 is sync; NOTE LEN clock 0 is free. Preserve both append-only contracts.
+    if kind == Arp && param == 10 {
+        return if index == 0 { "Sync" } else { "Free" }.into();
+    }
+    if let Some(label) = choice {
+        return label.into();
+    }
+    match daw_core::params::midi_effect_param_info(kind, param).map(|p| p.unit) {
+        Some(daw_core::params::ParamUnit::Boolean) => if index == 0 { "off" } else { "on" }.into(),
+        Some(daw_core::params::ParamUnit::Choice) => format!("{value:.0}"),
+        Some(daw_core::params::ParamUnit::Percent) => format!("{:.0}%", value * 100.0),
+        Some(daw_core::params::ParamUnit::Milliseconds) => format!("{value:.1} ms"),
+        Some(daw_core::params::ParamUnit::Semitones) => format!("{value:+.0} st"),
+        _ => format!("{value:.2}"),
     }
 }
 
@@ -58,39 +106,90 @@ impl Studio {
     /// Add a built-in effect to the selected channel: a track, a return, or
     /// the master when the MASTER strip is selected.
     fn add_builtin_effect(&mut self, kind: BuiltinEffectKind) {
-        if self.can_add_effect()
-            && let Some(effects) = self
-                .chain_owner()
-                .and_then(|id| self.effect_chain_mut(id))
-        {
-            effects.push(BuiltinEffect::new(kind));
+        self.add_builtin_effect_before(kind, None);
+    }
+
+    fn add_builtin_effect_before(&mut self, kind: BuiltinEffectKind, before: Option<TrackEffectRef>) {
+        if self.can_add_effect() && let Some(id) = self.chain_owner() {
+            let mut order = self.project.tracks.iter().find(|track| track.id == id)
+                .filter(|track| before.is_some() || track.device_chain.is_some())
+                .map(Track::resolved_device_chain);
+            if let Some(before) = before
+                && !order.as_ref().is_some_and(|order| order.effects.contains(&before))
+            {
+                self.status = "the target card is no longer in this chain".into();
+                return;
+            }
+            let effect = BuiltinEffect::new(kind);
+            if let Some(order) = &mut order {
+                order.insert_effect(TrackEffectRef::Builtin(effect.uid), before);
+            }
+            if let Some(track) = self.project.track_mut(id) {
+                track.device_chain = order;
+                track.effects.push(effect);
+            } else if let Some(effects) = self.effect_chain_mut(id) {
+                effects.push(effect);
+            }
             self.dirty = true;
             self.fx_rebuild_pending = true;
             self.detail = Detail::Channel;
         } else if self.selected_track.is_none() {
-            self.status = "Select a track first, or drag the effect onto one".into();
+            self.status = "select a track first, or drag the effect onto one".into();
         } else if self.recorder.is_none() && self.midi_take.is_none() {
-            self.status = "This track already has eight effects".into();
+            self.status = "this track already has eight effects".into();
+        }
+    }
+
+    fn can_add_midi_effect(&self) -> bool {
+        self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.selected_track.and_then(|id| {
+                self.project.tracks.iter().find(|track| track.id == id)
+            }).is_some_and(|track| track.kind == TrackKind::Midi && track.midi_effects.len() < 7)
+    }
+
+    fn add_midi_effect(&mut self, kind: MidiEffectKind) {
+        if self.selected_track.is_none() {
+            self.add_midi_track();
+        }
+        if self.can_add_midi_effect()
+            && let Some(id) = self.selected_track
+            && let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id)
+        {
+            let effect = MidiEffect::new(kind);
+            self.midi_fx_editor.select((id, effect.uid));
+            track.midi_effects.push(effect);
+            self.dirty = true;
+            self.fx_rebuild_pending = true;
+            self.detail = Detail::Channel;
+        } else if self.selected_track.is_none() {
+            self.status = "select a midi track first, or drag the effect onto one".into();
+        } else if self.recorder.is_none() && self.midi_take.is_none() {
+            self.status = "this midi track already has seven midi effects".into();
         }
     }
 
     fn device_editor_compact(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Instrument, "Instrument")
+            ui.selectable_value(&mut self.device_tab, DeviceTab::Instrument, "instrument")
                 .help("INSTRUMENT", 
-                    "SoundFont rack: bank, preset, tone, keyboard.",
+                    "soundfont rack: bank, preset, tone, keyboard.",
                 );
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Lnf1, "LNF-1")
-                .help("LNF-1", "Native two-mode piano. Original engine, no bundled samples.");
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Native, "Built-in")
-                .help("BUILT-IN", "Rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, SYN-1 poly synth and FM-1 synth.");
-            ui.selectable_value(&mut self.device_tab, DeviceTab::Hardware, "Audio / MIDI")
-                .help("AUDIO / MIDI", "Choose the microphone and the MIDI interface.");
+            ui.selectable_value(&mut self.device_tab, DeviceTab::Lnf1, eg_legend("LNF-1"))
+                .help("LNF-1", "native two-mode piano. original engine, no bundled samples.");
+            ui.selectable_value(&mut self.device_tab, DeviceTab::Native, "built-in")
+                .help("BUILT-IN", "rusty's built-in instruments: PNO-1 piano, EPN-1 electric piano, SYN-1 poly synth and FM-1 synth.");
+            ui.selectable_value(&mut self.device_tab, DeviceTab::Hardware, "audio / midi")
+                .help("AUDIO / MIDI", "choose the microphone and the midi interface.");
         });
         ui.separator();
         if self.device_tab != DeviceTab::Hardware {
             self.device_track_selector(ui);
+        }
+        if matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1)
+            && let Some(track) = self.selected_track {
+            self.native_instrument_automation_menu(ui, track);
         }
         egui::ScrollArea::vertical()
             .id_salt("slate_device_scroll")
@@ -113,11 +212,7 @@ impl Studio {
     /// input device. Also shown in Settings > DEVICES.
     fn draw_hardware_inputs(&mut self, ui: &mut egui::Ui, in_settings: bool) {
         let recording_active = self.recorder.is_some();
-        ui.label(
-            egui::RichText::new("AUDIO RECORDING")
-                .size(11.0)
-                .color(STUDIO_DIM),
-        );
+        eg_group_row(ui, "audio recording", None);
 
         let audio_tracks = self
             .project
@@ -139,7 +234,7 @@ impl Studio {
             ui.label(egui::RichText::new("TRACK").size(10.0).color(STUDIO_DIM));
             ui.label(target_track
                 .and_then(|id| audio_tracks.iter().find(|(track_id, _)| *track_id == id))
-                .map_or("Select an Audio track", |(_, name)| name.as_str()));
+                .map_or("select an audio track", |(_, name)| name.as_str()));
         });
 
         if let Some(track_id) = target_track
@@ -165,11 +260,11 @@ impl Studio {
                 (
                     track.record_input_id.clone(),
                     track.record_input.clone(),
-                    track.record_input_channels,
+                    self.live_input_channels(track),
                 )
             })
             .unwrap_or_default();
-        let auto_label = "Auto — prefer AIR 192|6, then first physical input";
+        let auto_label = "auto — prefer air 192|6, then first physical input";
         let resolved_input =
             select_track_capture_source(input_id.as_deref(), input_label.as_deref(), devices).ok();
         let selected_label = if input_id.is_none() && input_label.is_none() {
@@ -179,9 +274,10 @@ impl Studio {
         } else {
             input_label
                 .clone()
-                .unwrap_or_else(|| "Selected input unavailable".into())
+                .unwrap_or_else(|| "selected input unavailable".into())
         };
         let mut changed = false;
+        let mut route_changed = false;
         let input = ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("INPUT").size(10.0).color(STUDIO_DIM));
             ui.add_enabled_ui(!recording_active && target_track.is_some(), |ui| {
@@ -199,9 +295,10 @@ impl Studio {
                             input_id = None;
                             input_label = None;
                             changed = true;
+                            route_changed = true;
                         }
                         for source in devices {
-                            let is_selected = input_id.as_deref() == Some(source.id.id());
+                            let is_selected = input_id.as_deref() == Some(source.saved_id().as_ref());
                             let label = if devices
                                 .iter()
                                 .filter(|other| other.label == source.label)
@@ -213,20 +310,21 @@ impl Studio {
                                 source.label.clone()
                             };
                             if ui.selectable_label(is_selected, label).clicked() {
-                                input_id = Some(source.id.id().to_owned());
+                                input_id = Some(source.saved_id().into_owned());
                                 input_label = Some(source.label.clone());
                                 changed = true;
+                                route_changed = true;
                             }
                         }
                     })
                     .response
-                    .help("INPUT", "This input is saved on the selected audio track.");
+                    .help("INPUT", "this input is saved on the selected audio track.");
             });
         });
         let selected_source =
             select_track_capture_source(input_id.as_deref(), input_label.as_deref(), devices).ok();
         let physical_channels = selected_source.map_or(0, |source| source.channels);
-        let choices = daw_core::RecordInputChannels::options(physical_channels);
+        let choices = InputChannelMap::options(physical_channels).collect::<Vec<_>>();
         if changed
             && !channels
                 .for_source(physical_channels)
@@ -242,23 +340,24 @@ impl Studio {
                 |ui| {
                     egui::ComboBox::from_id_salt("mic_input_channels")
                         .width(153.0)
-                        .selected_text(channels.for_source(physical_channels).label())
+                        .selected_text(channels.for_source(physical_channels).menu_label())
                         .show_ui(ui, |ui| {
-                            for &choice in choices {
+                            for &choice in &choices {
                                 if ui
                                     .selectable_label(
                                         channels.for_source(physical_channels) == choice,
-                                        choice.label(),
+                                        choice.menu_label(),
                                     )
                                     .clicked()
                                 {
                                     channels = choice;
                                     changed = true;
+                                    route_changed = true;
                                 }
                             }
                         })
                         .response
-                        .help("CHANNELS", "Physical channels recorded on this audio track.");
+                        .help("CHANNELS", "physical channels recorded on this audio track.");
                 },
             );
         });
@@ -272,60 +371,84 @@ impl Studio {
         if changed && let Some(track) = target_track.and_then(|id| self.project.track_mut(id)) {
             track.record_input_id.clone_from(&input_id);
             track.record_input.clone_from(&input_label);
-            track.record_input_channels = channels;
+            if let Some(legacy) = channels.legacy() {
+                track.record_input_channels = legacy;
+                self.session_input_channels.remove(&track.id);
+            } else {
+                self.session_input_channels.insert(track.id, channels);
+            }
             self.dirty = true;
             self.status = format!(
                 "{} • {}",
                 track.name,
-                channels.for_source(physical_channels).label()
+                channels.for_source(physical_channels).menu_label()
             );
+        }
+        if let Some(track_id) = target_track {
+            let active = self.recorder.as_ref().filter(|take| take.track_id == track_id)
+                .and_then(|take| take.input_stream.as_ref());
+            let meter = self.input_probes.get(&track_id).and_then(|probe| probe.input.as_ref().ok())
+                .filter(|input| input.clock.last_buffer_ns.load(Ordering::Acquire) != u64::MAX)
+                .map(|input| &input.stream);
+            if let Some(stream) = active.or(meter) {
+                let path = stream.jack_route().map(daw_engine::driver::JackRoute::peer_label);
+                let name = match path.as_deref() {
+                    Some("") => Some("awaiting manual jack connections"),
+                    Some(ports) => Some(ports),
+                    None => selected_source.map(|selected| selected.id.id()),
+                };
+                if let Some(name) = name { ui.label(format!("actual input · {name}")); }
+            }
         }
 
         if !recording_active && let Some(error) = discovery_error {
             ui.colored_label(
                 RECORDING_RED,
-                format!("Cannot query PulseAudio recording inputs: {error}"),
+                format!("cannot query recording inputs: {error}"),
             );
         } else if !recording_active && source_count == 0 {
             ui.colored_label(
                 RECORDING_RED,
-                "No physical PulseAudio recording inputs found. Connect or enable an interface, then return here.",
+                "no recording inputs found. connect or enable an interface, then return here.",
             );
         } else if !recording_active && missing_selected_input {
             ui.colored_label(
                 RECORDING_RED,
-                "The saved input is unavailable. Choose another input before recording.",
+                "the saved input is unavailable. choose another input before recording.",
             );
         } else if !recording_active && unsupported_channels {
-            ui.colored_label(RECORDING_RED, "Choose a channel available on this input.");
+            ui.colored_label(RECORDING_RED, "choose a channel available on this input.");
         } else if target_track.is_none() {
-            ui.weak("Select an Audio track to choose its input. Arm it with ● in its header, then press REC.");
+            ui.weak("select an audio track to choose its input. arm it in its header, then press rec.");
         }
 
-        ui.weak("Arming a track (●) is all it takes to hear its input through the channel.");
+        ui.weak("arming a track is all it takes to hear its input through the channel.");
         if let Some(recording) = self.recorder.as_ref() {
             ui.colored_label(
                 RECORDING_RED,
                 recording_elapsed(recording.progress_frames, self.sample_rate),
             );
             ui.small(format!(
-                "Alignment estimate: first buffer {:.2} ms after arm • output delay {:.2} ms • take start frame {} • {} dropped",
+                "alignment estimate: first buffer {:.2} ms after arm • output delay {:.2} ms • take start frame {} • {} dropped",
                 recording.alignment.first_buffer_ms(self.sample_rate),
                 recording.alignment.output_delay_ms(self.sample_rate),
                 recording.start_frame,
                 recording.dropped.load(Ordering::Relaxed),
             )).help("INPUT", 
-                "Estimated from PulseAudio capture timing and the output stream's reported delay. Not an acoustic round-trip measurement.");
+                "estimated from pulseaudio capture timing and the output stream's reported delay. not an acoustic round-trip measurement.");
         }
         if let Some(take) = &self.midi_take {
             ui.colored_label(
                 ACCENT_BRIGHT,
-                format!("Recording MIDI · {} completed notes", take.notes.len()),
+                format!("recording midi · {} completed notes", take.notes.len()),
             );
         }
+        if route_changed && let Some(track_id) = target_track {
+            self.clear_track_capture_recovery(track_id);
+        }
         if in_settings {
-            self.settings_anchor(ui, "Audio input", input.response.rect);
-            self.settings_anchor(ui, "Channels", channel_row.response.rect);
+            self.settings_anchor(ui, "audio input", input.response.rect);
+            self.settings_anchor(ui, "channels", channel_row.response.rect);
         }
         ui.separator();
         self.midi_device_editor(ui, in_settings);
@@ -339,7 +462,7 @@ impl Studio {
                 .selected_text(
                     self.selected_track
                         .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
-                        .map_or("Choose a track", |track| track.name.as_str()),
+                        .map_or("choose a track", |track| track.name.as_str()),
                 )
                 .show_ui(ui, |ui| {
                     for track in &self.project.tracks {
@@ -347,33 +470,39 @@ impl Studio {
                     }
                 })
                 .response
-                .help("TRACK", "Choose the track whose effects you are editing.");
+                .help("TRACK", "choose the track whose effects you are editing.");
         });
     }
 
     fn draw_effect_chain(&mut self, ui: &mut egui::Ui) {
         let Some(id) = self.chain_owner() else {
-            ui.weak("Select a track to add audio effects.");
+            ui.weak("select a track to add audio effects.");
             return;
         };
-        let Some(effects) = self.effect_chain(id) else {
-            return;
-        };
+        let indices: Vec<_> = (0..self.effect_chain(id).map_or(0, Vec::len)).collect();
+        let _ = self.draw_effect_cards(ui, id, &indices, false);
+    }
+
+    fn draw_effect_cards(
+        &mut self, ui: &mut egui::Ui, id: u64, indices: &[usize], ordered_drop: bool,
+    ) -> Option<(TrackEffectRef, LibraryItem)> {
+        let effects = self.effect_chain(id)?;
         let count = effects.len();
         let structure_before = effect_chain_structure(effects);
         let master = id == MASTER_CHANNEL_KEY;
-        if self.project.tracks.iter().any(|track| {
-            track.id == id
-                && track.kind == TrackKind::Midi
-                && track.live_clap().is_some_and(|insert| insert.enabled)
-        }) {
-            ui.weak(
-                "These effects precede the live instrument. Use a group for effects on its output.",
-            );
-        }
+        let mut drop = None;
         let mut changed = false;
-        let mut operation: Option<(usize, &'static str)> = None;
+        let mut operation: Option<(usize, Option<usize>)> = None;
         let mut native_lane = None;
+        let mut gesture_reports: Vec<(u64, u16, f32)> = Vec::new();
+        let mut preset_action = None;
+        let mut impulse_load = None;
+        let mut impulse_error = None;
+        let can_load_wav = self.project_path.is_some() && self.read_only.is_none()
+            && self.spatial_ui.load.is_none();
+        let analyzing = self.driver.is_some();
+        let analysis_node = self.preferred_analysis_node(id);
+        let mut analysis_readers = std::mem::take(&mut self.spatial_ui.readers);
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
@@ -383,22 +512,49 @@ impl Studio {
             .filter(|_| !master)
             .map(|slot| sidechain_choices(&self.project, id, slot))
             .collect();
+        let group_order = ordered_drop.then(|| self.project.tracks.iter().find(|track| track.id == id))
+            .flatten().filter(|track| track_accepts_native_rack_groups(track))
+            .map(|track| track.resolved_device_chain().effects);
         let editing = self.recorder.is_none() && self.midi_take.is_none();
+        // Preset strip state per card, read before the chain is borrowed.
+        let effect_uids: Vec<u64> = self.effect_chain(id)?.iter().map(|effect| effect.uid).collect();
+        self.ensure_presets_loaded();
+        let mut preset_infos: HashMap<usize, PresetStripInfo> = HashMap::new();
+        for (index, uid) in effect_uids.iter().enumerate() {
+            if let Some(info) = self.preset_info(
+                PresetTarget::Effect { track: id, uid: *uid },
+                editing,
+            ) {
+                preset_infos.insert(index, info);
+            }
+        }
         if !editing {
-            ui.weak("Finish the take to edit this chain.");
+            ui.weak("finish the take to edit this chain.");
         }
         if let Some(chain) = self.effect_chain_mut(id) {
             // The chain reads left to right like the signal: one device card
             // per insert, side by side, scrolling sideways when it overflows.
             egui::ScrollArea::horizontal()
-                .id_salt(("fx_chain_row", id))
+                .id_salt(("fx_chain_row", id, indices.first().copied()))
                 .auto_shrink([false, true])
                 .show(ui, |ui| ui.horizontal_top(|ui| {
-            for (index, effect) in chain.iter_mut().enumerate() {
-                if index > 0 {
-                    ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
+            for (column, &index) in indices.iter().enumerate() {
+                let Some(effect) = chain.get_mut(index) else { continue };
+                if column > 0 {
+                    if ordered_drop {
+                        let (gap, _) = ui.allocate_exact_size(Vec2::new(18.0, ui.available_height().max(28.0)), Sense::hover());
+                        ui.painter().text(gap.center_top(), egui::Align2::CENTER_TOP, "→", eg_mono(14.0), EG_ASH);
+                        if let Some(item) = library_effect_drop_on(ui, gap) {
+                            drop = Some((TrackEffectRef::Builtin(effect.uid), item));
+                        }
+                    } else {
+                        ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
+                    }
                 }
                 let card_width = fx_card_width(effect.kind);
+                let card_uid = effect.uid;
+                let card_kind = effect.kind;
+                let values_before = effect.param_values();
                 ui.allocate_ui_with_layout(Vec2::new(card_width, ui.available_height()),
                     egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(card_width);
@@ -409,7 +565,7 @@ impl Studio {
                     ui.horizontal(|ui| {
                         if eg_key(ui, ("fx-power", id, index), Vec2::new(30.0, 22.0),
                             "ON", effect.enabled, EgKeyStyle::Toggle)
-                            .help("POWER", "Turn this effect on, or bypass it.")
+                            .help("POWER", "turn this effect on, or bypass it.")
                             .clicked()
                         {
                             effect.enabled = !effect.enabled;
@@ -420,51 +576,86 @@ impl Studio {
                                 .font(eg_mono(10.0))
                                 .color(EG_ASH),
                         );
-                        ui.label(
-                            egui::RichText::new(effect.kind.label().to_uppercase())
-                                .font(eg_display(13.0))
-                                .color(if effect.enabled { EG_BONE } else { EG_SMOKE }),
-                        );
+                        let title = egui::RichText::new(effect.kind.label().to_uppercase())
+                            .font(eg_display(13.0))
+                            .color(if effect.enabled { EG_PHOSPHOR } else { EG_SMOKE });
+                        if let Some(order) = &group_order {
+                            let key = TrackEffectRef::Builtin(effect.uid);
+                            let mut selection = RackCardSelection::read(ui.ctx(), id);
+                            if ui.selectable_label(selection.devices.contains(&key), title)
+                                .on_hover_text("hold shift to select a range")
+                                .clicked()
+                            {
+                                selection.select(key, order, ui.input(|input| input.modifiers.shift));
+                                selection.write(ui.ctx(), id);
+                            }
+                        } else {
+                            ui.label(title);
+                        }
                         if !effect.enabled {
                             ui.label(egui::RichText::new("BYPASSED")
                                 .font(eg_mono(9.0)).color(EG_SMOKE));
                         }
                         ui.add_space(5.0);
                         if ui
-                            .add_enabled(index > 0, egui::Button::new("◀"))
-                            .help("MOVE LEFT", "Move this effect earlier in the chain.")
+                            .add_enabled(column > 0, egui::Button::new("◀"))
+                            .help("MOVE LEFT", "move this effect earlier in the chain.")
                             .clicked()
                         {
-                            operation = Some((index, "up"));
+                            operation = Some((index, Some(indices[column - 1])));
                         }
                         if ui
-                            .add_enabled(index + 1 < count, egui::Button::new("▶"))
-                            .help("MOVE RIGHT", "Move this effect later in the chain.")
+                            .add_enabled(column + 1 < indices.len(), egui::Button::new("▶"))
+                            .help("MOVE RIGHT", "move this effect later in the chain.")
                             .clicked()
                         {
-                            operation = Some((index, "down"));
+                            operation = Some((index, Some(indices[column + 1])));
                         }
                         if ui
-                            .button("Remove")
-                            .help("REMOVE", "Remove this effect from the track.")
+                            .button("remove")
+                            .help("REMOVE", "remove this effect from the track.")
                             .clicked()
                         {
-                            operation = Some((index, "remove"));
+                            operation = Some((index, None));
                         }
                     });
+                    if let Some(info) = preset_infos.get(&index)
+                        && let Some(action) = preset_strip_ui(ui, info)
+                    {
+                        preset_action = Some(action);
+                    }
                     let lane_actions: &[(daw_core::EffectParam, &str)] = match effect.kind {
-                        BuiltinEffectKind::Filter => &[(daw_core::EffectParam::Cutoff, "Show cutoff automation"), (daw_core::EffectParam::Resonance, "Show resonance automation")],
-                        BuiltinEffectKind::Bitcrusher => &[(daw_core::EffectParam::Wet, "Show wet automation")],
+                        BuiltinEffectKind::Filter => &[(daw_core::EffectParam::Cutoff, "show cutoff automation"), (daw_core::EffectParam::Resonance, "show resonance automation")],
+                        BuiltinEffectKind::Bitcrusher => &[(daw_core::EffectParam::Wet, "show wet automation")],
+                        BuiltinEffectKind::Chorus => &[
+                            (daw_core::EffectParam::Wet, "show mix automation"),
+                            (daw_core::EffectParam::LfoDepth, "show depth automation"),
+                        ],
                         _ => &[],
                     };
                     for &(param, label) in lane_actions {
                         if ui.button(label)
-                            .help("DEVICE AUTOMATION", "Show this parameter's Arrangement lane, starting at its current value.")
+                            .help("DEVICE AUTOMATION", "show this parameter's arrangement lane, starting at its current value.")
                             .clicked()
                         {
-                            native_lane = Some((effect.uid, param));
+                            native_lane = Some((effect.uid, param as u16));
                         }
                     }
+                    ui.menu_button("automation", |ui| {
+                        for info in daw_core::params::effect_param_infos(effect.kind) {
+                            if lane_actions.iter().any(|(param, _)| *param as u16 == info.index) {
+                                continue;
+                            }
+                            if (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index)
+                                && effect.sidechain.is_none() {
+                                continue;
+                            }
+                            if ui.button(info.name).clicked() {
+                                native_lane = Some((effect.uid, info.index));
+                                ui.close();
+                            }
+                        }
+                    }).response.help("DEVICE AUTOMATION", "choose another parameter to show its arrangement lane.");
                     match effect.kind {
                         BuiltinEffectKind::Eq3 => {
                             ui.horizontal(|ui| {
@@ -478,9 +669,15 @@ impl Studio {
                             });
                         }
                         BuiltinEffectKind::Eq8 => {
-                            changed |=
-                                draw_eq8_curve(ui, &mut effect.gains_db, sample_rate, id, index);
-                            ui.small("Band gain (dB)    ·    Fixed Q 1.1");
+                            let overlay = &mut effect.spatial.eq_overlay;
+                            changed |= ui.toggle_value(overlay, "spectrum").changed();
+                            let reader = analysis_readers.get_mut(&card_uid)
+                                .and_then(|readers| select_analysis_reader(readers, analysis_node))
+                                .and_then(|reader| reader.show(ui, *overlay && analyzing && effect.enabled));
+                            let measured = reader.and_then(|reader| reader.spectrum(0.0, 0.55, false))
+                                .map(|(bins, _)| bins);
+                            changed |= draw_eq8_curve(ui, &mut effect.gains_db, sample_rate, id, index, measured);
+                            ui.small("band gain (dB)    ·    fixed q 1.1");
                             ui.horizontal_wrapped(|ui| {
                                 for (i, hz) in daw_engine::effects::EQ8_HZ.iter().enumerate() {
                                     ui.vertical(|ui| {
@@ -498,7 +695,7 @@ impl Studio {
                                                     .suffix(" dB"),
                                             )
                                             .help("EQ BAND", 
-                                                "Gain of the bell at this frequency.",
+                                                "gain of the bell at this frequency.",
                                             )
                                             .changed();
                                     });
@@ -515,19 +712,19 @@ impl Studio {
                                 ui.add_space(6.0);
                                 changed |= eg_device_knob(ui, ("comp-thresh", id, index), "THRESH",
                                     &mut effect.threshold_db, -60.0..=0.0, defaults.threshold_db,
-                                    |v| format!("{v:.0} dB"), "Compression starts here. Double-click resets.");
+                                    |v| format!("{v:.0} dB"), "compression starts here. double-click resets.");
                                 changed |= eg_device_knob(ui, ("comp-ratio", id, index), "RATIO",
                                     &mut effect.ratio, 1.0..=20.0, defaults.ratio,
-                                    |v| format!("{v:.1}:1"), "Squash above the threshold. Double-click resets.");
+                                    |v| format!("{v:.1}:1"), "squash above the threshold. double-click resets.");
                                 changed |= eg_device_knob(ui, ("comp-attack", id, index), "ATTACK",
                                     &mut effect.attack_ms, 0.1..=200.0, defaults.attack_ms,
-                                    |v| format!("{v:.1} ms"), "How fast it clamps down. Double-click resets.");
+                                    |v| format!("{v:.1} ms"), "how fast it clamps down. double-click resets.");
                                 changed |= eg_device_knob(ui, ("comp-release", id, index), "RELEASE",
                                     &mut effect.release_ms, 5.0..=2000.0, defaults.release_ms,
-                                    |v| format!("{v:.0} ms"), "How fast it lets go. Double-click resets.");
+                                    |v| format!("{v:.0} ms"), "how fast it lets go. double-click resets.");
                                 changed |= eg_device_knob(ui, ("comp-makeup", id, index), "MAKEUP",
                                     &mut effect.makeup_db, 0.0..=24.0, defaults.makeup_db,
-                                    |v| format!("+{v:.1} dB"), "Gain after compression. Double-click resets.");
+                                    |v| format!("+{v:.1} dB"), "gain after compression. double-click resets.");
                             });
                             if !master {
                                 changed |= Studio::draw_comp_key_row(ui,
@@ -539,9 +736,44 @@ impl Studio {
                         | BuiltinEffectKind::Filter
                         | BuiltinEffectKind::Saturator
                         | BuiltinEffectKind::Limiter
-                        | BuiltinEffectKind::Bitcrusher => {
+                        | BuiltinEffectKind::Bitcrusher
+                        | BuiltinEffectKind::Chorus => {
                             changed |= draw_beat_fx(ui, effect, id, index, gain_reduction,
                                 sample_rate);
+                        }
+                        BuiltinEffectKind::Utility => {
+                            changed |= draw_utility(ui, effect, id, index);
+                        }
+                        BuiltinEffectKind::Convolution => {
+                            let old_shape = (effect.spatial.size, effect.spatial.trim);
+                            let edit = draw_convolution(ui, effect, id, can_load_wav);
+                            changed |= edit.changed;
+                            if edit.load_wav {
+                                impulse_load = Some(card_uid);
+                            }
+                            if old_shape != (effect.spatial.size, effect.spatial.trim)
+                                && let Some(path) = effect.spatial.response.path()
+                                && let Err(error) = daw_engine::spatial::convolution_memory(
+                                    daw_engine::spatial::IrSource::Wav(path), sample_rate,
+                                    effect.spatial.size, effect.spatial.trim,
+                                )
+                            {
+                                (effect.spatial.size, effect.spatial.trim) = old_shape;
+                                impulse_error = Some(error.to_string());
+                            }
+                        }
+                        BuiltinEffectKind::PlateHall => changed |= draw_plate_hall(ui, effect),
+                        BuiltinEffectKind::Spectrum => {
+                            let reader = analysis_readers.get_mut(&card_uid)
+                                .and_then(|readers| select_analysis_reader(readers, analysis_node))
+                                .and_then(|reader| reader.show(ui, analyzing && effect.enabled));
+                            changed |= draw_spectrum(ui, &mut effect.spatial.spectrum, reader);
+                        }
+                        BuiltinEffectKind::Tuner => {
+                            let reader = analysis_readers.get_mut(&card_uid)
+                                .and_then(|readers| select_analysis_reader(readers, analysis_node))
+                                .and_then(|reader| reader.show(ui, analyzing && effect.enabled));
+                            draw_tuner(ui, reader.and_then(AnalysisReader::pitch));
                         }
                         BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => {
                             let defaults = daw_core::BuiltinEffect::new(effect.kind);
@@ -557,45 +789,98 @@ impl Studio {
                                 ui.add_space(6.0);
                                 changed |= eg_device_knob(ui, ("verb-mix", id, index), "MIX",
                                     &mut effect.wet, 0.0..=1.0, defaults.wet,
-                                    |v| format!("{:.0}%", v * 100.0), "Dry to wet blend. Double-click resets.");
+                                    |v| format!("{:.0}%", v * 100.0), "dry to wet blend. double-click resets.");
                                 changed |= eg_device_knob(ui, ("verb-decay", id, index), "DECAY",
                                     &mut effect.decay_s, 0.2..=8.0, defaults.decay_s,
-                                    |v| format!("{v:.1} s"), "Length of the tail. Double-click resets.");
+                                    |v| format!("{v:.1} s"), "length of the tail. double-click resets.");
                                 changed |= eg_device_knob(ui, ("verb-damp", id, index), "DAMP",
                                     &mut effect.tone, 0.0..=1.0, defaults.tone,
                                     |v| format!("{:.0}", v * 100.0),
-                                    "Higher is a darker tail. Double-click resets.");
+                                    "higher is a darker tail. double-click resets.");
                             });
                         }
                     }
                 });
                 });
+                // Report the knobs this card moved to the automation gesture
+                // recorder, in the lane's normalized (0..=1) domain.
+                let values_after = effect.param_values();
+                for (bank, (before, after)) in values_before.iter().zip(&values_after).enumerate() {
+                    if before != after
+                        && let Some(info) = daw_core::params::effect_param_info(card_kind, bank as u16)
+                    {
+                        gesture_reports.push((card_uid, info.index, info.normalize(*after)));
+                    }
+                }
             }
                 }));
-            if let Some((index, action)) = operation {
-                match action {
-                    "remove" => {
-                        chain.remove(index);
-                    }
-                    "up" if index > 0 => chain.swap(index, index - 1),
-                    "down" if index + 1 < chain.len() => chain.swap(index, index + 1),
-                    _ => {}
-                }
-                changed = true;
+        }
+        self.spatial_ui.readers = analysis_readers;
+        if let Some(error) = impulse_error {
+            self.error = Some(error);
+        }
+        if let Some(uid) = impulse_load {
+            self.start_impulse_load(id, uid);
+        }
+        if let Some(action) = preset_action {
+            self.apply_preset_action(action);
+        }
+        if changed {
+            // A knob or structural edit no longer matches the loaded preset.
+            let uids: Vec<u64> = self
+                .effect_chain(id)
+                .map(|effects| effects.iter().map(|effect| effect.uid).collect())
+                .unwrap_or_default();
+            for uid in uids {
+                self.presets.current.remove(&(id, uid));
             }
+        }
+        if let Some((index, swap_with)) = operation {
+            let refs = self.effect_chain_mut(id).map(|chain| {
+                let moved = TrackEffectRef::Builtin(chain[index].uid);
+                let other = swap_with.map(|to| TrackEffectRef::Builtin(chain[to].uid));
+                if let Some(to) = swap_with {
+                    chain.swap(index, to);
+                } else {
+                    chain.remove(index);
+                }
+                (moved, other)
+            });
+            if let Some((moved, other)) = refs
+                && let Some(order) = self.project.track_mut(id).and_then(|track| track.device_chain.as_mut())
+            {
+                if let Some(other) = other {
+                    for entry in &mut order.effects {
+                        if *entry == moved { *entry = other; }
+                        else if *entry == other { *entry = moved; }
+                    }
+                } else {
+                    order.effects.retain(|entry| *entry != moved);
+                }
+            }
+            changed = true;
         }
         if changed {
             // Knobs go to the live parameter banks; only structural edits
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
         }
+        for (uid, param, normalized) in gesture_reports {
+            let target = if master {
+                AutomationTarget::MasterDevice { device_uid: uid, param }
+            } else {
+                AutomationTarget::DeviceParam { device_uid: uid, param }
+            };
+            self.automation_knob_change(id, target, normalized);
+        }
         if let Some((uid, param)) = native_lane {
-            self.show_native_effect_lane(ui.ctx(), id, uid, param);
+            self.show_native_effect_lane_index(ui.ctx(), id, uid, param);
         }
         ui.add_space(3.0);
         ui.label(egui::RichText::new(
-            "Device settings are saved with the project. Knobs act at once; adding, moving or bypassing an effect rebuilds after you release.")
+            "device settings are saved with the project. knobs act at once; adding, moving or bypassing an effect rebuilds after you release.")
             .color(STUDIO_DIM).size(10.0));
+        drop
     }
 }
 
@@ -608,6 +893,7 @@ fn fx_card_width(kind: BuiltinEffectKind) -> f32 {
         BuiltinEffectKind::Filter => 400.0,
         BuiltinEffectKind::Saturator => 330.0,
         BuiltinEffectKind::Limiter => 430.0,
+        BuiltinEffectKind::Utility => 380.0,
         _ => 300.0,
     }
 }
@@ -619,6 +905,7 @@ fn draw_eq8_curve(
     rate: u32,
     track_id: u64,
     effect_index: usize,
+    spectrum: Option<&[f32]>,
 ) -> bool {
     use daw_engine::effects::{EQ8_HZ, eq8_response_db};
     let width = ui.available_width().min(750.0);
@@ -636,6 +923,9 @@ fn draw_eq8_curve(
     let log_range = 16_000.0_f32.ln() - log_min;
     let x_of = |hz: f32| plot.left() + (hz.ln() - log_min) / log_range * plot.width();
     let y_of = |db: f32| plot.center().y - db.clamp(-24.0, 24.0) * plot.height() / 48.0;
+    if let Some(bins) = spectrum {
+        draw_spectrum_trace(&painter, plot, bins, rate, (-90.0, 0.0), EG_COBALT);
+    }
     for db in [-24, -12, 0, 12, 24] {
         let y = y_of(db as f32);
         painter.hline(
@@ -688,7 +978,7 @@ fn draw_eq8_curve(
             changed = true;
         }
         response.help("EQ BAND", format!(
-            "{hz:.0} Hz at {gain:+.1} dB. Drag for gain, double-click resets."
+            "{hz:.0} Hz at {gain:+.1} dB. drag for gain, double-click resets."
         ));
     }
     let steps = (plot.width() / 2.0).ceil().max(1.0) as usize;
@@ -739,7 +1029,7 @@ mod eq8_interaction_tests {
                             ui.cursor().min,
                             Vec2::new(ui.available_width(), 148.0),
                         );
-                        draw_eq8_curve(ui, &mut gains, 48_000, 1, 0);
+                        draw_eq8_curve(ui, &mut gains, 48_000, 1, 0, None);
                     });
                 },
             );
@@ -879,7 +1169,7 @@ impl Studio {
         let nodes = if track_id == MASTER_CHANNEL_KEY {
             vec![MASTER_ID]
         } else if let Some(track) = self.project.tracks.iter().find(|t| t.id == track_id) {
-            Self::track_meter_nodes(track)
+            Self::track_meter_nodes(track, self.playback_view)
         } else {
             return 0.0;
         };

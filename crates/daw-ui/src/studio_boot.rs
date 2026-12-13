@@ -244,7 +244,7 @@ struct LoadedProject {
     path: PathBuf,
     project: Project,
     media: HashMap<PathBuf, PreparedAudio>,
-    missing: Vec<String>,
+    missing: Vec<crate::project_media::MissingMedia>,
     /// Why the file opened read-only (saved by a newer Rusty).
     read_only: Option<String>,
 }
@@ -290,7 +290,7 @@ fn spawn_boot_worker<T: Send + 'static>(
             let _ = sender.send(work());
         })
         .map(|_| receiver)
-        .map_err(|error| format!("Could not start a worker thread: {error}"))
+        .map_err(|error| format!("could not start a worker thread: {error}"))
 }
 
 /// Poll a worker. `Err` means the worker died without answering.
@@ -306,7 +306,7 @@ fn poll_boot_worker<T>(slot: &mut Option<mpsc::Receiver<T>>) -> Result<Option<T>
         Err(TryRecvError::Empty) => Ok(None),
         Err(TryRecvError::Disconnected) => {
             *slot = None;
-            Err("The worker stopped unexpectedly.".into())
+            Err("the worker stopped unexpectedly.".into())
         }
     }
 }
@@ -333,7 +333,7 @@ impl Boot {
             shown_at: None,
         };
         boot.seq.start(BootStage::Fonts, Instant::now());
-        boot.details[BootStage::Fonts.index()] = "ARCHIVO · IBM PLEX MONO".into();
+        boot.details[BootStage::Fonts.index()] = "FAMILJEN · DOTO · RED HAT MONO".into();
         boot
     }
 
@@ -355,7 +355,7 @@ impl Boot {
         {
             self.seq.fail(
                 BootStage::AudioEngine,
-                "The audio device opened but delivered no buffers. Another app may hold it.",
+                "the audio device opened but delivered no buffers. another app may hold it.",
             );
         }
         self.seq.expire(now);
@@ -376,10 +376,13 @@ impl Boot {
             let spawned = std::thread::Builder::new()
                 .name("rusty-boot-audio".into())
                 .spawn(move || {
+                    let jack_rate = (config.backend_preference == Backend::Jack)
+                        .then(daw_engine::driver::jack_sample_rate)
+                        .flatten();
                     let rate = if config.backend_preference == Backend::PipeWire {
                         preferred_rate.unwrap_or(48_000)
                     } else {
-                        Studio::negotiate_sample_rate()
+                        jack_rate.unwrap_or_else(Studio::negotiate_sample_rate)
                     };
                     config.sample_rate = rate;
                     let _ = sender.send(AudioBootMessage::Rate(rate));
@@ -387,7 +390,7 @@ impl Boot {
                     builder.add_node(NodeSpec::master(MASTER_ID));
                     let driver = builder
                         .build()
-                        .map_err(|_| "Could not build the silent output graph.".to_string())
+                        .map_err(|_| "could not build the silent output graph.".to_string())
                         .and_then(|graph| {
                             AudioDriver::start(graph, &config)
                                 .map(Box::new)
@@ -397,7 +400,7 @@ impl Boot {
                 });
             match spawned {
                 Ok(_) => self.audio_rx = Some(receiver),
-                Err(error) => self.seq.fail(stage, format!("Audio worker: {error}")),
+                Err(error) => self.seq.fail(stage, format!("audio worker: {error}")),
             }
             return;
         }
@@ -446,7 +449,7 @@ impl Boot {
                         .strip_prefix("no supported audio output: ")
                         .unwrap_or(&error);
                     self.seq
-                        .fail(stage, format!("No audio output could be opened ({reason})."));
+                        .fail(stage, format!("no audio output could be opened ({reason})."));
                 }
             }
         }
@@ -454,7 +457,7 @@ impl Boot {
             self.audio_rx = None;
             if self.studio.parked_driver.is_none() && self.seq.is_running(stage) {
                 self.seq
-                    .fail(stage, "The audio worker stopped before opening the output.");
+                    .fail(stage, "the audio worker stopped before opening the output.");
             }
         }
         // Ready means the device is really pulling buffers, so the first Play
@@ -509,7 +512,7 @@ impl Boot {
                 self.mark_browser_ready();
             }
             Ok(None) => {}
-            Err(error) => self.seq.fail(stage, format!("Library index: {error}")),
+            Err(error) => self.seq.fail(stage, format!("library index: {error}")),
         }
     }
 
@@ -533,7 +536,7 @@ impl Boot {
                 self.mark_browser_ready();
             }
             Ok(None) => {}
-            Err(error) => self.seq.fail(stage, format!("Plug-in scan: {error}")),
+            Err(error) => self.seq.fail(stage, format!("plug-in scan: {error}")),
         }
     }
 
@@ -566,7 +569,7 @@ impl Boot {
                 self.seq.advance(stage, 0.3);
             }
             Ok(None) => {}
-            Err(error) => self.seq.fail(stage, format!("SoundFont search: {error}")),
+            Err(error) => self.seq.fail(stage, format!("soundfont search: {error}")),
         }
     }
 
@@ -586,9 +589,10 @@ impl Boot {
                 .unwrap_or_default();
             self.detail(stage, name);
             let rate = self.studio.sample_rate;
+            let streaming = self.studio.settings.media_streaming;
             let counter = Arc::new(BootCounter::default());
             self.project_counter = Arc::clone(&counter);
-            let work = move || load_project_for_boot(path, rate, &counter);
+            let work = move || load_project_for_boot(path, rate, streaming, &counter);
             match spawn_boot_worker("project", work) {
                 Ok(receiver) => self.project_rx = Some(receiver),
                 Err(error) => self.seq.fail(stage, error),
@@ -608,7 +612,7 @@ impl Boot {
             Ok(Some(Ok(loaded))) => self.project_waiting = Some(loaded),
             Ok(Some(Err(error))) => self.seq.fail(stage, error),
             Ok(None) => {}
-            Err(error) => self.seq.fail(stage, format!("Project loader: {error}")),
+            Err(error) => self.seq.fail(stage, format!("project loader: {error}")),
         }
         // Install once the SoundFont list is known, so the project's banks
         // resolve against real files instead of reporting them missing.
@@ -650,13 +654,7 @@ impl Boot {
         if self.soundfont_requested.is_none() {
             // The project's banks, plus the default bank so the Library's
             // instruments play on the first click.
-            let mut banks = self
-                .studio
-                .project
-                .tracks
-                .iter()
-                .filter_map(|track| track.instrument.as_ref().map(|i| i.bank.clone()))
-                .collect::<Vec<_>>();
+            let mut banks = self.studio.project_soundfont_banks().into_iter().collect::<Vec<_>>();
             if let Some(default) = self.studio.default_bank_name()
                 && self.studio.soundfont_path(&default).is_some_and(|path| {
                     fs::metadata(path).is_ok_and(|m| m.len() <= BOOT_PRELOAD_SOUNDFONT_LIMIT)
@@ -720,7 +718,7 @@ impl Boot {
                 self.studio.output_warm_attempted = true;
                 self.studio.parked_driver = None;
                 self.studio.error = Some(format!(
-                    "{} Rusty started without audio output; press Play to try the device again.",
+                    "{} rusty started without audio output; press play to try the device again.",
                     sentence(&message)
                 ));
             }
@@ -736,7 +734,7 @@ impl Boot {
                 self.project_rx = None;
                 self.project_waiting = None;
                 self.studio.error = Some(format!(
-                    "{} The starter session is open instead.",
+                    "{} the starter session is open instead.",
                     sentence(&message)
                 ));
             }
@@ -828,12 +826,12 @@ impl Boot {
                         .put(retry_rect, |ui: &mut egui::Ui| {
                             eg_key(ui, "boot_retry", key, "RETRY", true, EgKeyStyle::Toggle)
                         })
-                        .on_hover_text("Run this startup step again.");
+                        .on_hover_text("run this startup step again.");
                     let skip = ui
                         .put(continue_rect, |ui: &mut egui::Ui| {
                             eg_key(ui, "boot_continue", key, "CONTINUE", false, EgKeyStyle::Toggle)
                         })
-                        .on_hover_text("Open Rusty without this step; you can fix it later.");
+                        .on_hover_text("open rusty without this step; you can fix it later.");
                     if retry.clicked() {
                         action = Some(true);
                     } else if skip.clicked() {
@@ -870,11 +868,26 @@ impl Boot {
     /// Hand the finished Studio over.
     fn into_studio(self) -> Studio {
         let mut studio = *self.studio;
-        if studio.status == "SoundFont bank loaded" {
-            studio.status = "Ready • Start with ▶ Play to hear the built-in MIDI demo".into();
+        if studio.status == "soundfont bank loaded" {
+            studio.status = "ready · press ▶ to hear the built-in demo".into();
         }
         // The banks loaded during boot need no extra graph rebuild.
         studio.soundfont_rebuild_pending = false;
+        // Crash recovery: look for sessions that did not close cleanly before
+        // this window publishes its own lock, then honour the default template.
+        studio.refresh_sessions();
+        if let Some(root) = studio.templates_root.clone() {
+            // Keep any folder a recoverable autosave still names.
+            let keep: Vec<PathBuf> = studio
+                .pending_sessions
+                .iter()
+                .filter_map(|session| session.newest.as_ref())
+                .flat_map(|entry| project_file_media(&entry.path))
+                .collect();
+            sweep_stale_template_instances(&root, &keep);
+        }
+        studio.open_default_template_if_set();
+        studio.write_own_lock();
         studio
     }
 }
@@ -888,6 +901,7 @@ fn sentence(message: &str) -> String {
 fn load_project_for_boot(
     path: PathBuf,
     rate: u32,
+    streaming: bool,
     counter: &BootCounter,
 ) -> Result<LoadedProject, String> {
     let name = path
@@ -895,17 +909,27 @@ fn load_project_for_boot(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
     let (project, read_only) =
-        Studio::read_project_file(&path).map_err(|error| format!("Could not open {name}: {error}"))?;
+        Studio::read_project_file(&path).map_err(|error| format!("could not open {name}: {error}"))?;
+    // A damaged manifest must never stop a project from opening. Without a
+    // record the file can still be skipped, but relink needs a checksum.
+    let manifest = crate::project_media::read_manifest(&path).unwrap_or_default();
     let sources = Studio::project_audio_sources(&project);
     counter.total.store(sources.len(), Ordering::Relaxed);
     let mut media = HashMap::new();
-    let mut missing = Vec::new();
+    let mut missing = crate::project_media::missing_impulses(&project, &path, &manifest);
+    let mut loader = Studio::new_media_loader(streaming);
     for source in sources {
-        match Studio::prepare_audio_file(&source, rate) {
+        let expected = crate::project_media::expected_asset(&manifest, &path, &source);
+        match Studio::prepare_audio_file(&mut loader, &source, rate) {
             Ok(prepared) => {
                 media.insert(source, prepared);
             }
-            Err(error) => missing.push(error),
+            Err(reason) if !missing.iter().any(|entry| entry.path == source) => missing.push(crate::project_media::MissingMedia {
+                path: source,
+                reason,
+                expected,
+            }),
+            Err(_) => {}
         }
         counter.done.fetch_add(1, Ordering::Relaxed);
     }
@@ -1170,7 +1194,15 @@ impl eframe::App for RustyApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // A Save still running on its thread finishes before the app quits.
-        if let AppPhase::Running(studio) = &mut self.phase { studio.wait_for_save(); }
+        if let AppPhase::Running(studio) = &mut self.phase {
+            studio.midi_close_outputs();
+            studio.wait_for_save();
+            // A clean exit releases this window's lock and its template media
+            // copies; a crash leaves both for the next start to sweep.
+            studio.discard_template_instance();
+            studio.flush_deferred_instance_cleanup();
+            studio.release_own_lock();
+        }
         if let Some(size) = self.last_size {
             let path = window_size_path();
             if let Some(parent) = path.parent() {
@@ -1330,7 +1362,7 @@ mod boot_tests {
         let bad = dir.join("broken.rusty");
         fs::write(&bad, b"{ not json").unwrap();
         let counter = BootCounter::default();
-        let error = load_project_for_boot(bad, 48_000, &counter)
+        let error = load_project_for_boot(bad, 48_000, true, &counter)
             .err()
             .expect("broken file is an error");
         assert!(error.contains("broken.rusty"), "{error}");
@@ -1338,7 +1370,7 @@ mod boot_tests {
         let good = dir.join("starter.rusty");
         let studio = Studio::with_sample_rate(48_000);
         fs::write(&good, serde_json::to_vec(&studio.project).unwrap()).unwrap();
-        let loaded = load_project_for_boot(good, 48_000, &counter).expect("valid project");
+        let loaded = load_project_for_boot(good, 48_000, true, &counter).expect("valid project");
         assert_eq!(loaded.project.tracks.len(), studio.project.tracks.len());
         assert!(loaded.missing.is_empty());
         let _ = fs::remove_dir_all(dir);

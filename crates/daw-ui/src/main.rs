@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod midi_clock_out;
+mod project_media;
 mod studio;
 
 #[cfg(feature = "rt-guard")]
@@ -55,7 +57,12 @@ fn check_project_file(path: &std::path::Path) -> Result<(), String> {
     project
         .validate_groups()
         .map_err(|e| format!("Invalid project routing: {e}"))?;
-    project.prepare_session()?;
+    project
+        .prepare_session()
+        .map_err(|error| match project.captured_clip_problem() {
+            Some(problem) => problem,
+            None => error.to_string(),
+        })?;
     let mut ids = HashSet::new();
     let arrangement_clips: usize = project.tracks.iter().map(|t| t.clips.len()).sum();
     let session_clips: usize = project.tracks.iter().map(|t| t.session_slots.len()).sum();
@@ -113,6 +120,18 @@ fn wait_for_probe_transport(wait_ms: u64, mut observed: impl FnMut() -> bool) ->
 
 fn main() -> eframe::Result {
     let args = std::env::args().collect::<Vec<_>>();
+    if let [_, operation, request] = args.as_slice()
+        && operation == daw_engine::driver::JACK_CONTROL_ARG
+    {
+        if let Err(error) = daw_engine::driver::run_jack_control(request) {
+            eprintln!("JACK control request failed: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        daw_engine::driver::set_jack_control_executable(exe);
+    }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("{}", rusty_full_version());
         return Ok(());
@@ -179,6 +198,57 @@ fn main() -> eframe::Result {
             studio::Studio::negotiate_sample_rate(),
         ) {
             eprintln!("Live VST3 graph probe failed: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--probe-live-lv2") {
+        let (Some(bundle), Some(uri)) = (args.get(index + 1), args.get(index + 2)) else {
+            eprintln!("Usage: daw-ui --probe-live-lv2 BUNDLE.lv2 PLUGIN_URI");
+            std::process::exit(2);
+        };
+        if let Err(error) = studio::probe_live_clap(
+            std::path::Path::new(bundle),
+            uri,
+            studio::Studio::negotiate_sample_rate(),
+        ) {
+            eprintln!("Live LV2 graph probe failed: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--probe-live-lv2-instrument")
+    {
+        let (Some(bundle), Some(uri)) = (args.get(index + 1), args.get(index + 2)) else {
+            eprintln!("Usage: daw-ui --probe-live-lv2-instrument BUNDLE.lv2 PLUGIN_URI");
+            std::process::exit(2);
+        };
+        if let Err(error) = studio::probe_live_clap_instrument(
+            std::path::Path::new(bundle),
+            uri,
+            studio::Studio::negotiate_sample_rate(),
+        ) {
+            eprintln!("Live LV2 instrument graph probe failed: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--probe-live-lv2-timeout")
+    {
+        let (Some(bundle), Some(uri)) = (args.get(index + 1), args.get(index + 2)) else {
+            eprintln!("Usage: daw-ui --probe-live-lv2-timeout BUNDLE.lv2 PLUGIN_URI");
+            std::process::exit(2);
+        };
+        if let Err(error) = studio::probe_live_lv2_timeout(
+            std::path::Path::new(bundle),
+            uri,
+            studio::Studio::negotiate_sample_rate(),
+        ) {
+            eprintln!("Live LV2 timeout probe failed: {error}");
             std::process::exit(2);
         }
         return Ok(());

@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "In-tree CLAP test plug-in: outputs its Level parameter as DC (launch 02 tests)."
+description = "In-tree CLAP test plug-in: outputs its Level parameter as DC, with a trivial X11 editor (launch 02/03 tests)."
 
 [lib]
 # rlib as well, so daw-plugin-host can depend on it and Cargo builds the
@@ -16,3 +16,4 @@ doctest = false
 
 [dependencies]
 clap-sys = "0.5.0"
+x11rb = "0.13"

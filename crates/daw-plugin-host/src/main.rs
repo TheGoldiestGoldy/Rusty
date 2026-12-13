@@ -10,11 +10,20 @@ use vst3_host::{
     midi::{MidiChannel, MidiEvent},
 };
 
+mod clap_host;
 mod clap_render;
 mod clap_stream;
+mod editor_window;
+mod lv2_host;
+mod lv2_render;
+mod lv2_state;
+mod lv2_stream;
+mod lv2_sys;
 mod stream_params;
 mod vst2;
+mod vst3_editor;
 mod vst3_stream;
+mod worker_link;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 512;
@@ -206,7 +215,7 @@ fn render_effect(plugin_path: &Path, input: &Path, out: &Path) -> Result<(), Str
     Ok(())
 }
 
-fn read_native_state(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_native_state(path: &Path) -> Result<Vec<u8>, String> {
     use daw_engine::live_plugin::MAX_PLUGIN_STATE_BYTES;
     use std::io::Read;
 
@@ -268,6 +277,34 @@ fn main() -> ExitCode {
             clap_render::inspect(Path::new(&args[2])),
         Some("inspect-vst3") if args.len() == 3 =>
             vst3_stream::inspect(Path::new(&args[2])),
+        Some("inspect-lv2") if args.len() == 3 =>
+            lv2_host::inspect_bundle(Path::new(&args[2])),
+        Some("scan-lv2") if args.len() == 3 =>
+            lv2_host::scan_root(Path::new(&args[2])),
+        Some(mode @ ("stream-lv2-effect" | "stream-lv2-instrument"))
+            if args.len() == 5 || args.len() == 6 =>
+            args[4].to_str().and_then(|raw| raw.parse::<u32>().ok())
+                .ok_or_else(|| "Invalid live LV2 sample rate".to_string())
+                .and_then(|rate| {
+                    let state = lv2_stream::parse_state_path(
+                        args.get(5).map(|path| path.as_os_str()),
+                    );
+                    if mode == "stream-lv2-instrument" {
+                        lv2_stream::run_instrument(
+                            Path::new(&args[2]),
+                            args[3].to_str().unwrap_or(""),
+                            rate,
+                            state.as_deref(),
+                        )
+                    } else {
+                        lv2_stream::run_effect(
+                            Path::new(&args[2]),
+                            args[3].to_str().unwrap_or(""),
+                            rate,
+                            state.as_deref(),
+                        )
+                    }
+                }),
         Some(mode @ ("stream-clap-shm-effect" | "stream-clap-shm-instrument"))
             if args.len() == 5 || args.len() == 6 =>
             args[4].to_str().and_then(|raw| raw.parse::<u32>().ok())
@@ -297,6 +334,8 @@ fn main() -> ExitCode {
                     rate,
                     clap_stream::parse_state_path(args.get(5).map(|path| path.as_os_str())).as_deref(),
                 )),
+        Some(mode @ ("stream-vst3-shm-effect" | "stream-vst3-shm-instrument")) if (4..=6).contains(&args.len()) =>
+            args[3].to_str().and_then(|s| s.parse::<u32>().ok()).ok_or_else(|| "Invalid shared VST3 rate".to_string()).and_then(|rate| vst3_stream::run_shared(Path::new(&args[2]), rate, clap_stream::parse_state_path(args.get(4).map(|p| p.as_os_str())).as_deref(), args.get(5).and_then(|s| s.to_str()).filter(|s| !s.is_empty()), mode == "stream-vst3-shm-instrument")),
         Some("stream-vst3-instrument") if (4..=6).contains(&args.len()) =>
             args[3].to_str().and_then(|raw| raw.parse::<u32>().ok())
                 .ok_or_else(|| "Invalid live VST3 instrument rate".to_string())
@@ -322,6 +361,28 @@ fn main() -> ExitCode {
             clap_render::render_effect(
                 Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
                 args.get(5).and_then(|id| id.to_str())),
+        Some("render-lv2-effect") if args.len() == 6 || args.len() == 7 => {
+            // The optional seventh argument is the project tempo (default 120).
+            let bpm = match args.get(6) {
+                None => Ok(120.0),
+                Some(raw) => raw
+                    .to_str()
+                    .and_then(|text| text.parse::<f64>().ok())
+                    .filter(|bpm| (20.0..=300.0).contains(bpm))
+                    .ok_or_else(|| "Invalid LV2 render tempo".to_string()),
+            };
+            match (args[5].to_str(), bpm) {
+                (Some(uri), Ok(bpm)) => lv2_render::render_effect(
+                    Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), uri, bpm),
+                (_, Err(error)) => Err(error),
+                (None, _) => Err("LV2 URI is not UTF-8".to_string()),
+            }
+        }
+        Some("render-lv2-midi") if args.len() == 6 => match args[5].to_str() {
+            Some(uri) => lv2_render::render_midi(
+                Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), uri),
+            None => Err("LV2 URI is not UTF-8".to_string()),
+        },
         Some("render-midi") if args.len() == 5 => render_midi(
             Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
         Some("render-effect") if args.len() == 5 => render_effect(
@@ -331,16 +392,31 @@ fn main() -> ExitCode {
         Some("render-vst2-midi") if args.len() == 5 => vst2::render_midi(
             Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4])),
         _ => Err(
-            "Usage: daw-plugin-host stream-clap-effect BUNDLE CLASS RATE | stream-clap-instrument BUNDLE CLASS RATE | stream-clap-shm-effect BUNDLE CLASS RATE | stream-clap-shm-instrument BUNDLE CLASS RATE | stream-vst3-effect BUNDLE RATE | stream-vst3-instrument BUNDLE RATE | save-state-clap BUNDLE CLASS RATE STATE | save-state-clap-instrument BUNDLE CLASS RATE STATE-IN STATE-OUT | save-state-vst3 BUNDLE RATE STATE | save-state-vst3-instrument BUNDLE RATE STATE-IN STATE-OUT | render-midi PLUGIN.vst3 EVENTS.json OUT.wav | render-effect PLUGIN.vst3 AUDIO.wav OUT.wav"
+            "Usage: daw-plugin-host stream-clap-effect BUNDLE CLASS RATE | stream-clap-instrument BUNDLE CLASS RATE | stream-clap-shm-effect BUNDLE CLASS RATE | stream-clap-shm-instrument BUNDLE CLASS RATE | stream-vst3-effect BUNDLE RATE | stream-vst3-instrument BUNDLE RATE | save-state-clap BUNDLE CLASS RATE STATE | save-state-clap-instrument BUNDLE CLASS RATE STATE-IN STATE-OUT | save-state-vst3 BUNDLE RATE STATE | save-state-vst3-instrument BUNDLE RATE STATE-IN STATE-OUT | render-lv2-effect BUNDLE.lv2 AUDIO.wav OUT.wav URI [BPM] | render-lv2-midi BUNDLE.lv2 EVENTS.json OUT.wav URI | render-midi PLUGIN.vst3 EVENTS.json OUT.wav | render-effect PLUGIN.vst3 AUDIO.wav OUT.wav"
                 .into(),
         ),
     };
     match status {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            // Errors can contain plug-in paths; keep them out of the log.
-            let _ = err;
-            eprintln!("Plugin worker error: the plug-in could not be processed (details withheld)");
+            // Errors can contain plug-in paths and URIs. The diagnostic branch
+            // prints only a whitelisted category, never the raw error.
+            let diagnostic = if err.starts_with("Unsupported LV2 port shape") {
+                "Unsupported LV2 port shape"
+            } else if err.starts_with("LV2 instantiate failed") {
+                "LV2 instantiate failed"
+            } else if err.starts_with("Unknown LV2 plug-in") {
+                "Unknown LV2 plug-in"
+            } else {
+                "the plug-in could not be processed (details withheld)"
+            };
+            if std::env::var_os("RUSTY_DEBUG_WORKER").is_some() {
+                eprintln!("Plugin worker error: {diagnostic}");
+            } else {
+                eprintln!(
+                    "Plugin worker error: the plug-in could not be processed (details withheld)"
+                );
+            }
             ExitCode::FAILURE
         }
     }

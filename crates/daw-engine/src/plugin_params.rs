@@ -26,6 +26,10 @@ pub const OPCODE_PARAMS: u8 = 2;
 /// Opcode bit: report every parameter whose value changed since last report.
 pub const OPCODE_REFRESH: u8 = 4;
 /// Status bit: a value report follows the block's audio/state.
+/// A replacement parameter list precedes state, value reports and notices.
+pub const STATUS_PARAM_LIST: u8 = 64;
+pub const SHM_PARAM_LIST: u32 = 32;
+
 pub const STATUS_PARAMS: u8 = 4;
 /// Bounds for untrusted lengths read from a worker.
 pub const MAX_PARAM_LIST_BYTES: usize = 8 * 1024 * 1024;

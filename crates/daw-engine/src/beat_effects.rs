@@ -14,7 +14,7 @@ use daw_core::{
 };
 
 use crate::graph::StereoFrame;
-use crate::params::{Geometric, Linear};
+use crate::params::{AutomatedGain, AutomatedLinear, Linear};
 
 type Values = [f32; EFFECT_PARAM_COUNT];
 
@@ -87,6 +87,195 @@ fn one_pole(hz: f32, rate: f32) -> f32 {
 
 // ---------------------------------------------------------------- DELAY
 
+// A chorus owns one history for all of its continuously modulated read heads.
+#[derive(Debug)]
+pub(crate) struct Chorus {
+    left: Vec<f32>,
+    right: Vec<f32>,
+    write: usize,
+    phase: f32,
+    rate: f32,
+    tempo: RackTempo,
+    knobs: [AutomatedLinear; 9],
+    glide: u32,
+}
+
+impl Chorus {
+    const SLOTS: [P; 9] = [
+        P::LfoHz,
+        P::LfoSync,
+        P::LfoDepth,
+        P::ChorusDelay,
+        P::ChorusSpread,
+        P::ChorusFeedback,
+        P::ChorusVoices,
+        P::ChorusEnsemble,
+        P::Wet,
+    ];
+
+    pub fn new(values: &Values, sample_rate: u32, tempo: RackTempo) -> Self {
+        let rate = sample_rate.max(1) as f32;
+        // The modulation depth is 40% of the center delay at its maximum.
+        let len = ((0.042 * rate).ceil() as usize + 3).next_power_of_two();
+        let knobs = Self::SLOTS.map(|slot| {
+            let info = daw_core::params::effect_param_info(
+                daw_core::BuiltinEffectKind::Chorus,
+                slot as u16,
+            )
+            .expect("every chorus control has effect metadata");
+            AutomatedLinear::new(
+                finite_or(values[slot.index()], info.default).clamp(info.min, info.max),
+            )
+        });
+        Self {
+            left: vec![0.0; len],
+            right: vec![0.0; len],
+            write: 0,
+            phase: 0.0,
+            rate,
+            tempo,
+            knobs,
+            glide: glide_frames(GLIDE_S, rate),
+        }
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        for (knob, slot) in self.knobs.iter_mut().zip(Self::SLOTS) {
+            let info = daw_core::params::effect_param_info(
+                daw_core::BuiltinEffectKind::Chorus,
+                slot as u16,
+            )
+            .expect("every chorus control has effect metadata");
+            let value = finite_or(values[slot.index()], info.default).clamp(info.min, info.max);
+            let frames = if matches!(slot, P::LfoSync) {
+                0
+            } else {
+                self.glide
+            };
+            knob.set_manual(value, frames);
+        }
+    }
+
+    pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        if let Some(index) = Self::SLOTS.iter().position(|slot| *slot as u16 == param) {
+            self.knobs[index].automate(value, frames);
+        }
+    }
+
+    pub fn clear_automation(&mut self) {
+        for (knob, slot) in self.knobs.iter_mut().zip(Self::SLOTS) {
+            knob.clear(if matches!(slot, P::LfoSync) {
+                0
+            } else {
+                self.glide
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        self.knobs[Self::SLOTS
+            .iter()
+            .position(|slot| *slot as u16 == param)
+            .unwrap()]
+        .current()
+    }
+
+    pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        let [
+            hz,
+            sync,
+            depth,
+            delay_ms,
+            spread,
+            feedback,
+            voices,
+            ensemble,
+            mix,
+        ] = self.knobs.each_mut().map(AutomatedLinear::next);
+        let sync = choice_at(&LfoSync::ALL, sync);
+        let phase = if let Some(quarters) = sync.quarters(self.tempo.quarters_per_bar()) {
+            (position as f64 / f64::from(self.tempo.frames(quarters, self.rate))).fract() as f32
+        } else {
+            self.phase
+        };
+        self.phase = (phase + hz / self.rate).fract();
+        let center = delay_ms * (0.001 * self.rate);
+        let span = 0.4 * center * depth;
+        let angle = std::f32::consts::TAU * phase;
+        let mut wet_l = 0.0;
+        let mut wet_r = 0.0;
+        // Fractional voice counts during a glide crossfade the last tap.
+        for voice in 0..4 {
+            let weight = (voices - voice as f32).clamp(0.0, 1.0);
+            if weight == 0.0 {
+                break;
+            }
+            let angle = angle + voice as f32 * std::f32::consts::FRAC_PI_2;
+            let lfo = |angle: f32| {
+                angle.sin() * (1.0 - 0.2 * ensemble)
+                    + (2.0 * angle + voice as f32).sin() * (0.2 * ensemble)
+            };
+            let delay_l = (center + span * lfo(angle)).max(1.0);
+            let delay_r =
+                (center + span * lfo(angle + spread * std::f32::consts::FRAC_PI_2)).max(1.0);
+            let left = self.read(&self.left, delay_l);
+            let right = self.read(&self.right, delay_r);
+            wet_l += left * weight;
+            wet_r += right * weight;
+        }
+        wet_l /= voices;
+        wet_r /= voices;
+        let store = |sample: f32| {
+            if sample.is_finite() && sample.abs() >= 1e-20 {
+                sample
+            } else {
+                0.0
+            }
+        };
+        self.left[self.write] = store(frame.left + wet_l * feedback);
+        self.right[self.write] = store(frame.right + wet_r * feedback);
+        self.write = (self.write + 1) & (self.left.len() - 1);
+        if mix == 0.0 {
+            return frame;
+        }
+        StereoFrame {
+            left: frame.left * (1.0 - mix) + wet_l * mix,
+            right: frame.right * (1.0 - mix) + wet_r * mix,
+        }
+    }
+
+    #[inline]
+    fn read(&self, samples: &[f32], frames: f32) -> f32 {
+        // This is DELAY's linear interpolation, with masking for the
+        // pre-sized power-of-two chorus history.
+        let mask = samples.len() - 1;
+        let whole = frames as usize;
+        let fraction = frames - whole as f32;
+        let a = self.write.wrapping_sub(whole) & mask;
+        let b = a.wrapping_sub(1) & mask;
+        samples[a] + (samples[b] - samples[a]) * fraction
+    }
+
+    pub fn reset(&mut self) {
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.write = 0;
+        self.phase = 0.0;
+    }
+
+    pub fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.left.len() != other.left.len() || self.rate != other.rate {
+            return false;
+        }
+        self.left.copy_from_slice(&other.left);
+        self.right.copy_from_slice(&other.right);
+        self.write = other.write;
+        self.phase = other.phase;
+        true
+    }
+}
+
 /// Stereo delay with tempo-synced or free time, filtered feedback and
 /// ping-pong. Time changes crossfade two read heads over 20 ms.
 #[derive(Debug)]
@@ -104,9 +293,15 @@ pub(crate) struct Delay {
     fade: f32,
     fade_step: f32,
     fading: bool,
-    feedback: Linear,
-    wet: Linear,
-    ping_pong: bool,
+    feedback: AutomatedLinear,
+    wet: AutomatedLinear,
+    ping_pong: AutomatedLinear,
+    delay_ms: AutomatedLinear,
+    sync: AutomatedLinear,
+    hp_log: AutomatedLinear,
+    lp_log: AutomatedLinear,
+    hp_last: f32,
+    lp_last: f32,
     hp: f32,
     lp: f32,
     /// One-pole states: [hp low-pass L, R, lp L, R].
@@ -115,6 +310,20 @@ pub(crate) struct Delay {
 }
 
 impl Delay {
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        match usize::from(param) {
+            i if i == P::Feedback.index() => self.feedback.current(),
+            i if i == P::Wet.index() => self.wet.current(),
+            i if i == P::PingPong.index() => self.ping_pong.current().round(),
+            i if i == P::DelayMs.index() => self.delay_ms.current(),
+            i if i == P::DelaySync.index() => self.sync.current().round(),
+            i if i == P::DelayHp.index() => self.hp_log.current().exp2(),
+            i if i == P::DelayLp.index() => self.lp_log.current().exp2(),
+            _ => panic!("missing test probe for {param}"),
+        }
+    }
+
     pub fn new(values: &Values, rate: u32, tempo: RackTempo) -> Self {
         let rate = rate.max(1) as f32;
         let longest_sync = RackTempo {
@@ -135,9 +344,15 @@ impl Delay {
             fade: 0.0,
             fade_step: 1.0 / (DELAY_FADE_S * rate).max(1.0),
             fading: false,
-            feedback: Linear::new(0.0),
-            wet: Linear::new(0.0),
-            ping_pong: false,
+            feedback: AutomatedLinear::new(0.0),
+            wet: AutomatedLinear::new(0.0),
+            ping_pong: AutomatedLinear::new(0.0),
+            delay_ms: AutomatedLinear::new(375.0),
+            sync: AutomatedLinear::new(0.0),
+            hp_log: AutomatedLinear::new(20.0_f32.log2()),
+            lp_log: AutomatedLinear::new(20_000.0_f32.log2()),
+            hp_last: f32::NAN,
+            lp_last: f32::NAN,
             hp: 0.0,
             lp: 1.0,
             state: [0.0; 4],
@@ -151,47 +366,104 @@ impl Delay {
 
     /// Delay time in frames the knobs ask for.
     fn target_frames(&self, values: &Values) -> f32 {
-        let sync = choice_at(&DelaySync::ALL, values[P::DelaySync.index()]);
+        self.frames_for(values[P::DelaySync.index()], values[P::DelayMs.index()])
+    }
+
+    fn frames_for(&self, sync: f32, ms: f32) -> f32 {
+        let sync = choice_at(&DelaySync::ALL, sync);
         let frames = match sync.quarters(self.tempo.quarters_per_bar()) {
             Some(quarters) => self.tempo.frames(quarters, self.rate),
-            None => {
-                finite_or(values[P::DelayMs.index()], 375.0).clamp(1.0, 2000.0) * 0.001 * self.rate
-            }
+            None => finite_or(ms, 375.0).clamp(1.0, 2000.0) * 0.001 * self.rate,
         };
         frames.clamp(1.0, (self.left.len() - 2) as f32)
     }
 
     fn apply(&mut self, values: &Values, glide: u32) {
-        self.feedback.set_target(
+        self.feedback.set_manual(
             finite_or(values[P::Feedback.index()], 0.35).clamp(0.0, 0.95),
             glide,
         );
-        self.wet.set_target(
+        self.wet.set_manual(
             finite_or(values[P::Wet.index()], 0.25).clamp(0.0, 1.0),
             glide,
         );
-        self.ping_pong = values[P::PingPong.index()] >= 0.5;
+        self.ping_pong
+            .set_manual(values[P::PingPong.index()].clamp(0.0, 1.0), 0);
+        self.delay_ms.set_manual(
+            finite_or(values[P::DelayMs.index()], 375.0).clamp(1.0, 2000.0),
+            0,
+        );
+        self.sync
+            .set_manual(values[P::DelaySync.index()].clamp(0.0, 10.0), 0);
+        self.hp_log.set_manual(
+            finite_or(values[P::DelayHp.index()], 20.0)
+                .clamp(20.0, 2000.0)
+                .log2(),
+            0,
+        );
+        self.lp_log.set_manual(
+            finite_or(values[P::DelayLp.index()], 20_000.0)
+                .clamp(500.0, 20_000.0)
+                .log2(),
+            0,
+        );
+        self.update_filters(self.hp_log.current(), self.lp_log.current());
+    }
+
+    fn update_filters(&mut self, hp: f32, lp: f32) {
         let nyquist = self.rate * 0.45;
-        let hp = finite_or(values[P::DelayHp.index()], 20.0).clamp(20.0, 2000.0);
-        let lp = finite_or(values[P::DelayLp.index()], 20_000.0).clamp(500.0, 20_000.0);
-        self.hp = one_pole(hp.min(nyquist), self.rate);
-        self.lp = if lp >= nyquist {
-            1.0
-        } else {
-            one_pole(lp, self.rate)
-        };
+        if hp != self.hp_last {
+            self.hp_last = hp;
+            self.hp = one_pole(hp.exp2().min(nyquist), self.rate);
+        }
+        if lp != self.lp_last {
+            self.lp_last = lp;
+            let hz = lp.exp2();
+            self.lp = if hz >= nyquist {
+                1.0
+            } else {
+                one_pole(hz, self.rate)
+            };
+        }
+    }
+
+    fn request_time(&mut self, target: f32) {
+        if self.fading {
+            self.pending = (target != self.next).then_some(target);
+        } else if target != self.current {
+            self.start_fade(target);
+        }
     }
 
     pub fn retarget(&mut self, values: &Values) {
         self.apply(values, self.glide);
-        let target = self.target_frames(values);
-        if self.fading {
-            if target != self.next {
-                self.pending = Some(target);
-            }
-        } else if target != self.current {
-            self.start_fade(target);
+        let target = self.frames_for(self.sync.current(), self.delay_ms.current());
+        self.request_time(target);
+    }
+
+    pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        match usize::from(param) {
+            i if i == P::Feedback.index() => self.feedback.automate(value, frames),
+            i if i == P::Wet.index() => self.wet.automate(value, frames),
+            i if i == P::PingPong.index() => self.ping_pong.automate(value, frames),
+            i if i == P::DelayMs.index() => self.delay_ms.automate(value, frames),
+            i if i == P::DelaySync.index() => self.sync.automate(value, frames),
+            i if i == P::DelayHp.index() => self.hp_log.automate(value.log2(), frames),
+            i if i == P::DelayLp.index() => self.lp_log.automate(value.log2(), frames),
+            _ => {}
         }
+    }
+
+    pub fn clear_automation(&mut self) {
+        self.feedback.clear(self.glide);
+        self.wet.clear(self.glide);
+        self.ping_pong.clear(0);
+        self.delay_ms.clear(self.glide);
+        self.sync.clear(0);
+        self.hp_log.clear(self.glide);
+        self.lp_log.clear(self.glide);
+        let target = self.frames_for(self.sync.current(), self.delay_ms.current());
+        self.request_time(target);
     }
 
     fn start_fade(&mut self, target: f32) {
@@ -215,6 +487,19 @@ impl Delay {
 
     #[inline]
     pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        if self.delay_ms.is_automated()
+            || self.sync.is_automated()
+            || self.delay_ms.moving()
+            || self.sync.moving()
+        {
+            let sync = self.sync.next();
+            let ms = self.delay_ms.next();
+            self.request_time(self.frames_for(sync, ms));
+        }
+        let hp = self.hp_log.next();
+        let lp = self.lp_log.next();
+        self.update_filters(hp, lp);
+        let ping_pong = self.ping_pong.next() >= 0.5;
         let (mut echo_l, mut echo_r) = self.read(self.current);
         if self.fading {
             let (next_l, next_r) = self.read(self.next);
@@ -246,7 +531,7 @@ impl Delay {
             }
         }
         let feedback = self.feedback.next();
-        let (write_l, write_r) = if self.ping_pong {
+        let (write_l, write_r) = if ping_pong {
             (
                 (frame.left + frame.right) * 0.5 + fb_r * feedback,
                 fb_l * feedback,
@@ -283,8 +568,15 @@ impl Delay {
         self.pending = other.pending;
         self.fade = other.fade;
         self.fading = other.fading;
-        self.feedback = other.feedback;
-        self.wet = other.wet;
+        self.feedback.copy_manual_from(&other.feedback);
+        self.wet.copy_manual_from(&other.wet);
+        self.delay_ms.copy_manual_from(&other.delay_ms);
+        self.sync.copy_manual_from(&other.sync);
+        self.ping_pong.copy_manual_from(&other.ping_pong);
+        self.hp_log.copy_manual_from(&other.hp_log);
+        self.lp_log.copy_manual_from(&other.lp_log);
+        self.hp_last = f32::NAN;
+        self.lp_last = f32::NAN;
         self.state = other.state;
         true
     }
@@ -399,17 +691,41 @@ pub(crate) struct Filter {
     cutoff_automation: Option<Linear>,
     smooth: f32,
     resonance: crate::params::AutomatedLinear,
-    drive_db: Linear,
+    drive_db: AutomatedLinear,
+    mode_param: AutomatedLinear,
+    slope_param: AutomatedLinear,
     lfo_sync: LfoSync,
-    lfo_hz: f32,
-    lfo_depth: Linear,
+    lfo_sync_param: AutomatedLinear,
+    lfo_hz_log: AutomatedLinear,
+    lfo_depth: AutomatedLinear,
     lfo_shape: LfoShape,
+    lfo_shape_param: AutomatedLinear,
     /// Free-running LFO phase, 0..1.
     phase: f64,
     glide: u32,
 }
 
 impl Filter {
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        match usize::from(param) {
+            i if i == P::Cutoff.index() => self
+                .cutoff_automation
+                .as_ref()
+                .map_or(self.log_target, |r| r.value)
+                .exp2(),
+            i if i == P::Resonance.index() => self.resonance.current(),
+            i if i == P::FilterDrive.index() => self.drive_db.current(),
+            i if i == P::LfoHz.index() => self.lfo_hz_log.current().exp2(),
+            i if i == P::LfoDepth.index() => self.lfo_depth.current(),
+            i if i == P::FilterMode.index() => self.mode_param.current().round(),
+            i if i == P::Slope24.index() => self.slope_param.current().round(),
+            i if i == P::LfoSync.index() => self.lfo_sync_param.current().round(),
+            i if i == P::LfoShape.index() => self.lfo_shape_param.current().round(),
+            _ => panic!("missing test probe for {param}"),
+        }
+    }
+
     pub fn new(values: &Values, rate: u32, tempo: RackTempo) -> Self {
         let rate = rate.max(1) as f32;
         let mut filter = Self {
@@ -423,11 +739,15 @@ impl Filter {
             cutoff_automation: None,
             smooth: 1.0 - (-1.0 / (CUTOFF_SMOOTH_S * rate)).exp(),
             resonance: crate::params::AutomatedLinear::new(0.0),
-            drive_db: Linear::new(0.0),
+            drive_db: AutomatedLinear::new(0.0),
+            mode_param: AutomatedLinear::new(0.0),
+            slope_param: AutomatedLinear::new(1.0),
             lfo_sync: LfoSync::Bar,
-            lfo_hz: 1.0,
-            lfo_depth: Linear::new(0.0),
+            lfo_sync_param: AutomatedLinear::new(0.0),
+            lfo_hz_log: AutomatedLinear::new(0.0),
+            lfo_depth: AutomatedLinear::new(0.0),
             lfo_shape: LfoShape::Sine,
+            lfo_shape_param: AutomatedLinear::new(0.0),
             phase: 0.0,
             glide: glide_frames(GLIDE_S, rate),
         };
@@ -437,13 +757,8 @@ impl Filter {
     }
 
     fn apply(&mut self, values: &Values, glide: u32) {
-        self.mode = choice_at(&FilterMode::ALL, values[P::FilterMode.index()]);
-        let slope_24 = values[P::Slope24.index()] >= 0.5;
-        if slope_24 && !self.slope_24 {
-            // The second stage starts from rest, not stale memory.
-            self.stages[1] = SvfStage::default();
-        }
-        self.slope_24 = slope_24;
+        self.mode_param.set_manual(values[P::FilterMode.index()], 0);
+        self.slope_param.set_manual(values[P::Slope24.index()], 0);
         self.log_target = finite_or(values[P::Cutoff.index()], 20_000.0)
             .clamp(20.0, 20_000.0)
             .log2();
@@ -451,17 +766,35 @@ impl Filter {
             finite_or(values[P::Resonance.index()], 0.0).clamp(0.0, 1.0),
             glide,
         );
-        self.drive_db.set_target(
+        self.drive_db.set_manual(
             finite_or(values[P::FilterDrive.index()], 0.0).clamp(0.0, 24.0),
             glide,
         );
-        self.lfo_sync = choice_at(&LfoSync::ALL, values[P::LfoSync.index()]);
-        self.lfo_hz = finite_or(values[P::LfoHz.index()], 1.0).clamp(0.05, 20.0);
-        self.lfo_depth.set_target(
+        self.lfo_sync_param
+            .set_manual(values[P::LfoSync.index()], 0);
+        self.lfo_hz_log.set_manual(
+            finite_or(values[P::LfoHz.index()], 1.0)
+                .clamp(0.05, 20.0)
+                .log2(),
+            0,
+        );
+        self.lfo_depth.set_manual(
             finite_or(values[P::LfoDepth.index()], 0.0).clamp(0.0, 1.0),
             glide,
         );
-        self.lfo_shape = choice_at(&LfoShape::ALL, values[P::LfoShape.index()]);
+        self.lfo_shape_param
+            .set_manual(values[P::LfoShape.index()], 0);
+    }
+
+    fn advance_choices(&mut self) {
+        self.mode = choice_at(&FilterMode::ALL, self.mode_param.next());
+        let slope_24 = self.slope_param.next() >= 0.5;
+        if slope_24 && !self.slope_24 {
+            self.stages[1] = SvfStage::default();
+        }
+        self.slope_24 = slope_24;
+        self.lfo_sync = choice_at(&LfoSync::ALL, self.lfo_sync_param.next());
+        self.lfo_shape = choice_at(&LfoShape::ALL, self.lfo_shape_param.next());
     }
 
     pub fn retarget(&mut self, values: &Values) {
@@ -488,16 +821,38 @@ impl Filter {
         self.resonance.automate(value, frames);
     }
 
+    pub fn automate(&mut self, param: u16, normalized: f32, value: f32, frames: u32) {
+        match usize::from(param) {
+            i if i == P::Cutoff.index() => self.automate_cutoff(normalized, frames),
+            i if i == P::Resonance.index() => self.automate_resonance(value, frames),
+            i if i == P::FilterDrive.index() => self.drive_db.automate(value, frames),
+            i if i == P::LfoHz.index() => self.lfo_hz_log.automate(value.log2(), frames),
+            i if i == P::LfoDepth.index() => self.lfo_depth.automate(value, frames),
+            i if i == P::FilterMode.index() => self.mode_param.automate(value, frames),
+            i if i == P::Slope24.index() => self.slope_param.automate(value, frames),
+            i if i == P::LfoSync.index() => self.lfo_sync_param.automate(value, frames),
+            i if i == P::LfoShape.index() => self.lfo_shape_param.automate(value, frames),
+            _ => {}
+        }
+    }
+
     pub fn clear_automation(&mut self) {
         self.cutoff_automation = None;
         self.resonance.clear(self.glide);
+        self.drive_db.clear(self.glide);
+        self.lfo_hz_log.clear(self.glide);
+        self.lfo_depth.clear(self.glide);
+        self.mode_param.clear(0);
+        self.slope_param.clear(0);
+        self.lfo_sync_param.clear(0);
+        self.lfo_shape_param.clear(0);
     }
 
     /// LFO value in -1..=1 for this frame. Synced rates read the phase off
     /// the song position so every pass of a loop (and an export) is
     /// identical; free rates run on.
     #[inline]
-    fn lfo(&mut self, position: u64) -> f32 {
+    fn lfo(&mut self, position: u64, hz: f32) -> f32 {
         let phase = match self.lfo_sync.quarters(self.tempo.quarters_per_bar()) {
             Some(quarters) => {
                 let period = f64::from(self.tempo.frames(quarters, self.rate)).max(1.0);
@@ -505,7 +860,7 @@ impl Filter {
             }
             None => {
                 let phase = self.phase;
-                self.phase = (self.phase + f64::from(self.lfo_hz / self.rate)).fract();
+                self.phase = (self.phase + f64::from(hz / self.rate)).fract();
                 phase
             }
         } as f32;
@@ -524,6 +879,8 @@ impl Filter {
 
     #[inline]
     pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        self.advance_choices();
+        let hz = self.lfo_hz_log.next().exp2();
         let log_target = self
             .cutoff_automation
             .as_mut()
@@ -531,10 +888,10 @@ impl Filter {
         self.log_cutoff += (log_target - self.log_cutoff) * self.smooth;
         let depth = self.lfo_depth.next();
         let modulation = if depth > 0.0 {
-            depth * 4.0 * self.lfo(position)
+            depth * 4.0 * self.lfo(position, hz)
         } else {
             if self.lfo_sync == LfoSync::Free {
-                self.lfo(position);
+                self.lfo(position, hz);
             }
             0.0
         };
@@ -574,8 +931,14 @@ impl Filter {
         self.stages = other.stages;
         self.log_cutoff = other.log_cutoff;
         self.resonance.copy_manual_from(&other.resonance);
-        self.drive_db = other.drive_db;
-        self.lfo_depth = other.lfo_depth;
+        self.drive_db.copy_manual_from(&other.drive_db);
+        self.lfo_depth.copy_manual_from(&other.lfo_depth);
+        self.lfo_hz_log.copy_manual_from(&other.lfo_hz_log);
+        self.mode_param.copy_manual_from(&other.mode_param);
+        self.slope_param.copy_manual_from(&other.slope_param);
+        self.lfo_sync_param.copy_manual_from(&other.lfo_sync_param);
+        self.lfo_shape_param
+            .copy_manual_from(&other.lfo_shape_param);
         self.phase = other.phase;
     }
 }
@@ -714,29 +1077,41 @@ impl OversampleChannel {
 pub(crate) struct Saturator {
     taps: [f32; HALFBAND_TAPS],
     channels: [OversampleChannel; 2],
-    curve: SatCurve,
-    drive: Geometric,
-    low: Geometric,
-    high: Geometric,
-    output: Geometric,
-    wet: Linear,
+    curve: AutomatedLinear,
+    drive: AutomatedGain,
+    low: AutomatedGain,
+    high: AutomatedGain,
+    output: AutomatedGain,
+    wet: AutomatedLinear,
     dc: f32,
     tilt: f32,
     glide: u32,
 }
 
 impl Saturator {
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        match usize::from(param) {
+            i if i == P::SatDrive.index() => 20.0 * self.drive.current().log10(),
+            i if i == P::SatTone.index() => 20.0 * self.high.current().log10(),
+            i if i == P::SatOutput.index() => 20.0 * self.output.current().log10(),
+            i if i == P::Wet.index() => self.wet.current(),
+            i if i == P::SatCurve.index() => self.curve.current().round(),
+            _ => panic!("missing test probe for {param}"),
+        }
+    }
+
     pub fn new(values: &Values, rate: u32) -> Self {
         let rate = rate.max(1) as f32;
         let mut saturator = Self {
             taps: halfband(),
             channels: [OversampleChannel::new(), OversampleChannel::new()],
-            curve: SatCurve::Soft,
-            drive: Geometric::new(1.0),
-            low: Geometric::new(1.0),
-            high: Geometric::new(1.0),
-            output: Geometric::new(1.0),
-            wet: Linear::new(1.0),
+            curve: AutomatedLinear::new(0.0),
+            drive: AutomatedGain::new(1.0),
+            low: AutomatedGain::new(1.0),
+            high: AutomatedGain::new(1.0),
+            output: AutomatedGain::new(1.0),
+            wet: AutomatedLinear::new(1.0),
             dc: 1.0 - std::f32::consts::TAU * DC_HZ / rate,
             tilt: one_pole(TILT_HZ, rate),
             glide: glide_frames(GLIDE_S, rate),
@@ -746,15 +1121,15 @@ impl Saturator {
     }
 
     fn apply(&mut self, values: &Values, glide: u32) {
-        self.curve = choice_at(&SatCurve::ALL, values[P::SatCurve.index()]);
+        self.curve.set_manual(values[P::SatCurve.index()], 0);
         let drive = finite_or(values[P::SatDrive.index()], 6.0).clamp(0.0, 36.0);
         let tone = finite_or(values[P::SatTone.index()], 0.0).clamp(-6.0, 6.0);
         let output = finite_or(values[P::SatOutput.index()], 0.0).clamp(-24.0, 6.0);
-        self.drive.set_target(db_amp(drive), glide);
-        self.low.set_target(db_amp(-tone), glide);
-        self.high.set_target(db_amp(tone), glide);
-        self.output.set_target(db_amp(output), glide);
-        self.wet.set_target(
+        self.drive.set_manual(db_amp(drive), glide);
+        self.low.set_manual(db_amp(-tone), glide);
+        self.high.set_manual(db_amp(tone), glide);
+        self.output.set_manual(db_amp(output), glide);
+        self.wet.set_manual(
             finite_or(values[P::Wet.index()], 1.0).clamp(0.0, 1.0),
             glide,
         );
@@ -764,6 +1139,29 @@ impl Saturator {
         self.apply(values, self.glide);
     }
 
+    pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        match usize::from(param) {
+            i if i == P::SatDrive.index() => self.drive.automate(db_amp(value), frames),
+            i if i == P::SatTone.index() => {
+                self.low.automate(db_amp(-value), frames);
+                self.high.automate(db_amp(value), frames);
+            }
+            i if i == P::SatOutput.index() => self.output.automate(db_amp(value), frames),
+            i if i == P::Wet.index() => self.wet.automate(value, frames),
+            i if i == P::SatCurve.index() => self.curve.automate(value, frames),
+            _ => {}
+        }
+    }
+
+    pub fn clear_automation(&mut self) {
+        self.drive.clear(self.glide);
+        self.low.clear(self.glide);
+        self.high.clear(self.glide);
+        self.output.clear(self.glide);
+        self.wet.clear(self.glide);
+        self.curve.clear(0);
+    }
+
     #[inline]
     pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
         let drive = self.drive.next();
@@ -771,7 +1169,11 @@ impl Saturator {
         let high = self.high.next();
         let output = self.output.next();
         let wet = self.wet.next();
-        let (curve, dc, tilt) = (self.curve, self.dc, self.tilt);
+        let (curve, dc, tilt) = (
+            choice_at(&SatCurve::ALL, self.curve.next()),
+            self.dc,
+            self.tilt,
+        );
         let mut out = [0.0; 2];
         for (c, x) in [frame.left, frame.right].into_iter().enumerate() {
             let channel = &mut self.channels[c];
@@ -814,11 +1216,12 @@ impl Saturator {
             channel.dc_y = source.dc_y;
             channel.tilt = source.tilt;
         }
-        self.drive = other.drive;
-        self.low = other.low;
-        self.high = other.high;
-        self.output = other.output;
-        self.wet = other.wet;
+        self.drive.copy_manual_from(&other.drive);
+        self.low.copy_manual_from(&other.low);
+        self.high.copy_manual_from(&other.high);
+        self.output.copy_manual_from(&other.output);
+        self.wet.copy_manual_from(&other.wet);
+        self.curve.copy_manual_from(&other.curve);
     }
 }
 
@@ -854,15 +1257,27 @@ pub(crate) struct Limiter {
     held: f32,
     frame: u64,
     release: f32,
+    release_ms: AutomatedLinear,
+    release_last: f32,
     rate: f32,
-    gain: Geometric,
-    ceiling: Linear,
+    gain: AutomatedGain,
+    ceiling: AutomatedGain,
     glide: u32,
     /// Lowest gain applied since the meter last read it.
     pub min_gain: f32,
 }
 
 impl Limiter {
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        match usize::from(param) {
+            i if i == P::LimiterGain.index() => 20.0 * self.gain.current().log10(),
+            i if i == P::Ceiling.index() => 20.0 * self.ceiling.current().log10(),
+            i if i == P::Release.index() => self.release_ms.current(),
+            _ => panic!("missing test probe for {param}"),
+        }
+    }
+
     pub fn new(values: &Values, rate: u32) -> Self {
         let lookahead = limiter_lookahead(rate);
         let window = lookahead + 1;
@@ -881,9 +1296,11 @@ impl Limiter {
             held: 1.0,
             frame: 0,
             release: 0.0,
+            release_ms: AutomatedLinear::new(100.0),
+            release_last: f32::NAN,
             rate,
-            gain: Geometric::new(1.0),
-            ceiling: Linear::new(1.0),
+            gain: AutomatedGain::new(1.0),
+            ceiling: AutomatedGain::linear(1.0),
             glide: glide_frames(GLIDE_S, rate),
             min_gain: 1.0,
         };
@@ -899,13 +1316,28 @@ impl Limiter {
         let gain = finite_or(values[P::LimiterGain.index()], 0.0).clamp(0.0, 24.0);
         let ceiling = finite_or(values[P::Ceiling.index()], -0.3).clamp(-12.0, 0.0);
         let release_ms = finite_or(values[P::Release.index()], 100.0).clamp(10.0, 1000.0);
-        self.gain.set_target(db_amp(gain), glide);
-        self.ceiling.set_target(db_amp(ceiling), glide);
-        self.release = (-1.0 / (release_ms * 0.001 * self.rate)).exp();
+        self.gain.set_manual(db_amp(gain), glide);
+        self.ceiling.set_manual(db_amp(ceiling), glide);
+        self.release_ms.set_manual(release_ms, 0);
     }
 
     pub fn retarget(&mut self, values: &Values) {
         self.apply(values, self.glide);
+    }
+
+    pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        match usize::from(param) {
+            i if i == P::LimiterGain.index() => self.gain.automate(db_amp(value), frames),
+            i if i == P::Ceiling.index() => self.ceiling.automate(db_amp(value), frames),
+            i if i == P::Release.index() => self.release_ms.automate(value, frames),
+            _ => {}
+        }
+    }
+
+    pub fn clear_automation(&mut self) {
+        self.gain.clear(self.glide);
+        self.ceiling.clear(self.glide);
+        self.release_ms.clear(self.glide);
     }
 
     #[inline]
@@ -934,6 +1366,11 @@ impl Limiter {
 
     #[inline]
     pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let ms = self.release_ms.next();
+        if ms != self.release_last {
+            self.release_last = ms;
+            self.release = (-1.0 / (ms * 0.001 * self.rate)).exp();
+        }
         let input = frame.scaled(self.gain.next());
         let ceiling = self.ceiling.next();
         let peak = input.left.abs().max(input.right.abs());
@@ -994,8 +1431,10 @@ impl Limiter {
         self.sum = other.sum;
         self.held = other.held;
         self.frame = other.frame;
-        self.gain = other.gain;
-        self.ceiling = other.ceiling;
+        self.gain.copy_manual_from(&other.gain);
+        self.ceiling.copy_manual_from(&other.ceiling);
+        self.release_ms.copy_manual_from(&other.release_ms);
+        self.release_last = f32::NAN;
         self.min_gain = other.min_gain;
         true
     }
@@ -1007,8 +1446,8 @@ impl Limiter {
 /// downsampling.
 #[derive(Debug)]
 pub(crate) struct Bitcrusher {
-    bits: Linear,
-    downsample: f32,
+    bits: AutomatedLinear,
+    downsample: AutomatedLinear,
     wet: crate::params::AutomatedLinear,
     counter: f32,
     held: StereoFrame,
@@ -1016,10 +1455,20 @@ pub(crate) struct Bitcrusher {
 }
 
 impl Bitcrusher {
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        match usize::from(param) {
+            i if i == P::Bits.index() => self.bits.current(),
+            i if i == P::Downsample.index() => self.downsample.current(),
+            i if i == P::Wet.index() => self.wet.current(),
+            _ => panic!("missing test probe for {param}"),
+        }
+    }
+
     pub fn new(values: &Values, rate: u32) -> Self {
         let mut crusher = Self {
-            bits: Linear::new(8.0),
-            downsample: 1.0,
+            bits: AutomatedLinear::new(8.0),
+            downsample: AutomatedLinear::new(1.0),
             wet: crate::params::AutomatedLinear::new(1.0),
             counter: f32::MAX,
             held: StereoFrame::ZERO,
@@ -1030,11 +1479,14 @@ impl Bitcrusher {
     }
 
     fn apply(&mut self, values: &Values, glide: u32) {
-        self.bits.set_target(
+        self.bits.set_manual(
             finite_or(values[P::Bits.index()], 8.0).clamp(1.0, 16.0),
             glide,
         );
-        self.downsample = finite_or(values[P::Downsample.index()], 1.0).clamp(1.0, 50.0);
+        self.downsample.set_manual(
+            finite_or(values[P::Downsample.index()], 1.0).clamp(1.0, 50.0),
+            0,
+        );
         self.wet.set_manual(
             finite_or(values[P::Wet.index()], 1.0).clamp(0.0, 1.0),
             glide,
@@ -1049,16 +1501,28 @@ impl Bitcrusher {
         self.wet.automate(value, frames);
     }
 
+    pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        match usize::from(param) {
+            i if i == P::Bits.index() => self.bits.automate(value, frames),
+            i if i == P::Downsample.index() => self.downsample.automate(value, frames),
+            i if i == P::Wet.index() => self.automate_wet(value, frames),
+            _ => {}
+        }
+    }
+
     pub fn clear_automation(&mut self) {
         self.wet.clear(self.glide);
+        self.bits.clear(self.glide);
+        self.downsample.clear(self.glide);
     }
 
     #[inline]
     pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let downsample = self.downsample.next();
         self.counter += 1.0;
-        if self.counter >= self.downsample {
-            self.counter -= self.downsample;
-            if self.counter >= self.downsample {
+        if self.counter >= downsample {
+            self.counter -= downsample;
+            if self.counter >= downsample {
                 // After a reset (or a smaller factor): restart the grid.
                 self.counter = 0.0;
             }
@@ -1079,7 +1543,8 @@ impl Bitcrusher {
     }
 
     pub fn copy_state_from(&mut self, other: &Self) {
-        self.bits = other.bits;
+        self.bits.copy_manual_from(&other.bits);
+        self.downsample.copy_manual_from(&other.downsample);
         self.wet.copy_manual_from(&other.wet);
         self.counter = other.counter;
         self.held = other.held;
@@ -1435,5 +1900,83 @@ mod tests {
                 "{kind:?}: {before} -> {after}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod chorus_tests {
+    use super::*;
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+
+    #[test]
+    fn chorus_manual_sync_changes_and_automation_release_switch_directly() {
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Chorus);
+        let mut chorus = Chorus::new(&effect.param_values(), 48_000, RackTempo::default());
+        let sync = P::LfoSync as u16;
+        effect.beat.chorus.sync = LfoSync::Bars4;
+        chorus.retarget(&effect.param_values());
+        assert_eq!(chorus.automation_value(sync), 7.0);
+        chorus.automate(sync, 1.0, 0);
+        assert_eq!(chorus.automation_value(sync), 1.0);
+        chorus.clear_automation();
+        assert_eq!(chorus.automation_value(sync), 7.0);
+    }
+
+    #[test]
+    fn chorus_zero_mix_is_dry_and_wet_impulse_delay_is_effect_time() {
+        for rate in [44_100, 48_000, 96_000] {
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::Chorus);
+            effect.beat.chorus.delay_ms = 10.0;
+            effect.beat.chorus.depth = 0.0;
+            effect.beat.chorus.feedback = 0.0;
+            effect.wet = 0.0;
+            let mut dry = Chorus::new(&effect.param_values(), rate, RackTempo::default());
+            effect.wet = 1.0;
+            let mut wet = Chorus::new(&effect.param_values(), rate, RackTempo::default());
+            for n in 0..u64::from(rate / 50) {
+                let x = if n == 0 { 0.25 } else { 0.0 };
+                let input = StereoFrame { left: x, right: -x };
+                let dry = dry.process(input, n);
+                let wet = wet.process(input, n);
+                assert_eq!([dry.left, dry.right], [x, -x]);
+                let expected = if n == u64::from(rate / 100) {
+                    0.25
+                } else {
+                    0.0
+                };
+                assert!((wet.left - expected).abs() < 0.0001);
+                assert!((wet.right + expected).abs() < 0.0001);
+            }
+            assert_eq!(
+                crate::effects::EffectRack::prepare(&[effect], rate).latency_samples(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn chorus_spread_splits_stereo_and_synced_phase_repeats() {
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Chorus);
+        effect.wet = 1.0;
+        effect.beat.chorus.sync = LfoSync::L4;
+        effect.beat.chorus.spread = 1.0;
+        effect.beat.chorus.feedback = 0.0;
+        effect.beat.chorus.ensemble = true;
+        let mut original = Chorus::new(&effect.param_values(), 48_000, RackTempo::default());
+        let mut later = Chorus::new(&effect.param_values(), 48_000, RackTempo::default());
+        let mut separated = false;
+        for n in 0..96_000 {
+            let tone = (n as f32 * 0.075).sin() * 0.2;
+            let input = StereoFrame {
+                left: tone,
+                right: tone,
+            };
+            let first = original.process(input, n);
+            let second = later.process(input, n + 24_000);
+            assert!((first.left - second.left).abs() < 0.00002);
+            assert!((first.right - second.right).abs() < 0.00002);
+            separated |= (first.left - first.right).abs() > 0.01;
+        }
+        assert!(separated, "chorus spread must separate a mono source");
     }
 }

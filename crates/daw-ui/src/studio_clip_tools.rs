@@ -153,9 +153,9 @@ impl SliceChoice {
             Self::Equal4 => "4 equal slices",
             Self::Equal8 => "8 equal slices",
             Self::Equal16 => "16 equal slices",
-            Self::GridEighth => "By grid: 1/8 notes",
-            Self::GridSixteenth => "By grid: 1/16 notes",
-            Self::Transients => "By transients",
+            Self::GridEighth => "by grid: 1/8 notes",
+            Self::GridSixteenth => "by grid: 1/16 notes",
+            Self::Transients => "by transients",
         }
     }
 }
@@ -240,6 +240,9 @@ impl Studio {
 
     /// Reverse (or un-reverse) clips. A mixed selection becomes all reversed.
     fn toggle_reverse(&mut self, clips: &[(u64, u64)]) -> bool {
+        if !self.arrangement_tracks_editable(clips.iter().map(|(track, _)| *track)) {
+            return false;
+        }
         let states: Vec<bool> = clips.iter().filter_map(|&(track, clip)| {
             let track = self.project.tracks.iter().find(|t| t.id == track)?;
             match &track.all_clips().find(|c| c.id == clip)?.kind {
@@ -258,7 +261,7 @@ impl Studio {
             }
         }
         self.dirty = true;
-        self.status = if reverse { "Reversed clip" } else { "Clip plays forward again" }.into();
+        self.status = if reverse { "reversed clip" } else { "clip plays forward again" }.into();
         self.restart_for_edit();
         true
     }
@@ -267,10 +270,17 @@ impl Studio {
     /// range, so its length changes with the speed; a Session clip keeps its
     /// loop length.
     fn set_audio_pitch(&mut self, track: u64, clip: u64, semitones: f32, cents: f32) -> bool {
+        if !self.arrangement_tracks_editable([track]) {
+            return false;
+        }
         let session = self.view == View::Session;
         let Some(target) = self.project.track_mut(track)
             .and_then(|t| t.all_clips_mut().find(|c| c.id == clip)) else { return false };
         let ClipKind::Audio(audio) = &mut target.kind else { return false };
+        if audio.warp.as_ref().is_some_and(|warp| warp.map.is_some()) {
+            self.error = Some("use warp pitch to transpose a mapped clip while preserving its timing".into());
+            return false;
+        }
         let semitones = semitones.clamp(-AudioClip::PITCH_RANGE_ST, AudioClip::PITCH_RANGE_ST);
         let cents = cents.clamp(-AudioClip::FINE_RANGE_CENTS, AudioClip::FINE_RANGE_CENTS);
         if audio.pitch_semitones == semitones && audio.fine_cents == cents { return false; }
@@ -290,6 +300,9 @@ impl Studio {
     /// Ctrl+Up / Ctrl+Down on the selected audio clips (+Shift: octaves).
     fn nudge_selected_pitch(&mut self, steps: f32) -> bool {
         let clips = self.selected_audio_clips();
+        if !self.arrangement_tracks_editable(clips.iter().map(|(track, _)| *track)) {
+            return false;
+        }
         let mut changed = false;
         for (track, clip) in clips {
             let current = self.project.tracks.iter().find(|t| t.id == track)
@@ -302,7 +315,7 @@ impl Studio {
                 changed |= self.set_audio_pitch(track, clip, st + steps, cents);
             }
         }
-        if changed { self.status = "Repitched clip (speed and length change together)".into(); }
+        if changed { self.status = "repitched clip (speed and length change together)".into(); }
         changed
     }
 
@@ -312,23 +325,23 @@ impl Studio {
             SliceTarget::Clip { track, clip } => {
                 let found = self.project.tracks.iter().find(|t| t.id == *track)
                     .and_then(|t| t.all_clips().find(|c| c.id == *clip))
-                    .ok_or("That clip no longer exists")?;
+                    .ok_or("that clip no longer exists")?;
                 let ClipKind::Audio(audio) = &found.kind else {
-                    return Err("Only audio clips can be sliced".into());
+                    return Err("only audio clips can be sliced".into());
                 };
                 if audio.reversed {
-                    return Err("Turn Reverse off before slicing this clip".into());
+                    return Err("turn reverse off before slicing this clip".into());
                 }
                 let (audio, start, duration) = (audio.clone(), found.start.ticks(), found.duration.ticks());
                 self.decode_cached(&audio.source)?;
-                let source_len = self.media.get(&audio.source).map_or(0, |m| m.samples.len() as u64);
+                let source_len = self.media.get(&audio.source).map_or(0, |m| m.frames());
                 let rate = audio.playback_rate();
                 let length_frames = self.tick_to_frame(start + duration)
                     .saturating_sub(self.tick_to_frame(start));
                 let from = audio.source_offset_frames.min(source_len);
                 let to = (from + (length_frames as f64 * rate).round() as u64).min(source_len);
                 Ok(SliceSource {
-                    name: audio.source.file_stem().map_or_else(|| "Slices".into(),
+                    name: audio.source.file_stem().map_or_else(|| "slices".into(),
                         |s| s.to_string_lossy().into_owned()),
                     path: audio.source.clone(),
                     region: (from, to),
@@ -340,13 +353,13 @@ impl Studio {
             }
             SliceTarget::Sample(path) => {
                 self.decode_cached(path)?;
-                let len = self.media.get(path).map_or(0, |m| m.samples.len() as u64);
+                let len = self.media.get(path).map_or(0, |m| m.frames());
                 let bar = self.bar_ticks().max(1);
                 let start = self.tick_at_frame(self.playhead_frame) / bar * bar;
                 let start_frame = self.tick_to_frame(start);
                 let end = self.tick_at_frame(start_frame + len);
                 Ok(SliceSource {
-                    name: path.file_stem().map_or_else(|| "Slices".into(),
+                    name: path.file_stem().map_or_else(|| "slices".into(),
                         |s| s.to_string_lossy().into_owned()),
                     path: path.clone(),
                     region: (0, len),
@@ -365,16 +378,16 @@ impl Studio {
         if self.visible_clip_count() >= self.visible_clip_limit()
             || self.project.tracks.len() >= MAX_TRACKS
         {
-            return Err(format!("Limit: at most {} clips and {MAX_TRACKS} tracks",
+            return Err(format!("limit: at most {} clips and {MAX_TRACKS} tracks",
                 self.visible_clip_limit()));
         }
         let source = self.resolve_slice_source(&dialog.target)?;
         let (from, to) = source.region;
         if to <= from {
-            return Err("There is no audio in this clip to slice".into());
+            return Err("there is no audio in this clip to slice".into());
         }
-        let samples = self.media.get(&source.path).map(|m| Arc::clone(&m.samples))
-            .ok_or("The audio is not decoded yet")?;
+        let samples = self.media.get(&source.path)
+            .ok_or("the audio is not decoded yet")?.resident_frames()?;
         let step_frames = |beats: f64| {
             let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO).map_or(120.0, |t| t.bpm());
             60.0 / bpm * f64::from(self.sample_rate) * beats * source.rate
@@ -391,7 +404,7 @@ impl Studio {
         let span = &samples[from as usize..to as usize];
         let starts = daw_engine::slicing::slice_starts(span, self.sample_rate, mode);
         if starts.is_empty() {
-            return Err("There is no audio in this clip to slice".into());
+            return Err("there is no audio in this clip to slice".into());
         }
         // MIDI time is whole ticks (about 25 frames at 120 BPM), so a cut that
         // falls between ticks would replay late or early. Move each cut to the
@@ -439,12 +452,16 @@ impl Studio {
             duration: MusicalTime::from_ticks(source.duration_ticks),
             kind: ClipKind::Midi(midi),
             scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
             groove: None,
+            color: None,
         };
         let session = self.view == View::Session;
         if session {
             let scene = self.project.session.as_ref().and_then(|s| s.scenes.first().copied())
-                .ok_or("Add a scene before slicing in Session")?;
+                .ok_or("add a scene before slicing in session")?;
             let mut clip = clip;
             clip.start = MusicalTime::ZERO;
             track.session_slots.insert(scene, clip);
@@ -458,7 +475,7 @@ impl Studio {
         self.piano_selected = None;
         self.dirty = true;
         self.soundfont_rebuild_pending = true;
-        self.status = format!("Sliced into {} pads on a new DRUM RACK track. Ctrl+Z undoes it.",
+        self.status = format!("sliced into {} pads on a new DRUM RACK track. ctrl+z undoes it.",
             starts.len());
         self.restart_for_edit();
         Ok(())
@@ -469,39 +486,39 @@ impl Studio {
         let Some(mut dialog) = self.slice_dialog.clone() else { return };
         let mut run = false;
         let mut close = false;
-        egui::Window::new("Slice to Drum Rack")
+        eg_window("slice to drum rack")
             .id(egui::Id::new("slice_to_drum_rack"))
             .collapsible(false).resizable(false)
             .show(ctx, |ui| {
-                ui.weak("Cuts the audio into pads on a new DRUM RACK track, with a MIDI clip that plays it back in order. The audio file is not copied or changed.");
+                ui.weak("cuts the audio into pads on a new DRUM RACK track, with a midi clip that plays it back in order. the audio file is not copied or changed.");
                 ui.add_space(4.0);
                 for choice in SliceChoice::ALL {
                     ui.radio_value(&mut dialog.choice, choice, choice.label())
                         .help("SLICE MODE", match choice {
                             SliceChoice::Equal4 | SliceChoice::Equal8 | SliceChoice::Equal16 =>
-                                "Cut into this many slices of the same length.",
+                                "cut into this many slices of the same length.",
                             SliceChoice::GridEighth | SliceChoice::GridSixteenth =>
-                                "Cut at every grid step at the project tempo, up to 16 slices.",
+                                "cut at every grid step at the project tempo, up to 16 slices.",
                             SliceChoice::Transients =>
-                                "Cut where the sound hits: up to 16 slices, at least 50 ms apart.",
+                                "cut where the sound hits: up to 16 slices, at least 50 ms apart.",
                         });
                 }
                 if dialog.choice == SliceChoice::Transients {
                     ui.horizontal(|ui| {
-                        ui.label("Sensitivity");
+                        ui.label("sensitivity");
                         ui.add(egui::Slider::new(&mut dialog.sensitivity, 0.0..=1.0)
                             .fixed_decimals(2))
                             .help("SENSITIVITY",
-                                "Low finds only the loudest hits. High also cuts at quiet bumps.");
+                                "low finds only the loudest hits. high also cuts at quiet bumps.");
                     });
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Slice").help("SLICE",
-                        "Make the DRUM RACK track. Ctrl+Z undoes it in one step.").clicked() {
+                    if ui.button("slice").help("SLICE",
+                        "make the DRUM RACK track. ctrl+z undoes it in one step.").clicked() {
                         run = true;
                     }
-                    if ui.button("Cancel").clicked() { close = true; }
+                    if ui.button("cancel").clicked() { close = true; }
                 });
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
             });
@@ -600,7 +617,11 @@ mod clip_tool_tests {
             duration: MusicalTime::from_ticks(40),
             kind: ClipKind::Audio(AudioClip { source_offset_frames: 200, ..audio(true, 0.0) }),
             scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
         // Split at tick 10: left plays the last 250 source frames, reversed.
@@ -628,7 +649,11 @@ mod clip_tool_tests {
             duration: MusicalTime::from_ticks(40),
             kind: ClipKind::Audio(audio(false, 12.0)),
             scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
             groove: None,
+            color: None,
         });
         project.tracks.push(track);
         let plan = plan_split(250, 10, 0, 40, frame_at).unwrap();
@@ -859,7 +884,7 @@ mod clip_tool_tests {
         // A reversed clip is refused with a plain message.
         studio.toggle_reverse(&[(track, clip)]);
         let error = studio.slice_to_drum_rack(&SliceDialog::new(SliceTarget::Clip { track, clip }));
-        assert!(error.unwrap_err().contains("Reverse"));
+        assert!(error.unwrap_err().contains("reverse"));
         let _ = fs::remove_dir_all(&dir);
     }
 

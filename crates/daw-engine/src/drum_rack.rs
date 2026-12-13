@@ -270,6 +270,8 @@ pub struct DrumRackInstrument {
     shared: DrumRackHandle,
     seen_generation: u32,
     params: DrumRackParams,
+    overrides: [Option<f32>; CELLS],
+    manual_cells: [f32; CELLS],
     note_map: [u8; 128],
     pad_left: [f32; PADS],
     pad_right: [f32; PADS],
@@ -317,6 +319,8 @@ impl DrumRackInstrument {
             samples,
             seen_generation: shared.params.generation(),
             params: shared.params(),
+            overrides: [None; CELLS],
+            manual_cells: shared.params.load(),
             shared,
             note_map: [u8::MAX; 128],
             pad_left: [1.0; PADS],
@@ -372,12 +376,26 @@ impl DrumRackInstrument {
         }
     }
 
+    fn apply_overrides(&mut self) {
+        let mut cells = self.manual_cells;
+        for (cell, value) in cells.iter_mut().zip(&self.overrides) {
+            if let Some(value) = value {
+                *cell = *value;
+            }
+        }
+        let params = DrumRackParams::from_cells(&cells);
+        if params != self.params {
+            self.params = params;
+            self.apply_params();
+        }
+    }
+
     fn refresh_params(&mut self) {
         let generation = self.shared.params.generation();
         if generation != self.seen_generation {
             self.seen_generation = generation;
-            self.params = DrumRackParams::from_cells(&self.shared.params.load());
-            self.apply_params();
+            self.manual_cells = self.shared.params.load();
+            self.apply_overrides();
         }
     }
 
@@ -454,6 +472,21 @@ impl DrumRackInstrument {
 }
 
 impl Instrument for DrumRackInstrument {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.params.to_cells().get(param).copied()
+    }
+    fn set_native_automation_frame(&mut self, values: &[Option<f32>]) {
+        self.overrides.fill(None);
+        for (dst, value) in self.overrides.iter_mut().zip(values) {
+            *dst = *value;
+        }
+        self.refresh_params();
+        self.apply_overrides();
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        self.shared.params.load().get(param).copied()
+    }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.refresh_params();
         let smooth = self.smooth;

@@ -713,10 +713,14 @@ fn run_stream(
     config.capture.active.store(true, Ordering::Release);
     let info = DriverInfo {
         backend: "PipeWire".into(),
+        device_id: device.clone(),
         device,
         sample_rate: rate,
         channels: 2,
+        physical_output_channels: 0,
         requested_fixed_buffer_frames: config.fixed_quantum.then_some(frames),
+        jack_buffer_frames_at_open: None,
+        jack_route: None,
         rt_scheduling: PriorityStatus::Unavailable,
         render_workers: 0,
     };

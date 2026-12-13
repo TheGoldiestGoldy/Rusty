@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use daw_engine::dither::DitherMode;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportRange {
+    Song,
+    Loop,
+    Selection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportContent {
+    Mix,
+    Stems,
+    Selected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportNormalize {
+    Off,
+    Peak,
+    Loudness,
+}
+
+#[derive(Clone)]
+struct ExportOptions {
+    content: ExportContent,
+    range: ExportRange,
+    format: ExportFormat,
+    tracks: HashSet<u64>,
+    with_master: bool,
+    rate: Option<u32>,
+    dither: DitherMode,
+    normalize: ExportNormalize,
+    target_lufs: f64,
+    mp3_bitrate: u16,
+    until_silence: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            content: ExportContent::Mix,
+            range: ExportRange::Song,
+            format: ExportFormat::WavFloat,
+            tracks: HashSet::new(),
+            with_master: false,
+            rate: None,
+            dither: DitherMode::Truncation,
+            normalize: ExportNormalize::Off,
+            target_lufs: -14.0,
+            mp3_bitrate: 320,
+            until_silence: false,
+        }
+    }
+}
+
+struct ExportOutput {
+    channel: Option<u64>,
+    name: String,
+}
+
+#[derive(Clone, Copy)]
+struct ExportMeasurement {
+    peak: f32,
+    lufs: Option<f64>,
+}
+
+enum ExportStep {
+    Rendered(u64),
+    Encoded(ExportMeasurement),
+}
+
+struct ArrangementExportJob {
+    options: ExportOptions,
+    project: Project,
+    rate: u32,
+    project_path: Option<PathBuf>,
+    start: u64,
+    end: u64,
+    outputs: Vec<ExportOutput>,
+    rendered: Vec<u64>,
+    completed: Vec<ExportMeasurement>,
+    stage: PathBuf,
+    destination: PathBuf,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
+    result: Option<export_mpsc::Receiver<Result<ExportStep, String>>>,
+}
+
+impl Drop for ArrangementExportJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        let _ = fs::remove_dir_all(&self.stage);
+    }
+}
+
+fn export_media_name(name: &str, max_bytes: usize) -> String {
+    let mut safe = String::new();
+    for character in name.chars() {
+        let character = if character.is_control() || matches!(character, '/' | '\\' | ':') {
+            '_'
+        } else {
+            character
+        };
+        if safe.len() + character.len_utf8() > max_bytes {
+            break;
+        }
+        safe.push(character);
+    }
+    let safe = safe.trim_matches([' ', '.']);
+    if safe.is_empty() {
+        "untitled".into()
+    } else {
+        safe.to_owned()
+    }
+}
+
+impl Studio {
+    fn open_arrangement_export(&mut self) {
+        if self.export_job.is_some()
+            || self.track_print_job.is_some()
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+        {
+            self.error = Some("finish recording or the current render first".into());
+            return;
+        }
+        self.export_summary = None;
+        let direct = self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| track.group_id.is_none());
+        self.export_dialog = Some(ExportOptions {
+            tracks: direct.map(|track| track.id).collect(),
+            ..ExportOptions::default()
+        });
+    }
+
+    fn arrangement_export_window(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.export_job {
+            eg_window("exporting")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let position = job.rendered.len() + job.completed.len();
+                    let steps = job.outputs.len() * if job.options.until_silence { 2 } else { 1 };
+                    let progress = job.progress.load(Ordering::Relaxed) as f32 / 1000.0;
+                    ui.add(
+                        egui::ProgressBar::new((position as f32 + progress) / steps as f32)
+                            .text(format!("{} / {}", position + 1, steps)),
+                    );
+                    if ui
+                        .button("cancel")
+                        .help(
+                            "CANCEL EXPORT",
+                            "stop rendering and discard the staged files.",
+                        )
+                        .clicked()
+                    {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                });
+        }
+        if let Some(summary) = &self.export_summary {
+            let mut open = true;
+            eg_window("export complete")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("measured from the exported files");
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("export-measurements")
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.strong("file");
+                                    ui.strong("true peak");
+                                    ui.strong("loudness");
+                                    ui.end_row();
+                                    for (name, measure) in summary {
+                                        ui.label(name);
+                                        let dbtp = if measure.peak > 0.0 {
+                                            format!("{:.1} dBTP", 20.0 * measure.peak.log10())
+                                        } else {
+                                            "−∞ dBTP".into()
+                                        };
+                                        ui.label(dbtp);
+                                        ui.label(measure.lufs.map_or_else(
+                                            || "—".into(),
+                                            |lufs| format!("{lufs:.1} LUFS"),
+                                        ));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+            if !open {
+                self.export_summary = None;
+            }
+        }
+        let Some(mut options) = self.export_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut export = false;
+        eg_window("export arrangement").open(&mut open).collapsible(false).show(ctx, |ui| {
+            egui::ComboBox::from_id_salt("export-format").selected_text(options.format.label()).show_ui(ui, |ui| {
+                for format in ExportFormat::ALL {
+                    if ui.selectable_value(&mut options.format, format, format.label()).changed() {
+                        options.dither = if format.bits() == Some(16) { DitherMode::Tpdf } else { DitherMode::Truncation };
+                        if format == ExportFormat::Midi && options.content == ExportContent::Stems {
+                            options.content = ExportContent::Mix;
+                        }
+                    }
+                }
+            }).response.help("EXPORT FORMAT", "choose pcm, lossless compressed audio, mp3 or standard midi.");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut options.content, ExportContent::Mix, if options.format == ExportFormat::Midi { "all midi tracks" } else { "mixdown" }).help("MIXDOWN", "export one file from the master output.");
+                if options.format != ExportFormat::Midi {
+                    ui.selectable_value(&mut options.content, ExportContent::Stems, "stems").help("STEMS", "export one file per checked channel.");
+                }
+                ui.selectable_value(&mut options.content, ExportContent::Selected, if options.format == ExportFormat::Midi { "selected clip" } else { "selected tracks" }).help("SELECTION", "use the current arrangement selection.");
+            });
+            if options.format != ExportFormat::Midi {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut options.range, ExportRange::Song, "whole song").help("WHOLE SONG", "start at the beginning and render all arrangement clips.");
+                    ui.selectable_value(&mut options.range, ExportRange::Loop, "loop bracket").help("LOOP BRACKET", "render between the arrangement loop markers.");
+                    ui.selectable_value(&mut options.range, ExportRange::Selection, "selected clip range").help("SELECTED CLIP RANGE", "render from the earliest selected clip start to the latest selected clip end.");
+                });
+                if options.content != ExportContent::Mix {
+                    ui.checkbox(&mut options.with_master, "include master chain").help("MASTER CHAIN",
+                        "process each file separately through the master fader and effects.");
+                }
+                if options.content == ExportContent::Stems {
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                        for track in &self.project.tracks {
+                            let mut enabled = options.tracks.contains(&track.id);
+                            if ui.checkbox(&mut enabled, &track.name)
+                                .help("CHANNEL STEM", "include this channel. a group stem already contains its children.")
+                                .changed() {
+                                if enabled { options.tracks.insert(track.id); }
+                                else { options.tracks.remove(&track.id); }
+                            }
+                        }
+                    });
+                }
+                ui.add_enabled(options.range == ExportRange::Song,
+                    egui::Checkbox::new(&mut options.until_silence, "render tail until silence (max 10 s)"))
+                    .help("RENDER TAIL", "keep audio after the whole song up to ten seconds. stems share the longest tail.");
+                ui.horizontal(|ui| {
+                    ui.label("sample rate");
+                    egui::ComboBox::from_id_salt("export-rate")
+                        .selected_text(options.rate.map_or_else(|| "project".into(), |rate| format!("{rate} Hz")))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut options.rate, None, "project");
+                            for rate in [44_100, 48_000, 96_000] {
+                                ui.selectable_value(&mut options.rate, Some(rate), format!("{rate} Hz"));
+                            }
+                        }).response.help("SAMPLE RATE", "choose the project sample rate or resample the exported audio.");
+                });
+                if options.format == ExportFormat::Mp3Cbr {
+                    egui::ComboBox::from_id_salt("export-mp3-bitrate")
+                        .selected_text(format!("{} kbps", options.mp3_bitrate))
+                        .show_ui(ui, |ui| {
+                            for bitrate in [128, 160, 192, 224, 256, 320] {
+                                ui.selectable_value(&mut options.mp3_bitrate, bitrate, format!("{bitrate} kbps"));
+                            }
+                        }).response.help("MP3 BITRATE", "choose a constant mp3 bitrate.");
+
+                }
+                if options.format.bits().is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label("dither");
+                        ui.selectable_value(&mut options.dither, DitherMode::Truncation, "off").help("DITHER OFF", "quantize without adding noise.");
+                        ui.selectable_value(&mut options.dither, DitherMode::Tpdf, eg_legend("TPDF")).help("TPDF", "add low-level noise to decorrelate quantization distortion.");
+                        ui.selectable_value(&mut options.dither, DitherMode::TpdfShaped, "noise shaped").help("NOISE SHAPED", "move more of the quantization noise toward higher frequencies.");
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("normalize");
+                    ui.selectable_value(&mut options.normalize, ExportNormalize::Off, "off").help("NORMALIZE OFF", "keep the rendered level.");
+                    ui.selectable_value(&mut options.normalize, ExportNormalize::Peak, "−0.1 dBTP").help("TRUE PEAK", "set an estimated true peak of −0.1 dbtp.");
+                    ui.selectable_value(&mut options.normalize, ExportNormalize::Loudness, eg_legend("LUFS")).help("LOUDNESS", "match an integrated loudness target within the true-peak ceiling.");
+                    if options.normalize == ExportNormalize::Loudness {
+                        ui.add(egui::DragValue::new(&mut options.target_lufs).range(-70.0..=0.0).speed(0.1).suffix(" LUFS")).help("LOUDNESS TARGET", "set the target integrated loudness.");
+                    }
+                });
+            }
+            export = ui.button(if options.format == ExportFormat::Midi { "save midi…" } else { "choose folder and export…" }).help("START EXPORT", "choose where to save the exported files.").clicked();
+        });
+        if export && options.format == ExportFormat::Midi {
+            self.export_midi_file(options.content != ExportContent::Selected);
+        } else if export {
+            match self.start_arrangement_export(options.clone()) {
+                Ok(true) => {}
+                Ok(false) => self.export_dialog = Some(options),
+                Err(error) => {
+                    self.error = Some(error);
+                    self.export_dialog = Some(options);
+                }
+            }
+        } else if open {
+            self.export_dialog = Some(options);
+        }
+    }
+
+    fn arrangement_export_selection(&self) -> Option<(i64, i64)> {
+        if self.view != View::Arrangement {
+            return None;
+        }
+        let mut clips = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|clip| {
+                self.arrangement_selection.contains(&clip.id) || self.selected_clip == Some(clip.id)
+            });
+        let clip = clips.next()?;
+        let start = clip.start.ticks();
+        let end = start.saturating_add(clip.duration.ticks());
+        Some(clips.fold((start, end), |(first, last), clip| {
+            let start = clip.start.ticks();
+            (
+                first.min(start),
+                last.max(start.saturating_add(clip.duration.ticks())),
+            )
+        }))
+    }
+
+    fn start_arrangement_export(&mut self, mut options: ExportOptions) -> Result<bool, String> {
+        if self.export_job.is_some()
+            || self.track_print_job.is_some()
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+        {
+            return Err("finish recording or the current render first".into());
+        }
+        options.until_silence &= options.range == ExportRange::Song;
+        let (start, end) = match options.range {
+            ExportRange::Song => {
+                let paths = self
+                    .project
+                    .tracks
+                    .iter()
+                    .filter_map(|track| track.frozen.as_ref())
+                    .map(|frozen| self.frozen_media_path(frozen))
+                    .collect();
+                let frozen = self.frozen_end_frame(paths)?;
+                let song = (self.max_project_seconds().max(0.2) * f64::from(self.sample_rate))
+                    .ceil() as u64;
+                (0, song.max(frozen))
+            }
+            ExportRange::Loop => {
+                let bracket = self
+                    .project
+                    .arrangement_loop
+                    .filter(|bracket| bracket.is_valid())
+                    .ok_or("set an arrangement loop bracket")?;
+                (
+                    self.tick_to_frame(bracket.start.ticks()),
+                    self.tick_to_frame(bracket.end.ticks()),
+                )
+            }
+            ExportRange::Selection => {
+                let bounds = self
+                    .arrangement_export_selection()
+                    .ok_or("select arrangement clips for the export range")?;
+                (self.tick_to_frame(bounds.0), self.tick_to_frame(bounds.1))
+            }
+        };
+        if start >= end {
+            return Err("nothing to export in the chosen range".into());
+        }
+        let rate = options.rate.unwrap_or(self.sample_rate);
+        if matches!(options.format, ExportFormat::Mp3V0 | ExportFormat::Mp3Cbr)
+            && ![32_000, 44_100, 48_000].contains(&rate)
+        {
+            return Err("choose 44.1 kHz or 48 kHz for mp3 export".into());
+        }
+        let title = export_media_name(&self.project.name, 112);
+        let extension = options.format.extension();
+        let selection = |clip: &Clip| {
+            self.arrangement_selection.contains(&clip.id) || self.selected_clip == Some(clip.id)
+        };
+        let mut outputs = Vec::new();
+        if options.content == ExportContent::Mix {
+            outputs.push(ExportOutput {
+                channel: None,
+                name: format!("{title}.{extension}"),
+            });
+        } else {
+            for track in &self.project.tracks {
+                let enabled = match options.content {
+                    ExportContent::Selected => {
+                        self.selected_track == Some(track.id)
+                            || self.selected_tracks.contains(&track.id)
+                            || track.clips.iter().any(selection)
+                    }
+                    ExportContent::Stems => options.tracks.contains(&track.id),
+                    ExportContent::Mix => false,
+                };
+                if !enabled {
+                    continue;
+                }
+                let base = format!("{title} - {}", export_media_name(&track.name, 112));
+                let mut name = format!("{base}.{extension}");
+                for index in 2.. {
+                    if !outputs.iter().any(|output| output.name == name) {
+                        break;
+                    }
+                    name = format!("{base} {index}.{extension}");
+                }
+                outputs.push(ExportOutput {
+                    channel: Some(track.id),
+                    name,
+                });
+            }
+        }
+        if outputs.is_empty() {
+            return Err("select one or more channels to export".into());
+        }
+        let folder = Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=Export folder"])
+            .output()
+            .map_err(|error| format!("open folder chooser: {error}"))?;
+        if !folder.status.success() {
+            return Ok(false);
+        }
+        let destination =
+            PathBuf::from(String::from_utf8_lossy(&folder.stdout).trim_end_matches(['\n', '\r']));
+        if outputs
+            .iter()
+            .any(|output| destination.join(&output.name).exists())
+        {
+            return Err("an output file already exists. choose a different folder.".into());
+        }
+        self.error = None;
+        self.capture_live_plugin_states(None);
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos());
+        let stage = destination.join(format!(".rusty-export-{}-{stamp}", std::process::id()));
+        fs::create_dir(&stage).map_err(export_error)?;
+        self.export_job = Some(ArrangementExportJob {
+            options,
+            project: self.project.clone(),
+            rate: self.sample_rate,
+            project_path: self.project_path.clone(),
+            start,
+            end,
+            outputs,
+            rendered: Vec::new(),
+            completed: Vec::new(),
+            stage,
+            destination,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(AtomicU64::new(0)),
+            result: None,
+        });
+        Ok(true)
+    }
+
+    fn poll_arrangement_export(&mut self) {
+        let Some(mut job) = self.export_job.take() else {
+            return;
+        };
+        let result = if let Some(receiver) = &job.result {
+            match receiver.try_recv() {
+                Ok(Ok(step)) => {
+                    match step {
+                        ExportStep::Rendered(frames) => job.rendered.push(frames),
+                        ExportStep::Encoded(summary) => job.completed.push(summary),
+                    }
+                    job.result = None;
+                    Ok(())
+                }
+                Ok(Err(error)) => Err(error),
+                Err(export_mpsc::TryRecvError::Empty) => {
+                    self.export_job = Some(job);
+                    return;
+                }
+                Err(export_mpsc::TryRecvError::Disconnected) => {
+                    Err("export worker disconnected".into())
+                }
+            }
+        } else {
+            Ok(())
+        };
+        let result = result.and_then(|()| export_cancelled(&job.cancel));
+        let result = if result.is_ok() && job.completed.len() < job.outputs.len() {
+            match self.launch_export_output(&mut job) {
+                Ok(()) => {
+                    self.export_job = Some(job);
+                    return;
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            result.and_then(|()| publish_export_outputs(&job))
+        };
+        match result {
+            Ok(()) => {
+                self.status = format!("exported {} file(s)", job.outputs.len());
+                self.export_summary = Some(
+                    job.outputs
+                        .iter()
+                        .zip(&job.completed)
+                        .map(|(output, measurement)| (output.name.clone(), *measurement))
+                        .collect(),
+                );
+            }
+            Err(error) => {
+                self.status = if job.cancel.load(Ordering::Relaxed) {
+                    "export cancelled".into()
+                } else {
+                    "export failed".into()
+                };
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn launch_export_output(&mut self, job: &mut ArrangementExportJob) -> Result<(), String> {
+        if self.sample_rate != job.rate || self.project_path != job.project_path {
+            return Err("the project path or sample rate changed during export".into());
+        }
+        let options = job.options.clone();
+        let tail_mode = options.until_silence;
+        let encode_staged = tail_mode && job.rendered.len() == job.outputs.len();
+        let index = if tail_mode && !encode_staged {
+            job.rendered.len()
+        } else {
+            job.completed.len()
+        };
+        let output = &job.outputs[index];
+        let path = job.stage.join(&output.name);
+        let pcm = job.stage.join(format!(".source-{index}.wav"));
+        let source_rate = job.rate;
+        let cancel = Arc::clone(&job.cancel);
+        job.progress.store(0, Ordering::Relaxed);
+        let (sender, receiver) = export_mpsc::channel();
+        if encode_staged {
+            let frames = job
+                .rendered
+                .iter()
+                .copied()
+                .max()
+                .ok_or("missing staged audio")?;
+            std::thread::spawn(move || {
+                let result = write_export_pcm(
+                    &pcm,
+                    &path,
+                    frames,
+                    options.rate.unwrap_or(source_rate),
+                    &options,
+                    &cancel,
+                )
+                .map(ExportStep::Encoded);
+                let _ = fs::remove_file(pcm);
+                let _ = sender.send(result);
+            });
+            job.result = Some(receiver);
+            return Ok(());
+        }
+        let mut project = job.project.clone();
+        if output.channel.is_some() && !options.with_master {
+            project.master = Default::default();
+        }
+        let previous = std::mem::replace(&mut self.project, project);
+        let view = std::mem::replace(&mut self.view, View::Arrangement);
+        let compiled = self.compiled_plugin_export_channel(output.channel);
+        let schedule = self.arrangement_schedule_with_routes(&self.offline_routes);
+        self.view = view;
+        self.project = previous;
+        let compiled = compiled?;
+        let tail = match (tail_mode, options.range) {
+            (true, _) => (u64::from(source_rate) * 10).max(compiled.tail_frames),
+            (_, ExportRange::Song) => compiled.tail_frames + u64::from(source_rate) / 2,
+            _ => 0,
+        };
+        let start = job.start;
+        let nominal = job.end - start;
+        let frames = nominal.saturating_add(tail);
+        if frames > MAX_WAV_FRAMES {
+            discard_plugin_export(compiled);
+            return Err("render exceeds the wav staging size limit".into());
+        }
+        let progress = Arc::clone(&job.progress);
+        let unclamped = output.channel.is_some() || options.normalize != ExportNormalize::Off;
+        job.result = Some(receiver);
+        std::thread::spawn(move || {
+            let result = (|| {
+                let mut writer =
+                    match hound::WavWriter::create(&pcm, export_wav_spec(source_rate, None)) {
+                        Ok(writer) => writer,
+                        Err(error) => {
+                            discard_plugin_export(compiled);
+                            return Err(error.to_string());
+                        }
+                    };
+                let mut written = 0;
+                let mut last_audible = nominal;
+                stream_export(compiled, &schedule, start, frames, unclamped, |samples| {
+                    export_cancelled(&cancel)?;
+                    for pair in samples.chunks_exact(2) {
+                        writer.write_sample(pair[0]).map_err(export_error)?;
+                        writer.write_sample(pair[1]).map_err(export_error)?;
+                        written += 1;
+                        if written > nominal && pair.iter().any(|sample| sample.abs() > 0.0001) {
+                            last_audible = written;
+                        }
+                    }
+                    let scale = if tail_mode { 1000 } else { 750 };
+                    progress.store(written.saturating_mul(scale) / frames, Ordering::Relaxed);
+                    Ok(())
+                })?;
+                writer.finalize().map_err(export_error)?;
+                if tail_mode {
+                    let end = if last_audible > nominal {
+                        (last_audible + u64::from(source_rate) / 10).min(frames)
+                    } else {
+                        nominal
+                    };
+                    Ok(ExportStep::Rendered(end))
+                } else {
+                    let result = write_export_pcm(
+                        &pcm,
+                        &path,
+                        frames,
+                        options.rate.unwrap_or(source_rate),
+                        &options,
+                        &cancel,
+                    )
+                    .map(ExportStep::Encoded);
+                    let _ = fs::remove_file(pcm);
+                    result
+                }
+            })();
+            let _ = sender.send(result);
+        });
+        Ok(())
+    }
+}
+
+fn publish_export_outputs(job: &ArrangementExportJob) -> Result<(), String> {
+    let mut published = Vec::new();
+    for output in &job.outputs {
+        let destination = job.destination.join(&output.name);
+        if let Err(error) = fs::hard_link(job.stage.join(&output.name), &destination) {
+            for path in published {
+                let _ = fs::remove_file(path);
+            }
+            return Err(format!("publish {}: {error}", output.name));
+        }
+        published.push(destination);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod export_job_tests {
+    use super::*;
+
+    #[test]
+    fn stem_job_preserves_common_tail_and_cancel_discards_every_file() {
+        let directory =
+            std::env::temp_dir().join(format!("rusty-export-job-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("export job", Tempo::default());
+        let wav = directory.join("fixture.wav");
+        write_export_wav(
+            &wav,
+            48_000,
+            None,
+            DitherMode::Truncation,
+            std::iter::once(Ok(vec![0.25; 4096])),
+        )
+        .unwrap();
+        for (track_id, start, end) in [(1, 0, 90), (2, 20, 100)] {
+            let mut track = Track::new(track_id, format!("Track {track_id}"), TrackKind::Audio);
+            track
+                .clips
+                .push(printed_clip(track_id + 2, wav.clone(), start, end));
+            studio.project.tracks.push(track);
+        }
+
+        for (index, cancelled) in [true, false].into_iter().enumerate() {
+            let stage = directory.join(format!(".stage-{index}"));
+            fs::create_dir(&stage).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            studio.export_job = Some(ArrangementExportJob {
+                options: ExportOptions {
+                    content: ExportContent::Stems,
+                    until_silence: true,
+                    ..ExportOptions::default()
+                },
+                project: studio.project.clone(),
+                rate: 48_000,
+                project_path: None,
+                start: 0,
+                end: 1000,
+                outputs: [1, 2]
+                    .into_iter()
+                    .map(|id| ExportOutput {
+                        channel: Some(id),
+                        name: format!("stem-{id}.wav"),
+                    })
+                    .collect(),
+                rendered: Vec::new(),
+                completed: Vec::new(),
+                stage: stage.clone(),
+                destination: directory.clone(),
+                cancel: Arc::clone(&cancel),
+                progress: Arc::new(AtomicU64::new(0)),
+                result: None,
+            });
+            studio.poll_arrangement_export();
+            cancel.store(cancelled, Ordering::Relaxed);
+            let limit = Instant::now() + Duration::from_secs(8);
+            while studio.export_job.is_some() {
+                assert!(Instant::now() < limit, "export timed out");
+                studio.poll_arrangement_export();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!stage.exists());
+            if cancelled {
+                assert_eq!(studio.status, "export cancelled");
+                assert!(!directory.join("stem-1.wav").exists());
+                assert!(!directory.join("stem-2.wav").exists());
+            } else {
+                let durations: Vec<_> = (1..=2)
+                    .map(|id| {
+                        hound::WavReader::open(directory.join(format!("stem-{id}.wav")))
+                            .unwrap()
+                            .duration()
+                    })
+                    .collect();
+                assert_eq!(durations, [7300, 7300]);
+                assert_eq!(studio.export_summary.as_ref().unwrap().len(), 2);
+            }
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+}

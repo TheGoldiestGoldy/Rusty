@@ -8,7 +8,7 @@
 
 ```text
 UI / control thread
-  Project model -> graph compile -> predecode audio into RAM
+  Project model -> graph compile -> prepare resident PCM or read-ahead voices
      -> rtrb SPSC Controller -> ScheduledCommand{absolute engine_frame}
                                     |
                                     v
@@ -17,7 +17,7 @@ UI / control thread
                                     |
                                     v
                         CPAL native f32 stream
-                   ALSA / PulseAudio / JACK (PipeWire)
+                   ALSA / PulseAudio / JACK
                                     |
                                     v
                        device graph -> hardware output
@@ -43,8 +43,9 @@ UI / control thread
   available for reuse until removal. Streamed handles offer checksummed blocking PCM reads and on-disk waveform
   peaks at 256 frames per bucket with fourfold mip levels. These APIs run off
   the audio callback.
-  Arrangement, Session, waveform drawing, recording and export still use the
-  existing application paths until the later integration stages.
+  The app uses this loader for Arrangement, Session and waveform overviews.
+  Finalized session-rate WAVs also support direct playback. Offline export
+  still materializes PCM.
 
 - Launch 24C adds one normal-priority disk reader and one SPSC ring per
   playback voice. Each ring covers two seconds of source frames plus segment
@@ -71,7 +72,12 @@ UI / control thread
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.
 - Simple built-in 16-voice sine synth; not a production sample/synthesis engine.
 - PCM output through CPAL 0.18.2; enumerates native **ALSA**, **PulseAudio**, **JACK** hosts where present.
-- Driver validates 44.1, 48, 88.2 and 96 kHz requests. Choose 32–2048 frames in Settings > AUDIO or Audio / MIDI Devices. Rusty saves an explicit buffer in `~/.config/rustie/audio-buffer-frames`. JACK and PipeWire-JACK use the server's buffer. Native PipeWire requests a fixed quantum only when a buffer was explicitly chosen.
+- Driver validates 44.1, 48, 88.2 and 96 kHz requests. For ALSA and PulseAudio, Audio Settings offers a buffer preference from 32 to 2048 frames, saved in `~/.config/rustie/audio-buffer-frames`. When JACK is selected, Rusty follows the server's sample rate and period. The server must already be running.
+- JACK capture uses two named CPAL input ports, initially connected to the server's system capture pair when present. Choose **JACK capture (stereo)** in Devices, then select stereo or a single channel. A saved input from another backend needs to be changed explicitly. JACK connections can also be inspected and patched in the server's routing tools.
+- Direct ALSA and JACK streams can expose more than one stereo pair. The capture selector offers each verified mono channel and complete pair. Mixer output choices route the master mix, individual tracks or returns to a physical pair. Direct paths honor mixer gains and processing, and the engine aligns the physical terminal buses with the master. An unmatched odd output channel remains silent.
+- Physical outputs and higher input assignments apply to the current project session. The versioned project keeps existing stereo and first-pair input fields and offline export still renders the normal stereo mix. To measure or apply an input offset, use the first master output pair.
+- Audio Settings shows the selected driver and actual output. An explicit ALSA PCM selection is stored in app preferences and opens only that route. ALSA card IDs and PCM numbers keep a pinned device distinct from another card occupying the old numeric slot. A configured default may still refer to a changing route.
+- Rusty queries JACK connections through a short-lived control process. Isolating the probe keeps JACK2 client cleanup during shutdown separate from the live CPAL streams. A missing known connection stops the affected recording or playback and finalizes audio already queued. When the endpoints return, start a new take or press Play to restore the previous connections once. If a peer is gone for good, choose **Use JACK default connections** in Audio Settings. A JACK graph without system auto-connections can be patched manually. Rusty displays the first observed peers once they connect.
 - Build with `cargo build --release --locked -p daw-ui --features native-pipewire` to enable **PIPEWIRE (new)** in Settings > AUDIO after the background connection check. The stereo route follows the server's default endpoints. Set `RUSTY_PIPEWIRE_OUTPUT` or `RUSTY_PIPEWIRE_INPUT` to an exact PipeWire `node.name` to pin an endpoint for that launch. The native graph rate must match the app rate. AUTO starts at 48 kHz on a cold native launch.
 - For a native input take, use a track with Auto input or a saved input matching the explicit native input name. The stereo pair feeds monitoring and WAV capture. Count-in and punch use the renderer's sample boundaries. Rusty places the take at the first accepted sample and saves the contiguous portion if capture is interrupted. Playback continues when the source is missing. If the native output cannot start, the app displays the fallback driver and reason and tries PulseAudio, ALSA and JACK in that order. Restart Audio retries the saved choice.
 - Atomic callback count, rendered/project frames, command overflows, generated peak, block peak, *predicted callback-to-output delay*.
@@ -163,8 +169,19 @@ control pipe, which lets the bridge drain a state larger than the pipe buffer.
 The bridge keeps the original playback block sequence through the exchange.
 An unrecoverable deadline or control-frame error ends the child stream and
 uses the existing aligned dry path. VST3 and offline rendering use the existing
-pipe transport. The bridge delay remains 512 frames while the lower delay and
-transport headers await qualification.
+pipe transport. Both live worker formats receive transport at each 128-frame
+worker block start. CLAP gets the transport event and VST3 gets the
+corresponding process context, including bar, loop, and record state.
+
+A worker can report changed latency and tail with its audio reply. The
+engine takes latency from the reply it actually plays and adjusts preallocated
+compensation on parallel audio, sends, sidechains, and hardware outputs.
+The DAW transport keeps running while the worker handles a plug-in lifecycle
+change. The bridge still has a fixed 512-frame delay. Changes beyond the
+graph's reserved history can lose alignment and cause export to fail.
+Compensated export writes project frames in order and preserves dry audio
+where a latency decrease causes the wet path to skip a position. Export
+length still uses the tail measured when its fresh workers start.
 
 
 ## Live parameters and state-preserving swaps (marathon 05)
@@ -181,6 +198,14 @@ Chase (seek, play from stop, loop wrap, graph adoption) restores controller and 
 
 An edit that changes only the schedule (automation, groove) sends a new sequencer with `Controller::replace_sequencer` instead of a new graph. The callback hands over note by note (`ArrangementSequencer::take_over`): notes held in both keep sounding, others are released or struck. Sequencers carry a revision, and the engine never trades one for an older one, so a live graph swap compiled before an automation edit cannot bring back the old schedule. Old sequencers come back to the control thread through their own retire ring.
 
+## MIDI effects (brief 170)
+
+Every MIDI track node has a fixed-capacity `MidiFxChain` immediately before its instrument. The chain accepts exact-frame MIDI input, drains generated events before the instrument is sampled in both frame and worker-block rendering, and uses the same graph compiler for Arrangement, live input, Session clips and offline export. Its seven bounded devices are ARP, CHORD, SCALE, NOTE LEN, RANDOM, VELOCITY and PITCH; generated/pending events live in stack-owned buffers (`MIDI_FX_MAX_OUTPUT = 64`, `MIDI_FX_MAX_PENDING = 256`, seven devices) and the dense-chain release `rt_no_alloc` guard passes.
+
+MIDI-FX UIDs participate in the existing stable automation identity and channel-copy repair. Device parameters are physical-range metadata in `daw_core::params`, so Arrangement DeviceParam lanes address the same values as the cards, including Hold and Curve segments. A compatible rebuild keeps the voices and pending events, including gates and strums queued directly for the instrument. CHORD keeps the pitches of each held input so an interval edit only affects new strikes. An order/add/remove/bypass change starts a fresh source; an adopted plug-in bridge receives all-notes-off before the sequencer restores held input. Stop also clears MIDI FX in a fading graph. Arrangement loop wrap releases voices on MIDI-FX nodes and clears their held and pending events before chasing the loop start. Session clip events are routed through the chain before instrument/effect delivery, including clip-switch controller resets.
+
+`tests/midi_fx_lifecycle.rs` exercises stop, loop wrap, live edits and device removal through allocation-guarded render callbacks. `studio_export.rs` compares seeded RANDOM and NOTE LEN with authored automation through independent playback and WAV export compiles, sample for sample.
+
 ## Offline export (maturity 2, second stage)
 
 `daw_engine::render_offline` (`crates/daw-engine/src/offline.rs`) renders a graph through a fresh `RenderEngine` with the same block path as playback: its sequencer, automation ramps, controller lanes, loop seam and the output clamp. It plays from frame 0, applies setup commands first (export mutes the metronome), and hands the caller interleaved chunks of at most `OFFLINE_BLOCK` (1,024) frames, so `render_mix_to_wav` streams to the WAV writer and memory stays bounded. Worker threads come from `RenderPool::start_offline`: normal priority, never real-time, so an export cannot starve live playback. The output is bit-identical to a playback capture whatever the buffer sizes (test `export_is_sample_identical_to_playback_and_carries_automation`). `examples/export_bench.rs` times a 5-minute 40-track song.
@@ -189,7 +214,88 @@ Launch 02A adds plug-in parameters to the same bridge. After readiness each work
 
 Launch 02B automates those parameters from the arrangement sequencer. A `PluginParam { insert_uid, param_id }` lane compiles to an `AutomationCurve` with `AutomationParam::Plugin` on the node that carries the track's plug-ins; the sequencer emits `SetPluginParam`/`RampPluginParam` like gain and pan, and the graph routes them to the live bridge whose key is the insert's uid. `LivePluginEffect::automate` runs up to 8 ramps per insert: a value every 32 frames and the exact end value on the end frame, so a step reaches the plug-in at its own sample offset. A segment that starts where another ends finishes the old one first. Seek drops running ramps; the chase sets each lane's value and restarts its ramp. `plugin_parameter_automation_lane_plays_chases_and_wraps_without_allocating` guards it.
 
+Launch 03A adds separate worker main and audio threads, X11/XWayland native editors, timer/fd support and stopped-transport control packets. CLAP uses `gui`; VST3 uses `IPlugView`/`IRunLoop`. The DAW callback remains isolated. The VST3 worker uses a scoped processing handle alongside an owner-thread controller and view. The owner joins the audio worker before stopping processing and tearing down the instance and module.
+
+State capture and parameter formatting run on the VST3 owner thread. The audio thread queues work after processing and includes completed results in later replies. The parent forwards PCM before reading VST3 reply trailers and correlates snapshots across idle polls and timed-out saves. A completed control payload still shares the pipe and can delay subsequent blocks. The Xvfb fixture checks wet PCM and counts late blocks and substitutions separately through 20 attach/close cycles for each dual- and single-component effect/instrument layout.
+
+CLAP pipe and shared-memory workers also collect completed control results without waiting. The bridge forwards PCM before reading trailers. A shared audio slot announces attached editor, state and parameter trailers so active playback does not depend on an idle control poll.
+
 Stage 03c compiles enabled CLAP/VST3 inserts into that same Arrangement graph with fresh isolated worker processes. Before compilation the UI captures the running instances' current opaque state; each fresh worker restores the matching saved class/state. Unlike the callback, an offline bridge waits for each 128-frame response with a five-second deadline. Node latency remains the sum of every 512-frame bridge and plug-in-reported latency, so normal graph PDC aligns parallel audio and sidechain routes. The WAV writer renders and discards the longest latency path, then writes the song plus the longest summed finite track-to-group tail. CLAP tail length comes from `clap.tail`; VST3 uses its host report. Infinite tails, activation/state errors and any offline fallback fail the export and delete its partial file. The realtime callback keeps the lock-free behavior and release allocation guards it had before this stage.
+
+Launch 13 adds a streamed export pipeline. The default 32-bit float mix runs through the playback clamp. Stems and track prints use the offline unclamped path so individual channel files can retain headroom. Stem renders retain group, send and sidechain routes, then select which output feeds the master, so the top-level group/direct/return partition stays time-aligned. Each file is rendered with fresh worker state. With unity master gain, no master effects and no mix clipping, the undithered float stems sum to the mix.
+
+Bounce and freeze run an isolated gain-neutral track or group graph. Frozen Arrangement playback compiles a sample source for the saved WAV and uses the track's fader, pan and sends. Session compiles its normal devices. Float staging feeds Rubato resampling, BS.1770 loudness estimation, estimated true-peak measurement, optional TPDF dither and WAV/FLAC/LAME encoding off the audio callback. The export job decodes the final files for its measurement summary before publishing them.
+
+Offline Arrangement WAV export reads long clips from their checked disk
+backing through `render_offline_checked`. Each clip keeps two bounded PCM
+windows and one reader scratch block. The second window covers distant
+loop-seam look-back without displacing the current playback window. Reverse,
+varispeed, trim, fades and clip overlap share the resident sample coordinates
+and envelope. Source read errors stop the WAV export and remove the failed
+output. Device startup and graph-swap entry points reject graphs containing
+blocking sources. Export still renders the full Arrangement independently
+of the live transport's current playhead and loop toggle.
+
+Changes to warp timing or sampling must re-run the streamed/resident WAV
+comparison on modified clips at several speeds, seek and loop-seam parity,
+the 20-minute PCM accounting fixture, the paced 32-track test, and the release
+allocation guard. A software pace test reports disk misses and scheduler gaps
+independently. Physical XRUN and acoustic timing remain device measurements.
+
+## Arrangement, Session and take streaming
+
+The app loads audio through `MediaLoader`. Sources at or above the 30-second
+threshold use a validated session-rate PCM cache on disk. Arrangement, Session
+and the clip editor choose a peak mip from the displayed source span and cache
+bounded windows of its buckets for repaint and scroll. Resident sources use
+an overview calculated at load. The Arrangement compiler prepares per-clip
+voices for disk assets and keeps the track's clips in a single `ClipLane`.
+
+A reader thread fills each voice's ring in playback order. The callback
+uses prepared windows at clip starts and loop starts, publishes a seek
+generation after a discontinuity, and uses the voice's recovery envelope when
+PCM is temporarily unavailable. Trim, offset, reverse and varispeed share the
+resident clip position and gain calculations. A live graph replacement carries
+any changed loop bracket together with its prepared windows. Unchanged lanes
+adopt their running source and retire through the existing graph return queue.
+
+The Session compiler uses the same worker and gives each long slot a prepared
+voice. A queued launch publishes the upcoming source position for read-ahead.
+Launch, relaunch and cycle wrap start a fresh read generation. Existing clip
+edge fades and lane ramps govern those transitions. Unchanged Session lanes
+adopt their running voices during engine graph replacement. App-side Session
+structural edits still use the existing restart workflow.
+
+A WAV take is promoted from its exclusive partial path after its writer drains
+and finalizes the header. Both the atomic rename and its hard-link fallback
+reject a destination collision. The
+writer indexes exact mono or stereo float blocks and base peaks during
+capture. Studio verifies the writer-owned descriptor against the published
+path and header before adding the clip. Long takes at the session rate serve
+PCM directly from that WAV, using the existing per-read version and block hash
+checks. The live identity binds the PCM blocks and format and is scoped to
+that backing. Short takes and the disabled streaming path stay resident.
+
+The first cold reopen converts the WAV in bounded chunks into the canonical
+whole-file SHA-256 cache. Later opens reuse the verified cache. Offline export
+keeps its bounded resident fallback.
+
+Settings > AUDIO stores disk streaming and the media budget, which defaults
+to 2048 MB. Before a live graph is published, preparation counts unique
+resident PCM and the exact shared head, offset and seam windows. It demotes
+the longest resident assets when the budget is exceeded, prepares their
+validated cache if needed, and replaces every path alias of each asset
+together. Earlier demotions can reuse the cached PCM when reopened at a
+different budget. If the candidate still exceeds the limit, playback reports
+the required space. A prior-rate cache is released if keeping it would exceed
+the budget. Turning off Disk streaming or launching with `RUSTIE_STREAMING=0`
+uses the resident decoder and disables demotion.
+
+Audio RAM reports retained resident PCM and prepared windows. The budget and
+readout use binary MB. Read-ahead rings, cached peaks, plug-ins, decoding and
+offline render buffers are outside this accounting. A live swap can temporarily
+hold the old graph's storage. `DISK` counts streaming starvation episodes
+from the media reader and is published with the engine's callback telemetry.
 
 ## Loop seam (maturity 2, second stage)
 
@@ -198,6 +304,27 @@ With an arrangement loop set, every clip lane gets a `LoopSeam` (`graph.rs`): ov
 ## Sidechain latency compensation (maturity 2, second stage)
 
 A node's input latency is the latest arrival among its audio inputs and its key routes. Audio inputs that arrive earlier go through the existing edge delays; when a key is the latest, the node's own source is delayed too (`source_delays`). Each key route has its own delay line (`key_delays`, parallel to `key_incoming`) padded to the destination's input latency, so a key behind a 512-sample plug-in ducks on the same frame of the mix as with no latency, and a fast key waits for a slow destination. Both the per-frame and block paths use the same lines.
+
+## External plug-in sidechains (brief 280)
+
+The same acyclic key routes that feed a native COMP can now terminate on an
+external effect. `ClapLiveInsert.sidechain` persists the source track; the UI
+KEY row reuses the cycle check and compiles a graph key edge into slot 8..16 of
+`KeyInputs` (native COMP slots stay 0..8). The edge feeds the rack node that
+owns the insert, so it inherits the node's PDC exactly like a native key.
+`EffectRack::process_tapped` passes the key frame to `LivePluginEffect` without
+mixing it into primary audio.
+
+The 128-frame key block travels beside the main input through the isolated
+worker. Shared memory version 3 adds a separate input region tagged per block
+by `FLAG_HAS_SIDECHAIN`; the pipe path appends a second audio block tagged by
+`OPCODE_SIDECHAIN`. An unkeyed block carries silence. CLAP workers query the
+audio-ports extension and use input port 1 when it is stereo; VST3 workers
+activate audio input bus 1 before `start_processing` and feed it as the next
+two flat input channels. A plug-in without a stereo second input keeps working
+with a silent key rather than being miswired. Fixtures prove distinguishable
+main/key signals on both transports, feedback rejection, reload/graph swaps
+and export sample alignment.
 
 ## Live MIDI timestamps (maturity 2, third stage)
 
@@ -209,7 +336,7 @@ Retrospective MIDI Capture also copies hardware events on the MIDI input thread 
 
 ## Stream health (maturity 4)
 
-- **Xruns.** `EngineTelemetry::health` (`daw-engine/src/health.rs`) counts cpal `Xrun` stream errors and callbacks that arrive more than 1.5 buffers + 2 ms after the previous one (one count per missed buffer). The status bar shows `XRUN n` (click to reset); the UI logs each new batch to stderr with the time, buffer size and rate.
+- **Xruns.** `XRUN` counts explicit playback backend reports. `INPUT XRUN` shows explicit capture reports during a take, on backends that supply them. `GAPS` counts inferred intervals above 1.5 buffers + 2 ms (one count per missed buffer). Click the playback counters to reset them. The diagnostic log records the two sources separately.
 - **Panic guard.** The callback body runs inside `catch_unwind`. After a panic the stream outputs silence, the flag is set, and the status bar shows RESTART AUDIO. The two known non-test panics on the audio path (`SoundFontInstrument` retirement push, live MIDI kind decode) were removed. The panic payload is leaked rather than freed on the audio thread; the default panic hook still formats its message on that thread.
 - **Device loss.** cpal `DeviceNotAvailable`, `HostUnavailable` and `StreamInvalidated` errors mark the device as lost. The UI stops playback at once (no 2 s stall), keeps any take recorded so far, and probes the device list every 2 s off the UI thread; when the device returns, the message clears (and the MIDI monitor stream reopens). Input loss during a take was already handled by the capture clock.
 - **Sample rate.** Play no longer runs `pactl`. A background probe reads the server rate every 2 s while stopped (PulseAudio backend), and the loading screen's reading seeds it. The stall watchdog still asks directly.
@@ -227,7 +354,7 @@ Tests cover our code paths, not internal behavior of all CPAL/platform dependenc
 - **Requested buffer:** nominal stream block request. `128 / 48000 = 2.67 ms` of samples per buffer, **not** round-trip or end-to-end latency.
 - **Callback-to-output prediction:** supplied by the native backend's callback timestamps, subject to backend implementation.
 - **Audible onset latency:** time from user pressing Play (or scheduled MIDI onset) to the physical output. Needs direct loopback/mic measurement.
-- **Round-trip latency:** input -> processing -> output; **cannot be claimed without implemented and measured input**.
+- **Measured recording correction:** on a returned line signal, the frame distance between the test signal's render position and its arrival on the backend's capture clock. The capture timestamp accounts for the backend's input buffer age. This replaces the output-only estimate when placing physical takes and is separate from audible monitor delay.
 - **XRuns:** underrun/overrun deadlines; no quantitative xrun reporting is implemented yet.
 
 ## Reported device issues
@@ -282,3 +409,87 @@ The Arrangement sequencer addresses a native effect by graph node, saved device 
 ### Native linear overlays
 
 FILTER resonance and BITCRUSHER wet have graph-local linear ramps layered over independently updated manual glides. Clearing a lane glides back to the manual target. Live graph swaps copy effect state while the new sequencer chases its own overlay; regression coverage compares the post-fade PCM with an uninterrupted render. Other native fields remain unsupported.
+
+### Stereo capture through an ALSA PCM
+
+With ALSA selected in Settings, an audio track's input menu includes **ALSA default PCM (stereo)** and ALSA PCMs advertised by the system. Choose a stereo pair or one input channel. Both capture and playback request the project sample rate and the configured period. ALSA controls the negotiated hardware settings. Existing PulseAudio source selections keep their own identity.
+
+The ALSA default can itself forward to PulseAudio. For direct I/O, point the process's ALSA default PCM at the hardware, using a plug PCM for float-to-device sample conversion if needed. On the tested AIR, the plug's slave was the USB hardware PCM with S32_LE samples. A per-process ALSA_CONFIG_PATH lets the desktop keep its existing configuration. The physical PCM must be free. During a take, the Rusty process should hold both playback and capture descriptors under /dev/snd, with both PCM substreams showing RUNNING in /proc/asound.
+
+One track at a time can own the ALSA capture PCM. To move it, finish the active take, disarm its track, then select the new track. Rusty identifies the owning track if another track requests the input.
+
+### Recording latency and monitor clocks
+
+While stopped, disarm audio tracks and select the recording track's hardware input in Devices. In Audio Settings, **Measure latency** plays three short test bursts through a private playback graph with monitoring disconnected. Return the signal to the selected line input. Rusty checks that the same signal comes back at a consistent delay before saving a correction. The backend output estimate appears separately. A signed manual value can override the measurement, with positive offsets placing samples earlier.
+
+The app stores settings by input, channel selection, output, rate and period. ALSA and JACK expose default route aliases through the current device API. Confirm the same connection to apply a saved offset after restarting or changing drivers. Re-measure after rewiring either default route. Physical input takes use the correction at the punch boundary or at final placement, preserving sub-tick timing on reopen. A take that begins before zero keeps its full WAV and trims only the clip's leading portion. Internal taps and MIDI keep their own timing.
+
+The live monitor targets a small amount of queued input relative to the larger stream buffer. Its fractional reader adjusts gradually to actual ring fill and re-primes after a stall. This clock correction affects the monitored signal. The WAV writer continues to receive the original capture samples.
+
+
+### Both-format shared-memory audio (manual 130)
+
+Normal live CLAP and VST3 effects/instruments select the same version-2 memfd
+exchange: 48/44.1 kHz (or the selected supported rate), stereo f32, 128 frames,
+three fixed slots, and an 80-byte block-start transport header. Two eventfds
+announce ready/done. The region geometry and rate are checked at attachment;
+slot sequences, flags, transport, MIDI and parameter records are checked before
+processing. Invalid payloads publish a skipped result and release the slot.
+The parent translates ring sequences back to engine sequences.
+
+Editor commands, parameter lists/reports, timing changes and state blobs retain
+the existing control-pipe framing, separate from the shared PCM. VST3 publishes
+PCM before variable-length control payloads. Control-pipe backpressure can still
+delay later bridge exchanges; the audio callback always uses its lock-free
+queue and latency-matched fallback. This change does not claim independent
+control-transfer throughput or reduce the fixed 512-frame bridge delay. Offline
+export retains the bounded pipe protocol. Manual 140 owns delay tuning and the
+16-instance ten-minute capacity measurements.
+
+Both component layouts use the scoped VST3 processor/controller split from 110
+and the timing/PDC contract from 120. CI exercises shared and pipe editor/state,
+transport and dynamic-latency fixtures, and production graph worker retention,
+SIGSTOP/SIGCONT/SIGKILL, callback fallback and child reaping. Physical listening
+and release-target plug-in compatibility remain separate acceptance evidence.
+
+
+### Measured shared-memory padding (manual 140)
+
+After the shared-memory child completes startup, the live graph uses two
+128-frame blocks of bridge padding. Pipe fallback and offline export use four
+blocks. The selected padding follows the running worker across graph changes.
+The delay-compensation and fallback calculations use the same per-insert
+padding, plus the plug-in's reported latency.
+
+At 48 kHz, separate 16-instance CLAP and VST3 runs each exchanged audio for ten
+minutes at 256 frames without plug-in block misses. The 128-frame CLAP trial
+missed after 10.75 seconds, ruling out 128 frames as a common default. The
+paced host measured one CLAP and two VST3 render-period overruns even at
+256 frames. Physical callback and hardware listening remain separate checks.
+
+## Realtime master metering and the UTILITY device (manual 270)
+
+The callback now publishes a per-node RMS beside the existing per-node peak,
+and latches a per-node and master clip flag that only
+`EngineCommand::ResetClipMeters` clears. The graph's pre-clamp master output
+feeds two preallocated analysers: `loudness::LiveLoudness` keeps the BS.1770 K-weighting,
+100 ms hops, 400 ms momentary blocks, 3 s short-term window and the
+absolute/relative-gated integrated pool (one 0.1 LU histogram, so a long
+session costs O(760) per 100 ms hop instead of walking every block);
+`loudness::LiveTruePeak` runs a 12-tap-per-phase windowed-sinc 4x
+interpolator. Both are constructed with the graph and never allocate in the
+callback. Integrated loudness resets when
+playback starts from stop; momentary and short-term keep reading the signal.
+The offline export path keeps its FFT-based analyser, so the live meter is a
+display and the export summary remains the final measurement. `rt_no_alloc`
+sweeps the full native device chain, including UTILITY and its live bank,
+while these meters are active.
+
+`BuiltinEffectKind::Utility` is a normal native insert with the shared
+lock-free parameter bank. Gain, balance, width, bass-mono cutoff and the
+mono/phase/swap/DC switches ride the same automation and glide paths as the
+other devices. The DSP is one-pole (24 dB/oct side high-pass for bass mono and
+a 10 Hz DC blocker); width uses the mid/side pair, phase and swap run before
+the final gain/balance. Settings live in `BuiltinEffect::utility` and are
+written only when they differ from the defaults, so older projects still
+load.

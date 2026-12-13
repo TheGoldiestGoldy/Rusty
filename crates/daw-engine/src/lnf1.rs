@@ -237,6 +237,8 @@ impl Ambience {
 pub struct Lnf1Instrument {
     sample_rate: f32,
     params: Lnf1Params,
+    manual_params: Lnf1Params,
+    overrides: [Option<f32>; PARAM_COUNT],
     voices: [Voice; MAX_VOICES],
     sustain: bool,
     mod_wheel: f32,
@@ -252,6 +254,8 @@ impl Lnf1Instrument {
         let mut instrument = Self {
             sample_rate: sample_rate.max(8_000) as f32,
             params: Lnf1Params::default(),
+            manual_params: Lnf1Params::default(),
+            overrides: [None; PARAM_COUNT],
             voices: [Voice::default(); MAX_VOICES],
             sustain: false,
             mod_wheel: 0.0,
@@ -272,6 +276,7 @@ impl Lnf1Instrument {
             f32::from_bits(store.values[index].load(Ordering::Relaxed))
         }));
         instrument.output_gain = instrument.target_output_gain();
+        instrument.manual_params = instrument.params;
         instrument.param_store = Some(store);
         instrument
     }
@@ -280,11 +285,31 @@ impl Lnf1Instrument {
         &self.params
     }
     pub fn set_param(&mut self, id: Lnf1ParamId, value: f32) {
-        self.params.set(id, value);
+        self.manual_params.set(id, value);
+        self.merge_overrides();
     }
     pub fn set_params(&mut self, params: Lnf1Params) {
-        self.params = params;
+        self.manual_params = params;
+        self.merge_overrides();
     }
+    fn merge_overrides(&mut self) {
+        self.params = self.manual_params;
+        for (i, value) in self.overrides.iter().enumerate() {
+            if let Some(value) = value {
+                self.params.set(Lnf1ParamId::ALL[i], *value);
+            }
+        }
+    }
+
+    fn refresh_manual(&mut self) {
+        if let Some(store) = &self.param_store
+            && let Some(params) = store.snapshot_if_changed(&mut self.param_generation)
+        {
+            self.manual_params = params;
+            self.merge_overrides();
+        }
+    }
+
     pub fn lfo_phase(&self) -> f32 {
         self.lfo_phase
     }
@@ -405,13 +430,24 @@ impl Lnf1Instrument {
 }
 
 impl Instrument for Lnf1Instrument {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.params.values().get(param).copied()
+    }
+    fn set_native_automation_frame(&mut self, values: &[Option<f32>]) {
+        self.overrides.fill(None);
+        for (dst, value) in self.overrides.iter_mut().zip(values) {
+            *dst = *value;
+        }
+        self.refresh_manual();
+        self.merge_overrides();
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        self.manual_params.values().get(param).copied()
+    }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         debug_assert_eq!(left.len(), right.len());
-        if let Some(store) = &self.param_store
-            && let Some(params) = store.snapshot_if_changed(&mut self.param_generation)
-        {
-            self.params = params;
-        }
+        self.refresh_manual();
         let electric = self.electric();
         let drive = self.params.get(Lnf1ParamId::Overdrive) / 100.0;
         let treble = self.params.get(Lnf1ParamId::TrebleBoost) / 50.0;
@@ -462,6 +498,7 @@ impl Instrument for Lnf1Instrument {
     }
 
     fn note_on(&mut self, note: u8, velocity: u8) {
+        self.refresh_manual();
         if velocity == 0 {
             self.release_note(note);
         } else {

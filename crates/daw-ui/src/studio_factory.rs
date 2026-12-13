@@ -11,6 +11,7 @@
 use daw_core::content::{AssetRecord, ContentLibrary, InstalledPack, content_root};
 use daw_core::preview::{PreviewItem, PreviewManifest, instrument_id, kit_id, native_preset_id};
 use daw_core::{MULTISAMPLER_BANK, MultiSamplerState};
+use daw_core::recorded::{LoadBudget, RecordedCatalogue};
 use daw_engine::multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
     load_multisample,
@@ -122,6 +123,10 @@ struct SamplePreviewer {
     /// the next PLAY recreate it after a device change.
     stream_error: Arc<std::sync::atomic::AtomicBool>,
     error: Option<String>,
+    /// Tempo of the auditioned file, filled in by its decode thread once the
+    /// audio is already playing. Each audition gets a new slot, so a result
+    /// for an earlier file never shows up under a later one. Display only.
+    tempo: Arc<std::sync::Mutex<Option<Option<daw_engine::tempo::TempoEstimate>>>>,
 }
 
 impl Default for SamplePreviewer {
@@ -138,6 +143,7 @@ impl Default for SamplePreviewer {
             looping: false,
             stream_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             error: None,
+            tempo: Arc::default(),
         }
     }
 }
@@ -186,6 +192,8 @@ impl SamplePreviewer {
         let rate = self.rate;
         let (sender, receiver) = mpsc::channel();
         let job = path.clone();
+        let tempo = Arc::default();
+        self.tempo = Arc::clone(&tempo);
         let _ = std::thread::Builder::new().name("rusty-audition".into()).spawn(move || {
             let result = match decode_to_source(&job, rate, 0) {
                 Ok(Source::Samples { frames, .. }) => {
@@ -200,7 +208,14 @@ impl SamplePreviewer {
                 Ok(_) => Err("no audio".to_string()),
                 Err(error) => Err(error.to_string()),
             };
+            let decoded = result.as_ref().ok().cloned();
             let _ = sender.send(result);
+            // Playback has its audio; measure the tempo afterwards.
+            if let Some(frames) = decoded {
+                let estimate = daw_engine::tempo::detect_tempo_chunked(
+                    frames.chunks(TempoAnalyses::CHUNK_FRAMES), rate);
+                *tempo.lock().unwrap() = Some(estimate);
+            }
         });
         self.loading = Some((path, receiver));
         self.error = None;
@@ -221,6 +236,13 @@ impl SamplePreviewer {
         self.stop();
         self.track = None;
         self.peaks = None;
+        self.tempo = Arc::default();
+    }
+
+    /// Detected tempo of the auditioned file: `None` while it is measured,
+    /// `Some(None)` when the file has no clear tempo.
+    fn tempo(&self) -> Option<Option<daw_engine::tempo::TempoEstimate>> {
+        self.tempo.lock().unwrap().clone()
     }
 
     fn set_volume(&self, volume: f32) {
@@ -257,7 +279,7 @@ impl SamplePreviewer {
         if self.stream_error.swap(false, Ordering::AcqRel) {
             self.stream = None;
             self.stop();
-            self.error = Some("audio output stopped; press PLAY to retry".into());
+            self.error = Some("audio output stopped; press play to retry".into());
         }
         if let Some((path, receiver)) = &self.loading {
             match receiver.try_recv() {
@@ -279,7 +301,7 @@ impl SamplePreviewer {
                 }
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => {
-                    self.error = Some("Preview decoding stopped unexpectedly".into());
+                    self.error = Some("preview decoding stopped unexpectedly".into());
                     self.loading = None;
                 }
             }
@@ -304,14 +326,32 @@ impl SamplePreviewer {
 // ------------------------------------------------------------------ multisample cache
 
 enum MultiSlot {
+    /// Waiting its turn: one instrument decodes at a time.
+    Queued,
     Loading(mpsc::Receiver<Result<MultiSampleSet, String>>, Arc<LoadProgress>),
     Ready(Arc<MultiSampleSet>),
     Failed(String),
 }
 
-#[derive(Default)]
+/// Loads factory instruments one at a time under one shared memory budget.
+///
+/// A request is queued, the worker reserves the instrument's decoded size
+/// before it decodes anything, and the reservation is replaced by the measured
+/// size afterwards. Over-budget and failed loads leave no slot holding memory,
+/// and the track keeps whatever it was playing. Instruments no track uses any
+/// more are dropped (queued ones cancelled, an in-flight one discarded on
+/// arrival), so a late result can never take the place of a newer choice.
 struct MultiSampleCache {
     slots: HashMap<SampleRef, MultiSlot>,
+    queue: std::collections::VecDeque<SampleRef>,
+    budget: Arc<std::sync::Mutex<LoadBudget>>,
+    abandoned: HashSet<SampleRef>,
+}
+
+impl Default for MultiSampleCache {
+    fn default() -> Self {
+        Self::with_budget(LoadBudget::detect())
+    }
 }
 
 /// Status of one MULTI-SAMPLER instrument for the UI.
@@ -332,36 +372,136 @@ fn sfz_location(sfz: &SampleRef) -> Option<(PathBuf, Option<PathBuf>)> {
     }
 }
 
+/// Conservative decoded-size estimate for an SFZ that the recorded catalogue
+/// does not know, from the sizes of the sample files it names (WAV is stored
+/// as 16-bit, so its file size is the decoded size; compressed formats expand).
+fn estimate_sfz_decoded_bytes(path: &Path) -> Result<u64, String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut include = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let parsed = daw_core::sfz::parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
+    let mut names: Vec<&str> = parsed.regions.iter()
+        .filter(|r| r.lochan <= 1 && r.hichan >= 1)
+        .map(|r| r.sample.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut total = 0u64;
+    for name in names {
+        // A missing file is reported by the decoder; it adds nothing here.
+        let Ok(meta) = std::fs::metadata(dir.join(name)) else { continue };
+        let factor = match Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("wav") => 1,
+            Some("flac") => 3,
+            _ => 12,
+        };
+        total = total.saturating_add(meta.len().saturating_mul(factor));
+    }
+    Ok(total)
+}
+
+fn budget_key(sfz: &SampleRef) -> String {
+    format!("{sfz:?}")
+}
+
 impl MultiSampleCache {
+    fn with_budget(budget: LoadBudget) -> Self {
+        Self {
+            slots: HashMap::new(),
+            queue: Default::default(),
+            budget: Arc::new(std::sync::Mutex::new(budget)),
+            abandoned: HashSet::new(),
+        }
+    }
+
+    /// Decoded bytes currently reserved or held, and the budget.
+    fn budget_use(&self) -> (u64, u64) {
+        self.budget.lock().map_or((0, 0), |b| (b.in_use(), b.limit()))
+    }
+
     fn request(&mut self, sfz: &SampleRef) {
         if self.slots.contains_key(sfz) {
+            self.abandoned.remove(sfz);
             return;
         }
-        let Some((path, boundary)) = sfz_location(sfz) else {
-            self.slots.insert(sfz.clone(), MultiSlot::Failed("not an SFZ file".into()));
+        if sfz_location(sfz).is_none() {
+            self.slots.insert(sfz.clone(), MultiSlot::Failed("not an sfz file".into()));
             return;
-        };
-        let progress = Arc::new(LoadProgress::default());
-        let (sender, receiver) = mpsc::channel();
-        let job_progress = Arc::clone(&progress);
-        let spawned = std::thread::Builder::new().name("rusty-sfz-load".into()).spawn(move || {
-            let _ = sender.send(load_multisample(&path, boundary.as_deref(), &job_progress));
+        }
+        self.slots.insert(sfz.clone(), MultiSlot::Queued);
+        self.queue.push_back(sfz.clone());
+        self.pump();
+    }
+
+    /// Start the next queued load when none is running.
+    fn pump(&mut self) {
+        if self.slots.values().any(|slot| matches!(slot, MultiSlot::Loading(..))) {
+            return;
+        }
+        while let Some(sfz) = self.queue.pop_front() {
+            if !matches!(self.slots.get(&sfz), Some(MultiSlot::Queued)) {
+                continue; // cancelled while waiting
+            }
+            let Some((path, boundary)) = sfz_location(&sfz) else { continue };
+            let estimate = match &sfz {
+                SampleRef::Content { pack, path } => {
+                    RecordedCatalogue::embedded().get(pack, path).map(|patch| patch.decoded_bytes)
+                }
+                _ => None,
+            };
+            let progress = Arc::new(LoadProgress::default());
+            let (sender, receiver) = mpsc::channel();
+            let job_progress = Arc::clone(&progress);
+            let budget = Arc::clone(&self.budget);
+            let key = budget_key(&sfz);
+            let spawned = std::thread::Builder::new().name("rusty-sfz-load".into()).spawn(move || {
+                let _ = sender.send(load_within_budget(&path, boundary.as_deref(), &job_progress, &budget, &key, estimate));
+            });
+            let slot = match spawned {
+                Ok(_) => MultiSlot::Loading(receiver, progress),
+                Err(error) => MultiSlot::Failed(error.to_string()),
+            };
+            self.slots.insert(sfz, slot);
+            return;
+        }
+    }
+
+    fn settle(&mut self, sfz: &SampleRef, result: Result<MultiSampleSet, String>) {
+        if self.abandoned.remove(sfz) {
+            self.slots.remove(sfz);
+            self.release(sfz);
+            return;
+        }
+        self.slots.insert(sfz.clone(), match result {
+            Ok(set) => MultiSlot::Ready(Arc::new(set)),
+            Err(error) => MultiSlot::Failed(error),
         });
-        let slot = match spawned {
-            Ok(_) => MultiSlot::Loading(receiver, progress),
-            Err(error) => MultiSlot::Failed(error.to_string()),
-        };
-        self.slots.insert(sfz.clone(), slot);
+    }
+
+    fn release(&self, sfz: &SampleRef) {
+        if let Ok(mut budget) = self.budget.lock() {
+            budget.release(&budget_key(sfz));
+        }
+    }
+
+    /// Block until the running load finishes, then start the next.
+    fn wait_loading(&mut self) {
+        let running = self.slots.iter().find_map(|(key, slot)| match slot {
+            MultiSlot::Loading(..) => Some(key.clone()),
+            _ => None,
+        });
+        if let Some(key) = running
+            && let Some(MultiSlot::Loading(receiver, _)) = self.slots.get(&key)
+        {
+            let result = receiver.recv().unwrap_or_else(|_| Err("loader stopped".into()));
+            self.settle(&key, result);
+        }
+        self.pump();
     }
 
     fn get(&mut self, sfz: &SampleRef, wait: bool) -> Option<Arc<MultiSampleSet>> {
         self.request(sfz);
-        if wait && let Some(MultiSlot::Loading(receiver, _)) = self.slots.get(sfz) {
-            let result = receiver.recv().unwrap_or_else(|_| Err("loader stopped".into()));
-            self.slots.insert(sfz.clone(), match result {
-                Ok(set) => MultiSlot::Ready(Arc::new(set)),
-                Err(error) => MultiSlot::Failed(error),
-            });
+        while wait && matches!(self.slots.get(sfz), Some(MultiSlot::Queued | MultiSlot::Loading(..))) {
+            self.wait_loading();
         }
         match self.slots.get(sfz)? {
             MultiSlot::Ready(set) => Some(Arc::clone(set)),
@@ -377,40 +517,109 @@ impl MultiSampleCache {
                 progress.done.load(Ordering::Relaxed),
                 progress.total.load(Ordering::Relaxed),
             ),
-            None => MultiStatus::Loading(0, 0),
+            Some(MultiSlot::Queued) | None => MultiStatus::Loading(0, 0),
         }
     }
 
     fn poll(&mut self) -> (bool, bool) {
         let mut loaded = false;
-        let mut busy = false;
-        for slot in self.slots.values_mut() {
-            let MultiSlot::Loading(receiver, _) = slot else { continue };
-            match receiver.try_recv() {
-                Ok(Ok(set)) => {
-                    *slot = MultiSlot::Ready(Arc::new(set));
-                    loaded = true;
+        let finished: Vec<(SampleRef, Result<MultiSampleSet, String>)> = self.slots.iter()
+            .filter_map(|(key, slot)| {
+                let MultiSlot::Loading(receiver, _) = slot else { return None };
+                match receiver.try_recv() {
+                    Ok(result) => Some((key.clone(), result)),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some((key.clone(), Err("loader stopped".into()))),
                 }
-                Ok(Err(error)) => *slot = MultiSlot::Failed(error),
-                Err(TryRecvError::Empty) => busy = true,
-                Err(TryRecvError::Disconnected) => *slot = MultiSlot::Failed("loader stopped".into()),
-            }
+            })
+            .collect();
+        for (key, result) in finished {
+            loaded |= result.is_ok() && !self.abandoned.contains(&key);
+            self.settle(&key, result);
         }
+        self.pump();
+        let busy = self.slots.values().any(|slot| matches!(slot, MultiSlot::Queued | MultiSlot::Loading(..)));
         (loaded, busy)
     }
 
-    /// Drop instruments no track uses any more, to free their memory.
+    /// Drop instruments no track uses any more, to free their memory. Queued
+    /// ones are cancelled; a running decode is discarded when it finishes.
     fn retain(&mut self, used: &[SampleRef]) {
-        self.slots.retain(|key, slot| used.contains(key) || matches!(slot, MultiSlot::Loading(..)));
+        let unused: Vec<SampleRef> = self.slots.keys().filter(|key| !used.contains(key)).cloned().collect();
+        for key in unused {
+            if matches!(self.slots.get(&key), Some(MultiSlot::Loading(..))) {
+                self.abandoned.insert(key);
+            } else {
+                self.slots.remove(&key);
+                self.release(&key);
+            }
+        }
     }
 }
 
+/// Reserve the instrument's decoded size, decode it, then swap the estimate
+/// for the measured size. Any refusal or failure releases the reservation.
+fn load_within_budget(
+    path: &Path,
+    boundary: Option<&Path>,
+    progress: &LoadProgress,
+    budget: &std::sync::Mutex<LoadBudget>,
+    key: &str,
+    catalogue_estimate: Option<u64>,
+) -> Result<MultiSampleSet, String> {
+    let reserve = |bytes: u64| -> Result<(), String> {
+        budget.lock().map_err(|_| "memory budget unavailable".to_string())?
+            .try_reserve(key, bytes).map_err(|error| error.to_string())
+    };
+    let estimate = match catalogue_estimate {
+        Some(bytes) => bytes,
+        None => estimate_sfz_decoded_bytes(path)?,
+    };
+    reserve(estimate)?;
+    let outcome = load_multisample(path, boundary, progress)
+        .and_then(|set| reserve(set.memory_bytes as u64).map(|()| set));
+    if outcome.is_err() && let Ok(mut budget) = budget.lock() {
+        budget.release(key);
+    }
+    outcome
+}
+
+/// "piano_keys" -> "piano keys" (catalogue families), other names unchanged.
+/// What to tell the user when a track names a pack that is not installed. The
+/// saved reference stays in the project; nothing else is substituted.
+fn missing_pack_notice(pack: &str, sfz_path: &str) -> String {
+    let size = RecordedCatalogue::embedded().get(pack, sfz_path)
+        .map_or(String::new(), |patch| format!(" (about {:.0} MB of audio)", patch.decoded_bytes as f64 / 1e6));
+    format!(
+        "the pack \"{pack}\" is not installed{size}. this track keeps its reference and stays silent until you install it: \
+python3 tools/content/rusty_content.py build {pack}  (sources are listed in CONTENT_SOURCES.json), then reopen the project."
+    )
+}
+
+fn row_index_key(row: FactoryRow) -> (u8, u16, u32) {
+    match row {
+        FactoryRow::Instrument(p, i) => (0, p, u32::from(i)),
+        FactoryRow::Kit(p, k) => (1, p, u32::from(k)),
+        FactoryRow::Sound(p, a) => (2, p, a),
+    }
+}
+
+fn family_label(family: &str) -> String {
+    family.replace('_', " ")
+}
+
 fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
-    project
-        .tracks
-        .iter()
-        .filter_map(|track| track.instrument.as_ref()?.multisampler.as_ref()?.sfz.clone())
-        .collect()
+    let mut samples = Vec::new();
+    let mut collect = |device: &BuiltinInstrument| {
+        samples.extend(device.multisampler.as_ref().and_then(|state| state.sfz.clone()));
+    };
+    for track in &project.tracks {
+        track.instrument.iter().for_each(&mut collect);
+        for rack in &track.racks {
+            rack.visit_native_instruments(&mut collect);
+        }
+    }
+    samples
 }
 
 // ------------------------------------------------------------------ browser state
@@ -418,6 +627,8 @@ fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FactoryKind {
     All,
+    /// Verified recorded instruments only (the flagship entry, 400-B).
+    Real,
     Instruments,
     Kits,
     OneShots,
@@ -482,7 +693,7 @@ impl Default for FactoryUi {
             previews: None,
             loading: None,
             index_ms: 0.0,
-            kind: FactoryKind::All,
+            kind: FactoryKind::Real,
             licence: FactoryLicence::Any,
             family: None,
             pack: None,
@@ -604,6 +815,17 @@ impl FactoryUi {
                 continue;
             }
             let pack_text = format!("{} {} {}", m.name, m.category, m.publisher);
+            if self.kind == FactoryKind::Real {
+                let catalogue = RecordedCatalogue::embedded();
+                for (i, inst) in m.instruments.iter().enumerate() {
+                    let Some(patch) = catalogue.get(&m.id, &inst.sfz).filter(|patch| patch.accepted) else { continue };
+                    if self.family.as_ref().is_none_or(|f| f == &patch.family)
+                        && matches(&format!("{} {} {} {pack_text}", inst.name, patch.patch_name, family_label(&patch.family)))
+                    {
+                        self.rows.push(FactoryRow::Instrument(p as u16, i as u16));
+                    }
+                }
+            }
             if matches!(self.kind, FactoryKind::All | FactoryKind::Instruments) {
                 for (i, inst) in m.instruments.iter().enumerate() {
                     if self.family.as_ref().is_none_or(|f| f == &inst.family)
@@ -623,7 +845,7 @@ impl FactoryUi {
                 }
             }
         }
-        if !matches!(self.kind, FactoryKind::Instruments | FactoryKind::Kits) {
+        if !matches!(self.kind, FactoryKind::Instruments | FactoryKind::Kits | FactoryKind::Real) {
             for (p, pack) in library.packs.iter().enumerate() {
                 let m = &pack.manifest;
                 if self.pack.as_ref().is_some_and(|id| id != &m.id) || !self.licence.accepts(&m.license.id) {
@@ -752,13 +974,13 @@ fn project_content_refs(project: &Project) -> BTreeSet<(String, String)> {
 fn project_credits(project: &Project, library: &ContentLibrary) -> String {
     let used = project_content_refs(project);
     if used.is_empty() {
-        return "This project uses no factory library sounds.".into();
+        return "this project uses no factory library sounds.".into();
     }
     let mut packs: BTreeMap<&str, usize> = BTreeMap::new();
     for (pack, _) in &used {
         *packs.entry(pack.as_str()).or_default() += 1;
     }
-    let mut out = String::from("Sounds from the Rusty factory library used in this project:\n\n");
+    let mut out = String::from("sounds from the rusty factory library used in this project:\n\n");
     let mut sharealike = false;
     for (id, count) in packs {
         match library.pack(id) {
@@ -768,7 +990,7 @@ fn project_credits(project: &Project, library: &ContentLibrary) -> String {
                 out.push_str(&format!("- {} ({} file{}). {}\n", m.name, count,
                     if count == 1 { "" } else { "s" }, m.attribution));
                 if !m.license.attribution_required {
-                    out.push_str("  (Public domain dedication; credit is voluntary.)\n");
+                    out.push_str("  (public domain dedication; credit is voluntary.)\n");
                 }
             }
             None => out.push_str(&format!("- {id} ({count} files): pack not installed, credit unknown.\n")),
@@ -793,7 +1015,7 @@ impl Studio {
             && ctx.input(|input| input.key_pressed(egui::Key::Escape))
         {
             self.factory.previewer.stop();
-            self.status = "Preview stopped".into();
+            self.status = "preview stopped".into();
         }
         if self.factory.poll() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -803,11 +1025,14 @@ impl Studio {
         if self.factory.previewer.poll() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
+        if self.poll_import_tempo() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if library_sample && self.factory.previewer.loading.is_none() {
             self.status = if let Some(error) = &self.factory.previewer.error {
-                format!("Sample selected · preview unavailable: {error}")
+                format!("sample selected · preview unavailable: {error}")
             } else {
-                "Auditioning sample · drag it onto an audio track or pad to place it".into()
+                "auditioning sample · drag it onto an audio track or pad to place it".into()
             };
         }
         let used = project_multisamplers(&self.project);
@@ -830,7 +1055,7 @@ impl Studio {
     /// new one.
     fn load_factory_instrument(&mut self, target: Option<u64>, pack: &str, sfz: &str, name: &str) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "Finish the take before changing devices".into();
+            self.status = "finish the take before changing devices".into();
             return;
         }
         let track_id = match target.filter(|id| {
@@ -848,6 +1073,9 @@ impl Studio {
             name: name.to_string(),
             ..MultiSamplerState::default()
         };
+        if !self.can_assign_flat_instrument(track_id) {
+            return;
+        }
         if let Some(track) = self.project.track_mut(track_id) {
             track.instrument = Some(BuiltinInstrument::multisampler(state));
             track.name = name.to_string();
@@ -859,7 +1087,7 @@ impl Studio {
         self.detail = Detail::Channel;
         self.dirty = true;
         self.soundfont_rebuild_pending = true;
-        self.status = format!("Loading {name}…");
+        self.status = format!("loading {name}…");
     }
 
     /// Load a factory kit into a DRUM RACK on the selected MIDI track or a new one.
@@ -890,26 +1118,26 @@ impl Studio {
         if let Some(path) = generated.filter(|path| path.is_file()) {
             self.factory.previewer.set_volume(self.factory.volume);
             self.factory.previewer.play_track(path, id.to_string(), name.to_string());
-            self.status = format!("Previewing {name}");
+            self.status = format!("previewing {name}");
             return;
         }
         if let Some(path) = fallback {
             if path.is_file() {
                 self.factory.previewer.set_volume(self.factory.volume);
                 self.factory.previewer.play_track(path, id.to_string(), name.to_string());
-                self.status = format!("Auditioning {name} · no generated preview");
+                self.status = format!("auditioning {name} · no generated preview");
             } else {
                 self.factory.previewer.clear();
-                self.factory.previewer.error = Some(format!("Sample file is missing: {}", path.display()));
+                self.factory.previewer.error = Some(format!("sample file is missing: {}", path.display()));
                 self.status = format!("{name}: sample file is missing");
             }
             return;
         }
         self.factory.previewer.clear();
         self.factory.previewer.error = Some(format!(
-            "No preview generated for {name}. Run: cargo run -p daw-engine --bin render-previews -- --set fixtures"
+            "no preview generated for {name}. run: cargo run -p daw-engine --bin render-previews -- --set fixtures"
         ));
-        self.status = format!("No preview for {name} yet");
+        self.status = format!("no preview for {name} yet");
     }
 
     /// Preview a built-in PNO-1/EPN-1/SYN-1/FM-1 preset by index.
@@ -929,7 +1157,7 @@ impl Studio {
         let progress = self.factory.previewer.progress_fraction().unwrap_or(0.0);
         egui::Frame::new()
             .fill(EG_CARBON)
-            .stroke(Stroke::new(1.0_f32, EG_LINE))
+            .stroke(Stroke::new(1.0_f32, EG_LINE2))
             .inner_margin(egui::Margin::same(7))
             .corner_radius(3.0)
             .show(ui, |ui| {
@@ -950,7 +1178,7 @@ impl Studio {
                         playing,
                         EgKeyStyle::Primary,
                     )
-                    .on_hover_text("Play or stop the selected factory sound. Escape also stops it.")
+                    .on_hover_text("play or stop the selected factory sound. escape also stops it.")
                     .clicked()
                     {
                         if playing || loading {
@@ -968,12 +1196,18 @@ impl Studio {
                         looping,
                         EgKeyStyle::Toggle,
                     )
-                    .on_hover_text("Repeat the preview until STOP or another sound is selected.")
+                    .on_hover_text("repeat the preview until stop or another sound is selected.")
                     .clicked()
                     {
                         looping = !looping;
                         self.factory.previewer.set_loop(looping);
                         ui.ctx().request_repaint();
+                    }
+                    if let Some(Some(tempo)) = self.factory.previewer.tempo() {
+                        ui.label(egui::RichText::new(format!("{:.1} bpm", tempo.bpm)).size(11.0).color(EG_BONE))
+                            .on_hover_text(format!(
+                                "tempo measured from this sound, {:.0}% sure. previewing changes nothing in the project.",
+                                tempo.confidence * 100.0));
                     }
                     let name_color = if self.factory.previewer.error.is_some() { EG_REC } else { EG_BONE };
                     let name = ui.add(
@@ -990,7 +1224,7 @@ impl Studio {
                             [58.0, 15.0],
                             egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
                         )
-                        .on_hover_text("Shared factory preview volume. It does not change the project master.")
+                        .on_hover_text("shared factory preview volume. it does not change the project master.")
                         .changed()
                     {
                         self.factory.volume = volume;
@@ -1016,15 +1250,15 @@ impl Studio {
     /// The FACTORY section of the Library.
     fn factory_browser(&mut self, ui: &mut egui::Ui, query: &str) {
         let Some(library) = self.factory.library.clone() else {
-            ui.label(egui::RichText::new("READING THE FACTORY LIBRARY…").font(eg_mono(10.0)).color(EG_ASH));
+            eg_empty_state(ui, EgGlyph::Crate, "reading the factory library…", None);
             return;
         };
         if library.packs.is_empty() {
-            eg_group_row(ui, "factory library", Some(0));
-            ui.label(egui::RichText::new("No factory packs are installed.").size(11.0).color(STUDIO_TEXT));
+            eg_group_row(ui, "factory", Some(0));
+            eg_empty_state(ui, EgGlyph::Crate, "the crate is empty. install the factory packs to fill it.", None);
             ui.label(egui::RichText::new(format!(
-                "Install them with tools/content/rusty_content.py build --tier core. They go to {}.",
-                library.root.display())).size(10.5).color(STUDIO_DIM));
+                "tools/content/rusty_content.py build --tier core  →  {}",
+                library.root.display())).font(eg_mono(9.5)).color(EG_ASH));
             return;
         }
         // ---- filter keys
@@ -1035,15 +1269,19 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
             for (kind, label, hint) in [
-                (FactoryKind::All, "ALL", "Everything in the factory library."),
-                (FactoryKind::Instruments, "INSTR", "Playable multisampled instruments (MULTI-SAMPLER)."),
-                (FactoryKind::Kits, "KITS", "Ready-made DRUM RACK kits."),
-                (FactoryKind::OneShots, "SHOTS", "One-shot samples."),
-                (FactoryKind::Loops, "LOOPS", "Loops and ambience beds."),
-                (FactoryKind::Favourites, "★", "Your favourite sounds."),
-                (FactoryKind::Recent, "RECENT", "Sounds you used recently."),
+                (FactoryKind::Real, "REAL", "recorded acoustic and electric instruments that passed the catalogue audit."),
+                (FactoryKind::All, "ALL", "everything in the factory library."),
+                (FactoryKind::Instruments, "INSTR", "playable multisampled instruments (MULTI-SAMPLER)."),
+                (FactoryKind::Kits, "KITS", "ready-made DRUM RACK kits."),
+                (FactoryKind::OneShots, "SHOTS", "one-shot samples."),
+                (FactoryKind::Loops, "LOOPS", "loops and ambience beds."),
+                (FactoryKind::Favourites, "★", "your favourite sounds."),
+                (FactoryKind::Recent, "RECENT", "sounds you used recently."),
             ] {
                 if key(ui, label, self.factory.kind == kind, hint) {
+                    if (kind == FactoryKind::Real) != (self.factory.kind == FactoryKind::Real) {
+                        self.factory.family = None; // the two family vocabularies differ
+                    }
                     self.factory.kind = kind;
                 }
             }
@@ -1051,10 +1289,10 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
             for (licence, label, hint) in [
-                (FactoryLicence::Any, "ANY LICENCE", "Show every licence."),
-                (FactoryLicence::Cc0, "CC0", "Public domain: no conditions."),
-                (FactoryLicence::By, "CC BY", "Free to use; credit the author when you share your work."),
-                (FactoryLicence::BySa, "CC BY-SA", "Credit the author; modified copies of the recordings must stay CC BY-SA."),
+                (FactoryLicence::Any, "ANY LICENCE", "show every licence."),
+                (FactoryLicence::Cc0, "CC0", "public domain: no conditions."),
+                (FactoryLicence::By, "CC BY", "free to use; credit the author when you share your work."),
+                (FactoryLicence::BySa, "CC BY-SA", "credit the author; modified copies of the recordings must stay cc by-sa."),
             ] {
                 if key(ui, label, self.factory.licence == licence, hint) {
                     self.factory.licence = licence;
@@ -1063,28 +1301,33 @@ impl Studio {
         });
         ui.horizontal(|ui| {
             let packs = library.packs.iter().map(|p| (p.manifest.id.clone(), p.manifest.name.clone()));
-            let current = self.factory.pack.as_ref().and_then(|id| library.pack(id)).map_or("All packs".to_string(), |p| p.manifest.name.clone());
+            let current = self.factory.pack.as_ref().and_then(|id| library.pack(id)).map_or("all packs".to_string(), |p| p.manifest.name.clone());
             egui::ComboBox::from_id_salt("factory_pack")
                 .selected_text(current)
                 .width(ui.available_width() * 0.55)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.factory.pack, None, "All packs");
+                    ui.selectable_value(&mut self.factory.pack, None, "all packs");
                     for (id, name) in packs {
                         ui.selectable_value(&mut self.factory.pack, Some(id), name);
                     }
                 });
             let mut families: BTreeSet<String> = BTreeSet::new();
-            for pack in &library.packs {
-                families.extend(pack.manifest.instruments.iter().map(|i| i.family.clone()));
-                families.extend(pack.assets.iter().filter(|a| a.kind != "zone").map(|a| a.family.clone()));
+            if self.factory.kind == FactoryKind::Real {
+                families.extend(RecordedCatalogue::embedded().families_present().into_iter().map(String::from));
+            } else {
+                for pack in &library.packs {
+                    families.extend(pack.manifest.instruments.iter().map(|i| i.family.clone()));
+                    families.extend(pack.assets.iter().filter(|a| a.kind != "zone").map(|a| a.family.clone()));
+                }
             }
             egui::ComboBox::from_id_salt("factory_family")
-                .selected_text(self.factory.family.clone().unwrap_or_else(|| "All families".into()))
+                .selected_text(self.factory.family.as_deref().map_or("all families".to_string(), family_label))
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.factory.family, None, "All families");
+                    ui.selectable_value(&mut self.factory.family, None, "all families");
                     for family in families.into_iter().filter(|f| !f.is_empty()) {
-                        ui.selectable_value(&mut self.factory.family, Some(family.clone()), family);
+                        let label = family_label(&family);
+                        ui.selectable_value(&mut self.factory.family, Some(family), label);
                     }
                 });
         });
@@ -1109,16 +1352,16 @@ impl Studio {
                     let response = match *row {
                         FactoryRow::Instrument(_, i) => {
                             let inst = &pack.manifest.instruments[i as usize];
-                            let r = eg_list_row(ui, EgGlyph::Square, &format!("{} · {}", pack.manifest.name, inst.name), "INSTR", selected, true)
-                                .help("INSTRUMENT", format!("{} ({}, {}). Click to audition; drag onto a MIDI track to play it in a MULTI-SAMPLER.",
+                            let r = eg_list_row(ui, EgGlyph::Keys, &format!("{}  {}", inst.name, pack.manifest.name.to_lowercase()), "DRAG", selected, true)
+                                .help("INSTRUMENT", format!("{} ({}, {}). click to audition; drag onto a midi track to play it in a MULTI-SAMPLER.",
                                     inst.name, pack.manifest.name, lic));
                             r.dnd_set_drag_payload(LibraryItem::FactoryInstrument(pack.manifest.id.clone(), inst.sfz.clone(), format!("{} {}", pack.manifest.name, inst.name)));
                             r
                         }
                         FactoryRow::Kit(_, k) => {
                             let kit = &pack.manifest.kits[k as usize];
-                            let r = eg_list_row(ui, EgGlyph::Circle, &kit.name, "KIT", selected, true)
-                                .help("DRUM KIT", format!("{} pads from {} ({}). Click to audition; drag onto a MIDI track to load it in a DRUM RACK.",
+                            let r = eg_list_row(ui, EgGlyph::Grid, &kit.name, "KIT", selected, true)
+                                .help("DRUM KIT", format!("{} pads from {} ({}). click to audition; drag onto a midi track to load it in a DRUM RACK.",
                                     kit.pads.len(), pack.manifest.name, lic));
                             r.dnd_set_drag_payload(LibraryItem::FactoryKit(pack.manifest.id.clone(), k as usize));
                             r
@@ -1127,12 +1370,21 @@ impl Studio {
                             let asset = &pack.assets[a as usize];
                             let star = if self.factory.favourites.contains(&asset.id) { "★ " } else { "" };
                             let tag = match (asset.bpm, asset.kind.as_str()) {
-                                (Some(bpm), _) => format!("{bpm:.0} BPM"),
+                                (Some(bpm), _) => format!("{bpm:.0} bpm"),
                                 (None, "loop") => "LOOP".into(),
                                 _ => lic.clone(),
                             };
-                            let r = eg_list_row(ui, EgGlyph::Wave, &format!("{star}{}", asset.name), &tag, selected, true)
-                                .help("SAMPLE", format!("{} · {} · {}. Click to audition. Drag onto an audio track, a drum pad or the Sampler.",
+                            let playing = self.factory.previewer.track().is_some_and(|track| track.id == asset.id);
+                            let r = eg_row(ui, EgRow {
+                                glyph: EgGlyph::Wave,
+                                name: &format!("{star}{}", asset.name),
+                                tag: &tag,
+                                selected,
+                                enabled: true,
+                                nested: false,
+                                progress: playing.then(|| self.factory.previewer.progress_fraction()).flatten(),
+                            })
+                                .help("SAMPLE", format!("{} · {} · {}. click to audition. drag onto an audio track, a drum pad or the sampler.",
                                     asset.name, pack.manifest.name, lic));
                             if let Some(path) = pack.file(&asset.path) {
                                 r.dnd_set_drag_payload(LibraryItem::FactorySample(pack.manifest.id.clone(), asset.path.clone(), path));
@@ -1176,7 +1428,7 @@ impl Studio {
     fn factory_info(&mut self, ui: &mut egui::Ui, library: &ContentLibrary) {
         let Some(row) = self.factory.selected else {
             ui.horizontal(|ui| {
-                if ui.small_button("Credits & licences").clicked() {
+                if ui.small_button("credits & licences").clicked() {
                     self.factory.show_credits = true;
                 }
                 ui.label(egui::RichText::new(format!("{} sounds · index {:.0} ms",
@@ -1190,7 +1442,7 @@ impl Studio {
         }
         let pack = row_pack(library, row);
         let m = &pack.manifest;
-        let frame = egui::Frame::new().fill(EG_CARBON).stroke(Stroke::new(1.0_f32, EG_LINE))
+        let frame = egui::Frame::new().fill(EG_CARBON).stroke(Stroke::new(1.0_f32, EG_LINE2))
             .inner_margin(egui::Margin::same(8)).corner_radius(3.0);
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1251,9 +1503,9 @@ impl Studio {
                 if !compact_detail {
                     ui.label(egui::RichText::new(facts.join(" · ")).font(eg_mono(9.0)).color(EG_ASH));
                     ui.label(egui::RichText::new(if asset.modified {
-                        format!("Modified upstream: {}", asset.processing.as_deref().unwrap_or("see pack"))
+                        format!("modified upstream: {}", asset.processing.as_deref().unwrap_or("see pack"))
                     } else {
-                        "Unmodified copy of the upstream file.".into()
+                        "unmodified copy of the upstream file.".into()
                     }).size(9.5).color(STUDIO_DIM));
                 }
                 ui.horizontal(|ui| {
@@ -1270,21 +1522,52 @@ impl Studio {
                     ui.label(egui::RichText::new(error).size(9.5).color(EG_REC));
                 }
             }
+            if let FactoryRow::Instrument(_, i) = row {
+                let inst = &m.instruments[i as usize];
+                let name = format!("{} {}", m.name, inst.name);
+                match RecordedCatalogue::embedded().get(&m.id, &inst.sfz) {
+                    Some(patch) => {
+                        ui.label(egui::RichText::new(format!("{} · {} · {:.0} MB · up to {} voices",
+                            family_label(&patch.family), patch.recording_kind.replace('_', " "),
+                            patch.decoded_bytes as f64 / 1e6, patch.max_voices.max(1)))
+                            .font(eg_mono(9.0)).color(EG_ASH));
+                        if !patch.accepted {
+                            ui.label(egui::RichText::new(format!("not in REAL: {}", patch.reasons.join("; ")))
+                                .size(9.5).color(EG_REC));
+                        }
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("not in the recorded catalogue: shown under ALL only.")
+                            .size(9.5).color(STUDIO_DIM));
+                    }
+                }
+                let (used, limit) = self.multi_samples.budget_use();
+                ui.label(egui::RichText::new(format!("INSTRUMENT MEMORY {:.0} / {:.0} MB",
+                    used as f64 / 1e6, limit as f64 / 1e6)).font(eg_mono(9.0)).color(EG_ASH));
+                if eg_key(ui, ("factory-load", row_index_key(row)), Vec2::new(150.0, 22.0), "LOAD ON TRACK",
+                    false, EgKeyStyle::Toggle)
+                    .on_hover_text("put this instrument on the selected midi track, or on a new one. undo restores the previous sound.")
+                    .clicked()
+                {
+                    let target = self.selected_track;
+                    self.load_factory_instrument(target, &m.id, &inst.sfz, name.trim());
+                }
+            }
             let lic = &m.license;
             let licence_line = if lic.id == "CC0-1.0" {
-                "CC0: public domain. No conditions; credit is welcome.".to_string()
+                "cc0: public domain. no conditions; credit is welcome.".to_string()
             } else if lic.sharealike {
-                format!("{}: credit required. Modified copies of the recordings must stay {}.", lic.short(), lic.short())
+                format!("{}: credit required. modified copies of the recordings must stay {}.", lic.short(), lic.short())
             } else {
                 format!("{}: free to use; credit the author when you share your work.", lic.short())
             };
             ui.label(egui::RichText::new(licence_line).size(10.0).color(if lic.sharealike { EG_EMBER } else { EG_ASH }));
             ui.horizontal(|ui| {
-                if ui.small_button("Credits & licences").clicked() {
+                if ui.small_button("credits & licences").clicked() {
                     self.factory.show_credits = true;
                 }
                 if !m.homepage.is_empty() {
-                    ui.hyperlink_to("Source", &m.homepage);
+                    ui.hyperlink_to("source", &m.homepage);
                 }
             });
         });
@@ -1297,7 +1580,7 @@ impl Studio {
         }
         let mut open = true;
         let library = self.factory.library.clone();
-        egui::Window::new("Credits & licences")
+        eg_window("credits & licences")
             .open(&mut open)
             .default_size(Vec2::new(620.0, 520.0))
             .vscroll(true)
@@ -1306,13 +1589,13 @@ impl Studio {
 the people named, each under its own licence. Rusty does not put any licence on the music you make.").size(11.0));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Credits for this project").on_hover_text("List the factory sounds this project uses and the credit each needs.").clicked()
+                    if ui.button("credits for this project").on_hover_text("list the factory sounds this project uses and the credit each needs.").clicked()
                         && let Some(library) = &library
                     {
                         self.factory.credits_text = Some(project_credits(&self.project, library));
                     }
                     if let Some(text) = &self.factory.credits_text
-                        && ui.button("Copy").clicked()
+                        && ui.button("copy").clicked()
                     {
                         ui.ctx().copy_text(text.clone());
                     }
@@ -1322,11 +1605,11 @@ the people named, each under its own licence. Rusty does not put any licence on 
                 }
                 ui.separator();
                 let Some(library) = &library else {
-                    ui.label("The factory library is still loading.");
+                    ui.label("the factory library is still loading.");
                     return;
                 };
                 if library.packs.is_empty() {
-                    ui.label(format!("No packs installed in {}.", library.root.display()));
+                    ui.label(format!("no packs installed in {}.", library.root.display()));
                 }
                 for pack in &library.packs {
                     let m = &pack.manifest;
@@ -1335,26 +1618,26 @@ the people named, each under its own licence. Rusty does not put any licence on 
                         m.asset_count, format_bytes(m.installed_bytes))).size(10.0).color(STUDIO_DIM));
                     ui.label(egui::RichText::new(&m.attribution).size(10.5));
                     let obligations = if m.license.id == "CC0-1.0" {
-                        "No conditions. Credit is voluntary."
+                        "no conditions. credit is voluntary."
                     } else if m.license.sharealike {
-                        "Credit required. If you share modified copies of these recordings, use the same licence."
+                        "credit required. if you share modified copies of these recordings, use the same licence."
                     } else {
-                        "Credit required when you share work that uses these sounds."
+                        "credit required when you share work that uses these sounds."
                     };
                     ui.label(egui::RichText::new(obligations).size(10.0).color(EG_ASH));
                     ui.horizontal(|ui| {
                         if !m.license.url.is_empty() {
-                            ui.hyperlink_to("Licence", &m.license.url);
+                            ui.hyperlink_to("licence", &m.license.url);
                         }
                         if !m.homepage.is_empty() {
-                            ui.hyperlink_to("Source", &m.homepage);
+                            ui.hyperlink_to("source", &m.homepage);
                         }
                         ui.label(egui::RichText::new(pack.dir.display().to_string()).font(eg_mono(8.5)).color(STUDIO_DIM));
                     });
                     ui.add_space(8.0);
                 }
                 for (dir, error) in &library.errors {
-                    ui.colored_label(EG_REC, format!("Could not read {}: {error}", dir.display()));
+                    ui.colored_label(EG_REC, format!("could not read {}: {error}", dir.display()));
                 }
             });
         if !open {
@@ -1388,13 +1671,13 @@ the people named, each under its own licence. Rusty does not put any licence on 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 changed |= chassis_knob(ui, "ms-gain", "GAIN", &mut edited.gain, 0.0..=2.0, 1.0,
-                    |v| format!("{:+.1} dB", 20.0 * v.max(1e-4).log10()), "Output level.");
+                    |v| format!("{:+.1} dB", 20.0 * v.max(1e-4).log10()), "output level.");
                 changed |= chassis_knob(ui, "ms-tune", "TUNE", &mut edited.tune_st, -24.0..=24.0, 0.0,
-                    |v| format!("{v:+.0} ST"), "Transpose the whole instrument in semitones.");
+                    |v| format!("{v:+.0} ST"), "transpose the whole instrument in semitones.");
                 changed |= chassis_knob(ui, "ms-rel", "RELEASE", &mut edited.release_scale, 0.1..=4.0, 1.0,
-                    |v| format!("×{v:.2}"), "Scale every zone's release time.");
+                    |v| format!("×{v:.2}"), "scale every zone's release time.");
                 changed |= chassis_knob(ui, "ms-vel", "VELOCITY", &mut edited.velocity_sens, 0.0..=1.0, 1.0,
-                    |v| format!("{:.0}%", v * 100.0), "How much key velocity changes the level (the instrument's own layers still switch by velocity).");
+                    |v| format!("{:.0}%", v * 100.0), "how much key velocity changes the level (the instrument's own layers still switch by velocity).");
             });
             match &status {
                 Some(MultiStatus::Ready(set)) => {
@@ -1402,19 +1685,26 @@ the people named, each under its own licence. Rusty does not put any licence on 
                         ui.colored_label(EG_REC, format!("{} samples could not be read; their zones are silent.", set.missing.len()));
                     }
                     if set.unsupported.is_empty() {
-                        ui.label(egui::RichText::new("Every SFZ feature this instrument uses is supported.").size(10.0).color(EG_CHASSIS_INK));
+                        ui.label(egui::RichText::new("every sfz feature this instrument uses is supported.").size(10.0).color(EG_CHASSIS_INK));
                     } else {
                         let list = set.unsupported.keys().take(12).cloned().collect::<Vec<_>>().join(", ");
-                        ui.label(egui::RichText::new(format!("Ignored SFZ features: {list}")).size(10.0).color(CHASSIS_DIM))
-                            .on_hover_text("Rusty plays the zones, velocity layers, round robins, release samples, pedal, loops and choke groups. These extra opcodes are not played yet.");
+                        ui.label(egui::RichText::new(format!("ignored sfz features: {list}")).size(10.0).color(CHASSIS_DIM))
+                            .on_hover_text("rusty plays the zones, velocity layers, round robins, release samples, pedal, loops and choke groups. these extra opcodes are not played yet.");
                     }
                     for note in &set.approximations {
                         ui.label(egui::RichText::new(note).size(10.0).color(CHASSIS_DIM));
                     }
                 }
                 Some(MultiStatus::Failed(error)) => {
-                    ui.colored_label(EG_REC, format!("Could not load: {error}"));
-                    ui.label(egui::RichText::new("Install or repair the pack with tools/content/rusty_content.py, then reopen the project.").size(10.0).color(CHASSIS_DIM));
+                    ui.colored_label(EG_REC, format!("could not load: {error}"));
+                    let missing = match (&state.sfz, &self.factory.library) {
+                        (Some(SampleRef::Content { pack, path }), Some(library)) if library.pack(pack).is_none() => {
+                            Some(missing_pack_notice(pack, path))
+                        }
+                        _ => None,
+                    };
+                    let advice = missing.unwrap_or_else(|| "install or repair the pack with tools/content/rusty_content.py, then reopen the project.".into());
+                    ui.label(egui::RichText::new(advice).size(10.0).color(CHASSIS_DIM));
                 }
                 _ => {}
             }
@@ -1482,6 +1772,7 @@ mod factory_tests {
         let ctx = eg_test_context();
         install_midnight_ember_theme(&ctx);
         let mut studio = Studio::with_sample_rate(44_100);
+        studio.factory.kind = FactoryKind::All;
         studio.factory.library = Some(Arc::new(ContentLibrary {
             root: PathBuf::from("/test"),
             packs: vec![InstalledPack {
@@ -1498,7 +1789,7 @@ mod factory_tests {
         }));
         let before = studio.project.clone();
         let mut time = 0.0;
-        for (label, expected) in [("Fixture · Test Piano", FactoryRow::Instrument(0, 0)),
+        for (label, expected) in [("Test Piano", FactoryRow::Instrument(0, 0)),
             ("Test Kit", FactoryRow::Kit(0, 0)), ("Test Sample", FactoryRow::Sound(0, 0))] {
             let mut frame = |events: Vec<Event>| {
                 time += 0.05;
@@ -1537,7 +1828,7 @@ mod factory_tests {
         assert_eq!(studio.history.revision(), revision, "no undo step");
         assert_eq!(studio.graph_compiles, compiles, "no graph rebuild");
         assert_eq!(studio.dirty, dirty, "no dirty project");
-        assert!(studio.status.contains("No preview"), "{}", studio.status);
+        assert!(studio.status.contains("no preview"), "{}", studio.status);
         assert!(studio.factory.previewer.error.is_some());
     }
 
@@ -1610,7 +1901,7 @@ mod factory_tests {
             ..Default::default()
         }, |ctx| studio.poll_factory(ctx));
         assert!(!studio.factory.previewer.is_active());
-        assert_eq!(studio.status, "Preview stopped");
+        assert_eq!(studio.status, "preview stopped");
     }
 
     #[test]
@@ -1642,11 +1933,11 @@ mod factory_tests {
     fn a_missing_preview_is_reported_without_fake_player_state() {
         let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
         let mut studio = Studio::new(&creation, None);
-        studio.start_factory_preview("missing:id", "Missing Sound", None);
+        studio.start_factory_preview("missing:id", "missing sound", None);
         assert!(studio.factory.previewer.track().is_none());
         assert!(!studio.factory.previewer.is_playing());
-        assert!(studio.factory.previewer.error.as_deref().unwrap_or_default().contains("No preview generated"));
-        assert!(studio.status.contains("No preview for Missing Sound"));
+        assert!(studio.factory.previewer.error.as_deref().unwrap_or_default().contains("no preview generated"));
+        assert!(studio.status.contains("no preview for missing sound"));
     }
 
     #[test]
@@ -1698,7 +1989,7 @@ mod factory_tests {
             }],
             errors: Vec::new(),
         };
-        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi::default() };
+        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi { kind: FactoryKind::All, ..FactoryUi::default() } };
         let started = std::time::Instant::now();
         ui.refresh_rows("kick 19");
         let elapsed = started.elapsed();
@@ -1736,5 +2027,202 @@ mod factory_tests {
         let text = project_credits(&project, &library);
         assert!(text.contains("Share Kit by Someone"), "{text}");
         assert!(text.contains("ShareAlike"), "{text}");
+    }
+
+    // ---------------------------------------------------------- 400-B load budget
+
+    fn wav_bytes(frames: usize) -> Vec<u8> {
+        let data = (frames * 2) as u32;
+        let mut out = Vec::new();
+        out.extend(b"RIFF");
+        out.extend((36 + data).to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend(16u32.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(44_100u32.to_le_bytes());
+        out.extend(88_200u32.to_le_bytes());
+        out.extend(2u16.to_le_bytes());
+        out.extend(16u16.to_le_bytes());
+        out.extend(b"data");
+        out.extend(data.to_le_bytes());
+        out.extend((0..frames).flat_map(|i| (((i % 50) as i16 - 25) * 300).to_le_bytes()));
+        out
+    }
+
+    /// A one-sample instrument whose decoded size is exactly 1000 bytes.
+    fn fixture_instrument(dir: &Path, name: &str) -> SampleRef {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.wav")), wav_bytes(500)).unwrap();
+        let sfz = dir.join(format!("{name}.sfz"));
+        std::fs::write(&sfz, format!("<region> sample={name}.wav key=60\n")).unwrap();
+        SampleRef::File { path: sfz }
+    }
+
+    fn fixture_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rusty-400b-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn settle_all(cache: &mut MultiSampleCache) {
+        while cache.slots.values().any(|s| matches!(s, MultiSlot::Queued | MultiSlot::Loading(..))) {
+            cache.wait_loading();
+        }
+    }
+
+    #[test]
+    fn over_budget_load_fails_before_decoding_and_holds_no_memory() {
+        let dir = fixture_dir("over");
+        let big = fixture_instrument(&dir, "big");
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(500));
+        assert!(cache.get(&big, true).is_none());
+        let MultiStatus::Failed(error) = cache.status(&big) else { panic!("expected failure") };
+        assert!(error.contains("nothing was loaded"), "{error}");
+        assert_eq!(cache.budget_use().0, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aggregate_over_budget_refuses_the_second_and_keeps_the_first_playing() {
+        let dir = fixture_dir("aggregate");
+        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1500));
+        assert!(cache.get(&a, true).is_some());
+        assert_eq!(cache.budget_use().0, 1000, "the estimate is replaced by the measured size");
+        assert!(cache.get(&b, true).is_none());
+        assert!(matches!(cache.status(&b), MultiStatus::Failed(_)));
+        assert!(matches!(cache.status(&a), MultiStatus::Ready(_)), "an active set is never evicted");
+        assert_eq!(cache.budget_use().0, 1000);
+        // Freeing the first makes room for the second.
+        cache.retain(&[]);
+        assert_eq!(cache.budget_use().0, 0);
+        assert!(cache.get(&b, true).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_run_one_at_a_time_in_request_order() {
+        let dir = fixture_dir("serial");
+        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
+        cache.request(&a);
+        cache.request(&b);
+        let loading = cache.slots.values().filter(|s| matches!(s, MultiSlot::Loading(..))).count();
+        assert_eq!(loading, 1);
+        assert!(matches!(cache.slots.get(&b), Some(MultiSlot::Queued)));
+        settle_all(&mut cache);
+        assert!(matches!(cache.status(&a), MultiStatus::Ready(_)));
+        assert!(matches!(cache.status(&b), MultiStatus::Ready(_)));
+        assert_eq!(cache.budget_use().0, 2000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_that_is_dropped_never_lands_and_frees_its_reservation() {
+        let dir = fixture_dir("stale");
+        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
+        cache.request(&a);
+        cache.request(&b);
+        cache.retain(std::slice::from_ref(&b)); // the track moved on from a while it decodes
+        settle_all(&mut cache);
+        assert!(!cache.slots.contains_key(&a), "the stale result is discarded");
+        assert!(matches!(cache.status(&b), MultiStatus::Ready(_)));
+        assert_eq!(cache.budget_use().0, 1000);
+        let c = fixture_instrument(&dir, "c");
+        let d = fixture_instrument(&dir, "d");
+        cache.request(&c); // starts decoding at once
+        cache.request(&d); // waits behind it
+        cache.retain(std::slice::from_ref(&b));
+        assert!(!cache.slots.contains_key(&d), "a queued request that is dropped never starts");
+        settle_all(&mut cache);
+        assert!(!cache.slots.contains_key(&c), "the running one is discarded on arrival");
+        assert_eq!(cache.budget_use().0, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_load_releases_its_reservation() {
+        let missing = SampleRef::File { path: PathBuf::from("/nonexistent/rusty-400b/none.sfz") };
+        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
+        assert!(cache.get(&missing, true).is_none());
+        assert!(matches!(cache.status(&missing), MultiStatus::Failed(_)));
+        assert_eq!(cache.budget_use().0, 0);
+    }
+
+    fn library_with(instruments: Vec<(&str, &str, &str)>) -> ContentLibrary {
+        let mut by_pack: Vec<(String, Vec<InstrumentDef>)> = Vec::new();
+        for (pack, name, sfz) in instruments {
+            let def = InstrumentDef { name: name.into(), sfz: sfz.into(), family: "Piano".into(), preview_role: String::new() };
+            match by_pack.iter_mut().find(|(id, _)| id == pack) {
+                Some((_, list)) => list.push(def),
+                None => by_pack.push((pack.into(), vec![def])),
+            }
+        }
+        ContentLibrary {
+            root: PathBuf::from("/c"),
+            packs: by_pack.into_iter().map(|(id, instruments)| InstalledPack {
+                dir: PathBuf::from(format!("/c/{id}")),
+                manifest: daw_core::content::PackManifest { id: id.clone(), name: id, instruments, ..Default::default() },
+                assets: Vec::new(),
+            }).collect(),
+            errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn real_mode_lists_only_accepted_catalogued_patches_and_filters_by_family() {
+        let rejected = RecordedCatalogue::embedded().patches().iter().find(|p| !p.accepted).expect("a rejected patch");
+        let library = library_with(vec![
+            ("ganjo", "ganjo", "ganjo.sfz"),
+            ("ganjo", "not catalogued", "other.sfz"),
+            (rejected.pack_id.as_str(), "rejected", rejected.sfz_path.as_str()),
+        ]);
+        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi::default() };
+        assert_eq!(ui.kind, FactoryKind::Real, "the flagship browser opens on REAL");
+        ui.refresh_rows("");
+        assert_eq!(ui.rows.len(), 1, "{:?}", ui.rows);
+        ui.family = Some("guitars".into());
+        ui.refresh_rows("");
+        assert_eq!(ui.rows.len(), 1);
+        ui.family = Some("brass".into());
+        ui.refresh_rows("");
+        assert!(ui.rows.is_empty());
+        ui.family = None;
+        ui.kind = FactoryKind::All;
+        ui.refresh_rows("");
+        assert!(ui.rows.len() > 1, "ALL still shows what the catalogue does not list");
+    }
+
+    #[test]
+    fn loading_a_real_patch_is_one_undoable_assignment() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let before = studio.project.clone();
+        studio.load_factory_instrument(Some(1), "ganjo", "ganjo.sfz", "Ganjo");
+        let after = studio.project.clone();
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        studio.history_step(false);
+        assert_eq!(studio.project, before, "one undo restores the previous instrument");
+        studio.history_step(true);
+        assert_eq!(studio.project, after, "redo brings the patch back");
+        let loaded = studio.project.track_mut(1).and_then(|t| t.instrument.clone()).and_then(|i| i.multisampler);
+        let state = loaded.expect("a MULTI-SAMPLER was assigned");
+        assert_eq!(state.sfz, Some(SampleRef::Content { pack: "ganjo".into(), path: "ganjo.sfz".into() }));
+        assert_eq!(state.name, "Ganjo");
+    }
+
+    #[test]
+    fn a_missing_pack_names_the_pack_size_and_install_command() {
+        let notice = missing_pack_notice("ganjo", "ganjo.sfz");
+        assert!(notice.contains("\"ganjo\" is not installed"), "{notice}");
+        assert!(notice.contains("MB of audio"), "{notice}");
+        assert!(notice.contains("rusty_content.py build ganjo"), "{notice}");
+        assert!(!missing_pack_notice("unknown-pack", "x.sfz").contains("MB of audio"));
     }
 }

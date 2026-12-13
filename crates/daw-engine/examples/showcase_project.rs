@@ -45,7 +45,11 @@ fn midi_clip(id: u64, start_bar: f64, bars: f64, notes: &[Note]) -> Clip {
                 .collect(),
         )),
         scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
         groove: None,
+        color: None,
     }
 }
 
@@ -217,6 +221,7 @@ fn lane(target: AutomationTarget, points: &[(f64, f32)]) -> AutomationLane {
         .map(|&(bar, value)| AutomationPoint {
             time: t(bar * BAR),
             value,
+            segment: Default::default(),
         })
         .collect();
     lane

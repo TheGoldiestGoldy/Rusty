@@ -238,7 +238,7 @@ impl Studio {
             Vec2::new(ui.available_width(), LANE_GRIP_H), Sense::drag());
         let grip_response = grip_response
             .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-            .on_hover_text("Drag to make the lane taller or shorter");
+            .on_hover_text("drag to make the lane taller or shorter");
         if grip_response.dragged() {
             self.piano_lane_height = (self.piano_lane_height - grip_response.drag_delta().y)
                 .clamp(LANE_HEIGHT_MIN, LANE_HEIGHT_MAX);
@@ -275,8 +275,8 @@ impl Studio {
                 };
                 let width = label.chars().count() as f32 * 6.8 + 22.0;
                 let hover = match lane {
-                    PianoLane::Velocity => "Show note velocities: how hard each note is struck".to_string(),
-                    PianoLane::Controller(target) => format!("Show the {} lane of this clip", target.label()),
+                    PianoLane::Velocity => "show note velocities: how hard each note is struck".to_string(),
+                    PianoLane::Controller(target) => format!("show the {} lane of this clip", target.label()),
                 };
                 let response = eg_key(ui, ("piano-lane", label.as_str()), Vec2::new(width, 22.0),
                     &label, self.piano_lane == lane, EgKeyStyle::Toggle)
@@ -308,12 +308,12 @@ impl Studio {
                         }
                     }
                 });
-            combo.response.on_hover_text("Pick any controller number 0 to 127 to show its lane");
+            combo.response.on_hover_text("pick any controller number 0 to 127 to show its lane");
             self.piano_cc_custom = custom;
             ui.add_space(EG_GRID);
             if eg_key(ui, "piano-lane-draw", Vec2::new(50.0, 22.0), "DRAW", self.piano_lane_draw,
                 EgKeyStyle::Toggle)
-                .on_hover_text("Pencil: every drag in the lane paints values, even when it starts on a stem or point")
+                .on_hover_text("pencil: every drag in the lane paints values, even when it starts on a stem or point")
                 .clicked() {
                 self.piano_lane_draw = !self.piano_lane_draw;
             }
@@ -323,17 +323,17 @@ impl Studio {
                     if tools_inline {
                         edit = self.velocity_tools(ui, notes);
                     } else {
-                        ui.menu_button("TOOLS ▾", |ui| {
+                        ui.menu_button(eg_legend("LANE TOOLS"), |ui| {
                             ui.set_min_width(250.0);
                             edit = self.velocity_tools(ui, notes);
                         }).response.help("VELOCITY TOOLS",
-                            "Set, scale, randomise, ramp, compress or expand every note or the selection.");
+                            "set, scale, randomise, ramp, compress or expand every note or the selection.");
                     }
                 }
                 PianoLane::Controller(target) => {
                     if eg_key(ui, "piano-lane-clear", Vec2::new(58.0, 22.0), "CLEAR", false,
                         EgKeyStyle::Toggle)
-                        .on_hover_text("Remove every point from this lane")
+                        .on_hover_text("remove every point from this lane")
                         .clicked() && midi.controller(target).is_some() {
                         edit = Some(PianoEdit::Controller(ControllerLane::new(target)));
                     }
@@ -346,7 +346,7 @@ impl Studio {
                         let mut range = current;
                         let response = ui.add(egui::DragValue::new(&mut range).range(1..=48)
                             .suffix(" st").speed(0.1))
-                            .on_hover_text("Pitch-bend range of this track in semitones; full wheel bends this far");
+                            .on_hover_text("pitch-bend range of this track in semitones; full wheel bends this far");
                         if range != current && let Some(track) = self.project.track_mut(track_id) {
                             track.pitch_bend_range = range;
                             self.dirty = true;
@@ -548,9 +548,9 @@ impl Studio {
                     readout = Some(format!("{:03}", velocity_of(index)));
                 }
                 let text = if self.piano_lane_draw {
-                    "Drag to paint velocities, Shift-drag for a straight ramp. Right-click for SET, RANDOMIZE, RAMP and more."
+                    "drag to paint velocities, shift-drag for a straight ramp. right-click for set, randomize, ramp and more."
                 } else {
-                    "Drag a stem to set its velocity; selected notes move together, Alt-drag scales them. Drag between stems to paint, Shift-drag for a ramp. Right-click for more."
+                    "drag a stem to set its velocity; selected notes move together, alt-drag scales them. drag between stems to paint, shift-drag for a ramp. right-click for more."
                 };
                 response.clone().on_hover_text(text);
             }
@@ -676,7 +676,7 @@ impl Studio {
                     readout = Some(target.display(value));
                 }
                 response.clone().on_hover_text(format!(
-                    "{}: drag to draw, click to add a point, drag a point to move it, right-click a point to delete it, Shift-drag for a straight line. Alt keeps fine time while drawing.",
+                    "{}: drag to draw, click to add a point, drag a point to move it, right-click a point to delete it, shift-drag for a straight line. alt keeps fine time while drawing.",
                     target.label()));
             }
         }
@@ -766,36 +766,36 @@ impl Studio {
                 .on_hover_text(hover).clicked()
         };
         ui.add(egui::DragValue::new(&mut self.piano_vel_set).range(1..=127).speed(0.5))
-            .on_hover_text("Velocity that SET applies");
-        if key(ui, "SET", 40.0, format!("Set {scope} to this velocity")) {
+            .on_hover_text("velocity that set applies");
+        if key(ui, "SET", 40.0, format!("set {scope} to this velocity")) {
             edit = Some(targets.iter().map(|t| (t.0, self.piano_vel_set)).collect());
         }
-        if key(ui, "-10%", 46.0, format!("Make {scope} 10% softer")) {
+        if key(ui, "-10%", 46.0, format!("make {scope} 10% softer")) {
             edit = Some(velocities_scaled(&targets, 0.9));
         }
-        if key(ui, "+10%", 46.0, format!("Make {scope} 10% harder")) {
+        if key(ui, "+10%", 46.0, format!("make {scope} 10% harder")) {
             edit = Some(velocities_scaled(&targets, 1.1));
         }
         ui.add_space(4.0);
         let (mut lo, mut hi) = self.piano_vel_random;
         ui.add(egui::DragValue::new(&mut lo).range(1..=127).speed(0.5))
-            .on_hover_text("Lowest velocity RANDOMIZE may pick");
+            .on_hover_text("lowest velocity randomize may pick");
         ui.label(egui::RichText::new("–").font(eg_mono(9.0)).color(EG_ASH));
         ui.add(egui::DragValue::new(&mut hi).range(1..=127).speed(0.5))
-            .on_hover_text("Highest velocity RANDOMIZE may pick");
+            .on_hover_text("highest velocity randomize may pick");
         self.piano_vel_random = (lo, hi);
-        if key(ui, "RAND", 48.0, format!("Give {scope} random velocities in this range; each press rolls new values")) {
+        if key(ui, "RAND", 48.0, format!("give {scope} random velocities in this range; each press rolls new values")) {
             self.piano_vel_seed = self.piano_vel_seed.wrapping_add(1);
             let indices: Vec<PianoNoteId> = targets.iter().map(|t| t.0).collect();
             edit = Some(velocities_random(&indices, lo, hi, self.piano_vel_seed));
         }
-        if key(ui, "RAMP", 48.0, format!("Ramp {scope} in a straight line from the first note's velocity to the last's")) {
+        if key(ui, "RAMP", 48.0, format!("ramp {scope} in a straight line from the first note's velocity to the last's")) {
             edit = Some(self.ramp_targets(notes, &targets));
         }
-        if key(ui, "COMP", 48.0, format!("Pull {scope} 25% closer to their average")) {
+        if key(ui, "COMP", 48.0, format!("pull {scope} 25% closer to their average")) {
             edit = Some(velocities_contrast(&targets, 0.75));
         }
-        if key(ui, "EXP", 42.0, format!("Push {scope} 25% further from their average")) {
+        if key(ui, "EXP", 42.0, format!("push {scope} 25% further from their average")) {
             edit = Some(velocities_contrast(&targets, 1.25));
         }
         edit.filter(|values: &Vec<(PianoNoteId, u8)>| !values.is_empty()).map(PianoEdit::Velocities)
@@ -817,33 +817,33 @@ impl Studio {
         let mut values = None;
         ui.horizontal(|ui| {
             ui.add(egui::DragValue::new(&mut self.piano_vel_set).range(1..=127).speed(0.5));
-            if ui.button("Set").on_hover_text("Set the notes to this velocity").clicked() {
+            if ui.button("set").on_hover_text("set the notes to this velocity").clicked() {
                 values = Some(targets.iter().map(|t| (t.0, self.piano_vel_set)).collect());
             }
         });
-        if ui.button("+10%").on_hover_text("Make the notes 10% harder").clicked() {
+        if ui.button("+10%").on_hover_text("make the notes 10% harder").clicked() {
             values = Some(velocities_scaled(&targets, 1.1));
         }
-        if ui.button("−10%").on_hover_text("Make the notes 10% softer").clicked() {
+        if ui.button("−10%").on_hover_text("make the notes 10% softer").clicked() {
             values = Some(velocities_scaled(&targets, 0.9));
         }
         let (lo, hi) = self.piano_vel_random;
-        if ui.button(format!("Randomize {lo}–{hi}")).on_hover_text("Random velocities in the range set in the lane header").clicked() {
+        if ui.button(format!("randomize {lo}–{hi}")).on_hover_text("random velocities in the range set in the lane header").clicked() {
             self.piano_vel_seed = self.piano_vel_seed.wrapping_add(1);
             let indices: Vec<PianoNoteId> = targets.iter().map(|t| t.0).collect();
             values = Some(velocities_random(&indices, lo, hi, self.piano_vel_seed));
         }
-        if ui.button("Ramp first → last").on_hover_text("Straight line from the first note's velocity to the last's").clicked() {
+        if ui.button("ramp first → last").on_hover_text("straight line from the first note's velocity to the last's").clicked() {
             values = Some(self.ramp_targets(notes, &targets));
         }
-        if ui.button("Compress").on_hover_text("Pull velocities 25% toward their average").clicked() {
+        if ui.button("compress").on_hover_text("pull velocities 25% toward their average").clicked() {
             values = Some(velocities_contrast(&targets, 0.75));
         }
-        if ui.button("Expand").on_hover_text("Push velocities 25% away from their average").clicked() {
+        if ui.button("expand").on_hover_text("push velocities 25% away from their average").clicked() {
             values = Some(velocities_contrast(&targets, 1.25));
         }
         ui.separator();
-        if ui.button("Select all notes    Ctrl+A").on_hover_text("Select every note in the open clips").clicked() {
+        if ui.button("select all notes    ctrl+a").on_hover_text("select every note in the open clips").clicked() {
             self.piano_selection = notes.keys().copied().collect();
             self.piano_selected = self.piano_selection.first().copied();
             ui.close();
@@ -884,7 +884,7 @@ mod midi_lane_tests {
     #[test]
     fn narrow_piano_lane_header_moves_tools_behind_a_local_menu() {
         let labels = piano_labels(1000.0);
-        assert!(labels.iter().any(|label| label == "TOOLS ▾"),
+        assert!(labels.iter().any(|label| label == "LANE TOOLS"),
             "1280-class editor width offers the local tools menu");
         assert!(!labels.iter().any(|label| label == "SET"),
             "the rejected inline row would clip here");
@@ -896,7 +896,7 @@ mod midi_lane_tests {
         for tool in ["SET", "-10%", "+10%", "RAND", "RAMP", "COMP", "EXP"] {
             assert!(labels.iter().any(|label| label == tool), "{tool} missing: {labels:?}");
         }
-        assert!(!labels.iter().any(|label| label == "TOOLS ▾"));
+        assert!(!labels.iter().any(|label| label == "LANE TOOLS"));
     }
 
     #[test]

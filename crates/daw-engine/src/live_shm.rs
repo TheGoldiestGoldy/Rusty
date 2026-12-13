@@ -14,7 +14,9 @@
 //! bridge thread (host) and the child's audio thread do.
 
 use crate::graph::StereoFrame;
-use crate::live_plugin::{LIVE_BLOCK, LIVE_MIDI_PACKET_BYTES};
+use crate::live_plugin::{
+    LIVE_BLOCK, LIVE_MIDI_PACKET_BYTES, PLUGIN_TRANSPORT_BYTES, PluginTransport,
+};
 use crate::plugin_params::LIVE_PARAM_PACKET_BYTES;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -22,9 +24,9 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// `b"RSH1"` — first shared-memory exchange layout.
+/// `b"RSH1"` — Rusty shared-memory exchange magic.
 pub const SHM_MAGIC: u32 = 0x31485352;
-pub const SHM_VERSION: u32 = 1;
+pub const SHM_VERSION: u32 = 3;
 /// Slots in flight. The bridge publishes and waits for each block, so two
 /// would do; three keeps one spare while the child wakes.
 pub const SHM_SLOTS: u32 = 3;
@@ -32,12 +34,18 @@ pub const SHM_SLOTS: u32 = 3;
 pub const FLAG_WANT_STATE: u32 = 1;
 /// Input flag: the host asks for changed parameters this block.
 pub const FLAG_WANT_REFRESH: u32 = 2;
+/// Input flag: the separate sidechain region carries this block's key signal.
+pub const FLAG_HAS_SIDECHAIN: u32 = 4;
 /// Output flag: the child appended a parameter report message on stdout.
 pub const FLAG_PARAMS_REPORT: u32 = 1;
 /// Output flag: the child skipped this sequence (it was already stale when
 /// the child woke). The host counts it as a miss and never reads the slot's
 /// output bytes, which may hold an older block.
 pub const FLAG_SKIPPED: u32 = 2;
+/// Output flag: an ordered state reply follows this block's other trailers.
+pub const FLAG_STATE_REPLY: u32 = 4;
+/// Output flag: editor notices follow the other trailers.
+pub const FLAG_EDITOR_NOTICES: u32 = 8;
 /// Native state markers on stdout in shared-memory mode (after a block the
 /// host asked state for): saved, then a sized blob; or failed.
 pub const STATE_SAVED_MARKER: u8 = 1;
@@ -59,10 +67,19 @@ struct SlotHeader {
     output_flags: AtomicU32,
 }
 const SLOT_HEADER_BYTES: usize = 24;
-/// The output frames follow the input packets, padded to 4 bytes so the
+const INPUT_TRANSPORT_AT: usize = SLOT_HEADER_BYTES;
+/// The sidechain region follows the input packets; it is always present so
+/// host and worker agree on geometry, and flagged per block when meaningful.
+const INPUT_SIDECHAIN_AT: usize = (SLOT_HEADER_BYTES
+    + PLUGIN_TRANSPORT_BYTES
+    + FRAMES_BYTES
+    + LIVE_MIDI_PACKET_BYTES
+    + LIVE_PARAM_PACKET_BYTES
+    + 3)
+    & !3;
+/// The output frames follow the sidechain input, padded to 4 bytes so the
 /// `StereoFrame` copies stay aligned.
-const OUTPUT_FRAMES_AT: usize =
-    (SLOT_HEADER_BYTES + FRAMES_BYTES + LIVE_MIDI_PACKET_BYTES + LIVE_PARAM_PACKET_BYTES + 3) & !3;
+const OUTPUT_FRAMES_AT: usize = (INPUT_SIDECHAIN_AT + FRAMES_BYTES + 3) & !3;
 const SLOT_FIXED: usize = OUTPUT_FRAMES_AT + FRAMES_BYTES;
 const SLOT_BYTES: usize = (SLOT_FIXED + 7) & !7;
 /// Full region size in bytes.
@@ -73,7 +90,7 @@ const fn slot_offset(index: u32) -> usize {
     HEADER_BYTES + index as usize * SLOT_BYTES
 }
 const fn input_frames_at() -> usize {
-    SLOT_HEADER_BYTES
+    INPUT_TRANSPORT_AT + PLUGIN_TRANSPORT_BYTES
 }
 const fn input_midi_at() -> usize {
     input_frames_at() + FRAMES_BYTES
@@ -420,6 +437,11 @@ impl HostShm {
         unsafe {
             let base = std::ptr::from_ref(slot).cast_mut().cast::<u8>();
             std::ptr::copy_nonoverlapping(
+                block.transport.encode().as_ptr(),
+                base.add(INPUT_TRANSPORT_AT),
+                PLUGIN_TRANSPORT_BYTES,
+            );
+            std::ptr::copy_nonoverlapping(
                 block.frames.as_ptr().cast::<u8>(),
                 base.add(input_frames_at()),
                 FRAMES_BYTES,
@@ -447,7 +469,20 @@ impl HostShm {
                 base.add(input_params_at()),
                 LIVE_PARAM_PACKET_BYTES,
             );
-            slot.header.input_flags.store(flags, Ordering::Release);
+            std::ptr::copy_nonoverlapping(
+                block.sidechain.as_ptr().cast::<u8>(),
+                base.add(INPUT_SIDECHAIN_AT),
+                FRAMES_BYTES,
+            );
+            slot.header.input_flags.store(
+                flags
+                    | if block.has_sidechain {
+                        FLAG_HAS_SIDECHAIN
+                    } else {
+                        0
+                    },
+                Ordering::Release,
+            );
             // Publishes the whole slot: the child reads this last, with
             // acquire, so every byte above is visible first.
             slot.header
@@ -581,9 +616,9 @@ impl ChildShm {
         eventfd_read(self.ready_event, true)
     }
 
-    /// Also watch the control pipe, so a worker exits when its parent is gone
-    /// even though it holds a local reference to the eventfd.
-    pub fn wait_ready_with_control(&mut self, control: BorrowedFd<'_>) -> bool {
+    /// Also watch the control pipe, so a worker can service editor/state
+    /// messages while no audio block is in flight.
+    pub fn wait_ready_with_control(&mut self, control: BorrowedFd<'_>) -> ChildWake {
         let mut sources = [
             libc::pollfd {
                 fd: self.ready_event,
@@ -603,10 +638,16 @@ impl ChildShm {
             if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return result > 0
-                && sources[1].revents == 0
-                && sources[0].revents == libc::POLLIN
-                && eventfd_read(self.ready_event, false);
+            if result <= 0 {
+                return ChildWake::Closed;
+            }
+            if sources[1].revents != 0 {
+                return ChildWake::Control;
+            }
+            if sources[0].revents == libc::POLLIN && eventfd_read(self.ready_event, false) {
+                return ChildWake::Audio;
+            }
+            return ChildWake::Closed;
         }
     }
 
@@ -675,12 +716,16 @@ impl ChildShm {
         if unsafe { (*slot).header.input_sequence.load(Ordering::Acquire) } != sequence {
             return None;
         }
-        Some(BlockJob {
+        let job = BlockJob {
             shm: self,
             slot,
             sequence,
             finished: false,
-        })
+        };
+        if !job.valid_input() {
+            return None;
+        }
+        Some(job)
     }
 
     fn finish(&mut self, sequence: u64, flags: u32) -> bool {
@@ -700,6 +745,14 @@ impl ChildShm {
         // SAFETY: the mapping covers `len`; the index is inside the ring.
         unsafe { &*self.map.add(slot_offset(index)).cast::<ShmSlot>() }
     }
+}
+
+/// What woke a shared-memory worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChildWake {
+    Audio,
+    Control,
+    Closed,
 }
 
 impl Drop for ChildShm {
@@ -727,6 +780,36 @@ pub struct BlockJob<'a> {
 }
 
 impl BlockJob<'_> {
+    /// Reject malformed records before either format calls plug-in code.
+    fn valid_input(&self) -> bool {
+        if self.transport().is_none()
+            || self.input_flags() & !(FLAG_WANT_STATE | FLAG_WANT_REFRESH | FLAG_HAS_SIDECHAIN) != 0
+        {
+            return false;
+        }
+        let midi = self.midi_packet();
+        let Ok(events) = crate::live_plugin::LiveMidiEvent::decode_packet(&midi) else {
+            return false;
+        };
+        if events.into_iter().any(|e| e.is_err()) {
+            return false;
+        }
+        let params = self.param_packet();
+        let count = usize::from(params[0]);
+        if count > crate::plugin_params::LIVE_PARAM_CAPACITY {
+            return false;
+        }
+        params[1..]
+            .chunks_exact(crate::plugin_params::LIVE_PARAM_EVENT_BYTES)
+            .take(count)
+            .all(|chunk| {
+                crate::plugin_params::LiveParamEvent::from_wire(
+                    chunk.try_into().expect("fixed parameter record"),
+                )
+                .is_ok()
+            })
+    }
+
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
@@ -738,6 +821,19 @@ impl BlockJob<'_> {
         unsafe { (*self.slot).header.input_flags.load(Ordering::Acquire) }
     }
 
+    /// Copy and validate the transport header published with this block.
+    pub fn transport(&self) -> Option<PluginTransport> {
+        let mut bytes = [0_u8; PLUGIN_TRANSPORT_BYTES];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (self.slot as *const u8).add(INPUT_TRANSPORT_AT),
+                bytes.as_mut_ptr(),
+                PLUGIN_TRANSPORT_BYTES,
+            );
+        }
+        PluginTransport::decode(&bytes).ok()
+    }
+
     /// Copy the input audio out (the child works on its own buffers).
     pub fn input_frames(&self) -> [StereoFrame; LIVE_BLOCK] {
         let mut frames = [StereoFrame::ZERO; LIVE_BLOCK];
@@ -746,6 +842,26 @@ impl BlockJob<'_> {
             std::ptr::copy_nonoverlapping(
                 (self.slot as *const u8)
                     .add(input_frames_at())
+                    .cast::<StereoFrame>(),
+                frames.as_mut_ptr(),
+                LIVE_BLOCK,
+            );
+        }
+        frames
+    }
+
+    /// Copy the separate key input out. Silence when the block did not tag a
+    /// sidechain, so an unkeyed insert never sees stale key bytes.
+    pub fn input_sidechain_frames(&self) -> [StereoFrame; LIVE_BLOCK] {
+        let mut frames = [StereoFrame::ZERO; LIVE_BLOCK];
+        if self.input_flags() & FLAG_HAS_SIDECHAIN == 0 {
+            return frames;
+        }
+        // SAFETY: the sidechain area is inside the slot extent.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (self.slot as *const u8)
+                    .add(INPUT_SIDECHAIN_AT)
                     .cast::<StereoFrame>(),
                 frames.as_mut_ptr(),
                 LIVE_BLOCK,
@@ -878,6 +994,39 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn sidechain_region_is_separate_and_flagged_per_block() {
+        let (mut host, mut child) = exchange();
+        let mut keyed = block(0.25);
+        for frame in &mut keyed.sidechain {
+            frame.left = 0.75;
+            frame.right = -0.75;
+        }
+        keyed.has_sidechain = true;
+        assert_eq!(host.publish(&keyed, FLAG_WANT_STATE), Some(1));
+        assert!(child.wait_ready());
+        let job = child.begin(1).expect("keyed slot is valid");
+        assert_eq!(job.input_flags() & FLAG_HAS_SIDECHAIN, FLAG_HAS_SIDECHAIN);
+        let key = job.input_sidechain_frames();
+        assert_eq!(key[0].left, 0.75);
+        assert_eq!(key[LIVE_BLOCK - 1].right, -0.75);
+        let main = job.input_frames();
+        assert_eq!(main[0].left, 0.25, "primary input must stay separate");
+        assert!(job.finish(0));
+
+        let plain = block(0.5);
+        assert_eq!(host.publish(&plain, 0), Some(2));
+        assert!(child.wait_ready());
+        let job = child.begin(2).expect("untagged slot is valid");
+        let silent = job.input_sidechain_frames();
+        assert!(
+            silent
+                .iter()
+                .all(|frame| frame.left == 0.0 && frame.right == 0.0)
+        );
+        assert!(job.finish(0));
     }
 
     #[test]
@@ -1014,6 +1163,47 @@ mod tests {
             libc::close(fd);
             libc::close(ready);
             libc::close(done);
+        }
+    }
+
+    #[test]
+    fn corrupt_slot_payloads_are_misses_and_next_valid_block_recovers() {
+        for (offset, bad) in [
+            (INPUT_TRANSPORT_AT + 1, 0),
+            (input_midi_at(), 255),
+            (input_params_at(), 255),
+            (input_params_at() + 1, 255),
+        ] {
+            let (mut host, mut child) = exchange();
+            let mut input = block(0.25);
+            input.param_count = 1;
+            host.publish(&input, 0).unwrap();
+            let slot = host.slot(0) as *const ShmSlot as *mut u8;
+            // SAFETY: test exclusively mutates a published slot before the child reads it.
+            unsafe {
+                *slot.add(offset) = bad;
+            }
+            assert!(child.wait_ready());
+            assert!(child.begin(1).is_none(), "corrupt offset {offset}");
+            assert!(
+                host.wait_done(
+                    1,
+                    std::time::Instant::now() + std::time::Duration::from_millis(20)
+                )
+                .is_none()
+            );
+            assert_eq!(host.publish(&block(0.5), 0), Some(2));
+            assert!(child.wait_ready());
+            let mut job = child.begin(2).expect("valid next slot");
+            job.output(&[StereoFrame::ZERO; LIVE_BLOCK]);
+            assert!(job.finish(0));
+            assert!(
+                host.wait_done(
+                    2,
+                    std::time::Instant::now() + std::time::Duration::from_secs(1)
+                )
+                .is_some()
+            );
         }
     }
 

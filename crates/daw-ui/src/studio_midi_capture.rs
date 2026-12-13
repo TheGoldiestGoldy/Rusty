@@ -121,6 +121,7 @@ impl MidiTake {
             LiveMidiMessage::ControlChange(cc, value) => {
                 self.controller(ControllerTarget::Cc(cc), u16::from(value), frame)
             }
+            LiveMidiMessage::PolyPressure(..) => return false,
             LiveMidiMessage::ChannelPressure(value) => {
                 self.controller(ControllerTarget::ChannelPressure, u16::from(value), frame)
             }
@@ -163,15 +164,18 @@ impl Studio {
 
     fn capture_recent_midi(&mut self, now_ns: u64) {
         if self.recorder.is_some() || self.midi_take.is_some() {
-            self.error = Some("Finish the active take before using Capture MIDI".into());
+            self.error = Some("finish the active take before using capture midi".into());
             return;
         }
         let Some(track_id) = self.midi_capture_track() else {
-            self.error = Some("Select a MIDI track or arm a single MIDI track to capture".into());
+            self.error = Some("select a midi track or arm a single midi track to capture".into());
             return;
         };
+        if !self.arrangement_tracks_unfrozen([track_id]) {
+            return;
+        }
         if self.clip_count() >= MAX_CLIPS {
-            self.error = Some(format!("Maximum {MAX_CLIPS} clips; cannot capture MIDI"));
+            self.error = Some(format!("maximum {MAX_CLIPS} clips; cannot capture midi"));
             return;
         }
         let Ok(node) = Self::track_midi_node(track_id) else {
@@ -190,7 +194,7 @@ impl Studio {
         let events = recent_midi_passage(&events);
         let Some(first) = events.first() else {
             self.error = None;
-            self.status = "Play some MIDI notes, then use Capture".into();
+            self.status = "play some midi notes, then use capture".into();
             return;
         };
         let stopped = first.position == CapturePosition::Stopped;
@@ -271,8 +275,8 @@ impl Studio {
             self.error = None;
             self.restart_for_edit();
             self.status = detected.map_or_else(
-                || "Captured MIDI to Arrangement".into(),
-                |tempo| format!("Captured MIDI to Arrangement • {:.1} BPM", tempo.bpm()),
+                || "captured midi to arrangement".into(),
+                |tempo| format!("captured midi to arrangement • {:.1} bpm", tempo.bpm()),
             );
         }
     }
@@ -310,6 +314,30 @@ mod midi_capture_tests {
                 time + 150_000_000,
             );
         }
+    }
+
+    #[test]
+    fn brief201_capture_midi_rejects_frozen_arrangement_target_from_session() {
+        let mut studio = keys();
+        studio.view = View::Session;
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: "unused.wav".into(),
+            frames: 1,
+        });
+        studio.sync_live_midi();
+        riff(&mut LiveMidiRouter::new(studio.midi_live.clone()));
+        let before = studio.project.clone();
+        let undo = studio.history.undo_len();
+
+        studio.capture_recent_midi(1_500_000_000);
+
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.history.undo_len(), undo);
+        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
+
+        studio.session_append_midi(1, 1);
+        assert!(studio.project.tracks[0].session_slots.contains_key(&1));
+        assert!(studio.project.tracks[0].clips.is_empty());
     }
 
     #[test]
@@ -375,7 +403,11 @@ mod midi_capture_tests {
                 duration: MusicalTime::from_ticks(PPQ),
                 kind: ClipKind::Midi(MidiClip::new(Vec::new())),
                 scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
                 groove: None,
+                color: None,
             },
         );
         studio.sync_live_midi();

@@ -565,6 +565,7 @@ pub struct MultiSamplerInstrument {
     rate: f32,
     set: Arc<MultiSampleSet>,
     shared: MultiSamplerHandle,
+    overrides: [Option<f32>; 4],
     voices: Box<[Voice; SLOTS]>,
     clock: u64,
     /// Per-key round-robin counters.
@@ -602,6 +603,7 @@ impl MultiSamplerInstrument {
             rate,
             set,
             shared,
+            overrides: [None; 4],
             voices: Box::new([Voice::default(); SLOTS]),
             clock: 0,
             seq: [0; 128],
@@ -655,8 +657,10 @@ impl MultiSamplerInstrument {
         let zone = &set.zones[zone_index as usize];
         let r = &zone.region;
         let sample = &set.samples[zone.sample];
-        let tune_st = MultiSamplerShared::get(&self.shared.tune_st);
-        let release_scale = MultiSamplerShared::get(&self.shared.release_scale);
+        let tune_st =
+            self.overrides[1].unwrap_or_else(|| MultiSamplerShared::get(&self.shared.tune_st));
+        let release_scale = self.overrides[2]
+            .unwrap_or_else(|| MultiSamplerShared::get(&self.shared.release_scale));
 
         // Choke: this zone's group silences voices that are `off_by` it.
         if r.group != 0 {
@@ -774,7 +778,8 @@ impl MultiSamplerInstrument {
     }
 
     fn velocity_amp(&self, r: &SfzRegion, velocity: u8) -> f32 {
-        let sens = MultiSamplerShared::get(&self.shared.velocity_sens);
+        let sens = self.overrides[3]
+            .unwrap_or_else(|| MultiSamplerShared::get(&self.shared.velocity_sens));
         if let Some(curve) = r.velcurve_gain(velocity) {
             return 1.0 + (curve - 1.0) * sens;
         }
@@ -833,10 +838,36 @@ fn read(sample: &ZoneSample, pos: f64) -> (f32, f32) {
 }
 
 impl Instrument for MultiSamplerInstrument {
+    #[cfg(test)]
+    fn effective_native_parameter(&self, param: usize) -> Option<f32> {
+        self.overrides
+            .get(param)
+            .copied()
+            .flatten()
+            .or_else(|| self.manual_native_parameter(param))
+    }
+    fn set_native_automation_frame(&mut self, values: &[Option<f32>]) {
+        self.overrides.fill(None);
+        for (dst, value) in self.overrides.iter_mut().zip(values) {
+            *dst = *value;
+        }
+    }
+    fn manual_native_parameter(&self, param: usize) -> Option<f32> {
+        let cell = match param {
+            0 => &self.shared.gain,
+            1 => &self.shared.tune_st,
+            2 => &self.shared.release_scale,
+            3 => &self.shared.velocity_sens,
+            _ => return None,
+        };
+        Some(MultiSamplerShared::get(cell))
+    }
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         let set = Arc::clone(&self.set);
-        let gain_target =
-            MultiSamplerShared::get(&self.shared.gain) * self.volume * self.expression;
+        let gain_target = self.overrides[0]
+            .unwrap_or_else(|| MultiSamplerShared::get(&self.shared.gain))
+            * self.volume
+            * self.expression;
         let bend = f64::from(self.bend);
         let smooth = self.smooth;
         left.fill(0.0);

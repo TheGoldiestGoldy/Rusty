@@ -348,10 +348,18 @@ fn profile(seconds: u64, assets: &Assets) {
         EngineCommand::AllNotesOff { node } => graph.all_notes_off(node),
         _ => {}
     };
-    sequencer.chase(0, |command| apply(&mut graph, command));
+    sequencer.chase(0, |action| {
+        if let Some(command) = action.engine_command() {
+            apply(&mut graph, command);
+        }
+    });
     let started = Instant::now();
     while frame < frames {
-        sequencer.dispatch_until(project, |command| apply(&mut graph, command));
+        sequencer.dispatch_until(project, |action| {
+            if let Some(command) = action.engine_command() {
+                apply(&mut graph, command);
+            }
+        });
         let next = sequencer
             .next_frame()
             .unwrap_or(LOOP_FRAMES)
@@ -365,7 +373,11 @@ fn profile(seconds: u64, assets: &Assets) {
         if project >= LOOP_FRAMES {
             project = 0;
             sequencer.release_all(|command| apply(&mut graph, command));
-            sequencer.chase(0, |command| apply(&mut graph, command));
+            sequencer.chase(0, |action| {
+                if let Some(command) = action.engine_command() {
+                    apply(&mut graph, command);
+                }
+            });
         }
     }
     let wall = started.elapsed().as_secs_f64();

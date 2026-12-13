@@ -7,7 +7,7 @@ use std::sync::mpsc as autosave_mpsc;
 use std::time::Instant;
 
 fn atomic_save_project(path:&Path, bytes:&[u8])->Result<(),String> {
-    let Some(dir)=path.parent() else {return Err("Project path has no parent directory".into())};
+    let Some(dir)=path.parent() else {return Err("project path has no parent directory".into())};
     let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_err(|e|e.to_string())?.as_nanos();
     let filename=path.file_name().unwrap_or_default().to_string_lossy();
@@ -15,9 +15,9 @@ fn atomic_save_project(path:&Path, bytes:&[u8])->Result<(),String> {
     let result=(||->Result<(),String>{
         let mut file=std::fs::OpenOptions::new()
             .write(true).create_new(true).open(&tmp)
-            .map_err(|e|format!("Create save tempfile {}: {e}",tmp.display()))?;
-        file.write_all(bytes).map_err(|e|format!("Write save tempfile: {e}"))?;
-        file.sync_all().map_err(|e|format!("Sync save tempfile: {e}"))?;
+            .map_err(|e|format!("create save tempfile {}: {e}",tmp.display()))?;
+        file.write_all(bytes).map_err(|e|format!("write save tempfile: {e}"))?;
+        file.sync_all().map_err(|e|format!("sync save tempfile: {e}"))?;
         drop(file);
         std::fs::rename(&tmp,path).map_err(|e|format!("Commit project save: {e}"))?;
         Ok(())
@@ -35,7 +35,21 @@ struct SaveJob {
     path: PathBuf,
     revision: u64,
     started: Instant,
-    rx: autosave_mpsc::Receiver<Result<usize, String>>,
+    rx: autosave_mpsc::Receiver<Result<SaveResult, String>>,
+}
+
+struct SaveResult {
+    project_bytes: usize,
+    copied_files: usize,
+    copied_bytes: u64,
+    assets_count: usize,
+    assets_bytes: u64,
+    collected: bool,
+    manifest_warning: Option<String>,
+    /// Sources that existed but could not be read consistently. The save kept
+    /// their recorded identity and reported them like a missing file.
+    skipped_media: Vec<String>,
+    impulse_rewrites: Vec<(PathBuf, PathBuf)>,
 }
 
 /// A pending autosave. Its revision may belong to a project that has since closed.
@@ -51,6 +65,45 @@ struct AutosaveEntry {
     /// Seconds since the Unix epoch when it was written.
     written: u64,
     bytes: u64,
+    /// Project summary when the file loads completely. `None` means the
+    /// candidate is damaged or foreign: it stays on disk and is never
+    /// offered as a restore and never deleted by rotation.
+    preview: Option<AutosavePreview>,
+}
+
+/// What a valid autosave holds, so the recovery window can preview it before
+/// anything is replaced.
+#[derive(Clone, Debug, PartialEq)]
+struct AutosavePreview {
+    name: String,
+    tracks: usize,
+    clips: usize,
+}
+
+/// The app data folder (~/.local/share/rustie). None in unit tests so they
+/// never touch the real user profile.
+fn default_state_root() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("rustie"))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/rustie"))
+        })
+}
+
+/// User templates live in the User Library, beside samples and presets:
+/// ~/Music/Rusty/User Library/Templates. None in unit tests so they never
+/// touch the real home folder.
+fn default_templates_root() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home).join("Music/Rusty/User Library/Templates")
+    })
 }
 
 fn unix_now() -> u64 {
@@ -69,8 +122,19 @@ fn age_label(written: u64, now: u64) -> String {
     }
 }
 
-/// Timestamped Rusty autosaves in `dir`, newest first.
+/// Timestamped Rusty autosaves in `dir`, newest first, with a preview only
+/// when the file loads completely. Damaged files are listed (so they can be
+/// reported) and are never deleted.
 fn list_autosaves(dir: &Path) -> Vec<AutosaveEntry> {
+    let mut list = list_autosave_files(dir);
+    for entry in &mut list {
+        entry.preview = read_autosave_preview(&entry.path);
+    }
+    list
+}
+
+/// Timestamps and sizes only: rotation of a full folder stays cheap.
+fn list_autosave_files(dir: &Path) -> Vec<AutosaveEntry> {
     let mut list: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -90,6 +154,7 @@ fn list_autosaves(dir: &Path) -> Vec<AutosaveEntry> {
                 path: item.path(),
                 written,
                 bytes: item.metadata().ok()?.len(),
+                preview: None,
             })
         })
         .collect();
@@ -97,15 +162,76 @@ fn list_autosaves(dir: &Path) -> Vec<AutosaveEntry> {
     list
 }
 
-/// Delete all but the newest `keep` autosaves in `dir`.
-fn rotate_autosaves(dir: &Path, keep: usize) {
-    for old in list_autosaves(dir).into_iter().skip(keep) {
-        let _ = std::fs::remove_file(old.path);
+/// A project summary for a complete autosave, or None when the bytes do not
+/// load as a project. Reading and validating is the same path File → Open
+/// uses, so a candidate that previews is a candidate that opens.
+fn read_autosave_preview(path: &Path) -> Option<AutosavePreview> {
+    let bytes = std::fs::read(path).ok()?;
+    let loaded = daw_core::load_project_bytes(&bytes).ok()?;
+    let clips = loaded
+        .project
+        .tracks
+        .iter()
+        .map(|track| track.clips.len() + track.session_slots.len())
+        .sum();
+    Some(AutosavePreview {
+        name: loaded.project.name.clone(),
+        tracks: loaded.project.tracks.len(),
+        clips,
+    })
+}
+
+/// An autosave written after the saved file was last written holds work the
+/// file does not.
+fn autosave_is_newer_than_saved(entry: &AutosaveEntry, saved_at: Option<u64>) -> bool {
+    saved_at.is_some_and(|saved| entry.written > saved)
+}
+
+/// The newest candidate that actually loads.
+fn newest_valid_autosave(entries: &[AutosaveEntry]) -> Option<&AutosaveEntry> {
+    entries.iter().find(|entry| entry.preview.is_some())
+}
+
+/// When an autosave counts as written for ordering: the later of its file
+/// name stamp and its modification time, so a clock that ran ahead cannot make
+/// a fresh file look old (or an old file look fresh).
+fn autosave_order_key(entry: &AutosaveEntry) -> u64 {
+    let modified = std::fs::metadata(&entry.path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |age| age.as_secs());
+    entry.written.max(modified)
+}
+
+/// Delete old autosaves, oldest first, but only files that still load as a
+/// project: our own completed writes. A damaged or foreign file is evidence
+/// and is kept; it never hides a valid candidate from Recover.
+/// `protect` (the file just written) is never deleted and takes the first of
+/// the `keep` places.
+fn rotate_autosaves_protecting(dir: &Path, keep: usize, protect: Option<&Path>) {
+    let mut candidates = list_autosave_files(dir);
+    candidates.sort_by_key(|entry| std::cmp::Reverse(autosave_order_key(entry)));
+    let mut kept = 0usize;
+    if let Some(protect) = protect
+        && candidates.iter().any(|entry| entry.path == protect)
+    {
+        kept += 1;
+    }
+    for entry in candidates {
+        if protect == Some(entry.path.as_path()) {
+            continue;
+        }
+        if read_autosave_preview(&entry.path).is_none() {
+            continue;
+        }
+        kept += 1;
+        if kept > keep {
+            let _ = std::fs::remove_file(&entry.path);
+        }
     }
 }
 
-/// Write a fresh timestamped autosave into `dir` and rotate. Runs on the
-/// autosave thread.
 fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut path = dir.join(format!("autosave-{now}.rusty"));
@@ -115,17 +241,623 @@ fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<Pat
         path = dir.join(format!("autosave-{bump}.rusty"));
     }
     atomic_save_project(&path, bytes)?;
-    rotate_autosaves(dir, keep);
+    rotate_autosaves_protecting(dir, keep, Some(&path));
     Ok(path)
 }
 
+/// One user template: a project file plus copies of the media it uses.
+/// Templates are ordinary project folders under the User Library, so a user
+/// can inspect, back up or delete one with a file manager.
+#[derive(Clone, Debug, PartialEq)]
+struct TemplateEntry {
+    /// Folder name, also the stable value stored in preferences.
+    slug: String,
+    /// Display name from the template's project file.
+    name: String,
+    project: PathBuf,
+}
+
+/// A stable folder name for a template. Letters, digits, `-` and `_` survive;
+/// every other run of characters becomes one `-`.
+fn template_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut dash = false;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            slug.push(c);
+            dash = false;
+        } else if !dash && !slug.is_empty() {
+            slug.push('-');
+            dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug.chars().take(64).collect()
+}
+
+/// Every template under `root`, by display name. A folder without a loadable
+/// project file is skipped; it is never modified or deleted.
+fn list_templates(root: &Path) -> Vec<TemplateEntry> {
+    let mut list = Vec::new();
+    let Ok(items) = std::fs::read_dir(root) else {
+        return list;
+    };
+    for item in items.flatten() {
+        if !item.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let slug = item.file_name().to_string_lossy().into_owned();
+        if slug.starts_with('.') {
+            continue;
+        }
+        let project = item.path().join(format!("{slug}.rusty"));
+        if !project.is_file() {
+            continue;
+        }
+        let name = std::fs::read(&project)
+            .ok()
+            .and_then(|bytes| daw_core::load_project_bytes(&bytes).ok())
+            .map(|loaded| loaded.project.name)
+            .unwrap_or_else(|| slug.clone());
+        list.push(TemplateEntry {
+            slug,
+            name,
+            project,
+        });
+    }
+    list.sort_by_cached_key(|entry| entry.name.to_lowercase());
+    list
+}
+
+/// A distinct file name inside `dir`, keeping the extension.
+fn free_name_in(dir: &Path, file_name: &str) -> String {
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "media".into());
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let mut candidate = format!("{stem}{extension}");
+    let mut bump = 1;
+    while dir.join(&candidate).exists() {
+        candidate = format!("{stem}-{bump}{extension}");
+        bump += 1;
+    }
+    candidate
+}
+
+/// True when the project file at `saved` loads and its text never names `dir`.
+fn saved_file_is_independent_of(saved: &Path, dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(saved) else { return false };
+    if daw_core::load_project_bytes(&bytes).is_err() {
+        return false;
+    }
+    let needle = dir.to_string_lossy();
+    !String::from_utf8_lossy(&bytes).contains(needle.as_ref())
+}
+
+/// `<slug>-<pid>-<nanoseconds>` with a plain slug: the only names a window
+/// creates under `.instances`. Returns the owning pid.
+fn instance_owner_pid(name: &str) -> Option<u32> {
+    let (rest, nanos) = name.rsplit_once('-')?;
+    let (slug, pid) = rest.rsplit_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let plain = !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !plain || !digits(pid) || !digits(nanos) {
+        return None;
+    }
+    pid.parse().ok().filter(|pid| *pid > 0)
+}
+
+/// Remove template instance folders left by windows that are gone (a crash, a
+/// kill, quitting without a clean exit). Only real directories with the exact
+/// instance name whose owning process no longer exists, and that no `keep`
+/// path (media a pending recovery still needs) lives in, are touched; links, other
+/// names and a running window's folder are left alone. Returns the count.
+fn sweep_stale_template_instances(templates_root: &Path, keep: &[PathBuf]) -> usize {
+    let Ok(entries) = std::fs::read_dir(templates_root.join(".instances")) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(instance_owner_pid) else {
+            continue;
+        };
+        // DirEntry::file_type does not follow links.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || Path::new(&format!("/proc/{pid}")).exists()
+        {
+            continue;
+        }
+        // A recoverable autosave may still name this folder's media.
+        let path = entry.path();
+        if keep.iter().any(|used| used.starts_with(&path)) {
+            continue;
+        }
+        if std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Media paths a project file names, or none when it does not load.
+fn project_file_media(path: &Path) -> Vec<PathBuf> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| daw_core::load_project_bytes(&bytes).ok())
+        .map(|loaded| crate::project_media::referenced_paths(&loaded.project))
+        .unwrap_or_default()
+}
+
+/// Which template dialog is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TemplateMode {
+    Save,
+    New,
+}
+
+/// File → Save as Template / New from Template dialog state.
+#[derive(Clone, Debug)]
+struct TemplateUi {
+    mode: TemplateMode,
+    name: String,
+    entries: Vec<TemplateEntry>,
+    selected: Option<usize>,
+    error: Option<String>,
+}
+
+/// What a running Rusty writes beside its autosaves. A lock whose process is
+/// gone marks a session that did not close cleanly.
+#[derive(Clone, Debug, PartialEq)]
+struct SessionLock {
+    pid: u32,
+    /// `/proc/<pid>/stat` start time: PIDs are reused, start times are not.
+    start_time: u64,
+    project: String,
+    path: Option<PathBuf>,
+    written: u64,
+}
+
+impl SessionLock {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pid": self.pid,
+            "start_time": self.start_time,
+            "project": self.project,
+            "path": self.path,
+            "written": self.written,
+        })
+    }
+
+    /// A lock file with a missing or mistyped required field is not a lock.
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
+            start_time: value.get("start_time")?.as_u64()?,
+            project: value.get("project")?.as_str()?.to_string(),
+            path: value.get("path").and_then(|p| p.as_str()).map(PathBuf::from),
+            written: value.get("written")?.as_u64()?,
+        })
+    }
+}
+
+/// A session found at startup that this window does not own.
+#[derive(Clone, Debug, PartialEq)]
+struct StaleSession {
+    dir: PathBuf,
+    lock: SessionLock,
+    /// Newest autosave that still loads, if any.
+    newest: Option<AutosaveEntry>,
+    /// True when the writing process is still running.
+    live: bool,
+}
+
+impl StaleSession {
+    /// Recovering would replace work a live writer still owns.
+    fn can_recover(&self) -> bool {
+        !self.live && self.newest.is_some()
+    }
+
+    fn can_open_saved(&self) -> bool {
+        self.lock.path.as_ref().is_some_and(|path| path.is_file())
+    }
+
+    fn can_save_as(&self) -> bool {
+        self.can_recover()
+    }
+}
+
+/// Field 22 of `/proc/<pid>/stat` (start time in clock ticks). The command
+/// name is in parentheses and may contain spaces, so parse after the last `)`.
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Best effort: a lock is written for crash detection, never for correctness.
+fn write_session_lock(dir: &Path, project: &str, path: Option<&Path>) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("Create session folder: {error}"))?;
+    // Without /proc a lock could never be told from a dead one, so none is
+    // written rather than risk offering a live window's work for recovery.
+    let start_time = process_start_time(std::process::id())
+        .ok_or("process start time is unavailable")?;
+    let lock = SessionLock {
+        pid: std::process::id(),
+        start_time,
+        project: project.to_string(),
+        path: path.map(Path::to_path_buf),
+        written: unix_now(),
+    };
+    let bytes = serde_json::to_vec_pretty(&lock.to_json()).map_err(|error| error.to_string())?;
+    atomic_save_project(&dir.join("session.lock"), &bytes)
+}
+
+fn read_session_lock(dir: &Path) -> Option<SessionLock> {
+    let bytes = std::fs::read(dir.join("session.lock")).ok()?;
+    SessionLock::from_json(&serde_json::from_slice(&bytes).ok()?)
+}
+
+/// A lock is live only when its exact process (PID and start time) still
+/// runs, so a recycled PID is correctly treated as a dead owner.
+fn lock_is_live(lock: &SessionLock) -> bool {
+    process_start_time(lock.pid) == Some(lock.start_time)
+}
+
+/// True when `dir` holds a lock written by this very process.
+fn lock_is_ours(dir: &Path) -> bool {
+    read_session_lock(dir).is_some_and(|lock| {
+        lock.pid == std::process::id()
+            && process_start_time(lock.pid).is_some_and(|start| start == lock.start_time)
+    })
+}
+
+/// True when `dir` holds a lock that some other process (or an earlier run
+/// of this PID) wrote.
+fn lock_is_foreign(dir: &Path) -> bool {
+    read_session_lock(dir).is_some() && !lock_is_ours(dir)
+}
+
+/// Sessions in the autosave root that this window does not own, newest first.
+fn scan_sessions(root: &Path) -> Vec<StaleSession> {
+    let mut sessions = Vec::new();
+    let Ok(items) = std::fs::read_dir(root) else {
+        return sessions;
+    };
+    for item in items.flatten() {
+        if !item.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let dir = item.path();
+        let Some(lock) = read_session_lock(&dir) else {
+            continue;
+        };
+        let live = lock_is_live(&lock);
+        // Our own session is not something to offer back to us.
+        if live && lock.pid == std::process::id() {
+            continue;
+        }
+        let newest = newest_valid_autosave(&list_autosaves(&dir)).cloned();
+        sessions.push(StaleSession {
+            dir,
+            lock,
+            newest,
+            live,
+        });
+    }
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.lock.written));
+    sessions
+}
+
 impl Studio {
+    /// Folder holding every project's autosaves and session locks.
+    fn autosaves_root(&self) -> PathBuf {
+        self.state_root
+            .clone()
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join(".local/share/rustie")
+            })
+            .join("autosaves")
+    }
+
+    /// Publish this window's ownership of the current project. Called after a
+    /// project is installed, saved or autosaved; a failed lock never blocks
+    /// the project write.
+    fn write_own_lock(&mut self) {
+        if self.state_root.is_none() {
+            return;
+        }
+        let dir = self.autosave_dir();
+        if self.current_lock_dir.as_ref().is_some_and(|current| *current != dir)
+            && let Some(previous) = self.current_lock_dir.take()
+            && lock_is_ours(&previous)
+        {
+            let _ = std::fs::remove_file(previous.join("session.lock"));
+        }
+        // A lock someone else wrote (a live window, or a crashed one not yet
+        // recovered or dismissed) is evidence, never ours to replace. The
+        // recovery offer keeps working because that lock stays.
+        if lock_is_foreign(&dir) {
+            self.current_lock_dir = None;
+            return;
+        }
+        match write_session_lock(&dir, &self.project.name, self.project_path.as_deref()) {
+            Ok(()) => self.current_lock_dir = Some(dir),
+            Err(error) => self.status = format!("Session lock not written: {error}"),
+        }
+    }
+
+    /// A clean shutdown releases only the lock this window wrote.
+    fn release_own_lock(&mut self) {
+        if let Some(dir) = self.current_lock_dir.take()
+            && lock_is_ours(&dir)
+        {
+            let _ = std::fs::remove_file(dir.join("session.lock"));
+        }
+    }
+
+    /// Remove the stale lock of a session the user just recovered or opened,
+    /// then claim the folder. Only the exact lock that was offered, with a dead
+    /// owner, is removed; a live owner's lock or a newer one is never touched.
+    fn release_stale_lock(&mut self, session: &StaleSession) {
+        if !lock_is_live(&session.lock)
+            && read_session_lock(&session.dir).as_ref() == Some(&session.lock)
+        {
+            let _ = std::fs::remove_file(session.dir.join("session.lock"));
+        }
+        self.write_own_lock();
+    }
+
+    /// Whether this save collects media into the project. A project made
+    /// from a template owns copies in the template's instance folder; the
+    /// in-memory project keeps pointing at them (so playback and undo keep
+    /// working), so every save that still references that folder collects, and
+    /// the first save always does, instead of asking. The saved file therefore
+    /// never points into a folder that is not part of the project.
+    fn wants_media_copy(&self, first_save: bool) -> bool {
+        if let Some(root) = &self.templates_root {
+            // Any template instance folder counts, including one a recovered
+            // autosave names: the next start-up sweep may remove it.
+            let instances = root.join(".instances");
+            let referenced = crate::project_media::referenced_paths(&self.project)
+                .iter()
+                .any(|path| path.starts_with(&instances));
+            if referenced || (first_save && self.template_instance.is_some()) {
+                return true;
+            }
+        }
+        first_save && ask_copy_media_into_project()
+    }
+
+    fn refresh_templates(&mut self) {
+        self.template_scans += 1;
+        self.templates = self
+            .templates_root
+            .as_deref()
+            .map(list_templates)
+            .unwrap_or_default();
+    }
+
+    /// Startup: a configured default template replaces the demo project when
+    /// no project was opened from the command line.
+    fn open_default_template_if_set(&mut self) {
+        if self.project_path.is_some() || self.settings.default_template.is_empty() {
+            return;
+        }
+        self.refresh_templates();
+        let slug = self.settings.default_template.clone();
+        let Some(template) = self.template_by_slug(&slug) else {
+            return;
+        };
+        if let Err(error) = self.instantiate_template(&template) {
+            self.error = Some(format!("Default template: {error}"));
+        }
+    }
+
+    fn template_by_slug(&self, slug: &str) -> Option<TemplateEntry> {
+        self.templates.iter().find(|entry| entry.slug == slug).cloned()
+    }
+
+    /// File → Save as Template. The template owns copies of the media, so
+    /// later edits to the project or its source files cannot change it.
+    fn save_as_template(&mut self, name: &str) -> Result<TemplateEntry, String> {
+        let root = self
+            .templates_root
+            .clone()
+            .ok_or("Templates need the user data folder")?;
+        let slug = template_slug(name);
+        if slug.is_empty() {
+            return Err(if name.chars().any(char::is_alphanumeric) {
+                "Template names use the letters A-Z, digits, - and _ for now; other alphabets are not supported yet. Add at least one of those characters.".into()
+            } else {
+                "Give the template a name with at least one letter or digit.".into()
+            });
+        }
+        let dir = root.join(&slug);
+        if dir.exists() {
+            return Err(format!(
+                "A template named \"{name}\" already exists. Choose another name; the existing template was left untouched."
+            ));
+        }
+        std::fs::create_dir_all(dir.join("media"))
+            .map_err(|error| format!("Create template folder: {error}"))?;
+        let project_file = dir.join(format!("{slug}.rusty"));
+        let result = (|| -> Result<(), String> {
+            let mut project = self.history.snapshot(&mut self.project).to_project();
+            let mut rewrites = HashMap::new();
+            for source in crate::project_media::referenced_paths(&project) {
+                if !source.is_file() {
+                    return Err(format!(
+                        "Template needs media that is missing: {}",
+                        source.display()
+                    ));
+                }
+                let file_name = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .ok_or_else(|| format!("Template cannot copy {}", source.display()))?;
+                let candidate = free_name_in(&dir.join("media"), &file_name);
+                let destination = dir.join("media").join(&candidate);
+                std::fs::copy(&source, &destination)
+                    .map_err(|error| format!("Copy template media: {error}"))?;
+                rewrites.insert(source, PathBuf::from("media").join(candidate));
+            }
+            crate::project_media::rewrite_project_references(
+                &mut project,
+                &project_file,
+                &rewrites,
+            )?;
+            let bytes = daw_core::project_to_json(&project, true)?;
+            atomic_save_project(&project_file, &bytes)
+        })();
+        if let Err(error) = result {
+            // Never leave a half-written template that blocks the name.
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(error);
+        }
+        let template = TemplateEntry {
+            slug,
+            name: name.trim().to_string(),
+            project: project_file,
+        };
+        self.refresh_templates();
+        self.status = format!("Saved template \"{}\"", template.name);
+        Ok(template)
+    }
+
+    /// File → New from Template: a fresh unsaved project with its own media
+    /// copies and its own object IDs. The template itself is only read.
+    fn instantiate_template(&mut self, template: &TemplateEntry) -> Result<(), String> {
+        let (mut project, read_only) = Self::read_project_file(&template.project)?;
+        if let Some(reason) = read_only {
+            return Err(reason);
+        }
+        let template_dir = template
+            .project
+            .parent()
+            .ok_or("Template path has no folder")?
+            .to_path_buf();
+        let instance = template_dir
+            .parent()
+            .ok_or("Template folder has no parent")?
+            .join(".instances")
+            .join(format!(
+                "{}-{}-{}",
+                template.slug,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |time| time.as_nanos())
+            ));
+        std::fs::create_dir_all(instance.join("media"))
+            .map_err(|error| format!("Create template instance: {error}"))?;
+        let result = (|| -> Result<(), String> {
+            for source in Self::project_audio_sources(&project) {
+                if !source.is_file() {
+                    return Err(format!(
+                        "Template media is missing: {}",
+                        source.display()
+                    ));
+                }
+                let file_name = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "media.wav".into());
+                let candidate = free_name_in(&instance.join("media"), &file_name);
+                let destination = instance.join("media").join(&candidate);
+                std::fs::copy(&source, &destination)
+                    .map_err(|error| format!("Copy template media: {error}"))?;
+                crate::project_media::replace_project_reference(
+                    &mut project,
+                    &source,
+                    &destination,
+                );
+            }
+            // Independent IDs: a template clone never shares identity with
+            // the project it was saved from.
+            let offset = project
+                .next_object_id()
+                .ok_or("Template ID space exhausted")?;
+            project.offset_object_ids(offset)?;
+            let mut media = HashMap::new();
+            let mut missing = Vec::new();
+            for source in Self::project_audio_sources(&project) {
+                match Self::prepare_audio_file(&mut self.media_loader, &source, self.sample_rate) {
+                    Ok(prepared) => {
+                        media.insert(source, prepared);
+                    }
+                    Err(reason) => missing.push(crate::project_media::MissingMedia {
+                        path: source,
+                        reason,
+                        expected: None,
+                    }),
+                }
+            }
+            self.install_project(template.project.clone(), project, media, missing);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_dir_all(&instance);
+            return Err(error);
+        }
+        self.project_path = None;
+        self.dirty = true;
+        self.template_instance = Some(instance);
+        self.write_own_lock();
+        self.status = format!(
+            "New project from template \"{}\" • Save As to keep it",
+            template.name
+        );
+        Ok(())
+    }
+
+    /// Delete the media copies made for an instantiated template once nothing
+    /// can need them: the project was never saved, or its saved file exists
+    /// and does not mention the folder (every save of such a project collects
+    /// its media, so a healthy saved file never does). When that cannot be
+    /// shown the folder is kept and a later start-up sweep removes it after
+    /// this process is gone.
+    fn discard_template_instance(&mut self) {
+        let Some(dir) = self.template_instance.take() else { return };
+        let safe = match &self.project_path {
+            None => true,
+            Some(saved) => saved_file_is_independent_of(saved, &dir),
+        };
+        if !safe {
+            return;
+        }
+        if self.save_job.is_some() {
+            // A collecting save may still be copying out of this folder.
+            self.deferred_instance_cleanup.push(dir);
+        } else {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Run cleanups that waited for a save to finish.
+    fn flush_deferred_instance_cleanup(&mut self) {
+        if self.save_job.is_none() {
+            for dir in self.deferred_instance_cleanup.drain(..) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
     /// Folder holding this project's rotating autosaves.
     fn autosave_dir(&self) -> PathBuf {
-        let base = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".local/share/rustie/autosaves");
+        let base = self.autosaves_root();
         let name = self
             .project
             .name
@@ -133,7 +865,7 @@ impl Studio {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(28)
             .collect::<String>();
-        let name = if name.is_empty() { "Untitled" } else { &name };
+        let name = if name.is_empty() { "untitled" } else { &name };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.project_path
             .as_ref()
@@ -143,41 +875,219 @@ impl Studio {
         base.join(format!("{name}-{:016x}", hasher.finish()))
     }
 
+    #[cfg(test)]
+    fn start_save(&mut self, path: PathBuf) {
+        self.start_save_with_media(path, false);
+    }
+
     /// Save on a background thread from a shared snapshot. The UI thread
     /// only brings the snapshot up to date (changed tracks are copied).
-    fn start_save(&mut self, path: PathBuf) {
+    fn start_save_with_media(&mut self, path: PathBuf, collect_media: bool) {
+        if let (Some(reason), Some(original)) = (&self.read_only, &self.project_path)
+            && (path == *original
+                || fs::canonicalize(original).is_ok_and(|original| {
+                    fs::canonicalize(&path).is_ok_and(|destination| destination == original)
+                }))
+        {
+            self.error = Some(format!("{reason} save did not overwrite it."));
+            return;
+        }
         let snapshot = self.history.snapshot(&mut self.project);
+        // Save As may move to a folder without a manifest. Carry the current
+        // project's identity so a still-missing file keeps its checksum.
+        let carried = self
+            .project_path
+            .as_ref()
+            .filter(|current| *current != &path)
+            .and_then(|current| {
+                crate::project_media::read_manifest(current)
+                    .ok()
+                    .map(|manifest| {
+                        crate::project_media::manifest_with_absolute_paths(&manifest, current)
+                    })
+            });
         let (tx, rx) = autosave_mpsc::channel();
         let target = path.clone();
         std::thread::spawn(move || {
-            let result = snapshot.to_json(true)
-                .map_err(|e| format!("Serialize project: {e}"))
-                .and_then(|bytes| atomic_save_project(&target, &bytes).map(|()| bytes.len()));
+            let result = std::path::absolute(&target)
+                .map_err(|error| format!("resolve save path: {error}"))
+                .and_then(|path| {
+                    let directory = path.parent().expect("save path has a file name");
+                    std::fs::create_dir_all(directory)
+                        .map_err(|error| format!("create project folder: {error}"))?;
+                    if path.file_stem() == directory.file_name() {
+                        // Project-folder layout: keep a place for local backups.
+                        let _ = std::fs::create_dir_all(directory.join("backups"));
+                    }
+                    let mut project = snapshot.to_project();
+                    // A foreign or damaged manifest must not block the project
+                    // save. Leave it untouched and save without publishing.
+                    let (mut previous, manifest_ok, manifest_warning) =
+                        match crate::project_media::read_manifest(&target) {
+                            Ok(manifest) => (manifest, true, None),
+                            Err(error) => (
+                                crate::project_media::MediaManifest::default(),
+                                false,
+                                Some(error),
+                            ),
+                        };
+                    if let Some(mut carried) = carried {
+                        for asset in carried.assets.drain(..) {
+                            if !previous
+                                .assets
+                                .iter()
+                                .any(|existing| existing.path == asset.path)
+                            {
+                                previous.assets.push(asset);
+                            }
+                        }
+                    }
+                    let original_impulses: Vec<_> =
+                        crate::project_media::impulse_paths(&project).map(Path::to_path_buf).collect();
+                    if !collect_media {
+                        crate::project_media::collect_required_impulses(&mut project, &target, &mut previous)?;
+                    }
+                    let sources = crate::project_media::referenced_paths(&project);
+                    let (manifest, rewrites, copied_files, copied_bytes, skipped_media) =
+                        if collect_media {
+                            let collected = crate::project_media::collect_into_project(
+                                &target,
+                                &sources,
+                                &previous,
+                                || false,
+                            )?;
+                            (
+                                collected.manifest,
+                                collected.rewritten_sources,
+                                collected.copied_files,
+                                collected.copied_bytes,
+                                collected
+                                    .skipped
+                                    .into_iter()
+                                    .map(|skipped| {
+                                        format!("{}: {}", skipped.path.display(), skipped.reason)
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            let (manifest, rewrites, skipped) =
+                                crate::project_media::manifest_for_project(
+                                    &target, &sources, &previous,
+                                )?;
+                            (
+                                manifest,
+                                rewrites,
+                                0,
+                                0,
+                                skipped
+                                    .into_iter()
+                                    .map(|skipped| {
+                                        format!("{}: {}", skipped.path.display(), skipped.reason)
+                                    })
+                                    .collect(),
+                            )
+                        };
+                    let assets_count = manifest.assets.len();
+                    let assets_bytes = manifest
+                        .assets
+                        .iter()
+                        .map(|asset| asset.size_bytes)
+                        .sum();
+                    crate::project_media::rewrite_project_references(
+                        &mut project,
+                        &target,
+                        &rewrites,
+                    )?;
+                    crate::project_media::ensure_portable_impulses(&project)?;
+                    let impulse_rewrites = original_impulses.into_iter()
+                        .zip(crate::project_media::impulse_paths(&project))
+                        .map(|(old, path)| (old, directory.join(path)))
+                        .filter(|(old, new)| old != new)
+                        .collect();
+                    let mut portable_snapshot = ProjectSnapshot::new(&project);
+                    portable_snapshot.relativize_frozen_renders(directory);
+                    let bytes = portable_snapshot
+                        .to_json(true)
+                        .map_err(|error| format!("serialize project: {error}"))?;
+                    // The manifest is a safe superset of the old one; the
+                    // atomically replaced project remains the commit point.
+                    if manifest_ok {
+                        crate::project_media::write_manifest_atomic(&target, &manifest)?;
+                    }
+                    atomic_save_project(&target, &bytes)?;
+                    Ok(SaveResult {
+                        project_bytes: bytes.len(),
+                        copied_files,
+                        copied_bytes,
+                        assets_count,
+                        assets_bytes,
+                        collected: collect_media,
+                        manifest_warning,
+                        skipped_media,
+                        impulse_rewrites,
+                    })
+                });
             let _ = tx.send(result);
         });
-        self.status = format!("Saving {}…", path.display());
+        self.status = format!("saving {}…", path.display());
         self.save_job = Some(SaveJob { path, revision: self.history.revision(),
             started: Instant::now(), rx });
     }
 
-    fn finish_save(&mut self, job: SaveJob, result: Result<usize, String>) {
+    fn finish_save(&mut self, job: SaveJob, result: Result<SaveResult, String>) {
         match result {
-            Ok(bytes) => {
+            Ok(result) => {
                 if self.project_path.as_ref() != Some(&job.path) { self.read_only = None; }
                 self.project_path = Some(job.path.clone());
-                self.status = format!("Saved {} ({} KB, {} ms)", job.path.display(),
-                    bytes.div_ceil(1024), job.started.elapsed().as_millis());
+                // A user edit may arrive between starting the save and this
+                // frame's history observation. Record it before relocation.
+                self.history.sync(&mut self.project);
+                self.history.relocate_impulses(&mut self.project, &result.impulse_rewrites);
+                self.status = if result.collected {
+                    format!(
+                        "saved {} · collected {} asset(s), {} kb; copied {} file(s), {} kb ({} ms)",
+                        job.path.display(),
+                        result.assets_count,
+                        result.assets_bytes.div_ceil(1024),
+                        result.copied_files,
+                        result.copied_bytes.div_ceil(1024),
+                        job.started.elapsed().as_millis()
+                    )
+                } else {
+                    format!("saved {} ({} kb, {} ms)", job.path.display(),
+                        result.project_bytes.div_ceil(1024), job.started.elapsed().as_millis())
+                };
+                let mut save_warnings = Vec::new();
+                if let Some(warning) = &result.manifest_warning {
+                    save_warnings.push(format!(
+                        "project saved, but its media manifest was left untouched: {warning}"
+                    ));
+                }
+                if !result.skipped_media.is_empty() {
+                    save_warnings.push(format!(
+                        "project saved; {} media file(s) could not be read and kept their last identity: {}",
+                        result.skipped_media.len(),
+                        result.skipped_media.join("; ")
+                    ));
+                }
+                if !save_warnings.is_empty() {
+                    self.error = Some(save_warnings.join(" "));
+                }
                 // Edits made while the thread wrote stay unsaved.
                 if self.history.revision() == job.revision { self.dirty = false; }
+                // The instance folder is kept: the open project may still
+                // point at its copies until it is reopened from the saved file.
+                self.write_own_lock();
             }
             Err(error) => {
-                self.status = "Operation failed".into();
+                self.status = "operation failed".into();
                 self.error = Some(error);
             }
         }
     }
 
     fn poll_save(&mut self, ctx: &egui::Context) {
+        self.flush_deferred_instance_cleanup();
         let Some(job) = &self.save_job else { return };
         match job.rx.try_recv() {
             Ok(result) => {
@@ -187,7 +1097,7 @@ impl Studio {
             Err(autosave_mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(30)),
             Err(autosave_mpsc::TryRecvError::Disconnected) => {
                 self.save_job = None;
-                self.error = Some("Save stopped unexpectedly; the previous file is unchanged".into());
+                self.error = Some("save stopped unexpectedly; the previous file is unchanged".into());
             }
         }
     }
@@ -196,7 +1106,7 @@ impl Studio {
     fn wait_for_save(&mut self) {
         let Some(job) = self.save_job.take() else { return };
         let result = job.rx.recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|_| Err("Save did not finish".into()));
+            .unwrap_or_else(|_| Err("save did not finish".into()));
         self.finish_save(job, result);
     }
 
@@ -216,8 +1126,11 @@ impl Studio {
             self.autosave_job = None;
             if let Some(revision) = revision {
                 match result {
-                    Ok(_) => self.autosaved_revision = revision,
-                    Err(err) => self.error = Some(format!("Autosave warning: {err}")),
+                    Ok(_) => {
+                        self.autosaved_revision = revision;
+                        self.write_own_lock();
+                    }
+                    Err(err) => self.error = Some(format!("autosave warning: {err}")),
                 }
             }
         }
@@ -243,9 +1156,24 @@ impl Studio {
         self.last_autosave = Instant::now();
         std::thread::spawn(move || {
             // Compact JSON: autosaves are for recovery, not for reading.
-            let result = snapshot
-                .to_json(false)
-                .and_then(|data| write_autosave(&dir, &data, unix_now(), keep));
+            let result = (|| {
+                let mut project = snapshot.to_project();
+                if crate::project_media::impulse_paths(&project).next().is_none() {
+                    return snapshot.to_json(false)
+                        .and_then(|data| write_autosave(&dir, &data, unix_now(), keep));
+                }
+                std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+                let autosave = dir.join("autosave.rusty");
+                let mut manifest = crate::project_media::read_manifest(&autosave)?;
+                crate::project_media::collect_required_impulses(&mut project, &autosave, &mut manifest)?;
+                crate::project_media::rewrite_project_references(
+                    &mut project, &autosave, &HashMap::new(),
+                )?;
+                crate::project_media::ensure_portable_impulses(&project)?;
+                let data = ProjectSnapshot::new(&project).to_json(false)?;
+                crate::project_media::write_manifest_atomic(&autosave, &manifest)?;
+                write_autosave(&dir, &data, unix_now(), keep)
+            })();
             let _ = tx.send(result);
         });
         ctx.request_repaint_after(Duration::from_millis(50));
@@ -255,7 +1183,7 @@ impl Studio {
     fn recover_autosave(&mut self){
         let list=list_autosaves(&self.autosave_dir());
         if list.is_empty(){
-            self.error=Some("No autosave found for the current project".into());return;
+            self.error=Some("no autosave found for the current project".into());return;
         }
         self.recover_list=Some(list);
     }
@@ -265,7 +1193,8 @@ impl Studio {
         if self.error.is_none(){
             self.project_path=None; // Save As, don't overwrite recovery file accidentally.
             self.dirty=true;
-            self.status=format!("Recovered {}; use Save As to keep it",path.display());
+            self.write_own_lock();
+            self.status=format!("recovered {}; use save as to keep it",path.display());
         }
     }
 
@@ -274,16 +1203,43 @@ impl Studio {
         let mut open = true;
         let mut chosen = None;
         let now = unix_now();
-        egui::Window::new("RECOVER AUTOSAVE").open(&mut open).collapsible(false)
+        let saved_at = self.project_saved_at();
+        eg_window("recover autosave").open(&mut open).collapsible(false)
             .resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-                ui.label(egui::RichText::new("Newest first. Opening one keeps it unsaved, so use Save As to keep it.")
+                ui.label(egui::RichText::new("newest first. only files that load as a project can be opened; a damaged file stays on disk untouched.")
                     .font(eg_mono(10.0)).color(EG_ASH));
                 ui.add_space(6.0);
                 for (index, entry) in list.iter().enumerate() {
-                    let text = format!("{}  ·  {} KB{}", age_label(entry.written, now),
-                        entry.bytes.div_ceil(1024), if index == 0 { "  ·  NEWEST" } else { "" });
-                    if ui.button(text).on_hover_text(entry.path.display().to_string()).clicked() {
-                        chosen = Some(entry.path.clone());
+                    let age = age_label(entry.written, now);
+                    let size = format!("{} KB", entry.bytes.div_ceil(1024));
+                    match &entry.preview {
+                        Some(preview) => {
+                            let newer = autosave_is_newer_than_saved(entry, saved_at);
+                            let text = format!(
+                                "{}  ·  {} tracks  ·  {} clips  ·  {size}  ·  {age}{}{}",
+                                preview.name,
+                                preview.tracks,
+                                preview.clips,
+                                if newer { "  ·  NEWER THAN SAVED" } else { "" },
+                                if index == 0 { "  ·  NEWEST" } else { "" }
+                            );
+                            if ui.button(text).on_hover_text(entry.path.display().to_string()).clicked() {
+                                chosen = Some(entry.path.clone());
+                            }
+                        }
+                        None => {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(format!(
+                                    "damaged  ·  {size}  ·  {age}{}",
+                                    if index == 0 { "  ·  NEWEST" } else { "" }
+                                )),
+                            )
+                            .on_hover_text(format!(
+                                "This file does not load as a project and is not offered for recovery. It stays on disk: {}",
+                                entry.path.display()
+                            ));
+                        }
                     }
                 }
             });
@@ -294,6 +1250,386 @@ impl Studio {
             self.recover_list = None;
         }
     }
+
+    /// When the open project's file was last written, for "newer than saved".
+    fn project_saved_at(&self) -> Option<u64> {
+        let modified = fs::metadata(self.project_path.as_ref()?).ok()?.modified().ok()?;
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|age| age.as_secs())
+    }
+
+    /// Startup: list sessions whose lock this window does not own. A live
+    /// writer is only offered read-only access; a dead owner can be recovered.
+    fn refresh_sessions(&mut self) {
+        if self.state_root.is_none() {
+            return;
+        }
+        let root = self.autosaves_root();
+        self.pending_sessions = scan_sessions(&root);
+        self.show_sessions = !self.pending_sessions.is_empty();
+    }
+
+    fn recover_session(&mut self, session: &StaleSession) {
+        let Some(newest) = session.newest.clone() else { return };
+        self.recover_from(newest.path);
+        if self.error.is_none() {
+            self.release_stale_lock(session);
+        }
+    }
+
+    fn open_session_read_only(&mut self, session: &StaleSession) {
+        let Some(path) = session.lock.path.clone() else { return };
+        self.load_project_path(path);
+        if self.error.is_none() {
+            self.read_only = Some(if session.live {
+                "This project is still open in another Rusty window. This window is read-only."
+                    .into()
+            } else {
+                "Opened the last saved file; newer autosave work was not applied. This window is read-only."
+                    .into()
+            });
+            self.status = "Opened read-only • use Save As for a separate copy".into();
+            self.release_stale_lock(session);
+        }
+    }
+
+    fn recover_session_and_save_as(&mut self, session: &StaleSession) {
+        let Some(newest) = session.newest.clone() else { return };
+        let Some(chosen) = Self::pick_path(true, false) else { return };
+        let target = match project_folder_target(&chosen) {
+            Ok(target) => target,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        if let Err(error) = self.ensure_safe_save_target(&target) {
+            self.error = Some(error);
+            return;
+        }
+        self.recover_from(newest.path);
+        if self.error.is_none() {
+            self.release_stale_lock(session);
+            self.start_save_with_media(target, true);
+        }
+    }
+
+    /// Startup recovery offers for sessions that did not close cleanly.
+    fn sessions_window(&mut self, ctx: &egui::Context) {
+        if !self.show_sessions || self.pending_sessions.is_empty() {
+            return;
+        }
+        let mut open = true;
+        let now = unix_now();
+        let mut action = None;
+        eg_window("recover session")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "rusty found work that did not close cleanly. recovering opens the newest autosave as an unsaved project, so save as keeps it.",
+                    )
+                    .font(eg_mono(10.0))
+                    .color(EG_ASH),
+                );
+                ui.add_space(6.0);
+                for (index, session) in self.pending_sessions.iter().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        let state = if session.live {
+                            "still open in another window"
+                        } else {
+                            "closed unexpectedly"
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{}  ·  {state}", session.lock.project))
+                                .font(eg_mono(11.0))
+                                .color(EG_BONE),
+                        );
+                        if let Some(path) = &session.lock.path {
+                            ui.label(
+                                egui::RichText::new(path.display().to_string())
+                                    .font(eg_mono(9.5))
+                                    .color(EG_ASH),
+                            );
+                        }
+                        match &session.newest {
+                            Some(entry) => match &entry.preview {
+                                Some(preview) => ui.label(
+                                    egui::RichText::new(format!(
+                                        "autosave: {} · {} tracks · {} clips · {}",
+                                        preview.name,
+                                        preview.tracks,
+                                        preview.clips,
+                                        age_label(entry.written, now)
+                                    ))
+                                    .font(eg_mono(10.0))
+                                    .color(EG_ASH),
+                                ),
+                                None => ui.label(format!(
+                                    "autosave from {} does not load; kept on disk",
+                                    age_label(entry.written, now)
+                                )),
+                            },
+                            None => ui.label("no autosave loads; its files are untouched"),
+                        };
+                        ui.horizontal(|ui| {
+                            if session.can_recover()
+                                && ui.button("recover autosave").clicked()
+                            {
+                                action = Some((index, "recover"));
+                            }
+                            if session.can_save_as()
+                                && ui.button("recover and save as…").clicked()
+                            {
+                                action = Some((index, "save_as"));
+                            }
+                            if session.can_open_saved()
+                                && ui.button("open saved file read-only").clicked()
+                            {
+                                action = Some((index, "read_only"));
+                            }
+                            if !session.live
+                                && ui.button("discard")
+                                    .help("DISCARD", "forget this closed session so it is not offered again. its autosaves stay on disk and file > recover still lists them.")
+                                    .clicked()
+                            {
+                                action = Some((index, "discard"));
+                            }
+                            if ui.button("dismiss").clicked() {
+                                action = Some((index, "dismiss"));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some((index, what)) = action
+            && let Some(session) = self.pending_sessions.get(index).cloned()
+        {
+            match what {
+                "recover" => self.recover_session(&session),
+                "save_as" => self.recover_session_and_save_as(&session),
+                "read_only" => self.open_session_read_only(&session),
+                "discard" => self.release_stale_lock(&session),
+                // Dismissing hides the offer for this run and never touches
+                // the autosave or the lock, so the work stays recoverable.
+                _ => {}
+            }
+            self.pending_sessions.remove(index);
+            if self.pending_sessions.is_empty() {
+                self.show_sessions = false;
+            }
+        } else if !open {
+            self.show_sessions = false;
+        }
+    }
+
+    /// File → Save as Template / File → New from Template dialog.
+    fn template_window(&mut self, ctx: &egui::Context) {
+        let Some(mut ui_state) = self.template_ui.clone() else { return };
+        let mut open = true;
+        let mut close = false;
+        eg_window(match ui_state.mode {
+            TemplateMode::Save => "save as template",
+            TemplateMode::New => "new from template",
+        })
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(420.0)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            match ui_state.mode {
+                TemplateMode::Save => {
+                    ui.label(
+                        egui::RichText::new("a template keeps this setup with copies of its media. saving the same name twice is refused, never overwritten.")
+                            .font(eg_mono(10.0))
+                            .color(EG_ASH),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ui_state.name)
+                                .desired_width(260.0)
+                                .hint_text("template name"),
+                        );
+                        if ui.add_enabled(!ui_state.name.trim().is_empty(), egui::Button::new("save")).clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                TemplateMode::New => {
+                    if ui_state.entries.is_empty() {
+                        ui.label(
+                            "no templates yet. use file > save as template to make one from this project.",
+                        );
+                    }
+                    for (index, entry) in ui_state.entries.iter().enumerate() {
+                        let text = if self.settings.default_template == entry.slug {
+                            format!("{}  ·  default", entry.name.to_lowercase())
+                        } else {
+                            entry.name.clone()
+                        };
+                        if ui.button(text)
+                            .on_hover_text(entry.project.display().to_string())
+                            .clicked()
+                        {
+                            ui_state.selected = Some(index);
+                            close = true;
+                        }
+                    }
+                }
+            }
+            if let Some(error) = &ui_state.error {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(error).color(EG_EMBER));
+            }
+        });
+        if close {
+            match ui_state.mode {
+                TemplateMode::Save => {
+                    match self.save_as_template(&ui_state.name) {
+                        Ok(_) => self.template_ui = None,
+                        Err(error) => {
+                            ui_state.error = Some(error);
+                            self.template_ui = Some(ui_state);
+                        }
+                    }
+                }
+                TemplateMode::New => {
+                    if let Some(index) = ui_state.selected
+                        && let Some(template) = ui_state.entries.get(index).cloned()
+                    {
+                        match self.instantiate_template(&template) {
+                            Ok(()) => self.template_ui = None,
+                            Err(error) => {
+                                ui_state.error = Some(error);
+                                self.template_ui = Some(ui_state);
+                            }
+                        }
+                    } else {
+                        self.template_ui = None;
+                    }
+                }
+            }
+        } else if !open {
+            self.template_ui = None;
+        } else {
+            self.template_ui = Some(ui_state);
+        }
+    }
+
+    fn open_template_save(&mut self) {
+        self.template_ui = Some(TemplateUi {
+            mode: TemplateMode::Save,
+            name: format!("{} template", self.project.name),
+            entries: Vec::new(),
+            selected: None,
+            error: None,
+        });
+    }
+
+    fn open_template_new(&mut self) {
+        self.refresh_templates();
+        self.template_ui = Some(TemplateUi {
+            mode: TemplateMode::New,
+            name: String::new(),
+            entries: self.templates.clone(),
+            selected: None,
+            error: None,
+        });
+    }
+
+
+    fn collect_all_and_save(&mut self) {
+        if self.recorder.is_some() {
+            self.error = Some("finish the wav take before collecting project media.".into());
+            return;
+        }
+        if self.save_job.is_some() {
+            self.status = "still saving…".into();
+            return;
+        }
+        let target = if self.read_only.is_some() || self.project_path.is_none() {
+            let Some(chosen) = Self::pick_path(true, false) else { return };
+            match project_folder_target(&chosen) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        } else {
+            self.project_path.clone().expect("checked above")
+        };
+        if let Err(error) = self.ensure_safe_save_target(&target) {
+            self.error = Some(error);
+            return;
+        }
+        self.capture_live_plugin_states(None);
+        self.start_save_with_media(target, true);
+    }
+
+    fn ensure_safe_save_target(&self, path: &Path) -> Result<(), String> {
+        if !crate::is_native_project_path(path) {
+            return Err("save rusty projects with the .rusty extension.".into());
+        }
+        let same_current = self.project_path.as_ref().is_some_and(|current| {
+            current == path
+                || std::fs::canonicalize(current)
+                    .ok()
+                    .zip(std::fs::canonicalize(path).ok())
+                    .is_some_and(|(current, target)| current == target)
+        });
+        if path.exists() && !same_current {
+            return Err(format!(
+                "destination already contains a project: {}. choose a new project folder.",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn project_folder_target(chosen: &Path) -> Result<PathBuf, String> {
+    if !crate::is_native_project_path(chosen) {
+        return Err("save rusty projects with the .rusty extension.".into());
+    }
+    let parent = chosen
+        .parent()
+        .ok_or_else(|| "project path has no parent directory".to_owned())?;
+    let filename = chosen
+        .file_name()
+        .ok_or_else(|| "project path has no file name".to_owned())?;
+    let stem = chosen
+        .file_stem()
+        .ok_or_else(|| "project path has no project name".to_owned())?;
+    let already_in_project_folder = parent.file_name() == Some(stem);
+    let directory = if already_in_project_folder {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+    Ok(directory.join(filename))
+}
+
+fn ask_copy_media_into_project() -> bool {
+    std::process::Command::new("zenity")
+        .args([
+            "--question",
+            "--title=save rusty project",
+            "--text=copy referenced media into this project's media folder?",
+            "--ok-label=copy media",
+            "--cancel-label=keep external links",
+        ])
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]
@@ -396,5 +1732,270 @@ mod persistence_tests {
         assert_eq!(std::fs::read_dir(&base).unwrap().count(),1);
         let _=std::fs::remove_file(dest);
         let _=std::fs::remove_dir(base);
+    }
+
+    #[test]
+    fn save_as_uses_a_project_folder_unless_already_inside_it() {
+        assert_eq!(
+            project_folder_target(Path::new("/music/Song.rusty")).unwrap(),
+            PathBuf::from("/music/Song/Song.rusty")
+        );
+        assert_eq!(
+            project_folder_target(Path::new("/music/Song/Song.rusty")).unwrap(),
+            PathBuf::from("/music/Song/Song.rusty")
+        );
+        assert!(project_folder_target(Path::new("/music/Song.slate.json")).is_err());
+    }
+
+    fn media_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-220-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_media_take(path: &Path, sample: f32) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut wav = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for _ in 0..512 {
+            wav.write_sample(sample).unwrap();
+            wav.write_sample(-sample).unwrap();
+        }
+        wav.finalize().unwrap();
+    }
+
+    fn media_track(id: u64, clip_id: u64, source: PathBuf) -> Track {
+        let mut track = Track::new(id, "Audio", TrackKind::Audio);
+        track.clips.push(Clip {
+            id: clip_id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            kind: ClipKind::Audio(AudioClip::new(source)),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        track
+    }
+
+    #[test]
+    fn collect_all_and_save_copies_media_and_matches_export_after_reopen() {
+        let dir = media_test_dir("collect");
+        let source = dir.join("Samples/take.wav");
+        write_media_take(&source, 0.25);
+        let original = std::fs::read(&source).unwrap();
+        let project_dir = dir.join("Song");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_file = project_dir.join("Song.rusty");
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Song", daw_core::time::Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(media_track(1, 2, source.clone()));
+        studio.project_path = Some(project_file.clone());
+        studio.dirty = true;
+        studio.decode_cached(&source).unwrap();
+        let before = dir.join("before.wav");
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &before, 48_000)
+            .unwrap();
+
+        studio.start_save_with_media(project_file.clone(), true);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            original,
+            "collect changed the external source"
+        );
+        let collected = project_dir.join("media/take.wav");
+        assert_eq!(std::fs::read(&collected).unwrap(), original);
+        let saved = std::fs::read_to_string(&project_file).unwrap();
+        assert!(saved.contains("media/take.wav"), "{saved}");
+        assert!(
+            !saved.contains(&source.to_string_lossy().to_string()),
+            "{saved}"
+        );
+        let manifest = crate::project_media::read_manifest(&project_file).unwrap();
+        assert_eq!(manifest.assets.len(), 1);
+        assert!(!manifest.assets[0].path.is_absolute());
+
+        let mut reopened = Studio::with_sample_rate(48_000);
+        reopened.load_project_path(project_file.clone());
+        assert!(reopened.error.is_none(), "{:?}", reopened.error);
+        assert!(reopened.missing_media.is_empty());
+        let after = dir.join("after.wav");
+        let graph = reopened.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &after, 48_000)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&before).unwrap(),
+            std::fs::read(&after).unwrap(),
+            "export changed after collect and cold reopen"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_as_keeps_the_checksum_of_a_missing_file() {
+        let dir = media_test_dir("saveas");
+        let source = dir.join("external/take.wav");
+        write_media_take(&source, 0.2);
+        let old_dir = dir.join("Old");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_file = old_dir.join("Song.rusty");
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Song", daw_core::time::Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(media_track(1, 2, source.clone()));
+        studio.project_path = Some(old_file.clone());
+        studio.dirty = true;
+        studio.decode_cached(&source).unwrap();
+        studio.start_save_with_media(old_file.clone(), false);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let expected = crate::project_media::read_manifest(&old_file)
+            .unwrap()
+            .assets[0]
+            .clone();
+
+        std::fs::remove_file(&source).unwrap();
+        let new_dir = dir.join("New");
+        let new_file = new_dir.join("Song.rusty");
+        studio.start_save_with_media(new_file.clone(), false);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let carried = crate::project_media::read_manifest(&new_file).unwrap();
+        assert_eq!(carried.assets.len(), 1);
+        assert_eq!(carried.assets[0].path, source);
+        assert_eq!(carried.assets[0].quick_xxh3, expected.quick_xxh3);
+        assert_eq!(carried.assets[0].full_xxh3_128, expected.full_xxh3_128);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_foreign_manifest_does_not_block_the_project_save() {
+        let dir = media_test_dir("foreign");
+        let project_dir = dir.join("Song");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_file = project_dir.join("Song.rusty");
+        let foreign = project_dir.join("manifest.json");
+        std::fs::write(&foreign, b"another tool's manifest").unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Song", daw_core::time::Tempo::default());
+        studio.project_path = Some(project_file.clone());
+        studio.dirty = true;
+        studio.start_save_with_media(project_file.clone(), false);
+        studio.wait_for_save();
+        assert!(project_file.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"another tool's manifest");
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("media manifest was left untouched"),
+            "{:?}",
+            studio.error
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_external_media_relinks_by_hash_or_skips_silently() {
+        let dir = media_test_dir("relink");
+        let source = dir.join("external/take.wav");
+        write_media_take(&source, 0.3);
+        let project_dir = dir.join("Song");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_file = project_dir.join("Song.rusty");
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Song", daw_core::time::Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(media_track(1, 2, source.clone()));
+        studio.project_path = Some(project_file.clone());
+        studio.dirty = true;
+        studio.decode_cached(&source).unwrap();
+        let before = dir.join("before.wav");
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &before, 48_000)
+            .unwrap();
+        studio.start_save_with_media(project_file.clone(), false);
+        studio.wait_for_save();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let manifest = crate::project_media::read_manifest(&project_file).unwrap();
+        assert_eq!(manifest.assets.len(), 1);
+        assert!(manifest.assets[0].path.is_absolute());
+
+        let renamed = dir.join("external/renamed.wav");
+        std::fs::rename(&source, &renamed).unwrap();
+        let mut reopened = Studio::with_sample_rate(48_000);
+        reopened.load_project_path(project_file.clone());
+        assert_eq!(reopened.missing_media.len(), 1);
+        assert!(reopened.missing_media[0].expected.is_some());
+
+        // Skip keeps the reference and renders silence instead of failing.
+        let skipped = dir.join("skipped.wav");
+        let graph = reopened.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &skipped, 48_000)
+            .unwrap();
+        let mut wav = hound::WavReader::open(&skipped).unwrap();
+        assert!(
+            wav.samples::<f32>()
+                .all(|sample| sample.unwrap().abs() < 1e-6)
+        );
+        assert!(matches!(
+            &reopened.project.tracks[0].clips[0].kind,
+            ClipKind::Audio(audio) if audio.source == source
+        ));
+
+        reopened.relink_missing_media(&source, renamed.clone());
+        assert!(reopened.error.is_none(), "{:?}", reopened.error);
+        assert!(reopened.missing_media.is_empty());
+        assert!(matches!(
+            &reopened.project.tracks[0].clips[0].kind,
+            ClipKind::Audio(audio) if audio.source == renamed
+        ));
+        // Saving after relink drops the stale path instead of accumulating it.
+        reopened.start_save_with_media(project_file.clone(), false);
+        reopened.wait_for_save();
+        let manifest = crate::project_media::read_manifest(&project_file).unwrap();
+        assert_eq!(manifest.assets.len(), 1);
+        assert_eq!(manifest.assets[0].path, renamed);
+        let after = dir.join("after.wav");
+        let graph = reopened.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &ArrangementSchedule::default(), 512, &after, 48_000)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&before).unwrap(),
+            std::fs::read(&after).unwrap(),
+            "relinked project does not match the original export"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

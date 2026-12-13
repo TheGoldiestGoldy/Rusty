@@ -1,8 +1,8 @@
 # Rusty layout audit and phase-2 proposal
 
-**Approval artifact for launch brief 01a, phase 1**  
-**Audited build:** `Rusty v0.1.0-dev (a2ac4d8d6c22)` from merged `main`  
-**Date:** 2026-12-02  
+**Approval artifact for launch brief 01a, phase 1**\
+**Audited build:** `Rusty v0.1.0-dev (a2ac4d8d6c22)` from merged `main`\
+**Date:** 2026-12-02\
 **Scope:** control placement and duplication only. This document makes no phase-2 code change.
 
 > **Phase 2 status (2026-12-02):** C6 approved this proposal and phase 2 was implemented in `launch/01a-layout-audit`. The implementation matrix, before/after evidence and deferred P10 handover are in [LAYOUT_PHASE2_2026-12-02.md](LAYOUT_PHASE2_2026-12-02.md). The phase-1 inventory below is preserved as the approval artifact.

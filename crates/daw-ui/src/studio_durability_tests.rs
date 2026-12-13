@@ -31,6 +31,10 @@ mod durability_tests {
                     duration: MusicalTime::from_ticks(PPQ * 32),
                     kind: ClipKind::Midi(MidiClip::new(notes)),
                     scale_override: None, groove: None,
+                    envelopes: Vec::new(),
+                    session_capture: None,
+                    take_id: None,
+                    color: None,
                 });
                 next_id += 1;
             }
@@ -75,7 +79,8 @@ mod durability_tests {
                 *next_id += 1;
                 let clip = Clip { id: *next_id, start: MusicalTime::ZERO,
                     duration: MusicalTime::from_ticks(PPQ), kind: ClipKind::Midi(MidiClip::default()),
-                    scale_override: None, groove: None };
+                        color: None,
+                    scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None };
                 track.session_slots.insert(rng.next(8) as u64, clip);
             }
             8 => { track.muted = !track.muted; track.group_id = None; }
@@ -181,12 +186,39 @@ mod durability_tests {
         studio.load_project_path(path.clone());
         assert!(studio.read_only.is_some(), "{:?}", studio.error);
         assert!(studio.error.as_deref().unwrap_or("").contains("newer Rusty"));
+        assert!(studio.error.as_deref().unwrap_or("").contains("only the fields"));
         assert_eq!(studio.project.tracks.len(), 8, "known data still loads");
         studio.error = None;
         studio.project.tracks[0].name = "Edited".into();
         studio.save_project(false);
         studio.wait_for_save();
         assert!(studio.error.as_deref().unwrap_or("").contains("did not overwrite"));
+        assert_eq!(fs::read(&path).unwrap(), bytes, "file untouched");
+
+        // The Save As picker can return the original file or a path alias.
+        let subdir = dir.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        for destination in [path.clone(), subdir.join("..").join("future.rusty")] {
+            studio.error = None;
+            studio.start_save(destination);
+            studio.wait_for_save();
+            assert!(
+                fs::read(&path).unwrap() == bytes,
+                "Save As replaced the original"
+            );
+            assert!(
+                studio.error.as_deref().unwrap_or("").contains("did not overwrite")
+            );
+        }
+
+        studio.error = None;
+        let copy = dir.join("copy.rusty");
+        studio.start_save(copy.clone());
+        studio.wait_for_save();
+        let saved = daw_core::load_project_bytes(&fs::read(copy).unwrap()).unwrap();
+        assert_eq!(saved.project.tracks[0].name, "Edited");
+        assert!(saved.read_only.is_none());
+        assert!(studio.read_only.is_none());
         assert_eq!(fs::read(&path).unwrap(), bytes, "file untouched");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -196,15 +228,22 @@ mod durability_tests {
         let dir = temp_dir("autosave");
         let legacy = dir.join("autosave-1000.slate.json");
         fs::write(&legacy, b"{}").unwrap();
+        // Rotation only removes completed project files, so the fixtures are
+        // real project bytes.
+        let valid = daw_core::project_to_json(
+            &Project::new("Rotating", Tempo::from_bpm(120.0).unwrap()),
+            false,
+        )
+        .unwrap();
         for second in 0..8u64 {
-            write_autosave(&dir, b"{}", 1_000 + second, AUTOSAVE_KEEP_DEFAULT).unwrap();
+            write_autosave(&dir, &valid, 1_000 + second, AUTOSAVE_KEEP_DEFAULT).unwrap();
         }
         let list = list_autosaves(&dir);
         let names: Vec<_> = list.iter().map(|e| e.written).collect();
         assert_eq!(names, [1007, 1006, 1005, 1004, 1003]);
         assert_eq!(fs::read(&legacy).unwrap(), b"{}", "old files stay on disk");
         // Two autosaves in the same second never overwrite each other.
-        write_autosave(&dir, b"{}", 1007, AUTOSAVE_KEEP_DEFAULT).unwrap();
+        write_autosave(&dir, &valid, 1007, AUTOSAVE_KEEP_DEFAULT).unwrap();
         assert!(dir.join("autosave-1008.rusty").is_file());
         assert_eq!(age_label(1000, 1000 + 125), "2 min ago");
         fs::remove_dir_all(&dir).unwrap();

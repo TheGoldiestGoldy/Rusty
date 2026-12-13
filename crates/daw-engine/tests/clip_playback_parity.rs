@@ -31,6 +31,8 @@ fn graph() -> daw_engine::AudioGraph {
         fade_in_frames: 64,
         fade_out_frames: 64,
         play: *play,
+        crossfade_frames: 0,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
     })
     .collect();
     let mut builder = GraphBuilder::new(48_000);

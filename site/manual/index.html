@@ -1,1041 +1,409 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="img/icon.png">
 <meta charset="utf-8">
-<title>How Rusty works</title>
-<style>
-@font-face{font-family:"Archivo";src:url(../fonts/Archivo-Medium.ttf);font-weight:500}
-@font-face{font-family:"ArchivoX";src:url(../fonts/ArchivoExpanded-ExtraBold.ttf);font-weight:800}
-@font-face{font-family:"Plex";src:url(../fonts/IBMPlexMono-Regular.ttf);font-weight:400}
-@font-face{font-family:"Plex";src:url(../fonts/IBMPlexMono-Medium.ttf);font-weight:500}
-:root{
-  --void:#000;--carbon:#09090a;--graphite:#131314;--steel:#1d1d1f;--line:#232325;--line2:#36363a;
-  --bone:#eeebe4;--ash:#8b8780;--smoke:#4f4d49;--ember:#ff5a1f;--emberhi:#ff8f52;--emberlo:#3a1407;
-  --amber:#ffb01f;--rec:#ff2b2b;--chassis:#dcdad3;--ink:#151514;
-}
-@page{size:297mm 210mm;margin:0}
-*{box-sizing:border-box;margin:0;padding:0}
-html,body{background:var(--void);color:var(--bone);font-family:"Archivo",sans-serif;font-size:10.6pt;line-height:1.45;-webkit-print-color-adjust:exact;print-color-adjust:exact}
-.page{width:297mm;height:210mm;position:relative;overflow:hidden;padding:15mm 16mm 13mm 16mm;page-break-after:always;background:var(--void)}
-.page:last-child{page-break-after:auto}
-/* dot grid backdrop */
-.page::before{content:"";position:absolute;inset:0;background-image:radial-gradient(circle,#1b1b1d 0.55px,transparent 0.7px);background-size:4mm 4mm;opacity:.9;z-index:0}
-.page>*{position:relative;z-index:1}
-.folio{position:absolute;left:16mm;right:16mm;bottom:6.5mm;display:flex;justify-content:space-between;font-family:"Plex";font-size:6.6pt;letter-spacing:.14em;color:var(--smoke);text-transform:uppercase;z-index:2}
-.folio b{color:var(--ember);font-weight:500}
-.kicker{font-family:"Plex";font-weight:500;font-size:7.2pt;letter-spacing:.22em;text-transform:uppercase;color:var(--ember);margin-bottom:2.2mm}
-.kicker .n{color:var(--ash)}
-h1{font-family:"ArchivoX";font-weight:800;font-size:24pt;line-height:1.02;letter-spacing:.01em;text-transform:uppercase;margin-bottom:3mm}
-h1 .dot{color:var(--ember)}
-h2{font-family:"ArchivoX";font-weight:800;font-size:10.5pt;text-transform:uppercase;letter-spacing:.04em;margin:0 0 1.6mm}
-h3{font-family:"Plex";font-weight:500;font-size:7.4pt;letter-spacing:.16em;text-transform:uppercase;color:var(--ash);margin:0 0 1.4mm}
-.lede{font-size:12pt;line-height:1.45;color:var(--bone);max-width:200mm;margin-bottom:5mm}
-.lede em{font-style:normal;color:var(--ember)}
-p{margin-bottom:2mm;color:#d9d6cf}
-p.dim,.dim{color:var(--ash)}
-code,.mono{font-family:"Plex";font-size:.9em;color:var(--emberhi)}
-.cols{display:grid;gap:7mm}
-.c2{grid-template-columns:1fr 1fr}.c3{grid-template-columns:1fr 1fr 1fr}.c4{grid-template-columns:repeat(4,1fr)}
-.c12{grid-template-columns:1fr 1.25fr}.c21{grid-template-columns:1.35fr 1fr}
-.panel{background:var(--carbon);border:0.25mm solid var(--line);border-radius:1.2mm;padding:4mm 4.4mm;position:relative}
-.panel.hot{border-color:var(--ember)}
-.panel .tag{position:absolute;top:-2.2mm;left:3.5mm;background:var(--void);padding:0 1.6mm;font-family:"Plex";font-size:6.4pt;letter-spacing:.18em;color:var(--ember);text-transform:uppercase}
-ul.tick{list-style:none}
-ul.tick li{padding-left:4.2mm;position:relative;margin-bottom:1.4mm;color:#d9d6cf}
-ul.tick li::before{content:"";position:absolute;left:0;top:1.55mm;width:1.6mm;height:1.6mm;background:var(--ember);border-radius:50%}
-ul.tick.no li::before{background:none;border:0.3mm solid var(--rec);border-radius:0;transform:rotate(45deg);width:1.4mm;height:1.4mm}
-ul.tick.amb li::before{background:var(--amber)}
-ol.steps{list-style:none;counter-reset:s}
-ol.steps li{counter-increment:s;position:relative;padding-left:9mm;margin-bottom:2.3mm;color:#d9d6cf}
-ol.steps li::before{content:counter(s,decimal-leading-zero);position:absolute;left:0;top:-.2mm;font-family:"Plex";font-weight:500;font-size:8pt;color:var(--ember)}
-ol.steps li b{color:var(--bone)}
-table{width:100%;border-collapse:collapse;font-size:9.2pt}
-th{font-family:"Plex";font-weight:500;font-size:6.6pt;letter-spacing:.16em;text-transform:uppercase;color:var(--ash);text-align:left;padding:1.4mm 2mm;border-bottom:0.3mm solid var(--line2)}
-td{padding:1.5mm 2mm;border-bottom:0.2mm solid var(--line);vertical-align:top;color:#d9d6cf}
-td:first-child{color:var(--bone)}
-td b{white-space:nowrap}
-td code{font-size:.92em}
-.chip{display:inline-block;font-family:"Plex";font-weight:500;font-size:6.2pt;letter-spacing:.12em;text-transform:uppercase;padding:.35mm 1.5mm;border-radius:.8mm;vertical-align:1px;white-space:nowrap}
-.chip.main{background:var(--ember);color:#000}
-.chip.pr{border:0.25mm solid var(--amber);color:var(--amber)}
-.chip.plan{border:0.25mm solid var(--smoke);color:var(--ash)}
-.chip.lab{border:0.25mm solid var(--line2);color:var(--ash)}
-.shot{border:0.25mm solid var(--line2);border-radius:1mm;overflow:hidden;background:#000;position:relative}
-.shot img{display:block;width:100%}
-.cap{font-family:"Plex";font-size:6.8pt;letter-spacing:.08em;color:var(--ash);margin-top:1.4mm;text-transform:uppercase}
-.cap b{color:var(--ember);font-weight:500}
-.big{font-family:"ArchivoX";font-weight:800;font-size:21pt;line-height:1;color:var(--bone)}
-.big.e{color:var(--ember)}
-.unit{font-family:"Plex";font-size:6.6pt;letter-spacing:.14em;text-transform:uppercase;color:var(--ash);margin-top:1.2mm}
-.lcd{font-family:"Plex";font-weight:500;color:var(--ember);background:#0d0604;border:0.25mm solid var(--emberlo);border-radius:1mm;padding:2mm 3mm;letter-spacing:.06em}
-.rule{height:0.3mm;background:var(--line2);margin:4mm 0}
-.swatch{display:flex;gap:2mm;flex-wrap:wrap}
-.swatch div{width:22mm;font-family:"Plex";font-size:6pt;color:var(--ash);letter-spacing:.06em}
-.swatch div i{display:block;height:9mm;border-radius:.8mm;border:0.2mm solid var(--line2);margin-bottom:1mm}
-.glossary{columns:3;column-gap:7mm;font-size:8.9pt}
-.glossary dt{font-family:"Plex";font-weight:500;color:var(--ember);font-size:8.2pt;letter-spacing:.04em;break-after:avoid;margin-top:1.9mm}
-.glossary dd{color:#d4d1ca;break-inside:avoid;line-height:1.38}
-.callout{border-left:0.8mm solid var(--ember);padding:2mm 0 2mm 4mm;margin:3mm 0;color:var(--bone)}
-.callout.amber{border-color:var(--amber)}
-svg text{font-family:"Plex"}
-.small{font-size:9.3pt}
-.xs{font-size:8.3pt}
-.toc{display:grid;grid-template-columns:1fr 1fr;column-gap:12mm}
-.toc div{display:flex;align-items:baseline;gap:3mm;padding:1.05mm 0;border-bottom:0.2mm solid var(--line)}
-.toc .no{font-family:"Plex";color:var(--ember);font-size:8pt;width:8mm}
-.toc .t{flex:1;font-size:10.2pt}
-.toc .pg{font-family:"Plex";color:var(--ash);font-size:8pt}
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rusty manual · make something you're proud of</title>
+<meta name="description" content="The Rusty manual: install, record, play, mix and export in a free native Linux DAW. Short chapters, real screenshots, nothing padded.">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="img/icon.png">
+<link rel="stylesheet" href="manual.css">
 </head>
 <body>
-<div class="manual-bar" style="position:sticky;top:0;z-index:10;display:flex;gap:16px;align-items:center;justify-content:space-between;padding:10px 16px;background:#000;border-bottom:1px solid #2a2a2a;font:500 12px/1 'IBM Plex Mono',monospace;letter-spacing:.08em">
-  <a href="../" style="color:#eeebe4;text-decoration:none">&larr; RUSTY TOUR</a>
-  <span style="color:#8b8780">HOW RUSTY WORKS &middot; MANUAL</span>
-  <a href="rusty-architecture-explainer.pdf" download style="color:#ff5a1f;text-decoration:none">DOWNLOAD PDF</a>
+
+<header class="bar">
+  <div class="bar-in">
+    <a class="wordmark" href="../">rusty<span>.</span></a>
+    <nav aria-label="Site">
+      <a href="../">tour</a>
+      <a href="./" aria-current="page">manual</a>
+      <a class="opt" href="rusty-architecture-explainer.pdf">under the hood (pdf)</a>
+      <a href="https://github.com/TheGoldiestGoldy/Rustie">github</a>
+    </nav>
+  </div>
+</header>
+
+<section class="hero">
+  <div class="readouts" aria-label="At a glance">
+    <div class="readout"><span>platform</span><b>linux</b></div>
+    <div class="readout"><span>price</span><b class="on">0.00</b></div>
+    <div class="readout"><span>licence</span><b>gpl-3.0+</b></div>
+    <div class="readout"><span>road</span><b>to beta 1</b></div>
+  </div>
+  <h1>make something you're <em>proud of.</em></h1>
+  <p class="sub">The Rusty manual. Fourteen short chapters from first launch to a finished mix, written for people who would rather be playing.</p>
+  <div class="go">
+    <a class="key ember" href="#start">start here</a>
+    <a class="key" href="#beats">jump to your first beat</a>
+  </div>
+  <figure>
+    <div class="frame"><img src="../media/arrangement.png" width="3080" height="1880" alt="Rusty's Arrangement view playing a six-track song, with the Library on the left, clips on the timeline and the editor underneath"></div>
+    <figcaption>Rusty playing <em style="font-style:normal;color:var(--bone)">Ember Night</em>, a song made only from its built-in instruments. A capture of the compiled app.</figcaption>
+  </figure>
+</section>
+
+<div class="shell">
+<aside class="rail" aria-label="Chapters">
+  <div class="where"><b id="where">01</b><span>of 14</span></div>
+  <ol>
+    <li><a href="#start"><i>01</i>start here</a></li>
+    <li><a href="#window"><i>02</i>the window</a></li>
+    <li><a href="#beats"><i>03</i>beats</a></li>
+    <li><a href="#instruments"><i>04</i>instruments</a></li>
+    <li><a href="#notes"><i>05</i>notes</a></li>
+    <li><a href="#record"><i>06</i>record</a></li>
+    <li><a href="#session"><i>07</i>session</a></li>
+    <li><a href="#sound"><i>08</i>shape the sound</a></li>
+    <li><a href="#automate"><i>09</i>automate</a></li>
+    <li><a href="#plugins"><i>10</i>plug-ins</a></li>
+    <li><a href="#export"><i>11</i>mix and export</a></li>
+    <li><a href="#safe"><i>12</i>keep it safe</a></li>
+    <li><a href="#keys"><i>13</i>keyboard</a></li>
+    <li><a href="#bar"><i>14</i>the bar</a></li>
+  </ol>
+</aside>
+
+<main class="chapters">
+
+<!-- 01 -->
+<section class="chap" id="start">
+  <header class="chap-head"><span class="chap-no">01</span><h2>start here</h2></header>
+  <p class="lede">Rusty is a music workstation built for Linux from its first line of code. Install it, press Space, and you are already hearing a song.</p>
+
+  <h3>install it</h3>
+  <p>On a recent Ubuntu, Debian, Fedora or Arch system, one script installs the build packages and Rust, builds Rusty and adds it to your app menu.</p>
+<pre class="cmd"><code>git clone https://github.com/TheGoldiestGoldy/Rusty.git
+cd Rusty
+./scripts/bootstrap-rusty.sh</code></pre>
+  <p>Prefer to do it yourself? You need Rust 1.89 or newer, a C toolchain, <code>pkg-config</code> and the ALSA, JACK, PulseAudio, X11 or Wayland, and OpenGL development packages. Then build and launch:</p>
+<pre class="cmd"><code>cargo build --locked --release -p daw-ui -p daw-plugin-host
+./target/release/daw-ui</code></pre>
+
+  <div class="try">
+    <p class="try-title">your first minute</p>
+    <ol>
+      <li><strong>Press <kbd>Space</kbd>.</strong> The starter song plays through Rusty's own synths and the playhead starts to move.</li>
+      <li><strong>Press <kbd>Space</kbd> again</strong> to stop, and <kbd>Home</kbd> to jump back to the start.</li>
+      <li><strong>Hover over anything.</strong> A readout in the top bar tells you what the control does. You will rarely need this manual to find out.</li>
+      <li><strong>Press <kbd>F1</kbd>.</strong> Settings search finds a setting, an explanation, a shortcut or a line of this manual from one box.</li>
+    </ol>
+  </div>
+
+  <h3>choose your audio</h3>
+  <p>Open Settings with <kbd>Ctrl</kbd> <kbd>,</kbd> and pick a driver on the audio page. Rusty talks to ALSA, PulseAudio and JACK, and you can choose the sample rate and buffer size to trade latency against safety. Smaller buffers answer faster; larger buffers forgive a busy computer.</p>
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="img/settings-audio-detail.jpg" alt="Rusty settings, audio page: driver, sample rate, buffer size and live status"></div>
+    <figcaption>Settings, audio. Driver, rate and buffer live together, with the live status beside them.</figcaption>
+  </figure>
+  <p>Plug in a MIDI keyboard or an audio interface and open <kbd>F3</kbd> for the devices page. Rusty lists every input it can see and lets you say which one feeds the selected track.</p>
+</section>
+
+<!-- 02 -->
+<section class="chap" id="window">
+  <header class="chap-head"><span class="chap-no">02</span><h2>the window</h2></header>
+  <p class="lede">Four areas, one rule: colour means something. True black everywhere, and ember orange only where something is live.</p>
+
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="../media/closeup-dashboard.png" width="3080" height="200" alt="The top bar: transport keys, segmented readouts for position, time, tempo and meter, and a live output scope"></div>
+    <figcaption>The top bar, read like hardware.</figcaption>
+  </figure>
+
+  <h3>the top bar</h3>
+  <p>Transport keys, segmented readouts for position, time, tempo and meter, and a live output scope beside a peak meter. The view keys switch between Arrangement, Session and Mixer, and the add keys create audio, MIDI and group tracks. Whatever your pointer rests on is explained in the readout beside the transport.</p>
+
+  <h3>the library</h3>
+  <p>Instruments, effects, plug-ins, samples, presets and MIDI tools, sorted into categories, with a search box on <kbd>Ctrl</kbd> <kbd>F</kbd>. Click to audition; drag onto a track to use. Dropping a sample on a drum pad loads it. Dropping an effect on a track puts it in the chain.</p>
+
+  <h3>the timeline</h3>
+  <p>Arrangement is your song, left to right. Clips sit on a grid you can set from four bars down to a thirty-second note, or turn off. Click an empty lane or the ruler to move the playhead. Drag the top of the ruler to bracket a loop.</p>
+
+  <h3>the editor</h3>
+  <p>The panel underneath switches between the piano roll, the Channel (the selected track's instrument and effects in signal order) and the Mixer. <kbd>Tab</kbd> flips between Arrangement and Session; <kbd>Shift</kbd> <kbd>Tab</kbd> cycles the editor.</p>
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="img/channel-tall-detail.jpg" alt="The Channel: an FM-1 synth with its preset display, followed by a Guitar Reverb and a Delay, each with knobs"></div>
+    <figcaption>The Channel for a track called Bells: FM-1, then Guitar Reverb, then Delay.</figcaption>
+  </figure>
+
+  <h3>how knobs behave</h3>
+  <p>Every knob in Rusty works the same way. Drag up or down to turn it. Hold <kbd>Shift</kbd> for fine control. Double-click to snap it back to its default. Try the four below; they are the same shape as the real ones.</p>
+  <div class="lab">
+    <div class="lab-top"><span><b>knob lab</b> · drag, shift for fine, double-click to reset</span><span>arrow keys work too</span></div>
+    <div class="lab-row">
+      <div class="lab-cell"><div class="knob" data-knob="0"></div><output></output><label>level</label></div>
+      <div class="lab-cell"><div class="knob" data-knob="1"></div><output></output><label>tune</label></div>
+      <div class="lab-cell"><div class="knob" data-knob="2"></div><output></output><label>decay</label></div>
+      <div class="lab-cell"><div class="knob" data-knob="3"></div><output></output><label>pan</label></div>
+    </div>
+    <div class="lab-foot">Filled arcs start at the left for amounts and at the centre for things that can go both ways.</div>
+  </div>
+</section>
+
+<!-- 03 -->
+<section class="chap" id="beats">
+  <header class="chap-head"><span class="chap-no">03</span><h2>beats</h2></header>
+  <p class="lede">Sixteen pads, five drum kits that ship inside Rusty, and a step sequencer you can paint with the mouse. Beats are the fastest way to a song.</p>
+
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="../media/closeup-drumrack.png" width="1400" height="570" alt="The drum rack: sixteen pads with lights that flash on every hit"></div>
+    <figcaption>The drum rack. Each pad lights when it plays.</figcaption>
+  </figure>
+
+  <h3>the drum rack</h3>
+  <p>Add a drum rack from the Library and it fills with a factory kit. All five kits were synthesised by Rusty's own engine, so there are no sample packs to hunt for. Every pad has tune, decay, gain, pan and mute, plus a choke group so an open hat can be shut by a closed one. Drop your own sample on any pad to replace it. The pads answer to MIDI notes 36 to 51.</p>
+
+  <h3>the step sequencer</h3>
+  <p>Open the step sequencer from the drum rack to program a pattern row by row. One row per pad, sixteen steps a bar, with a velocity strip under the steps.</p>
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="img/steps-detail3.jpg" alt="The step sequencer: rows for kick, snare, hats and more, ember steps across two bars, and velocity bars underneath"></div>
+    <figcaption>Two bars of a pattern, with the kick's velocities underneath.</figcaption>
+  </figure>
+
+  <div class="try">
+    <p class="try-title">build a beat in four moves</p>
+    <ol>
+      <li><strong>Click a step</strong> in the kick row to turn it on. Drag across a row to paint several, or drag across lit steps to erase them.</li>
+      <li><strong>Shift-click</strong> a step to accent it, then pull its velocity bar to taste.</li>
+      <li><strong>Click a pad name</strong> to hear that sound by itself.</li>
+      <li><strong>Choose a groove</strong> (swing, shuffle, push, lazy or humanize) and set its amount. The notes stay straight until you press <em style="font-style:normal;color:var(--bone)">commit groove</em>, so you can change your mind.</li>
+    </ol>
+  </div>
+  <p>No install needed to get a feel for it: the <a href="../#play">drum sequencer on the tour page</a> runs in your browser with the same factory voices.</p>
+</section>
+
+<!-- 04 -->
+<section class="chap" id="instruments">
+  <header class="chap-head"><span class="chap-no">04</span><h2>instruments</h2></header>
+  <p class="lede">Rusty makes sound the moment it opens. Pianos, synths, a drum rack and a sampler are built in, and SoundFonts and plug-ins plug into the same tracks.</p>
+
+  <div class="cells">
+    <div><b>PNO-1</b><p>Acoustic piano with hardness, muffling and stretch tuning.</p></div>
+    <div><b>EPN-1</b><p>Electric piano with tremolo, auto-pan and drive.</p></div>
+    <div><b>SYN-1</b><p>Analogue-style poly synth. Two oscillators and 52 patches, from pads to basses.</p></div>
+    <div><b>FM-1</b><p>Two-operator FM synth for bells, keys and basses, with 32 presets.</p></div>
+    <div><b>LNF-1</b><p>Rusty's own piano-style engine with twenty parameters that save with the track.</p></div>
+    <div><b>sampler</b><p>One sample across the keyboard, with loop, envelope, resonant filter and glide. A multi-sampler handles zones and layers.</p></div>
+  </div>
+  <p>PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10, credited in the repository. SoundFont (.sf2) banks load into a 16-channel engine; Rusty does not ship a bank, so point it at one you already own.</p>
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="../media/closeup-syn1.png" width="2570" height="880" alt="The SYN-1 synth panel with a dot-matrix preset display and rows of orange-ringed knobs"></div>
+    <figcaption>SYN-1: preset display, paged knobs and a keyboard strip you can play with the mouse.</figcaption>
+  </figure>
+
+  <h3>playing them</h3>
+  <p>Use the keyboard strip on a device, a MIDI keyboard, or your computer keyboard: <kbd>A</kbd> to <kbd>K</kbd> are the notes, <kbd>Z</kbd> and <kbd>X</kbd> change octave, <kbd>C</kbd> and <kbd>V</kbd> change velocity. Plug a keyboard in, pick it on the devices page, and whichever MIDI track is selected will play.</p>
+
+  <h3>presets and A/B</h3>
+  <p>Every native instrument and effect has a preset display with previous and next, save, save as and a favourite star. Your presets live in <code>~/.local/share/rusty/presets</code> and appear in the Library's Presets category. A and B hold two complete settings for one device so you can flip between them while the music plays, then keep the side you prefer.</p>
+</section>
+
+<!-- 05 -->
+<section class="chap" id="notes">
+  <header class="chap-head"><span class="chap-no">05</span><h2>notes</h2></header>
+  <p class="lede">The piano roll is built for writing music that sounds right: it knows your key, shows your velocities and keeps every move on the grid you chose.</p>
+
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="img/piano.jpg" alt="The piano roll with scale controls, notes on a grid and a velocity lane underneath"></div>
+    <figcaption>Piano roll with scale controls, notes, and the velocity lane.</figcaption>
+  </figure>
+
+  <h3>write in key</h3>
+  <p>Pick a root and a mode and the roll highlights the scale. Fold the keyboard to show only notes in the key, and turn on the in-key guard to make wrong notes hard to place. Draw notes, drag their edges to resize, and move, duplicate or delete them with the keys in the shortcuts chapter.</p>
+
+  <h3>shape the feel</h3>
+  <p>The velocity editor sits under the notes. Draw velocities by hand, ramp across a selection, randomise or compress them. More lanes handle pitch bend, mod wheel, sustain and any controller number. Each clip can carry its own groove: straight, swing 8, swing 16, shuffle, push, lazy or a seeded humanize that repeats exactly the same way every time you play.</p>
+
+  <h3>catch what you just played</h3>
+  <p>Played something lovely while the transport was stopped? Press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>R</kbd> and Rusty drops your recent hardware MIDI into an Arrangement clip.</p>
+
+  <h3>midi effects</h3>
+  <p>Seven MIDI effects sit before the instrument in the Channel: arpeggiator, chord, scale, note length, random, velocity and pitch. They play in order, in the Arrangement, in Session, from a live keyboard and in exports. Random is seeded, so a bounce sounds exactly like the playback you approved.</p>
+</section>
+
+<!-- 06 -->
+<section class="chap" id="record">
+  <header class="chap-head"><span class="chap-no">06</span><h2>record</h2></header>
+  <p class="lede">Rusty treats a take as precious. Pick an input, watch the meter move before you press record, and hear yourself through the track's own effects.</p>
+
+  <div class="try">
+    <p class="try-title">record your first take</p>
+    <ol>
+      <li><strong>Add an audio track</strong> with the <em style="font-style:normal;color:var(--bone)">+ audio</em> key in the top bar.</li>
+      <li><strong>Choose its input</strong> from the small drop-down on the track header. It is also on the Mixer strip and the Session header. Pick mono 1, mono 2 or stereo, and Rusty remembers it with the project.</li>
+      <li><strong>Arm the track.</strong> The input meter moves right away, and you hear your input through the track's effects, fader and pan. Arming never interrupts playback.</li>
+      <li><strong>Press record,</strong> then play. The timer follows the capture clock and the waveform grows as you go.</li>
+    </ol>
+  </div>
+
+  <h3>loop and comp</h3>
+  <p>Switch on the loop and Rusty keeps a separate take for every pass. Drag across the best moments of each take to build one great performance, and the originals stay untouched underneath.</p>
+
+  <h3>keep your timing honest</h3>
+  <p>In Settings, audio, Rusty can measure a loopback through your interface and save a per-route offset so recorded takes line up with the grid. If you want direct hardware routes, choose physical channels through ALSA or JACK: mono inputs, stereo pairs and a verified output pair for the master.</p>
+
+  <h3>long sessions</h3>
+  <p>Long audio streams from disk instead of filling memory, and there is a media budget you can set. A recording that gets interrupted, say by unplugging an interface, is finalised to its WAV and can be reopened in the project instead of being lost.</p>
+  <p>MIDI works the same way: record a keyboard into an editable clip with its controller lanes, or capture into a Session slot and overdub.</p>
+</section>
+
+<!-- 07 -->
+<section class="chap" id="session">
+  <header class="chap-head"><span class="chap-no">07</span><h2>session</h2></header>
+  <p class="lede">Arrangement is a song. Session is a playground: a grid of clips you launch live, in time, in any order.</p>
+
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="../media/session.png" width="3080" height="1880" alt="The Session grid: tracks as columns, scenes as rows, clips looping in orange"></div>
+    <figcaption>The Session grid. Tracks run down the columns and scenes across the rows.</figcaption>
+  </figure>
+  <p>Click a slot to launch a clip, or a scene button to launch the whole row. Launches wait for the next bar, quarter note or sixteenth note, whichever you chose, and swap with a short fade so there are no clicks. Stop a single track or everything at once.</p>
+  <p>Record audio or MIDI straight into a slot, overdub MIDI, draw envelopes on a clip, and choose how each clip and scene launches and what plays next. Arrangement clips and Session slots are separate, so moving one never disturbs the other.</p>
+</section>
+
+<!-- 08 -->
+<section class="chap" id="sound">
+  <header class="chap-head"><span class="chap-no">08</span><h2>shape the sound</h2></header>
+  <p class="lede">Effects show their work. Every needle, curve and meter reads the real signal, so what you see is what you are hearing.</p>
+
+  <div class="cells">
+    <div><b>EQ3 · EQ8</b><p>Three bands or eight, with a graph that draws the true filter response as you drag.</p></div>
+    <div><b>COMP</b><p>Stereo compressor with a gain-reduction needle and a sidechain key from any track.</p></div>
+    <div><b>reverbs</b><p>Vocal Reverb and Guitar Reverb, each with decay, damping and mix.</p></div>
+    <div><b>DELAY</b><p>Tempo-synced or free, with feedback, ping-pong and filtering.</p></div>
+    <div><b>FILTER</b><p>Low, high, band and notch, at 12 or 24 dB, with drive and a song-synced LFO.</p></div>
+    <div><b>SATURATOR</b><p>Soft, hard and tape curves with tone control, oversampled to stay clean.</p></div>
+    <div><b>LIMITER</b><p>Lookahead brickwall with ceiling and release.</p></div>
+    <div><b>BITCRUSH</b><p>One to sixteen bits and sample-and-hold for lo-fi grit.</p></div>
+    <div><b>UTILITY</b><p>Gain, balance, width, mono, bass mono, phase and L/R swap.</p></div>
+  </div>
+  <p>Rusty also has a chorus, a spectrum display and a tuner for checking your instruments.</p>
+
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="../media/closeup-effects.png" width="1220" height="540" alt="The effects chain with the COMP device and its gain-reduction needle"></div>
+    <figcaption>A COMP keyed from the drums, so the pad ducks under every kick.</figcaption>
+  </figure>
+
+  <h3>sidechain in two clicks</h3>
+  <p>Put a COMP on the track you want to duck and choose another track as its key. The key is that track's signal after its effects and before its fader, so even a muted ghost kick can still make the pad breathe. Key and detector filter options are right on the device.</p>
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="img/beatfx2.jpg" alt="A Delay device card with tempo sync, time, feedback and wet knobs"></div>
+    <figcaption>A Delay card: sync, time, feedback and wet.</figcaption>
+  </figure>
+</section>
+
+<!-- 09 -->
+<section class="chap" id="automate">
+  <header class="chap-head"><span class="chap-no">09</span><h2>automate</h2></header>
+  <p class="lede">Anything you can turn, you can automate: draw it, or perform it once and let Rusty remember.</p>
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="../media/closeup-automation.png" width="2570" height="530" alt="A loop bracket on the ruler and volume and pan automation lanes under a track"></div>
+    <figcaption>A loop bracket on the ruler, and volume and pan lanes opened under a track.</figcaption>
+  </figure>
+  <p>Open a lane under any track and draw points for volume, pan or any device parameter. Choose between holding a value and a smooth curve. To perform it instead, record your knob and fader moves and Rusty writes the lane for you.</p>
+
+  <h3>bring your hardware</h3>
+  <p>MIDI learn maps a knob or fader on your controller to any mixer or device control, and to transport, loop, tap tempo, metronome, scene and clip launch, and track arm, mute and solo. Absolute and relative encoders both work, with pickup so nothing jumps. Mappings save with the project. A ready-made template covers the common eight-knob, eight-fader controller. Send live MIDI out to external gear from any track as well.</p>
+</section>
+
+<!-- 10 -->
+<section class="chap" id="plugins">
+  <header class="chap-head"><span class="chap-no">10</span><h2>plug-ins</h2></header>
+  <p class="lede">Bring the instruments and effects you already love. Rusty hosts CLAP, VST3 and LV2, and keeps each one at arm's length.</p>
+  <p>Open the plug-in manager to scan your folders and see what Rusty found. Drag an instrument onto a MIDI track or an effect onto any track, and its state saves with the project. Effects can take a sidechain key from another track. LV2 plug-ins use Rusty's parameter card in place of their own window.</p>
+  <p>Each plug-in runs in its own process. If one misbehaves, that insert falls back to the dry signal and your song keeps playing. Rusty also follows a plug-in's reported latency, adjusting compensation while the music runs.</p>
+</section>
+
+<!-- 11 -->
+<section class="chap" id="export">
+  <header class="chap-head"><span class="chap-no">11</span><h2>mix and export</h2></header>
+  <p class="lede">Rusty's mixer meters are honest, and when the mix is right, one dialog turns it into files you can share.</p>
+  <figure class="wide">
+    <div class="frame"><img loading="lazy" src="../media/mixer.png" width="3080" height="1880" alt="The mixer with segmented meters beside each fader"></div>
+    <figcaption>The mixer. Segmented meters follow every fader.</figcaption>
+  </figure>
+  <p>Each strip shows peak and RMS, a clip light that stays lit until you click it, an inserts summary, sends and a record-arm key. Groups and returns sit alongside the tracks. Pick one of five colours per track and it carries to its clips, strip and lane. The master reads momentary, short-term and integrated loudness in the EBU R128 standard, with 4× true peak.</p>
+
+  <h3>bounce, freeze, share</h3>
+  <p>Mix down to WAV or FLAC, or to MP3 when LAME is installed on your system. Export stems aligned to the start of the song, or the MIDI itself. Bounce or freeze an Arrangement track when you want a heavy instrument off the processor.</p>
+</section>
+
+<!-- 12 -->
+<section class="chap" id="safe">
+  <header class="chap-head"><span class="chap-no">12</span><h2>keep it safe</h2></header>
+  <p class="lede">Your work should survive almost anything. Rusty saves in the background, remembers every step and can find your files again.</p>
+  <ul>
+    <li><strong>Undo history</strong> keeps labelled steps you can jump back through, and it stays light even on big projects.</li>
+    <li><strong>Save As</strong> creates a project folder with a media folder inside it, and offers to copy your audio in. Every file is verified byte for byte, and your originals are never touched.</li>
+    <li><strong>Missing media</strong> opens a list: search a folder, locate a file or skip it. Matching checks size and checksums, so Rusty relinks only the right file.</li>
+    <li><strong>Backups</strong> let you restore a newer autosave. <strong>Templates</strong> start new songs from a setup you like.</li>
+    <li><strong>Old projects</strong> still open. Projects made in earlier versions load unchanged.</li>
+  </ul>
+  <h3>changes while it plays</h3>
+  <p>Edit while the song is running and Rusty swaps the audio graph live. Equal state keys let a live graph swap keep voices, cursors and tails, so a held note or a reverb tail carries on instead of cutting off.</p>
+  <p>If audio dropouts happen, Rusty counts them and shows them in the status bar so you can adjust the buffer instead of guessing. The audio thread never waits for the screen, which is why the interface can stay busy without the sound stuttering.</p>
+</section>
+
+<!-- 13 -->
+<section class="chap" id="keys">
+  <header class="chap-head"><span class="chap-no">13</span><h2>keyboard</h2></header>
+  <p class="lede">The shortcuts worth learning first.</p>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>keys</th><th>what happens</th></tr></thead>
+    <tbody>
+      <tr><td><kbd>Space</kbd></td><td>play or stop</td></tr>
+      <tr><td><kbd>Home</kbd></td><td>return to the start</td></tr>
+      <tr><td><kbd>Tab</kbd> · <kbd>Shift</kbd> <kbd>Tab</kbd></td><td>switch Arrangement and Session · cycle the lower editor</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>S</kbd> · <kbd>Ctrl</kbd> <kbd>O</kbd></td><td>save · open a project</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>Z</kbd> · <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Z</kbd></td><td>undo · redo</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>C</kbd> <kbd>V</kbd> <kbd>X</kbd> <kbd>D</kbd></td><td>copy, paste, cut or duplicate the selected clips</td></tr>
+      <tr><td><kbd>S</kbd></td><td>split the selected clip at the playhead</td></tr>
+      <tr><td><kbd>Delete</kbd></td><td>delete the selected clip or notes</td></tr>
+      <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>nudge a selected clip on the grid (with Shift, a bar); with nothing selected, move the playhead</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>↑</kbd> <kbd>↓</kbd></td><td>repitch selected audio by a semitone (with Shift, an octave)</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></td><td>zoom in, out and reset in the editor under the pointer</td></tr>
+      <tr><td><kbd>Alt</kbd> <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></td><td>move selected piano-roll notes one grid step (with Shift, one tick)</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>↑</kbd> <kbd>↓</kbd> in the roll</td><td>move selected notes by an octave</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>R</kbd></td><td>capture recent hardware MIDI into a clip</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>F</kbd></td><td>search the Library</td></tr>
+      <tr><td><kbd>F1</kbd> or <kbd>Ctrl</kbd> <kbd>/</kbd></td><td>search settings, help and shortcuts</td></tr>
+      <tr><td><kbd>Ctrl</kbd> <kbd>,</kbd> · <kbd>F3</kbd></td><td>settings · the devices page</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<!-- 14 -->
+<section class="chap" id="bar">
+  <header class="chap-head"><span class="chap-no">14</span><h2>the bar</h2></header>
+  <div class="gate">
+    <p class="lede">Beta 1 goes out when Rusty has earned it: when its maker has finished real projects with it and is proud of every one.</p>
+  </div>
+  <p>That is the whole release rule, and it is deliberately hard. There is no date to hit. Rusty is used every day to make music, and what that turns up is what gets fixed, in this order: sound that is never late, takes that are never lost, and an interface that never gets in the way of an idea.</p>
+
+  <h3>how it is held to that</h3>
+  <ul>
+    <li><strong>The audio thread never waits.</strong> It does not allocate memory, take locks or touch files while sound is playing. Allocation-guard tests run real graphs, from the drum rack to the sidechain, and one stray allocation fails the build.</li>
+    <li><strong>Edits do not stop the music.</strong> Change a song during playback and Rusty crossfades to the new version in a few milliseconds.</li>
+    <li><strong>Plug-ins are kept outside.</strong> A crash in somebody else's code never takes your song with it.</li>
+    <li><strong>Everything is in the open.</strong> Features land with tests and a dated report, and the Beta 1 release gates are published in the repository, so you can read exactly what has to be true before it ships.</li>
+  </ul>
+
+  <h3>read further</h3>
+  <p>The architecture explainer is a 51-page illustrated book on how Rusty is built, layer by layer, from the audio callback to the road to launch.</p>
+  <div class="links">
+    <a class="key ember" href="rusty-architecture-explainer.pdf">download the explainer (pdf)</a>
+    <a class="key" href="https://github.com/TheGoldiestGoldy/Rustie/blob/main/docs/BETA1_RELEASE_DECISION.md">beta 1 gates</a>
+    <a class="key" href="https://github.com/TheGoldiestGoldy/Rustie/issues">report a bug</a>
+    <a class="key" href="https://github.com/TheGoldiestGoldy/Rustie">star on github</a>
+  </div>
+</section>
+
+</main>
 </div>
 
-<!-- ============ COVER ============ -->
-<section class="page" style="padding:0">
-  <img src="img/cover.png" style="position:absolute;right:-18mm;top:22mm;width:205mm;border:0.3mm solid var(--line2);border-radius:1.5mm;opacity:.95;z-index:1">
-  <div style="position:absolute;inset:0;background:linear-gradient(90deg,#000 34%,rgba(0,0,0,.82) 52%,rgba(0,0,0,0) 78%);z-index:1"></div>
-  <div style="position:absolute;left:16mm;top:18mm;width:120mm;z-index:2">
-    <div class="kicker">Architecture explainer · edition 01</div>
-    <div style="font-family:ArchivoX;font-size:54pt;line-height:.9;letter-spacing:.01em">RUSTY<span style="color:var(--ember)">.</span></div>
-    <div style="font-family:ArchivoX;font-size:17pt;line-height:1.08;margin-top:5mm;text-transform:uppercase">How it's built,<br>layer by layer</div>
-    <p style="margin-top:7mm;font-size:10.5pt;color:#cfccc5;max-width:105mm">A plain-language map of the code behind Rusty, the native Linux DAW written in Rust. For the owner, investors, users and anyone about to change a part of it with an AI assistant.</p>
-  </div>
-  <div style="position:absolute;left:16mm;bottom:14mm;z-index:2;font-family:Plex;font-size:7pt;letter-spacing:.14em;color:var(--ash);text-transform:uppercase;line-height:1.8">
-    Code as of 1 December 2026 · main <span style="color:var(--ember)">3f9cbd8</span><br>
-    Pending work from PRs #12–#15 marked where it applies<br>
-    github.com/TheGoldiestGoldy/Rusty · GPL-3.0-or-later
-  </div>
-</section>
+<footer class="end">
+  <div><span>rusty · gpl-3.0-or-later · made on linux, in rust</span><span>fonts: doto, familjen grotesk, red hat mono (sil ofl)</span></div>
+</footer>
 
-<!-- ============ CONTENTS ============ -->
-<section class="page">
-  <div class="kicker">00 · Before you start</div>
-  <h1>What's in here<span class="dot">.</span></h1>
-  <div class="cols c21" style="margin-top:4mm">
-    <div class="toc" style="display:block">
-      <div><span class="no">01</span><span class="t">Rusty in one page</span><span class="pg">03</span></div>
-      <div><span class="no">02</span><span class="t">What makes the architecture different</span><span class="pg">04</span></div>
-      <div><span class="no">03</span><span class="t">The five layers</span><span class="pg">05</span></div>
-      <div><span class="no">04</span><span class="t">The crates: where the code lives</span><span class="pg">06</span></div>
-      <div><span class="no">05</span><span class="t">The threads: who does what, when</span><span class="pg">07</span></div>
-      <div><span class="no">06</span><span class="t">The golden rule of the audio thread</span><span class="pg">08</span></div>
-      <div><span class="no">07</span><span class="t">Life of a sound: from Play to speaker</span><span class="pg">09</span></div>
-      <div><span class="no">08</span><span class="t">Inside the audio graph</span><span class="pg">10</span></div>
-      <div><span class="no">09</span><span class="t">Rendering: blocks, levels, many cores</span><span class="pg">11</span></div>
-      <div><span class="no">10</span><span class="t">Time: ticks, frames and the schedule</span><span class="pg">12</span></div>
-      <div><span class="no">11</span><span class="t">The project model, saving and undo</span><span class="pg">13</span></div>
-      <div><span class="no">12</span><span class="t">Plug-ins in their own process</span><span class="pg">14</span></div>
-      <div><span class="no">13</span><span class="t">Recording and monitoring</span><span class="pg">15</span></div>
-      <div><span class="no">14</span><span class="t">Instruments and effects</span><span class="pg">16</span></div>
-      <div><span class="no">15</span><span class="t">The interface layer and Ember/Grid</span><span class="pg">17</span></div>
-      <div><span class="no">16</span><span class="t">Screen tour</span><span class="pg">18</span></div>
-      <div><span class="no">17</span><span class="t">Safety nets: health, crashes, devices</span><span class="pg">20</span></div>
-      <div><span class="no">18</span><span class="t">What's on main, pending and planned</span><span class="pg">21</span></div>
-      <div><span class="no">19</span><span class="t">Honest limits today</span><span class="pg">22</span></div>
-      <div><span class="no">20</span><span class="t">Glossary</span><span class="pg">23</span></div>
-      <div><span class="no">21</span><span class="t">Before you vibe-code a part</span><span class="pg">25</span></div>
-    </div>
-    <div>
-      <div class="panel" style="margin-bottom:5mm">
-        <span class="tag">How to read the status chips</span>
-        <p style="margin-top:1mm"><span class="chip main">On main</span>&nbsp; Merged into <code>main</code>. This is what a fresh build of Rusty does today.</p>
-        <p><span class="chip pr">PR #13</span>&nbsp; Built, tested and green in CI, but waiting in an open pull request for Johnny to merge. The number tells you which one.</p>
-        <p style="margin-bottom:0"><span class="chip plan">Planned</span>&nbsp; Written up in the maturity plan, not built yet.</p>
-      </div>
-      <div class="panel">
-        <span class="tag">Three ways to read this</span>
-        <p style="margin-top:1mm"><b>Owner or investor:</b> pages 3 to 9, then 21 and 22. You'll know what the parts are and why they're built the way they are.</p>
-        <p><b>User or tester:</b> pages 3, 15 to 20 and the glossary.</p>
-        <p style="margin-bottom:0"><b>About to change code:</b> read it all, and keep pages 8 and 25 open while you work.</p>
-      </div>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>02</b></span></div>
-</section>
-
-<!-- ============ 01 ONE PAGE ============ -->
-<section class="page">
-  <div class="kicker">01 · Rusty in one page</div>
-  <h1>A DAW that never makes<br>the sound wait<span class="dot">.</span></h1>
-  <p class="lede">Rusty is a digital audio workstation for Linux: you record, arrange, sequence, mix and export music in it. It's written entirely in <em>Rust</em>, draws its own interface with <em>egui</em>, and talks straight to Linux sound (ALSA, PulseAudio, JACK). Its whole design follows one idea: <em>the code that makes sound must never wait for anything else.</em></p>
-  <div class="cols c4" style="margin-bottom:6mm">
-    <div class="panel"><div class="big e">~53k</div><div class="unit">lines of Rust in 6 crates</div></div>
-    <div class="panel"><div class="big">418</div><div class="unit">automated tests with pending PRs<br>(~375 on main)</div></div>
-    <div class="panel"><div class="big">128 / 4,096</div><div class="unit">tracks / arrangement clips per project</div></div>
-    <div class="panel"><div class="big">0</div><div class="unit">memory allocations allowed in the audio callback (tested)</div></div>
-  </div>
-  <div class="cols c3">
-    <div>
-      <h2>What you can do with it</h2>
-      <ul class="tick small">
-        <li>Arrange audio and MIDI on a timeline, with loop, automation and multi-clip editing</li>
-        <li>Launch clips and scenes live in the Session grid</li>
-        <li>Write notes in a piano roll with scales, velocity and controller lanes</li>
-        <li>Record microphones and guitars, and play MIDI keyboards</li>
-        <li>Play built-in instruments (pianos, synths, drum rack, sampler, SoundFonts)</li>
-        <li>Mix with EQ, reverb and a sidechain compressor, then export WAV</li>
-        <li>Host CLAP and VST3 plug-ins in a separate, crash-safe process</li>
-      </ul>
-    </div>
-    <div>
-      <h2>What it's made of</h2>
-      <p class="small"><b>An interface</b> that redraws about 60 times a second and owns the project.</p>
-      <p class="small"><b>A data model</b> of the song: tracks, clips, notes, automation, in musical time.</p>
-      <p class="small"><b>An audio graph</b>: the song translated into a network of sound nodes.</p>
-      <p class="small"><b>A render engine</b> that runs that network in real time on one or more CPU cores.</p>
-      <p class="small"><b>A driver</b> that hands the sound to Linux, plus <b>a plug-in worker</b> process that keeps third-party code at arm's length.</p>
-    </div>
-    <div>
-      <h2>Where it stands</h2>
-      <p class="small">A well-built pre-release. Core playback, editing, recording and the new multi-core engine are merged. Workflow, save/undo and device-reliability work are in open PRs. The audio-side sequencer is being built now; plug-in editors and a final clean-up are planned before launch.</p>
-      <div class="callout amber small">Rusty's docs keep a strict line between "tests pass" and "a person heard it". Many features say <i>listening pending</i>. That's on purpose, and this explainer keeps the same line.</div>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>03</b></span></div>
-</section>
-
-<!-- ============ 02 UNIQUE ============ -->
-<section class="page">
-  <div class="kicker">02 · What makes the architecture different</div>
-  <h1>Six choices that define Rusty<span class="dot">.</span></h1>
-  <p class="lede" style="margin-bottom:6mm">None of these is a gimmick. Each one exists to keep sound smooth while the person using Rusty keeps working, and each one is backed by tests in the code.</p>
-  <div class="cols c3" style="row-gap:6mm">
-    <div class="panel hot"><span class="tag">01 · Enforced, not hoped</span>
-      <h2>A real-time contract checked by tests</h2>
-      <p class="small">Many audio apps <i>try</i> not to allocate memory or take locks on the audio thread. Rusty proves it: <code>rt_no_alloc.rs</code> runs the render path under an allocation alarm, in debug and release builds, in CI. One stray allocation fails the build.</p></div>
-    <div class="panel hot"><span class="tag">02 · Edit while it plays</span>
-      <h2>Live graph swaps</h2>
-      <p class="small">When you edit during playback, Rusty builds a whole new audio graph on the side, hands it over, and crossfades to it in 256 samples (about 5 ms). The transport keeps running. The old graph is sent back to be freed off the audio thread.</p></div>
-    <div class="panel hot"><span class="tag">03 · Many cores, same bits</span>
-      <h2>Level-based multi-core rendering</h2>
-      <p class="small">Tracks that don't depend on each other render on parallel real-time workers. The output is tested to be <b>bit-identical</b> to single-core rendering, so going parallel can't change how a song sounds. About 3× faster on 4 cores in the benchmark.</p></div>
-    <div class="panel hot"><span class="tag">04 · Plug-ins kept outside</span>
-      <h2>Crash-safe plug-in hosting</h2>
-      <p class="small">CLAP and VST3 plug-ins run in a separate program, <code>daw-plugin-host</code>. The audio thread only touches lock-free rings. If a plug-in hangs or crashes, Rusty plays the dry signal and stays up.</p></div>
-    <div class="panel hot"><span class="tag">05 · Sample-exact timing</span>
-      <h2>Two clocks, never confused</h2>
-      <p class="small">Every command carries the exact hardware sample it should land on. The engine's hardware clock never stops, separate from the song position, so seeks, loops and launches land on the right sample, not "around the next buffer".</p></div>
-    <div class="panel hot"><span class="tag">06 · Original instrument feel</span>
-      <h2>Ember/Grid, painted in-house</h2>
-      <p class="small">The interface isn't stock widgets with a dark theme. LCD readouts, LED meters, glowing playhead and knobs are drawn by Rusty's own painters in <code>ember_grid.rs</code>, in an original hardware-inspired language: OLED black and ember orange.</p></div>
-  </div>
-  <p class="dim xs" style="margin-top:5mm">Fair framing, as the repo's own <code>DIFFERENTIATION.md</code> puts it: native Linux, open development and process isolation exist elsewhere too. What's distinctive is having all of them in one small Rust codebase with the evidence attached.</p>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>04</b></span></div>
-</section>
-
-<!-- ============ 03 LAYERS ============ -->
-<section class="page">
-  <div class="kicker">03 · The five layers</div>
-  <h1>From your mouse to your speakers<span class="dot">.</span></h1>
-  <div class="cols c21" style="margin-top:2mm">
-    <svg viewBox="0 0 520 330" style="width:100%">
-      <defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#ff5a1f"/></marker>
-      <marker id="ag" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8b8780"/></marker></defs>
-      <!-- layers -->
-      <g font-size="9">
-      <rect x="10" y="8" width="360" height="52" rx="4" fill="#131314" stroke="#ff5a1f"/>
-      <text x="22" y="28" fill="#ff5a1f" font-size="8" letter-spacing="1.5">LAYER 5 · INTERFACE</text>
-      <text x="22" y="46" fill="#eeebe4" font-size="12">egui window, views, editors</text>
-      <text x="360" y="46" fill="#8b8780" text-anchor="end">daw-ui</text>
-
-      <rect x="10" y="72" width="360" height="52" rx="4" fill="#131314" stroke="#36363a"/>
-      <text x="22" y="92" fill="#ff5a1f" font-size="8" letter-spacing="1.5">LAYER 4 · PROJECT MODEL</text>
-      <text x="22" y="110" fill="#eeebe4" font-size="12">tracks, clips, notes, time, undo</text>
-      <text x="360" y="110" fill="#8b8780" text-anchor="end">daw-core</text>
-
-      <rect x="10" y="136" width="360" height="52" rx="4" fill="#131314" stroke="#36363a"/>
-      <text x="22" y="156" fill="#ff5a1f" font-size="8" letter-spacing="1.5">LAYER 3 · GRAPH COMPILER + SEQUENCER</text>
-      <text x="22" y="174" fill="#eeebe4" font-size="12">model → graph, notes → commands</text>
-      <text x="360" y="174" fill="#8b8780" text-anchor="end">studio.rs</text>
-
-      <rect x="10" y="200" width="360" height="52" rx="4" fill="#1a0c06" stroke="#ff5a1f" stroke-width="1.4"/>
-      <text x="22" y="220" fill="#ff5a1f" font-size="8" letter-spacing="1.5">LAYER 2 · RENDER ENGINE  (REAL-TIME)</text>
-      <text x="22" y="238" fill="#eeebe4" font-size="12">graph, voices, effects, workers</text>
-      <text x="360" y="238" fill="#8b8780" text-anchor="end">daw-engine</text>
-
-      <rect x="10" y="264" width="360" height="52" rx="4" fill="#131314" stroke="#36363a"/>
-      <text x="22" y="284" fill="#ff5a1f" font-size="8" letter-spacing="1.5">LAYER 1 · DRIVER</text>
-      <text x="22" y="302" fill="#eeebe4" font-size="12">cpal → ALSA / PulseAudio / JACK</text>
-      <text x="360" y="302" fill="#8b8780" text-anchor="end">driver.rs</text>
-      </g>
-      <!-- side boxes -->
-      <rect x="400" y="190" width="112" height="72" rx="4" fill="#09090a" stroke="#ffb01f" stroke-dasharray="4 3"/>
-      <text x="456" y="210" fill="#ffb01f" font-size="8" text-anchor="middle" letter-spacing="1.2">SEPARATE PROCESS</text>
-      <text x="456" y="228" fill="#eeebe4" font-size="10" text-anchor="middle">daw-plugin-host</text>
-      <text x="456" y="244" fill="#8b8780" font-size="8.5" text-anchor="middle">CLAP · VST3 · VST2</text>
-      <line x1="372" y1="226" x2="398" y2="226" stroke="#ffb01f" stroke-width="1.2" marker-end="url(#ag)"/>
-      <rect x="400" y="290" width="112" height="30" rx="4" fill="#09090a" stroke="#36363a"/>
-      <text x="456" y="309" fill="#eeebe4" font-size="9" text-anchor="middle">speakers / interface</text>
-      <line x1="372" y1="300" x2="398" y2="304" stroke="#ff5a1f" stroke-width="1.2" marker-end="url(#ar)"/>
-      <rect x="400" y="80" width="112" height="44" rx="4" fill="#09090a" stroke="#36363a"/>
-      <text x="456" y="98" fill="#eeebe4" font-size="9.5" text-anchor="middle">.rusty</text>
-      <text x="456" y="113" fill="#8b8780" font-size="8" text-anchor="middle">project file on disk</text>
-      <line x1="372" y1="100" x2="398" y2="100" stroke="#8b8780" stroke-width="1" marker-end="url(#ag)"/>
-      <!-- down arrows -->
-      <g stroke="#ff5a1f" stroke-width="1.2"><line x1="300" y1="60" x2="300" y2="70" marker-end="url(#ar)"/><line x1="300" y1="124" x2="300" y2="134" marker-end="url(#ar)"/><line x1="300" y1="188" x2="300" y2="198" marker-end="url(#ar)"/><line x1="300" y1="252" x2="300" y2="262" marker-end="url(#ar)"/></g>
-    </svg>
-    <div class="small">
-      <h2>Read it top to bottom</h2>
-      <ol class="steps">
-        <li><b>Interface.</b> You click, drag and type. The interface changes the project model, never the sound directly.</li>
-        <li><b>Project model.</b> The song as pure data, in musical time (bars, beats, ticks). This is what gets saved, and what undo steps back through.</li>
-        <li><b>Graph compiler and sequencer.</b> Turn the model into something playable: an <i>audio graph</i> of nodes, and a timeline of exact, sample-stamped <i>commands</i> ("note on at sample 1,234,560").</li>
-        <li><b>Render engine.</b> Runs on the audio thread. Takes the graph, applies commands on their exact sample, mixes every node, and fills the speaker buffer. It's the only layer with hard deadlines.</li>
-        <li><b>Driver.</b> Opens the sound device through <code>cpal</code> and calls the engine whenever the hardware needs more samples, typically every 2.7 ms at 128 frames and 48 kHz.</li>
-      </ol>
-      <div class="callout small">Arrows only point downward. Lower layers never call upward; they publish numbers (meters, position) that the interface reads. That one-way flow is what keeps the sound safe from a slow screen.</div>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>05</b></span></div>
-</section>
-
-<!-- ============ 04 CRATES ============ -->
-<section class="page">
-  <div class="kicker">04 · The crates</div>
-  <h1>Where the code lives<span class="dot">.</span></h1>
-  <p class="lede" style="margin-bottom:4mm">A Rust project is split into <em>crates</em> (packages). Rusty is one Cargo <em>workspace</em> with six of them. Dependencies only run one way: core knows nothing about sound, the engine knows nothing about the screen.</p>
-  <div class="cols c12">
-    <svg viewBox="0 0 330 250" style="width:100%">
-      <defs><marker id="a2" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8b8780"/></marker></defs>
-      <rect x="105" y="10" width="120" height="44" rx="4" fill="#1a0c06" stroke="#ff5a1f"/>
-      <text x="165" y="30" text-anchor="middle" fill="#eeebe4" font-size="11">daw-ui</text><text x="165" y="45" text-anchor="middle" fill="#8b8780" font-size="8">the app · 27.6k lines</text>
-      <rect x="105" y="100" width="120" height="44" rx="4" fill="#131314" stroke="#36363a"/>
-      <text x="165" y="120" text-anchor="middle" fill="#eeebe4" font-size="11">daw-engine</text><text x="165" y="135" text-anchor="middle" fill="#8b8780" font-size="8">sound · 18.3k lines</text>
-      <rect x="105" y="190" width="120" height="44" rx="4" fill="#131314" stroke="#36363a"/>
-      <text x="165" y="210" text-anchor="middle" fill="#eeebe4" font-size="11">daw-core</text><text x="165" y="225" text-anchor="middle" fill="#8b8780" font-size="8">the song · 5.5k lines</text>
-      <rect x="240" y="100" width="84" height="44" rx="4" fill="#09090a" stroke="#ffb01f" stroke-dasharray="4 3"/>
-      <text x="282" y="118" text-anchor="middle" fill="#eeebe4" font-size="9.5">daw-plugin-</text><text x="282" y="130" text-anchor="middle" fill="#eeebe4" font-size="9.5">host</text><text x="282" y="140" text-anchor="middle" fill="#8b8780" font-size="7">2.2k · own binary</text>
-      <rect x="0" y="100" width="98" height="44" rx="4" fill="#09090a" stroke="#36363a" stroke-dasharray="2 3"/>
-      <text x="49" y="117" text-anchor="middle" fill="#8b8780" font-size="8.5">daw-parser</text><text x="49" y="129" text-anchor="middle" fill="#8b8780" font-size="8.5">daw-host-client</text><text x="49" y="140" text-anchor="middle" fill="#4f4d49" font-size="7">empty placeholders</text>
-      <g stroke="#8b8780" stroke-width="1" fill="none">
-        <line x1="165" y1="54" x2="165" y2="98" marker-end="url(#a2)"/>
-        <line x1="165" y1="144" x2="165" y2="188" marker-end="url(#a2)"/>
-        <path d="M110,54 C60,80 60,170 108,205" marker-end="url(#a2)"/>
-        <line x1="282" y1="100" x2="226" y2="120" marker-end="url(#a2)"/>
-      </g>
-      <text x="170" y="82" fill="#4f4d49" font-size="7">uses</text>
-    </svg>
-    <table>
-      <tr><th style="width:19%">Crate</th><th>Job</th><th style="width:30%">Key files</th></tr>
-      <tr><td><b>daw-core</b></td><td>The song as data. Musical time (960 ticks per beat), tempo map, tracks, clips, notes, automation, scales, groove, MIDI files, Session scenes, plug-in state. No sound, no screen, no threads.</td><td><code>model.rs time.rs groove.rs session.rs midi_file.rs</code><br><span class="chip pr">PR #14</span> <code>migrate.rs snapshot.rs</code></td></tr>
-      <tr><td><b>daw-engine</b></td><td>Everything that makes sound. Audio graph, render engine, commands, voices, effects, native instruments, file decoding, the driver, real-time priority, worker pool, live plug-in bridge.</td><td><code>graph.rs engine.rs parallel.rs driver.rs effects.rs native/</code><br><span class="chip pr">PR #15</span> <code>health.rs</code></td></tr>
-      <tr><td><b>daw-ui</b></td><td>The application you launch. About 45 <code>studio_*.rs</code> modules, one per area of the app, plus the graph compiler, the sequencer loop, saving, recording threads and the Ember/Grid painters.</td><td><code>main.rs studio.rs studio_views.rs ember_grid.rs</code></td></tr>
-      <tr><td><b>daw-plugin-host</b></td><td>A separate executable. Scans plug-ins, renders offline, and streams live CLAP/VST3 audio over pipes. If it crashes, only it dies.</td><td><code>clap_stream.rs vst3_stream.rs clap_render.rs</code></td></tr>
-      <tr><td><b>daw-parser</b><br><b>daw-host-client</b></td><td>Reserved names, a few lines each. They don't do anything yet; don't assume <code>.als</code> import exists.</td><td><code>lib.rs</code></td></tr>
-    </table>
-  </div>
-  <p class="dim xs" style="margin-top:3mm">Notable outside libraries: <code>eframe/egui</code> (interface), <code>cpal</code> (sound devices), <code>rtrb</code> (lock-free ring buffers), <code>symphonia</code> (audio decoding), <code>rubato</code> (resampling, PR #15), <code>clack-host</code> and <code>vst3-host</code> (plug-ins), <code>midir</code> (MIDI input), <code>rustysynth</code> (SoundFonts), <code>serde_json</code> (project files). Line counts include the pending PRs.</p>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>06</b></span></div>
-</section>
-
-<!-- ============ 05 THREADS ============ -->
-<section class="page">
-  <div class="kicker">05 · The threads</div>
-  <h1>Who does what, and when<span class="dot">.</span></h1>
-  <p class="lede" style="margin-bottom:4mm">A <em>thread</em> is a worker inside the program that runs at the same time as the others. Rusty has one thread with a hard deadline, a few helpers that share it, and many that are allowed to be slow.</p>
-  <svg viewBox="0 0 900 300" style="width:100%;margin-bottom:3mm">
-    <defs><marker id="a3" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#ff5a1f"/></marker><marker id="a4" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8b8780"/></marker></defs>
-    <!-- UI -->
-    <rect x="10" y="20" width="250" height="150" rx="5" fill="#131314" stroke="#36363a"/>
-    <text x="24" y="40" fill="#ff5a1f" font-size="10" letter-spacing="1.5">UI THREAD · ~60×/s</text>
-    <text x="24" y="62" fill="#eeebe4" font-size="11">draw the window, handle input</text>
-    <text x="24" y="80" fill="#eeebe4" font-size="11">edit the project model</text>
-    <text x="24" y="98" fill="#eeebe4" font-size="11">compile audio graphs</text>
-    <text x="24" y="116" fill="#eeebe4" font-size="11">sequencer: queue notes 2 s ahead</text>
-    <text x="24" y="134" fill="#eeebe4" font-size="11">read meters, free old graphs</text>
-    <text x="24" y="158" fill="#8b8780" font-size="9">may be slow · may allocate · may wait</text>
-    <!-- rings -->
-    <rect x="300" y="40" width="190" height="110" rx="5" fill="#09090a" stroke="#ff5a1f" stroke-dasharray="3 3"/>
-    <text x="395" y="58" fill="#ff5a1f" font-size="9" text-anchor="middle" letter-spacing="1.2">LOCK-FREE HANDOFF</text>
-    <text x="395" y="78" fill="#eeebe4" font-size="10" text-anchor="middle">command ring · 1,024</text>
-    <text x="395" y="95" fill="#eeebe4" font-size="10" text-anchor="middle">graph ring · 2</text>
-    <text x="395" y="112" fill="#eeebe4" font-size="10" text-anchor="middle">retired-graph ring</text>
-    <text x="395" y="129" fill="#eeebe4" font-size="10" text-anchor="middle">atomic telemetry</text>
-    <line x1="262" y1="80" x2="298" y2="80" stroke="#ff5a1f" stroke-width="1.3" marker-end="url(#a3)"/>
-    <line x1="298" y1="120" x2="262" y2="120" stroke="#8b8780" stroke-width="1.3" marker-end="url(#a4)"/>
-    <line x1="492" y1="80" x2="528" y2="80" stroke="#ff5a1f" stroke-width="1.3" marker-end="url(#a3)"/>
-    <line x1="528" y1="120" x2="492" y2="120" stroke="#8b8780" stroke-width="1.3" marker-end="url(#a4)"/>
-    <!-- audio -->
-    <rect x="530" y="20" width="200" height="150" rx="5" fill="#1a0c06" stroke="#ff5a1f" stroke-width="1.5"/>
-    <text x="544" y="40" fill="#ff5a1f" font-size="10" letter-spacing="1.5">AUDIO THREAD</text>
-    <text x="544" y="58" fill="#ffb01f" font-size="9">deadline every ~2.7 ms</text>
-    <text x="544" y="80" fill="#eeebe4" font-size="11">apply commands on</text>
-    <text x="544" y="96" fill="#eeebe4" font-size="11">their exact sample</text>
-    <text x="544" y="116" fill="#eeebe4" font-size="11">render the graph</text>
-    <text x="544" y="136" fill="#eeebe4" font-size="11">fill the speaker buffer</text>
-    <text x="544" y="158" fill="#ff8f52" font-size="9">never waits · never allocates</text>
-    <!-- workers -->
-    <rect x="760" y="20" width="130" height="150" rx="5" fill="#131314" stroke="#ff5a1f"/>
-    <text x="774" y="40" fill="#ff5a1f" font-size="10" letter-spacing="1.5">RENDER</text>
-    <text x="774" y="54" fill="#ff5a1f" font-size="10" letter-spacing="1.5">WORKERS</text>
-    <text x="774" y="76" fill="#eeebe4" font-size="10.5">up to 7, at</text>
-    <text x="774" y="92" fill="#eeebe4" font-size="10.5">real-time priority</text>
-    <text x="774" y="112" fill="#eeebe4" font-size="10.5">render a level's</text>
-    <text x="774" y="128" fill="#eeebe4" font-size="10.5">tracks in parallel</text>
-    <line x1="732" y1="95" x2="758" y2="95" stroke="#ff5a1f" stroke-width="1.3" marker-end="url(#a3)"/>
-    <!-- background row -->
-    <text x="10" y="200" fill="#8b8780" font-size="9" letter-spacing="1.5">BACKGROUND THREADS · ALLOWED TO BE SLOW</text>
-    <g font-size="9.5" fill="#eeebe4">
-      <rect x="10" y="210" width="130" height="34" rx="4" fill="#09090a" stroke="#36363a"/><text x="75" y="231" text-anchor="middle">save / autosave</text>
-      <rect x="150" y="210" width="130" height="34" rx="4" fill="#09090a" stroke="#36363a"/><text x="215" y="231" text-anchor="middle">WAV export</text>
-      <rect x="290" y="210" width="130" height="34" rx="4" fill="#09090a" stroke="#36363a"/><text x="355" y="231" text-anchor="middle">plug-in scan</text>
-      <rect x="430" y="210" width="130" height="34" rx="4" fill="#09090a" stroke="#36363a"/><text x="495" y="231" text-anchor="middle">sample loading</text>
-      <rect x="570" y="210" width="150" height="34" rx="4" fill="#09090a" stroke="#36363a"/><text x="645" y="231" text-anchor="middle">startup (loading window)</text>
-      <rect x="730" y="210" width="160" height="34" rx="4" fill="#09090a" stroke="#36363a"/><text x="810" y="231" text-anchor="middle">device + input probes</text>
-      <rect x="10" y="254" width="200" height="34" rx="4" fill="#09090a" stroke="#36363a"/><text x="110" y="275" text-anchor="middle">WAV recorder + input clock</text>
-      <rect x="220" y="254" width="230" height="34" rx="4" fill="#09090a" stroke="#ffb01f" stroke-dasharray="3 3"/><text x="335" y="275" text-anchor="middle">plug-in bridge (one per insert)</text>
-      <rect x="460" y="254" width="200" height="34" rx="4" fill="#09090a" stroke="#ffb01f" stroke-dasharray="3 3"/><text x="560" y="275" text-anchor="middle">daw-plugin-host process</text>
-      <rect x="670" y="254" width="220" height="34" rx="4" fill="#09090a" stroke="#36363a"/><text x="780" y="275" text-anchor="middle">MIDI input (midir callback)</text>
-    </g>
-  </svg>
-  <div class="cols c3 small">
-    <p><b>The UI thread is the conductor.</b> Every frame (<code>Studio::update</code>) it handles input, updates the model, rebuilds a graph if the song changed, and tops up the command queue with the next two seconds of notes and automation.</p>
-    <p><b>The audio thread is the orchestra.</b> The sound card calls <code>RenderEngine::process_interleaved</code>. It must hand back samples before the card runs dry. Missing that deadline is an <i>xrun</i>: an audible click or gap.</p>
-    <p><b>Everything slow goes to the side.</b> Disk, network, scanning, decoding, saving and plug-in processes all run on their own threads and report back through channels the UI checks each frame.</p>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>07</b></span></div>
-</section>
-
-<!-- ============ 06 GOLDEN RULE ============ -->
-<section class="page">
-  <div class="kicker">06 · The golden rule</div>
-  <h1>The audio thread never waits<span class="dot">.</span></h1>
-  <div class="cols c2" style="margin-top:2mm">
-    <div>
-      <p class="lede" style="font-size:10.5pt">The audio thread gets a few milliseconds to produce each buffer. Anything that might take an unknown amount of time is banned there, because "usually fast" still means "sometimes a click". This is the most important rule in the codebase. Almost every architectural choice in Rusty exists to keep it.</p>
-      <div class="cols c2" style="gap:5mm">
-        <div class="panel"><span class="tag" style="color:var(--rec)">Never on the audio thread</span>
-          <ul class="tick no small" style="margin-top:1mm">
-            <li>Allocate or free memory (<code>Vec::push</code>, <code>Box::new</code>, <code>String</code>, dropping a graph)</li>
-            <li>Take a lock (<code>Mutex</code>, <code>RwLock</code>)</li>
-            <li>Read or write files, print, log</li>
-            <li>Talk to D-Bus, PulseAudio or a plug-in directly</li>
-            <li>Build or sort a graph, decode or resample audio</li>
-            <li>Panic (it's now caught, but it still means silence)</li>
-          </ul></div>
-        <div class="panel"><span class="tag">What it uses instead</span>
-          <ul class="tick small" style="margin-top:1mm">
-            <li>Fixed-size, lock-free rings (<code>rtrb</code>) in both directions</li>
-            <li>Atomics for meters, position and health</li>
-            <li>Buffers sized before the stream starts</li>
-            <li>Graphs built elsewhere, swapped in as one pointer</li>
-            <li>Old graphs sent back to be freed by the UI</li>
-            <li>Plug-ins reached only through their ring endpoints</li>
-          </ul></div>
-      </div>
-    </div>
-    <div>
-      <h2>How the two sides talk</h2>
-      <table class="small" style="margin-bottom:4mm">
-        <tr><th>Direction</th><th>Channel</th><th>Carries</th></tr>
-        <tr><td>UI → audio</td><td><code>Controller</code> command ring, 1,024 slots</td><td>Play, Stop, Seek, NoteOn, gain ramps, loop, MIDI. Each stamped with the engine frame it must land on.</td></tr>
-        <tr><td>UI → audio</td><td>Graph ring, 2 slots</td><td>A whole new <code>AudioGraph</code>, boxed, so handing it over is a pointer move.</td></tr>
-        <tr><td>audio → UI</td><td><code>retired</code> ring</td><td>The old graph after a swap, to be freed safely by <code>collect_retired()</code>.</td></tr>
-        <tr><td>audio → UI</td><td><code>EngineTelemetry</code> atomics</td><td>Engine and song position, peaks per node, compressor gain reduction, swap revision, health.</td></tr>
-        <tr><td>UI → audio</td><td>Session launch ring</td><td>Quantized clip and scene launches.</td></tr>
-      </table>
-      <div class="panel hot small"><span class="tag">How it's enforced</span>
-        <p style="margin-top:1mm"><code>crates/daw-engine/tests/rt_no_alloc.rs</code> renders real graphs (instruments, drum rack, sampler, sidechain, live swaps, multi-core, monitoring) inside <code>assert_no_alloc</code>. Any allocation fails the test. CI runs it in release mode too <span class="chip pr">PR #15</span>. Building the app with <code>--features rt-guard</code> turns the same alarm on in the real program.</p>
-        <p style="margin-bottom:0" class="dim">Rule for contributors: every new audio-thread path gets a case in that file.</p></div>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>08</b></span></div>
-</section>
-
-<!-- ============ 07 LIFE OF A SOUND ============ -->
-<section class="page">
-  <div class="kicker">07 · Life of a sound</div>
-  <h1>What happens when you press Play<span class="dot">.</span></h1>
-  <div class="cols c21" style="margin-top:2mm">
-    <ol class="steps small">
-      <li><b>You press Play (or Space).</b> The transport button is drawn in <code>studio_views.rs</code>; the click lands in <code>Studio</code> on the UI thread.</li>
-      <li><b>The graph is ready.</b> Whenever the song changed, <code>Studio::compiled_graph()</code> has translated the project into an <code>AudioGraph</code>: one node per track, a master, routes between them, effects in each node, audio already decoded into memory. If the graph is new it goes down the graph ring.</li>
-      <li><b>The schedule is built.</b> <code>ArrangementSchedule</code> turns every MIDI note, controller point and automation segment into a timed command, with groove and loop passes already worked out.</li>
-      <li><b>Commands are queued ahead.</b> A <code>ScheduleCursor</code> feeds the command ring with everything due in the next 2 seconds, each stamped with its exact engine frame. Every UI frame tops it up.</li>
-      <li><b>The engine adopts Play.</b> On the audio thread, <code>process_interleaved</code> picks up the Play command on its exact sample and starts advancing the song position.</li>
-      <li><b>Blocks are rendered.</b> The buffer is cut into blocks of up to 128 frames, split wherever a command lands. Each node renders its whole block, level by level, on the audio thread and the workers.</li>
-      <li><b>Nodes do their work.</b> A node plays its source (clip lane, instrument, sampler, live input), runs its effects, applies fader and pan, and passes the result along its routes to groups and the master.</li>
-      <li><b>The master fills the buffer.</b> The master node's output is written into the sound card's buffer. The driver hands it to ALSA, PulseAudio or JACK, and on to your interface.</li>
-      <li><b>The screen catches up.</b> The engine publishes position and peaks as atomics; the UI reads them next frame to move the playhead and the LED meters.</li>
-    </ol>
-    <div>
-      <div class="panel" style="margin-bottom:4mm"><span class="tag">An edit while playing</span>
-        <p class="small" style="margin-top:1mm">You drag a clip during playback. The UI compiles a fresh graph and calls <code>replace_graph_live</code>. The engine crossfades old to new over 256 frames, keeps position and loop, and tells the UI the exact swap frame. The UI reschedules notes from there, re-striking held notes. Playback never stops. <span class="chip main">On main</span></p>
-      </div>
-      <div class="panel" style="margin-bottom:4mm"><span class="tag">What still restarts</span>
-        <p class="small" style="margin-top:1mm">Edits during Session playback or recording, and changing the audio device, still restart the stream (<code>restart_stream</code>). Live plug-ins on an edited project respawn, causing a short dropout on those tracks.</p>
-      </div>
-      <div class="lcd" style="font-size:8pt;line-height:1.6">ENGINE FRAME ≠ SONG POSITION<br><span style="color:#8b8780">The hardware clock counts every sample since the stream started and never stops. Song position starts, stops, seeks and loops. Commands target the hardware clock, which is why they can't drift.</span></div>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>09</b></span></div>
-</section>
-
-<!-- ============ 08 GRAPH ============ -->
-<section class="page">
-  <div class="kicker">08 · Inside the audio graph</div>
-  <h1>The song, rewired as nodes<span class="dot">.</span></h1>
-  <div class="cols c2" style="margin-top:1mm">
-    <svg viewBox="0 0 440 300" style="width:100%">
-      <defs><marker id="a5" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#ff5a1f"/></marker><marker id="a6" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#ffb01f"/></marker></defs>
-      <text x="10" y="14" fill="#8b8780" font-size="8" letter-spacing="1.4">LEVEL 0 · TRACKS</text>
-      <text x="240" y="14" fill="#8b8780" font-size="8" letter-spacing="1.4">LEVEL 1 · GROUPS</text>
-      <text x="350" y="14" fill="#8b8780" font-size="8" letter-spacing="1.4">LEVEL 2</text>
-      <g font-size="9.5">
-      <rect x="10" y="24" width="160" height="44" rx="4" fill="#131314" stroke="#36363a"/><text x="20" y="42" fill="#eeebe4">Drums · MidiTrack</text><text x="20" y="58" fill="#8b8780" font-size="8">DRUM RACK → COMP → fader</text>
-      <rect x="10" y="80" width="160" height="44" rx="4" fill="#131314" stroke="#36363a"/><text x="20" y="98" fill="#eeebe4">Bass · MidiTrack</text><text x="20" y="114" fill="#8b8780" font-size="8">SYN-1 → COMP(key) → fader</text>
-      <rect x="10" y="136" width="160" height="44" rx="4" fill="#131314" stroke="#36363a"/><text x="20" y="154" fill="#eeebe4">Vox · AudioTrack</text><text x="20" y="170" fill="#8b8780" font-size="8">ClipLane → EQ8 → Reverb</text>
-      <rect x="10" y="192" width="160" height="44" rx="4" fill="#131314" stroke="#36363a"/><text x="20" y="210" fill="#eeebe4">Guitar · AudioTrack</text><text x="20" y="226" fill="#8b8780" font-size="8">LiveInput (monitor) → fx</text>
-      <rect x="10" y="248" width="160" height="44" rx="4" fill="#131314" stroke="#36363a"/><text x="20" y="266" fill="#eeebe4">Metronome</text><text x="20" y="282" fill="#8b8780" font-size="8">Source::Metronome</text>
-      <rect x="230" y="108" width="100" height="44" rx="4" fill="#131314" stroke="#36363a"/><text x="240" y="126" fill="#eeebe4">Group bus</text><text x="240" y="142" fill="#8b8780" font-size="8">sums its tracks</text>
-      <rect x="350" y="136" width="82" height="44" rx="4" fill="#1a0c06" stroke="#ff5a1f"/><text x="391" y="155" fill="#eeebe4" text-anchor="middle">Master</text><text x="391" y="170" fill="#8b8780" font-size="8" text-anchor="middle">→ speakers</text>
-      </g>
-      <g stroke="#ff5a1f" stroke-width="1.1" fill="none">
-        <path d="M170,158 L228,136" marker-end="url(#a5)"/><path d="M170,214 L228,142" marker-end="url(#a5)"/>
-        <path d="M330,130 L348,150" marker-end="url(#a5)"/>
-        <path d="M170,46 C280,46 330,110 360,134" marker-end="url(#a5)"/>
-        <path d="M170,102 C260,96 320,120 352,140" marker-end="url(#a5)"/>
-        <path d="M170,270 C290,270 360,220 380,182" marker-end="url(#a5)"/>
-      </g>
-      <path d="M90,68 L90,78" stroke="#ffb01f" stroke-width="1.4" stroke-dasharray="3 2" marker-end="url(#a6)"/>
-      <text x="96" y="76" fill="#ffb01f" font-size="7.5">sidechain key</text>
-    </svg>
-    <div class="small">
-      <p>The engine never sees "tracks" or "clips". It sees an <b>AudioGraph</b>: a list of <b>nodes</b> joined by <b>routes</b>, compiled fresh from the project each time the song changes. The compiler lives in <code>daw-ui/src/studio.rs</code> and the pieces in <code>daw-engine/src/graph.rs</code>.</p>
-      <table style="margin:2mm 0 3mm">
-        <tr><th>Piece</th><th>What it is</th></tr>
-        <tr><td><code>NodeSpec</code></td><td>One channel strip: a <b>source</b>, an <b>effect rack</b>, gain, pan and latency. Kind is <code>AudioTrack</code>, <code>MidiTrack</code>, <code>Return</code> (group) or <code>Master</code>.</td></tr>
-        <tr><td><code>Source</code></td><td>Where the sound starts: <code>ClipLane</code> (all clips of an audio track), <code>SoundFont</code> or other instrument, <code>LiveInput</code>, <code>LoopedSamples</code> (Session), <code>Metronome</code>, <code>MidiSine</code>, <code>Silence</code>.</td></tr>
-        <tr><td><code>EffectRack</code></td><td>The insert chain: EQ3, EQ8, reverbs, COMP, and a live plug-in slot.</td></tr>
-        <tr><td><code>Route</code></td><td>"Send node A into node B at this gain", with a delay line for latency compensation.</td></tr>
-        <tr><td>Sidechain key</td><td>A separate edge that carries a track's post-effects, pre-fader signal into a COMP's detector. It never reaches the mix.</td></tr>
-        <tr><td>Levels</td><td>Nodes sorted by depth. A node only reads nodes of earlier levels, so a level can render in parallel.</td></tr>
-      </table>
-      <p class="dim xs">Validation on build: no loops, exactly one master, no unknown routes, finite parameters, at most 512 nodes. A bad graph is rejected before it ever reaches the audio thread.</p>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>10</b></span></div>
-</section>
-
-<!-- ============ 09 RENDERING ============ -->
-<section class="page">
-  <div class="kicker">09 · Rendering</div>
-  <h1>Blocks, levels, many cores<span class="dot">.</span></h1>
-  <p class="lede" style="margin-bottom:5mm">The engine rewrite merged on 1 December 2026 (maturity stages 1a to 1e, PRs #16 to #20) <span class="chip main">On main</span> turned a one-sample-at-a-time, one-core renderer into a block-based, multi-core one, while keeping every output sample identical.</p>
-  <div class="cols c4" style="margin-bottom:6mm">
-    <div class="panel"><h3>Stage 1a · #16</h3><h2>Benchmark</h2><p class="small">A repeatable render benchmark (<code>render_bench</code>) so every change has before and after numbers.</p></div>
-    <div class="panel"><h3>Stage 1b · #17</h3><h2>Live swaps</h2><p class="small">Edits during playback crossfade to a new graph in 256 frames instead of stopping.</p></div>
-    <div class="panel"><h3>Stage 1c · #18</h3><h2>Tracks as nodes</h2><p class="small">One node per audio track, not per clip. Effects run once per track. Limits rose from 48 clips to 4,096 and 128 tracks.</p></div>
-    <div class="panel"><h3>Stage 1d+e · #19 #20</h3><h2>Blocks + cores</h2><p class="small">Node-by-node blocks of up to 128 frames, then levels spread over real-time workers. About 3× faster on 4 cores.</p></div>
-  </div>
-  <div class="cols c2">
-    <svg viewBox="0 0 440 170" style="width:100%">
-      <text x="0" y="12" fill="#8b8780" font-size="8" letter-spacing="1.4">ONE 256-FRAME CALLBACK, A COMMAND LANDS AT FRAME 90</text>
-      <rect x="0" y="22" width="139" height="26" fill="#1a0c06" stroke="#ff5a1f"/><text x="70" y="39" fill="#eeebe4" font-size="9" text-anchor="middle">block 0–89</text>
-      <rect x="141" y="22" width="150" height="26" fill="#1a0c06" stroke="#ff5a1f"/><text x="216" y="39" fill="#eeebe4" font-size="9" text-anchor="middle">block 90–217 (128)</text>
-      <rect x="293" y="22" width="147" height="26" fill="#1a0c06" stroke="#ff5a1f"/><text x="366" y="39" fill="#eeebe4" font-size="9" text-anchor="middle">block 218–255</text>
-      <line x1="140" y1="16" x2="140" y2="54" stroke="#ffb01f" stroke-width="1.5"/><text x="140" y="64" fill="#ffb01f" font-size="8" text-anchor="middle">NoteOn</text>
-      <text x="0" y="88" fill="#8b8780" font-size="8" letter-spacing="1.4">INSIDE EACH BLOCK, LEVEL BY LEVEL</text>
-      <g font-size="8.5">
-      <rect x="0" y="96" width="60" height="20" rx="3" fill="#131314" stroke="#ff5a1f"/><text x="30" y="110" fill="#eeebe4" text-anchor="middle">audio thr.</text>
-      <rect x="66" y="96" width="60" height="20" rx="3" fill="#131314" stroke="#36363a"/><text x="96" y="110" fill="#eeebe4" text-anchor="middle">worker 1</text>
-      <rect x="132" y="96" width="60" height="20" rx="3" fill="#131314" stroke="#36363a"/><text x="162" y="110" fill="#eeebe4" text-anchor="middle">worker 2</text>
-      <rect x="198" y="96" width="60" height="20" rx="3" fill="#131314" stroke="#36363a"/><text x="228" y="110" fill="#eeebe4" text-anchor="middle">worker 3</text>
-      <text x="270" y="110" fill="#8b8780">← level 0: all tracks</text>
-      <rect x="0" y="122" width="126" height="20" rx="3" fill="#131314" stroke="#36363a"/><text x="63" y="136" fill="#eeebe4" text-anchor="middle">groups</text>
-      <text x="270" y="136" fill="#8b8780">← level 1</text>
-      <rect x="0" y="148" width="60" height="20" rx="3" fill="#1a0c06" stroke="#ff5a1f"/><text x="30" y="162" fill="#eeebe4" text-anchor="middle">master</text>
-      <text x="270" y="162" fill="#8b8780">← level 2</text>
-      </g>
-    </svg>
-    <div class="small">
-      <h2>How it stays exact</h2>
-      <ul class="tick">
-        <li><b>Blocks end at commands.</b> A block stops just before the next queued command and at the loop end, so every note still lands on its sample.</li>
-        <li><b>Nodes pull, never push.</b> Each node reads its inputs from earlier nodes' output blocks, so two nodes of one level never write the same memory. No locks needed.</li>
-        <li><b>Workers claim nodes atomically.</b> The audio thread publishes a level with one atomic store, works alongside the workers, and waits until the level is done.</li>
-        <li><b>No real-time priority, no workers.</b> A preempted worker would stall the audio thread, so if workers can't get <code>SCHED_FIFO</code> or RTKit, Rusty renders on one core. <code>RUSTIE_RENDER_THREADS=N</code> overrides the count.</li>
-        <li><b>Proved identical.</b> <code>tests/parallel_render.rs</code> and the block test compare outputs bit for bit.</li>
-      </ul>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>11</b></span></div>
-</section>
-
-<!-- ============ 10 TIME ============ -->
-<section class="page">
-  <div class="kicker">10 · Time</div>
-  <h1>Ticks, frames and the schedule<span class="dot">.</span></h1>
-  <div class="cols c3" style="margin:2mm 0 6mm">
-    <div class="panel"><span class="tag">Musical time</span><div class="big e" style="margin-top:2mm">960 PPQ</div><p class="small" style="margin-top:2mm">The project stores every position in <b>ticks</b>: 960 per quarter note (<code>daw_core::PPQ</code>, <code>MusicalTime</code>). Tempo changes don't move notes, because notes live in beats, not seconds.</p></div>
-    <div class="panel"><span class="tag">Song time</span><div class="big" style="margin-top:2mm">project frame</div><p class="small" style="margin-top:2mm">The <code>TempoMap</code> converts ticks into <b>samples from the song start</b>. This is the playhead. It starts, stops, seeks and, with a loop on, jumps back from the loop end to the loop start.</p></div>
-    <div class="panel"><span class="tag">Hardware time</span><div class="big" style="margin-top:2mm">engine frame</div><p class="small" style="margin-top:2mm">A counter of every sample the sound card has asked for since the stream started. It never pauses. Commands are stamped with it (<code>ScheduledCommand::at_engine_frame</code>).</p></div>
-  </div>
-  <div class="cols c2">
-    <div class="small">
-      <h2>The sequencer today</h2>
-      <p>The sequencer runs on the <b>UI thread</b>. <code>ArrangementSchedule</code> (<code>daw-engine/src/arrangement_schedule.rs</code>) holds every note, controller and automation ramp of the Arrangement as a timed list. Each frame, a <code>ScheduleCursor</code> drains whatever falls within the next <b>2 seconds</b> into the command ring.</p>
-      <p>Loops are <b>unrolled</b>: the engine wraps the playhead at the loop end, but events stay on an "unwrapped" timeline, so pass 3 of a loop has its own frames. Seek, play and every loop start <b>chase</b> held notes and automation so you hear the right state immediately.</p>
-      <p><b>Groove</b> (swing, shuffle, humanize) is applied while building the schedule, from one shared path in <code>daw_core::groove</code>, so Arrangement, Session and export swing the same way. The notes on disk stay straight until you press COMMIT GROOVE.</p>
-    </div>
-    <div class="small">
-      <h2>Session clips work differently</h2>
-      <p>Clip launching in the Session grid is <b>engine-owned</b>: each Session clip has its own node and <code>SessionVoice</code> that loops on the render clock. Launches travel through a separate ring and start on the next quarter, sixteenth or bar with 128-frame gain ramps, so swaps are gapless.</p>
-      <div class="panel" style="margin-top:3mm"><span class="tag">In progress · Maturity 2</span>
-        <p style="margin-top:1mm">Move the Arrangement sequencer onto the audio side too, so <b>export equals playback</b> exactly and a slow UI frame can never starve the queue. Also latency compensation for sidechain keys. Its PR is about to open.</p></div>
-      <p class="dim xs" style="margin-top:3mm">Today's limits: 1,024 queued commands, 1,024 staged in the engine, 64 simultaneous gain ramps.</p>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>12</b></span></div>
-</section>
-
-<!-- ============ 11 MODEL ============ -->
-<section class="page">
-  <div class="kicker">11 · The project model</div>
-  <h1>The song as data, saved and undone<span class="dot">.</span></h1>
-  <div class="cols c21" style="margin-top:2mm">
-    <div>
-      <svg viewBox="0 0 520 190" style="width:100%;margin-bottom:3mm">
-        <g font-size="9.5">
-        <rect x="0" y="70" width="90" height="40" rx="4" fill="#1a0c06" stroke="#ff5a1f"/><text x="45" y="94" fill="#eeebe4" text-anchor="middle">Project</text>
-        <rect x="120" y="10" width="110" height="30" rx="4" fill="#131314" stroke="#36363a"/><text x="175" y="29" fill="#eeebe4" text-anchor="middle">TempoMap, meter</text>
-        <rect x="120" y="48" width="110" height="30" rx="4" fill="#131314" stroke="#36363a"/><text x="175" y="67" fill="#eeebe4" text-anchor="middle">scale, groove</text>
-        <rect x="120" y="90" width="110" height="36" rx="4" fill="#131314" stroke="#ff5a1f"/><text x="175" y="112" fill="#eeebe4" text-anchor="middle">Track × 128</text>
-        <rect x="120" y="140" width="110" height="40" rx="4" fill="#131314" stroke="#36363a"/><text x="175" y="157" fill="#eeebe4" text-anchor="middle">Session</text><text x="175" y="171" fill="#8b8780" text-anchor="middle" font-size="8">scenes, slots</text>
-        <rect x="260" y="30" width="120" height="28" rx="4" fill="#131314" stroke="#36363a"/><text x="320" y="48" fill="#eeebe4" text-anchor="middle">kind, name, color</text>
-        <rect x="260" y="64" width="120" height="28" rx="4" fill="#131314" stroke="#36363a"/><text x="320" y="82" fill="#eeebe4" text-anchor="middle">effects, plug-in</text>
-        <rect x="260" y="98" width="120" height="28" rx="4" fill="#131314" stroke="#36363a"/><text x="320" y="116" fill="#eeebe4" text-anchor="middle">instrument state</text>
-        <rect x="260" y="132" width="120" height="28" rx="4" fill="#131314" stroke="#36363a"/><text x="320" y="150" fill="#eeebe4" text-anchor="middle">automation lanes</text>
-        <rect x="260" y="166" width="120" height="22" rx="4" fill="#131314" stroke="#ff5a1f"/><text x="320" y="181" fill="#eeebe4" text-anchor="middle">Clip</text>
-        <rect x="410" y="140" width="110" height="22" rx="4" fill="#131314" stroke="#36363a"/><text x="465" y="155" fill="#eeebe4" text-anchor="middle">AudioClip</text>
-        <rect x="410" y="168" width="110" height="22" rx="4" fill="#131314" stroke="#36363a"/><text x="465" y="183" fill="#eeebe4" text-anchor="middle">MidiClip · notes</text>
-        </g>
-        <g stroke="#4f4d49" fill="none"><path d="M90,90 L120,25"/><path d="M90,90 L120,63"/><path d="M90,90 L120,108"/><path d="M90,90 L120,160"/><path d="M230,108 L260,44"/><path d="M230,108 L260,78"/><path d="M230,108 L260,112"/><path d="M230,108 L260,146"/><path d="M230,108 L260,177"/><path d="M380,177 L410,151"/><path d="M380,177 L410,179"/></g>
-      </svg>
-      <p class="small">All of this lives in <code>daw-core/src/model.rs</code> as plain Rust structs that <code>serde</code> turns into JSON. A project saves as <code>&lt;name&gt;.rusty</code>. Audio files are referenced by path, not copied in.</p>
-      <p class="small">New optional fields use <code>#[serde(default)]</code> so older supported project schemas can load with defaults.</p>
-    </div>
-    <div class="small">
-      <div class="panel" style="margin-bottom:4mm"><span class="tag">Versions and migration · PR #14</span>
-        <p style="margin-top:1mm">Projects carry a <code>schema_version</code>. Opening runs a chain of small migrations (<code>v0_to_v1</code>, ...) in <code>daw-core/src/migrate.rs</code>. A file from a <b>newer</b> Rusty opens read-only, so it's never overwritten with data loss. Fixture files in <code>daw-core/tests/fixtures/projects</code> must keep opening, and a saved-key list fails the build if a field is renamed without a migration. <span class="chip pr">PR #14</span></p></div>
-      <div class="panel" style="margin-bottom:4mm"><span class="tag">Undo · on main vs PR #14</span>
-        <p style="margin-top:1mm"><b>Main:</b> <code>studio_history.rs</code> keeps up to 64 full project copies.</p>
-        <p style="margin-bottom:0"><b>PR #14:</b> snapshots share unchanged tracks behind <code>Arc</code> pointers, so 64 steps of a big project drop from 92 MB to about 1 MB, and history is bounded by memory (256 MB) not step count. Undo is still snapshot-based, not per-command; each step rebuilds the graph, which during playback is a live swap. <span class="chip pr">PR #14</span></p></div>
-      <div class="panel"><span class="tag">Saving · PR #14</span>
-        <p style="margin-top:1mm;margin-bottom:0">Save and autosave serialize on a background thread (the UI blocks about 0.4 ms instead of 26 ms on an 80-track project). The last 5 autosaves rotate and are listed in File → Recover. <span class="chip pr">PR #14</span></p></div>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>13</b></span></div>
-</section>
-
-<!-- ============ 12 PLUGINS ============ -->
-<section class="page">
-  <div class="kicker">12 · Plug-ins</div>
-  <h1>Third-party code kept at arm's length<span class="dot">.</span></h1>
-  <div class="cols c2" style="margin-top:2mm">
-    <div>
-      <svg viewBox="0 0 440 220" style="width:100%;margin-bottom:3mm">
-        <defs><marker id="a7" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#ff5a1f"/></marker></defs>
-        <rect x="0" y="0" width="250" height="220" rx="6" fill="none" stroke="#36363a"/>
-        <text x="12" y="18" fill="#8b8780" font-size="8" letter-spacing="1.4">RUSTY PROCESS</text>
-        <rect x="14" y="34" width="100" height="56" rx="4" fill="#1a0c06" stroke="#ff5a1f"/><text x="64" y="56" fill="#eeebe4" font-size="10" text-anchor="middle">audio thread</text><text x="64" y="72" fill="#8b8780" font-size="8" text-anchor="middle">LivePluginEffect</text>
-        <rect x="140" y="34" width="96" height="56" rx="4" fill="#131314" stroke="#36363a"/><text x="188" y="56" fill="#eeebe4" font-size="10" text-anchor="middle">bridge thread</text><text x="188" y="72" fill="#8b8780" font-size="8" text-anchor="middle">LivePluginWorker</text>
-        <line x1="116" y1="52" x2="138" y2="52" stroke="#ff5a1f" marker-end="url(#a7)"/><line x1="138" y1="74" x2="116" y2="74" stroke="#ff5a1f" marker-end="url(#a7)"/>
-        <text x="127" y="104" fill="#ff8f52" font-size="7.5" text-anchor="middle">rings, 128-frame blocks</text>
-        <rect x="14" y="130" width="222" height="70" rx="4" fill="#09090a" stroke="#36363a"/>
-        <text x="24" y="150" fill="#eeebe4" font-size="9">block late or worker dead?</text>
-        <text x="24" y="168" fill="#ff8f52" font-size="9.5">→ play the dry signal, keep running</text>
-        <text x="24" y="186" fill="#8b8780" font-size="8.5">no lock, no wait, no plug-in code here</text>
-        <rect x="290" y="0" width="150" height="220" rx="6" fill="none" stroke="#ffb01f" stroke-dasharray="4 3"/>
-        <text x="302" y="18" fill="#ffb01f" font-size="8" letter-spacing="1.4">DAW-PLUGIN-HOST</text>
-        <rect x="302" y="34" width="126" height="56" rx="4" fill="#131314" stroke="#36363a"/><text x="365" y="56" fill="#eeebe4" font-size="10" text-anchor="middle">CLAP / VST3</text><text x="365" y="72" fill="#8b8780" font-size="8" text-anchor="middle">the actual plug-in</text>
-        <line x1="238" y1="52" x2="300" y2="52" stroke="#ffb01f" marker-end="url(#a7)"/><line x1="300" y1="74" x2="238" y2="74" stroke="#ffb01f" marker-end="url(#a7)"/>
-        <text x="264" y="104" fill="#ffb01f" font-size="7" text-anchor="middle">pipes</text>
-        <text x="365" y="140" fill="#8b8780" font-size="8.5" text-anchor="middle">a crash here only</text><text x="365" y="154" fill="#8b8780" font-size="8.5" text-anchor="middle">kills this process</text>
-      </svg>
-      <p class="small">Each live insert gets its own child process, launched with a mode like <code>stream-clap-effect</code> or <code>stream-vst3-instrument</code>. Audio and MIDI travel in fixed 128-frame packets with deadlines. The plug-in path adds 512 frames of fixed latency (<code>LIVE_DELAY</code>), which keeps timing predictable.</p>
-    </div>
-    <div class="small">
-      <h2>What works today</h2>
-      <table style="margin-bottom:4mm">
-        <tr><th>Capability</th><th>Status</th></tr>
-        <tr><td>Scan CLAP, VST3, VST2 folders</td><td><span class="chip main">On main</span> background thread, bounded</td></tr>
-        <tr><td>Render a clip through a plug-in offline</td><td><span class="chip main">On main</span> CLAP, VST2, VST3</td></tr>
-        <tr><td>Live CLAP / VST3 audio effect</td><td><span class="chip main">On main</span> partial, named plug-ins tested</td></tr>
-        <tr><td>Live CLAP / VST3 instrument on MIDI track</td><td><span class="chip main">On main</span> partial; notes, CC, bend, sustain</td></tr>
-        <tr><td>Save plug-in state with the project</td><td><span class="chip main">On main</span> for tested classes</td></tr>
-        <tr><td>One-click insert from the Library, Plug-ins menu</td><td><span class="chip pr">PR #13</span></td></tr>
-        <tr><td>Plug-in editor windows, parameters, automation</td><td><span class="chip plan">Planned</span> maturity 3</td></tr>
-        <tr><td>Several plug-ins per track, shared-memory IPC</td><td><span class="chip plan">Planned</span> maturity 3</td></tr>
-        <tr><td>Plug-ins in WAV export</td><td><span class="chip plan">Planned</span> export refuses live inserts today</td></tr>
-        <tr><td>LV2</td><td><span class="chip lab">Discovery only</span></td></tr>
-      </table>
-      <div class="callout amber">Process isolation is crash containment, not a security sandbox. A plug-in can still do anything a program on your computer can do.</div>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>14</b></span></div>
-</section>
-
-<!-- ============ 13 RECORDING ============ -->
-<section class="page">
-  <div class="kicker">13 · Recording and monitoring</div>
-  <h1>From the microphone to a take<span class="dot">.</span></h1>
-  <div class="cols c2" style="margin-top:2mm">
-    <div class="small">
-      <svg viewBox="0 0 440 170" style="width:100%;margin-bottom:4mm">
-        <defs><marker id="a8" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#ff5a1f"/></marker></defs>
-        <g font-size="9.5">
-        <rect x="0" y="60" width="80" height="44" rx="4" fill="#131314" stroke="#36363a"/><text x="40" y="80" fill="#eeebe4" text-anchor="middle">Interface</text><text x="40" y="94" fill="#8b8780" font-size="8" text-anchor="middle">In 1 / In 2</text>
-        <rect x="110" y="60" width="90" height="44" rx="4" fill="#131314" stroke="#36363a"/><text x="155" y="80" fill="#eeebe4" text-anchor="middle">capture</text><text x="155" y="94" fill="#8b8780" font-size="8" text-anchor="middle">callback</text>
-        <rect x="240" y="6" width="190" height="40" rx="4" fill="#131314" stroke="#36363a"/><text x="335" y="24" fill="#eeebe4" text-anchor="middle">WAV recorder thread</text><text x="335" y="38" fill="#8b8780" font-size="8" text-anchor="middle">writes the take to disk</text>
-        <rect x="240" y="62" width="190" height="40" rx="4" fill="#131314" stroke="#36363a"/><text x="335" y="80" fill="#eeebe4" text-anchor="middle">meter + growing waveform</text><text x="335" y="94" fill="#8b8780" font-size="8" text-anchor="middle">shown before and during REC</text>
-        <rect x="240" y="118" width="190" height="44" rx="4" fill="#1a0c06" stroke="#ff5a1f"/><text x="335" y="136" fill="#eeebe4" text-anchor="middle">monitor ring → track node</text><text x="335" y="151" fill="#8b8780" font-size="8" text-anchor="middle">through the track's own fx and fader</text>
-        </g>
-        <g stroke="#ff5a1f" fill="none"><line x1="80" y1="82" x2="108" y2="82" marker-end="url(#a8)"/><path d="M200,72 L238,28" marker-end="url(#a8)"/><line x1="200" y1="82" x2="238" y2="82" marker-end="url(#a8)"/><path d="M200,94 L238,138" marker-end="url(#a8)"/></g>
-      </svg>
-      <p>Input arrives on its own capture callback and fans out three ways through bounded queues: to a <b>recorder thread</b> that writes the WAV, to the <b>meter and preview</b>, and to the <b>monitor ring</b> (<code>RecordingMonitor</code>, 16,384 frames) that the engine reads with a <code>Source::LiveInput</code>.</p>
-      <p>The take's timing comes from the capture clock (<code>rustie-input-clock</code>), and the recording offset is corrected so takes line up with the beat. Raw input is never altered in the saved file.</p>
-    </div>
-    <div class="small">
-      <div class="panel" style="margin-bottom:4mm"><span class="tag">On main</span>
-        <ul class="tick" style="margin-top:1mm">
-          <li>Per-track input choice: PulseAudio device plus Mono 1, Mono 2 or Stereo 1–2, saved in the project</li>
-          <li>Input meter before you press REC, capture-driven REC timer, growing waveform</li>
-          <li>MIDI keyboard input through <code>midir</code>, recorded into editable MIDI clips with controller lanes</li>
-          <li>Monitoring behind an explicit setting, added with a restart</li>
-        </ul></div>
-      <div class="panel hot"><span class="tag" style="color:var(--amber)">PR #13 · Always-on monitoring</span>
-        <ul class="tick amb" style="margin-top:1mm">
-          <li>Every audio track gets a <b>monitor node</b> reading its own input through its effects, fader, pan and group</li>
-          <li>Arm a track and you hear it, stopped or playing. Arming is a 128-frame gain ramp, never a restart</li>
-          <li>Several audio tracks can be armed at once; REC records the selected armed one</li>
-          <li>Small input drop-down right on the track header, Mixer strip and Session header; input list cached on a helper thread</li>
-        </ul></div>
-      <p class="dim xs" style="margin-top:3mm">Known gap: the monitor ring has no clock-drift correction, and real round-trip latency hasn't been measured on hardware yet.</p>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>15</b></span></div>
-</section>
-
-<!-- ============ 14 INSTRUMENTS ============ -->
-<section class="page">
-  <div class="kicker">14 · Instruments and effects</div>
-  <h1>Built-in sound sources<span class="dot">.</span></h1>
-  <div class="cols c21" style="margin-top:2mm">
-    <div>
-      <table class="small">
-        <tr><th>Device</th><th>What it is</th><th>Code</th></tr>
-        <tr><td><b>PNO-1 · EPN-1</b></td><td>Acoustic and electric piano. Rust ports of the MIT-licensed mda Piano and ePiano, with their sample tables.</td><td><code>engine/src/native/mda_piano.rs</code></td></tr>
-        <tr><td><b>SYN-1 · FM-1</b></td><td>Analog-style poly synth and FM synth, ports of mda JX10 and DX10, with presets.</td><td><code>native/mda_jx10.rs mda_dx10.rs</code></td></tr>
-        <tr><td><b>DRUM RACK</b></td><td>16 pads (notes 36–51), five original synthesized factory kits or your samples, tune, decay, choke groups.</td><td><code>engine/src/drum_rack.rs drum_synth.rs</code></td></tr>
-        <tr><td><b>SAMPLER</b></td><td>One sample across the keyboard with loop, ADSR, resonant filter, glide.</td><td><code>engine/src/sampler.rs</code></td></tr>
-        <tr><td><b>SoundFont</b></td><td>General MIDI <code>.sf2</code> banks via <code>rustysynth</code>, 16 channels. No bank ships with Rusty.</td><td><code>engine/src/instruments.rs</code></td></tr>
-        <tr><td><b>LNF-1</b></td><td>Original experimental 32-voice piano engine.</td><td><code>engine/src/lnf1.rs</code></td></tr>
-        <tr><td><b>Sine</b></td><td>16-voice test synth, the default for unassigned MIDI tracks.</td><td><code>graph.rs Source::MidiSine</code></td></tr>
-        <tr><td><b>EQ3 · EQ8</b></td><td>3-band and 8-band equalizers; the EQ8 graph shows the real filter response.</td><td><code>engine/src/effects.rs</code></td></tr>
-        <tr><td><b>Reverbs</b></td><td>Vocal and Guitar reverb (comb-filter design).</td><td><code>effects.rs Reverb</code></td></tr>
-        <tr><td><b>COMP</b></td><td>Stereo compressor with soft knee and a sidechain KEY from any track.</td><td><code>effects.rs Compressor</code></td></tr>
-      </table>
-      <p class="dim xs" style="margin-top:2mm"><span class="chip pr">PR #12</span> adds a factory sound library (CC0 / CC BY packs) and an SFZ multi-sampler.</p>
-    </div>
-    <div>
-      <div class="shot"><img src="img/drumrack.png"></div>
-      <div class="cap"><b>Drum rack</b> · fresh capture from the running app</div>
-      <div class="panel small" style="margin-top:4mm"><span class="tag">The instrument pattern</span>
-        <p style="margin-top:1mm;margin-bottom:0">Every built-in instrument follows the same rules: it's owned by the audio thread inside a node's <code>Source</code>; knob changes arrive through atomics or a lock-free ring, not a graph rebuild; voices are pre-allocated; and it has an <code>rt_no_alloc</code> test. A new instrument that follows this pattern drops straight into the graph.</p></div>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>16</b></span></div>
-</section>
-
-<!-- ============ 15 UI LAYER ============ -->
-<section class="page">
-  <div class="kicker">15 · The interface layer</div>
-  <h1>Immediate mode, Ember/Grid style<span class="dot">.</span></h1>
-  <div class="cols c2" style="margin-top:2mm">
-    <div class="small">
-      <p><b>egui is "immediate mode".</b> There's no tree of widgets kept alive between frames. About 60 times a second, <code>Studio::update</code> re-runs and draws the whole window from the current state: <i>"if a button was clicked this frame, do the thing"</i>. That's why UI code reads top to bottom, and why <b>nothing slow may happen inside it</b> (a 50 ms file read is a visible stutter).</p>
-      <p><b><code>Studio</code> is the app.</b> One big struct in <code>studio.rs</code> owns the project, history, engine <code>Controller</code>, schedule, selection and every panel's state. Each area of the app is a <code>studio_*.rs</code> file adding methods to it:</p>
-      <table class="xs" style="margin:2mm 0 3mm">
-        <tr><td><code>studio_views.rs</code></td><td>top bar, transport, Arrangement, Session</td></tr>
-        <tr><td><code>studio_piano.rs · _midi_lanes</code></td><td>piano roll, velocity and CC lanes</td></tr>
-        <tr><td><code>studio_browser.rs · _library_dnd</code></td><td>Library, search, drag and drop</td></tr>
-        <tr><td><code>studio_channel.rs</code> <span class="chip pr">#13</span></td><td>bottom CHANNEL tab (was DEVICE + FX)</td></tr>
-        <tr><td><code>studio_devices.rs</code></td><td>Audio / MIDI devices window (F3)</td></tr>
-        <tr><td><code>studio_recording.rs</code></td><td>inputs, arming, takes</td></tr>
-        <tr><td><code>studio_editing.rs · _clip_management</code></td><td>clip and track edits</td></tr>
-        <tr><td><code>studio_persistence.rs · _history</code></td><td>save, open, autosave, undo</td></tr>
-        <tr><td><code>studio_boot.rs</code></td><td>loading window and startup stages</td></tr>
-        <tr><td><code>studio_hover_help.rs</code></td><td>the LCD help readout in the top bar</td></tr>
-      </table>
-    </div>
-    <div>
-      <h2>Ember/Grid design tokens</h2>
-      <p class="small">Defined once in <code>daw-ui/src/ember_grid.rs</code>. Colour carries meaning, so use the token for the meaning, not because it looks nice.</p>
-      <div class="swatch" style="margin:3mm 0 4mm">
-        <div><i style="background:#000"></i>VOID<br>background</div>
-        <div><i style="background:#09090a"></i>CARBON<br>panels</div>
-        <div><i style="background:#1d1d1f"></i>STEEL<br>controls</div>
-        <div><i style="background:#eeebe4"></i>BONE<br>content, mute</div>
-        <div><i style="background:#8b8780"></i>ASH<br>idle, labels</div>
-        <div><i style="background:#ff5a1f"></i>EMBER<br>live: playing, selected, armed</div>
-        <div><i style="background:#ffb01f"></i>AMBER<br>queued, loop, solo</div>
-        <div><i style="background:#ff2b2b"></i>REC<br>recording only</div>
-      </div>
-      <div class="cols c3" style="gap:3mm">
-        <div class="panel"><h3>Display</h3><div style="font-family:ArchivoX;font-size:12pt">ARRANGEMENT</div><p class="xs dim" style="margin:1mm 0 0">Archivo Expanded ExtraBold</p></div>
-        <div class="panel"><h3>Interface</h3><div style="font-size:12pt">Drums · Bass</div><p class="xs dim" style="margin:1mm 0 0">Archivo Medium</p></div>
-        <div class="panel"><h3>Data</h3><div style="font-family:Plex;font-size:12pt;color:var(--ember)">112.0 4/4</div><p class="xs dim" style="margin:1mm 0 0">IBM Plex Mono</p></div>
-      </div>
-      <p class="small" style="margin-top:4mm">Painters like <code>eg_segment_meter</code>, <code>eg_dot_matrix</code>, <code>eg_knob</code>, <code>eg_playhead</code> and <code>eg_lcd_backdrop</code> draw the hardware look. Everything snaps to an 8-pixel grid (<code>EG_GRID</code>). These painters only read values the UI already has, so they can never touch the audio thread.</p>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>17</b></span></div>
-</section>
-
-<!-- ============ 16 TOUR 1 ============ -->
-<section class="page">
-  <div class="kicker">16 · Screen tour</div>
-  <h1>The Arrangement<span class="dot">.</span></h1>
-  <div style="display:grid;grid-template-columns:205mm 1fr;gap:6mm;margin-top:1mm">
-    <div class="shot"><img src="img/arrangement.png"></div>
-    <div class="small">
-      <p><b style="color:var(--ember)">Top bar.</b> View switches (ARR, SES, MIX), transport, LCD position and tempo, the hover-help readout, output scope and peak meter.</p>
-      <p><b style="color:var(--ember)">Timeline.</b> Tracks with arm, mute and solo. Clips are drawn from the project model; the orange line is the engine's real position, read from telemetry.</p>
-      <p><b style="color:var(--ember)">Library.</b> Instruments, effects, plug-ins, samples. Click or drag onto a track to add. On the left on main, on the right with PR #13.</p>
-      <p><b style="color:var(--ember)">Bottom panel.</b> Piano roll, CHANNEL (the selected track's devices) and Mixer, sharing one resizable split.</p>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer · captured from the running app, preview build with PRs #13–#15</span><span><b>18</b></span></div>
-</section>
-
-<section class="page">
-  <div class="kicker">16 · Screen tour</div>
-  <h1>Session, mixer and channel<span class="dot">.</span></h1>
-  <div class="cols c2" style="margin-top:2mm;gap:6mm">
-    <div><div class="shot"><img src="img/session.png"></div><div class="cap"><b>Session</b> · clips launch on the grid through the engine's own launch ring</div></div>
-    <div><div class="shot"><img src="img/mixer.png"></div><div class="cap"><b>Mixer</b> · per-node peaks come straight from engine telemetry</div></div>
-    <div><div class="shot"><img src="img/channel.png"></div><div class="cap"><b>Channel</b> <span class="chip pr">PR #13</span> · input or instrument, then effects, in signal order</div></div>
-    <div><div class="shot"><img src="img/piano.png"></div><div class="cap"><b>Piano roll</b> · notes in 960-tick time, scale highlight, velocity lane</div></div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer · captured from the running app</span><span><b>19</b></span></div>
-</section>
-
-<!-- ============ 17 SAFETY ============ -->
-<section class="page">
-  <div class="kicker">17 · Safety nets</div>
-  <h1>When something goes wrong<span class="dot">.</span></h1>
-  <p class="lede" style="margin-bottom:5mm">A DAW lives with unreliable things: USB interfaces get unplugged, sound servers hiccup, plug-ins crash. Maturity 4 <span class="chip pr">PR #15</span> made each of these failures visible and recoverable instead of silent.</p>
-  <div class="cols c3" style="row-gap:6mm">
-    <div class="panel"><span class="tag">Xruns</span><p class="small" style="margin-top:1mm"><code>health.rs</code> counts dropouts: errors reported by the backend, and callbacks that arrive more than 1.5 buffers late. The status bar shows <span class="mono">XRUN n</span>; click to reset.</p></div>
-    <div class="panel"><span class="tag">Panic guard</span><p class="small" style="margin-top:1mm">The callback runs inside <code>catch_unwind</code>. If engine code panics, the stream outputs silence instead of killing the app, and the status bar offers <span class="mono">RESTART AUDIO</span>.</p></div>
-    <div class="panel"><span class="tag">Device loss</span><p class="small" style="margin-top:1mm">Unplug the interface and playback stops at once with a message; any take recorded so far is kept. A background probe checks every 2 s and clears the message when it returns.</p></div>
-    <div class="panel"><span class="tag">Buffer size</span><p class="small" style="margin-top:1mm">Choose 32 to 2048 frames in Audio / MIDI devices (F3). Output is tested identical at every size. Changing it restarts only the stream.</p></div>
-    <div class="panel"><span class="tag">Resampling</span><p class="small" style="margin-top:1mm">Files at another sample rate are converted with <code>rubato</code>'s FFT resampler: −134.7 dB distortion versus −62.4 dB for the old linear method. Converted audio is cached per rate.</p></div>
-    <div class="panel"><span class="tag">No stalls on Play</span><p class="small" style="margin-top:1mm">Play no longer calls <code>pactl</code> (up to 2 s each). The server rate is probed in the background while stopped.</p></div>
-  </div>
-  <div class="cols c2" style="margin-top:6mm">
-    <div class="panel hot small"><span class="tag">Already on main</span><p style="margin-top:1mm;margin-bottom:0">Plug-in worker failure falls back to dry audio; the loading window has per-stage timeouts with RETRY / CONTINUE; real-time priority is requested through RTKit outside the callback and never forced on the system.</p></div>
-    <div class="panel small"><span class="tag">House rule</span><p style="margin-top:1mm;margin-bottom:0">Rusty never changes your system's default sound card, card profile, sample clock or real-time limits on its own. It asks or explains instead.</p></div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>20</b></span></div>
-</section>
-
-<!-- ============ 18 STATUS ============ -->
-<section class="page">
-  <div class="kicker">18 · Main, pending and planned</div>
-  <h1>Where each part stands<span class="dot">.</span></h1>
-  <table style="margin-top:3mm">
-    <tr><th style="width:15%">Area</th><th style="width:15%">Status</th><th>What it means</th></tr>
-    <tr><td>Engine core</td><td><span class="chip main">On main</span></td><td>Maturity 1, PRs #16–#20, merged 1 Dec 2026: benchmark, live swaps, tracks as nodes, block rendering, multi-core. Optional polish left: per-node live edits so voices and reverb tails survive an edit.</td></tr>
-    <tr><td>Workflow &amp; UI</td><td><span class="chip pr">PR #13</span></td><td>Maturity 6: always-on input monitoring, per-track input drop-down, Library on the right drives devices, CHANNEL tab, Plug-ins menu. CI green.</td></tr>
-    <tr><td>Durability &amp; undo</td><td><span class="chip pr">PR #14</span></td><td>Maturity 5: schema versions and migrations, Arc-shared snapshot undo, background save, rotating autosaves, File → Recover. CI green.</td></tr>
-    <tr><td>Devices &amp; reliability</td><td><span class="chip pr">PR #15</span></td><td>Maturity 4: xrun counter, panic guard, device loss and return, buffer sizes, FFT resampler, release-mode allocation test. CI green. Not done: native PipeWire, disk streaming.</td></tr>
-    <tr><td>Factory library</td><td><span class="chip pr">PR #12</span></td><td>CC0 / CC BY sound packs, browser, drum kits and an SFZ multi-sampler. Needs a rebase onto the new engine.</td></tr>
-    <tr><td>Sequencer &amp; timing</td><td><span class="chip pr">In progress</span></td><td>Maturity 2: sequencer moves into the audio engine, export equals playback, sidechain latency compensation. Being built on top of the merged engine core; its PR is about to open.</td></tr>
-    <tr><td>Plug-in hosting</td><td><span class="chip plan">Planned</span></td><td>Maturity 3: editor windows, parameters, automation, transport sync, several inserts per track, shared-memory transport, plug-ins in export.</td></tr>
-    <tr><td>Deep clean</td><td><span class="chip plan">Planned</span></td><td>Maturity 7, last and alone: bottlenecks, duplicated and dead code, leftovers before launch.</td></tr>
-  </table>
-  <div class="panel small" style="margin-top:5mm"><span class="tag">Try it before it merges</span>
-    <p style="margin-top:1mm;margin-bottom:0">The branch <code>claude/project-thread-85wwbu</code> combines main with PRs #13, #14 and #15 (418 tests pass). The screenshots in this explainer come from that build. The full plan with every brief is in the project files under <code>maturity-plan/</code>.</p></div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>21</b></span></div>
-</section>
-
-<!-- ============ 19 LIMITS ============ -->
-<section class="page">
-  <div class="kicker">19 · Honest limits</div>
-  <h1>What Rusty doesn't do yet<span class="dot">.</span></h1>
-  <p class="lede" style="margin-bottom:5mm">Taken from <code>docs/KNOWN_LIMITATIONS.md</code> and <code>FEATURE_MATRIX.md</code>. Worth knowing before you promise anything, or before you ask an AI to "just add" something that sits on top of one of these.</p>
-  <div class="cols c3 small">
-    <div><h2>Sound engine</h2><ul class="tick no">
-      <li>Audio files load fully into RAM (about 1.4 GB per hour of stereo). No disk streaming.</li>
-      <li>Live edits rebuild every node: held notes re-strike, reverb tails restart, plug-ins respawn.</li>
-      <li>The Session view holds 48 clips. One heavy track can't be split across cores.</li>
-      <li>No native PipeWire backend; PipeWire works through its PulseAudio and JACK layers.</li>
-      <li>Loop wrap has no crossfade; a click at the seam is possible on sustained audio.</li></ul></div>
-    <div><h2>Plug-ins &amp; export</h2><ul class="tick no">
-      <li>No plug-in editor windows, parameters or automation. One live plug-in per track.</li>
-      <li>WAV export refuses projects with an enabled live plug-in; print or bypass first.</li>
-      <li>Compatibility is proven only for named plug-ins (Surge XT, LSP limiter). LV2 is discovery only.</li>
-      <li>Automation covers volume and pan, in the Arrangement only.</li></ul></div>
-    <div><h2>Verification</h2><ul class="tick no">
-      <li>Many features are "listening pending": tested in code and on a virtual sound card, not yet heard on Johnny's interface.</li>
-      <li>Round-trip and monitoring latency haven't been measured with a loopback cable.</li>
-      <li>No warp/time-stretch, no <code>.als</code> import (the parser crate is empty).</li>
-      <li>Beta 1 was NO-GO on 29 Nov; the remaining gates are owner hardware checks.</li></ul></div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>22</b></span></div>
-</section>
-
-<!-- ============ 20 GLOSSARY ============ -->
-<section class="page">
-  <div class="kicker">20 · Glossary · 1 of 2</div>
-  <h1>Words you'll meet<span class="dot">.</span></h1>
-  <dl class="glossary" style="margin-top:2mm">
-    <dt>Audio thread / callback</dt><dd>The function the sound card calls every few milliseconds to get more samples. In Rusty: <code>RenderEngine::process_interleaved</code>. Hard deadline.</dd>
-    <dt>Real-time (RT)</dt><dd>Code that must finish before a fixed deadline every time, not just on average. Also the Linux scheduling class (<code>SCHED_FIFO</code>) that lets a thread run first.</dd>
-    <dt>RTKit</dt><dd>A Linux service that grants real-time priority to normal users. Rusty asks it over D-Bus, never from the audio thread.</dd>
-    <dt>Xrun</dt><dd>A buffer underrun or overrun: the audio thread missed its deadline. You hear a click or gap. Counted in the status bar (PR #15).</dd>
-    <dt>Frame / sample</dt><dd>One moment of audio. A stereo frame has two samples (left, right). At 48 kHz there are 48,000 frames per second.</dd>
-    <dt>Buffer size</dt><dd>How many frames the sound card asks for per callback (32 to 2048). Smaller is more responsive and more fragile.</dd>
-    <dt>Engine frame</dt><dd>Rusty's hardware clock: frames since the stream started. Never pauses. What commands are stamped with.</dd>
-    <dt>Project frame</dt><dd>The song position in frames: the playhead. Starts, stops, seeks, loops.</dd>
-    <dt>Timeline frame</dt><dd>The song position with loops "unrolled", so each pass of a loop has its own frames. Used by the schedule.</dd>
-    <dt>PPQ / tick</dt><dd>Pulses per quarter note. Rusty uses 960 ticks per beat for all musical positions (<code>MusicalTime</code>).</dd>
-    <dt>TempoMap</dt><dd>The list of tempo changes that converts ticks to seconds and frames.</dd>
-    <dt>AudioGraph</dt><dd>The playable form of a song: nodes, routes, keys and levels. Built off the audio thread, swapped in whole.</dd>
-    <dt>Node (NodeSpec)</dt><dd>One channel strip in the graph: source, effect rack, gain, pan. Kinds: AudioTrack, MidiTrack, Return, Master.</dd>
-    <dt>Source</dt><dd>What a node plays: ClipLane, LiveInput, SoundFont or another instrument, LoopedSamples, Metronome, MidiSine, Silence.</dd>
-    <dt>ClipLane</dt><dd>All Arrangement clips of one audio track, played by a single node (maturity 1c).</dd>
-    <dt>Route</dt><dd>A connection that sends one node's output into another, with a gain and a delay line.</dd>
-    <dt>Level</dt><dd>A group of nodes that don't depend on each other, so they can render at the same time on different cores.</dd>
-    <dt>Block</dt><dd>A run of up to 128 frames rendered node by node. Blocks split at command frames so timing stays exact.</dd>
-    <dt>RenderPool / workers</dt><dd>The helper threads (up to 7) that render nodes of a level alongside the audio thread.</dd>
-    <dt>Bit-identical</dt><dd>Exactly the same output, down to the last bit. The test standard for blocks and multi-core.</dd>
-    <dt>Live swap</dt><dd>Replacing the graph during playback with a 256-frame crossfade (<code>replace_graph_live</code>), so edits don't stop the music.</dd>
-    <dt>Retired graph</dt><dd>The old graph after a swap, sent back to the UI to be freed, because freeing memory on the audio thread is banned.</dd>
-  </dl>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>23</b></span></div>
-</section>
-
-<section class="page">
-  <div class="kicker">20 · Glossary · 2 of 2</div>
-  <h1>More words you'll meet<span class="dot">.</span></h1>
-  <dl class="glossary" style="margin-top:2mm">
-    <dt>Controller</dt><dd>The UI side's handle on the engine (<code>daw_engine::Controller</code>): queues commands, sends graphs, reads telemetry. Not a MIDI controller.</dd>
-    <dt>EngineCommand / ScheduledCommand</dt><dd>A tiny fixed-size message (Play, Seek, NoteOn, RampGain...) plus the engine frame it must land on.</dd>
-    <dt>Command ring (rtrb)</dt><dd>A lock-free, fixed-size queue between exactly one writer and one reader. 1,024 slots.</dd>
-    <dt>Telemetry</dt><dd>Numbers the engine publishes with atomics for the UI: position, per-node peaks, gain reduction, health.</dd>
-    <dt>Epoch / revision</dt><dd>Counters that tag commands and swaps, so the engine can ignore commands meant for an old graph.</dd>
-    <dt>ArrangementSchedule / ScheduleCursor</dt><dd>The timed list of notes and automation, and the cursor that feeds it into the ring 2 s ahead.</dd>
-    <dt>Chase</dt><dd>On play, seek or loop start, working out which notes should already be held and where automation should be, so you hear the right thing at once.</dd>
-    <dt>Ramp</dt><dd>A smooth change over a fixed number of frames (usually 128) instead of a jump, so there's no click.</dd>
-    <dt>Groove</dt><dd>Swing, shuffle and humanize applied at playback time without changing the stored notes. COMMIT GROOVE writes it in.</dd>
-    <dt>Arm</dt><dd>Marking a track ready to record. With PR #13 an armed audio track is also heard live.</dd>
-    <dt>Monitoring</dt><dd>Hearing your input through the track while playing or recording.</dd>
-    <dt>Sidechain / KEY</dt><dd>Letting one track's signal control another track's compressor (the classic kick ducking the bass).</dd>
-    <dt>PDC</dt><dd>Plug-in delay compensation: delaying other paths so a slow effect stays in time. Partly in place, more in maturity 2.</dd>
-    <dt>Insert / EffectRack</dt><dd>An effect placed in a track's chain. The rack is that chain inside a node.</dd>
-    <dt>Live plug-in / worker</dt><dd>A CLAP or VST3 plug-in running in the <code>daw-plugin-host</code> process, linked to Rusty by rings and pipes.</dd>
-    <dt>Dry fallback</dt><dd>If a plug-in misses its block, Rusty plays the unprocessed signal instead of stalling.</dd>
-    <dt>CLAP / VST3 / VST2 / LV2</dt><dd>Plug-in formats. CLAP and VST3 live and offline; VST2 offline; LV2 listed only.</dd>
-    <dt>.rusty</dt><dd>A Rusty project file containing JSON data.</dd>
-    <dt>schema_version / migration</dt><dd>The project file's format number, and the step that upgrades an older file on open (PR #14).</dd>
-    <dt>Snapshot (undo)</dt><dd>A cheap copy of the project where unchanged tracks are shared, not duplicated (PR #14).</dd>
-    <dt>Session / Arrangement</dt><dd>The clip-launch grid, and the linear timeline. Their clips are stored independently.</dd>
-    <dt>Scene</dt><dd>A row of Session clips launched together.</dd>
-    <dt>CHANNEL tab</dt><dd>Bottom panel view of exactly what's on the selected track, in signal order (PR #13).</dd>
-    <dt>Ember/Grid</dt><dd>Rusty's visual language: OLED black, ember orange, LCD and LED painters, an 8 px grid.</dd>
-    <dt>Maturity plan / brief</dt><dd>The seven-part plan to take Rusty from prototype to launch. Each brief is one agent, one branch, one PR.</dd>
-    <dt>Listening pending</dt><dd>Works in tests and on a virtual sound card, but a person hasn't confirmed it by ear yet.</dd>
-    <dt>Autonatural</dt><dd>A separate offline vocal-pitch research tool, not part of the main app.</dd>
-  </dl>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>24</b></span></div>
-</section>
-
-<!-- ============ 21 VIBE CODE GUIDE ============ -->
-<section class="page">
-  <div class="kicker">21 · Before you vibe-code a part · 1 of 2</div>
-  <h1>Find the right layer first<span class="dot">.</span></h1>
-  <p class="lede" style="margin-bottom:4mm">Most bad AI changes to a DAW aren't wrong code, they're <em>right code in the wrong layer</em>. Before you ask for a change, find where it belongs.</p>
-  <table class="small">
-    <tr><th style="width:27%">I want to...</th><th style="width:33%">Start in</th><th>Watch out for</th></tr>
-    <tr><td>Change how something looks</td><td><code>daw-ui/src/studio_*.rs</code>, tokens in <code>ember_grid.rs</code></td><td>Use the colour for its meaning. No file reads or heavy loops in the draw code.</td></tr>
-    <tr><td>Add a setting saved with the song</td><td><code>daw-core/src/model.rs</code></td><td><code>#[serde(default)]</code> on the new field; with PR #14, follow <code>PROJECT_FORMAT.md</code> and add a migration if you rename or remove.</td></tr>
-    <tr><td>Add a built-in effect</td><td><code>daw-engine/src/effects.rs</code>, model in <code>BuiltinEffectKind</code></td><td>Pre-allocate in <code>new()</code>. Add an <code>rt_no_alloc</code> case and a Library entry.</td></tr>
-    <tr><td>Add an instrument</td><td><code>daw-engine/src/native/</code> or a new <code>Source</code></td><td>Voices pre-allocated; knob changes via atomics or a ring, not a rebuild.</td></tr>
-    <tr><td>Change what happens on Play, Seek, Loop</td><td><code>daw-engine/src/engine.rs</code> + <code>studio.rs</code></td><td>Commands carry engine frames. Don't use wall-clock time.</td></tr>
-    <tr><td>Change note timing, groove, automation</td><td><code>arrangement_schedule.rs</code>, <code>daw-core/src/groove.rs</code></td><td>Export uses the same path; keep them shared.</td></tr>
-    <tr><td>Change routing, groups, sends</td><td>Graph compiler in <code>studio.rs</code>, <code>GraphBuilder</code> in <code>graph.rs</code></td><td>Node ids must keep their meaning across live swaps.</td></tr>
-    <tr><td>Touch recording or inputs</td><td><code>studio_recording.rs</code>, <code>studio_input_picker.rs</code> (#13), <code>monitor.rs</code></td><td>Never alter the raw take. Disk writes stay on the recorder thread.</td></tr>
-    <tr><td>Touch plug-ins</td><td><code>studio_live_plugins.rs</code>, <code>live_plugin.rs</code>, <code>daw-plugin-host</code></td><td>The audio side only sees ring endpoints. Never call plug-in code in the callback.</td></tr>
-    <tr><td>Change devices, buffers, backends</td><td><code>daw-engine/src/driver.rs</code>, <code>studio_audio_health.rs</code> (#15)</td><td>Never change the user's system sound settings automatically.</td></tr>
-    <tr><td>Load or decode audio files</td><td><code>daw-engine/src/audio_file.rs</code></td><td>Always off the UI and audio threads. Resample to the session rate before the graph sees it.</td></tr>
-  </table>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>25</b></span></div>
-</section>
-
-<section class="page">
-  <div class="kicker">21 · Before you vibe-code a part · 2 of 2</div>
-  <h1>Rules, checks and a good prompt<span class="dot">.</span></h1>
-  <div class="cols c3" style="margin-top:2mm">
-    <div class="small">
-      <h2>The threading rules</h2>
-      <ol class="steps">
-        <li><b>Is this code on the audio thread?</b> Anything called from <code>process_interleaved</code>, a <code>Source</code>, an effect or an instrument's render. If yes: no allocation, locks, I/O, logging or panics.</li>
-        <li><b>Slow work goes to a thread.</b> Spawn it, and send the result back over a channel the UI checks each frame.</li>
-        <li><b>Change sound by message, not by reaching in.</b> Send an <code>EngineCommand</code>, update an atomic, or build a new graph.</li>
-        <li><b>Free things off the audio thread.</b> Big objects go back through the retired ring.</li>
-        <li><b>Smooth every jump.</b> Gain, pan and arming use ramps.</li>
-        <li><b>Model first.</b> The UI edits <code>Project</code>; sound follows from it. Don't keep "real" state only in the UI or only in the engine.</li>
-      </ol>
-    </div>
-    <div class="small">
-      <h2>Definition of done</h2>
-      <ul class="tick">
-        <li><code>cargo fmt --all</code></li>
-        <li><code>cargo clippy --workspace --all-targets --locked -- -D warnings</code></li>
-        <li><code>cargo test --workspace --locked</code>, and the count never goes down</li>
-        <li>New audio path → new case in <code>rt_no_alloc.rs</code></li>
-        <li>Older project schemas still pass migration fixtures</li>
-        <li>New source files start with <code>// SPDX-License-Identifier: GPL-3.0-or-later</code></li>
-        <li>New dependencies GPL-compatible; regenerate notices with <code>scripts/generate-third-party-notices.py</code></li>
-        <li>Update <code>FEATURE_MATRIX.md</code>, <code>KNOWN_LIMITATIONS.md</code>, <code>CHANGELOG.md</code>; write an agent report</li>
-        <li>Say what was heard and what wasn't. Tests passing ≠ it sounds right</li>
-      </ul>
-      <p class="dim xs">Building in a fresh Linux machine needs the apt packages listed in <code>.github/workflows/ci.yml</code>.</p>
-    </div>
-    <div class="small">
-      <h2>A prompt that works</h2>
-      <div class="lcd xs" style="line-height:1.55;color:#ffb38f">
-        "Read AGENTS.md, docs/ARCHITECTURE.md and docs/AUDIO_ENGINE.md. I want <span style="color:#ff5a1f">[the change]</span>. It belongs in <span style="color:#ff5a1f">[layer and file from page 25]</span>. Nothing on the audio thread may allocate, lock or block; add an rt_no_alloc case if you touch the render path. Keep old projects loading. Run fmt, strict clippy and the workspace tests and give me before and after counts. Tell me what you could not verify by ear."</div>
-      <h2 style="margin-top:5mm">Red flags in an AI's answer</h2>
-      <ul class="tick no">
-        <li>A <code>Mutex</code>, <code>println!</code> or <code>Vec::new()</code> inside render code</li>
-        <li><code>std::thread::sleep</code> or file access in UI draw code</li>
-        <li>"Fixed" or "works" with no test or listening evidence</li>
-        <li>Deleted or <code>#[ignore]</code>d tests to get green</li>
-        <li>Renamed project fields with no migration</li>
-      </ul>
-    </div>
-  </div>
-  <div class="folio"><span>Rusty · Architecture explainer</span><span><b>26</b></span></div>
-</section>
-
-<!-- ============ BACK ============ -->
-<section class="page" style="display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center">
-  <img src="img/icon.png" style="width:34mm;margin-bottom:6mm">
-  <div style="font-family:ArchivoX;font-size:30pt">RUSTY<span style="color:var(--ember)">.</span></div>
-  <p class="dim" style="margin-top:3mm;font-family:Plex;font-size:7.6pt;letter-spacing:.16em;text-transform:uppercase">Native Linux DAW · Rust · GPL-3.0-or-later</p>
-  <p class="dim" style="margin-top:8mm;max-width:150mm;font-size:8.6pt">Go deeper in the repository: <code>docs/ARCHITECTURE.md</code>, <code>docs/AUDIO_ENGINE.md</code>, <code>docs/FEATURE_MATRIX.md</code>, <code>docs/KNOWN_LIMITATIONS.md</code>, and the dated reports in <code>docs/agent-reports/</code>.</p>
-  <p class="dim" style="margin-top:3mm;font-family:Plex;font-size:7pt;letter-spacing:.12em">GITHUB.COM/THEGOLDIESTGOLDY/RUSTIE</p>
-</section>
-
+<script src="manual.js"></script>
 </body>
 </html>

@@ -214,6 +214,8 @@ fn source(track: u32, assets: &Assets) -> (NodeSpec, bool) {
                 fade_in_frames: 64,
                 fade_out_frames: 64,
                 play: daw_engine::ClipPlayback::NORMAL,
+                crossfade_frames: 0,
+                crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
             };
             (NodeSpec::audio(id, Source::clip_lane(vec![clip])), false)
         }
@@ -416,6 +418,7 @@ pub fn beat_schedule(tracks: u32, automation_lanes: u32) -> ArrangementSchedule 
             let track = lane % tracks;
             let pan = lane >= tracks;
             AutomationCurve {
+                segments: Vec::new(),
                 node: node_id(track),
                 param: if pan {
                     AutomationParam::Pan
@@ -492,7 +495,11 @@ pub fn session_graph(tracks: u32, assets: &Assets) -> AudioGraph {
                 duration: MusicalTime::from_ticks(bar_ticks),
                 kind: ClipKind::Midi(MidiClip::new(if midi { notes } else { Vec::new() })),
                 scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
                 groove: None,
+                color: None,
             };
             let voice = SessionVoice::new(&clip);
             voices.push(if midi {

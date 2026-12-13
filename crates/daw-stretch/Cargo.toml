@@ -1,0 +1,20 @@
+[package]
+name = "daw-stretch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Owning C ABI shim and safe wrapper over vendored Signalsmith Stretch (MIT) for non-destructive stretch and pitch"
+build = "build.rs"
+
+[features]
+# Test-only: replaces the C++ global operator new/delete in this process with
+# counting versions so tests can prove the process path never allocates.
+# Never enable in a shipped binary.
+alloc-probe = []
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+daw-stretch = { path = ".", features = ["alloc-probe"] }

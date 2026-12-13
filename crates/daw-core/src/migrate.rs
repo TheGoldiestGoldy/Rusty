@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_SCHEMA_VERSION: u32 = 18;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -58,6 +58,18 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             3 => v3_to_v4(value)?,
             4 => v4_to_v5(value)?,
             5 => v5_to_v6(value),
+            6 => v6_to_v7(value),
+            7 => v7_to_v8(value),
+            8 => v8_to_v9(value),
+            9 => v9_to_v10(value),
+            10 => v10_to_v11(value),
+            11 => v11_to_v12(value),
+            12 => v12_to_v13(value),
+            13 => v13_to_v14(value),
+            14 => v14_to_v15(value),
+            15 => v15_to_v16(value),
+            16 => v16_to_v17(value),
+            17 => v17_to_v18(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -65,6 +77,77 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
         object.insert(VERSION_KEY.into(), Value::from(CURRENT_SCHEMA_VERSION));
     }
     Ok(value)
+}
+
+/// Version 17 adds an optional piecewise warp map to audio warp settings.
+fn v16_to_v17(value: Value) -> Value {
+    value
+}
+
+/// Version 18 adds the `Beats` warp mode. Older clips never name it, and the
+/// legacy `warped` flag is not converted, so the migration is an identity.
+fn v17_to_v18(value: Value) -> Value {
+    value
+}
+
+/// Version 13 adds native spatial processors and analyzer settings. Older
+/// effects omit this settings group and retain their existing signal path.
+fn v12_to_v13(value: Value) -> Value {
+    value
+}
+
+/// Version 14 adds optional rack definitions and device-chain positions.
+fn v13_to_v14(value: Value) -> Value {
+    value
+}
+
+/// Version 10 adds optional audio take lanes and the comp segment's take
+/// identity. Serde defaults load older tracks with no takes and plain clips.
+fn v9_to_v10(value: Value) -> Value {
+    value
+}
+
+/// Version 16 adds the optional per-clip warp block. Older clips have none
+/// and keep the varispeed path, so the migration is an identity.
+fn v15_to_v16(value: Value) -> Value {
+    value
+}
+
+/// Version 15 adds optional capture fields. Older projects have no recorded
+/// Session performances or mixer events.
+fn v14_to_v15(value: Value) -> Value {
+    value
+}
+
+/// Older clips have no envelopes. The higher schema keeps readers that
+/// would drop envelopes on save in read-only mode.
+fn v11_to_v12(value: Value) -> Value {
+    value
+}
+
+/// Version 11 adds optional active A/B sides. The serde default leaves
+/// every device on side A, and devices that were never compared keep no
+/// entry at all.
+fn v10_to_v11(value: Value) -> Value {
+    value
+}
+
+/// Version 9 adds optional ordered track MIDI effects. The serde default
+/// leaves tracks from older projects with an empty MIDI effect chain.
+fn v8_to_v9(value: Value) -> Value {
+    value
+}
+
+/// Version 8 adds optional outgoing segment data. Version 7 points omit
+/// it, so their outgoing segment retains the linear serde default.
+fn v7_to_v8(value: Value) -> Value {
+    value
+}
+
+/// Version 7 adds explicit mixed device chains. Older files keep implicit
+/// native-first effect ordering and the first MIDI plug-in as instrument.
+fn v6_to_v7(value: Value) -> Value {
+    value
 }
 
 /// Version 6 adds optional count-in and punch settings. Their serde defaults
@@ -208,7 +291,12 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     if let Ok(mut project) = serde_json::from_slice::<Project>(bytes)
         && project.schema_version == CURRENT_SCHEMA_VERSION
     {
-        project.ensure_effect_uids();
+        project
+            .tracks
+            .iter()
+            .try_for_each(|track| track.validate_warp_maps())?;
+        project.validate_racks().map_err(rack_error)?;
+        repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
             file_version: CURRENT_SCHEMA_VERSION,
@@ -223,19 +311,29 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         // ignored, and the caller keeps the original file untouched.
         let mut project: Project = serde_json::from_value(value)
             .map_err(|error| format!("Project from a newer Rusty cannot be read: {error}"))?;
-        project.ensure_effect_uids();
+        project
+            .tracks
+            .iter()
+            .try_for_each(|track| track.validate_warp_maps())?;
+        project.validate_racks().map_err(rack_error)?;
+        repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
             file_version,
             read_only: Some(format!(
-                "This project was saved by a newer Rusty (format {file_version}; this one reads up to {CURRENT_SCHEMA_VERSION}). It is open read-only so nothing in it is lost. Use Save As to keep a copy."
+                "This project was saved by a newer Rusty (format {file_version}; this one reads up to {CURRENT_SCHEMA_VERSION}). It is open read-only. Use Save As and choose a different path to make a copy with only the fields this Rusty understands."
             )),
         });
     }
     let value = migrate(value, file_version)?;
     let mut project: Project =
         serde_json::from_value(value).map_err(|error| format!("Invalid project: {error}"))?;
-    project.ensure_effect_uids();
+    project
+        .tracks
+        .iter()
+        .try_for_each(|track| track.validate_warp_maps())?;
+    project.validate_racks().map_err(rack_error)?;
+    repair_project_device_uids(&mut project);
     Ok(LoadedProject {
         project,
         file_version,
@@ -243,9 +341,35 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     })
 }
 
+fn repair_project_device_uids(project: &mut Project) {
+    project.ensure_effect_uids();
+    if project
+        .tracks
+        .iter()
+        .any(|track| track.device_chain.is_some())
+    {
+        project.ensure_insert_uids();
+    }
+    project.prune_ab_sides();
+}
+
 /// Serialize a project with the current schema version. `pretty` is for
 /// the main save (readable diffs); autosaves use compact JSON.
+/// A project whose racks are inconsistent is refused whole. Dropping a rack
+/// would silently destroy its macros and branches on the next save, and the
+/// graph compiler assumes validated racks.
+fn rack_error(reason: &str) -> String {
+    format!(
+        "This project has a damaged device rack ({reason}), so it was not opened. The file is unchanged."
+    )
+}
+
 pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, String> {
+    project
+        .tracks
+        .iter()
+        .try_for_each(|track| track.validate_warp_maps())?;
+    project.validate_racks().map_err(str::to_owned)?;
     let value = serde_json::to_value(project).map_err(|error| error.to_string())?;
     versioned_json(value, pretty)
 }

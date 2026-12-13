@@ -9,7 +9,10 @@ struct MidiTake {
     tempo_map: daw_core::TempoMap,
     overdub_clip: Option<u64>,
     timing: Option<RecordingPlan>,
+    session_loop_offset: i64,
+    session_overdub: Option<Arc<daw_engine::session::SlotMeter>>,
     held: HashMap<(u8, u8), (u64, u8)>,
+    session_held_ports: HashMap<(u8, u8), Arc<str>>,
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
     controllers: std::collections::BTreeMap<ControllerTarget, ControllerLane>,
@@ -20,7 +23,9 @@ impl MidiTake {
         let start_tick = tick_at_project_frame(&tempo_map, sample_rate, start_frame);
         Self {
             track_id, start_tick, sample_rate, tempo_map, overdub_clip: None, timing: None,
-            held: HashMap::new(), notes: Vec::new(),
+            session_loop_offset: 0,
+            session_overdub: None,
+            held: HashMap::new(), session_held_ports: HashMap::new(), notes: Vec::new(),
             controllers: Default::default(),
         }
     }
@@ -51,6 +56,11 @@ impl MidiTake {
             .saturating_sub(self.start_tick).max(0)
     }
 
+    fn session_overdub_valid(&self) -> bool {
+        self.session_overdub.as_ref().and_then(|meter| meter.first_overdub_change())
+            .is_none_or(|frame| self.timing.and_then(|plan| plan.end).is_some_and(|end| frame >= end))
+    }
+
     fn note_on(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64) {
         if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
         self.note_off(channel, pitch, frame);
@@ -58,6 +68,7 @@ impl MidiTake {
     }
 
     fn note_off(&mut self, channel: u8, pitch: u8, frame: u64) {
+        self.session_held_ports.remove(&(channel, pitch));
         let Some((start, velocity)) = self.held.remove(&(channel, pitch)) else {
             return;
         };
@@ -68,6 +79,17 @@ impl MidiTake {
             start: MusicalTime::from_ticks(start_tick),
             duration: MusicalTime::from_ticks(end_tick.saturating_sub(start_tick).max(1)),
         });
+    }
+
+    fn note_on_from_port(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64, port: Arc<str>) {
+        self.note_on(channel, pitch, velocity, frame);
+        if self.held.get(&(channel, pitch)) == Some(&(frame, velocity)) {
+            self.session_held_ports.insert((channel, pitch), port);
+        }
+    }
+
+    fn holds_port_note(&self, port: &str, channel: u8, pitch: u8) -> bool {
+        self.session_held_ports.get(&(channel, pitch)).is_some_and(|held| held.as_ref() == port)
     }
 
     fn finish(mut self, frame: u64) -> (u64, MidiClip, i64) {
@@ -110,11 +132,14 @@ impl Studio {
         }
         let Some(track_id) = self.selected_track.filter(|id| self.project.tracks.iter()
             .any(|track| track.id == *id && track.kind == TrackKind::Midi)) else {
-            self.error = Some("Select a MIDI track before recording MIDI notes".into());
+            self.error = Some("select a midi track before recording midi notes".into());
             return;
         };
-        if self.midi_connection.is_none() {
-            self.error = Some("Connect a hardware MIDI keyboard in Devices before recording MIDI".into());
+        if !self.arrangement_tracks_unfrozen([track_id]) {
+            return;
+        }
+        if !self.midi_keyboard_available() {
+            self.error = Some("enable a midi port or the computer keys in devices before recording midi".into());
             return;
         }
         self.prepare_recording_rate();
@@ -122,7 +147,7 @@ impl Studio {
         let start = timing.map_or(self.playhead_frame, |plan| plan.start);
         if self.clip_count() >= MAX_CLIPS
             && self.midi_overdub_target(track_id, self.tick_at_frame(start)).is_none() {
-            self.error = Some(format!("Maximum {MAX_CLIPS} clips; cannot record another MIDI clip"));
+            self.error = Some(format!("maximum {MAX_CLIPS} clips; cannot record another midi clip"));
             return;
         }
         if let Some(plan) = timing {
@@ -135,26 +160,50 @@ impl Studio {
             self.start_playback();
         }
         if !self.playing {
-            self.error = Some("Audio transport failed to start for MIDI recording".into());
+            self.error = Some("audio transport failed to start for midi recording".into());
             return;
         }
         let start = timing.map_or(self.playhead_frame, |plan| plan.start);
-        let mut take = MidiTake::new(track_id, start, self.sample_rate, self.project.tempo_map.clone());
+        let mut take = MidiTake::new(track_id, start, self.sample_rate, self.playback_tempo_map().clone());
         take.timing = timing;
         take.overdub_clip = self.midi_overdub_target(track_id, take.start_tick);
         self.midi_take = Some(take);
         self.error = None;
-        self.status = "Recording MIDI notes • REC again or Stop to finish".into();
+        self.status = "recording midi notes • rec again or stop to finish".into();
     }
 
     fn finish_midi_take(&mut self) {
+        self.observe_clock_adoption();
         let Some(take) = self.midi_take.take() else { return; };
+        let session_slot = self.session_record_target.take();
+        if !take.session_overdub_valid() {
+            self.error = Some("the clip relaunched or stopped. overdub cancelled.".into());
+            return;
+        }
         let end_frame = self.midi_transport_frame();
         let start_ticks = take.start_tick;
         let overdub_clip = take.overdub_clip;
+        let plan = take.timing;
+        let phase = take.session_loop_offset;
         let (track_id, midi, duration) = take.finish(end_frame);
         if midi.notes.is_empty() && midi.controllers.is_empty() {
-            self.status = "MIDI take finished without notes; project unchanged".into();
+            self.status = "midi take finished without notes; project unchanged".into();
+            return;
+        }
+        if let Some(slot) = session_slot {
+            let Some(plan) = plan else {
+                self.recover_session_midi(slot, &midi, duration, "the slot take has no timing plan");
+                return;
+            };
+            let duration = if slot.bars.is_some() {
+                self.session_take_duration(slot, plan, 0).max(duration)
+            } else {
+                duration
+            };
+            self.finish_session_midi_take(slot, midi, duration, phase);
+            return;
+        }
+        if !self.arrangement_tracks_unfrozen([track_id]) {
             return;
         }
         if let Some(target) = overdub_clip
@@ -180,15 +229,15 @@ impl Studio {
             self.selected_track = Some(track_id);
             self.detail = Detail::Clip;
             self.dirty = true;
-            self.status = "MIDI overdub added to the existing clip".into();
+            self.status = "midi overdub added to the existing clip".into();
             return;
         }
         if self.clip_count() >= MAX_CLIPS {
-            self.error = Some(format!("Maximum {MAX_CLIPS} clips; recorded MIDI take was not added"));
+            self.error = Some(format!("maximum {MAX_CLIPS} clips; recorded midi take was not added"));
             return;
         }
         if self.insert_midi_take_clip(track_id, start_ticks, midi, duration) {
-            self.status = "MIDI performance captured in a new editable clip".into();
+            self.status = "midi performance captured in a new editable clip".into();
         }
     }
 
@@ -201,7 +250,11 @@ impl Studio {
                 duration: MusicalTime::from_ticks(duration),
                 kind: ClipKind::Midi(midi),
                 scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
                 groove: None,
+                color: None,
             });
             self.next_id = self.next_id.saturating_add(1);
             self.selected_clip = Some(new_id);
@@ -219,6 +272,34 @@ mod midi_take_tests {
     use super::*;
 
     #[test]
+    fn brief201_midi_record_and_publication_reject_frozen_arrangement_target() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Session;
+        let mut track = Track::new(1, "Frozen Keys", TrackKind::Midi);
+        track.frozen = Some(daw_core::FrozenRender {
+            path: "unused.wav".into(),
+            frames: 1,
+        });
+        studio.project.tracks = vec![track];
+        studio.selected_track = Some(1);
+        let before = studio.project.clone();
+
+        studio.start_midi_take();
+        assert!(studio.midi_take.is_none());
+        let start_error = studio.error.take();
+
+        let mut take = MidiTake::new(1, 0, studio.sample_rate, studio.project.tempo_map.clone());
+        take.note_on(0, 60, 87, 0);
+        studio.midi_take = Some(take);
+        studio.playhead_frame = 24_000;
+        studio.finish_midi_take();
+
+        assert_eq!(studio.project, before);
+        assert!(start_error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
+        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
+    }
+
+    #[test]
     fn overdub_uses_the_start_clip_and_project_tempo_map() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = Project::new("Overdub", Tempo::default());
@@ -232,7 +313,8 @@ mod midi_take_tests {
         let clip_start = PPQ;
         track.clips.push(Clip {
             id: 2, start: MusicalTime::from_ticks(clip_start), duration: MusicalTime::from_ticks(2 * PPQ),
-            kind: ClipKind::Midi(original), scale_override: None, groove: None,
+            kind: ClipKind::Midi(original), scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None,
+            color: None,
         });
         studio.project.tracks = vec![track];
         studio.project.tempo_map.insert(MusicalTime::from_ticks(2 * PPQ), Tempo::from_bpm(60.0).unwrap()).unwrap();

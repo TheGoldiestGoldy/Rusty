@@ -5,6 +5,7 @@
 //! The audio callback is the sole owner of AudioGraph; no mutex, heap allocation,
 //! filesystem access, or blocking calls are used in process_interleaved.
 
+use crate::arrangement_schedule::{ArrangementAction, AutomationParam, AutomationSpan};
 use crate::live_plugin::LiveMidiMessage;
 use std::sync::{
     Arc,
@@ -51,6 +52,7 @@ struct ActiveCountIn {
     spec: CountIn,
     end: u64,
     playback_start: u64,
+    click_started: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +62,30 @@ pub enum EngineCommand {
     BeginRecording {
         start_frame: u64,
         count_in: Option<CountIn>,
+    },
+    BeginSessionRecording {
+        ticket: u32,
+        start_frame: u64,
+        count_in: Option<CountIn>,
+    },
+    /// Begin on an already running Session clock. Missing the requested
+    /// sample rejects the take rather than starting in the wrong place.
+    BeginLiveSessionRecording {
+        ticket: u32,
+        start_frame: u64,
+        count_in: Option<CountIn>,
+    },
+    CancelSessionRecording {
+        ticket: u32,
+    },
+    BeginSessionTrace {
+        ticket: u32,
+    },
+    PlayAndBeginSessionTrace {
+        ticket: u32,
+    },
+    EndSessionTrace {
+        ticket: u32,
     },
     Stop,
     /// Allow live instrument audition without advancing transport or samples.
@@ -80,6 +106,15 @@ pub enum EngineCommand {
     SetPan {
         node: u32,
         pan: f32,
+    },
+    SetSessionFaderAudible {
+        node: u32,
+        audible: bool,
+    },
+    SetSessionSendAudible {
+        from: u32,
+        to: u32,
+        audible: bool,
     },
     SetRouteGain {
         from: u32,
@@ -105,10 +140,28 @@ pub enum EngineCommand {
         value: f32,
         frames: u32,
     },
+    ReleaseNativeEffect {
+        node: u32,
+        device: u64,
+        param: u16,
+    },
+    SetRackControl {
+        node: u32,
+        device: u64,
+        param: u16,
+        value: f32,
+    },
     NoteOn {
         node: u32,
         note: u8,
         velocity: u8,
+    },
+    /// Arrangement clip override travels with its note through schedule/chase.
+    MidiFxNoteOn {
+        node: u32,
+        note: u8,
+        velocity: u8,
+        scale: daw_core::ScaleDefinition,
     },
     NoteOff {
         node: u32,
@@ -167,6 +220,11 @@ pub enum EngineCommand {
         param: u32,
         value: f32,
     },
+    ReleasePluginParam {
+        node: u32,
+        insert: u64,
+        param: u32,
+    },
     /// Ramp a plug-in parameter linearly to `target` over duration_frames.
     RampPluginParam {
         node: u32,
@@ -175,6 +233,8 @@ pub enum EngineCommand {
         target: f32,
         duration_frames: u32,
     },
+    /// Clear every latched clip LED (master and per node).
+    ResetClipMeters,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -274,6 +334,8 @@ pub struct EngineTelemetry {
     pub rendered_frames: AtomicU64,
     pub project_frame: AtomicU64,
     pub callbacks: AtomicU64,
+    /// Playback starvation episodes observed by the current media transport.
+    pub stream_underruns: AtomicU64,
     /// Last Arrangement seek rendered; acquire after reading this before using position.
     pub arrangement_seek_revision: AtomicU64,
     pub queue_overflows: AtomicU64,
@@ -295,6 +357,23 @@ pub struct EngineTelemetry {
     /// Engine frame of the planned take plus one. Zero until armed.
     pub recording_start: AtomicU64,
     pub count_in_remaining: AtomicU64,
+    pub session_recording_rejected: AtomicU32,
+    /// Exclusive frame bounds of the realized performance, encoded as
+    /// frame plus one so zero means the engine has not acknowledged it.
+    pub session_trace_start: AtomicU64,
+    pub session_trace_end: AtomicU64,
+    pub session_trace_ticket: AtomicU32,
+    pub session_trace_graph_swaps: AtomicU64,
+    pub session_trace_opening_rejected: std::sync::atomic::AtomicBool,
+    pub session_trace_live_input: std::sync::atomic::AtomicBool,
+    pub session_trace_invalid: std::sync::atomic::AtomicBool,
+    session_trace_stop_request: AtomicU32,
+    pub session_trace_stop_ack: AtomicU32,
+    pub session_scene_applied: AtomicU32,
+    pub session_scene_rejected: AtomicU32,
+    external_clock_generation: AtomicU64,
+    pub external_clock_applied: AtomicU32,
+    pub external_clock_rejected: AtomicU32,
     /// Replacement graphs adopted by the callback since the stream opened.
     pub graph_swaps: AtomicU64,
     /// Unwrapped arrangement clock: like `project_frame`, but keeps counting
@@ -304,6 +383,20 @@ pub struct EngineTelemetry {
     pub loop_wraps: AtomicU64,
     /// Per-node peaks of the latest callback block, for track meters.
     pub node_peaks: NodePeaks,
+    /// Per-node RMS of the latest callback block, same packing, for the
+    /// second bar of each strip meter.
+    pub node_rms: NodePeaks,
+    /// Per-node clip latches (1.0 = latched), same packing. Cleared by
+    /// [`EngineCommand::ResetClipMeters`], not by reading.
+    pub node_clips: NodePeaks,
+    /// Master clip latch, cleared by [`EngineCommand::ResetClipMeters`].
+    pub master_clip: std::sync::atomic::AtomicBool,
+    /// Live master loudness (EBU R128) and true peak. A zero word means no
+    /// measurement yet; the engine stores -inf for a gated-out reading.
+    pub master_momentary_bits: AtomicU32,
+    pub master_short_term_bits: AtomicU32,
+    pub master_integrated_bits: AtomicU32,
+    pub master_true_peak_bits: AtomicU32,
     /// Per-node deepest compressor gain reduction (positive dB) of the latest
     /// callback block, same packing as `node_peaks`. 0 for nodes without one.
     pub node_gain_reduction: NodePeaks,
@@ -326,7 +419,32 @@ pub struct EngineTelemetry {
     clock_playing: AtomicU32,
 }
 
+/// One live master reading. `None` means the gate has no reading yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MasterLoudness {
+    pub momentary: Option<f32>,
+    pub short_term: Option<f32>,
+    pub integrated: Option<f32>,
+    pub true_peak: f32,
+}
+
 impl EngineTelemetry {
+    /// Latest live master loudness and true peak. Values are absent until
+    /// the meter has a gated reading (silence, or less than a full window).
+    pub fn master_loudness(&self) -> MasterLoudness {
+        let read = |word: &AtomicU32| {
+            let bits = word.load(Ordering::Relaxed);
+            (bits != 0)
+                .then(|| f32::from_bits(bits))
+                .filter(|value| value.is_finite())
+        };
+        MasterLoudness {
+            momentary: read(&self.master_momentary_bits),
+            short_term: read(&self.master_short_term_bits),
+            integrated: read(&self.master_integrated_bits),
+            true_peak: f32::from_bits(self.master_true_peak_bits.load(Ordering::Relaxed)),
+        }
+    }
     /// The latest callback's live MIDI clock, or None before the first
     /// callback. Retries while the callback is writing it.
     pub fn live_clock(&self) -> Option<LiveClockSnapshot> {
@@ -380,19 +498,24 @@ pub struct Controller {
     queue: Producer<(u64, QueuedCommand)>,
     epoch: u64,
     sessions: Producer<crate::session::SessionLaunch>,
+    scene_clocks: Producer<QueuedSceneClock>,
+    retired_scene_clocks: Consumer<QueuedSceneClock>,
+    session_mix: Producer<SessionMixerUpdate>,
+    retired_session_mix: Consumer<SessionMixerUpdate>,
     /// Replacement graphs travel to the callback boxed, so the swap is a pointer move.
     graphs: Producer<Box<AudioGraph>>,
     /// Graphs the callback swapped out. Dropped here, never on the audio thread.
     retired: Consumer<Box<AudioGraph>>,
     sequencers: Producer<Box<ArrangementSequencer>>,
     retired_sequencers: Consumer<Box<ArrangementSequencer>>,
-    captures: Producer<TrackCapture>,
+    captures: Producer<PendingTrackCapture>,
     retired_captures: Consumer<TrackCapture>,
     live_midi: LiveMidiSender,
     telemetry: Arc<EngineTelemetry>,
     /// `(id, state key)` of the last graph sent, so the next live swap
     /// knows which nodes keep their state (see `AudioGraph::set_previous`).
     last_nodes: Vec<(u32, u64)>,
+    master_output_pair: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -408,6 +531,23 @@ enum QueuedCommand {
     },
 }
 
+struct PendingTrackCapture {
+    capture: TrackCapture,
+    begin: Option<(u32, u64, Option<CountIn>)>,
+}
+
+struct QueuedSceneClock {
+    generation: u64,
+    seek_revision: u64,
+    update: Box<crate::session::SessionSceneClockUpdate>,
+    graph_swaps: u64,
+}
+
+struct SessionMixerUpdate {
+    epoch: u64,
+    commands: Vec<EngineCommand>,
+}
+
 #[derive(Clone, Copy)]
 struct PendingCommand {
     event: ScheduledCommand,
@@ -420,9 +560,87 @@ pub enum QueueError {
 }
 
 impl Controller {
+    /// Stop playback and seal the active take even when the ordinary
+    /// command queue is full. There is only one owned capture per stream.
+    pub fn stop_session_capture(&mut self, ticket: u32) {
+        self.telemetry
+            .session_trace_stop_request
+            .store(ticket, Ordering::Release);
+    }
+
+    /// Invalidate a pending external update on source change or driver retirement.
+    pub fn cancel_external_clock(&self) {
+        self.telemetry
+            .external_clock_generation
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Queue the exact scene sample and the clock for that scene.
+    pub fn schedule_session_scene(
+        &mut self,
+        update: crate::session::SessionSceneClockUpdate,
+    ) -> Result<(), QueueError> {
+        while self.retired_scene_clocks.pop().is_ok() {}
+        self.scene_clocks
+            .push(QueuedSceneClock {
+                generation: self
+                    .telemetry
+                    .external_clock_generation
+                    .load(Ordering::Acquire),
+                seek_revision: self
+                    .telemetry
+                    .arrangement_seek_revision
+                    .load(Ordering::Acquire),
+                update: Box::new(update),
+                graph_swaps: self.telemetry.graph_swaps.load(Ordering::Acquire),
+            })
+            .map_err(|_| QueueError::Full)
+    }
+
+    /// Deliver all fader, mute and route changes together at one callback
+    /// boundary. A busy renderer rejects the whole update so the editor can
+    /// recalculate it from the latest mixer state.
+    pub fn update_session_mixer(&mut self, commands: Vec<EngineCommand>) -> Result<(), QueueError> {
+        // A node can have a gain, a pan, an audibility control, a direct
+        // output and a gain plus an audibility control per return.
+        const MAX_MIXER_COMMANDS: usize = crate::graph::MAX_NODES * (4 + 2 * daw_core::MAX_RETURNS);
+        if commands.len() > MAX_MIXER_COMMANDS {
+            return Err(QueueError::Full);
+        }
+        while self.retired_session_mix.pop().is_ok() {}
+        self.session_mix
+            .push(SessionMixerUpdate {
+                epoch: self.epoch,
+                commands,
+            })
+            .map_err(|_| QueueError::Full)
+    }
+
     pub fn start_track_capture(&mut self, capture: TrackCapture) -> Result<(), QueueError> {
+        self.enqueue_track_capture(PendingTrackCapture {
+            capture,
+            begin: None,
+        })
+    }
+
+    /// Begin the take at the same time as attaching the capture to the graph.
+    /// A full queue rejects both operations.
+    pub fn begin_track_capture(
+        &mut self,
+        capture: TrackCapture,
+        ticket: u32,
+        start_frame: u64,
+        count_in: Option<CountIn>,
+    ) -> Result<(), QueueError> {
+        self.enqueue_track_capture(PendingTrackCapture {
+            capture,
+            begin: Some((ticket, start_frame, count_in)),
+        })
+    }
+
+    fn enqueue_track_capture(&mut self, pending: PendingTrackCapture) -> Result<(), QueueError> {
         while self.retired_captures.pop().is_ok() {}
-        self.captures.push(capture).map_err(|_| QueueError::Full)
+        self.captures.push(pending).map_err(|_| QueueError::Full)
     }
 
     /// One SPSC publication admits or rejects an entire multi-track launch.
@@ -482,14 +700,19 @@ impl Controller {
     /// new PulseAudio stream costs up to ~2 s before the server starts pulling
     /// audio, so playback restarts reuse the open stream through this path.
     pub fn replace_graph(&mut self, graph: AudioGraph) -> Result<(), Box<AudioGraph>> {
+        if graph.has_blocking_media() {
+            return Err(Box::new(graph));
+        }
         self.collect_retired();
         let keys = graph.node_keys();
+        let master_output_pair = graph.master_output_pair();
         self.graphs
             .push(Box::new(graph))
             .map_err(|error| match error {
                 rtrb::PushError::Full(graph) => graph,
             })?;
         self.last_nodes = keys;
+        self.master_output_pair = master_output_pair;
         self.epoch += 1;
         Ok(())
     }
@@ -507,6 +730,11 @@ impl Controller {
         mut graph: AudioGraph,
         revision: u64,
     ) -> Result<(), Box<AudioGraph>> {
+        // A live fade combines stereo masters before the physical write.
+        // Changing the destination needs the ordinary graph replacement.
+        if graph.has_blocking_media() || graph.master_output_pair() != self.master_output_pair {
+            return Err(Box::new(graph));
+        }
         self.collect_retired();
         graph.live_swap = Some(revision);
         graph.set_previous(&self.last_nodes);
@@ -545,6 +773,8 @@ impl Controller {
         while let Ok(sequencer) = self.retired_sequencers.pop() {
             drop(sequencer);
         }
+        while self.retired_session_mix.pop().is_ok() {}
+        while self.retired_scene_clocks.pop().is_ok() {}
         while let Ok(graph) = self.retired.pop() {
             drop(graph);
             dropped += 1;
@@ -595,6 +825,30 @@ struct GainRamp {
     step: f32,
     target: f32,
     remaining: u32,
+    span: Option<AutomationSpan>,
+}
+
+impl GainRamp {
+    fn next(&mut self) -> (f32, bool) {
+        if let Some(span) = self.span.as_mut() {
+            let done = span.remaining() == 0;
+            return (span.next(), done);
+        }
+        if self.remaining <= 1 {
+            return (self.target, true);
+        }
+        self.next_gain += self.step;
+        self.remaining -= 1;
+        (self.next_gain, false)
+    }
+}
+
+/// Mix only complete physical pairs, leaving a dangling odd channel silent.
+fn put_stereo_pair(frame: &mut [f32], first: usize, sample: StereoFrame) {
+    if let Some([left, right]) = frame.get_mut(first..first + 2) {
+        *left += sample.left;
+        *right += sample.right;
+    }
 }
 
 pub struct RenderEngine {
@@ -602,11 +856,16 @@ pub struct RenderEngine {
     commands: Consumer<(u64, QueuedCommand)>,
     epoch: u64,
     sessions: Consumer<crate::session::SessionLaunch>,
+    scene_clocks: Consumer<QueuedSceneClock>,
+    retired_scene_clocks: Producer<QueuedSceneClock>,
+    pending_scene_clock: Option<QueuedSceneClock>,
+    session_mix: Consumer<SessionMixerUpdate>,
+    retired_session_mix: Producer<SessionMixerUpdate>,
     graphs: Consumer<Box<AudioGraph>>,
     retired: Producer<Box<AudioGraph>>,
     sequencers: Consumer<Box<ArrangementSequencer>>,
     retired_sequencers: Producer<Box<ArrangementSequencer>>,
-    captures: Consumer<TrackCapture>,
+    captures: Consumer<PendingTrackCapture>,
     retired_captures: Producer<TrackCapture>,
     capture: Option<TrackCapture>,
     live_midi: Consumer<TimedLiveMidi>,
@@ -629,6 +888,9 @@ pub struct RenderEngine {
     fade_left: u32,
     /// Output of one rendered block.
     block: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
+    /// Direct pairs for the per-frame path, including any live graph fade.
+    aux_frame: [StereoFrame; crate::graph::MAX_OUTPUT_PAIRS],
+    aux_pairs: usize,
     /// Worker threads for multi-core block rendering, if enabled.
     pool: Option<crate::parallel::RenderPool>,
     /// The graph's sequencer must chase before its next event (after a
@@ -643,16 +905,34 @@ pub struct RenderEngine {
     loop_seam_frames: u64,
     /// Frames until the next scope sample (see [`ScopeRing::DECIMATION`]).
     scope_phase: u32,
+    /// Live master EBU R128 and true-peak measurements (preallocated and
+    /// boxed so the engine value stays small on a test or UI thread stack).
+    live_loudness: Box<crate::loudness::LiveLoudness>,
+    live_true_peak: Box<crate::loudness::LiveTruePeak>,
     count_in: Option<ActiveCountIn>,
+    session_recording_ticket: u32,
 }
 
 /// Default loop-wrap crossfade for audio clips.
 pub const LOOP_SEAM_MS: u64 = 5;
 
 pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
+    assert!(
+        !graph.has_blocking_media(),
+        "blocking media requires the offline renderer"
+    );
+    create_render_engine(graph)
+}
+
+pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     let loop_seam_frames = u64::from(graph.sample_rate()) * LOOP_SEAM_MS / 1000;
+    let sample_rate = graph.sample_rate();
     let (queue, commands) = RingBuffer::new(COMMAND_RING_CAPACITY);
     let (session_queue, sessions) = RingBuffer::new(16);
+    let (scene_clock_queue, scene_clocks) = RingBuffer::new(1);
+    let (retired_scene_clock_queue, retired_scene_clocks) = RingBuffer::new(2);
+    let (session_mix_queue, session_mix) = RingBuffer::new(1);
+    let (retired_session_mix_queue, retired_session_mix) = RingBuffer::new(2);
     let (graph_queue, graphs) = RingBuffer::new(GRAPH_SWAP_CAPACITY);
     // Room for every in-flight replacement plus the current graph, so the
     // callback can always retire without dropping.
@@ -671,9 +951,14 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
     let last_nodes = graph.node_keys();
     let controller = Controller {
         last_nodes,
+        master_output_pair: graph.master_output_pair(),
         live_midi: LiveMidiSender::new(live_midi_queue, Arc::clone(&telemetry)),
         queue,
         sessions: session_queue,
+        scene_clocks: scene_clock_queue,
+        retired_scene_clocks,
+        session_mix: session_mix_queue,
+        retired_session_mix,
         graphs: graph_queue,
         retired,
         sequencers: sequencer_queue,
@@ -687,6 +972,11 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         graph: Box::new(graph),
         commands,
         sessions,
+        scene_clocks,
+        retired_scene_clocks: retired_scene_clock_queue,
+        pending_scene_clock: None,
+        session_mix,
+        retired_session_mix: retired_session_mix_queue,
         graphs,
         retired: retired_queue,
         sequencers,
@@ -710,6 +1000,8 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         fading: None,
         fade_left: 0,
         block: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
+        aux_frame: [StereoFrame::ZERO; crate::graph::MAX_OUTPUT_PAIRS],
+        aux_pairs: 0,
         pool: None,
         chase_pending: true,
         wrap_pending: false,
@@ -718,12 +1010,20 @@ pub fn create_engine(graph: AudioGraph) -> (Controller, RenderEngine) {
         loop_range: None,
         timeline_frame: 0,
         scope_phase: 0,
+        live_loudness: Box::new(crate::loudness::LiveLoudness::new(sample_rate)),
+        live_true_peak: Box::new(crate::loudness::LiveTruePeak::new()),
         count_in: None,
+        session_recording_ticket: 0,
     };
     (controller, engine)
 }
 
 impl RenderEngine {
+    fn recording(&self) -> bool {
+        let start = self.telemetry.recording_start.load(Ordering::Acquire);
+        start != 0 && self.engine_frame >= start
+    }
+
     pub fn graph(&self) -> &AudioGraph {
         &self.graph
     }
@@ -749,17 +1049,29 @@ impl RenderEngine {
             let Ok(mut next) = self.graphs.pop() else {
                 break;
             };
+            self.invalidate_session_trace();
             self.keep_newest_sequencer(&mut next);
+            if next.live_swap.is_some()
+                && let Some(range) = next.live_arrangement_loop.take()
+            {
+                self.loop_range = range;
+            }
             next.set_loop_seam(self.loop_range, self.loop_seam_frames);
             if let Some(revision) = next.live_swap.take() {
                 let mut old = std::mem::replace(&mut self.graph, next);
                 // Unchanged nodes keep their voices, tails and cursors.
                 self.graph.adopt_state_from(&mut old);
+                let schedule = self.graph.take_sequencer();
+                self.graph.retain_plugin_automation(schedule.as_deref());
+                if let Some(schedule) = schedule {
+                    self.graph.put_sequencer(schedule);
+                }
                 if let Some(count) = &self.count_in {
                     self.graph.set_gain(count.spec.metronome_node, 0.0);
                 }
                 self.graph
                     .set_loop_seam(self.loop_range, self.loop_seam_frames);
+                self.prepare_loop_warp_hint();
                 self.fading = Some(old);
                 self.handover_pending = true;
                 self.fade_left = LIVE_SWAP_FADE_FRAMES;
@@ -784,6 +1096,7 @@ impl RenderEngine {
                 // Unreachable given the slot check; leak rather than free here.
                 std::mem::forget(old);
             }
+            self.prepare_loop_warp_hint();
             self.pending[..self.pending_len].fill(None);
             self.pending_len = 0;
             self.gain_ramps.fill(None);
@@ -792,6 +1105,13 @@ impl RenderEngine {
             self.monitoring = false;
             self.chase_pending = true;
             self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Hints the current loop range to the playing graph's warped voices.
+    fn prepare_loop_warp_hint(&mut self) {
+        if let Some(range) = self.loop_range {
+            self.graph.prepare_warp_jumps(range);
         }
     }
 
@@ -820,26 +1140,7 @@ impl RenderEngine {
                 .sequencer_revision()
                 .is_some_and(|current| incoming.revision() > current);
             let retire = if newer {
-                let mut incoming = incoming;
-                let mut old = self.graph.take_sequencer();
-                self.graph.clear_native_effect_automation();
-                if self.playing {
-                    match old.as_mut() {
-                        // Same voices still playing: hand over note by note.
-                        Some(old) if !self.chase_pending && !self.wrap_pending => {
-                            incoming.take_over(self.project_frame, old, |command| {
-                                self.apply_command(command)
-                            });
-                        }
-                        Some(old) => {
-                            old.release_all(|command| self.apply_command(command));
-                            self.chase_pending = true;
-                        }
-                        None => self.chase_pending = true,
-                    }
-                }
-                self.graph.put_sequencer(incoming);
-                old
+                self.swap_sequencer(incoming)
             } else {
                 Some(incoming)
             };
@@ -850,6 +1151,32 @@ impl RenderEngine {
                 std::mem::forget(old);
             }
         }
+    }
+
+    fn swap_sequencer(
+        &mut self,
+        mut incoming: Box<ArrangementSequencer>,
+    ) -> Option<Box<ArrangementSequencer>> {
+        let mut old = self.graph.take_sequencer();
+        self.graph.clear_native_effect_automation();
+        self.graph.retain_plugin_automation(Some(&incoming));
+        if self.playing {
+            match old.as_mut() {
+                // Same voices still playing: hand over note by note.
+                Some(old) if !self.chase_pending && !self.wrap_pending => {
+                    incoming.take_over(self.project_frame, old, |action| {
+                        self.apply_arrangement_action(action)
+                    });
+                }
+                Some(old) => {
+                    old.release_all(|command| self.apply_command(command));
+                    self.chase_pending = true;
+                }
+                None => self.chase_pending = true,
+            }
+        }
+        self.graph.put_sequencer(incoming);
+        old
     }
 
     /// Remove queued arrangement events in place (no allocation).
@@ -877,14 +1204,32 @@ impl RenderEngine {
         // The new graph rendered this frame first; sources it took over
         // lend their frames to the old one.
         let previous = render_old(old, &self.graph);
+        let previous = if self.playing || self.monitoring {
+            old.align_hardware_master(previous)
+        } else {
+            previous
+        };
         let t = self.fade_left as f32 / LIVE_SWAP_FADE_FRAMES as f32;
+        if self.aux_pairs > 0 && (self.playing || self.monitoring) {
+            let mut previous_aux = [StereoFrame::ZERO; crate::graph::MAX_OUTPUT_PAIRS];
+            old.auxiliary_frame(&mut previous_aux[..self.aux_pairs]);
+            for (current, old) in self.aux_frame[..self.aux_pairs]
+                .iter_mut()
+                .zip(previous_aux)
+            {
+                current.left = old.left + (current.left - old.left) * (1.0 - t);
+                current.right = old.right + (current.right - old.right) * (1.0 - t);
+            }
+        }
         self.fade_left -= 1;
         if self.fade_left == 0
-            && let Some(old) = self.fading.take()
-            && let Err(rtrb::PushError::Full(old)) = self.retired.push(old)
+            && let Some(mut old) = self.fading.take()
         {
-            // Unreachable: adoption reserved this slot.
-            std::mem::forget(old);
+            self.graph.finish_spatial_overlap(&mut old);
+            if let Err(rtrb::PushError::Full(old)) = self.retired.push(old) {
+                // Unreachable: adoption reserved this slot.
+                std::mem::forget(old);
+            }
         }
         // Written so a signal equal in both graphs passes bit-exactly.
         StereoFrame {
@@ -922,6 +1267,7 @@ impl RenderEngine {
                     project_frame,
                     revision,
                 } => {
+                    self.invalidate_session_trace();
                     // Compact in place; never allocate or drop heap objects in the callback.
                     let mut keep = 0;
                     for index in 0..self.pending_len {
@@ -942,6 +1288,74 @@ impl RenderEngine {
                 }
             };
             self.insert_pending(event, arrangement);
+        }
+    }
+
+    fn dispatch_session_scene(&mut self) {
+        if self.pending_scene_clock.is_none() {
+            self.pending_scene_clock = self.scene_clocks.pop().ok();
+        }
+        let Some(pending) = &self.pending_scene_clock else {
+            return;
+        };
+        let valid = self.playing
+            && self.fading.is_none()
+            && pending.graph_swaps == self.telemetry.graph_swaps.load(Ordering::Relaxed)
+            && (!pending.update.external
+                || (pending.generation
+                    == self
+                        .telemetry
+                        .external_clock_generation
+                        .load(Ordering::Acquire)
+                    && pending.seek_revision == self.arrangement_seek_revision))
+            && pending.update.sequencer.as_ref().is_none_or(|incoming| {
+                self.graph
+                    .sequencer_revision()
+                    .is_none_or(|rev| incoming.revision() > rev)
+            });
+        if self.retired_scene_clocks.is_full()
+            || (valid && self.project_frame < pending.update.frame)
+        {
+            return;
+        }
+        let mut pending = self.pending_scene_clock.take().unwrap();
+        let stamp = if valid && self.project_frame == pending.update.frame {
+            self.graph.apply_session_scene_clock(&mut pending.update);
+            if let Some(incoming) = pending.update.sequencer.take() {
+                pending.update.sequencer = self.swap_sequencer(incoming);
+            }
+            if pending.update.external {
+                &self.telemetry.external_clock_applied
+            } else {
+                &self.telemetry.session_scene_applied
+            }
+        } else if pending.update.external {
+            &self.telemetry.external_clock_rejected
+        } else {
+            &self.telemetry.session_scene_rejected
+        };
+        stamp.store(pending.update.ticket, Ordering::Release);
+        if let Err(rtrb::PushError::Full(pending)) = self.retired_scene_clocks.push(pending) {
+            std::mem::forget(pending);
+        }
+    }
+
+    fn apply_session_mixer_update(&mut self) {
+        if self.retired_session_mix.is_full() {
+            return;
+        }
+        let Ok(update) = self.session_mix.pop() else {
+            return;
+        };
+        if update.epoch == self.epoch {
+            for &command in &update.commands {
+                self.apply_command(command);
+                self.graph.trace_session_mixer(self.project_frame, command);
+            }
+        }
+        if let Err(rtrb::PushError::Full(update)) = self.retired_session_mix.push(update) {
+            // The producer reserved capacity before adopting the update.
+            std::mem::forget(update);
         }
     }
 
@@ -1008,10 +1422,55 @@ impl RenderEngine {
         }
     }
 
+    fn start_playing_with_midi_clock(&mut self) {
+        if !self.playing {
+            self.graph
+                .rebase_midi_fx_clock(self.engine_frame, self.project_frame);
+            if let Some(old) = &mut self.fading {
+                old.rebase_midi_fx_clock(self.engine_frame, self.project_frame);
+            }
+            // Play from stop starts a new integrated-loudness take.
+            self.live_loudness.reset_integration();
+        }
+        self.playing = true;
+    }
+
+    fn midi_fx_frame(&self) -> u64 {
+        if self.playing {
+            self.project_frame
+        } else {
+            self.engine_frame
+        }
+    }
+
     /// Apply one engine command now (queued, scheduled or from the sequencer).
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
-            EngineCommand::Play => self.playing = true,
+            EngineCommand::Play => self.start_playing_with_midi_clock(),
+            EngineCommand::BeginSessionTrace { ticket } => self.begin_session_trace(ticket),
+            EngineCommand::PlayAndBeginSessionTrace { ticket } => {
+                self.start_playing_with_midi_clock();
+                self.begin_session_trace(ticket);
+            }
+            EngineCommand::EndSessionTrace { ticket } => {
+                if self.telemetry.session_trace_ticket.load(Ordering::Relaxed) == ticket {
+                    self.end_session_trace();
+                }
+            }
+            EngineCommand::BeginSessionRecording {
+                ticket,
+                start_frame,
+                count_in,
+            } => {
+                self.begin_session_recording(ticket, start_frame, count_in, false);
+            }
+            EngineCommand::BeginLiveSessionRecording {
+                ticket,
+                start_frame,
+                count_in,
+            } => {
+                self.begin_session_recording(ticket, start_frame, count_in, true);
+            }
             EngineCommand::BeginRecording {
                 start_frame,
                 count_in,
@@ -1023,33 +1482,54 @@ impl RenderEngine {
                 let end = self.engine_frame.saturating_add(until_start);
                 let playback_start = end.saturating_sub(preroll);
                 if let Some(spec) = count_in.filter(|_| count_frames > 0) {
-                    self.cancel_ramp(spec.metronome_node, RampParam::Gain);
-                    self.graph.set_gain(spec.metronome_node, 0.0);
                     self.count_in = Some(ActiveCountIn {
                         spec,
                         end,
                         playback_start,
+                        click_started: false,
                     });
                     self.telemetry
                         .count_in_remaining
                         .store(count_frames, Ordering::Release);
                 }
-                self.playing = playback_start == self.engine_frame;
+                if playback_start == self.engine_frame {
+                    self.start_playing_with_midi_clock();
+                } else {
+                    self.playing = false;
+                }
                 // The virtual part before frame zero still auditions live inputs.
                 self.monitoring |= !self.playing;
                 self.telemetry
                     .recording_start
                     .store(end.saturating_add(1), Ordering::Release);
             }
+            EngineCommand::CancelSessionRecording { ticket } => {
+                if ticket >= self.session_recording_ticket {
+                    self.session_recording_ticket = ticket;
+                    self.clear_count_in();
+                    self.telemetry.recording_start.store(0, Ordering::Release);
+                }
+            }
             EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
+            EngineCommand::ResetClipMeters => {
+                self.telemetry.master_clip.store(false, Ordering::Relaxed);
+                self.graph.reset_clip_meters();
+            }
             EngineCommand::Stop => {
+                self.end_session_trace();
                 self.clear_count_in();
                 self.telemetry.recording_start.store(0, Ordering::Release);
                 self.playing = false;
                 self.graph.clear_native_effect_automation();
+                self.graph.retain_plugin_automation(None);
+                self.graph.release_session_mixer();
                 self.graph.reset();
+                if let Some(old) = &mut self.fading {
+                    old.release_midi_fx_notes();
+                }
             }
             EngineCommand::Seek { project_frame } => {
+                self.invalidate_session_trace();
                 self.project_frame = project_frame;
                 self.timeline_frame = project_frame;
                 self.graph.reset();
@@ -1070,6 +1550,12 @@ impl RenderEngine {
                 self.cancel_ramp(node, RampParam::Pan);
                 self.graph.set_pan(node, pan);
             }
+            EngineCommand::SetSessionFaderAudible { node, audible } => {
+                self.graph.set_session_fader_audible(node, audible);
+            }
+            EngineCommand::SetSessionSendAudible { from, to, audible } => {
+                self.graph.set_session_send_audible(from, to, audible);
+            }
             EngineCommand::RampPan {
                 node,
                 target_pan,
@@ -1083,6 +1569,13 @@ impl RenderEngine {
                 param,
                 value,
             } => self.graph.plugin_param(node, insert, param, value, 0),
+            EngineCommand::ReleasePluginParam {
+                node,
+                insert,
+                param,
+            } => {
+                self.graph.release_plugin_parameter(node, insert, param);
+            }
             EngineCommand::RampPluginParam {
                 node,
                 insert,
@@ -1100,6 +1593,7 @@ impl RenderEngine {
                 self.loop_range = (enabled && end > start).then_some((start, end));
                 self.graph
                     .set_loop_seam(self.loop_range, self.loop_seam_frames);
+                self.prepare_loop_warp_hint();
             }
             EngineCommand::SetLoopCrossfade { frames } => {
                 self.loop_seam_frames = u64::from(frames);
@@ -1130,25 +1624,64 @@ impl RenderEngine {
                 self.graph
                     .automate_native_effect(node, device, param, value, frames);
             }
+            EngineCommand::ReleaseNativeEffect {
+                node,
+                device,
+                param,
+            } => {
+                self.graph
+                    .release_session_native_parameter(node, device, param);
+            }
+            EngineCommand::SetRackControl {
+                node,
+                device,
+                param,
+                value,
+            } => {
+                self.graph
+                    .set_manual_rack_control(node, device, param, value);
+            }
             EngineCommand::NoteOn {
                 node,
                 note,
                 velocity,
             } => {
-                self.graph.note_on(node, note, velocity);
+                let frame = self.midi_fx_frame();
+                self.graph.note_on_at(frame, node, note, velocity);
             }
-            EngineCommand::NoteOff { node, note } => self.graph.note_off(node, note),
+            EngineCommand::MidiFxNoteOn {
+                node,
+                note,
+                velocity,
+                scale,
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph
+                    .note_on_with_scale_at(frame, node, note, velocity, scale);
+            }
+            EngineCommand::NoteOff { node, note } => {
+                let frame = self.midi_fx_frame();
+                self.graph.note_off_at(frame, node, note);
+            }
             EngineCommand::LiveMidi {
                 node,
                 channel,
                 message,
-            } => self.graph.live_midi(node, channel, message),
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph.live_midi_at(frame, node, channel, message);
+            }
             EngineCommand::ControlChange {
                 node,
                 channel,
                 controller,
                 value,
-            } => self.graph.control_change(node, channel, controller, value),
+            } => self.graph.live_midi_at(
+                self.project_frame,
+                node,
+                channel,
+                LiveMidiMessage::ControlChange(controller, value),
+            ),
             EngineCommand::ProgramChange {
                 node,
                 channel,
@@ -1156,13 +1689,127 @@ impl RenderEngine {
             } => {
                 self.graph.program_change(node, channel, program);
             }
-            EngineCommand::AllNotesOff { node } => self.graph.all_notes_off(node),
+            EngineCommand::AllNotesOff { node } => {
+                self.graph
+                    .live_midi_at(self.project_frame, node, 0, LiveMidiMessage::Panic)
+            }
             EngineCommand::SetLoopStart {
                 node,
                 project_frame,
             } => {
                 self.graph.set_loop_start(node, project_frame);
             }
+        }
+    }
+
+    fn apply_arrangement_action(&mut self, action: ArrangementAction) {
+        match action {
+            ArrangementAction::Command(command) => self.apply_command(command),
+            ArrangementAction::Curve { node, param, span } => match param {
+                AutomationParam::Gain | AutomationParam::Pan => {
+                    let param = if param == AutomationParam::Gain {
+                        RampParam::Gain
+                    } else {
+                        RampParam::Pan
+                    };
+                    self.cancel_ramp(node, param);
+                    self.install_ramp(GainRamp {
+                        node,
+                        param,
+                        span: Some(span),
+                        target: span.target(),
+                        next_gain: 0.0,
+                        step: 0.0,
+                        remaining: 0,
+                    });
+                }
+                AutomationParam::Send { to } => self.graph.curve_route_gain(node, to, span),
+                AutomationParam::NativeEffect { device, param } => {
+                    self.graph.curve_native_parameter(node, device, param, span)
+                }
+                AutomationParam::Plugin { insert, param } => {
+                    self.graph.curve_plugin_parameter(node, insert, param, span)
+                }
+            },
+        }
+    }
+
+    fn begin_session_trace(&mut self, ticket: u32) {
+        let start = self.project_frame.saturating_add(1);
+        let invalid = !self.playing;
+        let live_input = !invalid && self.graph.has_live_monitor_history();
+        let opening_rejected =
+            !invalid && !live_input && !self.graph.session_trace_opening_supported();
+        if !opening_rejected && !live_input && !invalid {
+            self.graph.set_session_trace(self.project_frame, true);
+            for ramp in self
+                .gain_ramps
+                .iter()
+                .flatten()
+                .filter(|ramp| ramp.param == RampParam::Gain)
+            {
+                self.graph.trace_session_mixer(
+                    self.project_frame,
+                    EngineCommand::RampGain {
+                        node: ramp.node,
+                        target_gain: ramp.target,
+                        duration_frames: ramp.remaining,
+                    },
+                );
+            }
+        }
+        let telemetry = &self.telemetry;
+        telemetry
+            .session_trace_live_input
+            .store(live_input, Ordering::Relaxed);
+        telemetry
+            .session_trace_opening_rejected
+            .store(opening_rejected, Ordering::Relaxed);
+        telemetry.session_trace_end.store(
+            if invalid || opening_rejected || live_input {
+                start
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
+        telemetry
+            .session_trace_invalid
+            .store(invalid, Ordering::Relaxed);
+        telemetry
+            .session_trace_start
+            .store(start, Ordering::Relaxed);
+        telemetry.session_trace_graph_swaps.store(
+            telemetry.graph_swaps.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        telemetry
+            .session_trace_ticket
+            .store(ticket, Ordering::Release);
+    }
+
+    fn end_session_trace(&mut self) {
+        if self.telemetry.session_trace_start.load(Ordering::Acquire) != 0
+            && self.telemetry.session_trace_end.load(Ordering::Relaxed) == 0
+        {
+            self.telemetry
+                .session_trace_live_input
+                .store(self.graph.has_live_monitor_history(), Ordering::Relaxed);
+            self.graph.set_session_trace(self.project_frame, false);
+            self.telemetry
+                .session_trace_end
+                .store(self.project_frame.saturating_add(1), Ordering::Release);
+        }
+    }
+
+    fn invalidate_session_trace(&mut self) {
+        if self.telemetry.session_trace_ticket.load(Ordering::Relaxed) != 0
+            && self.telemetry.session_trace_end.load(Ordering::Relaxed) == 0
+        {
+            self.telemetry
+                .session_trace_invalid
+                .store(true, Ordering::Relaxed);
+            self.end_session_trace();
         }
     }
 
@@ -1208,14 +1855,19 @@ impl RenderEngine {
             step: (target - current) / duration_frames as f32,
             target,
             remaining: duration_frames,
+            span: None,
         };
+        self.install_ramp(ramp);
+    }
+
+    fn install_ramp(&mut self, ramp: GainRamp) {
         if let Some(slot) = self.gain_ramps.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(ramp);
         } else {
             self.telemetry
                 .gain_ramp_overflows
                 .fetch_add(1, Ordering::Relaxed);
-            self.set_param(node, param, target);
+            self.set_param(ramp.node, ramp.param, ramp.target);
         }
     }
 
@@ -1224,15 +1876,9 @@ impl RenderEngine {
             let Some(mut ramp) = self.gain_ramps[index] else {
                 continue;
             };
-            if ramp.remaining <= 1 {
-                self.set_param(ramp.node, ramp.param, ramp.target);
-                self.gain_ramps[index] = None;
-            } else {
-                ramp.next_gain += ramp.step;
-                self.set_param(ramp.node, ramp.param, ramp.next_gain);
-                ramp.remaining -= 1;
-                self.gain_ramps[index] = Some(ramp);
-            }
+            let (value, done) = ramp.next();
+            self.set_param(ramp.node, ramp.param, value);
+            self.gain_ramps[index] = (!done).then_some(ramp);
         }
     }
 
@@ -1249,14 +1895,9 @@ impl RenderEngine {
             let found =
                 self.graph
                     .fill_ramp_curve(ramp.node, ramp.param == RampParam::Pan, len, || {
-                        if done || ramp.remaining <= 1 {
-                            done = true;
-                            ramp.target
-                        } else {
-                            ramp.next_gain += ramp.step;
-                            ramp.remaining -= 1;
-                            ramp.next_gain
-                        }
+                        let (value, finished) = ramp.next();
+                        done = finished;
+                        value
                     });
             self.gain_ramps[index] = (found && !done).then_some(ramp);
         }
@@ -1265,31 +1906,46 @@ impl RenderEngine {
     fn next_stereo_frame(&mut self) -> StereoFrame {
         self.dispatch_due();
         self.advance_gain_ramps();
+        self.aux_pairs = self
+            .graph
+            .aux_output_pairs()
+            .max(self.fading.as_ref().map_or(0, |old| old.aux_output_pairs()));
+        self.aux_frame[..self.aux_pairs].fill(StereoFrame::ZERO);
         let sample = if self.playing {
             let frame = self.project_frame;
+            let recording = self.recording();
+            self.graph
+                .prepare_plugin_transport(frame, 1, true, recording, self.loop_range);
+            if let Some(old) = &mut self.fading {
+                old.prepare_plugin_transport(frame, 1, true, recording, self.loop_range);
+            }
             let fading = self.fading.is_some();
-            let result = self.graph.render_frame(frame);
+            let rendered = self.graph.render_frame(frame);
+            if !fading && let Some(capture) = self.capture.as_mut() {
+                capture.frame(&self.graph, frame, rendered);
+            }
+            let result = self.graph.align_hardware_master(rendered);
+            self.graph
+                .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
             let result = self.crossfade(result, |old, new| {
                 old.render_frame_lent(frame, true, new.source_frames())
             });
-            if !fading && let Some(capture) = self.capture.as_mut() {
-                capture.frame(&self.graph, frame, result);
-            }
-            self.project_frame = self.project_frame.saturating_add(1);
-            self.timeline_frame = self.timeline_frame.saturating_add(1);
-            if let Some((start, end)) = self.loop_range
-                && self.project_frame == end
-            {
-                self.project_frame = start;
-                self.wrap_pending = true;
-                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
-            }
+            self.advance_project_frames(1);
             result
         } else if self.monitoring {
             let frame = self.project_frame;
-            let result = self.graph.render_midi_frame(frame);
+            self.graph
+                .prepare_plugin_transport(frame, 1, false, false, self.loop_range);
+            if let Some(old) = &mut self.fading {
+                old.prepare_plugin_transport(frame, 1, false, false, self.loop_range);
+            }
+            let midi_frame = self.engine_frame;
+            let result = self.graph.render_midi_frame_at(frame, midi_frame);
+            let result = self.graph.align_hardware_master(result);
+            self.graph
+                .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
             self.crossfade(result, |old, new| {
-                old.render_frame_lent(frame, false, new.source_frames())
+                old.render_frame_lent_at(frame, midi_frame, false, new.source_frames())
             })
         } else {
             // Stopped mid-fade: nothing to blend, finish the fade.
@@ -1301,6 +1957,23 @@ impl RenderEngine {
         };
         self.engine_frame = self.engine_frame.saturating_add(1);
         sample
+    }
+
+    fn advance_project_frames(&mut self, frames: u64) {
+        self.project_frame = self.project_frame.saturating_add(frames);
+        self.timeline_frame = self.timeline_frame.saturating_add(frames);
+        if let Some((start, end)) = self.loop_range
+            && self.project_frame == end
+        {
+            self.project_frame = start;
+            self.wrap_pending = true;
+            // Clear the old lap before any MIDI events at the wrapped frame.
+            self.graph.release_midi_fx_notes();
+            if let Some(old) = &mut self.fading {
+                old.release_midi_fx_notes();
+            }
+            self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Render blocks on `pool`'s workers as well as the audio thread. Call on
@@ -1317,16 +1990,24 @@ impl RenderEngine {
     /// Render one block of the current graph into `self.block[..len]`.
     fn render_graph_block(&mut self, len: usize, with_audio: bool) {
         let start = self.project_frame;
+        self.graph.prepare_plugin_transport(
+            start,
+            len,
+            with_audio && self.playing,
+            with_audio && self.recording(),
+            self.loop_range,
+        );
+        let midi_start = if with_audio { start } else { self.engine_frame };
         let Some(pool) = self.pool.as_mut() else {
             let out = &mut self.block[..len];
             if with_audio {
                 self.graph.render_block(start, out);
             } else {
-                self.graph.render_midi_block(start, out);
+                self.graph.render_midi_block_at(start, midi_start, out);
             }
             return;
         };
-        let job = self.graph.block_job(start, len, with_audio);
+        let job = self.graph.block_job_at(start, midi_start, len, with_audio);
         for level in self.graph.levels() {
             if level.len() >= crate::parallel::MIN_PARALLEL_NODES {
                 // SAFETY: `job` is this graph's; level nodes are distinct and
@@ -1359,6 +2040,10 @@ impl RenderEngine {
         }
         if let Some(count) = &self.count_in {
             len = len.min(count.end.saturating_sub(self.engine_frame));
+            let click_start = count.end.saturating_sub(count.spec.frames());
+            if self.engine_frame < click_start {
+                len = len.min(click_start - self.engine_frame);
+            }
             if self.engine_frame < count.playback_start {
                 len = len.min(count.playback_start - self.engine_frame);
             }
@@ -1374,7 +2059,17 @@ impl RenderEngine {
         {
             len = len.min(next.saturating_sub(self.project_frame));
         }
-        len.max(1) as usize
+        if self.playing {
+            if let Some(scene) = self.pending_scene_clock.as_ref() {
+                len = len.min(scene.update.frame.saturating_sub(self.project_frame));
+            }
+            len = len.min(
+                self.graph
+                    .session_curve_boundary()
+                    .saturating_sub(self.project_frame),
+            );
+        }
+        self.graph.limit_latency_span(len.max(1) as usize)
     }
 
     /// Dispatch the graph's arrangement events due at the current project
@@ -1405,24 +2100,29 @@ impl RenderEngine {
                 // Voices that moved into this graph keep sounding: strike
                 // only what they do not already hold.
                 sequencer.hand_over(self.project_frame, &mut previous, |command, shared| {
-                    let held = match command {
-                        EngineCommand::NoteOn { node, .. } => {
-                            shared && self.graph.source_inherited(node)
-                        }
+                    let held = match command.engine_command() {
+                        Some(
+                            EngineCommand::NoteOn { node, .. }
+                            | EngineCommand::MidiFxNoteOn { node, .. },
+                        ) => shared && self.graph.source_inherited(node),
                         _ => false,
                     };
                     if !held {
-                        self.apply_command(command);
+                        self.apply_arrangement_action(command);
                     }
                 });
                 if let Some(old) = self.fading.as_mut() {
                     old.put_sequencer(previous);
                 }
             } else {
-                sequencer.chase(self.project_frame, |command| self.apply_command(command));
+                sequencer.chase(self.project_frame, |action| {
+                    self.apply_arrangement_action(action)
+                });
             }
         }
-        sequencer.dispatch_until(self.project_frame, |command| self.apply_command(command));
+        sequencer.dispatch_until(self.project_frame, |action| {
+            self.apply_arrangement_action(action)
+        });
         self.graph.put_sequencer(sequencer);
     }
 
@@ -1430,14 +2130,16 @@ impl RenderEngine {
     /// Commands due now are applied first; the block ends before the next.
     fn clear_count_in(&mut self) {
         if let Some(count) = self.count_in.take() {
-            self.graph.set_gain(
-                count.spec.metronome_node,
-                if count.spec.playback_click {
-                    count.spec.gain
-                } else {
-                    0.0
-                },
-            );
+            if count.click_started {
+                self.graph.set_gain(
+                    count.spec.metronome_node,
+                    if count.spec.playback_click {
+                        count.spec.gain
+                    } else {
+                        0.0
+                    },
+                );
+            }
             self.telemetry
                 .count_in_remaining
                 .store(0, Ordering::Release);
@@ -1447,11 +2149,14 @@ impl RenderEngine {
     fn mix_count_in(&mut self, len: usize) {
         if let Some(count) = &self.count_in {
             let remaining = count.end.saturating_sub(self.engine_frame);
-            let position = count
-                .spec
-                .frames()
-                .saturating_sub(remaining)
-                .saturating_sub(len as u64);
+            let frames = count.spec.frames();
+            if remaining >= frames {
+                self.telemetry
+                    .count_in_remaining
+                    .store(frames, Ordering::Release);
+                return;
+            }
+            let position = frames.saturating_sub(remaining).saturating_sub(len as u64);
             for (offset, frame) in self.block[..len].iter_mut().enumerate() {
                 let click = crate::graph::metronome_click(
                     position + offset as u64,
@@ -1472,15 +2177,61 @@ impl RenderEngine {
 
     fn next_block(&mut self, limit: usize) -> usize {
         self.dispatch_due();
-        if let Some(count) = &self.count_in {
-            if self.engine_frame >= count.playback_start {
-                self.playing = true;
+        self.dispatch_session_scene();
+        if let Some((playback_start, end)) = self
+            .count_in
+            .as_ref()
+            .map(|count| (count.playback_start, count.end))
+        {
+            if self.engine_frame >= playback_start {
+                self.start_playing_with_midi_clock();
             }
-            if self.engine_frame >= count.end {
+            if self.engine_frame >= end {
                 self.clear_count_in();
             }
         }
+        if let Some(count) = &mut self.count_in
+            && !count.click_started
+            && self.engine_frame >= count.end.saturating_sub(count.spec.frames())
+        {
+            count.click_started = true;
+            let metronome = count.spec.metronome_node;
+            self.cancel_ramp(metronome, RampParam::Gain);
+            self.graph.set_gain(metronome, 0.0);
+        }
         self.run_sequencer();
+        if self.playing
+            && let Some(actions) = self.graph.take_session_curve_actions(self.project_frame)
+        {
+            for &action in &actions {
+                use crate::session::SessionEnvelopeAction;
+                match action {
+                    SessionEnvelopeAction::Fader { node, pan, value } => {
+                        self.graph.set_session_fader(node, pan, value)
+                    }
+                    SessionEnvelopeAction::Send { from, to, value } => {
+                        self.graph.set_session_send(from, to, value)
+                    }
+                    SessionEnvelopeAction::Arrangement(action) => {
+                        if let ArrangementAction::Command(EngineCommand::SetPluginParam {
+                            node,
+                            insert,
+                            ..
+                        })
+                        | ArrangementAction::Curve {
+                            node,
+                            param: AutomationParam::Plugin { insert, .. },
+                            ..
+                        } = action
+                        {
+                            self.graph.mark_session_plugin_automation(node, insert);
+                        }
+                        self.apply_arrangement_action(action);
+                    }
+                }
+            }
+            self.graph.put_session_curve_actions(actions);
+        }
         let len = self.block_len(limit);
         if len == 1 {
             self.block[0] = self.next_stereo_frame();
@@ -1493,20 +2244,14 @@ impl RenderEngine {
             if let Some(capture) = self.capture.as_mut() {
                 capture.block(&self.graph, self.project_frame, &self.block[..len]);
             }
-            let frames = len as u64;
-            self.project_frame = self.project_frame.saturating_add(frames);
-            self.timeline_frame = self.timeline_frame.saturating_add(frames);
-            if let Some((start, end)) = self.loop_range
-                && self.project_frame == end
-            {
-                self.project_frame = start;
-                self.wrap_pending = true;
-                self.telemetry.loop_wraps.fetch_add(1, Ordering::Relaxed);
-            }
+            self.advance_project_frames(len as u64);
         } else if self.monitoring {
             self.render_graph_block(len, false);
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
+        }
+        if self.playing || self.monitoring {
+            self.graph.align_hardware_block(&mut self.block[..len]);
         }
         self.graph.clear_ramp_curves();
         self.engine_frame = self.engine_frame.saturating_add(len as u64);
@@ -1523,13 +2268,53 @@ impl RenderEngine {
             // Retain ownership on the callback if publication fails.
             self.capture = Some(capture);
         }
-        if self.capture.is_none() {
-            self.capture = self.captures.pop().ok();
+        if self.capture.is_none()
+            && let Ok(pending) = self.captures.pop()
+        {
+            if !pending.capture.stopped()
+                && let Some((ticket, start_frame, count_in)) = pending.begin
+                && !self.begin_session_recording(ticket, start_frame, count_in, true)
+            {
+                pending.capture.cancel();
+            }
+            self.capture = Some(pending.capture);
         }
     }
 
+    fn begin_session_recording(
+        &mut self,
+        ticket: u32,
+        start_frame: u64,
+        count_in: Option<CountIn>,
+        continuing: bool,
+    ) -> bool {
+        if ticket <= self.session_recording_ticket {
+            // Telemetry: record that a begin arrived with a ticket the engine
+            // already passed. The UI cancels only when this equals its own
+            // latest ticket (a duplicate of the accepted begin); older
+            // tickets are visible here but do not cancel anything.
+            self.telemetry
+                .session_recording_rejected
+                .fetch_max(ticket, Ordering::Release);
+            return false;
+        }
+        self.session_recording_ticket = ticket;
+        let lead = count_in.map_or(0, CountIn::frames);
+        if continuing && (!self.playing || start_frame < self.project_frame.saturating_add(lead)) {
+            self.telemetry
+                .session_recording_rejected
+                .store(ticket, Ordering::Release);
+            return false;
+        }
+        self.apply_command(EngineCommand::BeginRecording {
+            start_frame,
+            count_in,
+        });
+        true
+    }
+
     /// Render interleaved f32. Supports mono, stereo, and multi-channel streams;
-    /// mono folds down L/R; extra channels are silent.
+    /// mono folds down L/R; unassigned channels are silent.
     pub fn process_interleaved(&mut self, data: &mut [f32], channels: usize) {
         self.process_interleaved_at(data, channels, live_clock_ns());
     }
@@ -1537,11 +2322,60 @@ impl RenderEngine {
     /// [`Self::process_interleaved`] for a callback that started at
     /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
     pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
+        self.process_interleaved_impl(data, channels, now_ns, true, None);
+    }
+
+    /// Offline-only [`Self::process_interleaved`]: the same block path, but
+    /// levels above unity pass through instead of clamping to ±1.0, because
+    /// an internal render (bounce, freeze, stems) is processed again by its
+    /// channel's fader afterwards. Non-finite samples still drop to silence.
+    /// Playback and mixdown export never use this path; they keep the clamp
+    /// so export stays identical to what the listener hears.
+    pub fn process_interleaved_unclamped(&mut self, data: &mut [f32], channels: usize) {
+        self.process_interleaved_impl(data, channels, live_clock_ns(), false, None);
+    }
+
+    pub(crate) fn process_export_interleaved(
+        &mut self,
+        data: &mut [f32],
+        latency: &mut [u64],
+        clamp: bool,
+    ) {
+        self.process_interleaved_impl(data, 2, live_clock_ns(), clamp, Some(latency));
+    }
+
+    fn process_interleaved_impl(
+        &mut self,
+        data: &mut [f32],
+        channels: usize,
+        now_ns: u64,
+        clamp: bool,
+        mut latency: Option<&mut [u64]>,
+    ) {
         if channels == 0 {
             data.fill(0.0);
             return;
         }
         self.drain_inbox();
+        if self
+            .telemetry
+            .session_trace_stop_request
+            .load(Ordering::Acquire)
+            != 0
+        {
+            let ticket = self
+                .telemetry
+                .session_trace_stop_request
+                .swap(0, Ordering::Relaxed);
+            // Apply the already queued Begin or End before sealing the take.
+            self.dispatch_due();
+            self.apply_command(EngineCommand::Stop);
+            self.apply_command(EngineCommand::SetMonitoring(false));
+            self.telemetry
+                .session_trace_stop_ack
+                .store(ticket, Ordering::Release);
+        }
+        self.apply_session_mixer_update();
         self.update_track_capture();
         for _ in 0..16 {
             let Ok(launch) = self.sessions.pop() else {
@@ -1560,22 +2394,95 @@ impl RenderEngine {
         self.drain_live_midi(frames as u64);
         let mut peak_left = 0.0_f32;
         let mut peak_right = 0.0_f32;
+        // Unclamped offline renders retain headroom but discard non-finite samples.
+        let shaped = |sample: f32| {
+            if clamp {
+                sanitize(sample)
+            } else if sample.is_finite() {
+                sample
+            } else {
+                0.0
+            }
+        };
         let mut chunks = data.chunks_exact_mut(channels);
         let total = chunks.len();
         let mut done = 0;
         while done < total {
             let len = self.next_block(total - done);
+            if let Some(latency) = &mut latency {
+                self.graph
+                    .copy_master_latency(&mut latency[done..done + len]);
+            }
             done += len;
-            for (sample, frame) in self.block[..len].iter().zip(&mut chunks) {
-                // Read back after sanitizing: L/R peaks and the scope's mono sum.
-                let (left, right) = if channels == 1 {
-                    frame[0] = sanitize((sample.left + sample.right) * 0.5);
+            let master = self.graph.master_output_pair() * 2;
+            let rendering = self.playing || self.monitoring;
+            for (offset, (sample, frame)) in self.block[..len].iter().zip(&mut chunks).enumerate() {
+                // The live analysers see the graph's pre-clamp stereo output,
+                // the same signal the offline analyser measures, so clipping
+                // and loudness readings agree with export.
+                self.live_loudness.push_frame(
+                    if sample.left.is_finite() {
+                        sample.left
+                    } else {
+                        0.0
+                    },
+                    if sample.right.is_finite() {
+                        sample.right
+                    } else {
+                        0.0
+                    },
+                );
+                self.live_true_peak.push_frame(
+                    if sample.left.is_finite() {
+                        sample.left
+                    } else {
+                        0.0
+                    },
+                    if sample.right.is_finite() {
+                        sample.right
+                    } else {
+                        0.0
+                    },
+                );
+                let (left, right) = if channels == 1 && master == 0 {
+                    frame[0] = shaped((sample.left + sample.right) * 0.5);
                     (frame[0], frame[0])
-                } else {
-                    frame[0] = sanitize(sample.left);
-                    frame[1] = sanitize(sample.right);
+                } else if master == 0
+                    && self.graph.aux_output_nodes().is_empty()
+                    && (len != 1 || self.aux_pairs == 0)
+                    && channels >= 2
+                {
+                    frame[0] = shaped(sample.left);
+                    frame[1] = shaped(sample.right);
                     frame[2..].fill(0.0);
                     (frame[0], frame[1])
+                } else {
+                    frame.fill(0.0);
+                    if let Some([left, right]) = frame.get_mut(master..master + 2) {
+                        *left = sample.left;
+                        *right = sample.right;
+                    }
+                    if len == 1 {
+                        for (pair, &aux) in self.aux_frame[..self.aux_pairs].iter().enumerate() {
+                            put_stereo_pair(frame, pair * 2, aux);
+                        }
+                    } else if rendering {
+                        for &(pair, node) in self.graph.aux_output_nodes() {
+                            put_stereo_pair(
+                                frame,
+                                pair * 2,
+                                self.graph.capture_block(node, len)[offset],
+                            );
+                        }
+                    }
+                    for channel in frame.iter_mut() {
+                        *channel = shaped(*channel);
+                    }
+                    if frame.get(master..master + 2).is_some() {
+                        (sanitize(sample.left), sanitize(sample.right))
+                    } else {
+                        (0.0, 0.0)
+                    }
                 };
                 peak_left = peak_left.max(left.abs());
                 peak_right = peak_right.max(right.abs());
@@ -1600,11 +2507,35 @@ impl RenderEngine {
         self.telemetry
             .current_peak_right_bits
             .store(peak_right.to_bits(), Ordering::Relaxed);
+        let loudness = self.live_loudness.snapshot();
+        let lufs_bits =
+            |value: Option<f32>| value.map_or_else(|| f32::NEG_INFINITY.to_bits(), f32::to_bits);
+        self.telemetry
+            .master_momentary_bits
+            .store(lufs_bits(loudness.momentary), Ordering::Relaxed);
+        self.telemetry
+            .master_short_term_bits
+            .store(lufs_bits(loudness.short_term), Ordering::Relaxed);
+        self.telemetry
+            .master_integrated_bits
+            .store(lufs_bits(loudness.integrated), Ordering::Relaxed);
+        let true_peak = self.live_true_peak.take_block_peak();
+        self.telemetry
+            .master_true_peak_bits
+            .store(true_peak.to_bits(), Ordering::Relaxed);
+        if peak >= 1.0 || true_peak >= 1.0 {
+            self.telemetry.master_clip.store(true, Ordering::Relaxed);
+        }
         self.graph.publish_node_peaks(
             &self.telemetry.node_peaks,
+            &self.telemetry.node_rms,
             &self.telemetry.node_gain_reduction,
             &self.telemetry.node_key_level,
         );
+        self.graph.publish_node_clips(&self.telemetry.node_clips);
+        self.telemetry
+            .stream_underruns
+            .store(self.graph.media_underruns(), Ordering::Relaxed);
         self.telemetry
             .rendered_frames
             .store(self.engine_frame, Ordering::Relaxed);
@@ -1617,6 +2548,12 @@ impl RenderEngine {
         self.telemetry
             .arrangement_seek_revision
             .store(self.arrangement_seek_revision, Ordering::Release);
+        if self.telemetry.session_trace_ticket.load(Ordering::Relaxed) != 0
+            && self.telemetry.session_trace_end.load(Ordering::Relaxed) == 0
+            && self.graph.has_live_monitor_history()
+        {
+            self.end_session_trace();
+        }
         // Release: a reader that sees this count also sees the frame
         // positions stored above for the same callback.
         self.telemetry.callbacks.fetch_add(1, Ordering::Release);
@@ -1827,6 +2764,71 @@ mod tests {
             assert_eq!(engine.project_frame(), target + 4);
             assert!(engine.playing());
         }
+    }
+
+    #[test]
+    fn plugin_transport_uses_worker_block_start_across_partial_callbacks_and_wraps() {
+        use crate::live_plugin::{LIVE_BLOCK, live_plugin_pair};
+        use daw_core::{MusicalTime, Tempo, TempoMap, TimeSignature};
+
+        let mut tempo = TempoMap::default();
+        tempo
+            .insert(
+                MusicalTime::from_quarters(4).unwrap(),
+                Tempo::from_bpm(90.0).unwrap(),
+            )
+            .unwrap();
+        let (effect, mut worker) = live_plugin_pair();
+        let mut track = NodeSpec::audio(1, Source::Silence);
+        track.effects.add_live(effect);
+        let mut builder = GraphBuilder::new(48_000);
+        builder.plugin_transport(&tempo, TimeSignature::new(7, 8).unwrap());
+        builder
+            .add_node(track)
+            .add_node(NodeSpec::master(10))
+            .route(1, 10, 1.0);
+        let (mut ui, mut engine) = create_engine(builder.build().unwrap());
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 800,
+            end: 1173,
+            enabled: true,
+        })
+        .unwrap();
+        ui.seek_arrangement(1000, 1).unwrap();
+        ui.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut [0.0; 37 * 2], 2);
+        engine.process_interleaved(&mut [0.0; LIVE_BLOCK * 2], 2);
+        engine.process_interleaved(&mut [0.0; (LIVE_BLOCK - 37) * 2], 2);
+        engine.process_interleaved(&mut [0.0; LIVE_BLOCK * 2], 2);
+        for start in [1000, 1128, 883] {
+            let transport = worker.recv().unwrap().transport;
+            assert_eq!(transport.project_frame, start);
+            assert!((transport.song_pos_beats - (start as f64 / 24_000.0)).abs() < 1e-10);
+            assert!(transport.playing() && transport.loop_active());
+            assert_eq!(transport.tempo, 120.0);
+        }
+        assert!(worker.recv().is_none());
+
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 0,
+            end: 0,
+            enabled: false,
+        })
+        .unwrap();
+        ui.seek_arrangement(96_000, 2).unwrap();
+        engine.process_interleaved(&mut [0.0; LIVE_BLOCK * 2], 2);
+        let transport = worker.recv().unwrap().transport;
+        assert_eq!(transport.project_frame, 96_000);
+        assert!(!transport.loop_active());
+        assert_eq!(transport.tempo, 90.0);
+        assert_eq!(
+            (
+                transport.time_signature_numerator,
+                transport.time_signature_denominator
+            ),
+            (7, 8)
+        );
+        assert_eq!(transport.bar_start_beats, 3.5);
     }
 
     #[test]
@@ -2252,6 +3254,14 @@ mod graph_swap_tests {
         let master = peaks.peak_of(99).unwrap();
         assert!((master - tone).abs() < 1e-6, "master carries the tone");
         assert_eq!(peaks.iter().count(), 3);
+        let rms = controller.telemetry().node_rms.peak_of(1).unwrap();
+        assert!(rms > 0.005, "tone RMS should meter, got {rms}");
+        assert!(rms < tone, "RMS {rms} should sit below peak {tone}");
+        assert_eq!(
+            controller.telemetry().node_rms.peak_of(2),
+            Some(0.0),
+            "a silent node meters RMS 0"
+        );
 
         controller.immediate(EngineCommand::Stop).unwrap();
         engine.process_interleaved(&mut block, 2);
@@ -2261,6 +3271,122 @@ mod graph_swap_tests {
             Some(0.0),
             "peaks reset every block"
         );
+    }
+
+    #[test]
+    fn master_loudness_reads_a_reference_tone_and_resets_integration_on_play() {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut tone = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 1_000.0,
+                phase: 0.0,
+            },
+        );
+        // The tone source peaks at 0.15; 0.6667 makes a -20 dBFS sine.
+        tone.gain = 0.1 / 0.15;
+        builder.add_node(tone).add_node(NodeSpec::master(99));
+        builder.route(1, 99, 1.0);
+        let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+        let mut block = [0.0_f32; 512];
+        controller.immediate(EngineCommand::Play).unwrap();
+        // 700 stereo frames per callback? `block` is 512 f32 = 256 frames,
+        // so this covers the three-second short-term window.
+        for _ in 0..700 {
+            engine.process_interleaved(&mut block, 2);
+        }
+        let loudness = controller.telemetry().master_loudness();
+        let integrated = loudness.integrated.expect("audible reference tone");
+        assert!(
+            (integrated - -20.04).abs() < 0.5,
+            "live integrated {integrated:.2} LUFS"
+        );
+        let momentary = loudness.momentary.expect("momentary reading");
+        assert!((momentary - -20.04).abs() < 0.5, "momentary {momentary:.2}");
+        let short = loudness.short_term.expect("short-term reading");
+        assert!((short - -20.04).abs() < 0.5, "short-term {short:.2}");
+        assert!(
+            loudness.true_peak >= 0.08 && loudness.true_peak < 0.2,
+            "true peak {:.3}",
+            loudness.true_peak
+        );
+
+        // Stop then Play starts a new integrated take: the old take must not
+        // leak into the fresh reading. The second take is -40 dBFS.
+        controller.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        controller
+            .immediate(EngineCommand::SetGain {
+                node: 1,
+                gain: 0.01 / 0.15,
+            })
+            .unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        for _ in 0..20 {
+            engine.process_interleaved(&mut block, 2);
+        }
+        assert!(
+            controller
+                .telemetry()
+                .master_loudness()
+                .integrated
+                .is_none(),
+            "a new take needs a full 400 ms block"
+        );
+        for _ in 0..80 {
+            engine.process_interleaved(&mut block, 2);
+        }
+        let integrated = controller
+            .telemetry()
+            .master_loudness()
+            .integrated
+            .expect("the quiet take now has a full block");
+        assert!(
+            (integrated - -40.04).abs() < 0.5,
+            "the reset must exclude the loud take, got {integrated:.2} LUFS"
+        );
+    }
+
+    #[test]
+    fn clip_meters_latch_until_the_reset_command() {
+        let mut builder = GraphBuilder::new(48_000);
+        let mut tone = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            },
+        );
+        tone.gain = 10.0;
+        builder.add_node(tone).add_node(NodeSpec::master(99));
+        builder.route(1, 99, 1.0);
+        let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+        let mut block = [0.0_f32; 512];
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert_eq!(
+            controller.telemetry().node_clips.peak_of(1),
+            Some(1.0),
+            "an over node latches its clip flag"
+        );
+        assert!(controller.telemetry().master_clip.load(Ordering::Relaxed));
+        assert_eq!(controller.telemetry().node_clips.peak_of(99), Some(1.0));
+        assert!(
+            controller.telemetry().master_loudness().true_peak >= 1.0,
+            "the live true peak must see pre-clamp overs"
+        );
+
+        controller
+            .immediate(EngineCommand::SetGain { node: 1, gain: 0.0 })
+            .unwrap();
+        engine.process_interleaved(&mut block, 2);
+        controller
+            .immediate(EngineCommand::ResetClipMeters)
+            .unwrap();
+        engine.process_interleaved(&mut block, 2);
+        assert_eq!(controller.telemetry().node_clips.peak_of(1), Some(0.0));
+        assert_eq!(controller.telemetry().node_clips.peak_of(99), Some(0.0));
+        assert!(!controller.telemetry().master_clip.load(Ordering::Relaxed));
     }
 
     #[test]
