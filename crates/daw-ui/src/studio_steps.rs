@@ -836,7 +836,18 @@ impl Studio {
                 }
             });
         }
-        self.finish_step_gestures(ui.input(|i| i.pointer.primary_down()));
+        // A stroke also ends when it is cancelled (Escape) or loses the
+        // pointer (the pointer leaves the window), not only on release.
+        let (pointer_down, cancelled, pointer_gone) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.key_pressed(egui::Key::Escape),
+                i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::PointerGone)),
+            )
+        });
+        self.finish_step_gestures(pointer_down && !cancelled && !pointer_gone);
     }
 
     /// When the pointer lifts: stop the audition and send a finished paint
@@ -1270,6 +1281,47 @@ mod step_sequencer_tests {
         assert_eq!(notes(&studio, clip), expected);
         studio.history.undo(&mut studio.project, EditorSelection::default());
         assert_eq!(notes(&studio, clip), before);
+    }
+
+    #[test]
+    fn cancel_or_losing_the_pointer_ends_the_paint_stroke() {
+        let (mut studio, ctx, _, clip) = drum_studio();
+        studio.drum_ui.bank = DrumBank::D;
+        let pitch = DrumBank::D.note(0).unwrap();
+        let other = DrumBank::A.note(0).unwrap();
+        let step = StepDivision::Sixteenth.ticks();
+        assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
+        studio.set_step_performance(clip, pitch, 0, daw_core::StepPerformance {
+            probability: 42, offset_ticks: 7,
+        });
+        assert!(studio.step_edit(clip, other, 2 * step, step, StepOp::Set(90)));
+        observe(&mut studio);
+        let before = notes(&studio, clip);
+        let none = egui::Modifiers::NONE;
+        frame(&ctx, &mut studio, vec![], none);
+        let geometry = studio.step_ui.geometry;
+        let start = geometry.cell_center(0, 2);
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(start), button(start, true, none)], none);
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(geometry.cell_center(0, 5))], none);
+        assert!(studio.step_ui.paint.is_some());
+        // Escape ends the stroke even though the button stays down.
+        let escape = Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: none,
+        };
+        frame(&ctx, &mut studio, vec![escape], none);
+        assert!(studio.step_ui.paint.is_none(), "Escape ends the stroke");
+        let after_cancel = notes(&studio, clip);
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(geometry.cell_center(0, 8))], none);
+        assert_eq!(notes(&studio, clip), after_cancel, "no painting after cancel");
+        frame(&ctx, &mut studio, vec![button(geometry.cell_center(0, 8), false, none)], none);
+        // The whole cancelled stroke is one undo step.
+        studio.history.undo(&mut studio.project, EditorSelection::default());
+        assert_eq!(notes(&studio, clip), before);
+        // Losing the pointer (it leaves the window) also ends the stroke.
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(start), button(start, true, none)], none);
+        assert!(studio.step_ui.paint.is_some());
+        frame(&ctx, &mut studio, vec![Event::PointerGone], none);
+        assert!(studio.step_ui.paint.is_none(), "pointer loss ends the stroke");
     }
 
     #[test]

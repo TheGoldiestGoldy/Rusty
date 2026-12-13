@@ -96,7 +96,6 @@ fn v18_to_v19(value: Value) -> Value {
     value
 }
 
-
 /// Version 13 adds native spatial processors and analyzer settings. Older
 /// effects omit this settings group and retain their existing signal path.
 fn v12_to_v13(value: Value) -> Value {
