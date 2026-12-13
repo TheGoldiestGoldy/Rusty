@@ -3,9 +3,9 @@
 (() => {
   const STATIONS = [
     ["DASHBOARD", "media/closeup-dashboard.png", "The dashboard",
-      "Transport keys, segmented LCD readouts for position, time, tempo and meter, and a live output scope with a peak meter. The readout on the right describes whatever your cursor is over, so the interface explains itself."],
+      "The dot-matrix RUSTY. wordmark, transport keys, segmented LCD readouts for position, time, tempo and meter, and a live output scope with a peak meter. The readout on the right describes whatever your cursor is over, so the interface explains itself."],
     ["ARRANGEMENT", "media/arrangement.png", "Arrangement",
-      "Clips sit on a dot grid with a coloured header band. Ember marks what is live: the playhead, the selection, the lit keys. The grid goes from 4 bars down to 1/32, or off."],
+      "Clips sit on a dot grid with a coloured header band. Ember marks what is live: the playhead, the selection, the lit keys. Clips take a colour per track: ember, amber, cobalt and bone. The grid goes from 4 bars down to 1/32, or off."],
     ["AUTOMATION", "media/closeup-automation.png", "Loop and automation",
       "Drag the top of the ruler for a loop bracket. Volume and pan lanes open under each track, with points you can drag and ramps the engine follows sample by sample."],
     ["PIANO ROLL", "media/closeup-pianoroll.png", "Piano roll",
@@ -13,11 +13,11 @@
     ["DRUM RACK", "media/closeup-drumrack.png", "Drum rack",
       "Sixteen pads with LEDs that light on every hit. Load your own samples or one of five factory kits, then tune, pan, shorten and choke each pad. A one-shot SAMPLER sits next to it."],
     ["INSTRUMENTS", "media/closeup-syn1.png", "Built-in instruments",
-      "SYN-1, FM-1, EPN-1 and PNO-1 open as panels in the device area: an OLED preset display, paged knobs and a keyboard strip you can play with the mouse."],
+      "SYN-1, FM-1, EPN-1 and PNO-1 open as panels in the device area: a dot-matrix preset display, paged knobs with cobalt, amber and ember rings, and a keyboard strip you can play with the mouse."],
     ["EFFECTS", "media/closeup-effects.png", "Effects chain",
       "EQ3, EQ8, two reverbs and a compressor whose needle reads real gain reduction. Here the COMP on the pad is keyed from the drums, so the pad ducks under every kick."],
     ["MIXER", "media/mixer.png", "Mixer",
-      "Segmented meters that follow the faders, groups, mute and solo, all reading live peaks from the engine."],
+      "Hardware-style faders with segmented meters beside them, a pan knob on every strip, groups, mute and solo, all reading live peaks from the engine."],
     ["SESSION", "media/session.png", "Session grid",
       "Clip slots and scenes for jamming. Launches quantize to the bar, and the arrangement keeps its own clips."],
   ];
