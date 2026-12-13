@@ -1455,18 +1455,36 @@ fn eg_timeline_color(color: daw_core::TimelineColor) -> Color32 {
     }
 }
 
+/// How many shades each of the five track colours has. Five colours times six
+/// shades gives thirty different default colours before any repeats.
+const EG_TRACK_SHADES: usize = 6;
+
+/// Default colour of the track at `index` (group and return buses are ash).
+///
+/// Owner, 13 Dec 2026: every colour needs at least four variations, so a
+/// session with thirty channels still shows different colours. The five
+/// colours (bone, ember, amber, cobalt, hot ember) cycle fastest, so
+/// neighbouring tracks always differ in colour, and the shade changes each
+/// time the cycle comes round. The first five tracks keep the base colours.
 fn eg_track_color(kind: TrackKind, index: usize) -> Color32 {
-    const PALETTE: [Color32; 5] = [
-        EG_BONE,
-        EG_EMBER,
-        EG_AMBER,
-        // Owner, 13 Dec 2026: bring in the pack's blue for more colour.
-        EG_COBALT,
-        EG_EMBER_HI,
+    const fn c(r: u8, g: u8, b: u8) -> Color32 {
+        Color32::from_rgb(r, g, b)
+    }
+    const PALETTE: [[Color32; EG_TRACK_SHADES]; 5] = [
+        // Bone: base, parchment, ice, ash, sand, graphite.
+        [c(238, 235, 228), c(255, 248, 200), c(206, 220, 236), c(178, 176, 170), c(226, 206, 176), c(136, 132, 124)],
+        // Ember: base, blush, burnt, signal, orange, clay.
+        [c(255, 90, 31), c(255, 172, 143), c(204, 72, 25), c(255, 38, 31), c(255, 128, 32), c(214, 138, 111)],
+        // Amber: base, pale gold, dark amber, tangerine, yellow, brass.
+        [c(255, 176, 31), c(255, 216, 143), c(204, 141, 25), c(255, 150, 0), c(255, 234, 80), c(214, 178, 111)],
+        // Cobalt: base, light, deep, sky, indigo, steel.
+        [c(76, 125, 255), c(166, 190, 255), c(61, 100, 204), c(76, 167, 255), c(120, 105, 255), c(132, 154, 214)],
+        // Hot ember: base, peach, rust, coral, brick, tan.
+        [c(255, 143, 82), c(255, 199, 168), c(204, 114, 66), c(230, 125, 100), c(176, 100, 84), c(214, 162, 134)],
     ];
     match kind {
         TrackKind::Group | TrackKind::Return => EG_ASH,
-        _ => PALETTE[index % PALETTE.len()],
+        _ => PALETTE[index % PALETTE.len()][(index / PALETTE.len()) % EG_TRACK_SHADES],
     }
 }
 
@@ -1665,6 +1683,35 @@ mod ember_grid_tests {
         assert_eq!(eg_display(25.9).family, label);
         assert_eq!(eg_display(26.0).family, display);
         assert_eq!(eg_display(28.0).family, display);
+    }
+
+    #[test]
+    fn thirty_default_track_colours_are_all_different() {
+        // Five colours, six shades each: thirty channels, thirty colours.
+        let colours: Vec<Color32> = (0..30).map(|i| eg_track_color(TrackKind::Midi, i)).collect();
+        for (i, a) in colours.iter().enumerate() {
+            for (j, b) in colours.iter().enumerate().skip(i + 1) {
+                let d = |x: u8, y: u8| (f32::from(x) - f32::from(y)).powi(2);
+                let dist = (d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())).sqrt();
+                assert!(dist >= 22.0, "tracks {i} and {j} are too alike ({dist:.0})");
+            }
+            // Clip names are black on a band of the track colour: keep it readable.
+            let lin = |u: u8| {
+                let u = f32::from(u) / 255.0;
+                if u <= 0.04045 { u / 12.92 } else { ((u + 0.055) / 1.055).powf(2.4) }
+            };
+            let lum = 0.2126 * lin(a.r()) + 0.7152 * lin(a.g()) + 0.0722 * lin(a.b());
+            assert!(lum >= 0.14, "track {i} is too dark for black text ({lum:.2})");
+        }
+        // The first five keep the base colours, and the cycle repeats only at thirty.
+        assert_eq!(colours[0], EG_BONE);
+        assert_eq!(colours[1], EG_EMBER);
+        assert_eq!(colours[3], EG_COBALT);
+        assert_eq!(colours[4], EG_EMBER_HI);
+        assert_eq!(eg_track_color(TrackKind::Midi, 30), colours[0]);
+        // Neighbours always differ, and buses stay ash.
+        assert!(colours.windows(2).all(|w| w[0] != w[1]));
+        assert_eq!(eg_track_color(TrackKind::Return, 7), EG_ASH);
     }
 
     #[test]
