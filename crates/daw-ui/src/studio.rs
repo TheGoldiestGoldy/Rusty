@@ -4217,7 +4217,7 @@ impl Studio {
 
     /// Loading through the File menu and through --project shares one path.
     /// Invalid or missing files leave the current project intact.
-    /// Return whether the project opened writable and without an error.
+    /// Return whether the project opened writable.
     /// Nonfatal repair warnings still go to the footer.
     fn load_project_path(&mut self, path: PathBuf) -> bool {
         if self.session_performance.is_some() {
@@ -4264,7 +4264,7 @@ impl Studio {
         }
         self.install_project(path, project, media, missing);
         self.write_own_lock();
-        let opened_writable = read_only.is_none() && self.error.is_none();
+        let opened_writable = read_only.is_none();
         if let Some(reason) = read_only {
             let mut shown = reason.clone();
             for warning in &warnings {
@@ -4274,7 +4274,11 @@ impl Studio {
             self.error = Some(shown);
             self.read_only = Some(reason);
         } else if !warnings.is_empty() {
-            self.error = Some(warnings.join(" "));
+            let warnings = warnings.join(" ");
+            self.error = Some(match self.error.take() {
+                Some(error) => format!("{error} {warnings}"),
+                None => warnings,
+            });
         }
         opened_writable
     }

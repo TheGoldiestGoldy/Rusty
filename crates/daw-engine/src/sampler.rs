@@ -577,46 +577,6 @@ impl SamplerInstrument {
         self.rng
     }
 
-    /// Position offered by `group` for this hit, chosen from the positions
-    /// that actually answer `note`/`velocity`.
-    ///
-    /// Cycling over `1..=max` would step into a hole left by a deleted layer,
-    /// or into a position whose zone only covers another key range, and the
-    /// hit would be silent. Indexing the distinct live positions skips the
-    /// hole instead. Returns `None` when no zone of the group answers the hit.
-    fn round_robin_position(
-        &mut self,
-        note: u8,
-        velocity: u8,
-        group: u8,
-        zone_set: &SamplerZoneSet,
-    ) -> Option<u8> {
-        let mut positions = [0_u64; 4];
-        let mut any = false;
-        for zone in &zone_set.zones {
-            if zone.group != group
-                || note < zone.key_low
-                || note > zone.key_high
-                || velocity < zone.vel_low
-                || velocity > zone.vel_high
-            {
-                continue;
-            }
-            any = true;
-            let position = usize::from(zone.seq_position);
-            positions[position / 64] |= 1 << (position % 64);
-        }
-        if !any {
-            return None;
-        }
-        let count = positions.iter().map(|word| word.count_ones()).sum::<u32>();
-        let index = match zone_set.round_robin {
-            daw_core::RoundRobinMode::Cycle => self.seq[usize::from(note)] % count,
-            daw_core::RoundRobinMode::Random => self.random() % count,
-        };
-        Some(nth_position(&positions, index))
-    }
-
     /// Pitch step for one voice: zones map from their own root, the legacy
     /// voice from the device root.
     fn voice_step_for(params: &SamplerParams, voice: &Voice, bend_st: f32) -> f64 {
@@ -813,9 +773,27 @@ impl SamplerInstrument {
         // positions that answer this note and velocity, so a sparse group or
         // a layer limited to another key range cannot produce a silent hit.
         let mut positions = [0_u8; 256];
+        let mut offered = [[0_u64; 4]; 256];
+        for zone in &set.zones {
+            if zone.group != 0
+                && (zone.key_low..=zone.key_high).contains(&note)
+                && (zone.vel_low..=zone.vel_high).contains(&velocity)
+            {
+                let position = usize::from(zone.seq_position);
+                offered[usize::from(zone.group)][position / 64] |= 1 << (position % 64);
+            }
+        }
         for &group in &set.groups {
-            if let Some(position) = self.round_robin_position(note, velocity, group, &set) {
-                positions[usize::from(group)] = position;
+            let available = &offered[usize::from(group)];
+            let count = available.iter().map(|word| word.count_ones()).sum::<u32>();
+            if count != 0 {
+                // Preserve RNG consumption even for a singleton group, in
+                // ascending group order, as in the original implementation.
+                let index = match set.round_robin {
+                    daw_core::RoundRobinMode::Cycle => self.seq[usize::from(note)] % count,
+                    daw_core::RoundRobinMode::Random => self.random() % count,
+                };
+                positions[usize::from(group)] = nth_position(available, index);
             }
         }
         let mut matched = [0_u16; 256];
@@ -1888,6 +1866,25 @@ mod tests {
             .filter(|voice| voice.active)
             .max_by_key(|voice| voice.age)
             .and_then(|voice| voice.zone)
+    }
+
+    #[test]
+    fn dense_random_groups_keep_singleton_rng_sequence_during_note_bursts() {
+        let sample = flat(128, 0.5);
+        let zones = (1..=255)
+            .map(|group| zone(sample.clone(), (60, 72), (1, 127), (group, 1)))
+            .collect();
+        let mut sampler = zoned(zones, daw_core::RoundRobinMode::Random, 7);
+        let mut reference = zoned(Vec::new(), daw_core::RoundRobinMode::Random, 7);
+        // The original implementation drew once for every matching group,
+        // including singleton groups, on every note-on.
+        for hit in 0..128 {
+            sampler.note_on(60 + (hit % 13) as u8, 100);
+            for _ in 0..255 {
+                reference.random();
+            }
+            assert_eq!(sampler.rng, reference.rng, "hit {hit}");
+        }
     }
 
     #[test]
