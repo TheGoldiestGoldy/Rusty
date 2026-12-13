@@ -18,6 +18,7 @@
 
 pub mod common;
 pub mod gate;
+pub mod transient;
 
 pub use common::Frame;
 
