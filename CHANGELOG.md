@@ -1,5 +1,14 @@
 # Rusty changelog
 
+## 13 December 2026: Final UI retouch, part 5: thirty different track colours (brief 310)
+
+- Owner request: at least four variations of every colour, so a session with thirty channels still shows a different colour on each channel.
+- Default track colours: the five colours (bone, ember, amber, cobalt, hot ember) now have six shades each, hand-picked and kept inside their own colour family (lighter, deeper, warmer, cooler, muted). That is thirty different colours before the cycle repeats.
+- The five colours still cycle fastest, so neighbouring tracks always differ. The first five tracks keep their old colours. Group and return buses stay ash. Saved per-track colour choices are untouched.
+- Applies to the arrangement rows and clips, mixer strips, the session grid and piano roll ghost notes.
+- Test: `thirty_default_track_colours_are_all_different` checks all thirty are distinct and bright enough for the black clip names.
+- Limits: the five-colour picker for markers and clips is a separate list and is unchanged.
+
 ## 13 December 2026: Final UI retouch, part 4: website, manual and material (brief 310)
 
 - Owner request: bring the website, the manual and everything else that showed the old design in line with the new one.
