@@ -1000,7 +1000,9 @@ impl Studio {
                         }
                     })
                     .response.help("slot length", "choose how many bars to record into a slot.");
-                if ui.selectable_label(self.midi_overdub, "overdub")
+                let overdub = egui::RichText::new("overdub");
+                let overdub = if self.midi_overdub { overdub } else { overdub.color(EG_EMBER) };
+                if ui.selectable_label(self.midi_overdub, overdub)
                     .help("overdub", "add notes to an armed midi slot while it loops.").clicked() {
                     self.midi_overdub = !self.midi_overdub;
                 }
