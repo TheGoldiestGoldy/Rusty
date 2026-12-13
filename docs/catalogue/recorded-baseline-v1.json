@@ -1,0 +1,269 @@
+{
+  "catalogue_rules_sha256": "708b1e1658997d7e2d698771d8befc30e7103a99f59e807fea3b83c8acac9298",
+  "excluded": [
+    {
+      "kind": "rejected",
+      "pack_id": "vcsl",
+      "reason": "recording_kind:unknown; family:unclassified",
+      "sfz_path": "Aerophones/Free Aerophones/Siren.sfz"
+    },
+    {
+      "kind": "skipped",
+      "pack_id": "vcsl",
+      "reason": "upstream does not ship its samples (0 of 33 sample files present)",
+      "sfz_path": "Chordophones/Zithers/Psaltery, Bowed and Plucked - Keyswitch.sfz"
+    },
+    {
+      "kind": "skipped",
+      "pack_id": "vcsl",
+      "reason": "upstream does not ship its samples (0 of 11 sample files present)",
+      "sfz_path": "Chordophones/Zithers/Psaltery, Bowed and Plucked - LongBow.sfz"
+    },
+    {
+      "kind": "skipped",
+      "pack_id": "vcsl",
+      "reason": "upstream does not ship its samples (0 of 11 sample files present)",
+      "sfz_path": "Chordophones/Zithers/Psaltery, Bowed and Plucked - Pluck.sfz"
+    },
+    {
+      "kind": "skipped",
+      "pack_id": "vcsl",
+      "reason": "upstream does not ship its samples (0 of 11 sample files present)",
+      "sfz_path": "Chordophones/Zithers/Psaltery, Bowed and Plucked - Spiccato.sfz"
+    },
+    {
+      "kind": "rejected",
+      "pack_id": "vcsl",
+      "reason": "recording_kind:synthetic; family:unclassified",
+      "sfz_path": "Electrophones/TX81Z - Clavisynth.sfz"
+    },
+    {
+      "kind": "rejected",
+      "pack_id": "vcsl",
+      "reason": "recording_kind:synthetic; family:unclassified",
+      "sfz_path": "Electrophones/TX81Z - FM Piano.sfz"
+    },
+    {
+      "kind": "rejected",
+      "pack_id": "vcsl",
+      "reason": "recording_kind:synthetic; family:unclassified",
+      "sfz_path": "Electrophones/TX81Z - Keyswitch.sfz"
+    },
+    {
+      "kind": "rejected",
+      "pack_id": "vcsl",
+      "reason": "recording_kind:synthetic; family:unclassified",
+      "sfz_path": "Electrophones/TX81Z - Piano 1.sfz"
+    }
+  ],
+  "generator": "rusty_baseline_ledger.py 1",
+  "packs": [
+    {
+      "candidate_patches": 1,
+      "index_json_sha256": "9cc69e77d5856e860e584d025fc83770fe941707ba78b1df6c44ec20f3e4b6fb",
+      "installed_bytes": 24501225,
+      "license_spdx": "CC0-1.0",
+      "name": "Ganjo",
+      "pack_id": "ganjo",
+      "pack_json_sha256": "0f58968affc73a25ebeed2814f6097b37e2af39561969dc67acb16f39bbcebf1",
+      "rejected_patches": 0,
+      "revision": "ccff5cd5cd3b513873a48994c07724d9d3c39e1c",
+      "revision_kind": "git_commit",
+      "source_url": "https://github.com/sfzinstruments/ganjo"
+    },
+    {
+      "candidate_patches": 4,
+      "index_json_sha256": "cd187af0670056504c5ec861d38326ecf856dae764f27b75f92bd9c227e5833d",
+      "installed_bytes": 345335779,
+      "license_spdx": "CC0-1.0",
+      "name": "Fashionbass",
+      "pack_id": "karoryfer-fashionbass",
+      "pack_json_sha256": "9a6521bb935a0d0965766abb991468ed0c2e50795977e0c373b2e19b9bcd2858",
+      "rejected_patches": 0,
+      "revision": "0703973b300a6bacb837602be9b588ab64732a72",
+      "revision_kind": "git_commit",
+      "source_url": "https://github.com/sfzinstruments/karoryfer.fashionbass"
+    },
+    {
+      "candidate_patches": 7,
+      "index_json_sha256": "c806a337c462c5c390305925403a35153aa1370b2e1683dee4be7f9a19ac043c",
+      "installed_bytes": 190765656,
+      "license_spdx": "CC0-1.0",
+      "name": "Growlybass",
+      "pack_id": "karoryfer-growlybass",
+      "pack_json_sha256": "fa21a2a6522a7bc83781667a5517ddf01a2a984d802d15fa24d64937799cd0bd",
+      "rejected_patches": 0,
+      "revision": "4f483268fc66b5a6d5781d421c0d11b8d08d3fc6",
+      "revision_kind": "git_commit",
+      "source_url": "https://github.com/sfzinstruments/karoryfer.growlybass"
+    },
+    {
+      "candidate_patches": 5,
+      "index_json_sha256": "671ebca7c87cc5fddcad980543cd0935823c5f2df6eb598c2a5c52549845f8f9",
+      "installed_bytes": 174247308,
+      "license_spdx": "CC0-1.0",
+      "name": "Swagbass",
+      "pack_id": "karoryfer-swagbass",
+      "pack_json_sha256": "de752a2d55c5bde3776b92f04b883288712d1ddbb37eb99b615c8f77299632b4",
+      "rejected_patches": 0,
+      "revision": "9d10fcae71af1975988ddecd5af1c95d372c7355",
+      "revision_kind": "git_commit",
+      "source_url": "https://github.com/sfzinstruments/karoryfer.swagbass"
+    },
+    {
+      "candidate_patches": 1,
+      "index_json_sha256": "b10d9cc0db4c5aab58457791283ce1473a9c8ef3c1173501fff2715488043eb1",
+      "installed_bytes": 549978502,
+      "license_spdx": "CC0-1.0",
+      "name": "Meta Nylon Guitar",
+      "pack_id": "meta-nylon-guitar",
+      "pack_json_sha256": "fc0898e353e47a7896e9ba7ce1a52e91ed28e52325a5d845b598ff7d2ddf4e58",
+      "rejected_patches": 0,
+      "revision": "e7fa168b97a72ecc1257917f85cb524fe7c2e1f098dfdcaf8f5c0e29cabe768e",
+      "revision_kind": "archive_sha256",
+      "source_url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-nylon-guitar-v1.0.0/meta-open-sound-meta-nylon-guitar-wav.zip"
+    },
+    {
+      "candidate_patches": 1,
+      "index_json_sha256": "ac94d3893f23f248956b9495ce5a79ff42279431c8179f10615a776bcc568da0",
+      "installed_bytes": 891662004,
+      "license_spdx": "CC0-1.0",
+      "name": "Meta Piano",
+      "pack_id": "meta-piano",
+      "pack_json_sha256": "868826306c68e1c84555e23def537b44f8542665b2414a94d85f9ba061952c72",
+      "rejected_patches": 0,
+      "revision": "0536f29ea2342fe63571d3031e9c8edde2558f6abf7f31ebc866dee3a635bf60",
+      "revision_kind": "archive_sha256",
+      "source_url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-piano-v1.0.0/meta-open-sound-meta-piano-wav.zip"
+    },
+    {
+      "candidate_patches": 1,
+      "index_json_sha256": "eaef996b3902af1a0865dbfee7b07052d03aac6ef3925863fdbcc781592739bc",
+      "installed_bytes": 845308614,
+      "license_spdx": "CC0-1.0",
+      "name": "Meta Steel Guitar",
+      "pack_id": "meta-steel-guitar",
+      "pack_json_sha256": "5387edff32d70153b50b4f78011ff4635f9c5b6d03e2915a99ba91ef9525ad6d",
+      "rejected_patches": 0,
+      "revision": "caaa8a9c07217f4a82d1dfd9f5657c286155464b66bf4dd27797811c2558a909",
+      "revision_kind": "archive_sha256",
+      "source_url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-steel-guitar-v1.0.0/meta-open-sound-meta-steel-guitar-wav.zip"
+    },
+    {
+      "candidate_patches": 0,
+      "index_json_sha256": "3376bf8ffb19c4812f15475db3c4565a73d1a2fddac2164deec413b037f2d5aa",
+      "installed_bytes": 1535059,
+      "license_spdx": "CC0-1.0",
+      "name": "Octal house-core",
+      "pack_id": "octal-house-core",
+      "pack_json_sha256": "4caf83755e441321c5b726766880007383adbf682b7828c44f47afe6befc4802",
+      "rejected_patches": 0,
+      "revision": "22d222ce36e290ba3792c776811aa9c69dcc8776",
+      "revision_kind": "git_commit",
+      "source_url": "https://github.com/octalmusic/octal-samples"
+    },
+    {
+      "candidate_patches": 0,
+      "index_json_sha256": "c3ae98e733b65ead07b2dc6db3433a3e472a05925cc7849a2e62d152c37d2e9f",
+      "installed_bytes": 415617991,
+      "license_spdx": "CC-BY-4.0",
+      "name": "Oculus Audio Pack 1",
+      "pack_id": "oculus-audio-pack-1",
+      "pack_json_sha256": "128de5da9621fc60e60210fdb488b50179012439091a2eddfafef5173953e3ee",
+      "rejected_patches": 0,
+      "revision": "cc9dcf42d20c339e82ca9dcaa976553179ee4d1951f011ea31eeed93ac43e93c",
+      "revision_kind": "archive_sha256",
+      "source_url": "https://github.com/facebookincubator/Meta-open-sound/releases/download/oculus-audio-pack-v1.0.0/meta-open-sound-oculus-audio-pack-wav.zip"
+    },
+    {
+      "candidate_patches": 0,
+      "index_json_sha256": "dae0298ea5623c099fe1ce5a09bdda54341139b1e8bc39c0324a4ca2a1f6709f",
+      "installed_bytes": 9879269,
+      "license_spdx": "CC0-1.0",
+      "name": "Phazite Sounds",
+      "pack_id": "phazite-sounds",
+      "pack_json_sha256": "92136f11d3e210e591b39b9afe358e185c3275724d532e9c3d8a3b5c479b0c7e",
+      "rejected_patches": 0,
+      "revision": "bd71faf5035e8aa278ebfe3f4dc68804ae7bc5ca",
+      "revision_kind": "git_commit",
+      "source_url": "https://github.com/august-byrne/phazite-sounds"
+    },
+    {
+      "candidate_patches": 8,
+      "index_json_sha256": "f4d2526e21a0cfb5a822769f460c91a491e78a5b4ef647956cd32dc27f1fb706",
+      "installed_bytes": 501996106,
+      "license_spdx": "CC-BY-SA-3.0",
+      "name": "Salamander Drumkit",
+      "pack_id": "salamander-drumkit",
+      "pack_json_sha256": "d288462a157d6650ff28268086d804e1c96f5e5417b55cc5d946ce1cc45bba19",
+      "rejected_patches": 0,
+      "revision": "34e746ec1721bb530b1caf5b17443ae3cde45a2cce1a80e2637e4c11d6f1e3f5",
+      "revision_kind": "archive_sha256",
+      "source_url": "https://archive.org/download/SalamanderDrumkit/salamanderDrumkit.tar.bz2"
+    },
+    {
+      "candidate_patches": 2,
+      "index_json_sha256": "fa8ec4555e936c7389d9505042c3f309092c63fb97c6eefac576339c2620dc8d",
+      "installed_bytes": 1961095644,
+      "license_spdx": "CC-BY-3.0",
+      "name": "Salamander Grand Piano",
+      "pack_id": "salamander-grand-piano-v3",
+      "pack_json_sha256": "29ae94b60fd56486e7fe115954f82b9a7cb39678d06085a328eadb87e696099a",
+      "rejected_patches": 0,
+      "revision": "04a4442f2432d846f7a6aaf7156e83e06a84342f4d7475e6e070587b3b28ef21",
+      "revision_kind": "archive_sha256",
+      "source_url": "https://archive.org/download/SalamanderGrandPianoV3/SalamanderGrandPianoV3_48khz24bit.tar.bz2"
+    },
+    {
+      "candidate_patches": 0,
+      "index_json_sha256": "58bb9390368fa5d5caba768ef40de3194c946e30b95df888fee0df4a21f908fa",
+      "installed_bytes": 270695534,
+      "license_spdx": "CC0-1.0",
+      "name": "Stargate Sample Pack",
+      "pack_id": "stargate-sample-pack",
+      "pack_json_sha256": "900826c978433693fa8b89b4ae85326fe5bf7169846686182277a5da934aaa93",
+      "rejected_patches": 0,
+      "revision": "dbfd6ec52d4ed53b60bdbea5fc6adf295127c027",
+      "revision_kind": "git_commit",
+      "source_url": "https://github.com/stargatedaw/stargate-sample-pack"
+    },
+    {
+      "candidate_patches": 174,
+      "index_json_sha256": "95b381f4104d3347f866be8619bd31bfd1dd6a480ce8f146405a5ef716780dd8",
+      "installed_bytes": 6155673624,
+      "license_spdx": "CC0-1.0",
+      "name": "VCSL",
+      "pack_id": "vcsl",
+      "pack_json_sha256": "d427a94d06cdd476869acd49c120ad96affd89a072d586c2aaf2a3dbac86a042",
+      "rejected_patches": 5,
+      "revision": "dfcf4a4918771eee884b96ad4493de82ef84daf6",
+      "revision_kind": "git_commit",
+      "source_url": "https://github.com/sgossner/VCSL"
+    },
+    {
+      "candidate_patches": 75,
+      "index_json_sha256": "d9f0f7cb276901d02597d8a6aae4bd7336318f7dd1a8fd35f6fd6da2bb4939af",
+      "installed_bytes": 3180992852,
+      "license_spdx": "CC0-1.0",
+      "name": "VSCO 2 CE",
+      "pack_id": "vsco-2-ce",
+      "pack_json_sha256": "08c004407a8d079816c45f46ccc8776a4ca89557d56380b2df45fb699b6a3fa1",
+      "rejected_patches": 0,
+      "revision": "6dd651d55dde97fd4028699be9d4481f26917891",
+      "revision_kind": "git_commit",
+      "source_url": "https://github.com/sgossner/VSCO-2-CE"
+    }
+  ],
+  "schema_version": 1,
+  "summary": {
+    "candidate_patches": 279,
+    "excluded_rows": 9,
+    "expansion": "deferred: no new source is approved and no download is authorised",
+    "gap_to_target_low": 121,
+    "packs_with_candidate_patches": 11,
+    "target_range": [
+      400,
+      500
+    ]
+  }
+}

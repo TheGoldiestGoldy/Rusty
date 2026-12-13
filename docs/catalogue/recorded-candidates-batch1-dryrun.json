@@ -1,0 +1,258 @@
+{
+  "batch": 1,
+  "candidates": [
+    {
+      "family": "guitars",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-09-29",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.black-and-green-guitars",
+      "repo_size_kb": 454174,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.black-and-green-guitars"
+    },
+    {
+      "family": "guitars",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.emilyguitar",
+      "repo_size_kb": 101022,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.emilyguitar"
+    },
+    {
+      "family": "guitars",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.shinyguitar",
+      "repo_size_kb": 359602,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.shinyguitar"
+    },
+    {
+      "family": "basses",
+      "github_license_tag": "none",
+      "last_push": "2020-06-27",
+      "recording_kind": "unverified (README not read)",
+      "repo": "Project16Rickenbacker4001",
+      "repo_size_kb": 347937,
+      "status": "QUARANTINE: licence tag \"none\" is not on the allowlist",
+      "url": "https://github.com/sfzinstruments/Project16Rickenbacker4001"
+    },
+    {
+      "family": "basses",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2024-12-05",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.big-little-bass",
+      "repo_size_kb": 257307,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.big-little-bass"
+    },
+    {
+      "family": "basses",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2024-12-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.black-and-blue-basses",
+      "repo_size_kb": 984720,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.black-and-blue-basses"
+    },
+    {
+      "family": "basses",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.meatbass",
+      "repo_size_kb": 249345,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.meatbass"
+    },
+    {
+      "family": "basses",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.pastabass",
+      "repo_size_kb": 307533,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.pastabass"
+    },
+    {
+      "family": "basses",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-12-05",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.sneakybass",
+      "repo_size_kb": 332382,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.sneakybass"
+    },
+    {
+      "family": "basses",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "dsmolken.double-bass",
+      "repo_size_kb": 258967,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/dsmolken.double-bass"
+    },
+    {
+      "family": "brass",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.war-tuba",
+      "repo_size_kb": 106346,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.war-tuba"
+    },
+    {
+      "family": "woodwinds",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.bear-sax",
+      "repo_size_kb": 126903,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.bear-sax"
+    },
+    {
+      "family": "woodwinds",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2025-06-14",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.weresax",
+      "repo_size_kb": 192900,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.weresax"
+    },
+    {
+      "family": "woodwinds",
+      "github_license_tag": "CC-BY-4.0",
+      "last_push": "2020-09-19",
+      "recording_kind": "unverified (README not read)",
+      "repo": "MTG.SoloSax",
+      "repo_size_kb": 102397,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/MTG.SoloSax"
+    },
+    {
+      "family": "woodwinds",
+      "github_license_tag": "CC-BY-4.0",
+      "last_push": "2020-12-13",
+      "recording_kind": "unverified (README not read)",
+      "repo": "Ixox.Flute",
+      "repo_size_kb": 9287,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/Ixox.Flute"
+    },
+    {
+      "family": "woodwinds",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.squidpipes",
+      "repo_size_kb": 43076,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.squidpipes"
+    },
+    {
+      "family": "strings",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer-bigcat.cello",
+      "repo_size_kb": 129300,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer-bigcat.cello"
+    },
+    {
+      "family": "strings",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2023-08-15",
+      "recording_kind": "unverified (README not read)",
+      "repo": "aliexpress-erhu",
+      "repo_size_kb": 79661,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/aliexpress-erhu"
+    },
+    {
+      "family": "world",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2023-08-15",
+      "recording_kind": "unverified (README not read)",
+      "repo": "cithara-barbarica",
+      "repo_size_kb": 172389,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/cithara-barbarica"
+    },
+    {
+      "family": "world",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-09-28",
+      "recording_kind": "unverified (README not read)",
+      "repo": "hungarian_zither",
+      "repo_size_kb": 676619,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/hungarian_zither"
+    },
+    {
+      "family": "piano_keys",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2026-07-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "Osiris_Piano",
+      "repo_size_kb": 447596,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/Osiris_Piano"
+    },
+    {
+      "family": "piano_keys",
+      "github_license_tag": "CC-BY-4.0",
+      "last_push": "2022-01-03",
+      "recording_kind": "unverified (README not read)",
+      "repo": "BengtNilsson.HeadroomPiano",
+      "repo_size_kb": 137287,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano"
+    },
+    {
+      "family": "piano_keys",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2022-11-04",
+      "recording_kind": "unverified (README not read)",
+      "repo": "karoryfer.scarypiano",
+      "repo_size_kb": 349145,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/karoryfer.scarypiano"
+    },
+    {
+      "family": "mallets_bells",
+      "github_license_tag": "Unlicense",
+      "last_push": "2026-10-01",
+      "recording_kind": "unverified (README not read)",
+      "repo": "jlearman.SteelDrum",
+      "repo_size_kb": 38775,
+      "status": "QUARANTINE: licence tag \"Unlicense\" is not on the allowlist",
+      "url": "https://github.com/sfzinstruments/jlearman.SteelDrum"
+    },
+    {
+      "family": "percussion",
+      "github_license_tag": "CC0-1.0",
+      "last_push": "2021-07-21",
+      "recording_kind": "unverified (README not read)",
+      "repo": "body_percussion",
+      "repo_size_kb": 38159,
+      "status": "lead: licence tag allowed, per-file evidence not yet checked",
+      "url": "https://github.com/sfzinstruments/body_percussion"
+    }
+  ],
+  "note": "Dry run only. Nothing was downloaded. GitHub licence tags are aggregator hints, not rights evidence. repo_size_kb is the git repository size including history, not an installed size. No patch from this list is counted until it is approved, pinned, fetched with rusty_content.py, audited and checked with rusty-sfz-check.",
+  "schema_version": 1,
+  "source_lead": "https://sfzinstruments.github.io/ (GitHub org sfzinstruments, read via the GitHub API on 2026-12-13)"
+}
