@@ -164,6 +164,11 @@ pub struct SamplerZoneSample {
     pub tune_st: f32,
     pub group: u8,
     pub seq_position: u8,
+    /// Play region inside `frames` as fractions; `None` uses the device
+    /// start/end. Slices set this.
+    pub region: Option<(f32, f32)>,
+    /// Ignore note-off and play the region to its end.
+    pub one_shot: bool,
 }
 
 /// Immutable zone map shared with the audio thread.
@@ -293,6 +298,8 @@ struct Voice {
     /// Pitch mapping of this voice's zone.
     root_note: u8,
     zone_tune: f32,
+    /// Play the region to its end even after note-off (slice one-shot).
+    one_shot: bool,
 }
 
 impl Voice {
@@ -621,6 +628,7 @@ impl SamplerInstrument {
             xfade: 0.0,
             root_note: 0,
             zone_tune: 0.0,
+            one_shot: false,
         };
     }
 
@@ -700,8 +708,9 @@ impl SamplerInstrument {
             });
         let p = self.params;
         let len = zone.frames.len() as f64;
-        let region_start = (f64::from(p.start) * len).floor();
-        let region_end = (f64::from(p.end) * len).clamp(region_start + 1.0, len.max(1.0));
+        let (start_fraction, end_fraction) = zone.region.unwrap_or((p.start, p.end));
+        let region_start = (f64::from(start_fraction) * len).floor();
+        let region_end = (f64::from(end_fraction) * len).clamp(region_start + 1.0, len.max(1.0));
         let loop_start = (f64::from(p.loop_start) * len).clamp(region_start, region_end);
         let loop_end = (f64::from(p.loop_end) * len).clamp(loop_start, region_end);
         let looping = p.loop_on && loop_end - loop_start >= 32.0;
@@ -741,6 +750,7 @@ impl SamplerInstrument {
             xfade,
             root_note: zone.root_note,
             zone_tune: zone.tune_st,
+            one_shot: zone.one_shot,
         };
         voice.step = Self::voice_step_for(&p, &voice, self.bend_st);
         self.voices[slot] = voice;
@@ -774,6 +784,9 @@ impl SamplerInstrument {
     }
 
     fn release(voice: &mut Voice, pedal: bool) {
+        if voice.one_shot {
+            return;
+        }
         voice.held = false;
         if pedal {
             voice.pedal = true;
@@ -1416,6 +1429,8 @@ mod tests {
             tune_st: 0.0,
             group: round_robin.0,
             seq_position: round_robin.1,
+            region: None,
+            one_shot: false,
         }
     }
 
@@ -1477,6 +1492,88 @@ mod tests {
         s.reset();
         s.note_on(60, 100);
         assert_eq!(newest_zone(&s), Some(0), "reset restarts the cycle");
+    }
+
+    fn slice_zone(
+        frames: Arc<[StereoFrame]>,
+        region: (f32, f32),
+        one_shot: bool,
+    ) -> SamplerZoneSample {
+        SamplerZoneSample {
+            frames,
+            key_low: 36,
+            key_high: 36,
+            vel_low: 0,
+            vel_high: 127,
+            root_note: 36,
+            gain: 1.0,
+            tune_st: 0.0,
+            group: 0,
+            seq_position: 1,
+            region: Some(region),
+            one_shot,
+        }
+    }
+
+    #[test]
+    fn slice_playback_starts_and_ends_at_its_source_region() {
+        let frames: Arc<[StereoFrame]> = (0..4_800)
+            .map(|i| StereoFrame {
+                left: i as f32,
+                right: i as f32,
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let mut s = zoned(
+            vec![slice_zone(frames, (0.25, 0.5), false)],
+            daw_core::RoundRobinMode::Cycle,
+            0,
+        );
+        s.note_on(36, 127);
+        render(&mut s, 100);
+        assert!(
+            (newest_pos(&s) - 1_300.0).abs() < 1.0e-6,
+            "playback starts at 25% of the source"
+        );
+        // The slice ends at 50% even though the sample continues.
+        render(&mut s, 1_200);
+        assert_eq!(s.active_voices(), 0);
+    }
+
+    #[test]
+    fn one_shot_slices_ignore_note_off_and_gate_slices_release() {
+        let frames = flat(4_800, 0.5);
+        let mut one = zoned(
+            vec![slice_zone(frames.clone(), (0.0, 1.0), true)],
+            daw_core::RoundRobinMode::Cycle,
+            0,
+        );
+        one.note_on(36, 127);
+        render(&mut one, 100);
+        one.note_off(36);
+        render(&mut one, 100);
+        assert!(
+            one.voices
+                .iter()
+                .any(|voice| voice.active && voice.stage != Stage::Release),
+            "a one-shot keeps playing after the key is released"
+        );
+        let mut gate = zoned(
+            vec![slice_zone(frames, (0.0, 1.0), false)],
+            daw_core::RoundRobinMode::Cycle,
+            0,
+        );
+        gate.note_on(36, 127);
+        render(&mut gate, 100);
+        gate.note_off(36);
+        render(&mut gate, 10);
+        assert!(
+            gate.voices
+                .iter()
+                .filter(|voice| voice.active)
+                .all(|voice| voice.stage == Stage::Release),
+            "a gate slice releases with the key"
+        );
     }
 
     #[test]

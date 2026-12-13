@@ -116,6 +116,17 @@ fn hash_native_source(
             zone.gain.to_bits().hash(hasher);
             zone.tune_st.to_bits().hash(hasher);
         }
+        for slice in &sampler.slices {
+            (
+                slice.start.to_bits(),
+                slice.end.to_bits(),
+                slice.key,
+                slice.one_shot,
+                slice.gain.to_bits(),
+                slice.pitch_st.to_bits(),
+            )
+                .hash(hasher);
+        }
     }
     let mut sample = |reference: Option<&SampleRef>, region: Option<daw_core::PadRegion>| {
         reference.hash(hasher);

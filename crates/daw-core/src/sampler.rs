@@ -119,6 +119,59 @@ impl SamplerZone {
     }
 }
 
+fn slice_key() -> u8 {
+    36
+}
+
+/// One slice of the SAMPLER's sample, mapped to a key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SamplerSlice {
+    /// Start/end as fractions of the decoded sample.
+    #[serde(default)]
+    pub start: f32,
+    #[serde(default = "one")]
+    pub end: f32,
+    /// MIDI key that plays this slice.
+    #[serde(default = "slice_key")]
+    pub key: u8,
+    /// Hold the slice to its end after a key press (one-shot) or follow the
+    /// key (gate).
+    #[serde(default)]
+    pub one_shot: bool,
+    /// Linear gain, 0..=2.
+    #[serde(default = "one")]
+    pub gain: f32,
+    /// Pitch in semitones, -24..=24.
+    #[serde(default)]
+    pub pitch_st: f32,
+}
+
+impl SamplerSlice {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.start.is_finite()
+            || !self.end.is_finite()
+            || !(0.0..1.0).contains(&self.start)
+            || !(0.0..=1.0).contains(&self.end)
+            || self.end <= self.start
+        {
+            return Err(format!(
+                "slice region {}..{} is not inside the sample",
+                self.start, self.end
+            ));
+        }
+        if self.key > 127 {
+            return Err(format!("slice key {} is above MIDI 127", self.key));
+        }
+        if !self.gain.is_finite() || !(0.0..=2.0).contains(&self.gain) {
+            return Err(format!("slice gain {} is outside 0..=2", self.gain));
+        }
+        if !self.pitch_st.is_finite() || !(-24.0..=24.0).contains(&self.pitch_st) {
+            return Err(format!("slice pitch {} is outside -24..=24", self.pitch_st));
+        }
+        Ok(())
+    }
+}
+
 /// Saved SAMPLER parameters. Fractions (`start`, `end`, `loop_*`) are of the
 /// decoded sample's length, so they survive a project sample-rate change.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -176,6 +229,9 @@ pub struct SamplerState {
     /// Editable key/velocity zones. Empty keeps the single-sample legacy path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<SamplerZone>,
+    /// Slices of `sample`, each mapped to a key. Non-empty enables slice mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slices: Vec<SamplerSlice>,
     /// How zones sharing a round-robin group are chosen.
     #[serde(default)]
     pub round_robin: RoundRobinMode,
@@ -207,6 +263,7 @@ impl Default for SamplerState {
             glide_s: 0.0,
             gain: 1.0,
             zones: Vec::new(),
+            slices: Vec::new(),
             round_robin: RoundRobinMode::Cycle,
             round_robin_seed: 0,
         }
@@ -222,11 +279,16 @@ impl SamplerState {
         }
     }
 
-    /// Validate every editable zone; a state that fails is not saved.
+    /// Validate every editable zone and slice; a state that fails is not saved.
     pub fn validate(&self) -> Result<(), String> {
         for (index, zone) in self.zones.iter().enumerate() {
             zone.validate()
                 .map_err(|error| format!("zone {}: {error}", index + 1))?;
+        }
+        for (index, slice) in self.slices.iter().enumerate() {
+            slice
+                .validate()
+                .map_err(|error| format!("slice {}: {error}", index + 1))?;
         }
         Ok(())
     }
@@ -305,5 +367,48 @@ mod tests {
         let mut bad_position = state.clone();
         bad_position.zones[0].seq_position = 0;
         assert!(bad_position.validate().is_err());
+    }
+
+    #[test]
+    fn sampler_slices_round_trip_and_reject_invalid_regions() {
+        let mut state = SamplerState::with_sample(SampleRef::File {
+            path: "break.wav".into(),
+        });
+        state.slices = vec![
+            SamplerSlice {
+                start: 0.0,
+                end: 0.25,
+                key: 36,
+                one_shot: true,
+                gain: 1.0,
+                pitch_st: 0.0,
+            },
+            SamplerSlice {
+                start: 0.25,
+                end: 0.5,
+                key: 37,
+                one_shot: false,
+                gain: 0.8,
+                pitch_st: 2.0,
+            },
+        ];
+        state.validate().unwrap();
+        let text = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<SamplerState>(&text).unwrap(), state);
+        assert!(
+            serde_json::from_str::<SamplerState>("{}")
+                .unwrap()
+                .slices
+                .is_empty()
+        );
+        let mut empty = state.clone();
+        empty.slices[0].end = 0.0;
+        assert!(empty.validate().is_err());
+        let mut reversed = state.clone();
+        reversed.slices[0].start = 0.3;
+        assert!(reversed.validate().is_err());
+        let mut bad_key = state.clone();
+        bad_key.slices[0].key = 200;
+        assert!(bad_key.validate().is_err());
     }
 }

@@ -23,6 +23,8 @@ struct SamplerUi {
     zone_rect: Option<Rect>,
     /// Selected zone row in the zone map.
     selected_zone: Option<usize>,
+    /// Selected slice row in the slice bar.
+    selected_slice: Option<usize>,
 }
 
 /// Largest zone list the sampler keeps, matching the engine's match array.
@@ -274,6 +276,53 @@ impl Studio {
         self.status = format!("sampler: {added} zone(s) added");
     }
 
+    /// Cut the current sample into slices mapped from C1 up. One project edit,
+    /// so the whole operation is one undo step.
+    fn slice_sampler(&mut self, track_id: u64, mode: daw_engine::slicing::SliceMode) {
+        let Some(frames) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .and_then(|sampler| sampler.sample.as_ref())
+            .and_then(|sample| self.native_samples.ready(sample))
+            .map(|ready| ready.frames.clone())
+        else {
+            self.status = "sampler: load a sample before slicing".into();
+            return;
+        };
+        let starts = daw_engine::slicing::slice_starts(&frames, self.sample_rate, mode);
+        if starts.len() < 2 {
+            self.status = "sampler: no slices found".into();
+            return;
+        }
+        let len = frames.len().max(1) as f32;
+        let slices: Vec<SamplerSlice> = starts
+            .iter()
+            .enumerate()
+            .map(|(index, start)| {
+                let end = starts
+                    .get(index + 1)
+                    .copied()
+                    .unwrap_or(frames.len() as u64);
+                SamplerSlice {
+                    start: *start as f32 / len,
+                    end: (end as f32 / len).min(1.0),
+                    key: (36 + index).min(127) as u8,
+                    one_shot: true,
+                    gain: 1.0,
+                    pitch_st: 0.0,
+                }
+            })
+            .collect();
+        let count = slices.len();
+        self.edit_sampler(track_id, true, |state| state.slices = slices);
+        self.sampler_ui.selected_slice = None;
+        self.status = format!("sampler: {count} slices from C1");
+    }
+
     fn draw_sampler_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
         let state = self
             .project
@@ -289,6 +338,7 @@ impl Studio {
         let mut rebuild = false;
         let mut load = false;
         let mut clear = false;
+        let mut slice = false;
         let mut key_target: Option<u8> = None;
         self.sampler_ui.zone_rect = None;
         let playhead = self.instrument_key(track_id)
@@ -319,6 +369,12 @@ impl Studio {
                     .clicked()
                 {
                     clear = true;
+                }
+                if chassis_key(ui, "SLICE", false, 52.0)
+                    .on_hover_text("cut the sample at its transients and map the slices from C1 up.")
+                    .clicked()
+                {
+                    slice = true;
                 }
                 ui.add_space(8.0);
                 if chassis_key(ui, "LOOP", edited.loop_on, 52.0)
@@ -696,6 +752,95 @@ impl Studio {
                     self.sampler_ui.selected_zone = None;
                 }
             }
+
+            // ---- slice bar: one block per slice, mapped from C1 up.
+            if !edited.slices.is_empty() {
+                ui.add_space(4.0);
+                let bar_width = ui.available_width().min(620.0);
+                let (bar, bar_response) =
+                    ui.allocate_exact_size(Vec2::new(bar_width, 20.0), Sense::click());
+                let painter = ui.painter_at(bar);
+                for (index, slice) in edited.slices.iter().enumerate() {
+                    let x0 = bar.left() + slice.start.clamp(0.0, 1.0) * bar.width();
+                    let x1 = bar.left() + slice.end.clamp(0.0, 1.0) * bar.width();
+                    let rect = Rect::from_min_max(
+                        Pos2::new(x0, bar.top()),
+                        Pos2::new(x1.max(x0 + 1.0), bar.bottom()),
+                    );
+                    let selected = self.sampler_ui.selected_slice == Some(index);
+                    painter.rect_filled(
+                        rect,
+                        1.0,
+                        if selected {
+                            EG_EMBER
+                        } else {
+                            EG_SMOKE.gamma_multiply(0.6)
+                        },
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        1.0,
+                        Stroke::new(1.0_f32, EG_EMBER),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        midi_note_name(slice.key),
+                        eg_mono(7.5),
+                        EG_VOID,
+                    );
+                }
+                if bar_response.clicked()
+                    && let Some(pos) = bar_response.interact_pointer_pos()
+                {
+                    let fraction =
+                        ((pos.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+                    self.sampler_ui.selected_slice = edited
+                        .slices
+                        .iter()
+                        .position(|slice| fraction >= slice.start && fraction < slice.end);
+                }
+                let mut delete_slice = None;
+                if let Some(index) = self.sampler_ui.selected_slice {
+                    if let Some(slice) = edited.slices.get_mut(index) {
+                        ui.horizontal(|ui| {
+                            let mut key = f32::from(slice.key);
+                            if chassis_knob(ui, "slice-key", "KEY", &mut key, 0.0..=127.0, 36.0,
+                                |v| midi_note_name(v.round() as u8), "key that plays the selected slice.")
+                            {
+                                slice.key = key.round().clamp(0.0, 127.0) as u8;
+                                changed = true;
+                                rebuild = true;
+                            }
+                            changed |= chassis_knob(ui, "slice-gain", "GAIN", &mut slice.gain, 0.0..=2.0, 1.0,
+                                |v| if v <= 0.0001 { "-INF".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) },
+                                "level of the selected slice.");
+                            changed |= chassis_knob(ui, "slice-pitch", "PITCH", &mut slice.pitch_st, -24.0..=24.0, 0.0,
+                                |v| format!("{:+.0} st", v.round()), "pitch of the selected slice.");
+                            if chassis_key(ui, if slice.one_shot { "ONE-SHOT" } else { "GATE" }, slice.one_shot, 68.0)
+                                .on_hover_text("one-shot holds to the end; gate follows the key.")
+                                .clicked()
+                            {
+                                slice.one_shot = !slice.one_shot;
+                                changed = true;
+                                rebuild = true;
+                            }
+                            if chassis_key(ui, "DELETE SLICE", false, 88.0).clicked() {
+                                delete_slice = Some(index);
+                            }
+                        });
+                    } else {
+                        self.sampler_ui.selected_slice = None;
+                    }
+                }
+                if let Some(index) = delete_slice {
+                    edited.slices.remove(index);
+                    self.sampler_ui.selected_slice = None;
+                    changed = true;
+                    rebuild = true;
+                }
+            }
         });
         let panel = frame.response.rect;
         self.sampler_ui.drop_rect = Some(panel);
@@ -715,7 +860,16 @@ impl Studio {
             });
         }
         if clear {
-            self.edit_sampler(track_id, true, |state| state.sample = None);
+            self.edit_sampler(track_id, true, |state| {
+                state.sample = None;
+                state.slices.clear();
+            });
+        }
+        if slice {
+            self.slice_sampler(
+                track_id,
+                daw_engine::slicing::SliceMode::Transients { sensitivity: 0.5 },
+            );
         }
         if load && let Some(path) = Self::pick_path(false, true) {
             self.set_sampler_file(track_id, path);
@@ -884,6 +1038,75 @@ mod sampler_ui_tests {
             .map(|sampler| sampler.zones.len())
             .unwrap();
         assert_eq!(after, 0, "one undo removes every zone from the drop");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sampler_slice_to_keys_single_undo() {
+        let dir = std::env::temp_dir().join(format!("rusty-slice-undo-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("break.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for i in 0..9_600 {
+            let value =
+                ((i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.open_in_sampler(path.clone());
+        let track = studio.selected_track.unwrap();
+        let sample = SampleRef::File { path };
+        studio.native_samples.set_rate(48_000);
+        studio.native_samples.frames(&sample, true).unwrap();
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe_frame(&mut studio.project, selection.clone(), false, true);
+        studio
+            .history
+            .observe_frame(&mut studio.project, selection.clone(), false, false);
+
+        studio.slice_sampler(track, daw_engine::slicing::SliceMode::Equal(4));
+        let slices = studio
+            .project
+            .tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .map(|sampler| sampler.slices.clone())
+            .unwrap();
+        assert_eq!(slices.len(), 4);
+        assert_eq!(
+            slices.iter().map(|slice| slice.key).collect::<Vec<_>>(),
+            vec![36, 37, 38, 39],
+            "slices map from C1 up"
+        );
+        studio
+            .history
+            .observe_frame(&mut studio.project, selection.clone(), false, true);
+        studio
+            .history
+            .observe_frame(&mut studio.project, selection.clone(), false, false);
+        studio.history.undo(&mut studio.project, selection);
+        let after = studio
+            .project
+            .tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .map(|sampler| sampler.slices.len())
+            .unwrap();
+        assert_eq!(after, 0, "one undo removes the whole slice map");
         let _ = fs::remove_dir_all(dir);
     }
 
