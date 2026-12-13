@@ -584,6 +584,30 @@ fn load_within_budget(
     outcome
 }
 
+/// "piano_keys" -> "piano keys" (catalogue families), other names unchanged.
+/// What to tell the user when a track names a pack that is not installed. The
+/// saved reference stays in the project; nothing else is substituted.
+fn missing_pack_notice(pack: &str, sfz_path: &str) -> String {
+    let size = RecordedCatalogue::embedded().get(pack, sfz_path)
+        .map_or(String::new(), |patch| format!(" (about {:.0} MB of audio)", patch.decoded_bytes as f64 / 1e6));
+    format!(
+        "the pack \"{pack}\" is not installed{size}. this track keeps its reference and stays silent until you install it: \
+python3 tools/content/rusty_content.py build {pack}  (sources are listed in CONTENT_SOURCES.json), then reopen the project."
+    )
+}
+
+fn row_index_key(row: FactoryRow) -> (u8, u16, u32) {
+    match row {
+        FactoryRow::Instrument(p, i) => (0, p, u32::from(i)),
+        FactoryRow::Kit(p, k) => (1, p, u32::from(k)),
+        FactoryRow::Sound(p, a) => (2, p, a),
+    }
+}
+
+fn family_label(family: &str) -> String {
+    family.replace('_', " ")
+}
+
 fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
     let mut samples = Vec::new();
     let mut collect = |device: &BuiltinInstrument| {
@@ -603,6 +627,8 @@ fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FactoryKind {
     All,
+    /// Verified recorded instruments only (the flagship entry, 400-B).
+    Real,
     Instruments,
     Kits,
     OneShots,
@@ -667,7 +693,7 @@ impl Default for FactoryUi {
             previews: None,
             loading: None,
             index_ms: 0.0,
-            kind: FactoryKind::All,
+            kind: FactoryKind::Real,
             licence: FactoryLicence::Any,
             family: None,
             pack: None,
@@ -789,6 +815,17 @@ impl FactoryUi {
                 continue;
             }
             let pack_text = format!("{} {} {}", m.name, m.category, m.publisher);
+            if self.kind == FactoryKind::Real {
+                let catalogue = RecordedCatalogue::embedded();
+                for (i, inst) in m.instruments.iter().enumerate() {
+                    let Some(patch) = catalogue.get(&m.id, &inst.sfz).filter(|patch| patch.accepted) else { continue };
+                    if self.family.as_ref().is_none_or(|f| f == &patch.family)
+                        && matches(&format!("{} {} {} {pack_text}", inst.name, patch.patch_name, family_label(&patch.family)))
+                    {
+                        self.rows.push(FactoryRow::Instrument(p as u16, i as u16));
+                    }
+                }
+            }
             if matches!(self.kind, FactoryKind::All | FactoryKind::Instruments) {
                 for (i, inst) in m.instruments.iter().enumerate() {
                     if self.family.as_ref().is_none_or(|f| f == &inst.family)
@@ -808,7 +845,7 @@ impl FactoryUi {
                 }
             }
         }
-        if !matches!(self.kind, FactoryKind::Instruments | FactoryKind::Kits) {
+        if !matches!(self.kind, FactoryKind::Instruments | FactoryKind::Kits | FactoryKind::Real) {
             for (p, pack) in library.packs.iter().enumerate() {
                 let m = &pack.manifest;
                 if self.pack.as_ref().is_some_and(|id| id != &m.id) || !self.licence.accepts(&m.license.id) {
@@ -1232,6 +1269,7 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
             for (kind, label, hint) in [
+                (FactoryKind::Real, "REAL", "recorded acoustic and electric instruments that passed the catalogue audit."),
                 (FactoryKind::All, "ALL", "everything in the factory library."),
                 (FactoryKind::Instruments, "INSTR", "playable multisampled instruments (MULTI-SAMPLER)."),
                 (FactoryKind::Kits, "KITS", "ready-made DRUM RACK kits."),
@@ -1241,6 +1279,9 @@ impl Studio {
                 (FactoryKind::Recent, "RECENT", "sounds you used recently."),
             ] {
                 if key(ui, label, self.factory.kind == kind, hint) {
+                    if (kind == FactoryKind::Real) != (self.factory.kind == FactoryKind::Real) {
+                        self.factory.family = None; // the two family vocabularies differ
+                    }
                     self.factory.kind = kind;
                 }
             }
@@ -1271,17 +1312,22 @@ impl Studio {
                     }
                 });
             let mut families: BTreeSet<String> = BTreeSet::new();
-            for pack in &library.packs {
-                families.extend(pack.manifest.instruments.iter().map(|i| i.family.clone()));
-                families.extend(pack.assets.iter().filter(|a| a.kind != "zone").map(|a| a.family.clone()));
+            if self.factory.kind == FactoryKind::Real {
+                families.extend(RecordedCatalogue::embedded().families_present().into_iter().map(String::from));
+            } else {
+                for pack in &library.packs {
+                    families.extend(pack.manifest.instruments.iter().map(|i| i.family.clone()));
+                    families.extend(pack.assets.iter().filter(|a| a.kind != "zone").map(|a| a.family.clone()));
+                }
             }
             egui::ComboBox::from_id_salt("factory_family")
-                .selected_text(self.factory.family.clone().unwrap_or_else(|| "all families".into()))
+                .selected_text(self.factory.family.as_deref().map_or("all families".to_string(), family_label))
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.factory.family, None, "all families");
                     for family in families.into_iter().filter(|f| !f.is_empty()) {
-                        ui.selectable_value(&mut self.factory.family, Some(family.clone()), family);
+                        let label = family_label(&family);
+                        ui.selectable_value(&mut self.factory.family, Some(family), label);
                     }
                 });
         });
@@ -1476,6 +1522,37 @@ impl Studio {
                     ui.label(egui::RichText::new(error).size(9.5).color(EG_REC));
                 }
             }
+            if let FactoryRow::Instrument(_, i) = row {
+                let inst = &m.instruments[i as usize];
+                let name = format!("{} {}", m.name, inst.name);
+                match RecordedCatalogue::embedded().get(&m.id, &inst.sfz) {
+                    Some(patch) => {
+                        ui.label(egui::RichText::new(format!("{} · {} · {:.0} MB · up to {} voices",
+                            family_label(&patch.family), patch.recording_kind.replace('_', " "),
+                            patch.decoded_bytes as f64 / 1e6, patch.max_voices.max(1)))
+                            .font(eg_mono(9.0)).color(EG_ASH));
+                        if !patch.accepted {
+                            ui.label(egui::RichText::new(format!("not in REAL: {}", patch.reasons.join("; ")))
+                                .size(9.5).color(EG_REC));
+                        }
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("not in the recorded catalogue: shown under ALL only.")
+                            .size(9.5).color(STUDIO_DIM));
+                    }
+                }
+                let (used, limit) = self.multi_samples.budget_use();
+                ui.label(egui::RichText::new(format!("INSTRUMENT MEMORY {:.0} / {:.0} MB",
+                    used as f64 / 1e6, limit as f64 / 1e6)).font(eg_mono(9.0)).color(EG_ASH));
+                if eg_key(ui, ("factory-load", row_index_key(row)), Vec2::new(150.0, 22.0), "LOAD ON TRACK",
+                    false, EgKeyStyle::Toggle)
+                    .on_hover_text("put this instrument on the selected midi track, or on a new one. undo restores the previous sound.")
+                    .clicked()
+                {
+                    let target = self.selected_track;
+                    self.load_factory_instrument(target, &m.id, &inst.sfz, name.trim());
+                }
+            }
             let lic = &m.license;
             let licence_line = if lic.id == "CC0-1.0" {
                 "cc0: public domain. no conditions; credit is welcome.".to_string()
@@ -1620,7 +1697,14 @@ the people named, each under its own licence. Rusty does not put any licence on 
                 }
                 Some(MultiStatus::Failed(error)) => {
                     ui.colored_label(EG_REC, format!("could not load: {error}"));
-                    ui.label(egui::RichText::new("install or repair the pack with tools/content/rusty_content.py, then reopen the project.").size(10.0).color(CHASSIS_DIM));
+                    let missing = match (&state.sfz, &self.factory.library) {
+                        (Some(SampleRef::Content { pack, path }), Some(library)) if library.pack(pack).is_none() => {
+                            Some(missing_pack_notice(pack, path))
+                        }
+                        _ => None,
+                    };
+                    let advice = missing.unwrap_or_else(|| "install or repair the pack with tools/content/rusty_content.py, then reopen the project.".into());
+                    ui.label(egui::RichText::new(advice).size(10.0).color(CHASSIS_DIM));
                 }
                 _ => {}
             }
@@ -1688,6 +1772,7 @@ mod factory_tests {
         let ctx = eg_test_context();
         install_midnight_ember_theme(&ctx);
         let mut studio = Studio::with_sample_rate(44_100);
+        studio.factory.kind = FactoryKind::All;
         studio.factory.library = Some(Arc::new(ContentLibrary {
             root: PathBuf::from("/test"),
             packs: vec![InstalledPack {
@@ -1904,7 +1989,7 @@ mod factory_tests {
             }],
             errors: Vec::new(),
         };
-        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi::default() };
+        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi { kind: FactoryKind::All, ..FactoryUi::default() } };
         let started = std::time::Instant::now();
         ui.refresh_rows("kick 19");
         let elapsed = started.elapsed();
@@ -2064,5 +2149,80 @@ mod factory_tests {
         assert!(cache.get(&missing, true).is_none());
         assert!(matches!(cache.status(&missing), MultiStatus::Failed(_)));
         assert_eq!(cache.budget_use().0, 0);
+    }
+
+    fn library_with(instruments: Vec<(&str, &str, &str)>) -> ContentLibrary {
+        let mut by_pack: Vec<(String, Vec<InstrumentDef>)> = Vec::new();
+        for (pack, name, sfz) in instruments {
+            let def = InstrumentDef { name: name.into(), sfz: sfz.into(), family: "Piano".into(), preview_role: String::new() };
+            match by_pack.iter_mut().find(|(id, _)| id == pack) {
+                Some((_, list)) => list.push(def),
+                None => by_pack.push((pack.into(), vec![def])),
+            }
+        }
+        ContentLibrary {
+            root: PathBuf::from("/c"),
+            packs: by_pack.into_iter().map(|(id, instruments)| InstalledPack {
+                dir: PathBuf::from(format!("/c/{id}")),
+                manifest: daw_core::content::PackManifest { id: id.clone(), name: id, instruments, ..Default::default() },
+                assets: Vec::new(),
+            }).collect(),
+            errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn real_mode_lists_only_accepted_catalogued_patches_and_filters_by_family() {
+        let rejected = RecordedCatalogue::embedded().patches().iter().find(|p| !p.accepted).expect("a rejected patch");
+        let library = library_with(vec![
+            ("ganjo", "ganjo", "ganjo.sfz"),
+            ("ganjo", "not catalogued", "other.sfz"),
+            (rejected.pack_id.as_str(), "rejected", rejected.sfz_path.as_str()),
+        ]);
+        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi::default() };
+        assert_eq!(ui.kind, FactoryKind::Real, "the flagship browser opens on REAL");
+        ui.refresh_rows("");
+        assert_eq!(ui.rows.len(), 1, "{:?}", ui.rows);
+        ui.family = Some("guitars".into());
+        ui.refresh_rows("");
+        assert_eq!(ui.rows.len(), 1);
+        ui.family = Some("brass".into());
+        ui.refresh_rows("");
+        assert!(ui.rows.is_empty());
+        ui.family = None;
+        ui.kind = FactoryKind::All;
+        ui.refresh_rows("");
+        assert!(ui.rows.len() > 1, "ALL still shows what the catalogue does not list");
+    }
+
+    #[test]
+    fn loading_a_real_patch_is_one_undoable_assignment() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let before = studio.project.clone();
+        studio.load_factory_instrument(Some(1), "ganjo", "ganjo.sfz", "Ganjo");
+        let after = studio.project.clone();
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        studio.history_step(false);
+        assert_eq!(studio.project, before, "one undo restores the previous instrument");
+        studio.history_step(true);
+        assert_eq!(studio.project, after, "redo brings the patch back");
+        let loaded = studio.project.track_mut(1).and_then(|t| t.instrument.clone()).and_then(|i| i.multisampler);
+        let state = loaded.expect("a MULTI-SAMPLER was assigned");
+        assert_eq!(state.sfz, Some(SampleRef::Content { pack: "ganjo".into(), path: "ganjo.sfz".into() }));
+        assert_eq!(state.name, "Ganjo");
+    }
+
+    #[test]
+    fn a_missing_pack_names_the_pack_size_and_install_command() {
+        let notice = missing_pack_notice("ganjo", "ganjo.sfz");
+        assert!(notice.contains("\"ganjo\" is not installed"), "{notice}");
+        assert!(notice.contains("MB of audio"), "{notice}");
+        assert!(notice.contains("rusty_content.py build ganjo"), "{notice}");
+        assert!(!missing_pack_notice("unknown-pack", "x.sfz").contains("MB of audio"));
     }
 }
