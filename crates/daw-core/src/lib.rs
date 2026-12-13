@@ -95,7 +95,7 @@ pub use preset::{
     plugin_preset,
 };
 pub use preview::{PreviewItem, PreviewManifest, PreviewPhrase, PreviewRole};
-pub use sampler::SamplerState;
+pub use sampler::{RoundRobinMode, SamplerState, SamplerZone};
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
 pub use session::{
     ClipLaunch, FollowAction, FollowAfter, FollowStep, LaunchGrid, LaunchMode, LaunchQuantize,
