@@ -396,6 +396,58 @@ impl SamplerState {
     }
 }
 
+fn check_sampler_device(
+    device: &crate::instruments::BuiltinInstrument,
+    track: &str,
+) -> Result<(), String> {
+    match &device.sampler {
+        Some(state) => state
+            .validate()
+            .map_err(|error| format!("track \"{track}\" SAMPLER: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// Validate the persisted SAMPLER state of one track, including native
+/// devices inside its racks.
+///
+/// A zone whose key or velocity bounds are reversed can never match a note,
+/// so it must not reach the engine or the project file as a silently dead
+/// mapping. Returns the first problem with the track that owns it.
+pub fn validate_track_samplers(track: &crate::model::Track) -> Result<(), String> {
+    let mut failure = None;
+    let mut check = |device: &crate::instruments::BuiltinInstrument| {
+        if failure.is_none() {
+            failure = check_sampler_device(device, &track.name).err();
+        }
+    };
+    if let Some(device) = &track.instrument {
+        check(device);
+    }
+    for rack in &track.racks {
+        rack.visit_native_instruments(&mut check);
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Validate every persisted SAMPLER zone and slice in a set of tracks.
+pub fn validate_tracks_samplers<'a>(
+    tracks: impl IntoIterator<Item = &'a crate::model::Track>,
+) -> Result<(), String> {
+    tracks.into_iter().try_for_each(validate_track_samplers)
+}
+
+impl crate::model::Project {
+    /// Refuse a project whose SAMPLER zones or slices can never match, on
+    /// both load and save, instead of persisting a silent mapping.
+    pub fn validate_samplers(&self) -> Result<(), String> {
+        validate_tracks_samplers(&self.tracks)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,5 +564,96 @@ mod tests {
         let mut bad_key = state.clone();
         bad_key.slices[0].key = 200;
         assert!(bad_key.validate().is_err());
+    }
+
+    fn zone_with(key_low: u8, key_high: u8) -> SamplerZone {
+        SamplerZone {
+            sample: SampleRef::File {
+                path: "keys.wav".into(),
+            },
+            key_low,
+            key_high,
+            vel_low: 0,
+            vel_high: 127,
+            root_note: 60,
+            gain: 1.0,
+            tune_st: 0.0,
+            group: 1,
+            seq_position: 1,
+        }
+    }
+
+    /// A project with a reversed zone range is refused on save and on load,
+    /// and the error names the track. Valid zones keep saving and loading.
+    #[test]
+    fn invalid_persisted_sampler_zones_are_refused_on_save_and_load() {
+        use crate::instruments::BuiltinInstrument;
+        use crate::model::{Project, Track, TrackKind};
+        use crate::time::Tempo;
+
+        let mut project = Project::new("Zones", Tempo::default());
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        let state = SamplerState {
+            zones: vec![zone_with(60, 72)],
+            ..Default::default()
+        };
+        track.instrument = Some(BuiltinInstrument::sampler(state.clone()));
+        project.tracks.push(track);
+
+        // Valid state: saves and reloads.
+        let bytes = crate::project_to_json(&project, false).unwrap();
+        let loaded = crate::load_project_bytes(&bytes).unwrap();
+        assert_eq!(
+            loaded.project.tracks[0].instrument,
+            project.tracks[0].instrument
+        );
+
+        // Reversed key bounds: refused before a save can persist silence.
+        let mut broken = state.clone();
+        broken.zones[0].key_low = 80;
+        project.tracks[0].instrument = Some(BuiltinInstrument::sampler(broken));
+        let error = crate::project_to_json(&project, false).unwrap_err();
+        assert!(error.contains("Keys"), "the error names the track: {error}");
+        assert!(error.contains("key range 80..=72"), "exact reason: {error}");
+
+        // The same damage in a saved file is refused at load, not accepted.
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["tracks"][0]["instrument"]["sampler"]["zones"][0]["key_low"] = 80.into();
+        let damaged = serde_json::to_vec(&value).unwrap();
+        let error = crate::load_project_bytes(&damaged).unwrap_err();
+        assert!(error.contains("Keys"), "load names the track: {error}");
+        assert!(
+            error.contains("not opened"),
+            "load explains the refusal: {error}"
+        );
+    }
+
+    /// Slices share the same load/save guarantee.
+    #[test]
+    fn invalid_persisted_sampler_slices_are_refused_on_save() {
+        use crate::instruments::BuiltinInstrument;
+        use crate::model::{Project, Track, TrackKind};
+        use crate::time::Tempo;
+
+        let mut project = Project::new("Slices", Tempo::default());
+        let mut track = Track::new(1, "Break", TrackKind::Midi);
+        let mut state = SamplerState::with_sample(SampleRef::File {
+            path: "break.wav".into(),
+        });
+        state.slices = vec![SamplerSlice {
+            start: 0.5,
+            end: 0.25,
+            key: 36,
+            one_shot: true,
+            gain: 1.0,
+            pitch_st: 0.0,
+        }];
+        track.instrument = Some(BuiltinInstrument::sampler(state));
+        project.tracks.push(track);
+        let error = crate::project_to_json(&project, false).unwrap_err();
+        assert!(
+            error.contains("Break"),
+            "the error names the track: {error}"
+        );
     }
 }

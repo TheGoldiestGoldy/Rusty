@@ -296,6 +296,9 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
             .iter()
             .try_for_each(|track| track.validate_warp_maps())?;
         project.validate_racks().map_err(rack_error)?;
+        project
+            .validate_samplers()
+            .map_err(|error| sampler_error(&error))?;
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
@@ -316,6 +319,9 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
             .iter()
             .try_for_each(|track| track.validate_warp_maps())?;
         project.validate_racks().map_err(rack_error)?;
+        project
+            .validate_samplers()
+            .map_err(|error| sampler_error(&error))?;
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
@@ -333,6 +339,9 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         .iter()
         .try_for_each(|track| track.validate_warp_maps())?;
     project.validate_racks().map_err(rack_error)?;
+    project
+        .validate_samplers()
+        .map_err(|error| sampler_error(&error))?;
     repair_project_device_uids(&mut project);
     Ok(LoadedProject {
         project,
@@ -364,12 +373,22 @@ fn rack_error(reason: &str) -> String {
     )
 }
 
+/// A project whose saved SAMPLER zones or slices are invalid is refused
+/// whole, exactly like a damaged rack: loading it would silently drop layers
+/// and a save would make that loss permanent.
+fn sampler_error(reason: &str) -> String {
+    format!(
+        "This project has an invalid SAMPLER zone or slice ({reason}), so it was not opened. The file is unchanged."
+    )
+}
+
 pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, String> {
     project
         .tracks
         .iter()
         .try_for_each(|track| track.validate_warp_maps())?;
     project.validate_racks().map_err(str::to_owned)?;
+    project.validate_samplers()?;
     let value = serde_json::to_value(project).map_err(|error| error.to_string())?;
     versioned_json(value, pretty)
 }
