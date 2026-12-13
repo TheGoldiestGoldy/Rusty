@@ -268,7 +268,7 @@ impl Studio {
                             .font(eg_mono(10.0))
                             .color(if current.is_some() { EG_EMBER } else { EG_BONE }),
                     )
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         if ui
                             .selectable_label(current.is_none(), eg_legend("NONE · SELF"))
                             .help("KEY", "detect from this track's own signal.")
@@ -403,7 +403,7 @@ impl Studio {
                         .font(eg_mono(10.0))
                         .color(if current.is_some() { EG_EMBER } else { EG_BONE }),
                 )
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     if ui
                         .selectable_label(current.is_none(), eg_legend("NONE · SELF"))
                         .help("KEY", "no key: the second input receives silence.")

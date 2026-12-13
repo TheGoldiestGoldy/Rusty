@@ -414,7 +414,7 @@ impl Studio {
         self.hover_help.slot = Some((ui.layer_id(), rect));
         let response = response.help("HOVER HELP",
             "explains what the pointer is over. right-click: mode.");
-        response.context_menu(|ui| {
+        response.context_menu(|ui| { eg_menu_body(ui);
             self.hover_help_mode_menu(ui);
         });
     }

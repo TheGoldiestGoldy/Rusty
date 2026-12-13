@@ -227,7 +227,7 @@ impl Studio {
                     self.plugin_control(track_id, index)
                 });
             }
-            ui.menu_button("master", |ui| {
+            ui.menu_button("master", |ui| { eg_menu_body(ui);
                 if ui.button("volume").clicked() {
                     add = Some(AutomationTarget::MasterVolume);
                     ui.close();

@@ -736,7 +736,7 @@ impl Studio {
                 egui::ComboBox::from_id_salt(("drum-kit", track_id))
                     .width(150.0)
                     .selected_text(rack.kit.clone().unwrap_or_else(|| "custom".into()))
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         for kit in daw_engine::drum_synth::factory_kits() {
                             if ui.selectable_label(rack.kit.as_deref() == Some(kit.name), kit.name)
                                 .on_hover_text("load this factory kit onto the pads. synthesized in memory, no sample files.")
@@ -792,7 +792,7 @@ impl Studio {
                     if response.clicked() {
                         select = Some(pad);
                     }
-                    response.context_menu(|ui| {
+                    response.context_menu(|ui| { eg_menu_body(ui);
                         if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
                             new_sample = Some((pad, None));
                             ui.close();

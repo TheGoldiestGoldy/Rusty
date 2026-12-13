@@ -442,7 +442,7 @@ impl Studio {
             ui.add_enabled_ui(!editing, |ui| {
                 egui::ComboBox::from_label("STEP")
                     .selected_text(duration.label())
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         for step in StepDivision::ALL {
                             ui.selectable_value(&mut duration, step, step.label());
                         }

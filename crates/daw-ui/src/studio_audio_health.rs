@@ -259,7 +259,7 @@ impl Studio {
             let mut picked = None;
             let editable = self.recorder.is_none() && self.midi_take.is_none() && self.settings.calibration_job.is_none();
             ui.add_enabled_ui(editable, |ui| {
-                egui::ComboBox::from_id_salt("alsa_output_route").selected_text(label).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("alsa_output_route").selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
                     if ui.selectable_label(selected.is_none(), "auto (alsa default first)").clicked() {
                         picked = Some(None);
                     }
@@ -308,7 +308,7 @@ impl Studio {
             format!("{frames} · {:.1} ms", buffer_latency_ms(*frames, rate))
         };
         ui.add_enabled_ui(!jack, |ui| {
-            egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
                 for size in AUDIO_BUFFER_SIZES {
                     ui.selectable_value(frames, size,
                         format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));

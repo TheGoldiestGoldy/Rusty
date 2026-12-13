@@ -612,7 +612,7 @@ impl Studio {
                     if ui.button(eg_legend("+ MAP DEVICE")).help("MAP", "arm the selected track's first device parameter.").clicked() {
                         arm_device = true;
                     }
-                    ui.menu_button(eg_legend("+ TRANSPORT"), |ui| {
+                    ui.menu_button(eg_legend("+ TRANSPORT"), |ui| { eg_menu_body(ui);
                         for action in TransportAction::TRANSPORT {
                             if ui.button(action.label()).clicked() {
                                 arm_transport = Some(action);
@@ -640,7 +640,7 @@ impl Studio {
                         let mut next_mode = *mode;
                         egui::ComboBox::from_id_salt(("midi_mode", *index))
                             .selected_text(mode.label())
-                            .show_ui(ui, |ui| {
+                            .show_ui(ui, |ui| { eg_menu_body(ui);
                                 for choice in MidiLearnMode::ALL {
                                     if ui.selectable_label(next_mode == choice, choice.label()).clicked() {
                                         next_mode = choice;
@@ -653,7 +653,7 @@ impl Studio {
                         let mut next_takeover = *takeover;
                         egui::ComboBox::from_id_salt(("midi_takeover", *index))
                             .selected_text(takeover.label())
-                            .show_ui(ui, |ui| {
+                            .show_ui(ui, |ui| { eg_menu_body(ui);
                                 for choice in MidiTakeover::ALL {
                                     if ui.selectable_label(next_takeover == choice, choice.label()).clicked() {
                                         next_takeover = choice;

@@ -339,7 +339,7 @@ fn midi_fx_controls(
                 edits.push(MidiFxEdit::Bypass);
             }
             ui.add_enabled_ui(editing, |ui| {
-                ui.menu_button("chain actions", |ui| {
+                ui.menu_button("chain actions", |ui| { eg_menu_body(ui);
                     for (allowed, label, action) in [
                         (position > 0, "move earlier", MidiFxEdit::Earlier),
                         (
@@ -448,7 +448,7 @@ fn midi_fx_control(
                     egui::ComboBox::from_id_salt("choice")
                         .width(112.0_f32.min(ui.available_width()))
                         .selected_text(format(value))
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { eg_menu_body(ui);
                             for choice in info.min as i32..=info.max as i32 {
                                 changed |= ui
                                     .selectable_value(

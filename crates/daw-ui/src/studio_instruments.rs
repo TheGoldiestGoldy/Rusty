@@ -374,7 +374,7 @@ impl Studio {
             egui::ComboBox::from_id_salt("rustie_sf_bank")
                 .width(330.0)
                 .selected_text(selected.as_str())
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     for bank in &self.soundfont_banks {
                         let name = Self::soundfont_bank_name(bank);
                         if ui.selectable_label(current_bank.as_deref() == Some(&name), &name).clicked() {
@@ -398,7 +398,7 @@ impl Studio {
         egui::ComboBox::from_id_salt("rustie_sf_preset")
             .width(330.0)
             .selected_text(selected_label.as_str())
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| { eg_menu_body(ui);
                 for category in InstrumentCategory::ALL {
                     ui.label(
                         egui::RichText::new(category.label()).size(9.5).color(STUDIO_DIM),

@@ -247,7 +247,7 @@ fn rack_editor(
             .show(ui, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
                     rack_chain_controls(ui, rack.kind, chain, &mut edit);
-                    ui.menu_button("add effect", |ui| {
+                    ui.menu_button("add effect", |ui| { eg_menu_body(ui);
                         if ui.button("plug-in…").clicked() {
                             edit = Some(RackEdit::ChoosePlugin {
                                 chain: chain.uid,
@@ -275,7 +275,7 @@ fn rack_editor(
                     });
                     if matches!(instrument, RackInstrument::Sine) {
                         ui.add_enabled_ui(enabled, |ui| {
-                            ui.menu_button("choose instrument", |ui| {
+                            ui.menu_button("choose instrument", |ui| { eg_menu_body(ui);
                                 if ui.button("plug-in…").clicked() {
                                     edit = Some(RackEdit::ChoosePlugin {
                                         chain: chain.uid,
@@ -448,7 +448,7 @@ fn rack_plugin_editor(
                                             egui::Sense::click(),
                                         )
                                         .context_menu(
-                                            |ui| {
+                                            |ui| { eg_menu_body(ui);
                                                 for control in 0..MACRO_COUNT {
                                                     if ui
                                                         .button(format!(
@@ -594,7 +594,7 @@ fn rack_child_editor(
                                 });
                             }
                             if enabled {
-                                response.context_menu(|ui| {
+                                response.context_menu(|ui| { eg_menu_body(ui);
                                     for control in 0..MACRO_COUNT {
                                         if ui
                                             .button(format!("map to macro {}", control + 1))

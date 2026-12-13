@@ -29,6 +29,9 @@ const EG_EMBER_HI: Color32 = Color32::from_rgb(255, 143, 82);
 /// enough to stay crisp at 13 px on true black.
 const EG_PHOSPHOR: Color32 = Color32::from_rgb(255, 90, 31);
 const EG_EMBER_LO: Color32 = Color32::from_rgb(58, 20, 7);
+/// Owner, 13 Dec 2026: text that is a button glows like a small panel lamp,
+/// a red redder than the ember (5.4:1 on black). Information text is bone.
+const EG_LAMP: Color32 = Color32::from_rgb(250, 60, 50);
 const EG_AMBER: Color32 = Color32::from_rgb(255, 176, 31);
 const EG_REC: Color32 = Color32::from_rgb(255, 43, 43);
 const EG_CHASSIS: Color32 = Color32::from_rgb(220, 218, 211);
@@ -42,6 +45,9 @@ const EG_KEY_RADIUS: u8 = 4;
 
 const EG_FONT_DISPLAY: &str = "eg-display";
 const EG_FONT_LABEL: &str = "eg-label";
+/// Red Hat Mono Medium: legends on keys and text buttons, a step bolder than
+/// the readouts so they read at 11 px.
+const EG_FONT_LEGEND: &str = "eg-legend";
 /// Doto is a dot-matrix face: below this size its dots blur into noise, so
 /// smaller headings use the bold label face instead. Owner, 13 Dec 2026:
 /// Doto only from 26 px up.
@@ -137,6 +143,11 @@ fn install_ember_grid_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name(EG_FONT_DISPLAY.into()), display);
+    let mut legend = vec!["red-hat-mono-medium".to_string()];
+    legend.extend(fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default());
+    fonts
+        .families
+        .insert(FontFamily::Name(EG_FONT_LEGEND.into()), legend);
     let mut label = vec!["familjen-bold".to_string()];
     label.extend(fallback);
     fonts
@@ -543,7 +554,39 @@ enum EgKeyStyle {
 /// Legend for an egui button that acts as a hardware key: the same mono
 /// face and size as `eg_key`, so every key in the chrome reads alike.
 fn eg_legend(text: &str) -> egui::RichText {
-    egui::RichText::new(text).font(eg_mono(11.0))
+    egui::RichText::new(text).font(eg_legend_font(11.0))
+}
+
+fn eg_legend_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(EG_FONT_LEGEND.into()))
+}
+
+/// The Rusty wordmark is always the dot-matrix face, whatever its size: it is
+/// a mark, not a heading, so the 26 px reading rule does not apply.
+fn eg_wordmark(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(EG_FONT_DISPLAY.into()))
+}
+
+/// Inside a menu or a drop-down list every row can be pressed, so a whole
+/// list in lamp red would shout. Rows are bone; the pointer row lights cobalt.
+fn eg_menu_body(ui: &mut egui::Ui) {
+    ui.visuals_mut().widgets.inactive.fg_stroke.color = EG_BONE;
+}
+
+/// A menu title in the chrome: a lowercase word in the bold label face.
+fn eg_menu_title(text: &str) -> egui::RichText {
+    egui::RichText::new(text).font(FontId::new(13.0, egui::FontFamily::Name(EG_FONT_LABEL.into())))
+}
+
+/// A tab as a key: always boxed, lamp legend when idle, lit when chosen.
+fn eg_tab<V: PartialEq>(ui: &mut egui::Ui, current: &mut V, value: V, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let selected = *current == value;
+    let mut response = ui.add(egui::Button::new(text).selected(selected).frame_when_inactive(true));
+    if response.clicked() && !selected {
+        *current = value;
+        response.mark_changed();
+    }
+    response
 }
 
 /// Point size of a symbol legend: about half the key's short side, so a
@@ -556,7 +599,7 @@ fn eg_key_glyph_size(size: Vec2) -> f32 {
 /// symbol legend (▶ ■ ‹ › ↻) is drawn in the interface face, scaled to fit.
 fn eg_key_legend_font(label: &str, size: Vec2) -> egui::FontId {
     if label.chars().any(char::is_alphanumeric) {
-        eg_mono(11.0)
+        eg_legend_font(11.0)
     } else {
         eg_ui(eg_key_glyph_size(size))
     }

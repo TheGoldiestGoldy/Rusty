@@ -615,7 +615,7 @@ impl Studio {
     fn piano_tools_menu(&mut self, ui: &mut egui::Ui, active: u64) -> Option<PianoEdit> {
         let grid = self.piano_grid;
         let mut edit = None;
-        ui.menu_button(eg_legend("TOOLS"), |ui| {
+        ui.menu_button(eg_legend("TOOLS"), |ui| { eg_menu_body(ui);
             let button = |ui: &mut egui::Ui, title, help| {
                 let clicked = ui.button(title).help(title, help).clicked();
                 if clicked { ui.close(); }
@@ -695,7 +695,7 @@ impl Studio {
                     piano_tool_heading(ui, "CHORD STAMP");
                     egui::ComboBox::from_id_salt("stamp_kind")
                         .selected_text(stamp.kind.label())
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { eg_menu_body(ui);
                             for kind in ChordKind::ALL {
                                 ui.selectable_value(&mut stamp.kind, kind, kind.label())
                                     .help("CHORD TYPE", "use this chord's interval pattern.");
@@ -841,7 +841,7 @@ fn piano_tool_heading(ui: &mut egui::Ui, heading: &str) {
 fn piano_tool_rate(ui: &mut egui::Ui, rate: &mut PianoGrid) {
     egui::ComboBox::from_id_salt("piano_tool_rate")
         .selected_text(format!("rate {}", rate.label()))
-        .show_ui(ui, |ui| {
+        .show_ui(ui, |ui| { eg_menu_body(ui);
             for grid in PIANO_GRIDS {
                 ui.selectable_value(rate, grid, grid.label())
                     .help("RATE", "use this duration for one step.");
@@ -867,17 +867,17 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
                     .help("SWING", "50% is straight. lower values pull odd steps earlier; higher values push them later.");
             });
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut prefs.part, QuantizePart::Starts, "starts")
+                eg_tab(ui, &mut prefs.part, QuantizePart::Starts, "starts")
                     .help(
                         "STARTS",
                         "quantize note starts and keep their original lengths.",
                     );
-                ui.selectable_value(&mut prefs.part, QuantizePart::Ends, "ends")
+                eg_tab(ui, &mut prefs.part, QuantizePart::Ends, "ends")
                     .help(
                         "ENDS",
                         "quantize note ends while leaving the starts in place.",
                     );
-                ui.selectable_value(&mut prefs.part, QuantizePart::Both, "both")
+                eg_tab(ui, &mut prefs.part, QuantizePart::Both, "both")
                     .help("BOTH", "quantize both ends of each note.");
             });
             ui.add(
@@ -907,9 +907,9 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
         PianoTool::Strum(direction, ms, curve) => {
             piano_tool_heading(ui, "STRUM");
             ui.horizontal(|ui| {
-                ui.selectable_value(direction, StrumDirection::Up, "up")
+                eg_tab(ui, direction, StrumDirection::Up, "up")
                     .help("UP", "play low notes first.");
-                ui.selectable_value(direction, StrumDirection::Down, "down")
+                eg_tab(ui, direction, StrumDirection::Down, "down")
                     .help("DOWN", "play high notes first.");
             });
             ui.horizontal(|ui| {
@@ -947,12 +947,12 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
             )
             .help("DECAY", "reduce each additional strike by this percentage.");
             ui.horizontal(|ui| {
-                ui.selectable_value(direction, FlamDirection::Before, "before")
+                eg_tab(ui, direction, FlamDirection::Before, "before")
                     .help(
                         "BEFORE",
                         "put grace notes before the original, within the clip.",
                     );
-                ui.selectable_value(direction, FlamDirection::After, "after")
+                eg_tab(ui, direction, FlamDirection::After, "after")
                     .help("AFTER", "put grace notes after the original.");
             });
         }

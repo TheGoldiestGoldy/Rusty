@@ -536,7 +536,7 @@ impl Studio {
         std::sync::LazyLock::force(&SEARCH);
         let id = ui.make_persistent_id("settings_search");
         let field = ui.add(
-            egui::TextEdit::singleline(&mut self.settings.query)
+            egui::TextEdit::singleline(&mut self.settings.query).text_color(EG_BONE)
                 .id(id)
                 .desired_width(ui.available_width())
                 .hint_text("search settings, help, and shortcuts…"),
@@ -950,6 +950,7 @@ mod settings_tests {
             (egui::Key::Slash, egui::Modifiers { ctrl: true, command: true, ..Default::default() }),
         ] {
             let ctx = egui::Context::default();
+            install_ember_grid_fonts(&ctx);
             let mut studio = Studio::with_sample_rate(48_000);
             studio.settings.section = SettingsSection::General;
             search_frame(&ctx, &mut studio, vec![search_key(key, modifiers)]);
@@ -967,6 +968,7 @@ mod settings_tests {
     #[test]
     fn clicking_a_setting_result_switches_pages_and_flashes_the_control() {
         let ctx = egui::Context::default();
+        install_ember_grid_fonts(&ctx);
         let mut studio = Studio::with_sample_rate(48_000);
         search_frame(&ctx, &mut studio, vec![search_key(egui::Key::F1, egui::Modifiers::NONE)]);
         search_frame(&ctx, &mut studio, vec![]);

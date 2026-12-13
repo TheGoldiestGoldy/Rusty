@@ -292,7 +292,7 @@ impl Studio {
             .selected_text(self.plugin_selected.as_ref()
                 .and_then(|p| p.file_name()).map_or_else(|| "Choose native CLAP / VST…".into(),
                     |p| p.to_string_lossy().to_string()))
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| { eg_menu_body(ui);
                 for plugin in plugins {
                     let label = plugin.file_name().unwrap_or_default().to_string_lossy().to_string();
                     if ui.selectable_label(self.plugin_selected.as_ref() == Some(plugin), label).clicked() {
@@ -321,7 +321,7 @@ impl Studio {
                     if is_clap || is_lv2 {
                         egui::ComboBox::from_id_salt("rustie_clap_class")
                             .selected_text(selected.map_or("select class", |c| &c.name))
-                            .show_ui(ui, |ui| {
+                            .show_ui(ui, |ui| { eg_menu_body(ui);
                                 for class in &self.plugin_classes {
                                     ui.selectable_value(&mut self.selected_class_id, Some(class.id.clone()), &class.name);
                                 }
