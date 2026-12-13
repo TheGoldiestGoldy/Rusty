@@ -215,6 +215,10 @@ fn paced_sixteen_voices(
 /// Sixteen Beats clips (one per track) at a paced 48 kHz / 256-frame callback.
 /// Beats renders in the callback from slice tables built before publication.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "paced Beats workload needs an optimized build"
+)]
 fn sixteen_beats_voices_meet_a_paced_48khz_callback() {
     use daw_engine::BeatsLaneClip;
     const RATE: u32 = 48_000;
