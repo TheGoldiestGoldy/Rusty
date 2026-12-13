@@ -47,6 +47,16 @@ impl StreamHealth {
         }
     }
 
+    /// Called by the native PipeWire loop, which has no cpal error to inspect.
+    pub fn record_stream_error(&self, device_lost: bool) {
+        self.stream_errors.fetch_add(1, Ordering::Relaxed);
+        if device_lost {
+            self.device_lost.store(true, Ordering::Release);
+        } else {
+            self.record_xrun();
+        }
+    }
+
     pub fn reset_xruns(&self) {
         self.xruns.store(0, Ordering::Relaxed);
         self.backend_xruns.store(0, Ordering::Relaxed);
@@ -57,12 +67,23 @@ impl StreamHealth {
     /// keeps running but outputs silence, so the process stays alive and
     /// the UI can offer a restart.
     pub fn guarded_process(&self, processor: &mut RenderEngine, data: &mut [f32], channels: usize) {
+        self.guarded_process_at(processor, data, channels, monotonic_ns());
+    }
+
+    #[cfg_attr(not(feature = "native-pipewire"), inline)]
+    pub(crate) fn guarded_process_at(
+        &self,
+        processor: &mut RenderEngine,
+        data: &mut [f32],
+        channels: usize,
+        now_ns: u64,
+    ) {
         if self.panicked.load(Ordering::Relaxed) {
             data.fill(0.0);
             return;
         }
         let result = catch_unwind(AssertUnwindSafe(|| {
-            processor.process_interleaved(data, channels);
+            processor.process_interleaved_at(data, channels, now_ns);
         }));
         if let Err(payload) = result {
             data.fill(0.0);

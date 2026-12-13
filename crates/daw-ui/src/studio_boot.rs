@@ -370,16 +370,21 @@ impl Boot {
         if self.seq.is_pending(stage) {
             self.seq.start(stage, now);
             self.detail(stage, "NEGOTIATING SAMPLE RATE");
-            let backend = self.studio.backend;
-            let buffer_frames = self.studio.buffer_frames;
+            let mut config = self.studio.driver_config();
+            let preferred_rate = self.studio.settings.preferred_sample_rate;
             let (sender, receiver) = mpsc::channel();
             let spawned = std::thread::Builder::new()
                 .name("rusty-boot-audio".into())
                 .spawn(move || {
-                    let jack_rate = (backend == Backend::Jack)
+                    let jack_rate = (config.backend_preference == Backend::Jack)
                         .then(daw_engine::driver::jack_sample_rate)
                         .flatten();
-                    let rate = jack_rate.unwrap_or_else(Studio::negotiate_sample_rate);
+                    let rate = if config.backend_preference == Backend::PipeWire {
+                        preferred_rate.unwrap_or(48_000)
+                    } else {
+                        jack_rate.unwrap_or_else(Studio::negotiate_sample_rate)
+                    };
+                    config.sample_rate = rate;
                     let _ = sender.send(AudioBootMessage::Rate(rate));
                     let mut builder = GraphBuilder::new(rate);
                     builder.add_node(NodeSpec::master(MASTER_ID));
@@ -387,12 +392,6 @@ impl Boot {
                         .build()
                         .map_err(|_| "could not build the silent output graph.".to_string())
                         .and_then(|graph| {
-                            let config = DriverConfig {
-                                sample_rate: rate,
-                                backend_preference: backend,
-                                buffer_frames,
-                                ..DriverConfig::default()
-                            };
                             AudioDriver::start(graph, &config)
                                 .map(Box::new)
                                 .map_err(|e| e.to_string())
@@ -456,7 +455,7 @@ impl Boot {
         }
         if disconnected {
             self.audio_rx = None;
-            if self.studio.parked_driver.is_none() {
+            if self.studio.parked_driver.is_none() && self.seq.is_running(stage) {
                 self.seq
                     .fail(stage, "the audio worker stopped before opening the output.");
             }
@@ -469,9 +468,10 @@ impl Boot {
         {
             let info = parked.driver.info();
             let text = format!(
-                "{} · {} KHZ · RUNNING",
+                "{} · {} KHZ · {}",
                 info.backend.to_uppercase(),
-                info.sample_rate / 1000
+                info.sample_rate / 1000,
+                if parked.driver.fallback_reason().is_some() { "PIPEWIRE FALLBACK" } else { "RUNNING" },
             );
             self.detail(stage, text);
             self.seq.finish(stage);
