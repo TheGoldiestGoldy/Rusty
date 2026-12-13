@@ -231,12 +231,38 @@ impl InstrumentSources<'_> {
                         .sample
                         .as_ref()
                         .and_then(|sample| self.native_samples.frames(sample, !enable_live));
+                    let zones = (!state.zones.is_empty()).then(|| {
+                        let zones = state
+                            .zones
+                            .iter()
+                            .filter_map(|zone| {
+                                let frames =
+                                    self.native_samples.frames(&zone.sample, !enable_live)?;
+                                Some(daw_engine::SamplerZoneSample {
+                                    frames,
+                                    key_low: zone.key_low,
+                                    key_high: zone.key_high,
+                                    vel_low: zone.vel_low,
+                                    vel_high: zone.vel_high,
+                                    root_note: zone.root_note,
+                                    gain: zone.gain,
+                                    tune_st: zone.tune_st,
+                                    group: zone.group,
+                                    seq_position: zone.seq_position,
+                                })
+                            })
+                            .collect();
+                        Arc::new(daw_engine::SamplerZoneSet::new(
+                            zones,
+                            state.round_robin,
+                            state.round_robin_seed,
+                        ))
+                    });
                     Some(Source::SoundFont {
-                        instrument: Box::new(SamplerInstrument::new(
-                            self.sample_rate,
-                            sample,
-                            handle,
-                        )),
+                        instrument: Box::new(
+                            SamplerInstrument::new(self.sample_rate, sample, handle)
+                                .with_zones(zones),
+                        ),
                     })
                 }
                 // A device registered in daw-core without a source yet keeps

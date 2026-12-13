@@ -39,6 +39,8 @@ const SILENT: f32 = 1.0e-4;
 /// Mod-wheel vibrato: rate and depth at full wheel (semitones, peak).
 const VIBRATO_HZ: f32 = 5.5;
 const VIBRATO_ST: f32 = 0.5;
+/// Starting value of the realtime random generator; `reset` restores it.
+const RNG_SEED: u32 = 0x1234_5678;
 
 /// Playback settings as the audio thread uses them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,6 +151,73 @@ impl SamplerParams {
     }
 }
 
+/// One decoded zone, ready for playback. Built off the audio thread.
+#[derive(Clone, Debug)]
+pub struct SamplerZoneSample {
+    pub frames: Arc<[StereoFrame]>,
+    pub key_low: u8,
+    pub key_high: u8,
+    pub vel_low: u8,
+    pub vel_high: u8,
+    pub root_note: u8,
+    pub gain: f32,
+    pub tune_st: f32,
+    pub group: u8,
+    pub seq_position: u8,
+}
+
+/// Immutable zone map shared with the audio thread.
+#[derive(Debug)]
+pub struct SamplerZoneSet {
+    pub zones: Vec<SamplerZoneSample>,
+    pub round_robin: daw_core::RoundRobinMode,
+    /// Seed of the random round robin; a saved performance renders the same.
+    pub seed: u32,
+    /// Longest round-robin position per group, so a cycle wraps correctly.
+    group_len: [u8; 256],
+    /// Non-empty groups, so note-on does not scan all 256.
+    groups: Vec<u8>,
+}
+
+impl Default for SamplerZoneSet {
+    fn default() -> Self {
+        Self {
+            zones: Vec::new(),
+            round_robin: daw_core::RoundRobinMode::Cycle,
+            seed: 0,
+            group_len: [0; 256],
+            groups: Vec::new(),
+        }
+    }
+}
+
+impl SamplerZoneSet {
+    pub fn new(
+        zones: Vec<SamplerZoneSample>,
+        round_robin: daw_core::RoundRobinMode,
+        seed: u32,
+    ) -> Self {
+        let mut group_len = [0_u8; 256];
+        for zone in &zones {
+            if zone.group != 0 {
+                let len = &mut group_len[usize::from(zone.group)];
+                *len = (*len).max(zone.seq_position);
+            }
+        }
+        let groups = (1..=255)
+            .filter(|group| group_len[*group] > 0)
+            .map(|group| group as u8)
+            .collect();
+        Self {
+            zones,
+            round_robin,
+            seed,
+            group_len,
+            groups,
+        }
+    }
+}
+
 /// State shared between the UI and every sampler instance of one track.
 /// The audio thread publishes the newest voice's play position (0..1 of the
 /// sample, negative when idle) for the waveform playhead.
@@ -213,6 +282,17 @@ struct Voice {
     age: u64,
     /// SVF integrator state per channel.
     ic: [[f32; 2]; 2],
+    /// Index into the instrument's zone set; `None` is the legacy single sample.
+    zone: Option<u16>,
+    /// Play region and loop of this voice's sample, in frames.
+    region_end: f64,
+    loop_start: f64,
+    loop_end: f64,
+    looping: bool,
+    xfade: f64,
+    /// Pitch mapping of this voice's zone.
+    root_note: u8,
+    zone_tune: f32,
 }
 
 impl Voice {
@@ -244,6 +324,11 @@ struct Derived {
 pub struct SamplerInstrument {
     sample_rate: f32,
     sample: Option<Arc<[StereoFrame]>>,
+    /// Editable zones; when present they replace the single sample mapping.
+    zones: Option<Arc<SamplerZoneSet>>,
+    /// Per-key round-robin counters.
+    seq: [u32; 128],
+    rng: u32,
     shared: SamplerHandle,
     seen_generation: u32,
     params: SamplerParams,
@@ -294,6 +379,9 @@ impl SamplerInstrument {
         let mut sampler = Self {
             sample_rate: rate,
             sample,
+            zones: None,
+            seq: [0; 128],
+            rng: RNG_SEED,
             seen_generation: shared.params.generation(),
             params: shared.params(),
             overrides: [None; CELLS],
@@ -326,8 +414,63 @@ impl SamplerInstrument {
         sampler
     }
 
+    /// Attach an editable zone map. The single sample stays as a fallback for
+    /// the legacy path when the set is empty.
+    pub fn with_zones(mut self, zones: Option<Arc<SamplerZoneSet>>) -> Self {
+        self.zones = zones;
+        self.rng = self.zone_seed();
+        self
+    }
+
     pub fn active_voices(&self) -> usize {
         self.voices.iter().filter(|voice| voice.active).count()
+    }
+
+    fn zone_seed(&self) -> u32 {
+        self.zones.as_ref().map_or(
+            RNG_SEED,
+            |set| if set.seed == 0 { RNG_SEED } else { set.seed },
+        )
+    }
+
+    /// xorshift32: deterministic, allocation-free.
+    fn random(&mut self) -> u32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.rng
+    }
+
+    fn round_robin_position(&mut self, note: u8, group: u8) -> u32 {
+        let (mode, len) = match self.zones.as_ref() {
+            Some(set) => (set.round_robin, set.group_len[usize::from(group)]),
+            None => return 1,
+        };
+        if len <= 1 {
+            return 1;
+        }
+        match mode {
+            daw_core::RoundRobinMode::Cycle => (self.seq[usize::from(note)] % u32::from(len)) + 1,
+            daw_core::RoundRobinMode::Random => 1 + self.random() % u32::from(len),
+        }
+    }
+
+    /// Pitch step for one voice: zones map from their own root, the legacy
+    /// voice from the device root.
+    fn voice_step_for(params: &SamplerParams, voice: &Voice, bend_st: f32) -> f64 {
+        let semitones = if voice.zone.is_some() {
+            voice.pitch - f32::from(voice.root_note)
+                + voice.zone_tune
+                + params.tune_st
+                + params.fine_ct / 100.0
+                + bend_st
+        } else {
+            voice.pitch - f32::from(params.root_note)
+                + params.tune_st
+                + params.fine_ct / 100.0
+                + bend_st
+        };
+        2.0_f64.powf(f64::from(semitones) / 12.0)
     }
 
     fn derive(&mut self) {
@@ -374,7 +517,7 @@ impl SamplerInstrument {
             a3: g * g * a1,
         };
         for voice in &mut self.voices {
-            voice.step = Self::step_for(&self.params, voice.pitch, self.bend_st);
+            voice.step = Self::voice_step_for(&self.params, voice, self.bend_st);
         }
     }
 
@@ -470,7 +613,137 @@ impl SamplerInstrument {
             fade_step: 0.0,
             age,
             ic: [[0.0; 2]; 2],
+            zone: None,
+            region_end: 0.0,
+            loop_start: 0.0,
+            loop_end: 0.0,
+            looping: false,
+            xfade: 0.0,
+            root_note: 0,
+            zone_tune: 0.0,
         };
+    }
+
+    /// Start every zone matching `note`/`velocity`. Returns false when the
+    /// instrument has no zone map, so the legacy path still runs.
+    fn start_zone_voices(&mut self, note: u8, velocity: u8) -> bool {
+        let Some(set) = self.zones.clone() else {
+            return false;
+        };
+        let mut positions = [0_u32; 256];
+        for &group in &set.groups {
+            positions[usize::from(group)] = self.round_robin_position(note, group);
+        }
+        let mut matched = [0_u16; 256];
+        let mut count = 0;
+        for (index, zone) in set.zones.iter().enumerate() {
+            if note < zone.key_low || note > zone.key_high {
+                continue;
+            }
+            if velocity < zone.vel_low || velocity > zone.vel_high {
+                continue;
+            }
+            if zone.group != 0 && positions[usize::from(zone.group)] != u32::from(zone.seq_position)
+            {
+                continue;
+            }
+            if count == matched.len() {
+                break;
+            }
+            matched[count] = index as u16;
+            count += 1;
+        }
+        if count == 0 {
+            return true;
+        }
+        // A repeated key fades its previous voices once, before the layers of
+        // this note-on start, so layers never steal each other.
+        let steal = self.steal_step;
+        for voice in &mut self.voices {
+            if voice.active && voice.note == note && !voice.fading() {
+                voice.fade_step = steal;
+            }
+        }
+        for &index in &matched[..count] {
+            self.start_zone_voice(index, &set.zones[usize::from(index)], note, velocity);
+        }
+        self.seq[usize::from(note)] = self.seq[usize::from(note)].wrapping_add(1);
+        true
+    }
+
+    fn start_zone_voice(&mut self, index: u16, zone: &SamplerZoneSample, note: u8, velocity: u8) {
+        let steal = self.steal_step;
+        let live = self
+            .voices
+            .iter()
+            .filter(|voice| voice.active && !voice.fading())
+            .count();
+        if live >= SAMPLER_VOICES
+            && let Some(oldest) = self
+                .voices
+                .iter_mut()
+                .filter(|voice| voice.active && !voice.fading())
+                .min_by_key(|voice| voice.age)
+        {
+            oldest.fade_step = steal;
+        }
+        let slot = self
+            .voices
+            .iter()
+            .position(|voice| !voice.active)
+            .unwrap_or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.fade.total_cmp(&b.1.fade))
+                    .map_or(0, |(index, _)| index)
+            });
+        let p = self.params;
+        let len = zone.frames.len() as f64;
+        let region_start = (f64::from(p.start) * len).floor();
+        let region_end = (f64::from(p.end) * len).clamp(region_start + 1.0, len.max(1.0));
+        let loop_start = (f64::from(p.loop_start) * len).clamp(region_start, region_end);
+        let loop_end = (f64::from(p.loop_end) * len).clamp(loop_start, region_end);
+        let looping = p.loop_on && loop_end - loop_start >= 32.0;
+        let xfade = if looping {
+            MAX_LOOP_XFADE
+                .min((loop_end - loop_start) * 0.5)
+                .min(loop_start)
+                .max(0.0)
+                .floor()
+        } else {
+            0.0
+        };
+        let pitch = f32::from(note);
+        let age = self.clock;
+        self.clock += 1;
+        let mut voice = Voice {
+            active: true,
+            note,
+            held: true,
+            pedal: false,
+            pos: region_start,
+            pitch,
+            target_pitch: pitch,
+            step: 1.0,
+            amp: self.velocity_amp(velocity) * zone.gain,
+            env: 0.0,
+            stage: Stage::Attack,
+            fade: 1.0,
+            fade_step: 0.0,
+            age,
+            ic: [[0.0; 2]; 2],
+            zone: Some(index),
+            region_end,
+            loop_start,
+            loop_end,
+            looping,
+            xfade,
+            root_note: zone.root_note,
+            zone_tune: zone.tune_st,
+        };
+        voice.step = Self::voice_step_for(&p, &voice, self.bend_st);
+        self.voices[slot] = voice;
     }
 
     fn legato_voice(&mut self) -> Option<&mut Voice> {
@@ -538,16 +811,17 @@ impl Instrument for SamplerInstrument {
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.refresh_params();
         let smooth = self.smooth;
-        let Some(frames) = self.sample.as_deref() else {
+        if self.sample.is_none() && self.zones.is_none() {
             left.fill(0.0);
             right.fill(0.0);
             return;
-        };
+        }
+        let frames: &[StereoFrame] = self.sample.as_deref().unwrap_or(&[]);
         let d = self.derived;
-        let sustain = self.params.sustain;
-        let gain = self.params.gain;
-        let len = frames.len().max(1) as f32;
-        let mut newest: Option<(u64, f64)> = None;
+        let params = self.params;
+        let sustain = params.sustain;
+        let gain = params.gain;
+        let mut newest: Option<(u64, f64, f32)> = None;
         for (out_l, out_r) in left.iter_mut().zip(right.iter_mut()) {
             self.volume += (self.volume_target - self.volume) * smooth;
             self.expression += (self.expression_target - self.expression) * smooth;
@@ -576,22 +850,38 @@ impl Instrument for SamplerInstrument {
                 }
                 if (voice.target_pitch - voice.pitch).abs() > 1.0e-4 {
                     voice.pitch += (voice.target_pitch - voice.pitch) * d.glide_coef;
-                    voice.step = Self::step_for(&self.params, voice.pitch, self.bend_st);
+                    voice.step = Self::voice_step_for(&params, voice, self.bend_st);
                 } else if bend_moving {
-                    voice.step = Self::step_for(&self.params, voice.pitch, self.bend_st);
+                    voice.step = Self::voice_step_for(&params, voice, self.bend_st);
                 }
+                let zone = voice.zone.and_then(|index| {
+                    self.zones
+                        .as_ref()
+                        .and_then(|set| set.zones.get(usize::from(index)))
+                });
+                let frames = zone.map_or(frames, |zone| &zone.frames[..]);
+                let (region_end, loop_start, loop_end, looping, xfade) = match zone {
+                    Some(_) => (
+                        voice.region_end,
+                        voice.loop_start,
+                        voice.loop_end,
+                        voice.looping,
+                        voice.xfade,
+                    ),
+                    None => (d.region_end, d.loop_start, d.loop_end, d.looping, d.xfade),
+                };
                 let mut frame = read_interpolated(frames, voice.pos);
-                if d.looping && d.xfade > 0.0 && voice.pos >= d.loop_end - d.xfade {
+                if looping && xfade > 0.0 && voice.pos >= loop_end - xfade {
                     // Blend towards the audio just before the loop start so
                     // the wrap lands on the same waveform.
-                    let w = ((voice.pos - (d.loop_end - d.xfade)) / d.xfade) as f32;
-                    let other = read_interpolated(frames, voice.pos - (d.loop_end - d.loop_start));
+                    let w = ((voice.pos - (loop_end - xfade)) / xfade) as f32;
+                    let other = read_interpolated(frames, voice.pos - (loop_end - loop_start));
                     frame.left += (other.left - frame.left) * w;
                     frame.right += (other.right - frame.right) * w;
                 }
                 let mut level = voice.env * voice.amp * voice.fade;
-                if !d.looping {
-                    level *= ((d.region_end - voice.pos) / END_FADE_FRAMES).clamp(0.0, 1.0) as f32;
+                if !looping {
+                    level *= ((region_end - voice.pos) / END_FADE_FRAMES).clamp(0.0, 1.0) as f32;
                 }
                 let (mut sl, mut sr) = (frame.left * level, frame.right * level);
                 if d.filter {
@@ -622,18 +912,18 @@ impl Instrument for SamplerInstrument {
                     voice.fade -= voice.fade_step;
                 }
                 voice.pos += voice.step * vibrato;
-                if d.looping && voice.pos >= d.loop_end {
-                    voice.pos -= d.loop_end - d.loop_start;
+                if looping && voice.pos >= loop_end {
+                    voice.pos -= loop_end - loop_start;
                 }
-                let ended = !d.looping && voice.pos >= d.region_end;
+                let ended = !looping && voice.pos >= region_end;
                 let silent = voice.fade <= 0.0
                     || (voice.env < SILENT
                         && (voice.stage == Stage::Release
                             || (voice.stage == Stage::Sustain && sustain < SILENT)));
                 if ended || silent {
                     voice.active = false;
-                } else if newest.is_none_or(|(age, _)| voice.age > age) {
-                    newest = Some((voice.age, voice.pos));
+                } else if newest.is_none_or(|(age, _, _)| voice.age > age) {
+                    newest = Some((voice.age, voice.pos, frames.len().max(1) as f32));
                 }
             }
             let level = gain * self.volume * self.expression;
@@ -641,7 +931,7 @@ impl Instrument for SamplerInstrument {
             *out_l = l * level * pan_l;
             *out_r = r * level * pan_r;
         }
-        let playhead = newest.map_or(-1.0, |(_, pos)| (pos as f32 / len).clamp(0.0, 1.0));
+        let playhead = newest.map_or(-1.0, |(_, pos, len)| (pos as f32 / len).clamp(0.0, 1.0));
         self.shared
             .playhead
             .store(playhead.to_bits(), Ordering::Relaxed);
@@ -654,6 +944,10 @@ impl Instrument for SamplerInstrument {
         }
         self.refresh_params();
         let note = note.min(127);
+        if self.zones.is_some() {
+            self.start_zone_voices(note, velocity);
+            return;
+        }
         if self.params.mono {
             let had_held = self.held_len > 0;
             self.push_held(note);
@@ -787,6 +1081,8 @@ impl Instrument for SamplerInstrument {
 
     fn reset(&mut self) {
         self.voices = [Voice::default(); SLOTS];
+        self.seq = [0; 128];
+        self.rng = self.zone_seed();
         self.held_len = 0;
         self.sustain_pedal = false;
         self.bend_st = 0.0;
@@ -1091,5 +1387,121 @@ mod tests {
         s.control_change(64, 0);
         render(&mut s, RATE as usize);
         assert_eq!(s.active_voices(), 0);
+    }
+
+    fn flat(len: usize, value: f32) -> Arc<[StereoFrame]> {
+        (0..len)
+            .map(|_| StereoFrame {
+                left: value,
+                right: value,
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn zone(
+        frames: Arc<[StereoFrame]>,
+        key: (u8, u8),
+        velocity: (u8, u8),
+        round_robin: (u8, u8),
+    ) -> SamplerZoneSample {
+        SamplerZoneSample {
+            frames,
+            key_low: key.0,
+            key_high: key.1,
+            vel_low: velocity.0,
+            vel_high: velocity.1,
+            root_note: 60,
+            gain: 1.0,
+            tune_st: 0.0,
+            group: round_robin.0,
+            seq_position: round_robin.1,
+        }
+    }
+
+    fn zoned(
+        zones: Vec<SamplerZoneSample>,
+        mode: daw_core::RoundRobinMode,
+        seed: u32,
+    ) -> SamplerInstrument {
+        SamplerInstrument::new(RATE, None, SamplerShared::new(SamplerParams::default()))
+            .with_zones(Some(Arc::new(SamplerZoneSet::new(zones, mode, seed))))
+    }
+
+    fn newest_zone(s: &SamplerInstrument) -> Option<u16> {
+        s.voices
+            .iter()
+            .filter(|voice| voice.active)
+            .max_by_key(|voice| voice.age)
+            .and_then(|voice| voice.zone)
+    }
+
+    #[test]
+    fn zones_pick_by_inclusive_key_and_velocity_boundaries() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 63), (0, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (64, 127), (0, 1)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        s.note_on(59, 100);
+        assert_eq!(s.active_voices(), 0, "below the key range");
+        s.note_on(61, 100);
+        assert_eq!(s.active_voices(), 0, "above the key range");
+        s.note_on(60, 63);
+        assert_eq!(newest_zone(&s), Some(0), "top of the low velocity layer");
+        s.all_notes_off();
+        s.reset();
+        s.note_on(60, 64);
+        assert_eq!(
+            newest_zone(&s),
+            Some(1),
+            "bottom of the high velocity layer"
+        );
+    }
+
+    #[test]
+    fn zone_round_robin_cycles_and_restarts_after_reset() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (1, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (0, 127), (1, 2)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(0));
+        s.all_notes_off();
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(1));
+        s.all_notes_off();
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(0), "the cycle wraps");
+        s.reset();
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(0), "reset restarts the cycle");
+    }
+
+    #[test]
+    fn seeded_zone_round_robin_renders_identically_after_reset() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (1, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (0, 127), (1, 2)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Random, 7);
+        let mut pass = |s: &mut SamplerInstrument| {
+            let mut audio = Vec::new();
+            for _ in 0..8 {
+                s.note_on(60, 100);
+                let mut l = vec![0.0; 512];
+                let mut r = vec![0.0; 512];
+                s.render(&mut l, &mut r);
+                audio.extend(l);
+                s.all_notes_off();
+                s.render(&mut [0.0; 64], &mut [0.0; 64]);
+            }
+            audio
+        };
+        let first = pass(&mut s);
+        s.reset();
+        let second = pass(&mut s);
+        assert_eq!(first, second, "the same saved performance renders twice");
     }
 }
