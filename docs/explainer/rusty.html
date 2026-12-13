@@ -1259,16 +1259,16 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
 </div>
 <div class="part-toc"><div class="row"><span class="no">30</span><a class="t" href="#tour-arrangement">Arrangement and Session</a><span class="pg">38</span></div><div class="row"><span class="no">31</span><a class="t" href="#tour-piano">Piano roll and Drum Rack</a><span class="pg">39</span></div><div class="row"><span class="no">32</span><a class="t" href="#tour-channel">CHANNEL, Mixer and Master</a><span class="pg">40</span></div><div class="row"><span class="no">33</span><a class="t" href="#tour-settings">Settings and step sequencer</a><span class="pg">41</span></div><div class="row"><span class="no">34</span><a class="t" href="#tour-beatfx">Beat FX</a><span class="pg">42</span></div><div class="row"><span class="no">35</span><a class="t" href="#ch-contributing">Before you change Rusty</a><span class="pg">43</span></div><div class="row"><span class="no">36</span><a class="t" href="#ch-glossary">Glossary</a><span class="pg">44</span></div><div class="row"><span class="no">37</span><a class="t" href="#ch-colour">Colour tokens</a><span class="pg">46</span></div><div class="row"><span class="no">38</span><a class="t" href="#ch-type">Type, grid and reproduction</a><span class="pg">47</span></div><div class="row"><span class="no">39</span><a class="t" href="#ch-sources">Sources and verification</a><span class="pg">48</span></div></div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>37</b></div></section><section class="page" id="tour-arrangement"><div class="kicker">30 · Screen tour</div><h1>Arrangement and Session.</h1>
 <div class="shot-pair">
-  <div><div class="shot"><img src="img/arrangement.jpg" alt="Rusty Arrangement view playing the Ember Night showcase"></div><div class="cap"><b>Arrangement</b> · playing · top bar, Library, timeline, automation lane and step sequencer</div></div>
-  <div><div class="shot"><img src="img/session.jpg" alt="Rusty Session view with clips looping and the mixer open"></div><div class="cap"><b>Session</b> · all clips looping · scene grid, sends and master meter</div></div>
+  <div><div class="shot"><img src="img/arrangement.jpg" alt="Rusty Arrangement view playing the Ember Night showcase"></div><div class="cap"><b>Arrangement</b> · playing · top bar, Library, timeline with loop bracket, and the step sequencer</div></div>
+  <div><div class="shot"><img src="img/session.jpg" alt="Rusty Session view with scene 1 launched and the mixer open"></div><div class="cap"><b>Session</b> · scene 1 launched · scene grid above, mixer below</div></div>
 </div>
 <div class="cols c3" style="margin-top:4mm">
   <div class="panel"><h2>Top bar</h2><p>ARR / SES / MIX, transport, position, tempo, TAP, BEATS/BAR and BEAT VALUE, GRID, SNAP, Settings, output, project name, SAVE, stereo master meter and scope. The old swing knob is gone.</p></div>
   <div class="panel"><h2>Timeline</h2><p>Clip lanes, volume and pan automation, loop bracket, zoom and seek. Clip bodies seek on release; trim edges and drags do not. The step sequencer opens for a drum clip.</p></div>
   <div class="panel"><h2>Session</h2><p>Scenes launch on the chosen grid. Every cell is an independent persisted slot; LOOPING is the active state. Mixer strips expose sends and the selected track.</p></div>
 </div>
-<p class="note" style="margin-top:2mm">Captured from the compiled app at 5f67737, 2× scale, 1540×940 logical window. No audio claim is made from a screenshot.</p>
-<div class="src">App capture 3 Dec 2026 · main 5f67737</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>38</b></div></section><section class="page" id="tour-piano"><div class="kicker">31 · Screen tour</div><h1>Piano roll and Drum Rack.</h1>
+<p class="note" style="margin-top:2mm">Captured from the compiled app at be5cb5e on 13 December 2026, 2× scale, 1540×940 logical window (the Channel view in a taller window). The pictures show the final retouched design; the text of this edition is still pinned to 5f67737. No audio claim is made from a screenshot.</p>
+<div class="src">App capture 13 Dec 2026 · build be5cb5e</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>38</b></div></section><section class="page" id="tour-piano"><div class="kicker">31 · Screen tour</div><h1>Piano roll and Drum Rack.</h1>
 <div class="shot-pair">
   <div><div class="shot"><img src="img/piano.jpg" alt="Rusty piano roll with a Keys clip, scale controls and velocity lane"></div><div class="cap"><b>Piano roll</b> · Keys clip · scale, fold, grid, groove and velocity lane</div></div>
   <div><div class="shot"><img src="img/drumrack2-detail.jpg" alt="Rusty Drum Rack device with pads, waveform and per-pad swing"></div><div class="cap"><b>Drum Rack</b> · Boom Kit · pads, sample view, tune/decay/gain/pan and swing</div></div>
@@ -1279,10 +1279,10 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
   <div class="panel"><h2>Drum Rack</h2><p>16 pads, choke groups, four voices per pad, per-pad swing and a dedicated step grid. The step sequencer is a view of the clip, not a second pattern store.</p></div>
 </div>
 <p class="note" style="margin-top:2mm">The Keys clip shows the piano roll on the left; the Drum Rack is the CHANNEL view of the Drums track. Both are the same build.</p>
-<div class="src">App capture 3 Dec 2026 · main 5f67737</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>39</b></div></section><section class="page" id="tour-channel"><div class="kicker">32 · Screen tour</div><h1>CHANNEL, Mixer and Master.</h1>
+<div class="src">App capture 13 Dec 2026 · build be5cb5e</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>39</b></div></section><section class="page" id="tour-channel"><div class="kicker">32 · Screen tour</div><h1>CHANNEL, Mixer and Master.</h1>
 <div class="shot-pair">
   <div><div class="shot"><img src="img/channel-tall-detail.jpg" alt="Rusty CHANNEL view of the Bells track with FM-1, Guitar Reverb and Delay"></div><div class="cap"><b>CHANNEL</b> · Bells · FM-1, Guitar Reverb and DELAY in signal order</div></div>
-  <div><div class="shot"><img src="img/mixer.jpg" alt="Rusty mixer with seven tracks, a return and a master meter"></div><div class="cap"><b>Mixer</b> · seven tracks, A Return and MASTER · sends, level and peak</div></div>
+  <div><div class="shot"><img src="img/mixer.jpg" alt="Rusty mixer with six track strips and a master meter"></div><div class="cap"><b>Mixer</b> · six tracks and MASTER · fader, meter and pan knob per strip</div></div>
 </div>
 <div class="cols c3" style="margin-top:4mm">
   <div class="panel"><h2>Signal order</h2><p>CHANNEL shows only what is on the selected track, in order: input or instrument, native effects, plug-in inserts, then the fader and send taps. Drop a device to append it.</p></div>
@@ -1290,9 +1290,9 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
   <div class="panel"><h2>Master</h2><p>The top bar shows real stereo peaks and a master scope. The master strip shows two peak bars. Both are fed by the engine, not by a UI animation.</p></div>
 </div>
 <p class="note" style="margin-top:2mm">The Beat FX card on the next page is the DELAY insert visible at the bottom of the CHANNEL shot.</p>
-<div class="src">App capture 3 Dec 2026 · main 5f67737</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>40</b></div></section><section class="page" id="tour-settings"><div class="kicker">33 · Screen tour</div><h1>Settings and step sequencer.</h1>
+<div class="src">App capture 13 Dec 2026 · build be5cb5e</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>40</b></div></section><section class="page" id="tour-settings"><div class="kicker">33 · Screen tour</div><h1>Settings and step sequencer.</h1>
 <div class="shot-pair">
-  <div><div class="shot"><img src="img/settings-audio-detail.jpg" alt="Rusty Settings window, AUDIO section"></div><div class="cap"><b>Settings</b> · AUDIO · driver, sample rate, buffer and live status</div></div>
+  <div><div class="shot"><img src="img/settings-audio-detail.jpg" alt="Rusty Settings window, AUDIO section"></div><div class="cap"><b>Settings</b> · AUDIO · driver, sample rate and buffer</div></div>
   <div><div class="shot"><img src="img/steps-detail3.jpg" alt="Rusty step sequencer with pad rows, steps and velocity strip"></div><div class="cap"><b>Step sequencer</b> · pad rows, steps, groove, swing and velocity</div></div>
 </div>
 <div class="cols c3" style="margin-top:4mm">
@@ -1301,9 +1301,9 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
   <div class="panel"><h2>Groove</h2><p>PROJECT reads the saved swing. Per-pad swing can replace it for that pad’s notes, marked S on the pad. COMMIT writes the result into the clip.</p></div>
 </div>
 <p class="note" style="margin-top:2mm">Settings is opened by the top-bar key, Ctrl+, or F3 (DEVICES). The step view opens for a drum clip and remembers the last choice.</p>
-<div class="src">App capture 3 Dec 2026 · main 5f67737</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>41</b></div></section><section class="page" id="tour-beatfx"><div class="kicker">34 · Screen tour</div><h1>Beat FX.</h1>
+<div class="src">App capture 13 Dec 2026 · build be5cb5e</div><div class="folio"><span>RUSTY · ARCHITECTURE EXPLAINER · EDITION 02</span><b>41</b></div></section><section class="page" id="tour-beatfx"><div class="kicker">34 · Screen tour</div><h1>Beat FX.</h1>
 <div class="shot" style="width:96%;margin:0 auto 2mm"><img src="img/beatfx2.jpg" alt="Rusty DELAY beat effect card with tempo sync, time, feedback and wet knobs"></div>
-<div class="cap"><b>DELAY</b> · 1/8 dotted · 375 ms · 42% feedback · 40% wet · ping-pong below</div>
+<div class="cap"><b>DELAY</b> · sync 1/8 dotted · 35% feedback · 30% wet · ping-pong, high-pass and low-pass below</div>
 <div class="cols c3" style="margin-top:3mm">
   <div class="panel"><h2>One card, real DSP</h2><p>DELAY, FILTER, SATURATOR, LIMITER and BITCRUSH share the same effect-card grammar and the same lock-free parameter bank as EQ and COMP.</p></div>
   <div class="panel"><h2>What the knobs do</h2><p>SYNC chooses a note value or FREE; TIME is milliseconds when free; FEEDBACK and WET are percentages. The LCD shows the synced value and feedback.</p></div>
@@ -1473,7 +1473,7 @@ h3{font-family:"Plex";font-weight:500;letter-spacing:0;text-transform:none;font-
       <tr><td>17–19</td><td><code>graph.rs</code>; <code>studio_sends.rs</code>; <code>monitor.rs</code></td></tr>
       <tr><td>20–25</td><td><code>FEATURE_MATRIX.md</code>; <code>KNOWN_LIMITATIONS.md</code>; source modules</td></tr>
       <tr><td>26–29</td><td>fresh test run; <code>examples/stress.rs</code>; <code>PROGRESS.md</code>; <code>INDEX.md</code></td></tr>
-      <tr><td>30–34</td><td>compiled app at <code>5f67737</code>, 2× scale</td></tr>
+      <tr><td>30–34</td><td>compiled app at <code>be5cb5e</code> (13 Dec 2026), 2× scale; text pinned at <code>5f67737</code></td></tr>
     </table>
   </div>
   <div>
