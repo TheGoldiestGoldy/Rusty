@@ -1,10 +1,12 @@
 # Recorded catalogue expansion status (brief 400-C)
 
-Status on 13 December 2026: **expansion deferred**. The verified baseline is 279 candidate recorded patches (the 400-A audit result; none is called accepted until the 400-B playback sweeps pass) in 11 of 15 installed packs. The 400 to 500 target is not reached (gap of 121 to the low end) and no number above 279 is claimed. No new source is approved and nothing was downloaded.
+Status on 13 December 2026: **batch 1 admitted and checked**. Johnny approved the download of the 23 leads, each subject to its licence check. All 23 passed the licence read at a pinned commit (LICENSE file CC0 1.0 or CC BY 4.0, no NC or ND wording). 22 were added to `CONTENT_SOURCES.json`, fetched, built and hash-verified (0 missing, 0 changed). Karoryfer Scarypiano was left out because its samples are the University of Iowa piano run through a processor, not a plain recording. The catalogue now lists 379 patches. `rusty-sfz-check` and the acceptance rules give **290 candidates** (up from 279), 61 needs_review and 28 rejected. The 400 to 500 target is **not reached** (gap of 110 to the low end).
+
+Why so few of the new patches count: 19 of the 22 packs use SFZ opcodes the multisampler does not play yet (CC-driven filters, LFOs, envelopes, curves), so the rules mark them needs_review rather than candidate. Their samples are installed and verified. Four Headroom Piano programs and the Shinyguitar main program failed to load in the checker (ARIA-only mapping, and a `$sample_dir` define set only by the Sforzando bank). Only Emilyguitar (4), Pastabass (4) and D. Smolken Double Bass (3) added candidates. No acceptance rule was relaxed. Playing the needs_review patches faithfully needs engine work on those opcodes, a separate brief.
 
 ## Verified baseline
 
-`docs/catalogue/recorded-baseline-v1.json` lists every installed pack with its pinned revision, licence, `pack.json` and `index.json` SHA-256, installed bytes, and candidate and rejected patch counts. It also lists the nine excluded rows (five rejected by the 400-A audit, four skipped because upstream ships no samples) with their reasons. Regenerate or check it with `python3 tools/content/rusty_baseline_ledger.py --check docs/catalogue/recorded-baseline-v1.json`. Every source in `CONTENT_SOURCES.json` is already installed, so the registry cannot supply more patches.
+`docs/catalogue/recorded-baseline-v1.json` lists every installed pack with its pinned revision, licence, `pack.json` and `index.json` SHA-256, installed bytes, and candidate and rejected patch counts. It also lists the nine excluded rows (five rejected by the 400-A audit, four skipped because upstream ships no samples) with their reasons. Regenerate or check it with `python3 tools/content/rusty_baseline_ledger.py --check docs/catalogue/recorded-baseline-v1.json`. 
 
 ## Gaps by family (candidate patches)
 
