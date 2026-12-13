@@ -4217,24 +4217,26 @@ impl Studio {
 
     /// Loading through the File menu and through --project shares one path.
     /// Invalid or missing files leave the current project intact.
-    fn load_project_path(&mut self, path: PathBuf) {
+    /// Return whether the project opened writable and without an error.
+    /// Nonfatal repair warnings still go to the footer.
+    fn load_project_path(&mut self, path: PathBuf) -> bool {
         if self.session_performance.is_some() {
             self.error =
                 Some("finish the arrangement recording before opening another project".into());
-            return;
+            return false;
         }
         self.midi_close_outputs();
         if self.recorder.is_some() {
             self.error =
                 Some("finish and save the current wav take before opening another project.".into());
-            return;
+            return false;
         }
         let (project, read_only, warnings) = match Self::read_project_file(&path) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.status = "operation failed".into();
                 self.error = Some(error);
-                return;
+                return false;
             }
         };
         self.cancel_input_calibration();
@@ -4262,6 +4264,7 @@ impl Studio {
         }
         self.install_project(path, project, media, missing);
         self.write_own_lock();
+        let opened_writable = read_only.is_none() && self.error.is_none();
         if let Some(reason) = read_only {
             let mut shown = reason.clone();
             for warning in &warnings {
@@ -4273,6 +4276,7 @@ impl Studio {
         } else if !warnings.is_empty() {
             self.error = Some(warnings.join(" "));
         }
+        opened_writable
     }
 
     /// Resolve portable frozen media and the earlier writer's project-prefixed paths.

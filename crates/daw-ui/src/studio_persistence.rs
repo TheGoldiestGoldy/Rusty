@@ -1197,14 +1197,15 @@ impl Studio {
         self.recover_list=Some(list);
     }
 
-    fn recover_from(&mut self, path: PathBuf) {
-        self.load_project_path(path.clone());
-        if self.error.is_none(){
-            self.project_path=None; // Save As, don't overwrite recovery file accidentally.
-            self.dirty=true;
-            self.write_own_lock();
-            self.status=format!("recovered {}; use save as to keep it",path.display());
+    fn recover_from(&mut self, path: PathBuf) -> bool {
+        if !self.load_project_path(path.clone()) {
+            return false;
         }
+        self.project_path = None; // Save As, don't overwrite recovery file accidentally.
+        self.dirty = true;
+        self.write_own_lock();
+        self.status = format!("recovered {}; use save as to keep it", path.display());
+        true
     }
 
     fn recover_window(&mut self, ctx: &egui::Context) {
@@ -1282,16 +1283,14 @@ impl Studio {
 
     fn recover_session(&mut self, session: &StaleSession) {
         let Some(newest) = session.newest.clone() else { return };
-        self.recover_from(newest.path);
-        if self.error.is_none() {
+        if self.recover_from(newest.path) {
             self.release_stale_lock(session);
         }
     }
 
     fn open_session_read_only(&mut self, session: &StaleSession) {
         let Some(path) = session.lock.path.clone() else { return };
-        self.load_project_path(path);
-        if self.error.is_none() {
+        if self.load_project_path(path) {
             self.read_only = Some(if session.live {
                 "This project is still open in another Rusty window. This window is read-only."
                     .into()
@@ -1318,8 +1317,7 @@ impl Studio {
             self.error = Some(error);
             return;
         }
-        self.recover_from(newest.path);
-        if self.error.is_none() {
+        if self.recover_from(newest.path) {
             self.release_stale_lock(session);
             self.start_save_with_media(target, true);
         }
