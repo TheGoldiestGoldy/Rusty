@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 13 December 2026: Recorded catalogue baseline (brief 400-C)
+
+- Add `docs/catalogue/recorded-baseline-v1.json`: every installed pack with its pinned revision, licence, hashes and accepted patch count (279 recorded patches), plus the nine excluded rows with reasons. `tools/content/rusty_baseline_ledger.py --check` keeps it in step with the catalogue.
+- Add a dry run of 25 candidate repositories and the expansion status. Growth toward 400 patches waits on a source and size decision; nothing was downloaded.
+
 ## 12 December 2026: Beats warp mode (brief 240 slice 7)
 
 - Audio clips gain a `beats` warp mode. It cuts the clip at its transients and plays every slice at its original speed and pitch from its warped position, with 5 ms fades between cut slices and a looped, fading tail where a slice has time to spare. It follows the stretch ratio, follow tempo and saved warp maps. At ratio 1 it renders exactly like the unwarped clip.
