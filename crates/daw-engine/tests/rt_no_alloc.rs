@@ -1535,6 +1535,47 @@ fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
 }
 
 #[test]
+fn dense_sampler_group_bursts_do_not_allocate() {
+    let frames: std::sync::Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.1,
+            right: 0.1
+        };
+        128
+    ]
+    .into();
+    let zones = (1..=255)
+        .map(|group| daw_engine::SamplerZoneSample {
+            frames: frames.clone(),
+            key_low: 60,
+            key_high: 72,
+            vel_low: 1,
+            vel_high: 127,
+            root_note: 60,
+            gain: 1.0,
+            tune_st: 0.0,
+            group,
+            seq_position: 1,
+            region: None,
+            one_shot: false,
+        })
+        .collect();
+    let set = std::sync::Arc::new(daw_engine::SamplerZoneSet::new(
+        zones,
+        daw_core::RoundRobinMode::Random,
+        7,
+    ));
+    let mut sampler =
+        SamplerInstrument::new(48_000, None, SamplerShared::new(SamplerParams::default()))
+            .with_zones(Some(set));
+    assert_no_alloc(|| {
+        for hit in 0..128 {
+            sampler.note_on(60 + (hit % 13) as u8, 100);
+        }
+    });
+}
+
+#[test]
 fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbacks() {
     use daw_core::{Clip, ClipKind, MidiClip, MidiNote, MusicalTime, PPQ, TempoMap};
     use daw_engine::session::{
@@ -2448,6 +2489,103 @@ fn multisampler_notes_pedal_and_release_triggers_are_allocation_free() {
         inst.all_notes_off();
         inst.reset();
     });
+}
+
+#[test]
+fn wrapped_multisampler_stop_and_seek_restart_random_layers_without_allocating() {
+    use daw_core::{BuiltinInstrument, MultiSamplerState};
+    use daw_engine::instruments::AutomatedInstrument;
+    use daw_engine::multisample::{
+        MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared, ZoneSample,
+    };
+    use std::sync::Arc;
+
+    let rate = 48_000;
+    let parsed = daw_core::sfz::parse_sfz(
+        "<region> sample=low.wav key=60 lorand=0 hirand=0.52\n\
+         <region> sample=high.wav key=60 lorand=0.52 hirand=1",
+        &mut |_| None,
+    )
+    .unwrap();
+    let sample = |path: &str, value| ZoneSample {
+        path: path.into(),
+        data: vec![value; 128].into(),
+        channels: 1,
+        rate,
+        frames: 128,
+        file_loop: None,
+    };
+    let set = Arc::new(MultiSampleSet::from_parts(
+        "random layers",
+        parsed.regions.into_iter().zip([0, 1]).collect(),
+        vec![sample("low.wav", -12_000), sample("high.wav", 12_000)],
+    ));
+    // Keep the gain smoother at unity so the PCM comparison isolates the layer.
+    let state = MultiSamplerState {
+        gain: 1.0,
+        ..MultiSamplerState::default()
+    };
+    let instrument = MultiSamplerInstrument::new(rate, set, MultiSamplerShared::new(&state));
+    let mut device = BuiltinInstrument::multisampler(state);
+    device.uid = 42;
+    let mut node = NodeSpec::midi(7);
+    node.source = Source::SoundFont {
+        instrument: AutomatedInstrument::wrap(&device, Box::new(instrument)),
+    };
+    let mut builder = GraphBuilder::new(rate);
+    builder.add_node(node).add_node(NodeSpec::master(99));
+    builder.route(7, 99, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+
+    let hit = |control: &mut daw_engine::Controller, engine: &mut daw_engine::RenderEngine| {
+        control.immediate(EngineCommand::Play).unwrap();
+        control
+            .immediate(EngineCommand::NoteOn {
+                node: 7,
+                note: 60,
+                velocity: 127,
+            })
+            .unwrap();
+        let mut block = [0.0; 512];
+        assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
+        block
+    };
+
+    // The first two RNG draws fall on opposite sides of the SFZ split.
+    let first = hit(&mut control, &mut engine);
+    assert!(first.iter().any(|&sample| sample > 0.01));
+    assert!(
+        hit(&mut control, &mut engine)
+            .iter()
+            .any(|&sample| sample < -0.01)
+    );
+    control.immediate(EngineCommand::Stop).unwrap();
+    assert!(
+        hit(&mut control, &mut engine) == first,
+        "first hit after Stop"
+    );
+    assert!(
+        hit(&mut control, &mut engine)
+            .iter()
+            .any(|&sample| sample < -0.01)
+    );
+    control
+        .immediate(EngineCommand::Seek { project_frame: 0 })
+        .unwrap();
+    assert!(
+        hit(&mut control, &mut engine) == first,
+        "first hit after Seek"
+    );
+    assert!(
+        hit(&mut control, &mut engine)
+            .iter()
+            .any(|&sample| sample < -0.01)
+    );
+    control.seek_arrangement(0, 1).unwrap();
+    assert!(
+        hit(&mut control, &mut engine) == first,
+        "first hit after an Arrangement seek"
+    );
 }
 
 #[test]

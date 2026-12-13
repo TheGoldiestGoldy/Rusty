@@ -1,5 +1,25 @@
 # Rusty changelog
 
+## 13 December 2026: Final UI retouch, part 5: thirty different track colours (brief 310)
+
+- Owner request: at least four variations of every colour, so a session with thirty channels still shows a different colour on each channel.
+- Default track colours: the five colours (bone, ember, amber, cobalt, hot ember) now have six shades each, hand-picked and kept inside their own colour family (lighter, deeper, warmer, cooler, muted). That is thirty different colours before the cycle repeats.
+- The five colours still cycle fastest, so neighbouring tracks always differ. The first five tracks keep their old colours. Group and return buses stay ash. Saved per-track colour choices are untouched.
+- Applies to the arrangement rows and clips, mixer strips, the session grid and piano roll ghost notes.
+- Test: `thirty_default_track_colours_are_all_different` checks all thirty are distinct and bright enough for the black clip names.
+- Limits: the five-colour picker for markers and clips is a separate list and is unchanged.
+
+## 13 December 2026: Final UI retouch, part 4: website, manual and material (brief 310)
+
+- Owner request: bring the website, the manual and everything else that showed the old design in line with the new one.
+- Every picture on the website tour, in the manual and in the architecture explainer is recaptured from the merged readability build (`be5cb5e`, merged as `c355e82`): the dot-matrix wordmark, bone text, boxed lamp-red keys, cobalt hover and knob rings, knobs and fader wheels. The 30 November images, which showed the earlier all-orange design, are removed.
+- The tour video, the GIF, the social card and the icon are re-recorded from the same build.
+- Website and manual: the design section, the page nav, the keys and the knob lab use the new rules (bone text, lamp-red boxed keys, ember for live, cobalt accent). The timeline gains a 13 December entry.
+- README and docs: design wording updated (no more "orange text" or "OLED preset display"); `docs/SCREENSHOTS.md` leads with a dated 13 December set and marks older sets as historical.
+- Explainer: pictures and captions refreshed and labelled with the capture build; its text stays pinned at the Edition 02 baseline, which is stated on each screen-tour page.
+- Capture pipeline (`scripts/showcase/`): runs on a private display with a disposable home folder and a private audio sink, copies the project for each launch, and stops only the program it started. The showcase project generator now adds a Delay after the Bells reverb so the Channel pictures show a real chain.
+- Limits: captured on a headless X display with a null audio sink. The pictures show appearance, not sound. The Settings status row is cropped out because a loaded capture machine counts dropouts into it.
+
 ## 13 December 2026: Final UI retouch, part 3: readability (brief 310)
 
 - Owner feedback: all-orange text was hard to read. The theme no longer paints every default text orange.

@@ -29,6 +29,22 @@ mod backup_tests {
         daw_core::project_to_json(project, false).unwrap()
     }
 
+    fn bytes_with_invalid_zone(mut project: Project) -> Vec<u8> {
+        project.tracks[0].instrument = Some(BuiltinInstrument::sampler(Default::default()));
+        let mut saved: serde_json::Value = serde_json::from_slice(&bytes_of(&project)).unwrap();
+        saved["tracks"][0]["instrument"]["sampler"]["zones"] = serde_json::json!([{
+            "sample": {"type": "file", "path": "piano.wav"},
+            "key_low": 80,
+            "key_high": 72
+        }]);
+        serde_json::to_vec(&saved).unwrap()
+    }
+
+    fn bytes_with_missing_audio_and_invalid_zone(mut project: Project, missing: PathBuf) -> Vec<u8> {
+        project.tracks[0].clips.push(audio_clip(100, missing));
+        bytes_with_invalid_zone(project)
+    }
+
     fn audio_clip(id: u64, path: PathBuf) -> Clip {
         Clip {
             id,
@@ -89,6 +105,25 @@ mod backup_tests {
         assert_eq!(fs::read(&truncated).unwrap(), truncated_bytes[..truncated_bytes.len() / 2]);
         assert!(leftover.is_file());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_repaired_autosave_still_requires_save_as() {
+        let root = profile("repair-autosave");
+        let path = root.join("autosave-100.rusty");
+        let bytes = bytes_with_missing_audio_and_invalid_zone(project_named("Recovered kit", 1), root.join("missing.wav"));
+        fs::write(&path, &bytes).unwrap();
+
+        let mut studio = studio_in(&root);
+        studio.recover_from(path.clone());
+        assert_eq!(studio.project.name, "Recovered kit");
+        let warning = studio.error.as_deref().unwrap();
+        assert!(warning.contains("key range 80..=72"), "{warning}");
+        assert!(warning.contains("unavailable"), "{warning}");
+        assert_eq!(studio.missing_media.len(), 1);
+        assert!(studio.project_path.is_none() && studio.dirty, "recovery must require Save As");
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -310,6 +345,46 @@ mod backup_tests {
     }
 
     #[test]
+    fn a_template_shows_sampler_repairs_alongside_media_errors() {
+        let root = profile("template-sampler-repair");
+        let mut studio = studio_in(&root);
+        let mut project = project_named("Repair kit", 1);
+        project.tracks[0].name = "Keys".into();
+        let sample = root.join("broken.wav");
+        fs::write(&sample, b"invalid audio").unwrap();
+        let mut audio = Track::new(2, "Audio", TrackKind::Audio);
+        audio.clips.push(audio_clip(3, sample.clone()));
+        project.tracks.push(audio);
+
+        let template = TemplateEntry {
+            slug: "Repair-kit".into(),
+            name: "Repair kit".into(),
+            project: root.join("Templates/Repair-kit/Repair-kit.rusty"),
+        };
+        fs::create_dir_all(template.project.parent().unwrap()).unwrap();
+        let template_bytes = bytes_with_invalid_zone(project);
+        fs::write(&template.project, &template_bytes).unwrap();
+
+        studio.instantiate_template(&template).unwrap();
+        assert!(studio.project_path.is_none() && studio.dirty);
+        let sampler = studio.project.tracks[0]
+            .instrument.as_ref().unwrap()
+            .sampler.as_ref().unwrap();
+        assert!(sampler.zones.is_empty());
+        let message = studio.error.as_deref().unwrap();
+        assert!(message.contains("audio file(s) unavailable"), "{message}");
+        assert!(message.contains("Keys") && message.contains("key range 80..=72"), "{message}");
+
+        let instance = studio.template_instance.clone();
+        fs::remove_file(sample).unwrap();
+        let error = studio.instantiate_template(&template).unwrap_err();
+        assert!(error.contains("Template media is missing:"), "{error}");
+        assert_eq!(studio.template_instance, instance);
+        assert_eq!(fs::read(&template.project).unwrap(), template_bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_template_refuses_to_save_when_its_media_is_missing_and_leaves_no_folder() {
         let root = profile("template-missing");
         let mut studio = studio_in(&root);
@@ -435,7 +510,8 @@ mod backup_tests {
     fn opening_a_live_session_read_only_leaves_its_lock_alone() {
         let root = profile("live-readonly");
         let saved = root.join("Live.rusty");
-        fs::write(&saved, bytes_of(&project_named("Live", 1))).unwrap();
+        let bytes = bytes_with_missing_audio_and_invalid_zone(project_named("Live", 1), root.join("missing.wav"));
+        fs::write(&saved, &bytes).unwrap();
         let mut studio = studio_in(&root);
         let parent = std::os::unix::process::parent_id();
         let owner = lock(parent, process_start_time(parent).unwrap(), "Live", Some(saved.clone()));
@@ -446,7 +522,13 @@ mod backup_tests {
         write_lock_file(&dir, &owner);
         let session = StaleSession { dir: dir.clone(), lock: owner.clone(), newest: None, live: true };
         studio.open_session_read_only(&session);
+        assert!(studio.error.as_deref().unwrap().contains("key range 80..=72"));
+        assert!(studio.error.as_deref().unwrap().contains("unavailable"));
+        assert_eq!(studio.missing_media.len(), 1);
         assert!(studio.read_only.is_some(), "{:?}", studio.error);
+        studio.start_save(saved.clone());
+        assert!(studio.save_job.is_none(), "read-only must disallow overwriting");
+        assert_eq!(fs::read(saved).unwrap(), bytes);
         assert_eq!(read_session_lock(&dir).as_ref(), Some(&owner));
         studio.release_own_lock();
         assert_eq!(read_session_lock(&dir).as_ref(), Some(&owner));

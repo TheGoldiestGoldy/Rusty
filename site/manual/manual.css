@@ -212,3 +212,19 @@ footer.end div { border-top: var(--w) solid var(--edge); padding-top: 22px; disp
 
 pre.cmd { margin: 0 0 22px; padding: 18px 20px; border: var(--w) solid var(--edge); overflow-x: auto; max-width: 68ch; }
 pre.cmd code { color: var(--bone); font-size: 14.5px; line-height: 1.7; }
+
+/* Lamp keys and cobalt (13 Dec 2026): mirrors the app's rules. Pressable text is
+   a bold lamp-red box, ember marks the lit or current item, cobalt is hover. */
+:root { --lamp: #fa3c32; --cobalt: #4c7dff; --cobalt-lo: #0a122c; --ember-lo: #3a1407; }
+.key { color: var(--lamp); font-weight: 700; border-color: #42424a; }
+.key:hover { border-color: var(--cobalt); background: var(--cobalt-lo); color: var(--bone); }
+.key.ember { color: #000; border-color: var(--ember); }
+.key.ember:hover { background: var(--ember-hi); border-color: var(--ember-hi); color: #000; }
+.bar nav a { color: var(--lamp); font-weight: 700; border: 1.5px solid #42424a; border-radius: 4px; padding: 3px 9px; }
+.bar nav a:hover { color: var(--bone); border-color: var(--cobalt); background: var(--cobalt-lo); }
+.bar nav a[aria-current] { color: var(--ember); background: var(--ember-lo); border: 1.5px solid var(--ember); }
+/* The knob lab's rings cycle through the app's control colours, in the app's order. */
+.lab-cell:nth-child(1) .knob-fill { stroke: var(--cobalt); }
+.lab-cell:nth-child(2) .knob-fill { stroke: var(--amber); }
+.lab-cell:nth-child(3) .knob-fill { stroke: var(--bone); }
+.lab-cell:nth-child(4) .knob-fill { stroke: var(--ember); }

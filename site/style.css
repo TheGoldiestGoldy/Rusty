@@ -459,3 +459,15 @@ h3, .device-name, .wordmark.small { color: var(--phos); text-shadow: var(--glow-
 .topbar nav a:hover { color: var(--bone); }
 .lcd, .stats > *, .btn, .key { overflow: hidden; }
 @media (prefers-reduced-motion: reduce) { * { text-shadow: none !important; } }
+
+/* Lamp keys and cobalt (13 Dec 2026): the same rules as the app. Black glass,
+   bone text, every pressable thing a bold boxed lamp-red key, ember for what is
+   lit, cobalt for the pointer. Primary buttons stay solid ember. */
+:root { --lamp: #fa3c32; --cobalt: #4c7dff; --cobalt-lo: #0a122c; }
+.btn, .key { background: var(--void); color: var(--lamp); border: 1.5px solid #42424a; font-weight: 700; }
+.btn:hover, .key:hover { background: var(--cobalt-lo); border-color: var(--cobalt); color: var(--bone); }
+.btn.ember, .key.ember { background: var(--ember); border-color: var(--ember); color: #000; }
+.btn.ember:hover, .key.ember:hover { background: var(--ember-hi); border-color: var(--ember-hi); color: #000; }
+.key[aria-pressed="true"], .key.on { background: var(--ember); border-color: var(--ember); color: #000; }
+.topbar nav a:not(.key) { color: var(--lamp); text-shadow: none; border: 1.5px solid #42424a; border-radius: 4px; padding: 4px 9px; font-weight: 700; }
+.topbar nav a:not(.key):hover { color: var(--bone); border-color: var(--cobalt); background: var(--cobalt-lo); }

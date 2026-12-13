@@ -7,7 +7,7 @@ the archived 49-page A4 landscape booklet. The canonical HTML now includes a dat
 | Path | What it is |
 |---|---|
 | `rusty.html` | The complete booklet: 51 pages, inline SVG diagrams, internal links, print CSS. |
-| `img/` | Ten screenshots of the compiled app at `main 5f67737`. |
+| `img/` | Ten screenshots of the compiled app, recaptured 13 December 2026 at `be5cb5e` (the text is still pinned to `main 5f67737`). |
 | `fonts/` | Courier Prime Regular/Bold, Archivo Medium, Archivo Expanded ExtraBold and IBM Plex Mono Regular/Medium, plus their SIL Open Font License files. |
 | `README.md` | This file. |
 
@@ -47,22 +47,24 @@ pdftoppm -r 80 -png rusty-architecture-explainer.pdf page
 
 ## Screenshot capture
 
-The ten images were taken from the release build at `5f67737` under Xvfb at
-2× scale (1540×940 logical window), using the repository's showcase project
-with a DELAY and FILTER added and a return track for the mixer view. The window
-was captured with `import -window` and cropped to remove the status bar. The
-captures are visual evidence only: the headless container had no physical audio
-device, so no listening or latency claim is made from them.
+The ten images were recaptured on 13 December 2026 from the release build at
+`be5cb5e` (the final UI retouch) with `scripts/showcase/capture.sh`: a private
+X11 display, a disposable home folder, 2× scale and a 1540×940 logical window
+(1540×1300 for the Channel view so nothing is clipped), using the generated
+*Ember Night* showcase project, which has a Guitar Reverb and a Delay on the
+Bells track. The first edition's images, taken at `5f67737`, showed the earlier
+design. The captures are visual evidence only: the capture machine used a null
+audio sink, so no listening or latency claim is made from them.
 
 Files and what they show:
 
 - `cover-timeline2.jpg` — Arrangement lanes and playhead (cover crop).
-- `arrangement.jpg` — Arrangement with the step sequencer open.
-- `session.jpg` — Session clips looping, mixer open.
+- `arrangement.jpg` — Arrangement, loop bracket and the step sequencer open.
+- `session.jpg` — Session grid with scene 1 launched, mixer open.
 - `piano.jpg` — Piano roll, scale controls and velocity lane.
 - `channel-tall-detail.jpg` — CHANNEL view: FM-1, Guitar Reverb, DELAY.
-- `mixer.jpg` — seven tracks, a return and the master.
-- `drumrack2-detail.jpg` — Drum Rack pads and COMP.
+- `mixer.jpg` — six tracks and the master.
+- `drumrack2-detail.jpg` — Drum Rack pads and per-pad controls.
 - `settings-audio-detail.jpg` — Settings > AUDIO.
 - `steps-detail3.jpg` — step sequencer.
 - `beatfx2.jpg` — DELAY beat-effect card.

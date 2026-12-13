@@ -92,8 +92,8 @@ cd Rusty
   <h3>choose your audio</h3>
   <p>Open Settings with <kbd>Ctrl</kbd> <kbd>,</kbd> and pick a driver on the audio page. Rusty talks to ALSA, PulseAudio and JACK, and you can choose the sample rate and buffer size to trade latency against safety. Smaller buffers answer faster; larger buffers forgive a busy computer.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="img/settings-audio-detail.jpg" alt="Rusty settings, audio page: driver, sample rate, buffer size and live status"></div>
-    <figcaption>Settings, audio. Driver, rate and buffer live together, with the live status beside them.</figcaption>
+    <div class="frame"><img loading="lazy" src="img/settings-audio-detail.jpg" alt="Rusty settings, audio page: driver, sample rate and buffer size"></div>
+    <figcaption>Settings, audio. Driver, sample rate and buffer size live together.</figcaption>
   </figure>
   <p>Plug in a MIDI keyboard or an audio interface and open <kbd>F3</kbd> for the devices page. Rusty lists every input it can see and lets you say which one feeds the selected track.</p>
 </section>
@@ -101,7 +101,7 @@ cd Rusty
 <!-- 02 -->
 <section class="chap" id="window">
   <header class="chap-head"><span class="chap-no">02</span><h2>the window</h2></header>
-  <p class="lede">Four areas, one rule: colour means something. True black everywhere, and ember orange only where something is live.</p>
+  <p class="lede">Four areas, one rule: colour means something. True black everywhere. Text is bone white, anything you can press is a bold lamp-red box, ember orange marks what is live, and cobalt blue is where your pointer is.</p>
 
   <figure class="wide">
     <div class="frame"><img loading="lazy" src="../media/closeup-dashboard.png" width="3080" height="200" alt="The top bar: transport keys, segmented readouts for position, time, tempo and meter, and a live output scope"></div>
@@ -109,7 +109,7 @@ cd Rusty
   </figure>
 
   <h3>the top bar</h3>
-  <p>Transport keys, segmented readouts for position, time, tempo and meter, and a live output scope beside a peak meter. The view keys switch between Arrangement, Session and Mixer, and the add keys create audio, MIDI and group tracks. Whatever your pointer rests on is explained in the readout beside the transport.</p>
+  <p>The dot-matrix RUSTY. logo, transport keys, segmented readouts for position, time, tempo and meter, and a live output scope beside a peak meter. The view keys switch between Arrangement, Session and Mixer, and the add keys create audio, MIDI and group tracks. Whatever your pointer rests on is explained in the readout beside the transport.</p>
 
   <h3>the library</h3>
   <p>Instruments, effects, plug-ins, samples, presets and MIDI tools, sorted into categories, with a search box on <kbd>Ctrl</kbd> <kbd>F</kbd>. Click to audition; drag onto a track to use. Dropping a sample on a drum pad loads it. Dropping an effect on a track puts it in the chain.</p>
@@ -185,7 +185,7 @@ cd Rusty
   </div>
   <p>PNO-1, EPN-1, SYN-1 and FM-1 are Rust ports of the MIT-licensed mda Piano, ePiano, JX10 and DX10, credited in the repository. SoundFont (.sf2) banks load into a 16-channel engine; Rusty does not ship a bank, so point it at one you already own.</p>
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="../media/closeup-syn1.png" width="2570" height="880" alt="The SYN-1 synth panel with a dot-matrix preset display and rows of orange-ringed knobs"></div>
+    <div class="frame"><img loading="lazy" src="../media/closeup-syn1.png" width="2570" height="880" alt="The SYN-1 synth panel with a dot-matrix preset display and rows of knobs ringed in cobalt, amber, bone and ember"></div>
     <figcaption>SYN-1: preset display, paged knobs and a keyboard strip you can play with the mouse.</figcaption>
   </figure>
 
@@ -251,7 +251,7 @@ cd Rusty
   <p class="lede">Arrangement is a song. Session is a playground: a grid of clips you launch live, in time, in any order.</p>
 
   <figure class="wide">
-    <div class="frame"><img loading="lazy" src="../media/session.png" width="3080" height="1880" alt="The Session grid: tracks as columns, scenes as rows, clips looping in orange"></div>
+    <div class="frame"><img loading="lazy" src="../media/session.png" width="3080" height="1880" alt="The Session grid: tracks as columns, scenes as rows, clips looping in ember"></div>
     <figcaption>The Session grid. Tracks run down the columns and scenes across the rows.</figcaption>
   </figure>
   <p>Click a slot to launch a clip, or a scene button to launch the whole row. Launches wait for the next bar, quarter note or sixteenth note, whichever you chose, and swap with a short fade so there are no clicks. Stop a single track or everything at once.</p>

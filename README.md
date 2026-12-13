@@ -5,7 +5,7 @@
 # Rusty
 
 **A free, native music workstation for Linux, written in Rust.**<br>
-OLED black, one ember accent, and every control within reach.
+True black, ember orange for what is live, lamp-red keys you can see are pressable, a cobalt accent, and every control within reach.
 
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-ff5a1f?style=flat-square&labelColor=000)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-eeebe4?style=flat-square&labelColor=000)](docs/RUSTY_DESKTOP_INSTALL.md)
@@ -48,11 +48,11 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 <table>
 <tr>
 <td width="50%"><img src="site/media/closeup-dashboard.png" alt="The top dashboard: transport keys, segmented LCD readouts and a live output scope"></td>
-<td width="50%"><img src="site/media/closeup-syn1.png" alt="The SYN-1 analog poly synth panel with its OLED preset display and orange knobs"></td>
+<td width="50%"><img src="site/media/closeup-syn1.png" alt="The SYN-1 analog poly synth panel with its dot-matrix preset display and cobalt, amber, bone and ember knobs"></td>
 </tr>
 <tr>
-<td><b>The dashboard.</b> Transport keys, segmented LCD readouts for position, time, tempo and meter, and a live output scope. Hover anything and a small readout explains it.</td>
-<td><b>Built-in instruments.</b> SYN-1, FM-1, EPN-1 and PNO-1 ship inside the app, each with presets, an OLED display and a playable keyboard strip.</td>
+<td><b>The dashboard.</b> The dot-matrix RUSTY. logo, transport keys, segmented LCD readouts for position, time, tempo and meter, and a live output scope. Hover anything and a small readout explains it.</td>
+<td><b>Built-in instruments.</b> SYN-1, FM-1, EPN-1 and PNO-1 ship inside the app, each with presets, a dot-matrix display and a playable keyboard strip.</td>
 </tr>
 <tr>
 <td><img src="site/media/closeup-drumrack.png" alt="The drum rack: sixteen pads with LEDs"></td>
@@ -75,7 +75,7 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 <td><img src="site/media/session.png" alt="The Session grid with clip slots and scenes"></td>
 </tr>
 <tr>
-<td><b>Mixer.</b> Segmented meters that follow the faders, with groups, mute and solo. Every meter reads real peaks.</td>
+<td><b>Mixer.</b> Hardware-style faders with segmented meters beside them, a pan knob on every strip, groups, mute and solo. Every meter reads real peaks.</td>
 <td><b>Session grid.</b> Clip slots and scenes for jamming, quantized to the bar, alongside the arrangement.</td>
 </tr>
 </table>
@@ -84,7 +84,7 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 
 ## The thinking behind it
 
-**One colour means "this matters".** The screen is true OLED black. Ember orange appears only where something is live: the playhead, the selected clip, a lit key, a moving meter. Your eye goes straight to the music. We call the design language *Ember/Grid*. It takes cues from hardware instruments, and every part of it is our own.
+**Colour means something.** The screen is true OLED black with no grey panels. Text is bone white. Every key you can press is a bold lamp-red box, so you can see what is clickable without hunting. Ember orange appears where something is live: the playhead, the selected clip, a lit key, a moving meter. Cobalt blue is where your pointer is. Knobs and fader wheels replace sliders. Your eye goes straight to the music. We call the design language *Ember/Grid*. It takes cues from hardware instruments, and every part of it is our own.
 
 **Read it like hardware.** Numbers that matter live in segmented LCD readouts. Keys light when they're on. Devices draw their own response curves and needles. The goal is an interface you can read across the room.
 

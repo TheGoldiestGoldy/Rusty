@@ -15,7 +15,7 @@ Rusty ships four playable instruments and five drum kits that need no SoundFont,
 ## Using them
 
 - Click **ADD** on a row to put the device on the selected MIDI track, or drag a row or one of its presets onto a track.
-- The panel has an OLED preset display (‹ › steps through presets, an amber **EDITED** tag shows unsaved tweaks), page buttons, eight knobs per page and a keyboard strip. Shift-drag for fine control, double-click a knob to reset it.
+- The panel has a dot-matrix preset display (‹ › steps through presets, an amber **EDITED** tag shows unsaved tweaks), page buttons, eight knobs per page and a keyboard strip. Shift-drag for fine control, double-click a knob to reset it.
 - Knob values are saved with the project (`native_params` on the track's instrument) and reach the audio thread through lock-free atomics, so turning a knob never rebuilds the graph or allocates in the audio callback.
 - Drum kits load through the Drum Rack. Hats share a choke group by default.
 

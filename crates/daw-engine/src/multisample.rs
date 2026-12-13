@@ -1096,6 +1096,13 @@ impl Instrument for MultiSamplerInstrument {
         self.seq = [0; 128];
         self.rng = RNG_SEED;
     }
+
+    fn reset_performance(&mut self) {
+        // Stop/Seek restarts round robin and the seeded random layers; the
+        // voices are already released by `all_notes_off`.
+        self.seq = [0; 128];
+        self.rng = RNG_SEED;
+    }
 }
 
 impl MultiSamplerInstrument {
