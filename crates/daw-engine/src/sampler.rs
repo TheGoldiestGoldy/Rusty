@@ -47,6 +47,24 @@ const FILTER_ENV_OCT: f32 = 5.0;
 const LFO_PITCH_ST: f32 = 2.0;
 const LFO_FILTER_OCT: f32 = 2.0;
 
+/// The `index`-th set bit of a 256-bit round-robin position set (0-based),
+/// counting from position 1. Returns 0 when the set is empty, which the
+/// caller never selects because it only indexes `0..count`.
+fn nth_position(positions: &[u64; 4], mut index: u32) -> u8 {
+    for (word, bits) in positions.iter().enumerate() {
+        let set = bits.count_ones();
+        if index < set {
+            let mut remaining = *bits;
+            for _ in 0..index {
+                remaining &= remaining - 1;
+            }
+            return (word as u8) * 64 + remaining.trailing_zeros() as u8;
+        }
+        index -= set;
+    }
+    0
+}
+
 /// Playback settings as the audio thread uses them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplerParams {
@@ -222,8 +240,6 @@ pub struct SamplerZoneSet {
     pub round_robin: daw_core::RoundRobinMode,
     /// Seed of the random round robin; a saved performance renders the same.
     pub seed: u32,
-    /// Longest round-robin position per group, so a cycle wraps correctly.
-    group_len: [u8; 256],
     /// Non-empty groups, so note-on does not scan all 256.
     groups: Vec<u8>,
 }
@@ -234,7 +250,6 @@ impl Default for SamplerZoneSet {
             zones: Vec::new(),
             round_robin: daw_core::RoundRobinMode::Cycle,
             seed: 0,
-            group_len: [0; 256],
             groups: Vec::new(),
         }
     }
@@ -246,23 +261,44 @@ impl SamplerZoneSet {
         round_robin: daw_core::RoundRobinMode,
         seed: u32,
     ) -> Self {
-        let mut group_len = [0_u8; 256];
+        // Defence in depth for states built in memory: a zone whose inclusive
+        // bounds are reversed can never answer a note, and a round-robin
+        // position of zero is not reachable, so both are dropped here as well
+        // as refused by `SamplerState::validate` on load and save.
+        let zones: Vec<SamplerZoneSample> = zones.into_iter().filter(Self::usable).collect();
+        let mut present = [false; 256];
         for zone in &zones {
-            if zone.group != 0 {
-                let len = &mut group_len[usize::from(zone.group)];
-                *len = (*len).max(zone.seq_position);
-            }
+            present[usize::from(zone.group)] = true;
         }
         let groups = (1..=255)
-            .filter(|group| group_len[*group] > 0)
+            .filter(|group| present[*group])
             .map(|group| group as u8)
             .collect();
         Self {
             zones,
             round_robin,
             seed,
-            group_len,
             groups,
+        }
+    }
+
+    /// Whether this zone can ever answer a note.
+    fn usable(zone: &SamplerZoneSample) -> bool {
+        if zone.key_low > zone.key_high || zone.vel_low > zone.vel_high {
+            return false;
+        }
+        if zone.group != 0 && zone.seq_position == 0 {
+            return false;
+        }
+        match zone.region {
+            Some((start, end)) => {
+                start.is_finite()
+                    && end.is_finite()
+                    && (0.0..1.0).contains(&start)
+                    && (0.0..=1.0).contains(&end)
+                    && end > start
+            }
+            None => true,
         }
     }
 }
@@ -541,18 +577,44 @@ impl SamplerInstrument {
         self.rng
     }
 
-    fn round_robin_position(&mut self, note: u8, group: u8) -> u32 {
-        let (mode, len) = match self.zones.as_ref() {
-            Some(set) => (set.round_robin, set.group_len[usize::from(group)]),
-            None => return 1,
+    /// Position offered by `group` for this hit, chosen from the positions
+    /// that actually answer `note`/`velocity`.
+    ///
+    /// Cycling over `1..=max` would step into a hole left by a deleted layer,
+    /// or into a position whose zone only covers another key range, and the
+    /// hit would be silent. Indexing the distinct live positions skips the
+    /// hole instead. Returns `None` when no zone of the group answers the hit.
+    fn round_robin_position(
+        &mut self,
+        note: u8,
+        velocity: u8,
+        group: u8,
+        zone_set: &SamplerZoneSet,
+    ) -> Option<u8> {
+        let mut positions = [0_u64; 4];
+        let mut any = false;
+        for zone in &zone_set.zones {
+            if zone.group != group
+                || note < zone.key_low
+                || note > zone.key_high
+                || velocity < zone.vel_low
+                || velocity > zone.vel_high
+            {
+                continue;
+            }
+            any = true;
+            let position = usize::from(zone.seq_position);
+            positions[position / 64] |= 1 << (position % 64);
+        }
+        if !any {
+            return None;
+        }
+        let count = positions.iter().map(|word| word.count_ones()).sum::<u32>();
+        let index = match zone_set.round_robin {
+            daw_core::RoundRobinMode::Cycle => self.seq[usize::from(note)] % count,
+            daw_core::RoundRobinMode::Random => self.random() % count,
         };
-        if len <= 1 {
-            return 1;
-        }
-        match mode {
-            daw_core::RoundRobinMode::Cycle => (self.seq[usize::from(note)] % u32::from(len)) + 1,
-            daw_core::RoundRobinMode::Random => 1 + self.random() % u32::from(len),
-        }
+        Some(nth_position(&positions, index))
     }
 
     /// Pitch step for one voice: zones map from their own root, the legacy
@@ -747,9 +809,14 @@ impl SamplerInstrument {
         let Some(set) = self.zones.clone() else {
             return false;
         };
-        let mut positions = [0_u32; 256];
+        // One chosen round-robin position per group, always taken from the
+        // positions that answer this note and velocity, so a sparse group or
+        // a layer limited to another key range cannot produce a silent hit.
+        let mut positions = [0_u8; 256];
         for &group in &set.groups {
-            positions[usize::from(group)] = self.round_robin_position(note, group);
+            if let Some(position) = self.round_robin_position(note, velocity, group, &set) {
+                positions[usize::from(group)] = position;
+            }
         }
         let mut matched = [0_u16; 256];
         let mut count = 0;
@@ -760,8 +827,7 @@ impl SamplerInstrument {
             if velocity < zone.vel_low || velocity > zone.vel_high {
                 continue;
             }
-            if zone.group != 0 && positions[usize::from(zone.group)] != u32::from(zone.seq_position)
-            {
+            if zone.group != 0 && positions[usize::from(zone.group)] != zone.seq_position {
                 continue;
             }
             if count == matched.len() {
@@ -1973,5 +2039,92 @@ mod tests {
         s.reset();
         let second = pass(&mut s);
         assert_eq!(first, second, "the same saved performance renders twice");
+    }
+
+    /// A deleted middle layer leaves positions {1, 3}. Cycling over the old
+    /// 1..=max range stepped into the hole and played silence; every hit must
+    /// now start a voice.
+    #[test]
+    fn sparse_round_robin_positions_never_play_a_silent_hit() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (1, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (0, 127), (1, 3)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        let mut hits = Vec::new();
+        for _ in 0..4 {
+            s.all_notes_off();
+            render(&mut s, 2_400);
+            s.note_on(60, 100);
+            assert_eq!(s.active_voices(), 1, "every hit starts a voice");
+            hits.push(newest_zone(&s));
+        }
+        assert_eq!(
+            hits,
+            vec![Some(0), Some(1), Some(0), Some(1)],
+            "the live positions cycle in order, skipping the hole"
+        );
+    }
+
+    /// Overlapping key ranges in one group: a position whose zone only answers
+    /// another key must never be selected for this key.
+    #[test]
+    fn round_robin_positions_follow_the_key_range_of_each_layer() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (1, 1)),
+            zone(flat(4_800, 0.25), (62, 62), (0, 127), (1, 2)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        for _ in 0..4 {
+            s.all_notes_off();
+            render(&mut s, 2_400);
+            s.note_on(60, 100);
+            assert_eq!(newest_zone(&s), Some(0), "only position 1 answers key 60");
+            s.all_notes_off();
+            render(&mut s, 2_400);
+            s.note_on(62, 100);
+            assert_eq!(newest_zone(&s), Some(1), "only position 2 answers key 62");
+        }
+    }
+
+    /// The velocity boundary narrows a group the same way, and random mode
+    /// never lands on a missing position.
+    #[test]
+    fn seeded_random_round_robin_skips_positions_outside_the_hit() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 63), (1, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (64, 127), (1, 3)),
+            zone(flat(4_800, 0.75), (60, 60), (64, 127), (1, 4)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Random, 11);
+        for _ in 0..32 {
+            s.all_notes_off();
+            render(&mut s, 2_400);
+            s.note_on(60, 127);
+            let zone = newest_zone(&s);
+            assert!(
+                matches!(zone, Some(1) | Some(2)),
+                "random only picks positions that answer this velocity: {zone:?}"
+            );
+        }
+    }
+
+    /// The engine boundary drops zones that can never match, even if a state
+    /// reached it without project validation.
+    #[test]
+    fn zone_set_drops_ranges_that_can_never_match() {
+        let zones = vec![
+            zone(flat(4_800, 0.1), (65, 60), (0, 127), (0, 1)),
+            zone(flat(4_800, 0.2), (60, 60), (0, 127), (1, 0)),
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (0, 1)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        assert_eq!(
+            s.zones.as_ref().unwrap().zones.len(),
+            1,
+            "unmatched ranges and position zero are dropped"
+        );
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(0));
     }
 }
