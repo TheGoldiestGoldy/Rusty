@@ -30,6 +30,10 @@ pub struct LoadedProject {
     /// viewing, but saving over that file would drop data this build does
     /// not understand, so the caller must not overwrite it.
     pub read_only: Option<String>,
+    /// Non-fatal repairs made while opening, such as dropping a saved
+    /// SAMPLER zone that could never play. The project is usable; the caller
+    /// should show these so the dropped layer is not a silent loss.
+    pub warnings: Vec<String>,
 }
 
 /// The version recorded in a parsed project document.
@@ -296,14 +300,13 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
             .iter()
             .try_for_each(|track| track.validate_warp_maps())?;
         project.validate_racks().map_err(rack_error)?;
-        project
-            .validate_samplers()
-            .map_err(|error| sampler_error(&error))?;
+        let warnings = sampler_warnings(&mut project);
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
             file_version: CURRENT_SCHEMA_VERSION,
             read_only: None,
+            warnings,
         });
     }
     let value: Value =
@@ -319,9 +322,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
             .iter()
             .try_for_each(|track| track.validate_warp_maps())?;
         project.validate_racks().map_err(rack_error)?;
-        project
-            .validate_samplers()
-            .map_err(|error| sampler_error(&error))?;
+        let warnings = sampler_warnings(&mut project);
         repair_project_device_uids(&mut project);
         return Ok(LoadedProject {
             project,
@@ -329,6 +330,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
             read_only: Some(format!(
                 "This project was saved by a newer Rusty (format {file_version}; this one reads up to {CURRENT_SCHEMA_VERSION}). It is open read-only. Use Save As and choose a different path to make a copy with only the fields this Rusty understands."
             )),
+            warnings,
         });
     }
     let value = migrate(value, file_version)?;
@@ -339,14 +341,13 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         .iter()
         .try_for_each(|track| track.validate_warp_maps())?;
     project.validate_racks().map_err(rack_error)?;
-    project
-        .validate_samplers()
-        .map_err(|error| sampler_error(&error))?;
+    let warnings = sampler_warnings(&mut project);
     repair_project_device_uids(&mut project);
     Ok(LoadedProject {
         project,
         file_version,
         read_only: None,
+        warnings,
     })
 }
 
@@ -373,13 +374,19 @@ fn rack_error(reason: &str) -> String {
     )
 }
 
-/// A project whose saved SAMPLER zones or slices are invalid is refused
-/// whole, exactly like a damaged rack: loading it would silently drop layers
-/// and a save would make that loss permanent.
-fn sampler_error(reason: &str) -> String {
-    format!(
-        "This project has an invalid SAMPLER zone or slice ({reason}), so it was not opened. The file is unchanged."
-    )
+/// Repair saved SAMPLER state while opening and return the single warning to
+/// show, if anything had to be dropped. The project stays openable; saving
+/// still refuses invalid state, so a dead mapping never becomes permanent.
+fn sampler_warnings(project: &mut Project) -> Vec<String> {
+    let dropped = project.repair_samplers();
+    if dropped.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "This project had SAMPLER zones or slices that could never play ({}). They were dropped so the project still opens; the file on disk is unchanged, and saving writes the repaired project.",
+            dropped.join("; ")
+        )]
+    }
 }
 
 pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, String> {

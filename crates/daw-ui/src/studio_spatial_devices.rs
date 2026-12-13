@@ -805,7 +805,7 @@ mod spatial_device_tests {
             assert_eq!(ir, contained);
             assert!(ir.is_file());
         }
-        let (reopened, _) = Studio::read_project_file(&copy).unwrap();
+        let (reopened, _, _) = Studio::read_project_file(&copy).unwrap();
         assert_eq!(
             reopened.master.effects[0].spatial.response.path(),
             Some(contained.as_path())

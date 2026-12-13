@@ -740,7 +740,7 @@ impl Studio {
     /// File → New from Template: a fresh unsaved project with its own media
     /// copies and its own object IDs. The template itself is only read.
     fn instantiate_template(&mut self, template: &TemplateEntry) -> Result<(), String> {
-        let (mut project, read_only) = Self::read_project_file(&template.project)?;
+        let (mut project, read_only, _warnings) = Self::read_project_file(&template.project)?;
         if let Some(reason) = read_only {
             return Err(reason);
         }

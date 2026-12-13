@@ -446,6 +446,79 @@ impl crate::model::Project {
     pub fn validate_samplers(&self) -> Result<(), String> {
         validate_tracks_samplers(&self.tracks)
     }
+
+    /// Drop persisted SAMPLER zones and slices that can never play, naming the
+    /// track that owned each one.
+    ///
+    /// Loading repairs instead of refusing: a file written by an older or
+    /// externally edited build stays openable, while saving still validates so
+    /// a dead mapping never becomes permanent. The file on disk is not
+    /// modified here.
+    pub fn repair_samplers(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        for track in &mut self.tracks {
+            let mut dropped = Vec::new();
+            if let Some(device) = track.instrument.as_mut() {
+                repair_sampler_device(device, &mut dropped);
+            }
+            for rack in &mut track.racks {
+                let _ = rack.try_visit_native_instruments_mut(&mut |device| {
+                    repair_sampler_device(device, &mut dropped);
+                    Ok::<(), ()>(())
+                });
+            }
+            if !dropped.is_empty() {
+                notes.push(format!(
+                    "track \"{}\" SAMPLER: {}",
+                    track.name,
+                    dropped.join("; ")
+                ));
+            }
+        }
+        notes
+    }
+}
+
+fn repair_sampler_device(
+    device: &mut crate::instruments::BuiltinInstrument,
+    dropped: &mut Vec<String>,
+) {
+    if let Some(state) = device.sampler.as_mut() {
+        dropped.extend(state.drop_invalid());
+    }
+}
+
+impl SamplerState {
+    /// Remove every zone and slice that fails validation, returning one
+    /// reason per removed entry. Used only when opening a project.
+    pub fn drop_invalid(&mut self) -> Vec<String> {
+        let mut dropped = Vec::new();
+        let zones = std::mem::take(&mut self.zones);
+        self.zones = zones
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, zone)| match zone.validate() {
+                Ok(()) => Some(zone),
+                Err(error) => {
+                    dropped.push(format!("zone {}: {error}", index + 1));
+                    None
+                }
+            })
+            .collect();
+        let slices = std::mem::take(&mut self.slices);
+        self.slices = slices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, slice)| match slice.validate() {
+                Ok(()) => Some(slice),
+                Err(error) => {
+                    dropped.push(format!("slice {}: {error}", index + 1));
+                    None
+                }
+            })
+            .collect();
+        dropped
+    }
 }
 
 #[cfg(test)]
@@ -583,10 +656,11 @@ mod tests {
         }
     }
 
-    /// A project with a reversed zone range is refused on save and on load,
-    /// and the error names the track. Valid zones keep saving and loading.
+    /// A reversed zone range is refused on save, while a file that already
+    /// contains one still opens: the dead zone is dropped, the warning names
+    /// the track and the exact range, and the repaired project saves again.
     #[test]
-    fn invalid_persisted_sampler_zones_are_refused_on_save_and_load() {
+    fn invalid_persisted_sampler_zones_are_dropped_on_load_and_refused_on_save() {
         use crate::instruments::BuiltinInstrument;
         use crate::model::{Project, Track, TrackKind};
         use crate::time::Tempo;
@@ -600,9 +674,14 @@ mod tests {
         track.instrument = Some(BuiltinInstrument::sampler(state.clone()));
         project.tracks.push(track);
 
-        // Valid state: saves and reloads.
+        // Valid state: saves and reloads without a repair warning.
         let bytes = crate::project_to_json(&project, false).unwrap();
         let loaded = crate::load_project_bytes(&bytes).unwrap();
+        assert!(
+            loaded.warnings.is_empty(),
+            "a valid project opens clean: {:?}",
+            loaded.warnings
+        );
         assert_eq!(
             loaded.project.tracks[0].instrument,
             project.tracks[0].instrument
@@ -616,16 +695,34 @@ mod tests {
         assert!(error.contains("Keys"), "the error names the track: {error}");
         assert!(error.contains("key range 80..=72"), "exact reason: {error}");
 
-        // The same damage in a saved file is refused at load, not accepted.
+        // The same damage already in a file keeps the project openable: the
+        // dead zone is dropped and the warning says so.
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         value["tracks"][0]["instrument"]["sampler"]["zones"][0]["key_low"] = 80.into();
         let damaged = serde_json::to_vec(&value).unwrap();
-        let error = crate::load_project_bytes(&damaged).unwrap_err();
-        assert!(error.contains("Keys"), "load names the track: {error}");
-        assert!(
-            error.contains("not opened"),
-            "load explains the refusal: {error}"
+        let loaded = crate::load_project_bytes(&damaged).unwrap();
+        assert_eq!(
+            loaded.warnings.len(),
+            1,
+            "one warning covers the repaired project"
         );
+        let warning = &loaded.warnings[0];
+        assert!(
+            warning.contains("Keys"),
+            "the warning names the track: {warning}"
+        );
+        assert!(
+            warning.contains("key range 80..=72"),
+            "the warning gives the exact range: {warning}"
+        );
+        let sampler = loaded.project.tracks[0]
+            .instrument
+            .as_ref()
+            .and_then(|device| device.sampler.as_ref())
+            .expect("the SAMPLER device stays");
+        assert!(sampler.zones.is_empty(), "the dead zone was dropped");
+        // The repaired project saves, so the user can recover in the app.
+        crate::project_to_json(&loaded.project, false).unwrap();
     }
 
     /// Slices share the same load/save guarantee.

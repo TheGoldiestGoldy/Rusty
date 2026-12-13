@@ -4229,7 +4229,7 @@ impl Studio {
                 Some("finish and save the current wav take before opening another project.".into());
             return;
         }
-        let (project, read_only) = match Self::read_project_file(&path) {
+        let (project, read_only, warnings) = match Self::read_project_file(&path) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.status = "operation failed".into();
@@ -4263,8 +4263,15 @@ impl Studio {
         self.install_project(path, project, media, missing);
         self.write_own_lock();
         if let Some(reason) = read_only {
-            self.error = Some(reason.clone());
+            let mut shown = reason.clone();
+            for warning in &warnings {
+                shown.push(' ');
+                shown.push_str(warning);
+            }
+            self.error = Some(shown);
             self.read_only = Some(reason);
+        } else if !warnings.is_empty() {
+            self.error = Some(warnings.join(" "));
         }
     }
 
@@ -4299,13 +4306,14 @@ impl Studio {
     }
 
     /// Read, parse and validate a project file without touching the Studio.
-    fn read_project_file(path: &Path) -> Result<(Project, Option<String>), String> {
+    fn read_project_file(path: &Path) -> Result<(Project, Option<String>, Vec<String>), String> {
         if !crate::is_native_project_path(path) {
             return Err("open a rusty project with the .rusty extension.".into());
         }
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let loaded = load_project_bytes(&bytes)?;
         let read_only = loaded.read_only;
+        let warnings = loaded.warnings;
         let mut project = loaded.project;
         if project.tracks.iter().any(|track| track.frozen.is_some()) {
             let project_file = std::path::absolute(path)
@@ -4331,7 +4339,7 @@ impl Studio {
         project
             .validate_groups()
             .map_err(|error| format!("invalid project routing: {error}"))?;
-        Ok((project, read_only))
+        Ok((project, read_only, warnings))
     }
 
     /// Every audio file a project references, each once.
