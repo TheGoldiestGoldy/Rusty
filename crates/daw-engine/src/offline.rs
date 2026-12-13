@@ -205,6 +205,7 @@ mod tests {
 
     #[test]
     fn terminal_warp_worker_failure_aborts_checked_export_before_publishing_a_chunk() {
+        let _serial = crate::graph::warp_test_serial();
         use crate::{
             ClipPlayback, LaneClipPlacement, LaneClipSource, WarpMode, WarpParams, WarpedLaneClip,
         };
