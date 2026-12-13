@@ -298,6 +298,7 @@ impl PassFile {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn write_take(
     file: fs::File,
