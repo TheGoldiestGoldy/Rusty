@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! The recorded-instrument catalogue (brief 400-A contract) and the shared
 //! memory budget that gates loading those instruments (brief 400-B).
 //!
