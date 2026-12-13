@@ -1219,12 +1219,11 @@ impl Studio {
                         None => name.on_hover_text(&track.id),
                     };
                     let mut volume = self.factory.volume;
-                    if ui
-                        .add_sized(
-                            [58.0, 15.0],
-                            egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
+                    if eg_fader(ui, &mut volume, 1.0, 0.7, Vec2::new(58.0, 15.0), false, EG_COBALT)
+                        .help(
+                            "PREVIEW VOLUME",
+                            "shared factory preview level. it does not change the project master. wheel nudges it; double-click returns to 70%.",
                         )
-                        .on_hover_text("shared factory preview volume. it does not change the project master.")
                         .changed()
                     {
                         self.factory.volume = volume;

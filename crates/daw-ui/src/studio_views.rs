@@ -1077,10 +1077,13 @@ impl Studio {
                     let end = self.max_project_seconds().max(10.0) as f32;
                     let frame = self.seek_preview_frame.unwrap_or(self.playhead_frame);
                     let mut position = (frame as f32 / self.sample_rate as f32).min(end);
-                    ui.spacing_mut().slider_width = 180.0;
-                    let response = ui.add(egui::Slider::new(&mut position, 0.0..=end)
-                        .show_value(false).trailing_fill(true))
-                        .help("SEEK", "click or drag to move the playhead.");
+                    let mut response = eg_fader(ui, &mut position, end, 0.0, Vec2::new(180.0, 16.0), false, EG_EMBER)
+                        .help("SEEK", "click or drag to move the playhead. the wheel nudges it; double-click returns to the start.");
+                    if response.clicked() && !response.double_clicked() && let Some(pointer) = response.interact_pointer_pos() {
+                        let track = response.rect.shrink2(Vec2::new(6.0, 0.0));
+                        position = ((pointer.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0) * end;
+                        response.mark_changed();
+                    }
                     if response.changed() {
                         self.seek_preview_frame = Some((position as f64 * self.sample_rate as f64) as u64);
                     }
@@ -1381,9 +1384,14 @@ impl Studio {
                 .help("COUNT", "number of tracks and clips in the song.");
             ui.add_space(8.0);
             ui.label(egui::RichText::new("ZOOM").font(eg_mono(9.0)).color(EG_ASH));
-            ui.add(egui::Slider::new(&mut self.zoom, ARRANGE_ZOOM.0..=ARRANGE_ZOOM.1)
-                .logarithmic(true).show_value(false).trailing_fill(true))
-                .help("ZOOM", "timeline zoom. ctrl+scroll also zooms; ctrl+0 resets.");
+            let span = (ARRANGE_ZOOM.1 / ARRANGE_ZOOM.0).ln();
+            let mut zoom_normal = (self.zoom / ARRANGE_ZOOM.0).ln() / span;
+            let unity = (ARRANGE_ZOOM_DEFAULT / ARRANGE_ZOOM.0).ln() / span;
+            if eg_fader(ui, &mut zoom_normal, 1.0, unity, Vec2::new(96.0, 16.0), false, EG_COBALT)
+                .help("ZOOM", "timeline zoom. drag or wheel; ctrl+scroll also zooms; double-click or ctrl+0 resets.")
+                .changed() {
+                self.zoom = (ARRANGE_ZOOM.0 * (zoom_normal * span).exp()).clamp(ARRANGE_ZOOM.0, ARRANGE_ZOOM.1);
+            }
             ui.add_space(8.0);
             if eg_key(ui, "arrangement-fit", Vec2::new(40.0, 18.0), "FIT", false,
                 EgKeyStyle::Toggle)

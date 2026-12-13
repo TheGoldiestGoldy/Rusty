@@ -1,5 +1,14 @@
 # Rusty changelog
 
+## 13 December 2026: Final UI retouch, part 2 (brief 310)
+
+- Faders: the mixer channels, the master, the Session track headers, the transport seek bar, Arrangement zoom, piano-roll velocity, factory preview volume and stepped plug-in parameters are now hardware faders: a black slot with tick marks, a long tick exactly at unity, a black-glass cap whose centre line glows in the control colour, and a level fill. Drag moves the cap with the pointer (Shift is fine), the mouse wheel nudges it 2% a notch without scrolling the panel, and double-click returns to unity (100%, the default zoom, velocity 100, 70% preview, or the start of the song). No egui sliders are left.
+- The seek bar still jumps to a click. A stepped plug-in parameter moves at least one step per wheel notch. Piano velocity keeps a typed 1 to 127 field beside the fader.
+- A fader only reports an edit when the user moved it, so values that do not round-trip exactly never mark the project as changed.
+- The bottom editor opens at 420 px (was 300) so a whole mixer strip, a dozen piano keys and more of each device face fit at the default window size. Drag the grip to change it; double-click resets.
+- Mixer strips are tighter: number and kind share a row, the clip LED sits beside the level readout, and pan sits beside the routing label. The fader takes the height that is left, so the whole strip fits the panel.
+- MIDI FX knobs take their colour by parameter position like every other device face (all were cobalt).
+
 ## 13 December 2026: Final UI retouch, part 1 (brief 310)
 
 - Blue joins orange: the pack's cobalt (#4C7DFF) is the accent for the pointer (hover and focus rings on keys, buttons, combo boxes and library tiles), list selection brackets, links, the pan knobs and control 1 on every device face. Orange stays primary and white secondary.
