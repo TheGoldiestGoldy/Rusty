@@ -1164,6 +1164,26 @@ impl Studio {
                     })
                     .response
                     .on_hover_text("choose a factory kit for the pads, or empty.");
+                // Owner addendum: the live output scope belongs to the rack
+                // header, never to the STEP grid.
+                ui.add_space(10.0);
+                let (scope_rect, scope_response) =
+                    ui.allocate_exact_size(Vec2::new(124.0, 26.0), Sense::hover());
+                let painter = ui.painter_at(scope_rect);
+                painter.rect_filled(scope_rect, 2.0, EG_VOID);
+                painter.rect_stroke(scope_rect, 2.0, Stroke::new(1.0_f32, CHASSIS_EDGE),
+                    egui::StrokeKind::Inside);
+                let live = self.playing || !self.master_meters_idle();
+                self.refresh_master_scope(scope_rect.width().round() as usize, live);
+                let inner = scope_rect.shrink2(Vec2::new(3.0, 8.0));
+                eg_scope(&painter, inner, &self.scope_samples);
+                eg_scanlines(&painter, inner);
+                painter.text(scope_rect.left_top() + Vec2::new(4.0, 3.0),
+                    egui::Align2::LEFT_TOP, "OUT · SCOPE", eg_mono(7.5), EG_ASH);
+                scope_response.on_hover_text("master output waveform, live. the step grid has no scope.");
+                if live {
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
                 if self.native_samples.is_loading() {
                     ui.label(egui::RichText::new("LOADING…").font(eg_mono(9.0)).color(EG_EMBER));
                 }
