@@ -18,6 +18,10 @@ branch `launch/350-drum-pads`, draft PR #141. Base on pickup `e6677e3`; origin/m
 - **Slice 5 finished** (`ebbd853`): `crates/daw-ui/src/studio_steps.rs` ends a step-paint
   stroke on Escape or pointer loss as well as release, keeping one undo step.
   Test `cancel_or_losing_the_pointer_ends_the_paint_stroke`.
+- **Layout and scope** (`e3eb0ac`, `7ccab38`): the pads and sound view stack
+  below 700 px without shrinking pad targets (`pad_editor_sits_beside_wide_and_below_narrow`,
+  mutation-checked), and the live `OUT · SCOPE` master waveform now sits in the DRUM RACK
+  header, never in the STEP grid.
 - **Slice 6 delivered** (`2c4b175`): in `crates/daw-ui/src/studio_drum_rack.rs`, a focusable
   pad grid with the lower-left 3x3 audition map (numeric keypad and QWERTY), printed key
   caps, Tab/Enter activation of the other seven pads, a focus ring, and text-field key
@@ -53,7 +57,6 @@ No physical audition, listening or owner acceptance was possible here.
   README, but native factory kits are in-memory synthesized `DrumKitTone` voices with no
   embedded-WAV path. Porting the creator's character to native synthesis or approving an
   embedded-asset representation is a design/content decision, and the kits need owner listening.
-- The pads and sound view are not yet stacked at narrow widths.
 - No independent exact-head review and no CI run on the final head.
 - The shared `rusty-cargo` target served a stale `daw-core` rlib to one `daw-ui` test build;
   touching `crates/daw-core/src/lib.rs` forced the correct rebuild. Not a source defect, but a
@@ -69,7 +72,8 @@ No physical audition, listening or owner acceptance was possible here.
 ## 6. Git and files
 
 Branch `launch/350-drum-pads` pushed to origin: `f24bb78` (merge), `ebbd853` (slice 5),
-`2c4b175` (slice 6), plus this report. PR #141 remains a draft and is not merged or installed.
+`2c4b175` (slice 6), `6194c48` (first report), `e3eb0ac` (narrow layout), `7ccab38`
+(rack header scope), plus this report update. PR #141 remains a draft and is not merged or installed.
 No other worktree or branch was changed.
 
 ## 7. Instructions for the next agent
