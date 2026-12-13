@@ -2720,13 +2720,17 @@ impl AudioGraph {
     pub fn reset(&mut self) {
         for node in &mut self.nodes {
             node.source.all_notes_off();
-            node.source.reset_performance();
             if let Some(chain) = &mut node.midi_fx {
                 chain.reset();
             }
             node.effects.reset();
         }
         self.reset_controllers();
+        // The sustain reset can trigger SFZ pedal processing and consume a
+        // random draw. Restart the note sequence after controller delivery.
+        for node in &mut self.nodes {
+            node.source.reset_performance();
+        }
         for edge in &mut self.edges {
             edge.delay.clear();
         }

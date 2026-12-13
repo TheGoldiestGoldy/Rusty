@@ -310,6 +310,53 @@ mod backup_tests {
     }
 
     #[test]
+    fn a_template_shows_sampler_repairs_alongside_media_errors() {
+        let root = profile("template-sampler-repair");
+        let mut studio = studio_in(&root);
+        let mut project = project_named("Repair kit", 1);
+        project.tracks[0].name = "Keys".into();
+        project.tracks[0].instrument = Some(BuiltinInstrument::sampler(Default::default()));
+        let sample = root.join("broken.wav");
+        fs::write(&sample, b"invalid audio").unwrap();
+        let mut audio = Track::new(2, "Audio", TrackKind::Audio);
+        audio.clips.push(audio_clip(3, sample.clone()));
+        project.tracks.push(audio);
+
+        let mut saved: serde_json::Value = serde_json::from_slice(&bytes_of(&project)).unwrap();
+        saved["tracks"][0]["instrument"]["sampler"]["zones"] = serde_json::json!([{
+            "sample": {"type": "file", "path": "piano.wav"},
+            "key_low": 80,
+            "key_high": 72
+        }]);
+        let template = TemplateEntry {
+            slug: "Repair-kit".into(),
+            name: "Repair kit".into(),
+            project: root.join("Templates/Repair-kit/Repair-kit.rusty"),
+        };
+        fs::create_dir_all(template.project.parent().unwrap()).unwrap();
+        let template_bytes = serde_json::to_vec(&saved).unwrap();
+        fs::write(&template.project, &template_bytes).unwrap();
+
+        studio.instantiate_template(&template).unwrap();
+        assert!(studio.project_path.is_none() && studio.dirty);
+        let sampler = studio.project.tracks[0]
+            .instrument.as_ref().unwrap()
+            .sampler.as_ref().unwrap();
+        assert!(sampler.zones.is_empty());
+        let message = studio.error.as_deref().unwrap();
+        assert!(message.contains("audio file(s) unavailable"), "{message}");
+        assert!(message.contains("Keys") && message.contains("key range 80..=72"), "{message}");
+
+        let instance = studio.template_instance.clone();
+        fs::remove_file(sample).unwrap();
+        let error = studio.instantiate_template(&template).unwrap_err();
+        assert!(error.contains("Template media is missing:"), "{error}");
+        assert_eq!(studio.template_instance, instance);
+        assert_eq!(fs::read(&template.project).unwrap(), template_bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_template_refuses_to_save_when_its_media_is_missing_and_leaves_no_folder() {
         let root = profile("template-missing");
         let mut studio = studio_in(&root);
