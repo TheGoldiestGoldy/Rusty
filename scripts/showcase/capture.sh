@@ -2,7 +2,8 @@
 # Regenerate every README / tour / manual image, GIF and video from the real app.
 #
 #   cargo build --release --locked -p daw-ui
-#   scripts/showcase/capture.sh [OUT_DIR]     # default: site/media
+#   scripts/showcase/capture.sh OUT_DIR       # a scratch folder; copy what you want into site/media
+#                                             # (the *-full.png files there are intermediates, not published)
 #
 # Needs Xvfb, xdotool, ImageMagick, ffmpeg and pulseaudio (no sound card: the
 # engine plays into a null sink, and recordings take its real output).
@@ -12,7 +13,7 @@
 #   SHOWCASE_PROJECT  an existing showcase project to open   (generated when unset)
 #   DISPLAY_NUM       the private X display                  (:99; the tall pass uses the next one)
 #   SHOWCASE_DIR      scratch directory                      (/tmp/rusty-showcase)
-#   ONLY              stills | tall | video  to run one pass
+#   ONLY              stills | tall | crops | video  to run one pass (crops needs the first two)
 #
 # Coordinates are logical pixels for the default 1540x940 window and the
 # showcase project (Ember Night). The tall pass uses a 1540x1300 window so the
@@ -183,11 +184,36 @@ video() {
     "$OUT/rusty-playing.gif"
 }
 
+# ---------------------------------------------------------------- crops: the published close-ups
+# Cut the files the website, README and manual use out of the full-window
+# captures of passes 1 and 2. Regions are in 2x pixels of those captures.
+crops() {
+  cd "$OUT"
+  for f in automation-full channel-drums-full channel-pad-full piano-full settings-full channel-bells-full steps-full; do
+    [ -f "$f.png" ] || { echo "crops: $f.png missing, run the stills and tall passes first" >&2; return 1; }
+  done
+  cp automation-full.png closeup-automation.png
+  convert channel-drums-full.png -crop 1420x600+510+845 +repage closeup-drumrack.png
+  convert channel-pad-full.png   -crop 1160x700+505+1800 +repage closeup-effects.png
+  convert channel-pad-full.png   -crop 2560x850+515+845 +repage closeup-syn1.png
+  convert piano-full.png         -crop 2570x840+510+1000 +repage closeup-pianoroll.png
+  # Manual figures (the Settings crop stops above the status row, which counts
+  # dropouts on a loaded capture machine).
+  mkdir -p figures
+  convert settings-full.png -crop 1470x660+925+445 +repage -resize 1500x -quality 88 figures/settings-audio-detail.jpg
+  convert channel-bells-full.png -crop 2560x1860+515+665 +repage -resize 1900x -quality 88 figures/channel-tall-detail.jpg
+  convert steps-full.png -crop 2560x1030+520+640 +repage -resize 1800x -quality 88 figures/steps-detail3.jpg
+  convert piano-full.png -resize 2000x -quality 88 figures/piano.jpg
+  convert channel-bells-full.png -crop 840x700+1290+1800 +repage -quality 90 figures/beatfx2.jpg
+  cd "$ROOT"
+}
+
 case "$ONLY" in
   stills) stills ;;
   tall)   tall ;;
   video)  video ;;
-  all)    stills; tall; video ;;
+  crops)  crops ;;
+  all)    stills; tall; crops; video ;;
 esac
 convert "$OUT/arrangement.png" -resize 1200x630^ -gravity north -extent 1200x630 "$OUT/og.png" 2>/dev/null || true
 cp assets/icons/rusty-256.png "$OUT/icon.png"
