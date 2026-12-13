@@ -187,10 +187,13 @@ video() {
 # ---------------------------------------------------------------- crops: the published close-ups
 # Cut the files the website, README and manual use out of the full-window
 # captures of passes 1 and 2. Regions are in 2x pixels of those captures.
-crops() {
+crops() (
+  # A subshell with its own errexit: start_stage turned it off for the script,
+  # and a missing capture must stop the run instead of leaving stale images.
+  set -e
   cd "$OUT"
   for f in automation-full channel-drums-full channel-pad-full piano-full settings-full channel-bells-full steps-full; do
-    [ -f "$f.png" ] || { echo "crops: $f.png missing, run the stills and tall passes first" >&2; return 1; }
+    [ -f "$f.png" ] || { echo "crops: $f.png missing, run the stills and tall passes first" >&2; exit 1; }
   done
   cp automation-full.png closeup-automation.png
   convert channel-drums-full.png -crop 1420x600+510+845 +repage closeup-drumrack.png
@@ -205,15 +208,14 @@ crops() {
   convert steps-full.png -crop 2560x1030+520+640 +repage -resize 1800x -quality 88 figures/steps-detail3.jpg
   convert piano-full.png -resize 2000x -quality 88 figures/piano.jpg
   convert channel-bells-full.png -crop 840x700+1290+1800 +repage -quality 90 figures/beatfx2.jpg
-  cd "$ROOT"
-}
+)
 
 case "$ONLY" in
   stills) stills ;;
   tall)   tall ;;
   video)  video ;;
-  crops)  crops ;;
-  all)    stills; tall; crops; video ;;
+  crops)  crops || exit 1 ;;
+  all)    stills; tall; crops || exit 1; video ;;
 esac
 convert "$OUT/arrangement.png" -resize 1200x630^ -gravity north -extent 1200x630 "$OUT/og.png" 2>/dev/null || true
 cp assets/icons/rusty-256.png "$OUT/icon.png"
