@@ -247,6 +247,8 @@ struct LoadedProject {
     missing: Vec<crate::project_media::MissingMedia>,
     /// Why the file opened read-only (saved by a newer Rusty).
     read_only: Option<String>,
+    /// Non-fatal repairs made while opening (dropped dead SAMPLER layers).
+    warnings: Vec<String>,
 }
 
 /// Decoded-file counter shared with the project worker for the detail line.
@@ -628,8 +630,15 @@ impl Boot {
             self.studio
                 .install_project(loaded.path, loaded.project, loaded.media, loaded.missing);
             if let Some(reason) = loaded.read_only {
-                self.studio.error = Some(reason.clone());
+                let mut shown = reason.clone();
+                for warning in &loaded.warnings {
+                    shown.push(' ');
+                    shown.push_str(warning);
+                }
+                self.studio.error = Some(shown);
                 self.studio.read_only = Some(reason);
+            } else if !loaded.warnings.is_empty() {
+                self.studio.error = Some(loaded.warnings.join(" "));
             }
             self.detail(
                 stage,
@@ -908,7 +917,7 @@ fn load_project_for_boot(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let (project, read_only) =
+    let (project, read_only, warnings) =
         Studio::read_project_file(&path).map_err(|error| format!("could not open {name}: {error}"))?;
     // A damaged manifest must never stop a project from opening. Without a
     // record the file can still be skipped, but relink needs a checksum.
@@ -935,6 +944,7 @@ fn load_project_for_boot(
     }
     Ok(LoadedProject {
         read_only,
+        warnings,
         path,
         project,
         media,

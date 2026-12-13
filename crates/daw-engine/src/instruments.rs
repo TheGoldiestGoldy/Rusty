@@ -41,6 +41,12 @@ pub trait Instrument: Send + fmt::Debug {
     fn channel_pressure(&mut self, _value: u8) {}
     fn all_notes_off(&mut self);
     fn reset(&mut self);
+    /// Transport Stop/Seek. Restart per-performance sequencing state — round
+    /// robin counters and a seeded RNG — so the same saved passage renders the
+    /// same audio twice. The default keeps device behaviour unchanged; voices
+    /// are already stopped by [`Self::all_notes_off`] and settings such as a
+    /// SoundFont preset (which a full `reset` would drop to program 0) stay.
+    fn reset_performance(&mut self) {}
     /// Graph-local native automation, addressed by the persisted device UID.
     /// Non-native sources deliberately have no matching automation target.
     fn automate_native_parameter(&mut self, _device: u64, _param: u16, _value: f32, _frames: u32) {}
@@ -247,6 +253,12 @@ impl Instrument for AutomatedInstrument {
     }
     fn reset(&mut self) {
         self.inner.reset();
+    }
+    fn reset_performance(&mut self) {
+        // The wrapper is what the production graph installs for every native
+        // device (SAMPLER, MULTI-SAMPLER, ...), so Stop/Seek only reaches the
+        // sampler's round robin when this is forwarded.
+        self.inner.reset_performance();
     }
     fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
         if matches!(command & 0xF0, 0x80 | 0x90) && self.curves.iter().any(Option::is_some) {
