@@ -592,7 +592,9 @@ fn select_device(
     };
 
     if backend == Backend::Jack && devices.is_empty() {
-        return Err(DriverError::NoDevice("Check the JACK server and restart audio.".into()));
+        return Err(DriverError::NoDevice(
+            "Check the JACK server and restart audio.".into(),
+        ));
     }
     let mut last_error = format!(
         "{backend:?}: no matching f32 output at {} Hz",
