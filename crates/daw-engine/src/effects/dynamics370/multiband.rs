@@ -155,6 +155,10 @@ pub struct Multiband {
     attack: Ballistic,
     release: Ballistic,
     solo_frames: u32,
+    /// Set by [`Multiband::reset`]: the next frame starts each solo gain at
+    /// that frame's target, as [`Multiband::new`] does, instead of
+    /// continuing a crossfade from before the reset.
+    snap_solo: bool,
 }
 
 impl Multiband {
@@ -176,6 +180,7 @@ impl Multiband {
             attack: Ballistic::new(c.attack_ms, rate),
             release: Ballistic::new(c.release_ms, rate),
             solo_frames: frames_for_ms(SOLO_FADE_MS, rate),
+            snap_solo: false,
         };
         let solo_targets = Self::solo_targets(&c);
         for (band, target) in device.bands.iter_mut().zip(solo_targets) {
@@ -232,6 +237,12 @@ impl Multiband {
         let attack = self.attack.get(c.attack_ms, self.rate);
         let release = self.release.get(c.release_ms, self.rate);
         let solo_targets = Self::solo_targets(&c);
+        if self.snap_solo {
+            self.snap_solo = false;
+            for (band, target) in self.bands.iter_mut().zip(solo_targets) {
+                band.solo = Ramp::new(target);
+            }
+        }
         let mut out = [0.0_f64; 2];
         for (index, band) in self.bands.iter_mut().enumerate() {
             let signal = bands[index];
@@ -267,6 +278,7 @@ impl Multiband {
         self.split_high.reset();
         self.low_allpass.reset();
         self.countdown = 0;
+        self.snap_solo = true;
         for band in &mut self.bands {
             band.level_db = -120.0;
             band.gain_db = 0.0;
@@ -549,6 +561,79 @@ mod tests {
             );
             assert!(all_finite(&out[100..]));
         }
+    }
+
+    /// Reset in the middle of a solo crossfade must not carry the fade:
+    /// from the first frame after reset the device equals a fresh instance
+    /// built with the controls that frame uses.
+    #[test]
+    fn reset_mid_solo_fade_matches_a_fresh_instance() {
+        let solo = |band: Option<usize>| {
+            let mut c = MultibandControls::default();
+            if let Some(band) = band {
+                c.bands[band].solo = true;
+            }
+            c
+        };
+        // (settled controls, controls for the frame before reset,
+        //  controls after reset)
+        let cases = [
+            ("enable mid", solo(None), solo(Some(1)), solo(Some(1))),
+            ("clear mid", solo(Some(1)), solo(None), solo(None)),
+            (
+                "switch mid to high",
+                solo(Some(1)),
+                solo(Some(2)),
+                solo(Some(2)),
+            ),
+            (
+                "switch across reset",
+                solo(None),
+                solo(Some(1)),
+                solo(Some(0)),
+            ),
+        ];
+        for rate in RATES {
+            let fade = frames_for_ms(SOLO_FADE_MS, rate) as usize;
+            for (name, settled, before, after) in cases {
+                let mut used = Multiband::new(rate, &settled);
+                let mut noise = Noise::new(7);
+                for _ in 0..2 * fade {
+                    used.process([noise.next(), noise.next()], &settled);
+                }
+                used.process([noise.next(), noise.next()], &before);
+                used.reset();
+                let mut fresh = Multiband::new(rate, &after);
+                let mut noise = Noise::new(8);
+                for i in 0..3 * fade {
+                    let x = [noise.next(), noise.next()];
+                    assert_eq!(
+                        used.process(x, &after),
+                        fresh.process(x, &after),
+                        "{rate} Hz, {name}: frame {i} after reset"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ordinary solo moves still crossfade over `SOLO_FADE_MS`.
+    #[test]
+    fn solo_moves_without_reset_still_fade() {
+        let rate = 48_000;
+        let fade = frames_for_ms(SOLO_FADE_MS, rate) as usize;
+        let off = MultibandControls::default();
+        let mut on = off;
+        on.bands[1].solo = true;
+        let mut device = Multiband::new(rate, &off);
+        let gains = |device: &Multiband| device.bands.map(|band| band.solo.value());
+        device.process([0.0; 2], &on);
+        let first = gains(&device);
+        assert!(first[0] > 0.9 && first[0] < 1.0, "{first:?}");
+        for _ in 1..fade {
+            device.process([0.0; 2], &on);
+        }
+        assert_eq!(gains(&device), [0.0, 1.0, 0.0]);
     }
 
     #[test]

@@ -2876,6 +2876,57 @@ mod tests {
         assert_eq!(count, 69 + 10 + 2 + 8 + 23 + 4);
     }
 
+    /// Rack reset during a MULTIBAND solo fade, through the registered
+    /// adapter and a live parameter bank: afterwards the rack equals a
+    /// fresh rack prepared from the same bank values.
+    #[test]
+    fn multiband_reset_mid_solo_fade_matches_a_fresh_rack() {
+        let effect = spec(BuiltinEffectKind::Multiband);
+        let solos = [P::MbLowSolo, P::MbMidSolo, P::MbHighSolo].map(|p| p.index());
+        // (solo before, solo for the frame before reset): enable, clear, switch.
+        for (from, to) in [(None, Some(1)), (Some(1), None), (Some(1), Some(2))] {
+            for rate in [44_100, 48_000, 88_200, 96_000] {
+                let bank = Arc::new(EffectParams::from_effect(&effect));
+                let select = |bank: &EffectParams, band: Option<usize>| {
+                    for (i, &index) in solos.iter().enumerate() {
+                        bank.set(index, if Some(i) == band { 1.0 } else { 0.0 });
+                    }
+                };
+                select(&bank, from);
+                let mut rack =
+                    EffectRack::prepare_shared(std::slice::from_ref(&effect), rate, |_, _| {
+                        bank.clone()
+                    });
+                let signal = |i: usize| {
+                    let x = 0.3 * (i as f32 * 0.031).sin() + 0.2 * (i as f32 * 0.73).sin();
+                    StereoFrame { left: x, right: -x }
+                };
+                for i in 0..rate as usize / 10 {
+                    rack.process(signal(i));
+                }
+                select(&bank, to);
+                rack.begin_block();
+                rack.process(signal(0));
+                rack.reset();
+                let fresh_bank = Arc::new(EffectParams::new(&bank.load()));
+                let mut fresh =
+                    EffectRack::prepare_shared(std::slice::from_ref(&effect), rate, |_, _| {
+                        fresh_bank.clone()
+                    });
+                for i in 0..rate as usize / 10 {
+                    rack.begin_block();
+                    fresh.begin_block();
+                    let (a, b) = (rack.process(signal(i)), fresh.process(signal(i)));
+                    assert!(
+                        a.left.to_bits() == b.left.to_bits()
+                            && a.right.to_bits() == b.right.to_bits(),
+                        "{rate} Hz {from:?}->{to:?}: frame {i} {a:?} vs {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn utility_width_mono_phase_swap_gain_and_bass_mono_are_real() {
         // Width 0 is the mono sum; width 2 restores the side at double.

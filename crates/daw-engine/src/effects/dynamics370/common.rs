@@ -330,6 +330,12 @@ impl Ramp {
         }
     }
 
+    /// Last value returned by [`Self::tick`].
+    #[inline]
+    pub fn value(&self) -> f32 {
+        self.value
+    }
+
     #[inline]
     pub fn tick(&mut self) -> f32 {
         if self.left > 0 {
