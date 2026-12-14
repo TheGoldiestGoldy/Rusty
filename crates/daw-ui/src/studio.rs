@@ -4437,6 +4437,8 @@ impl Studio {
         self.project = project;
         self.presets.reset_session_state();
         self.midi_fx_editor.reset();
+        self.plugin_windows.picker = false;
+        self.plugin_windows.picker_rack = None;
         self.plugin_windows.pending_insert = None;
         self.plugin_windows.class_choice = None;
         self.plugin_manager.inspect_only = true;
@@ -5374,6 +5376,7 @@ include!("studio_midi_recording.rs");
 include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
+include!("studio_dynamics.rs");
 include!("studio_spatial_devices.rs");
 include!("studio_presets.rs");
 include!("studio_midi_fx_editor.rs");

@@ -5164,3 +5164,62 @@ fn external_clock_changes_arrangement_and_session_without_interrupting_a_take() 
         assert_eq!(engine.project_frame(), new_on + 500);
     }
 }
+
+#[test]
+fn native_dynamics_sweeps_render_without_allocations() {
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::EffectParams;
+    use daw_engine::beat_effects::RackTempo;
+    use daw_engine::effects::EffectRack;
+    use std::sync::Arc;
+
+    let mut chain = [
+        BuiltinEffectKind::Gate,
+        BuiltinEffectKind::Transient,
+        BuiltinEffectKind::Glue,
+        BuiltinEffectKind::Multiband,
+        BuiltinEffectKind::DeEss,
+    ]
+    .map(BuiltinEffect::new);
+    chain[0].dynamics.gate_lookahead = 5.;
+    chain[0].sidechain = Some(daw_core::SidechainConfig::new(3));
+    let params: Vec<Arc<EffectParams>> = chain
+        .iter()
+        .map(|effect| Arc::new(EffectParams::from_effect(effect)))
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    let mut audio = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 110.0,
+            phase: 0.0,
+        },
+    );
+    audio.effects = EffectRack::prepare_shared_with_tempo(
+        &chain,
+        48_000,
+        RackTempo {
+            bpm: 92.0,
+            quarters_per_bar: 4.0,
+        },
+        |slot, _| Arc::clone(&params[slot]),
+    );
+    builder.add_node(audio).add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for block in 0..96 {
+            for (bank, effect) in params.iter().zip(&chain) {
+                for &(i, _, lo, hi) in daw_core::params::effect_params(effect.kind) {
+                    if i != daw_core::EffectParam::GateLookahead as u16 {
+                        bank.set(i as usize, lo + (hi - lo) * (block as f32 / 95.));
+                    }
+                }
+            }
+            engine.process_interleaved(&mut output, 2);
+            assert!(output.iter().all(|v| v.is_finite()));
+        }
+    });
+}

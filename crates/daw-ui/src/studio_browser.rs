@@ -339,12 +339,10 @@ impl Studio {
                                 .to_lowercase().contains(&query));
                             for path in matches.by_ref().take(200) {
                                 let label = path.file_stem().unwrap_or_default().to_string_lossy();
-                                let (format, hint, usable) = match path.extension().and_then(|e| e.to_str()) {
-                                    Some("clap") => ("CLAP", "drag onto a track to insert it", true),
-                                    Some("vst3") => ("VST3", "drag onto a track to insert it", true),
-                                    Some("lv2") => ("LV2", "drag onto a track to insert it", true),
-                                    Some("so") => ("VST2", "drag onto a track to render through it", true),
-                                    _ => ("LV2", "bundle discovered. this format cannot be loaded by this host.", false),
+                                let (format, hint, usable) = match plugin_format(path) {
+                                    Some("VST2") => ("VST2", "drag onto a track to render through it", true),
+                                    Some(format) => (format, "drag onto a track to insert it", true),
+                                    None => ("", "this plug-in format cannot be loaded", false),
                                 };
                                 let id = format!("plugin:{}", path.display());
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());

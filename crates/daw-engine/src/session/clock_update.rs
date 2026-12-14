@@ -14,6 +14,9 @@ pub struct SessionSceneClockUpdate {
     pub(crate) launch: SessionLaunch,
     pub(crate) external: bool,
     pub(crate) sequencer: Option<Box<crate::ArrangementSequencer>>,
+    /// Loop bracket in frames of the incoming tempo map, adopted with the
+    /// clock so a running loop keeps its musical boundaries.
+    pub(crate) loop_range: Option<(u64, u64)>,
     pub(crate) clock: Arc<SessionClock>,
     pub(crate) transport: PluginTransportTimeline,
     pub(crate) old_clocks: Vec<Arc<SessionClock>>,
@@ -40,6 +43,7 @@ impl SessionSceneClockUpdate {
             launch,
             external: false,
             sequencer: None,
+            loop_range: None,
             clock: Arc::new(SessionClock::with_meter(map, rate, meter, changes)?),
             transport: PluginTransportTimeline::with_meter_changes(rate, map, meter, changes),
             old_clocks: Vec::with_capacity(MAX_NODES),
@@ -52,6 +56,12 @@ impl SessionSceneClockUpdate {
     pub fn external(mut self, sequencer: Option<crate::ArrangementSequencer>) -> Self {
         self.external = true;
         self.sequencer = sequencer.map(Box::new);
+        self
+    }
+    /// Rebase an active Arrangement loop onto the incoming tempo map. The
+    /// range is in project frames of that map and takes effect at `frame`.
+    pub fn with_loop_range(mut self, loop_range: Option<(u64, u64)>) -> Self {
+        self.loop_range = loop_range.filter(|(start, end)| end > start);
         self
     }
 }
