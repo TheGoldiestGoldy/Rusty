@@ -314,6 +314,31 @@ impl Studio {
                     patch.indices.push(id.index);
                     patch.output.push(note);
                 }
+                // Validate every owner before applying any patch. A pitch vacated
+                // by another moving note is available, even inside a chord.
+                for (&clip_id, patch) in &patches {
+                    let Some(Clip {
+                        kind: ClipKind::Midi(midi),
+                        ..
+                    }) = self.piano_clip(clip_id)
+                    else {
+                        return false;
+                    };
+                    let destinations: BTreeSet<_> = patch
+                        .output
+                        .iter()
+                        .map(|note| (note.start, note.pitch))
+                        .collect();
+                    if midi.notes.iter().enumerate().any(|(index, note)| {
+                        destinations.contains(&(note.start, note.pitch))
+                            && patch.indices.binary_search(&index).is_err()
+                    }) {
+                        self.error = Some(
+                            "can't transpose: a note already starts at that pitch and tick.".into(),
+                        );
+                        return false;
+                    }
+                }
                 false
             }
             PianoEdit::Delete(ids) => {
@@ -2714,6 +2739,52 @@ mod piano_tool_tests {
         );
         assert!(studio.automation_clipboard.is_some());
         assert!(studio.piano_phrase.is_none());
+    }
+
+    #[test]
+    fn transpose_collision_rejects_all_owners_but_allows_vacated_pitches() {
+        use egui::{Key, Modifiers};
+        for (arrow, modifiers, neighbor, shifted) in [
+            (Key::ArrowUp, Modifiers::NONE, 61, 62),
+            (Key::ArrowDown, Modifiers::NONE, 59, 58),
+            (Key::ArrowUp, Modifiers::COMMAND, 72, 84),
+            (Key::ArrowDown, Modifiers::COMMAND, 48, 36),
+        ] {
+            let mut studio = studio_with_open_clips();
+            let ClipKind::Midi(midi) = &mut studio.project.tracks[1].clips[0].kind else {
+                unreachable!()
+            };
+            midi.notes[1].pitch = neighbor;
+            studio.history = ProjectHistory::new(&studio.project);
+            studio.piano_keyboard_focus = true;
+            studio.select_note(FIRST, false);
+            studio.select_note(SECOND, true);
+            let before = studio.project.clone();
+            let selection = studio.piano_selection.clone();
+            key(&mut studio, arrow, modifiers);
+            assert!(studio.project == before, "collision wrote to the project");
+            assert_eq!(studio.piano_selection, selection);
+            assert!(
+                studio
+                    .error
+                    .as_deref()
+                    .is_some_and(|s| s.contains("already starts"))
+            );
+            observe_frame(&mut studio);
+            assert_eq!(studio.history.undo_len(), 0);
+
+            // The neighboring pitch is safe once it moves in the same gesture.
+            let adjacent = PianoNoteId {
+                clip: SECOND.clip,
+                index: 1,
+            };
+            studio.select_note(adjacent, true);
+            key(&mut studio, arrow, modifiers);
+            assert_eq!(studio.piano_note(FIRST).unwrap().pitch, neighbor);
+            assert_eq!(studio.piano_note(SECOND).unwrap().pitch, neighbor);
+            assert_eq!(studio.piano_note(adjacent).unwrap().pitch, shifted);
+            verify_one_undo(&mut studio, &before);
+        }
     }
 
     #[test]

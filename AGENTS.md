@@ -14,6 +14,13 @@ This public checkout includes the completed mic implementation and unfinished se
 
 # Rusty: Native Linux DAW | Agent Handoff and Standing Instructions
 
+**2026-12-14 H04 transpose follow-up.** A multi-clip regression on PR #176 at
+`17503c420144` confirmed an occupied pitch could be overwritten by a duplicate at the
+same start. Arrow semitone and octave moves now reject the whole gesture before a write
+when a stationary note occupies a destination. Moving chords may reuse vacated pitches.
+All 47 focused piano tests passed. See the [repair report](docs/agent-reports/2026-12-14-h04-note-ownership.md)
+and H04 Resume for the new head's verification and independent review status.
+
 **2026-12-14 H04 note ownership follow-up.** Review of `cf244cc9a1ac` reproduced whole-clip
 deletion after Stop or dismissal of Edit. The repair based on main `ef3a5f4ea395` uses the
 existing note owner for shortcut dispatch. The new regression failed before repair and all 46
