@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 14 December 2026 · H02 playback routes
+
+- ALSA startup respects the saved rate. Settings can switch a failed raw PCM to its matching plughw profile with explicit confirmation.
+- The footer identifies backend fallback and missing JACK links. A stopped stereo stream can connect to a single named front pair in Settings → Audio.
+
 ## 13 December 2026: Final UI retouch, part 5: thirty different track colours (brief 310)
 
 - Owner request: at least four variations of every colour, so a session with thirty channels still shows a different colour on each channel.

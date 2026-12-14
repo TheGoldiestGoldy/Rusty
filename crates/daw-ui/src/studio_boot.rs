@@ -235,6 +235,15 @@ impl BootSequence {
     }
 }
 
+fn boot_audio_rate(backend: Backend, preferred: Option<u32>, jack_rate: Option<u32>, desktop: impl FnOnce() -> u32) -> u32 {
+    match backend {
+        Backend::PipeWire => preferred.unwrap_or(48_000),
+        Backend::Alsa => preferred.unwrap_or_else(desktop),
+        Backend::Jack => jack_rate.unwrap_or_else(desktop),
+        Backend::PulseAudio => desktop(),
+    }
+}
+
 enum AudioBootMessage {
     Rate(u32),
     Driver(Result<Box<AudioDriver>, String>),
@@ -381,11 +390,7 @@ impl Boot {
                     let jack_rate = (config.backend_preference == Backend::Jack)
                         .then(daw_engine::driver::jack_sample_rate)
                         .flatten();
-                    let rate = if config.backend_preference == Backend::PipeWire {
-                        preferred_rate.unwrap_or(48_000)
-                    } else {
-                        jack_rate.unwrap_or_else(Studio::negotiate_sample_rate)
-                    };
+                    let rate = boot_audio_rate(config.backend_preference, preferred_rate, jack_rate, Studio::negotiate_sample_rate);
                     config.sample_rate = rate;
                     let _ = sender.send(AudioBootMessage::Rate(rate));
                     let mut builder = GraphBuilder::new(rate);
@@ -426,7 +431,9 @@ impl Boot {
         for message in messages {
             match message {
                 AudioBootMessage::Rate(rate) => {
-                    self.studio.audio_health.server_rate = Some(rate);
+                    if self.studio.backend != Backend::Alsa || self.studio.settings.preferred_sample_rate.is_none() {
+                        self.studio.audio_health.server_rate = Some(rate);
+                    }
                     self.accept_rate(rate);
                 }
                 AudioBootMessage::Driver(Ok(driver)) => {
@@ -450,8 +457,8 @@ impl Boot {
                     let reason = error
                         .strip_prefix("no supported audio output: ")
                         .unwrap_or(&error);
-                    self.seq
-                        .fail(stage, format!("no audio output could be opened ({reason})."));
+                    // The compact failure panel has two lines. Lead with the device and action.
+                    self.seq.fail(stage, reason);
                 }
             }
         }
@@ -473,7 +480,7 @@ impl Boot {
                 "{} · {} KHZ · {}",
                 info.backend.to_uppercase(),
                 info.sample_rate / 1000,
-                if parked.driver.fallback_reason().is_some() { "PIPEWIRE FALLBACK" } else { "RUNNING" },
+                if parked.driver.fallback_reason().is_some() { "FALLBACK" } else { "RUNNING" },
             );
             self.detail(stage, text);
             self.seq.finish(stage);
@@ -1226,6 +1233,13 @@ impl eframe::App for RustyApp {
 #[cfg(test)]
 mod boot_tests {
     use super::*;
+
+    #[test]
+    fn boot_honors_the_selected_alsa_rate_before_opening_the_pcm() {
+        assert_eq!(boot_audio_rate(Backend::Alsa, Some(48_000), None, || 44_100), 48_000);
+        assert_eq!(boot_audio_rate(Backend::Alsa, None, None, || 44_100), 44_100);
+        assert_eq!(boot_audio_rate(Backend::Jack, Some(48_000), Some(96_000), || 44_100), 96_000);
+    }
 
     fn finish_work(seq: &mut BootSequence, now: Instant) {
         for stage in BootStage::ALL {

@@ -267,6 +267,7 @@ impl AudioDriver {
             .as_ref()
             .and_then(|graph| graph.system_ports(false));
         let mut selected = None;
+        let mut requested_error = None;
         let mut last_error = String::new();
         for backend in order {
             match select_device(backend, desired, minimum_channels, jack_ports.as_deref()) {
@@ -277,7 +278,12 @@ impl AudioDriver {
                 Err(error) if desired.device_id.is_some() || minimum_channels > 1 => {
                     return Err(error);
                 }
-                Err(error) => last_error = error.to_string(),
+                Err(error) => {
+                    last_error = error.to_string();
+                    if backend == desired.backend_preference {
+                        requested_error = Some(last_error.clone());
+                    }
+                }
             }
         }
         let failure = |message: String| match &fallback_reason {
@@ -357,6 +363,9 @@ impl AudioDriver {
                 None,
             )
             .map_err(|error| {
+                if info.backend == "Alsa" && error.kind() == cpal::ErrorKind::DeviceBusy {
+                    return DriverError::Cpal(failure(alsa_busy(&info.device_id)));
+                }
                 DriverError::Cpal(failure(format!(
                     "Open {} output {} at {} Hz: {error}",
                     info.backend, info.device_id, info.sample_rate
@@ -422,7 +431,7 @@ impl AudioDriver {
             controller,
             info,
             startup,
-            fallback_reason,
+            fallback_reason: fallback_reason.or(requested_error),
         };
         // The freshly opened engine is stopped. Check the first measured
         // callback before returning it to a caller that can start playback.
@@ -536,6 +545,10 @@ pub fn jack_sample_rate() -> Option<u32> {
     )
 }
 
+fn alsa_busy(id: &str) -> String {
+    format!("ALSA output {id} is busy. Free it in the other app, then retry.")
+}
+
 fn select_device(
     backend: Backend,
     desired: &DriverConfig,
@@ -578,6 +591,9 @@ fn select_device(
         devices
     };
 
+    if backend == Backend::Jack && devices.is_empty() {
+        return Err(DriverError::NoDevice("Check the JACK server and restart audio.".into()));
+    }
     let mut last_error = format!(
         "{backend:?}: no matching f32 output at {} Hz",
         desired.sample_rate
@@ -589,10 +605,20 @@ fn select_device(
         {
             continue;
         }
+        let selected_id = device.id().ok().and_then(|id| device_key(&id));
         let ranges = match device.supported_output_configs() {
             Ok(ranges) => ranges,
             Err(e) => {
-                last_error = format!("{backend:?}/{name}: {e}");
+                last_error = if backend == Backend::Alsa && e.kind() == cpal::ErrorKind::DeviceBusy
+                {
+                    alsa_busy(
+                        &selected_id
+                            .as_ref()
+                            .map_or_else(|| name.clone(), ToString::to_string),
+                    )
+                } else {
+                    format!("{backend:?}/{name}: {e}")
+                };
                 continue;
             }
         };
@@ -608,7 +634,20 @@ fn select_device(
             .map(|config| usize::from(config.channels()))
             .max()
             .unwrap_or(0);
-        let selected_id = device.id().ok().and_then(|id| device_key(&id));
+        if compatible.is_empty()
+            && backend == Backend::Alsa
+            && let Some(id) = &desired.device_id
+        {
+            let remedy = if id.id().starts_with("hw:") {
+                "Choose the matching plughw output in Settings or change the rate."
+            } else {
+                "Change the rate or select a compatible output in Settings."
+            };
+            return Err(DriverError::UnsupportedConfig(format!(
+                "{id} offers no float output at {} Hz. {remedy}",
+                desired.sample_rate
+            )));
+        }
         let physical_limit = match backend {
             Backend::Jack => jack_ports
                 .filter(|ports| !ports.is_empty())

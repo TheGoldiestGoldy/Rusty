@@ -3738,7 +3738,18 @@ impl Studio {
         if !record_performance {
             self.status = self.current_audio_driver().map_or_else(
                 || "playing".into(),
-                |driver| format!("playing through {}", driver.info().backend),
+                |driver| {
+                    let info = driver.info();
+                    if info
+                        .jack_route
+                        .as_ref()
+                        .is_some_and(|route| route.unpatched_channels() > 0)
+                    {
+                        "transport running".into()
+                    } else {
+                        format!("playing through {}", info.backend)
+                    }
+                },
             );
         }
     }

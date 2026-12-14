@@ -89,7 +89,8 @@ impl Studio {
                 && healthy
                 && parked.buffer_frames == config.buffer_frames
                 && parked.backend == config.backend_preference
-                && (parked.backend != Backend::Jack || parked.driver.info().backend == "Jack")
+                && (!matches!(parked.backend, Backend::Alsa | Backend::Jack)
+                    || parked.driver.fallback_reason().is_none())
                 && parked.driver.info().sample_rate == config.sample_rate
                 && config.device_id.as_ref().is_none_or(|id| parked.driver.info().device_id == id.to_string())
             {

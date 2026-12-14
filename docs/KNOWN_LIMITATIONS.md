@@ -1,5 +1,7 @@
 # Known limitations
 
+- H02 keeps the float render path. Raw integer-only ALSA outputs require an explicit switch to a compatible profile. JACK connection assistance requires exactly one physical stereo playback pair named playback_FL and playback_FR. Patch other graphs manually. Physical output and listening checks remain open.
+
 - Settings search is English-only. It indexes authored hover explanations, not live project paths, hardware or plug-in names, meter readings, or error messages.
 
 **22 November 2026: development preview; Beta 1 remains NO-GO.**

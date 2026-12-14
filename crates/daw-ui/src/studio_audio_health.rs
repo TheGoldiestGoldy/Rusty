@@ -39,9 +39,22 @@ fn buffer_latency_ms(frames: u32, rate: u32) -> f32 {
     frames as f32 * 1000.0 / rate.max(1) as f32
 }
 
+// A raw integer-only PCM cannot accept the engine’s float stream. Offer
+// ALSA conversion only as an explicit change to the same named card and PCM.
+fn matching_plughw(id: &cpal::DeviceId) -> Option<cpal::DeviceId> {
+    let address = id.id().strip_prefix("hw:CARD=")?;
+    let (card, device) = address.split_once(",DEV=")?;
+    if id.host() != cpal::HostId::Alsa || card.is_empty() || card.parse::<u32>().is_ok() {
+        return None;
+    }
+    let device = device.parse::<u32>().ok()?;
+    Some(cpal::DeviceId::new(cpal::HostId::Alsa, format!("plughw:CARD={card},DEV={device}")))
+}
+
 /// What the background probe found.
 #[derive(Default)]
 struct DeviceProbe {
+    jack_destination: Option<String>,
     jack_capture_channels: Option<usize>,
     outputs: Option<(Backend, Vec<daw_engine::driver::DeviceChoice>)>,
     /// The sound server's rate (PulseAudio/PipeWire), when it could be read.
@@ -64,6 +77,7 @@ struct LostOutput {
 /// UI-side audio health state.
 #[derive(Default)]
 struct AudioHealthState {
+    jack_destination: Option<String>,
     /// Xruns already logged for the current stream.
     logged_xruns: u64,
     logged_gaps: u64,
@@ -211,13 +225,16 @@ impl Studio {
         self.audio_health.jack_output_to_restore = None;
         self.audio_health.missing_jack_capture = None;
         self.audio_health.jack_capture_to_restore.clear();
+        self.audio_health.jack_destination = None;
         self.audio_health.outputs.clear();
         self.audio_health.probed_at = None;
         self.audio_health.probe = None;
     }
 
     fn set_alsa_output(&mut self, id: Option<cpal::DeviceId>) {
-        if self.recorder.is_some() || self.midi_take.is_some() || self.settings.calibration_job.is_some() {
+        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+            || self.settings.calibration_job.is_some()
+        {
             return;
         }
         let value = id.as_ref().map(ToString::to_string).unwrap_or_default();
@@ -257,7 +274,8 @@ impl Studio {
                     .map_or_else(|| format!("{id} (unavailable)"), |choice| choice.label.clone())
             });
             let mut picked = None;
-            let editable = self.recorder.is_none() && self.midi_take.is_none() && self.settings.calibration_job.is_none();
+            let editable = self.recorder.is_none() && self.midi_take.is_none()
+                && self.session_performance.is_none() && self.settings.calibration_job.is_none();
             ui.add_enabled_ui(editable, |ui| {
                 egui::ComboBox::from_id_salt("alsa_output_route").selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
                     if ui.selectable_label(selected.is_none(), "auto (alsa default first)").clicked() {
@@ -272,6 +290,22 @@ impl Studio {
                     }
                 }).response.help("ALSA OUTPUT", "choose a remembered pcm identity or let rusty use the system default.");
             });
+            if self.current_audio_driver().is_none() && self.audio_health.lost_device.is_none()
+                && self.hardware_outputs.device.is_none() && self.audio_health.pinned_output.is_none()
+                && let Some(id) = selected.and_then(matching_plughw)
+                && self.audio_health.outputs.iter().any(|choice| choice.id == id)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled_ui(editable, |ui| {
+                        eg_key(ui, "alsa-plug-retry", Vec2::new(120.0, 26.0), "USE PLUGHW", false, EgKeyStyle::Toggle)
+                            .help("USE PLUGHW", "save this output and let ALSA convert the sample format on the same device. the card must be free.")
+                            .clicked()
+                    }).inner {
+                        picked = Some(Some(id.clone()));
+                    }
+                    ui.label(id.to_string());
+                });
+            }
             if let Some(choice) = picked { self.set_alsa_output(choice); }
         }
         if self.backend == Backend::Jack
@@ -292,12 +326,39 @@ impl Studio {
                 Some(peers) => peers,
                 None => &info.device_id,
             };
-            // One plain line: the device people recognise. The driver is on
-            // the keys above; the system id is only for the curious.
+            // ALSA hardware and plug profiles can share a display name.
             let device = info.device.trim();
-            let shown = if route.is_some() || device.is_empty() { actual } else { device };
+            let shown = if route.is_some() || device.is_empty() || info.backend == "Alsa" { actual } else { device };
             eg_value_row(ui, "output", shown).on_hover_text(format!(
                 "{} · {} · {actual}", info.backend, info.device));
+            if let Some(route) = &info.jack_route {
+                let missing = route.unpatched_channels();
+                if missing == 2 && info.channels == 2
+                    && let Some(destination) = &self.audio_health.jack_destination
+                {
+                    let enabled = !self.playing && self.recorder.is_none() && self.midi_take.is_none()
+                        && self.session_performance.is_none() && self.settings.calibration_job.is_none();
+                    let connect = ui.horizontal_wrapped(|ui| {
+                        let clicked = ui.add_enabled_ui(enabled, |ui| {
+                            eg_key(ui, "jack-connect", Vec2::new(108.0, 26.0), "CONNECT", false, EgKeyStyle::Toggle)
+                                .help("CONNECT", "stop playback first. connect both unpatched JACK outputs to the front left and right ports.")
+                                .clicked()
+                        }).inner;
+                        ui.colored_label(EG_AMBER, format!("{destination} · playback_FL / FR"));
+                        clicked
+                    }).inner;
+                    if connect {
+                        let result = route.connect_stereo(destination);
+                        self.audio_health.probed_at = None;
+                        match result {
+                            Ok(()) => self.status = "jack stereo connection requested".into(),
+                            Err(error) => self.error = Some(error),
+                        }
+                    }
+                } else if missing > 0 {
+                    ui.colored_label(EG_AMBER, "connect the missing JACK outputs to playback ports in your patchbay.");
+                }
+            }
         }
     }
 
@@ -419,7 +480,7 @@ impl Studio {
 
     /// RESTART AUDIO after a caught panic.
     fn restart_audio(&mut self) {
-        if self.recorder.is_some() {
+        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some() {
             self.error = Some("finish the take before restarting audio".into());
             return;
         }
@@ -431,7 +492,9 @@ impl Studio {
         self.drop_all_drivers();
         self.output_warm_attempted = self.playing || self.any_audio_armed() || !self.midi_connections.is_empty();
         self.restart_for_edit();
-        self.status = "audio restarted".into();
+        if self.error.is_none() {
+            self.status = "audio restart requested".into();
+        }
     }
 
     /// Start a probe when one is due and pick up finished ones.
@@ -511,6 +574,7 @@ impl Studio {
                 available.then_some(id)
             });
             let probe = DeviceProbe {
+                jack_destination: graph.as_ref().and_then(|graph| graph.stereo_destination.clone()),
                 jack_capture_channels: graph.as_ref().map(|graph| graph.system_ports(true).map_or(0, |ports| ports.len())),
                 outputs,
                 server_rate: read_rate.then(Studio::negotiate_sample_rate),
@@ -533,6 +597,7 @@ impl Studio {
         if let Some(reachable) = probe.pipewire_reachable {
             self.audio_health.pipewire_reachable = reachable;
         }
+        self.audio_health.jack_destination = probe.jack_destination;
         if self.backend == Backend::Jack && let Some(channels) = probe.jack_capture_channels {
             self.capture_devices = Some((Instant::now(), Ok(vec![jack_capture_source(channels)])));
         }
@@ -568,8 +633,15 @@ impl Studio {
         if let Some(driver) = self.current_audio_driver()
             && let Some(reason) = driver.fallback_reason()
         {
-            ui.small(format!("PIPEWIRE → {}", driver.info().backend.to_uppercase()))
+            ui.colored_label(EG_AMBER, format!("{} → {}", backend_key(self.backend).to_uppercase(), driver.info().backend.to_uppercase()))
                 .help("AUDIO FALLBACK", reason);
+        }
+        if let Some(driver) = self.current_audio_driver()
+            && let Some(route) = &driver.info().jack_route
+            && route.unpatched_channels() > 0
+        {
+            ui.colored_label(EG_AMBER, "JACK UNPATCHED · SETTINGS → AUDIO")
+                .help("JACK OUTPUT", "one or more outputs have no connection. check Settings → Audio or patch them manually.");
         }
         if self.audio_health.engine_failed {
             if ui.button(eg_legend("RESTART AUDIO"))
@@ -623,6 +695,15 @@ fn dropped_commands(telemetry: &daw_engine::EngineTelemetry) -> u64 {
 #[cfg(test)]
 mod audio_health_tests {
     use super::*;
+
+    #[test]
+    fn alsa_conversion_preserves_the_named_card_and_pcm() {
+        let id = |s: &str| cpal::DeviceId::new(cpal::HostId::Alsa, s);
+        assert_eq!(matching_plughw(&id("hw:CARD=A6,DEV=1")), Some(id("plughw:CARD=A6,DEV=1")));
+        for name in ["hw:CARD=2,DEV=1", "default", "plughw:CARD=A6,DEV=0", "hw:2,0"] {
+            assert!(matching_plughw(&id(name)).is_none());
+        }
+    }
 
     #[test]
     fn jack_default_connections_release_a_lost_route_when_stopped() {
