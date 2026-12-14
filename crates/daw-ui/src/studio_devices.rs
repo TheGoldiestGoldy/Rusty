@@ -8,10 +8,16 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 16] = [
+const BUILTIN_EFFECTS: [BuiltinEffectKind; 21] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
     BuiltinEffectKind::Compressor,
+    BuiltinEffectKind::Gate,
+    BuiltinEffectKind::Transient,
+    BuiltinEffectKind::Glue,
+    BuiltinEffectKind::Multiband,
+    BuiltinEffectKind::DeEss,
+
     BuiltinEffectKind::VocalReverb,
     BuiltinEffectKind::GuitarReverb,
     BuiltinEffectKind::Delay,
@@ -33,6 +39,11 @@ const EQ3_BAND_HELP: &str = "0 dB is flat. double-click resets.";
 
 fn effect_description(kind: BuiltinEffectKind) -> &'static str {
     match kind {
+        BuiltinEffectKind::Gate => "open on a hit or a separate key signal.",
+        BuiltinEffectKind::Transient => "shape the attack and sustain of a hit.",
+        BuiltinEffectKind::Glue => "compress a bus and blend it with the original.",
+        BuiltinEffectKind::Multiband => "compress or expand lows, mids and highs independently.",
+        BuiltinEffectKind::DeEss => "tame sibilance or listen to the upper band.",
         BuiltinEffectKind::Eq3 => "three-band eq: low, mid and high gain.",
         BuiltinEffectKind::Eq8 => "eight bell filters at fixed frequencies with draggable gains.",
         BuiltinEffectKind::VocalReverb => "room for vocals with mix, decay and damping.",
@@ -646,7 +657,8 @@ impl Studio {
                             if lane_actions.iter().any(|(param, _)| *param as u16 == info.index) {
                                 continue;
                             }
-                            if (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index)
+                            if !daw_engine::effects::supports_native_effect_automation(effect.kind, info.index) { continue; }
+                            if effect.kind != BuiltinEffectKind::DeEss && (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index)
                                 && effect.sidechain.is_none() {
                                 continue;
                             }
@@ -701,6 +713,15 @@ impl Studio {
                                     });
                                 }
                             });
+                        }
+                        BuiltinEffectKind::Gate | BuiltinEffectKind::Transient | BuiltinEffectKind::Glue | BuiltinEffectKind::Multiband | BuiltinEffectKind::DeEss => {
+                            let (edited,show_key)=draw_dynamics(ui,effect,master);
+                            changed |= edited;
+                            if show_key {
+                                changed |= Studio::draw_comp_key_row(ui,
+                                    key_choices.get(index).map_or(&[][..], Vec::as_slice), id, index,
+                                    &mut effect.sidechain, key_level, effect.enabled);
+                            }
                         }
                         BuiltinEffectKind::Compressor => {
                             let defaults = daw_core::BuiltinEffect::new(effect.kind);
@@ -806,7 +827,7 @@ impl Studio {
                 // recorder, in the lane's normalized (0..=1) domain.
                 let values_after = effect.param_values();
                 for (bank, (before, after)) in values_before.iter().zip(&values_after).enumerate() {
-                    if before != after
+                    if before != after && daw_engine::effects::supports_native_effect_automation(card_kind,bank as u16)
                         && let Some(info) = daw_core::params::effect_param_info(card_kind, bank as u16)
                     {
                         gesture_reports.push((card_uid, info.index, info.normalize(*after)));
@@ -888,6 +909,7 @@ impl Studio {
 fn fx_card_width(kind: BuiltinEffectKind) -> f32 {
     match kind {
         BuiltinEffectKind::Eq8 => 470.0,
+        BuiltinEffectKind::Gate | BuiltinEffectKind::Transient | BuiltinEffectKind::Glue | BuiltinEffectKind::Multiband | BuiltinEffectKind::DeEss => 440.0,
         BuiltinEffectKind::Compressor => 430.0,
         BuiltinEffectKind::Delay => 400.0,
         BuiltinEffectKind::Filter => 400.0,

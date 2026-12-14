@@ -568,7 +568,7 @@ fn automation_effect_picker(ui: &mut egui::Ui, effects: &[BuiltinEffect], master
                 ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| { eg_menu_body(ui);
                     for info in daw_core::params::effect_param_infos(effect.kind).filter(|info| {
                         daw_engine::effects::supports_native_effect_automation(effect.kind, info.index)
-                            && (effect.sidechain.is_some() || !(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index))
+                            && (effect.kind==BuiltinEffectKind::DeEss || effect.sidechain.is_some() || !(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index))
                     }) {
                         if ui.button(info.name).clicked() {
                             let (device_uid, param) = (effect.uid, info.index);
@@ -766,7 +766,7 @@ impl Studio {
         let Some(effect) = self.effect_chain(owner).and_then(|chain| {
             chain.iter().find(|effect| effect.uid == device_uid && daw_engine::effects::supports_native_effect_automation(effect.kind, param))
         }) else { return };
-        if (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param)
+        if effect.kind!=BuiltinEffectKind::DeEss && (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param)
             && effect.sidechain.is_none() {
             return;
         }
@@ -1038,7 +1038,7 @@ impl Studio {
             || !effects.iter().any(|effect| {
                 effect.uid == device && effect.enabled
                     && daw_engine::effects::supports_native_effect_automation(effect.kind, param)
-                    && (!(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param) || effect.sidechain.is_some())
+                    && (effect.kind==BuiltinEffectKind::DeEss || !(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param) || effect.sidechain.is_some())
             })
             || daw_core::params::automation_device_param_info(&self.project, owner, lane.target)
                 .is_none()
