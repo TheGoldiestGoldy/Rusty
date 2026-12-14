@@ -628,12 +628,6 @@ impl EffectRack {
         })
     }
 
-    pub(crate) fn has_gate_lookahead(&self) -> bool {
-        self.units
-            .iter()
-            .any(|unit| matches!(&unit.unit,EffectUnit::Dynamics(d) if d.latency()>0))
-    }
-
     /// Whether the rack holds a live plug-in bridge.
     pub fn has_live(&self) -> bool {
         self.units

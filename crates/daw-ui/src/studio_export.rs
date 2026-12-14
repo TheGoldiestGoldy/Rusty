@@ -348,13 +348,11 @@ impl Studio {
                 return Err(err);
             }
         };
-        // The compiled path includes parallel branches, racks, groups and
-        // the master. Summing a separate gate delay would double-count PDC.
-        let latency_frames = if graph.has_gate_lookahead() {
-            graph.node_output_latency(MASTER_ID).unwrap_or(latency_frames)
-        } else {
-            latency_frames
-        };
+        // The compiled path includes native delay and plug-in PDC across
+        // parallel branches, groups and the master. Always trim that delay
+        // once, even when a gate is bypassed or has zero lookahead.
+        let latency_frames = graph.node_output_latency(MASTER_ID)
+            .unwrap_or_default().max(latency_frames);
         let tail_frames = tail_frames.saturating_add(graph.native_spatial_tail_frames());
         Ok(PluginExportGraph {
             graph,
@@ -727,71 +725,86 @@ mod export_tests {
     #[test]
     fn dynamics_latency_aligned_on_bypass_and_export() {
         for rate in [44_100, 48_000, 88_200, 96_000] {
-            let (mut studio, _) = automated_studio();
-            studio.sample_rate = rate;
-            studio.project.metronome_enabled = false;
-            studio.project.track_mut(91).unwrap().automation.clear();
-            let mut reference = None;
-            for (enabled, ahead, wet) in [
-                (false, 5., 1.),
-                (true, 0., 0.),
-                (true, 5., 0.),
-                (true, 5., 1.),
-            ] {
-                let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
-                gate.dynamics.gate_lookahead = ahead;
-                gate.enabled = enabled;
-                gate.wet = wet;
-                let mut transient = BuiltinEffect::new(BuiltinEffectKind::Transient);
-                transient.dynamics.transient_attack = 0.8;
-                studio.project.track_mut(91).unwrap().effects = vec![gate, transient];
-                let schedule = studio.compiled_arrangement_schedule();
-                let mut graph = studio.compiled_graph_with_live(false).unwrap();
-                let latency = if enabled {
-                    (rate as f32 * ahead / 1000.).round() as u64
-                } else {
-                    0
-                };
-                assert_eq!(graph.node_output_latency(MASTER_ID), Some(latency));
-                let offline = studio.compiled_plugin_export_graph().unwrap();
-                assert_eq!(offline.latency_frames, latency);
-                let mut exported = Vec::new();
-                stream_export(offline, &schedule, 0, 8192, false, |samples| {
-                    exported.extend_from_slice(samples);
-                    Ok(())
-                })
-                .unwrap();
-                graph.set_sequencer(ArrangementSequencer::new(&schedule));
-                let (mut controller, mut engine) = daw_engine::create_engine(graph);
-                controller.seek_arrangement(0, 1).unwrap();
-                controller.immediate(EngineCommand::Play).unwrap();
-                let skip = latency as usize * 2;
-                let mut played = Vec::new();
-                let mut buffer = [0.; 314];
-                while played.len() < exported.len() + skip {
-                    engine.process_interleaved(&mut buffer, 2);
-                    played.extend_from_slice(&buffer);
-                }
-                assert!(exported.iter().any(|v: &f32| v.abs() > 0.001));
+            check_dynamics_alignment(rate, false);
+            check_dynamics_alignment(rate, true);
+        }
+    }
+
+    fn check_dynamics_alignment(rate: u32, master_fx: bool) {
+        let (mut studio, _) = automated_studio();
+        studio.sample_rate = rate;
+        studio.project.metronome_enabled = false;
+        studio.project.track_mut(91).unwrap().automation.clear();
+        let master_delay = if master_fx {
+            studio.project.master.effects = vec![
+                BuiltinEffect::new(BuiltinEffectKind::Saturator),
+                BuiltinEffect::new(BuiltinEffectKind::Limiter),
+            ];
+            use daw_engine::beat_effects::{SATURATOR_LATENCY, limiter_lookahead};
+            (SATURATOR_LATENCY + limiter_lookahead(rate)) as u64
+        } else {
+            0
+        };
+        let mut reference = None;
+        for (enabled, ahead, wet) in [
+            (false, 5., 1.),
+            (true, 0., 0.),
+            (true, 5., 0.),
+            (true, 5., 1.),
+        ] {
+            let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+            gate.dynamics.gate_lookahead = ahead;
+            gate.enabled = enabled;
+            gate.wet = wet;
+            let mut transient = BuiltinEffect::new(BuiltinEffectKind::Transient);
+            transient.dynamics.transient_attack = 0.8;
+            studio.project.track_mut(91).unwrap().effects = vec![gate, transient];
+            let schedule = studio.compiled_arrangement_schedule();
+            let mut graph = studio.compiled_graph_with_live(false).unwrap();
+            let latency = master_delay + if enabled {
+                (rate as f32 * ahead / 1000.).round() as u64
+            } else {
+                0
+            };
+            assert_eq!(graph.node_output_latency(MASTER_ID), Some(latency));
+            let offline = studio.compiled_plugin_export_graph().unwrap();
+            assert_eq!(offline.latency_frames, latency);
+            let mut exported = Vec::new();
+            stream_export(offline, &schedule, 0, 8192, false, |samples| {
+                exported.extend_from_slice(samples);
+                Ok(())
+            })
+            .unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let skip = latency as usize * 2;
+            let mut played = Vec::new();
+            let mut buffer = [0.; 314];
+            while played.len() < exported.len() + skip {
+                engine.process_interleaved(&mut buffer, 2);
+                played.extend_from_slice(&buffer);
+            }
+            assert!(exported.iter().any(|v: &f32| v.abs() > 0.001));
+            assert_eq!(
+                exported
+                    .iter()
+                    .zip(&played[skip..])
+                    .position(|(a, b)| a != b),
+                None,
+                "rate {rate} lookahead {ahead}"
+            );
+            if !enabled {
+                reference = Some(exported);
+            } else if wet == 0. {
                 assert_eq!(
                     exported
                         .iter()
-                        .zip(&played[skip..])
+                        .zip(reference.as_ref().unwrap())
                         .position(|(a, b)| a != b),
-                    None,
-                    "rate {rate} lookahead {ahead}"
+                    None
                 );
-                if !enabled {
-                    reference = Some(exported);
-                } else if wet == 0. {
-                    assert_eq!(
-                        exported
-                            .iter()
-                            .zip(reference.as_ref().unwrap())
-                            .position(|(a, b)| a != b),
-                        None
-                    );
-                }
             }
         }
     }

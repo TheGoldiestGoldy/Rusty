@@ -2939,14 +2939,6 @@ impl AudioGraph {
         }
     }
 
-    /// A native gate with a nonzero lookahead needs the same export
-    /// preroll as its compensated path, even without any plug-in workers.
-    pub fn has_gate_lookahead(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| node.effects.has_gate_lookahead())
-    }
-
     /// Delay from project time to a node's rendered output, including PDC.
     pub fn node_output_latency(&self, id: u32) -> Option<u64> {
         self.capture_node(id).map(|(_, latency)| latency)
