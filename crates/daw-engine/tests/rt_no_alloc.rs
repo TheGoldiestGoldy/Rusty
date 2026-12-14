@@ -1457,9 +1457,50 @@ fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
     });
     let mut sampler =
         SamplerInstrument::new(48_000, Some(one_shot.clone()), sampler_handle.clone());
+    // Zone and slice voices share the same callback: key/velocity layers,
+    // round robin, an explicit slice region and a one-shot.
+    let zone_set = std::sync::Arc::new(daw_engine::SamplerZoneSet::new(
+        vec![
+            daw_engine::SamplerZoneSample {
+                frames: one_shot.clone(),
+                key_low: 60,
+                key_high: 60,
+                vel_low: 0,
+                vel_high: 63,
+                root_note: 60,
+                gain: 0.8,
+                tune_st: 0.0,
+                group: 1,
+                seq_position: 1,
+                region: None,
+                one_shot: false,
+            },
+            daw_engine::SamplerZoneSample {
+                frames: one_shot.clone(),
+                key_low: 60,
+                key_high: 60,
+                vel_low: 64,
+                vel_high: 127,
+                root_note: 60,
+                gain: 0.6,
+                tune_st: 2.0,
+                group: 1,
+                seq_position: 2,
+                region: Some((0.25, 0.75)),
+                one_shot: true,
+            },
+        ],
+        daw_core::RoundRobinMode::Random,
+        9,
+    ));
+    let mut zoned =
+        SamplerInstrument::new(48_000, None, sampler_handle.clone()).with_zones(Some(zone_set));
     let filtered = SamplerParams {
         cutoff_hz: 900.0,
         resonance: 0.6,
+        filter_env_amount: 0.7,
+        lfo_target: daw_core::LfoTarget::Filter,
+        lfo_depth: 0.5,
         ..SamplerParams::default()
     };
     let mut left = [0.0_f32; 1];
@@ -1471,6 +1512,8 @@ fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
                 rack.note_on(note, 110);
                 sampler.note_on(48 + (step / 500 % 24) as u8, 100);
                 sampler.note_off(48 + ((step / 500 + 20) % 24) as u8);
+                zoned.note_on(60, 70);
+                zoned.note_off(60);
             }
             if step == 3_000 {
                 rack_handle.set_params(edited);
@@ -1482,11 +1525,54 @@ fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
             }
             rack.render(&mut left, &mut right);
             sampler.render(&mut left, &mut right);
+            zoned.render(&mut left, &mut right);
         }
         sampler.all_notes_off();
         rack.all_notes_off();
+        zoned.reset();
     });
     assert!(rack_handle.hits(0) > 0);
+}
+
+#[test]
+fn dense_sampler_group_bursts_do_not_allocate() {
+    let frames: std::sync::Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.1,
+            right: 0.1
+        };
+        128
+    ]
+    .into();
+    let zones = (1..=255)
+        .map(|group| daw_engine::SamplerZoneSample {
+            frames: frames.clone(),
+            key_low: 60,
+            key_high: 72,
+            vel_low: 1,
+            vel_high: 127,
+            root_note: 60,
+            gain: 1.0,
+            tune_st: 0.0,
+            group,
+            seq_position: 1,
+            region: None,
+            one_shot: false,
+        })
+        .collect();
+    let set = std::sync::Arc::new(daw_engine::SamplerZoneSet::new(
+        zones,
+        daw_core::RoundRobinMode::Random,
+        7,
+    ));
+    let mut sampler =
+        SamplerInstrument::new(48_000, None, SamplerShared::new(SamplerParams::default()))
+            .with_zones(Some(set));
+    assert_no_alloc(|| {
+        for hit in 0..128 {
+            sampler.note_on(60 + (hit % 13) as u8, 100);
+        }
+    });
 }
 
 #[test]
@@ -2403,6 +2489,103 @@ fn multisampler_notes_pedal_and_release_triggers_are_allocation_free() {
         inst.all_notes_off();
         inst.reset();
     });
+}
+
+#[test]
+fn wrapped_multisampler_stop_and_seek_restart_random_layers_without_allocating() {
+    use daw_core::{BuiltinInstrument, MultiSamplerState};
+    use daw_engine::instruments::AutomatedInstrument;
+    use daw_engine::multisample::{
+        MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared, ZoneSample,
+    };
+    use std::sync::Arc;
+
+    let rate = 48_000;
+    let parsed = daw_core::sfz::parse_sfz(
+        "<region> sample=low.wav key=60 lorand=0 hirand=0.52\n\
+         <region> sample=high.wav key=60 lorand=0.52 hirand=1",
+        &mut |_| None,
+    )
+    .unwrap();
+    let sample = |path: &str, value| ZoneSample {
+        path: path.into(),
+        data: vec![value; 128].into(),
+        channels: 1,
+        rate,
+        frames: 128,
+        file_loop: None,
+    };
+    let set = Arc::new(MultiSampleSet::from_parts(
+        "random layers",
+        parsed.regions.into_iter().zip([0, 1]).collect(),
+        vec![sample("low.wav", -12_000), sample("high.wav", 12_000)],
+    ));
+    // Keep the gain smoother at unity so the PCM comparison isolates the layer.
+    let state = MultiSamplerState {
+        gain: 1.0,
+        ..MultiSamplerState::default()
+    };
+    let instrument = MultiSamplerInstrument::new(rate, set, MultiSamplerShared::new(&state));
+    let mut device = BuiltinInstrument::multisampler(state);
+    device.uid = 42;
+    let mut node = NodeSpec::midi(7);
+    node.source = Source::SoundFont {
+        instrument: AutomatedInstrument::wrap(&device, Box::new(instrument)),
+    };
+    let mut builder = GraphBuilder::new(rate);
+    builder.add_node(node).add_node(NodeSpec::master(99));
+    builder.route(7, 99, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+
+    let hit = |control: &mut daw_engine::Controller, engine: &mut daw_engine::RenderEngine| {
+        control.immediate(EngineCommand::Play).unwrap();
+        control
+            .immediate(EngineCommand::NoteOn {
+                node: 7,
+                note: 60,
+                velocity: 127,
+            })
+            .unwrap();
+        let mut block = [0.0; 512];
+        assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
+        block
+    };
+
+    // The first two RNG draws fall on opposite sides of the SFZ split.
+    let first = hit(&mut control, &mut engine);
+    assert!(first.iter().any(|&sample| sample > 0.01));
+    assert!(
+        hit(&mut control, &mut engine)
+            .iter()
+            .any(|&sample| sample < -0.01)
+    );
+    control.immediate(EngineCommand::Stop).unwrap();
+    assert!(
+        hit(&mut control, &mut engine) == first,
+        "first hit after Stop"
+    );
+    assert!(
+        hit(&mut control, &mut engine)
+            .iter()
+            .any(|&sample| sample < -0.01)
+    );
+    control
+        .immediate(EngineCommand::Seek { project_frame: 0 })
+        .unwrap();
+    assert!(
+        hit(&mut control, &mut engine) == first,
+        "first hit after Seek"
+    );
+    assert!(
+        hit(&mut control, &mut engine)
+            .iter()
+            .any(|&sample| sample < -0.01)
+    );
+    control.seek_arrangement(0, 1).unwrap();
+    assert!(
+        hit(&mut control, &mut engine) == first,
+        "first hit after an Arrangement seek"
+    );
 }
 
 #[test]
@@ -4980,4 +5163,63 @@ fn external_clock_changes_arrangement_and_session_without_interrupting_a_take() 
         assert!(!status.interrupted());
         assert_eq!(engine.project_frame(), new_on + 500);
     }
+}
+
+#[test]
+fn native_dynamics_sweeps_render_without_allocations() {
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::EffectParams;
+    use daw_engine::beat_effects::RackTempo;
+    use daw_engine::effects::EffectRack;
+    use std::sync::Arc;
+
+    let mut chain = [
+        BuiltinEffectKind::Gate,
+        BuiltinEffectKind::Transient,
+        BuiltinEffectKind::Glue,
+        BuiltinEffectKind::Multiband,
+        BuiltinEffectKind::DeEss,
+    ]
+    .map(BuiltinEffect::new);
+    chain[0].dynamics.gate_lookahead = 5.;
+    chain[0].sidechain = Some(daw_core::SidechainConfig::new(3));
+    let params: Vec<Arc<EffectParams>> = chain
+        .iter()
+        .map(|effect| Arc::new(EffectParams::from_effect(effect)))
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    let mut audio = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 110.0,
+            phase: 0.0,
+        },
+    );
+    audio.effects = EffectRack::prepare_shared_with_tempo(
+        &chain,
+        48_000,
+        RackTempo {
+            bpm: 92.0,
+            quarters_per_bar: 4.0,
+        },
+        |slot, _| Arc::clone(&params[slot]),
+    );
+    builder.add_node(audio).add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for block in 0..96 {
+            for (bank, effect) in params.iter().zip(&chain) {
+                for &(i, _, lo, hi) in daw_core::params::effect_params(effect.kind) {
+                    if i != daw_core::EffectParam::GateLookahead as u16 {
+                        bank.set(i as usize, lo + (hi - lo) * (block as f32 / 95.));
+                    }
+                }
+            }
+            engine.process_interleaved(&mut output, 2);
+            assert!(output.iter().all(|v| v.is_finite()));
+        }
+    });
 }

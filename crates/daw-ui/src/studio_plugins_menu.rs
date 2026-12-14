@@ -148,7 +148,7 @@ fn plugin_format(path: &Path) -> Option<&'static str> {
 impl Studio {
     /// The top-bar Plug-ins menu, next to File, Edit and View.
     fn plugins_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(egui::RichText::new("plug-ins").color(EG_EMBER), |ui| {
+        ui.menu_button(eg_menu_title("plug-ins"), |ui| { eg_menu_body(ui);
             if ui
                 .button("rescan")
                 .help("RESCAN", "look again for installed clap, vst3, vst2 and lv2 plug-ins.")
@@ -437,7 +437,7 @@ impl Studio {
                         });
                     ui.label(target);
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.plugin_windows.picker_query)
+                        egui::TextEdit::singleline(&mut self.plugin_windows.picker_query).text_color(EG_BONE)
                             .hint_text("search plug-ins")
                             .desired_width(f32::INFINITY),
                     )

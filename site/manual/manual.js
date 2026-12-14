@@ -1,5 +1,5 @@
 // Manual behaviour: Rusty-style knobs and the chapter rail.
-// Knob geometry matches the desktop app: 270 degree sweep, ticks, ember arc.
+// Knob geometry matches the desktop app: 270 degree sweep, ticks, a ring in the control colour (set in manual.css).
 (() => {
   const SVG = "http://www.w3.org/2000/svg";
   const START = -225 * Math.PI / 180;

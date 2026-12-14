@@ -63,7 +63,7 @@ struct RawPatch {
     #[serde(default)]
     reasons: Vec<String>,
     #[serde(default)]
-    measured: RawMeasured,
+    measured: Option<RawMeasured>,
 }
 
 #[derive(Deserialize, Default)]
@@ -92,17 +92,21 @@ impl RecordedCatalogue {
         let mut patches: Vec<RecordedPatch> = raw
             .patches
             .into_iter()
-            .map(|p| RecordedPatch {
-                accepted: p.status == "candidate",
-                decoded_bytes: (p.measured.decoded_mb.max(0.0) * 1_000_000.0).ceil() as u64,
-                max_voices: p.measured.max_voices,
-                pack_id: p.pack_id,
-                sfz_path: p.sfz_path,
-                patch_name: p.patch_name,
-                family: p.family,
-                recording_kind: p.recording_kind,
-                source_instrument_id: p.source_instrument_id,
-                reasons: p.reasons,
+            .map(|p| {
+                // A patch the checker could not load has `"measured": null`.
+                let measured = p.measured.unwrap_or_default();
+                RecordedPatch {
+                    accepted: p.status == "candidate",
+                    decoded_bytes: (measured.decoded_mb.max(0.0) * 1_000_000.0).ceil() as u64,
+                    max_voices: measured.max_voices,
+                    pack_id: p.pack_id,
+                    sfz_path: p.sfz_path,
+                    patch_name: p.patch_name,
+                    family: p.family,
+                    recording_kind: p.recording_kind,
+                    source_instrument_id: p.source_instrument_id,
+                    reasons: p.reasons,
+                }
             })
             .collect();
         patches.sort_by(|a, b| (&a.pack_id, &a.sfz_path).cmp(&(&b.pack_id, &b.sfz_path)));
@@ -272,8 +276,8 @@ mod tests {
     #[test]
     fn embedded_catalogue_matches_the_400a_audit() {
         let catalogue = RecordedCatalogue::embedded();
-        assert_eq!(catalogue.patches().len(), 284);
-        assert_eq!(catalogue.accepted().count(), 279);
+        assert_eq!(catalogue.patches().len(), 379);
+        assert_eq!(catalogue.accepted().count(), 290);
         let ganjo = catalogue
             .get("ganjo", "ganjo.sfz")
             .expect("ganjo is catalogued");
@@ -286,6 +290,14 @@ mod tests {
                 .windows(2)
                 .all(|w| (&w[0].pack_id, &w[0].sfz_path) < (&w[1].pack_id, &w[1].sfz_path))
         );
+    }
+
+    #[test]
+    fn a_patch_the_checker_could_not_load_has_null_measurements_and_still_parses() {
+        let json = r#"{"schema_version":1,"patches":[{"pack_id":"p","sfz_path":"a.sfz","patch_name":"A","family":"basses","recording_kind":"recorded_electric","status":"rejected","reasons":["sfz_check:failed"],"measured":null}]}"#;
+        let catalogue = RecordedCatalogue::from_json(json).expect("null measured parses");
+        let patch = catalogue.get("p", "a.sfz").expect("row kept");
+        assert!(!patch.accepted && patch.decoded_bytes == 0);
     }
 
     #[test]

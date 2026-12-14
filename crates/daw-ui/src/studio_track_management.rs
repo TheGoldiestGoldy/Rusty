@@ -58,13 +58,14 @@ fn track_context_menu(
     can_paste: bool,
     action: &mut Option<TrackAction>,
 ) {
+    eg_menu_body(ui);
     channel_clipboard_menu(ui, track_id, kind, can_paste, action);
     ui.separator();
     if ui.button("rename track…").clicked() {
         *action = Some(TrackAction::BeginRename(track_id));
         ui.close();
     }
-    ui.menu_button("track colour", |ui| {
+    ui.menu_button("track colour", |ui| { eg_menu_body(ui);
         for color in daw_core::TimelineColor::ALL {
             if ui.button(color.label()).clicked() {
                 *action = Some(TrackAction::SetColor(track_id, Some(color)));
@@ -120,7 +121,7 @@ fn track_context_menu(
                 && !group.ancestors.contains(&track_id)
         });
         if destinations.clone().next().is_some() {
-            ui.menu_button("move to group", |ui| {
+            ui.menu_button("move to group", |ui| { eg_menu_body(ui);
                 for group in destinations {
                     if ui.button(&group.name).help("MOVE TO GROUP", "route this channel into the selected group.").clicked() {
                         *action = Some(TrackAction::MoveToGroup(track_id, group.id));
@@ -136,7 +137,7 @@ fn track_context_menu(
         }
     }
     if matches!(kind, TrackKind::Midi | TrackKind::Audio | TrackKind::Group | TrackKind::Return) {
-        ui.menu_button("automation", |ui| {
+        ui.menu_button("automation", |ui| { eg_menu_body(ui);
             if ui
                 .button("show last-moved plug-in parameter")
                 .help("PLUG-IN AUTOMATION", "add a lane for the plug-in parameter you moved last on this track.")
@@ -168,6 +169,7 @@ fn track_context_menu(
 }
 
 fn empty_track_context_menu(ui: &mut egui::Ui, action: &mut Option<TrackAction>) {
+    eg_menu_body(ui);
     if ui.button("new midi track").clicked() {
         *action = Some(TrackAction::AddMidi);
         ui.close();
@@ -187,6 +189,9 @@ fn empty_track_context_menu(ui: &mut egui::Ui, action: &mut Option<TrackAction>)
         ui.close();
     }
 }
+
+/// Shortest a mixer channel fader gets before the strip scrolls instead.
+const MIXER_FADER_MIN: f32 = 56.0;
 
 impl Studio {
     fn apply_track_action(&mut self, action: TrackAction) {
@@ -400,7 +405,7 @@ impl Studio {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label("track / group name");
-                let field = ui.add(egui::TextEdit::singleline(text).desired_width(270.0));
+                let field = ui.add(egui::TextEdit::singleline(text).text_color(EG_BONE).desired_width(270.0));
                 if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     confirm = true;
                 }
@@ -426,7 +431,7 @@ impl Studio {
         let sections_open = self.mixer_sections_open;
         ui.horizontal(|ui| {
             eg_heading(ui, "MIXER", eg_display(14.0), EG_PHOSPHOR);
-            ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_EMBER));
+            ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_ASH));
             ui.add_space(10.0);
             if ui.small_button(eg_legend("+ RETURN")).help("ADD RETURN",
                 "add a return track with a reverb. each channel's send knob feeds it.").clicked() {
@@ -467,7 +472,12 @@ impl Studio {
         let peak = self.driver.as_ref().map_or(0.0, |d| f32::from_bits(
             d.telemetry().current_peak_bits.load(Ordering::Relaxed)
         ));
-        let fader_height = (ui.available_height() - 150.0).clamp(92.0, 218.0);
+        // The fader takes whatever height the strip leaves over, so the whole
+        // strip fits the panel. The strip's other rows are measured on the
+        // previous frame (per sections state); 260 is a safe first guess.
+        let overhead_id = egui::Id::new(("mixer-strip-overhead", sections_open));
+        let overhead = ui.ctx().data(|data| data.get_temp::<f32>(overhead_id)).unwrap_or(260.0);
+        let fader_height = (ui.available_height() - overhead - 14.0).clamp(MIXER_FADER_MIN, 218.0);
         // A console has tall, separate channel strips. In a narrow window,
         // the strips scroll horizontally *without* squeezing their contents.
         let mut strip_drop: Option<(u64, LibraryItem)> = None;
@@ -524,16 +534,24 @@ impl Studio {
                                 EG_EMBER
                             } else { EG_LINE }))
                             .corner_radius(3)
-                            .inner_margin(egui::Margin::symmetric(9, 10))
+                            .inner_margin(egui::Margin::symmetric(9, 7))
                             .show(ui, |ui| {
                                 ui.set_width(117.0);
                                 ui.vertical_centered(|ui| {
                                     let (tab, _) = ui.allocate_exact_size(
                                         Vec2::new(114.0, 3.0), Sense::hover());
                                     ui.painter().rect_filled(tab, 1.0, color);
-                                    ui.label(egui::RichText::new(format!("{:02}", index + 1))
-                                        .font(eg_mono(10.0))
-                                        .color(if selected == Some(id) { EG_EMBER } else { EG_ASH }));
+                                    // Number and kind share the row under the colour tab.
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(egui::RichText::new(format!("{:02}", index + 1))
+                                            .font(eg_mono(10.0))
+                                            .color(if selected == Some(id) { EG_EMBER } else { EG_ASH }));
+                                        ui.label(egui::RichText::new(if is_group { "GROUP BUS" }
+                                            else if is_return { "RETURN" }
+                                            else if kind == TrackKind::Midi { "INSTRUMENT" }
+                                            else { "AUDIO" }).font(eg_mono(8.5)).color(EG_ASH));
+                                    });
                                     let label = if group_id.is_some() {
                                         format!("· {}", track.name)
                                     } else { track.name.clone() };
@@ -545,16 +563,12 @@ impl Studio {
                                             .font(eg_ui(11.5)).color(if selected == Some(id) {
                                                 EG_EMBER
                                             } else { EG_BONE }))
-                                            .fill(EG_GRAPHITE)).help("CHANNEL", format!(
+                                            .fill(EG_CARBON)).help("CHANNEL", format!(
                                                 "{label}. double-click opens its channel. right-click for track actions."));
                                     if name.clicked() { select = Some(id); }
                                     if name.double_clicked() { open_channel = Some(id); }
                                     name.context_menu(|ui| track_context_menu(
                                         ui, id, kind, group_id, &groups, can_paste, &mut action));
-                                    ui.label(egui::RichText::new(if is_group { "GROUP BUS" }
-                                        else if is_return { "RETURN" }
-                                        else if kind == TrackKind::Midi { "INSTRUMENT" }
-                                        else { "AUDIO" }).font(eg_mono(8.5)).color(EG_ASH));
                                     let mut insert_names: Vec<String> = track.effects.iter()
                                         .map(|effect| effect.kind.label().to_uppercase())
                                         .collect();
@@ -591,7 +605,7 @@ impl Studio {
                                     {
                                         output_pick = Some((Some(id), pair));
                                     }
-                                    ui.add_space(5.0);
+                                    ui.add_space(3.0);
                                     ui.horizontal(|ui| {
                                         if eg_key(ui, ("mixer-mute", id), Vec2::new(32.0, 24.0), "M",
                                             track.muted, EgKeyStyle::Toggle)
@@ -634,22 +648,28 @@ impl Studio {
                                             });
                                         }
                                     }
-                                    ui.add_space(5.0);
-                                    if eg_key(ui, ("mixer-clip", id), Vec2::new(58.0, 12.0),
-                                        "CLIP", clipped, EgKeyStyle::Toggle)
-                                        .help("CLIP", "lit when this channel reached 0 dBFS. click to clear all clip leds.")
-                                        .clicked()
-                                    {
-                                        clip_reset = Some(id);
-                                    }
-                                    ui.label(egui::RichText::new("LEVEL · PEAK / RMS")
-                                        .font(eg_mono(8.0)).color(EG_ASH));
+                                    ui.add_space(3.0);
+                                    // Clip led and level readout share one row, so
+                                    // the fader gets the height.
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(14.0);
+                                        if eg_key(ui, ("mixer-clip", id), Vec2::new(48.0, 14.0),
+                                            "CLIP", clipped, EgKeyStyle::Toggle)
+                                            .help("CLIP", "lit when this channel reached 0 dBFS. click to clear all clip leds.")
+                                            .clicked()
+                                        {
+                                            clip_reset = Some(id);
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(egui::RichText::new(format!("{:>3.0}%", track.volume * 100.0))
+                                            .font(eg_mono(11.0)).color(EG_BONE))
+                                            .help("LEVEL", "channel fader level. 100% is unity gain.");
+                                    });
                                     ui.horizontal(|ui| {
                                         ui.add_space(26.0);
-                                        if ui.add_sized([34.0, fader_height],
-                                            egui::Slider::new(&mut track.volume, 0.0..=1.5)
-                                                .vertical().show_value(false).trailing_fill(true))
-                                            .help("LEVEL", format!("channel fader, now {:.0}%. 100% is unity gain.", track.volume * 100.0)).changed() {
+                                        if eg_fader(ui, &mut track.volume, 1.5, 1.0,
+                                            Vec2::new(34.0, fader_height), true, EG_EMBER)
+                                            .help("LEVEL", format!("channel fader, now {:.0}%. 100% is unity gain. drag, wheel, or double-click for unity.", track.volume * 100.0)).changed() {
                                             changed = true;
                                             gesture_changes.push((id, AutomationTarget::Volume, track.volume));
                                         }
@@ -665,28 +685,33 @@ impl Studio {
                                         meter_response.help("CHANNEL METER",
                                             "left bar: block peak after the fader. right bar: rms. a peak at 0 dBFS latches clip.");
                                     });
-                                    ui.label(egui::RichText::new(format!("{:.0}%", track.volume * 100.0))
-                                        .font(eg_mono(11.0)).color(EG_BONE));
-                                    ui.add_space(5.0);
-                                    let pan_changed = eg_device_knob(ui, ("mixer-pan", id), "PAN",
-                                        &mut track.pan, -1.0..=1.0, 0.0,
-                                        |pan| if pan.abs() < 0.02 { "C".to_string() }
-                                            else if pan < 0.0 { format!("L{:.0}", pan.abs() * 100.0) }
-                                            else { format!("R{:.0}", pan * 100.0) },
-                                        "left to right. double-click centres.");
-                                    changed |= pan_changed;
-                                    if pan_changed {
-                                        gesture_changes.push((id, AutomationTarget::Pan, track.pan));
-                                    }
-                                    ui.add_space(3.0);
-                                    ui.label(egui::RichText::new(if group_id.is_some() {
-                                        "→ GROUP"
-                                    } else if is_group { "BUS → MASTER" }
-                                    else if is_return { "RETURN → MASTER" }
-                                    else { "→ MASTER" }).font(eg_mono(8.5)).color(EG_SMOKE))
-                                        .help("ROUTING", "where this channel's audio goes.");
+                                    // Pan knob and routing sit side by side.
+                                    ui.horizontal(|ui| {
+                                        let pan_changed = eg_device_knob(ui, ("mixer-pan", id), "PAN",
+                                            &mut track.pan, -1.0..=1.0, 0.0,
+                                            |pan| if pan.abs() < 0.02 { "C".to_string() }
+                                                else if pan < 0.0 { format!("L{:.0}", pan.abs() * 100.0) }
+                                                else { format!("R{:.0}", pan * 100.0) },
+                                            "left to right. double-click centres.");
+                                        changed |= pan_changed;
+                                        if pan_changed {
+                                            gesture_changes.push((id, AutomationTarget::Pan, track.pan));
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.add_space(22.0);
+                                            ui.label(egui::RichText::new(if group_id.is_some() {
+                                                "→ GROUP"
+                                            } else if is_group { "BUS →\nMASTER" }
+                                            else if is_return { "RETURN →\nMASTER" }
+                                            else { "→ MASTER" }).font(eg_mono(8.5)).color(EG_SMOKE))
+                                                .help("ROUTING", "where this channel's audio goes.");
+                                        });
+                                    });
                                 });
                             }).response.rect;
+                        if strip_size.is_none() {
+                            ui.ctx().data_mut(|data| data.insert_temp(overhead_id, strip.size().y - fader_height));
+                        }
                         strip_size.get_or_insert(strip.size());
                         if let Some(item) = library_drop_on(ui, strip, Some(kind)) {
                             strip_drop = Some((id, item));
@@ -708,7 +733,7 @@ impl Studio {
                                     egui::Button::new(egui::RichText::new("MASTER")
                                         .font(eg_mono(12.0))
                                         .color(if master_selected { EG_EMBER } else { EG_BONE }))
-                                        .fill(EG_GRAPHITE))
+                                        .fill(EG_CARBON))
                                     .help("MASTER", "click to show the master's effects in the CHANNEL tab. drop an effect here to put it on the master.");
                                 if name.clicked() { master_click = true; }
                                 ui.label(egui::RichText::new("STEREO OUT")
@@ -725,9 +750,8 @@ impl Studio {
                                 let meter_height = fader_height + 14.0;
                                 ui.horizontal(|ui| {
                                     ui.add_space(22.0);
-                                    if ui.add_sized([34.0, meter_height],
-                                        egui::Slider::new(&mut master_volume, 0.0..=1.5)
-                                            .vertical().show_value(false).trailing_fill(true))
+                                    if eg_fader(ui, &mut master_volume, 1.5, 1.0,
+                                        Vec2::new(34.0, meter_height), true, EG_EMBER)
                                         .help("MASTER LEVEL", format!(
                                             "master fader, now {:.0}%. 100% is unity gain. master effects come before it.",
                                             master_volume * 100.0))

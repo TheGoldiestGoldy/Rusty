@@ -408,7 +408,7 @@ impl Studio {
         let mut budget = self.settings.media_budget_mb;
         let budget_response = ui.add_enabled_ui(self.media_loader.streaming_enabled() && !recording, |ui| {
             egui::ComboBox::from_id_salt("settings-media-budget").selected_text(format!("{budget} MB"))
-                .show_ui(ui, |ui| for mb in MEDIA_BUDGET_MB { ui.selectable_value(&mut budget, mb, format!("{mb} MB")); })
+                .show_ui(ui, |ui| { eg_menu_body(ui); for mb in MEDIA_BUDGET_MB { ui.selectable_value(&mut budget, mb, format!("{mb} MB")); } })
                 .response.help("MEDIA BUDGET", "limit shared resident pcm and prepared heads at the next live graph compilation. read-ahead rings are separate.")
         }).inner;
         self.settings_anchor(ui, "media budget", budget_response.rect);

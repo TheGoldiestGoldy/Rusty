@@ -206,6 +206,7 @@ impl ProjectSnapshot {
             &self.meta.master,
         )
         .map_err(str::to_owned)?;
+        crate::sampler::validate_tracks_samplers(self.tracks.iter().map(Arc::as_ref))?;
         // Only the small settings part goes through a JSON tree; tracks
         // stream straight into the output.
         let meta = serde_json::to_value(&*self.meta).map_err(|error| error.to_string())?;

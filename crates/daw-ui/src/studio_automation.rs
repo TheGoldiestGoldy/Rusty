@@ -169,10 +169,10 @@ fn automation_lane_ui(
     let menu = ui.interact(menu_rect,
         egui::Id::new(("automation-menu", owner, lane_index)), Sense::click())
         .help("AUTOMATION POINTS", "select, copy, paste, clear or simplify this lane's points.");
-    painter.rect_filled(menu_rect, 2.0, if menu.hovered() { EG_STEEL } else { EG_GRAPHITE });
+    painter.rect_filled(menu_rect, 2.0, if menu.hovered() { EG_COBALT_LO } else { EG_CARBON });
     painter.rect_stroke(menu_rect, 2.0, Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
     painter.text(menu_rect.center(), egui::Align2::CENTER_CENTER, "…", eg_mono(11.0), EG_ASH);
-    menu.context_menu(|ui| {
+    menu.context_menu(|ui| { eg_menu_body(ui);
         if ui.button("select all points").help("BOX SELECT", "select every point of this lane.").clicked() {
             edit = Some(AutomationEdit::Select {
                 track: owner,
@@ -217,7 +217,7 @@ fn automation_lane_ui(
             } else {
                 "remove this automation lane and its points."
             });
-        let fill = if response.hovered() { EG_STEEL } else { EG_GRAPHITE };
+        let fill = if response.hovered() { EG_COBALT_LO } else { EG_CARBON };
         painter.rect_filled(key_rect, 2.0, fill);
         painter.rect_stroke(key_rect, 2.0, Stroke::new(1.0_f32,
             if lit { EG_EMBER } else { EG_LINE2 }), egui::StrokeKind::Inside);
@@ -424,7 +424,7 @@ fn automation_lane_ui(
         ui.data_mut(|data| data.insert_temp(menu_key, index));
     }
     if let Some(Some(index)) = ui.data(|data| data.get_temp::<Option<usize>>(menu_key)) {
-        response.context_menu(|ui| {
+        response.context_menu(|ui| { eg_menu_body(ui);
             for (label, shape) in [("linear", AutomationSegment::Linear), ("hold", AutomationSegment::Hold)] {
                 if ui.selectable_label(lane.points.get(index).is_some_and(|point| point.segment == shape), label).clicked() {
                     edit = Some(AutomationEdit::Segment { track: owner, lane: lane_index, point: index, shape, commit: true });
@@ -563,12 +563,12 @@ fn loop_bracket_ui(
 fn automation_effect_picker(ui: &mut egui::Ui, effects: &[BuiltinEffect], master: bool) -> Option<AutomationTarget> {
     let mut selected = None;
     if effects.iter().any(|effect| effect.enabled) {
-        ui.menu_button("effects", |ui| {
+        ui.menu_button("effects", |ui| { eg_menu_body(ui);
             for (slot, effect) in effects.iter().enumerate().filter(|(_, effect)| effect.enabled) {
-                ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| {
+                ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| { eg_menu_body(ui);
                     for info in daw_core::params::effect_param_infos(effect.kind).filter(|info| {
                         daw_engine::effects::supports_native_effect_automation(effect.kind, info.index)
-                            && (effect.sidechain.is_some() || !(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index))
+                            && (effect.kind==BuiltinEffectKind::DeEss || effect.sidechain.is_some() || !(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index))
                     }) {
                         if ui.button(info.name).clicked() {
                             let (device_uid, param) = (effect.uid, info.index);
@@ -589,7 +589,7 @@ fn automation_instrument_picker(ui: &mut egui::Ui, instrument: &daw_core::Builti
     if instrument.bank == daw_core::DRUM_RACK_BANK {
         use daw_core::rack_params::DrumField;
         for pad in 0..daw_core::DRUM_PADS {
-            ui.menu_button(format!("pad {}", pad + 1), |ui| {
+            ui.menu_button(format!("pad {}", pad + 1), |ui| { eg_menu_body(ui);
                 for field in DrumField::ALL {
                     if let Some(info) = field.info(pad) && ui.button(info.name).clicked() {
                         selected = Some(info.index);
@@ -616,8 +616,8 @@ fn automation_track_picker(
     plugin_control: impl Fn(usize) -> Option<LivePluginControl>,
 ) -> Option<AutomationTarget> {
     let mut selected = None;
-    ui.menu_button(eg_legend("+ AUTOMATION"), |ui| {
-        ui.menu_button("mixer", |ui| {
+    ui.menu_button(eg_legend("+ AUTOMATION"), |ui| { eg_menu_body(ui);
+        ui.menu_button("mixer", |ui| { eg_menu_body(ui);
             for target in [AutomationTarget::Volume, AutomationTarget::Pan] {
                 if ui.button(target.label()).clicked() {
                     selected = Some(target);
@@ -633,7 +633,7 @@ fn automation_track_picker(
                 RackKind::Audio => "rack",
                 RackKind::Instrument => "instrument rack",
             };
-            ui.push_id(rack.uid, |ui| ui.menu_button(title, |ui| {
+            ui.push_id(rack.uid, |ui| ui.menu_button(title, |ui| { eg_menu_body(ui);
                 for param in 0..=SELECTOR_PARAM {
                     let Some(info) = daw_core::params::rack_control_info(param) else { continue };
                     if rack.has_mapping(MacroTarget::Native { uid: rack.uid, param }) { continue; }
@@ -645,9 +645,9 @@ fn automation_track_picker(
             }));
         }
         if track.kind == TrackKind::Midi && track.midi_effects.iter().any(|effect| effect.enabled) {
-            ui.menu_button(eg_legend("MIDI FX"), |ui| {
+            ui.menu_button(eg_legend("MIDI FX"), |ui| { eg_menu_body(ui);
                 for (slot, effect) in track.midi_effects.iter().enumerate().filter(|(_, effect)| effect.enabled) {
-                    ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| {
+                    ui.menu_button(format!("{}  {}", slot + 1, effect.kind.label()), |ui| { eg_menu_body(ui);
                         for &(param, name, _, _) in daw_core::params::midi_effect_params(effect.kind) {
                             if ui.button(name).clicked() {
                                 selected = Some(AutomationTarget::DeviceParam { device_uid: effect.uid, param });
@@ -659,14 +659,14 @@ fn automation_track_picker(
             });
         }
         if let Some(instrument) = track.instrument.as_ref().filter(|instrument| instrument.native_device().is_some()) {
-            ui.menu_button("instrument", |ui| {
+            ui.menu_button("instrument", |ui| { eg_menu_body(ui);
                 if let Some(param) = automation_instrument_picker(ui, instrument) {
                     selected = Some(AutomationTarget::DeviceParam { device_uid: instrument.uid, param });
                 }
             });
         }
         if sends_to_returns(track.kind) && !returns.is_empty() {
-            ui.menu_button("sends", |ui| {
+            ui.menu_button("sends", |ui| { eg_menu_body(ui);
                 for (return_id, name) in returns {
                     if ui.button(name).clicked() {
                         selected = Some(AutomationTarget::Send { return_id: *return_id });
@@ -676,10 +676,10 @@ fn automation_track_picker(
             });
         }
         if Studio::plugin_node(track).is_some() && track.live_inserts.iter().any(|insert| insert.enabled) {
-            ui.menu_button("plug-ins", |ui| {
+            ui.menu_button("plug-ins", |ui| { eg_menu_body(ui);
                 for (slot, insert) in track.live_inserts.iter().enumerate().filter(|(_, insert)| insert.enabled) {
                     let name = insert.bundle.file_stem().and_then(|name| name.to_str()).unwrap_or(&insert.class_id);
-                    ui.menu_button(format!("{}  {name}", slot + 1), |ui| {
+                    ui.menu_button(format!("{}  {name}", slot + 1), |ui| { eg_menu_body(ui);
                         let Some(control) = plugin_control(slot) else {
                             ui.label("open the plug-in to discover its parameters.");
                             return;
@@ -766,7 +766,7 @@ impl Studio {
         let Some(effect) = self.effect_chain(owner).and_then(|chain| {
             chain.iter().find(|effect| effect.uid == device_uid && daw_engine::effects::supports_native_effect_automation(effect.kind, param))
         }) else { return };
-        if (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param)
+        if effect.kind!=BuiltinEffectKind::DeEss && (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param)
             && effect.sidechain.is_none() {
             return;
         }
@@ -829,7 +829,7 @@ impl Studio {
             .and_then(|track| track.instrument.as_ref()).filter(|instrument| instrument.native_device().is_some())
         else { return };
         let uid = instrument.uid;
-        let selected = ui.menu_button("instrument automation", |ui| {
+        let selected = ui.menu_button("instrument automation", |ui| { eg_menu_body(ui);
             automation_instrument_picker(ui, instrument)
         });
         selected.response.help("INSTRUMENT AUTOMATION", "show a parameter lane at its current manual value.");
@@ -1038,7 +1038,7 @@ impl Studio {
             || !effects.iter().any(|effect| {
                 effect.uid == device && effect.enabled
                     && daw_engine::effects::supports_native_effect_automation(effect.kind, param)
-                    && (!(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param) || effect.sidechain.is_some())
+                    && (effect.kind==BuiltinEffectKind::DeEss || !(daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&param) || effect.sidechain.is_some())
             })
             || daw_core::params::automation_device_param_info(&self.project, owner, lane.target)
                 .is_none()

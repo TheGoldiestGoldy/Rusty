@@ -466,7 +466,7 @@ fn mixer_send_knobs(
                                 if pre { "pre-fader" } else { "post-fader" }
                             ),
                         );
-                        response.context_menu(|ui| {
+                        response.context_menu(|ui| { eg_menu_body(ui);
                             if ui.button("show send automation")
                                 .help("SEND AUTOMATION", "add this send's level lane in the arrangement.")
                                 .clicked()

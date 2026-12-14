@@ -40,7 +40,7 @@ impl RecordingMonitor {
     pub fn write(&self, frame: StereoFrame) {
         let at = self.next.load(Ordering::Relaxed);
         let packed = (u64::from(frame.left.to_bits()) << 32) | u64::from(frame.right.to_bits());
-        self.frames[at as usize % MONITOR_FRAMES].store(packed, Ordering::Relaxed);
+        self.frames[at as usize % MONITOR_FRAMES].store(packed, Ordering::Release);
         self.next.store(at.wrapping_add(1), Ordering::Release);
         // The frame counter also serves as a real capture-progress meter.
         // This peak is the latest callback sample, not a calibrated VU.
@@ -133,7 +133,26 @@ impl RecordingMonitor {
     }
 
     fn read(&self, index: u64) -> StereoFrame {
-        let value = self.frames[index as usize % MONITOR_FRAMES].load(Ordering::Relaxed);
+        self.load_frame(index, Ordering::Relaxed)
+    }
+
+    /// Fetch only a published frame still inside the ring's retained window.
+    pub fn frame_at(&self, index: u64) -> Option<StereoFrame> {
+        let newest = self.next_index();
+        if index >= newest || newest - index >= MONITOR_FRAMES as u64 {
+            return None;
+        }
+        // If a racing write reused this slot, acquiring its value makes the
+        // preceding cursor publication visible to the second bounds check.
+        let frame = self.load_frame(index, Ordering::Acquire);
+        if self.next_index().saturating_sub(index) >= MONITOR_FRAMES as u64 {
+            return None;
+        }
+        Some(frame)
+    }
+
+    fn load_frame(&self, index: u64, order: Ordering) -> StereoFrame {
+        let value = self.frames[index as usize % MONITOR_FRAMES].load(order);
         StereoFrame {
             left: f32::from_bits((value >> 32) as u32),
             right: f32::from_bits(value as u32),

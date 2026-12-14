@@ -175,7 +175,7 @@ fn input_dropdown(
     ui.push_id(salt, |ui| {
         ui.add_enabled_ui(enabled, |ui| {
             ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
-            let response = ui.menu_button(text, |ui| {
+            let response = ui.menu_button(text, |ui| { eg_menu_body(ui);
                 ui.set_min_width(220.0);
                 match devices {
                     None => {
@@ -208,10 +208,10 @@ fn input_dropdown(
                     picked = Some(InputChoice::Tap(AudioInputTap::Master));
                     ui.close();
                 }
-                ui.menu_button("track inputs", |ui| {
+                ui.menu_button("track inputs", |ui| { eg_menu_body(ui);
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                         for (id, name) in tap_sources.iter().filter(|(id, _)| *id != current.track_id) {
-                            ui.push_id(id, |ui| ui.menu_button(name, |ui| {
+                            ui.push_id(id, |ui| ui.menu_button(name, |ui| { eg_menu_body(ui);
                                 for stage in [TrackTapStage::PreFx, TrackTapStage::PostFx, TrackTapStage::PostMixer] {
                                     let tap = AudioInputTap::Track { track_id: *id, stage };
                                     if ui.selectable_label(current.tap == Some(tap), tap_stage_label(stage))
@@ -319,7 +319,10 @@ impl Studio {
         }
         self.dirty = true;
         // The open input (if any) reopens on the new source at the next poll.
+        self.input_probes.remove(&track_id);
         self.clear_track_capture_recovery(track_id);
+        #[cfg(feature = "native-pipewire")]
+        let routing_changed = routing_changed || self.backend == Backend::PipeWire;
         if routing_changed {
             self.restart_for_edit();
         }

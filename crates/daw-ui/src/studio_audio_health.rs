@@ -18,10 +18,13 @@ fn audio_buffer_path() -> PathBuf {
 
 /// The saved buffer size, or 128 when unset or invalid.
 fn load_buffer_frames(path: &Path) -> u32 {
+    saved_buffer_frames(path).unwrap_or(128)
+}
+
+fn saved_buffer_frames(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()
         .and_then(|text| text.trim().parse().ok())
         .filter(|frames| AUDIO_BUFFER_SIZES.contains(frames))
-        .unwrap_or(128)
 }
 
 fn save_buffer_frames(path: &Path, frames: u32) -> Result<(), String> {
@@ -43,6 +46,8 @@ struct DeviceProbe {
     outputs: Option<(Backend, Vec<daw_engine::driver::DeviceChoice>)>,
     /// The sound server's rate (PulseAudio/PipeWire), when it could be read.
     server_rate: Option<u32>,
+    #[cfg(feature = "native-pipewire")]
+    pipewire_reachable: Option<bool>,
     returned_output: Option<cpal::DeviceId>,
     returned_capture: Option<daw_engine::driver::JackRoute>,
     output_loss: Option<Arc<daw_engine::EngineTelemetry>>,
@@ -79,6 +84,8 @@ struct AudioHealthState {
     probed_at: Option<Instant>,
     /// Latest server rate from the probe; Play uses it instead of `pactl`.
     server_rate: Option<u32>,
+    #[cfg(feature = "native-pipewire")]
+    pipewire_reachable: bool,
 }
 
 impl Studio {
@@ -87,6 +94,8 @@ impl Studio {
             sample_rate: self.sample_rate,
             backend_preference: self.backend,
             buffer_frames: self.buffer_frames,
+            #[cfg(feature = "native-pipewire")]
+            pipewire: self.pipewire.clone(),
             device_id: self.hardware_outputs.device.clone()
                 .or_else(|| self.audio_health.pinned_output.clone()).or_else(|| {
                 if self.backend == Backend::Jack && self.audio_health.jack_output_to_restore.is_some() {
@@ -131,13 +140,17 @@ impl Studio {
     /// chosen in Settings, or keeps the current rate on AUTO.
     fn follows_stream_rate(&self) -> bool {
         match self.backend {
-            Backend::PulseAudio | Backend::Jack => true,
+            Backend::PulseAudio | Backend::Jack | Backend::PipeWire => true,
             _ => self.settings.preferred_sample_rate.is_some(),
         }
     }
 
     fn set_buffer_frames(&mut self, frames: u32) {
-        if frames == self.buffer_frames || !AUDIO_BUFFER_SIZES.contains(&frames) || self.settings.calibration_job.is_some() {
+        #[cfg(feature = "native-pipewire")]
+        let selecting_fixed = self.backend == Backend::PipeWire && !self.pipewire.fixed_quantum;
+        #[cfg(not(feature = "native-pipewire"))]
+        let selecting_fixed = false;
+        if (frames == self.buffer_frames && !selecting_fixed) || !AUDIO_BUFFER_SIZES.contains(&frames) || self.settings.calibration_job.is_some() {
             return;
         }
         if self.recorder.is_some() {
@@ -146,6 +159,8 @@ impl Studio {
         }
         self.input_probes.clear();
         self.buffer_frames = frames;
+        #[cfg(feature = "native-pipewire")]
+        { self.pipewire.fixed_quantum = true; }
         if let Err(error) = save_buffer_frames(&audio_buffer_path(), frames) {
             self.error = Some(format!("could not save the buffer size: {error}"));
         }
@@ -244,7 +259,7 @@ impl Studio {
             let mut picked = None;
             let editable = self.recorder.is_none() && self.midi_take.is_none() && self.settings.calibration_job.is_none();
             ui.add_enabled_ui(editable, |ui| {
-                egui::ComboBox::from_id_salt("alsa_output_route").selected_text(label).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("alsa_output_route").selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
                     if ui.selectable_label(selected.is_none(), "auto (alsa default first)").clicked() {
                         picked = Some(None);
                     }
@@ -293,7 +308,7 @@ impl Studio {
             format!("{frames} · {:.1} ms", buffer_latency_ms(*frames, rate))
         };
         ui.add_enabled_ui(!jack, |ui| {
-            egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
                 for size in AUDIO_BUFFER_SIZES {
                     ui.selectable_value(frames, size,
                         format!("{size} frames · {:.1} ms", buffer_latency_ms(size, rate)));
@@ -404,12 +419,17 @@ impl Studio {
 
     /// RESTART AUDIO after a caught panic.
     fn restart_audio(&mut self) {
+        if self.recorder.is_some() {
+            self.error = Some("finish the take before restarting audio".into());
+            return;
+        }
         if self.settings.calibration_job.is_some() {
             return;
         }
         self.audio_health.engine_failed = false;
         self.error = None;
         self.drop_all_drivers();
+        self.output_warm_attempted = self.playing || self.any_audio_armed() || !self.midi_connections.is_empty();
         self.restart_for_edit();
         self.status = "audio restarted".into();
     }
@@ -446,6 +466,8 @@ impl Studio {
         let wanted = self.audio_health.lost_device.is_some() || self.audio_health.missing_jack_capture.is_some()
             || jack_active || list_outputs
             || (self.backend == Backend::PulseAudio && !self.playing && self.recorder.is_none());
+        #[cfg(feature = "native-pipewire")]
+        let wanted = wanted || self.settings.open;
         if !wanted || cfg!(test) {
             return;
         }
@@ -458,6 +480,8 @@ impl Studio {
         let lost = self.audio_health.lost_device.clone();
         let missing_capture = self.audio_health.missing_jack_capture.clone();
         let read_rate = self.backend == Backend::PulseAudio;
+        #[cfg(feature = "native-pipewire")]
+        let pipewire = self.settings.open.then(|| self.pipewire.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("rusty-device-probe".into()).spawn(move || {
             let graph = (jack_active || missing_capture.is_some() || lost.as_ref().is_some_and(|lost| lost.backend == Backend::Jack))
@@ -490,6 +514,8 @@ impl Studio {
                 jack_capture_channels: graph.as_ref().map(|graph| graph.system_ports(true).map_or(0, |ports| ports.len())),
                 outputs,
                 server_rate: read_rate.then(Studio::negotiate_sample_rate),
+                #[cfg(feature = "native-pipewire")]
+                pipewire_reachable: pipewire.map(|config| config.reachable()),
                 returned_output,
                 returned_capture: missing_capture.filter(|route| graph.as_ref().is_some_and(|graph| route.endpoints_present(graph))),
                 output_loss,
@@ -503,6 +529,10 @@ impl Studio {
     }
 
     fn apply_device_probe(&mut self, probe: DeviceProbe) {
+        #[cfg(feature = "native-pipewire")]
+        if let Some(reachable) = probe.pipewire_reachable {
+            self.audio_health.pipewire_reachable = reachable;
+        }
         if self.backend == Backend::Jack && let Some(channels) = probe.jack_capture_channels {
             self.capture_devices = Some((Instant::now(), Ok(vec![jack_capture_source(channels)])));
         }
@@ -535,6 +565,12 @@ impl Studio {
 
     /// Status-bar part: XRUN counter (click to reset) and the restart button.
     fn audio_health_footer(&mut self, ui: &mut egui::Ui) {
+        if let Some(driver) = self.current_audio_driver()
+            && let Some(reason) = driver.fallback_reason()
+        {
+            ui.small(format!("PIPEWIRE → {}", driver.info().backend.to_uppercase()))
+                .help("AUDIO FALLBACK", reason);
+        }
         if self.audio_health.engine_failed {
             if ui.button(eg_legend("RESTART AUDIO"))
                 .help("RESTART AUDIO", "the audio engine hit an internal error and went silent. this reopens the audio device; your project is unchanged.")
@@ -545,6 +581,7 @@ impl Studio {
             return;
         }
         let Some(driver) = &self.driver else { return };
+        if driver.info().backend == "PipeWire" { return; }
         let telemetry = Arc::clone(driver.telemetry());
         let xruns = telemetry.health.backend_xruns.load(Ordering::Relaxed);
         let gaps = telemetry.health.timing_gaps.load(Ordering::Relaxed);

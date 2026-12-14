@@ -10,10 +10,16 @@
 const EG_VOID: Color32 = Color32::from_rgb(0, 0, 0);
 const EG_CARBON: Color32 = Color32::from_rgb(9, 9, 10);
 const EG_GRAPHITE: Color32 = Color32::from_rgb(19, 19, 20);
-const EG_STEEL: Color32 = Color32::from_rgb(29, 29, 31);
-const EG_LINE: Color32 = Color32::from_rgb(35, 35, 37);
-const EG_LINE2: Color32 = Color32::from_rgb(54, 54, 58);
+// Owner, 13 Dec 2026: slightly stronger borders, so black panels keep their
+// structure without grey fills.
+const EG_LINE: Color32 = Color32::from_rgb(40, 40, 43);
+const EG_LINE2: Color32 = Color32::from_rgb(66, 66, 71);
+/// Blue from Rusty's pack (#4C7DFF, 5.7:1 on black): the accent. It marks the
+/// pointer (hover and focus rings, the knob under the wheel), list brackets,
+/// links, and control 1 on every device face. Orange stays primary.
 const EG_COBALT: Color32 = Color32::from_rgb(76, 125, 255);
+/// Cobalt seen through black glass: the tint behind a hovered or focused key.
+const EG_COBALT_LO: Color32 = Color32::from_rgb(10, 18, 44);
 const EG_BONE: Color32 = Color32::from_rgb(238, 235, 228);
 const EG_ASH: Color32 = Color32::from_rgb(139, 135, 128);
 const EG_SMOKE: Color32 = Color32::from_rgb(79, 77, 73);
@@ -23,6 +29,9 @@ const EG_EMBER_HI: Color32 = Color32::from_rgb(255, 143, 82);
 /// enough to stay crisp at 13 px on true black.
 const EG_PHOSPHOR: Color32 = Color32::from_rgb(255, 90, 31);
 const EG_EMBER_LO: Color32 = Color32::from_rgb(58, 20, 7);
+/// Owner, 13 Dec 2026: text that is a button glows like a small panel lamp,
+/// a red redder than the ember (5.4:1 on black). Information text is bone.
+const EG_LAMP: Color32 = Color32::from_rgb(250, 60, 50);
 const EG_AMBER: Color32 = Color32::from_rgb(255, 176, 31);
 const EG_REC: Color32 = Color32::from_rgb(255, 43, 43);
 const EG_CHASSIS: Color32 = Color32::from_rgb(220, 218, 211);
@@ -36,9 +45,13 @@ const EG_KEY_RADIUS: u8 = 4;
 
 const EG_FONT_DISPLAY: &str = "eg-display";
 const EG_FONT_LABEL: &str = "eg-label";
+/// Red Hat Mono Medium: legends on keys and text buttons, a step bolder than
+/// the readouts so they read at 11 px.
+const EG_FONT_LEGEND: &str = "eg-legend";
 /// Doto is a dot-matrix face: below this size its dots blur into noise, so
-/// smaller headings use the bold label face instead.
-const EG_DISPLAY_MIN_DOT_SIZE: f32 = 22.0;
+/// smaller headings use the bold label face instead. Owner, 13 Dec 2026:
+/// Doto only from 26 px up.
+const EG_DISPLAY_MIN_DOT_SIZE: f32 = 26.0;
 
 fn eg_display(size: f32) -> FontId {
     let family = if size >= EG_DISPLAY_MIN_DOT_SIZE {
@@ -130,6 +143,11 @@ fn install_ember_grid_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name(EG_FONT_DISPLAY.into()), display);
+    let mut legend = vec!["red-hat-mono-medium".to_string()];
+    legend.extend(fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default());
+    fonts
+        .families
+        .insert(FontFamily::Name(EG_FONT_LEGEND.into()), legend);
     let mut label = vec!["familjen-bold".to_string()];
     label.extend(fallback);
     fonts
@@ -164,10 +182,25 @@ fn eg_glow_circle(painter: &egui::Painter, center: Pos2, radius: f32, color: Col
     painter.circle_filled(center, radius, color);
 }
 
+/// `color` seen through black glass: an opaque dark shade of the same hue,
+/// for bodies that must hide what is under them (clips, cells).
+fn eg_shade(color: Color32, strength: f32) -> Color32 {
+    let k = strength.clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (f32::from(color.r()) * k) as u8,
+        (f32::from(color.g()) * k) as u8,
+        (f32::from(color.b()) * k) as u8,
+    )
+}
+
 /// Hardware LED. Unlit LEDs stay visible as dark dots.
 fn eg_led(painter: &egui::Painter, center: Pos2, lit: bool, color: Color32) {
     if lit {
-        eg_glow_circle(painter, center, 2.5, color);
+        // A tight bloom (5 px) so an LED 7 px from a key's edge never glows
+        // past the key.
+        painter.circle_filled(center, 5.0, color.gamma_multiply(0.10));
+        painter.circle_filled(center, 3.6, color.gamma_multiply(0.22));
+        painter.circle_filled(center, 2.5, color);
     } else {
         painter.circle_filled(center, 2.5, Color32::from_rgb(42, 42, 43));
     }
@@ -521,7 +554,39 @@ enum EgKeyStyle {
 /// Legend for an egui button that acts as a hardware key: the same mono
 /// face and size as `eg_key`, so every key in the chrome reads alike.
 fn eg_legend(text: &str) -> egui::RichText {
-    egui::RichText::new(text).font(eg_mono(11.0))
+    egui::RichText::new(text).font(eg_legend_font(11.0))
+}
+
+fn eg_legend_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(EG_FONT_LEGEND.into()))
+}
+
+/// The Rusty wordmark is always the dot-matrix face, whatever its size: it is
+/// a mark, not a heading, so the 26 px reading rule does not apply.
+fn eg_wordmark(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(EG_FONT_DISPLAY.into()))
+}
+
+/// Inside a menu or a drop-down list every row can be pressed, so a whole
+/// list in lamp red would shout. Rows are bone; the pointer row lights cobalt.
+fn eg_menu_body(ui: &mut egui::Ui) {
+    ui.visuals_mut().widgets.inactive.fg_stroke.color = EG_BONE;
+}
+
+/// A menu title in the chrome: a lowercase word in the bold label face.
+fn eg_menu_title(text: &str) -> egui::RichText {
+    egui::RichText::new(text).font(FontId::new(13.0, egui::FontFamily::Name(EG_FONT_LABEL.into())))
+}
+
+/// A tab as a key: always boxed, lamp legend when idle, lit when chosen.
+fn eg_tab<V: PartialEq>(ui: &mut egui::Ui, current: &mut V, value: V, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let selected = *current == value;
+    let mut response = ui.add(egui::Button::new(text).selected(selected).frame_when_inactive(true));
+    if response.clicked() && !selected {
+        *current = value;
+        response.mark_changed();
+    }
+    response
 }
 
 /// Point size of a symbol legend: about half the key's short side, so a
@@ -534,7 +599,7 @@ fn eg_key_glyph_size(size: Vec2) -> f32 {
 /// symbol legend (▶ ■ ‹ › ↻) is drawn in the interface face, scaled to fit.
 fn eg_key_legend_font(label: &str, size: Vec2) -> egui::FontId {
     if label.chars().any(char::is_alphanumeric) {
-        eg_mono(11.0)
+        eg_legend_font(11.0)
     } else {
         eg_ui(eg_key_glyph_size(size))
     }
@@ -555,23 +620,32 @@ fn eg_key(
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let painter = ui.painter_at(rect.expand(8.0));
+    // Clipped to the key plus the 2 px it travels when pressed: nothing a
+    // key draws, glow included, leaves its own box.
+    let painter = ui.painter_at(rect.expand2(Vec2::new(0.0, 2.0)));
     let pressed = response.is_pointer_button_down_on();
+    let hovered = response.hovered() || pressed;
     let body = rect.translate(Vec2::new(0.0, if pressed { 1.0 } else { 0.0 }));
+    let lit = on && style != EgKeyStyle::Primary;
+    // Black keys with a stronger edge; orange when live, cobalt under the
+    // pointer. Fills are black glass tinted by the state, never grey.
     let (fill, stroke, text) = match (style, on) {
         (EgKeyStyle::Primary, true) => (EG_EMBER, EG_EMBER_HI, EG_VOID),
-        (EgKeyStyle::Primary, false) => (EG_GRAPHITE, EG_LINE2, EG_EMBER),
-        _ if response.hovered() => (EG_STEEL, EG_LINE2, EG_BONE),
-        _ => (EG_GRAPHITE, EG_LINE2, EG_BONE),
+        (EgKeyStyle::Primary, false) if hovered => (EG_COBALT_LO, EG_COBALT, EG_EMBER),
+        (EgKeyStyle::Primary, false) => (EG_CARBON, EG_LINE2, EG_EMBER),
+        (EgKeyStyle::Record, true) => (Color32::from_rgb(52, 8, 8), EG_REC, EG_BONE),
+        (_, true) => (EG_EMBER_LO, if hovered { EG_COBALT } else { EG_EMBER.gamma_multiply(0.75) }, EG_BONE),
+        _ if hovered => (EG_COBALT_LO, EG_COBALT, EG_BONE),
+        _ => (EG_CARBON, EG_LINE2, EG_BONE),
     };
-    if style == EgKeyStyle::Primary && on {
-        painter.rect_filled(body.expand(4.0), 8.0, EG_EMBER.gamma_multiply(0.10));
-        painter.rect_filled(body.expand(2.0), 6.0, EG_EMBER.gamma_multiply(0.16));
-    }
-    if !pressed {
-        painter.rect_filled(body.translate(Vec2::new(0.0, 2.0)), EG_KEY_RADIUS, EG_VOID);
-    }
     painter.rect_filled(body, EG_KEY_RADIUS, fill);
+    if style == EgKeyStyle::Primary && on {
+        // Phosphor bloom on the inside of the key: brighter at the rim,
+        // contained by the key's own outline.
+        painter.rect_stroke(body.shrink(1.0), EG_KEY_RADIUS, Stroke::new(2.0_f32, EG_EMBER_HI.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+    } else if lit {
+        painter.rect_stroke(body.shrink(1.0), EG_KEY_RADIUS, Stroke::new(1.0_f32, EG_EMBER.gamma_multiply(0.18)), egui::StrokeKind::Inside);
+    }
     painter.rect_stroke(body, EG_KEY_RADIUS, Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
     // 1 px top highlight: depth from light, not from lighter fills.
     painter.line_segment(
@@ -579,7 +653,7 @@ fn eg_key(
             Pos2::new(body.left() + 3.0, body.top() + 1.5),
             Pos2::new(body.right() - 3.0, body.top() + 1.5),
         ],
-        Stroke::new(1.0_f32, Color32::from_white_alpha(if style == EgKeyStyle::Primary && on { 80 } else { 12 })),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(if style == EgKeyStyle::Primary && on { 80 } else { 14 })),
     );
     let led_color = match style {
         EgKeyStyle::Record => EG_REC,
@@ -589,7 +663,7 @@ fn eg_key(
     if style != EgKeyStyle::Primary && size.x >= 30.0 {
         eg_led(&painter, Pos2::new(body.right() - 7.0, body.top() + 7.0), on, led_color);
     }
-    let text_color = if style == EgKeyStyle::Record { EG_REC } else if on && style == EgKeyStyle::Toggle { EG_EMBER } else { text };
+    let text_color = if style == EgKeyStyle::Record && !on { EG_REC } else if on && style == EgKeyStyle::Toggle { EG_EMBER } else { text };
     if label == "●" {
         // The UI font has no black circle; paint it so the key never shows tofu.
         painter.circle_filled(body.center(), eg_key_glyph_size(size) * 0.4, text_color);
@@ -602,29 +676,96 @@ fn eg_key(
 
 // ------------------------------------------------------------- knob
 
-/// Rotary knob: 270-degree sweep, ticks, glowing value arc. Drag vertically.
-/// Returns the response; `value` is clamped to 0..=1.
+/// Rotary knob: 270-degree sweep, ticks, glowing value arc. The value arc
+/// is ember; device faces use `eg_knob_wired` so each knob carries its
+/// control colour. Returns the response; `value` is clamped to 0..=1.
 fn eg_knob(ui: &mut egui::Ui, value: &mut f32, diameter: f32, light: bool) -> egui::Response {
+    eg_knob_wired(ui, value, diameter, light, EG_EMBER)
+}
+
+/// Control colour by position on a device face (rule 2, colour is a wire):
+/// c1 cobalt, c2 amber, c3 bone, c4 ember, repeating every four controls.
+fn eg_control_color(slot: usize) -> Color32 {
+    [EG_COBALT, EG_AMBER, EG_BONE, EG_EMBER][slot % 4]
+}
+
+/// The control colour for the next knob laid out in `ui` this frame: the
+/// first knob in a row is c1 (cobalt), the second c2 (amber) and so on, so a
+/// device face gets its colour wiring from position without each call site
+/// counting.
+fn eg_next_control_color(ui: &egui::Ui) -> Color32 {
+    let key = ui.id().with("eg-control-slot");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let slot = ui.ctx().data_mut(|data| {
+        let entry = data.get_temp_mut_or_insert_with(key, || (pass, 0_usize));
+        if entry.0 != pass {
+            *entry = (pass, 0);
+        }
+        let slot = entry.1;
+        entry.1 += 1;
+        slot
+    });
+    eg_control_color(slot)
+}
+
+/// One mouse-wheel notch moves a knob 2% of its travel; with Shift, 0.5%.
+const EG_KNOB_WHEEL_STEP: f32 = 0.02;
+const EG_KNOB_WHEEL_FINE: f32 = 0.005;
+/// Points of wheel delta egui reports for one notch of a line-based wheel
+/// (`InputOptions::line_scroll_speed` on native).
+const EG_WHEEL_NOTCH: f32 = 40.0;
+
+/// Knob input on its own so tests can drive it: vertical drag (Shift is
+/// fine) and the mouse wheel while the pointer is over the knob. A wheel turn
+/// over a knob turns the knob and does not also scroll the panel under it.
+fn eg_knob_input(ui: &egui::Ui, response: &egui::Response, value: f32) -> f32 {
+    let mut next = value;
+    if response.dragged() {
+        let fine = ui.input(|input| input.modifiers.shift);
+        let per_pixel = if fine { 1.0 / 640.0 } else { 1.0 / 160.0 };
+        next -= response.drag_delta().y * per_pixel;
+    }
+    eg_wheel_nudge(ui, response, next).clamp(0.0, 1.0)
+}
+
+/// `eg_knob` with its value arc in `color`. Everything it draws, the glow
+/// included, stays inside the knob's own square.
+fn eg_knob_wired(ui: &mut egui::Ui, value: &mut f32, diameter: f32, light: bool, color: Color32) -> egui::Response {
+    eg_knob_drawn(ui, value, diameter, light, color, false)
+}
+
+/// A knob whose arc grows from 12 o'clock both ways, for values with a
+/// centre such as pan: at the centre it shows no arc at all.
+fn eg_knob_bipolar(ui: &mut egui::Ui, value: &mut f32, diameter: f32, color: Color32) -> egui::Response {
+    eg_knob_drawn(ui, value, diameter, false, color, true)
+}
+
+fn eg_knob_drawn(ui: &mut egui::Ui, value: &mut f32, diameter: f32, light: bool, color: Color32, bipolar: bool) -> egui::Response {
     let (rect, mut response) =
         ui.allocate_exact_size(Vec2::splat(diameter + 6.0), Sense::click_and_drag());
-    if response.dragged() {
-        let delta = -response.drag_delta().y / 160.0;
-        let next = (*value + delta).clamp(0.0, 1.0);
-        if (next - *value).abs() > f32::EPSILON {
-            *value = next;
-            response.mark_changed();
-        }
+    let next = eg_knob_input(ui, &response, *value);
+    if (next - *value).abs() > f32::EPSILON {
+        *value = next;
+        response.mark_changed();
     }
+    let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let painter = ui.painter_at(rect.expand(4.0));
+    let painter = ui.painter_at(rect);
+    let hot = response.hovered() || response.dragged();
     let center = rect.center();
     let radius = diameter * 0.5 - 4.0;
     let start = -225.0_f32.to_radians();
     let end = 45.0_f32.to_radians();
     let at = |angle: f32, r: f32| center + Vec2::new(angle.cos(), angle.sin()) * r;
-    let tick = if light { Color32::from_rgb(143, 140, 133) } else { EG_SMOKE };
+    let tick = if hot {
+        EG_COBALT
+    } else if light {
+        Color32::from_rgb(143, 140, 133)
+    } else {
+        EG_SMOKE
+    };
     for step in 0..=10 {
         let angle = start + (end - start) * step as f32 / 10.0;
         painter.line_segment([at(angle, radius + 3.0), at(angle, radius + 1.0)], Stroke::new(1.0_f32, tick));
@@ -637,20 +778,212 @@ fn eg_knob(ui: &mut egui::Ui, value: &mut f32, diameter: f32, light: bool) -> eg
     };
     painter.add(egui::Shape::line(
         arc(start, end),
-        Stroke::new(2.5_f32, if light { Color32::from_rgb(201, 198, 190) } else { Color32::from_rgb(34, 34, 36) }),
+        Stroke::new(2.5_f32, if light { Color32::from_rgb(201, 198, 190) } else { Color32::from_rgb(38, 38, 41) }),
     ));
     let angle = start + (end - start) * value.clamp(0.0, 1.0);
-    if *value > 0.001 {
-        eg_glow_path(&painter, arc(start, angle), 2.5, EG_EMBER);
+    let origin = if bipolar { (start + end) * 0.5 } else { start };
+    if (angle - origin).abs() > 0.004 {
+        let path = arc(origin, angle);
+        for (scale, alpha) in [(2.6_f32, 0.10_f32), (1.7, 0.24)] {
+            painter.add(egui::Shape::line(path.clone(), Stroke::new(2.5_f32 * scale, color.gamma_multiply(alpha))));
+        }
+        painter.add(egui::Shape::line(path, Stroke::new(2.5_f32, color)));
     }
     let (body, outline, pointer) = if light {
-        (Color32::from_rgb(244, 243, 239), Color32::from_rgb(169, 166, 159), EG_CHASSIS_INK)
+        (Color32::from_rgb(244, 243, 239), if hot { EG_COBALT } else { Color32::from_rgb(169, 166, 159) }, EG_CHASSIS_INK)
     } else {
-        (EG_GRAPHITE, EG_LINE2, EG_BONE)
+        (EG_CARBON, if hot { EG_COBALT } else { EG_LINE2 }, EG_BONE)
     };
     painter.circle(center, radius - 5.0, body, Stroke::new(1.0_f32, outline));
     painter.line_segment([at(angle, 3.0), at(angle, radius - 6.0)], Stroke::new(2.0_f32, pointer));
     response
+}
+
+/// Hardware fader: a thin black slot with tick marks and a black-glass cap
+/// whose centre line glows in `color`, inside the cap. `value` runs over
+/// `0..=max`; `unity` gets the long tick. Drag moves the cap with the
+/// pointer (Shift is fine), the wheel nudges it 2% a notch, double-click
+/// returns to unity. Vertical faders rise upward.
+fn eg_fader(ui: &mut egui::Ui, value: &mut f32, max: f32, unity: f32, size: Vec2, vertical: bool, color: Color32) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let cap_len = if vertical { 14.0 } else { 12.0 };
+    let travel = if vertical { rect.height() - cap_len } else { rect.width() - cap_len };
+    let max = max.max(f32::EPSILON);
+    // The value is only written back when the user moved the fader, so a
+    // value that does not survive the round trip through `normal` exactly
+    // never reads as an edit.
+    let start = (*value / max).clamp(0.0, 1.0);
+    let mut normal = start;
+    if response.double_clicked() {
+        normal = (unity / max).clamp(0.0, 1.0);
+    } else if response.dragged() {
+        let fine = ui.input(|input| input.modifiers.shift);
+        let delta = if vertical { -response.drag_delta().y } else { response.drag_delta().x };
+        normal += delta / travel.max(1.0) * if fine { 0.25 } else { 1.0 };
+    }
+    let normal = eg_wheel_nudge(ui, &response, normal).clamp(0.0, 1.0);
+    if normal != start {
+        *value = normal * max;
+        response.mark_changed();
+    }
+    let response = response.on_hover_cursor(if vertical { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter_at(rect);
+    let hot = response.hovered() || response.dragged();
+    let normal = (*value / max).clamp(0.0, 1.0);
+    let unity_normal = (unity / max).clamp(0.0, 1.0);
+    let pos = |n: f32| if vertical {
+        rect.bottom() - cap_len * 0.5 - n * travel
+    } else {
+        rect.left() + cap_len * 0.5 + n * travel
+    };
+    // Slot and ticks.
+    let mid = if vertical { rect.center().x } else { rect.center().y };
+    let slot = if vertical {
+        Rect::from_center_size(Pos2::new(mid, rect.center().y), Vec2::new(4.0, travel))
+    } else {
+        Rect::from_center_size(Pos2::new(rect.center().x, mid), Vec2::new(travel, 4.0))
+    };
+    // Ten short ticks, and one long tick exactly at unity.
+    for step in 0..=11 {
+        let (at, reach, ink) = if step == 11 {
+            (pos(unity_normal), 8.0, EG_ASH)
+        } else {
+            (pos(step as f32 / 10.0), 4.0, EG_SMOKE)
+        };
+        if vertical {
+            painter.line_segment([Pos2::new(mid - 4.0 - reach, at), Pos2::new(mid - 4.0, at)], Stroke::new(1.0_f32, ink));
+            painter.line_segment([Pos2::new(mid + 4.0, at), Pos2::new(mid + 4.0 + reach, at)], Stroke::new(1.0_f32, ink));
+        } else {
+            painter.line_segment([Pos2::new(at, mid - 4.0 - reach * 0.5), Pos2::new(at, mid - 4.0)], Stroke::new(1.0_f32, ink));
+        }
+    }
+    painter.rect_filled(slot, 2.0, EG_VOID);
+    painter.rect_stroke(slot, 2.0, Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
+    // Level fill from the bottom (or left) to the cap, in the wire colour.
+    let fill = if vertical {
+        Rect::from_min_max(Pos2::new(slot.left() + 1.0, pos(normal)), Pos2::new(slot.right() - 1.0, slot.bottom() - 1.0))
+    } else {
+        Rect::from_min_max(Pos2::new(slot.left() + 1.0, slot.top() + 1.0), Pos2::new(pos(normal), slot.bottom() - 1.0))
+    };
+    if fill.is_positive() {
+        painter.rect_filled(fill, 1.0, color.gamma_multiply(0.55));
+    }
+    // Cap.
+    let cap = if vertical {
+        Rect::from_center_size(Pos2::new(mid, pos(normal)), Vec2::new((rect.width() - 2.0).min(28.0), cap_len))
+    } else {
+        Rect::from_center_size(Pos2::new(pos(normal), mid), Vec2::new(cap_len, (rect.height() - 2.0).min(18.0)))
+    };
+    painter.rect_filled(cap, 3.0, if hot { EG_COBALT_LO } else { EG_CARBON });
+    painter.rect_stroke(cap, 3.0, Stroke::new(1.0_f32, if hot { EG_COBALT } else { EG_LINE2 }), egui::StrokeKind::Inside);
+    let (a, b) = if vertical {
+        (Pos2::new(cap.left() + 4.0, cap.center().y), Pos2::new(cap.right() - 4.0, cap.center().y))
+    } else {
+        (Pos2::new(cap.center().x, cap.top() + 4.0), Pos2::new(cap.center().x, cap.bottom() - 4.0))
+    };
+    let across = if vertical { Vec2::new(0.0, 1.0) } else { Vec2::new(1.0, 0.0) };
+    painter.line_segment([a - across * 1.5, b - across * 1.5], Stroke::new(1.0_f32, color.gamma_multiply(0.22)));
+    painter.line_segment([a + across * 1.5, b + across * 1.5], Stroke::new(1.0_f32, color.gamma_multiply(0.22)));
+    painter.line_segment([a, b], Stroke::new(2.0_f32, color));
+    response
+}
+
+/// Mouse wheel over a hovered control: 2% a notch (Shift 0.5%), and the
+/// scroll is consumed so the panel underneath stays put.
+fn eg_wheel_nudge(ui: &egui::Ui, response: &egui::Response, value: f32) -> f32 {
+    if !response.hovered() {
+        return value;
+    }
+    let fine = ui.input(|input| input.modifiers.shift);
+    let wheel = ui.input(|input| input.raw_scroll_delta);
+    let notches = (wheel.y + wheel.x) / EG_WHEEL_NOTCH;
+    ui.ctx().input_mut(|input| {
+        input.smooth_scroll_delta = Vec2::ZERO;
+        input.raw_scroll_delta = Vec2::ZERO;
+    });
+    value + notches * if fine { EG_KNOB_WHEEL_FINE } else { EG_KNOB_WHEEL_STEP }
+}
+
+/// `eg_param_knob` for a whole-number parameter such as a MIDI value or a
+/// percentage. The readout is the number followed by `suffix`.
+#[allow(clippy::too_many_arguments)]
+fn eg_param_knob_u8(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+    default: u8,
+    label: &str,
+    suffix: &str,
+) -> egui::Response {
+    let mut wide = f32::from(*value);
+    let readout = format!("{value}{suffix}");
+    let response = eg_param_knob(ui, id_salt, &mut wide,
+        f32::from(*range.start())..=f32::from(*range.end()), f32::from(default), label, &readout, false);
+    let next = wide.round().clamp(f32::from(*range.start()), f32::from(*range.end())) as u8;
+    if next != *value {
+        *value = next;
+    }
+    response
+}
+
+/// A labelled knob for one parameter in a 56 px column: knob, one-word label
+/// in dim mono, value in ink mono. Rows of these line up on the 8 px grid.
+/// Drag, Shift-drag (fine), the wheel and double-click (reset to `default`)
+/// all work. `value` is in `range`; `log` maps the travel logarithmically.
+#[allow(clippy::too_many_arguments)]
+fn eg_param_knob(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default: f32,
+    label: &str,
+    readout: &str,
+    log: bool,
+) -> egui::Response {
+    let (lo, hi) = (*range.start(), *range.end());
+    let to_normal = |v: f32| {
+        if log && lo > 0.0 {
+            ((v.max(lo) / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0)
+        } else if hi > lo {
+            ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let from_normal = |n: f32| {
+        if log && lo > 0.0 {
+            lo * (hi / lo).powf(n)
+        } else {
+            lo + (hi - lo) * n
+        }
+    };
+    ui.push_id(id_salt, |ui| {
+        ui.allocate_ui_with_layout(Vec2::new(56.0, 64.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut normal = to_normal(*value);
+            let mut response = eg_knob_wired(ui, &mut normal, 30.0, false, EG_EMBER);
+            if response.double_clicked() {
+                *value = default.clamp(lo, hi);
+                response.mark_changed();
+            } else if response.changed() {
+                *value = from_normal(normal);
+            }
+            let (text_rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 26.0), Sense::hover());
+            let painter = ui.painter();
+            painter.text(Pos2::new(text_rect.center().x, text_rect.top() + 6.0), egui::Align2::CENTER_CENTER,
+                label, eg_mono(9.0), if response.hovered() { EG_COBALT } else { EG_ASH });
+            painter.text(Pos2::new(text_rect.center().x, text_rect.top() + 19.0), egui::Align2::CENTER_CENTER,
+                readout, eg_mono(11.0), EG_BONE);
+            response
+        })
+        .inner
+    })
+    .inner
 }
 
 // --------------------------------------------------------------- scope
@@ -891,7 +1224,8 @@ fn eg_row(ui: &mut egui::Ui, row: EgRow<'_>) -> egui::Response {
         // A bracket, not a fill: the row stays black like the rest.
         let left = rect.left() + inset + 1.0;
         let (top, bottom) = (rect.top() + 5.0, rect.bottom() - 5.0);
-        let bracket = Stroke::new(2.0_f32, EG_EMBER);
+        // Cobalt bracket (c1), orange name: the list's two accents.
+        let bracket = Stroke::new(2.0_f32, EG_COBALT);
         painter.line_segment([Pos2::new(left, top), Pos2::new(left, bottom)], bracket);
         painter.line_segment([Pos2::new(left, top), Pos2::new(left + 4.0, top)], bracket);
         painter.line_segment([Pos2::new(left, bottom), Pos2::new(left + 4.0, bottom)], bracket);
@@ -1108,7 +1442,8 @@ fn eg_empty_state(ui: &mut egui::Ui, glyph: EgGlyph, line: &str, key: Option<&st
     pressed
 }
 
-/// Track colour from the Ember/Grid palette: warm tones only, cycled by row.
+/// Track colour from the Ember/Grid palette, cycled by row: bone, ember,
+/// amber, cobalt, hot ember.
 /// Colours offered for markers and per-clip overrides.
 fn eg_timeline_color(color: daw_core::TimelineColor) -> Color32 {
     match color {
@@ -1120,17 +1455,36 @@ fn eg_timeline_color(color: daw_core::TimelineColor) -> Color32 {
     }
 }
 
+/// How many shades each of the five track colours has. Five colours times six
+/// shades gives thirty different default colours before any repeats.
+const EG_TRACK_SHADES: usize = 6;
+
+/// Default colour of the track at `index` (group and return buses are ash).
+///
+/// Owner, 13 Dec 2026: every colour needs at least four variations, so a
+/// session with thirty channels still shows different colours. The five
+/// colours (bone, ember, amber, cobalt, hot ember) cycle fastest, so
+/// neighbouring tracks always differ in colour, and the shade changes each
+/// time the cycle comes round. The first five tracks keep the base colours.
 fn eg_track_color(kind: TrackKind, index: usize) -> Color32 {
-    const PALETTE: [Color32; 5] = [
-        EG_BONE,
-        EG_EMBER,
-        EG_AMBER,
-        Color32::from_rgb(201, 196, 186),
-        EG_EMBER_HI,
+    const fn c(r: u8, g: u8, b: u8) -> Color32 {
+        Color32::from_rgb(r, g, b)
+    }
+    const PALETTE: [[Color32; EG_TRACK_SHADES]; 5] = [
+        // Bone: base, parchment, ice, ash, sand, graphite.
+        [c(238, 235, 228), c(255, 248, 200), c(206, 220, 236), c(178, 176, 170), c(226, 206, 176), c(136, 132, 124)],
+        // Ember: base, blush, burnt, signal, orange, clay.
+        [c(255, 90, 31), c(255, 172, 143), c(204, 72, 25), c(255, 38, 31), c(255, 128, 32), c(214, 138, 111)],
+        // Amber: base, pale gold, dark amber, tangerine, yellow, brass.
+        [c(255, 176, 31), c(255, 216, 143), c(204, 141, 25), c(255, 150, 0), c(255, 234, 80), c(214, 178, 111)],
+        // Cobalt: base, light, deep, sky, indigo, steel.
+        [c(76, 125, 255), c(166, 190, 255), c(61, 100, 204), c(76, 167, 255), c(120, 105, 255), c(132, 154, 214)],
+        // Hot ember: base, peach, rust, coral, brick, tan.
+        [c(255, 143, 82), c(255, 199, 168), c(204, 114, 66), c(230, 125, 100), c(176, 100, 84), c(214, 162, 134)],
     ];
     match kind {
         TrackKind::Group | TrackKind::Return => EG_ASH,
-        _ => PALETTE[index % PALETTE.len()],
+        _ => PALETTE[index % PALETTE.len()][(index / PALETTE.len()) % EG_TRACK_SHADES],
     }
 }
 
@@ -1161,6 +1515,228 @@ fn eg_test_context() -> egui::Context {
 #[cfg(test)]
 mod ember_grid_tests {
     use super::*;
+
+    /// Runs one frame of a scroll area holding a single knob, with `events`.
+    fn knob_frame(ctx: &egui::Context, value: &mut f32, pointer: Pos2, events: Vec<egui::Event>) -> (Rect, f32) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+            ..Default::default()
+        };
+        input.events.push(egui::Event::PointerMoved(pointer));
+        // A held Shift shows in the frame's modifiers as well as on the event.
+        input.modifiers.shift = events.iter().any(|event| matches!(event,
+            egui::Event::MouseWheel { modifiers, .. } if modifiers.shift));
+        input.events.extend(events);
+        let mut knob = Rect::NOTHING;
+        let mut offset = 0.0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::ScrollArea::vertical().id_salt("knob-scroll").show(ui, |ui| {
+                    knob = eg_knob(ui, value, 36.0, false).rect;
+                    ui.add_space(900.0);
+                });
+                offset = output.state.offset.y;
+            });
+        });
+        (knob, offset)
+    }
+
+    fn wheel(notches: f32, shift: bool) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, notches),
+            modifiers: egui::Modifiers { shift, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn mouse_wheel_turns_a_knob_without_scrolling_the_panel() {
+        let ctx = eg_test_context();
+        let mut value = 0.5;
+        let (knob, _) = knob_frame(&ctx, &mut value, Pos2::new(390.0, 290.0), vec![]);
+        knob_frame(&ctx, &mut value, knob.center(), vec![]);
+        let (_, offset) = knob_frame(&ctx, &mut value, knob.center(), vec![wheel(3.0, false)]);
+        for _ in 0..10 {
+            knob_frame(&ctx, &mut value, knob.center(), vec![]);
+        }
+        let (_, settled) = knob_frame(&ctx, &mut value, knob.center(), vec![]);
+        assert!((value - (0.5 + 3.0 * EG_KNOB_WHEEL_STEP)).abs() < 1e-4, "three notches up: {value}");
+        assert_eq!(offset, 0.0);
+        assert_eq!(settled, 0.0, "the wheel over a knob must not scroll the panel");
+
+        knob_frame(&ctx, &mut value, knob.center(), vec![wheel(-2.0, true)]);
+        assert!((value - (0.5 + 3.0 * EG_KNOB_WHEEL_STEP - 2.0 * EG_KNOB_WHEEL_FINE)).abs() < 1e-4,
+            "shift makes the wheel fine: {value}");
+
+        // Away from the knob the wheel scrolls the panel as before.
+        let before = value;
+        let away = Pos2::new(20.0, 200.0);
+        knob_frame(&ctx, &mut value, away, vec![wheel(-3.0, false)]);
+        let mut scrolled = 0.0;
+        for _ in 0..20 {
+            scrolled = knob_frame(&ctx, &mut value, away, vec![]).1;
+        }
+        assert_eq!(value, before);
+        assert!(scrolled > 0.0, "panel should scroll when the pointer is not on a knob");
+    }
+
+    #[test]
+    fn knob_and_lit_key_glow_stay_inside_their_boxes() {
+        let ctx = eg_test_context();
+        let mut knob = Rect::NOTHING;
+        let mut key = Rect::NOTHING;
+        // A bare area, so the only shapes are the knob's and the key's. A new
+        // area is measured on its first frame and painted on the second.
+        let mut output = None;
+        for _ in 0..2 {
+        output = Some(ctx.run(egui::RawInput::default(), |ctx| {
+            egui::Area::new(egui::Id::new("glow-boxes")).fixed_pos(Pos2::new(40.0, 40.0)).show(ctx, |ui| {
+                let mut value = 1.0;
+                knob = eg_knob_wired(ui, &mut value, 36.0, false, EG_COBALT).rect;
+                ui.add_space(24.0);
+                key = eg_key(ui, "play", Vec2::new(40.0, 32.0), "▶", true, EgKeyStyle::Primary).rect;
+            });
+        }));
+        }
+        let output = output.expect("two frames ran");
+        let mut checked = 0;
+        for clipped in &output.shapes {
+            let bounds = clipped.shape.visual_bounding_rect().intersect(clipped.clip_rect);
+            if !bounds.is_positive() {
+                continue;
+            }
+            if knob.intersects(bounds) {
+                assert!(knob.contains_rect(bounds), "knob paint {bounds:?} leaves {knob:?}");
+                checked += 1;
+            } else if key.expand2(Vec2::new(0.0, 2.0)).intersects(bounds) {
+                assert!(key.expand2(Vec2::new(0.0, 2.0)).contains_rect(bounds), "key paint {bounds:?} leaves {key:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 6, "expected knob and key shapes, saw {checked}");
+    }
+
+    fn fader_frame(ctx: &egui::Context, value: &mut f32, pointer: Pos2, events: Vec<egui::Event>) -> (Rect, egui::FullOutput) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+            ..Default::default()
+        };
+        input.events.push(egui::Event::PointerMoved(pointer));
+        input.events.extend(events);
+        let mut fader = Rect::NOTHING;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                fader = eg_fader(ui, value, 1.5, 1.0, Vec2::new(34.0, 160.0), true, EG_EMBER).rect;
+            });
+        });
+        (fader, output)
+    }
+
+    #[test]
+    fn fader_takes_the_wheel_resets_to_unity_and_paints_inside_its_slot() {
+        let ctx = eg_test_context();
+        let mut value = 0.3;
+        let (fader, _) = fader_frame(&ctx, &mut value, Pos2::new(390.0, 290.0), vec![]);
+        let (_, output) = fader_frame(&ctx, &mut value, fader.center(), vec![]);
+        let mut checked = 0;
+        for clipped in &output.shapes {
+            let bounds = clipped.shape.visual_bounding_rect().intersect(clipped.clip_rect);
+            // The panel's own background covers the whole window: skip it.
+            if bounds.is_positive() && fader.expand(8.0).intersects(bounds) && !bounds.contains_rect(fader.expand(8.0)) {
+                assert!(fader.contains_rect(bounds), "fader paint {bounds:?} leaves {fader:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 10, "expected slot, ticks and cap, saw {checked}");
+
+        // An idle frame never rewrites or reports the value.
+        let mut odd = 1.31_f32;
+        fader_frame(&ctx, &mut odd, Pos2::new(390.0, 290.0), vec![]);
+        assert_eq!(odd.to_bits(), 1.31_f32.to_bits());
+
+        fader_frame(&ctx, &mut value, fader.center(), vec![wheel(2.0, false)]);
+        assert!((value - (0.3 + 2.0 * EG_KNOB_WHEEL_STEP * 1.5)).abs() < 1e-4, "two notches up: {value}");
+
+        let click = |pressed| egui::Event::PointerButton {
+            pos: fader.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        fader_frame(&ctx, &mut value, fader.center(), vec![click(true), click(false)]);
+        fader_frame(&ctx, &mut value, fader.center(), vec![click(true), click(false)]);
+        assert!((value - 1.0).abs() < 1e-4, "double-click returns to unity: {value}");
+
+        // Dragging up the whole travel reaches the top of the range.
+        let top = Pos2::new(fader.center().x, fader.top() - 40.0);
+        fader_frame(&ctx, &mut value, fader.center(), vec![egui::Event::PointerButton {
+            pos: fader.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        }]);
+        fader_frame(&ctx, &mut value, top, vec![]);
+        fader_frame(&ctx, &mut value, top, vec![]);
+        assert!((value - 1.5).abs() < 1e-4, "dragged to the top: {value}");
+    }
+
+    #[test]
+    fn dot_matrix_display_face_starts_at_26_px() {
+        let label = egui::FontFamily::Name(EG_FONT_LABEL.into());
+        let display = egui::FontFamily::Name(EG_FONT_DISPLAY.into());
+        assert_eq!(eg_display(17.0).family, label);
+        assert_eq!(eg_display(22.0).family, label);
+        assert_eq!(eg_display(25.9).family, label);
+        assert_eq!(eg_display(26.0).family, display);
+        assert_eq!(eg_display(28.0).family, display);
+    }
+
+    #[test]
+    fn thirty_default_track_colours_are_all_different() {
+        // Five colours, six shades each: thirty channels, thirty colours.
+        let colours: Vec<Color32> = (0..30).map(|i| eg_track_color(TrackKind::Midi, i)).collect();
+        for (i, a) in colours.iter().enumerate() {
+            for (j, b) in colours.iter().enumerate().skip(i + 1) {
+                let d = |x: u8, y: u8| (f32::from(x) - f32::from(y)).powi(2);
+                let dist = (d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())).sqrt();
+                assert!(dist >= 22.0, "tracks {i} and {j} are too alike ({dist:.0})");
+            }
+            // Clip names are black on a band of the track colour: keep it readable.
+            let lin = |u: u8| {
+                let u = f32::from(u) / 255.0;
+                if u <= 0.04045 { u / 12.92 } else { ((u + 0.055) / 1.055).powf(2.4) }
+            };
+            let lum = 0.2126 * lin(a.r()) + 0.7152 * lin(a.g()) + 0.0722 * lin(a.b());
+            assert!(lum >= 0.14, "track {i} is too dark for black text ({lum:.2})");
+        }
+        // The first five keep the base colours, and the cycle repeats only at thirty.
+        assert_eq!(colours[0], EG_BONE);
+        assert_eq!(colours[1], EG_EMBER);
+        assert_eq!(colours[3], EG_COBALT);
+        assert_eq!(colours[4], EG_EMBER_HI);
+        assert_eq!(eg_track_color(TrackKind::Midi, 30), colours[0]);
+        // Neighbours always differ, and buses stay ash.
+        assert!(colours.windows(2).all(|w| w[0] != w[1]));
+        assert_eq!(eg_track_color(TrackKind::Return, 7), EG_ASH);
+    }
+
+    #[test]
+    fn device_face_controls_are_wired_by_position() {
+        assert_eq!(eg_control_color(0), EG_COBALT);
+        assert_eq!(eg_control_color(1), EG_AMBER);
+        assert_eq!(eg_control_color(2), EG_BONE);
+        assert_eq!(eg_control_color(3), EG_EMBER);
+        assert_eq!(eg_control_color(4), EG_COBALT);
+        let ctx = eg_test_context();
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            seen.clear();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        for _ in 0..5 {
+                            seen.push(eg_next_control_color(ui));
+                        }
+                    });
+                });
+            });
+        }
+        assert_eq!(seen, vec![EG_COBALT, EG_AMBER, EG_BONE, EG_EMBER, EG_COBALT], "the count restarts every frame");
+    }
 
     fn contrast_ratio(a: Color32, b: Color32) -> f64 {
         fn luminance(color: Color32) -> f64 {

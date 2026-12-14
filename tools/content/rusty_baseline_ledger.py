@@ -78,7 +78,7 @@ def build(catalogue: dict, acceptance: dict) -> dict:
             "excluded_rows": len(excluded),
             "target_range": [TARGET_LOW, TARGET_HIGH],
             "gap_to_target_low": max(0, TARGET_LOW - total),
-            "expansion": "deferred: no new source is approved and no download is authorised",
+            "expansion": "batch 1 done: 22 licence-checked sources added; count is what rusty-sfz-check and the acceptance rules admit",
         },
     }
 

@@ -47,6 +47,7 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
     groups: &[GroupMenuEntry], track_action: &mut Option<TrackAction>,
     clip_action: &mut Option<ClipAction>,
 ) {
+    eg_menu_body(ui);
     let ClipMenuTarget { track, clip, kind, parent, can_split, can_paste_channel,
         audio_reversed, color, crossfade_curve } = target;
     ui.label(egui::RichText::new("CLIP ACTIONS").size(10.0).color(STUDIO_DIM));
@@ -74,7 +75,7 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
             ui.close();
         }
     }
-    ui.menu_button("colour", |ui| {
+    ui.menu_button("colour", |ui| { eg_menu_body(ui);
         if ui.add(egui::Button::new("track colour").selected(color.is_none()))
             .help("CLIP COLOUR", "follow this track's colour.").clicked() {
             *clip_action = Some(ClipAction::SetColor { track, clip, color: None });
@@ -89,7 +90,7 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
         }
     });
     if let Some(curve) = crossfade_curve {
-        ui.menu_button("crossfade curve", |ui| {
+        ui.menu_button("crossfade curve", |ui| { eg_menu_body(ui);
             for (label, choice) in [
                 ("equal power", daw_core::CrossfadeCurve::EqualPower),
                 ("linear", daw_core::CrossfadeCurve::Linear),
@@ -104,7 +105,7 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
         });
     }
     if kind == TrackKind::Midi {
-        ui.menu_button("stretch", |ui| {
+        ui.menu_button("stretch", |ui| { eg_menu_body(ui);
             for (label, factor_num, factor_den) in
                 [("double length ×2", 2, 1), ("half length ×½", 1, 2)]
             {
@@ -139,7 +140,7 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
     ui.separator();
     // Track-wide operations stay reachable from the clip, but as a submenu:
     // the right-clicked clip owns the first level.
-    ui.menu_button("track", |ui| {
+    ui.menu_button("track", |ui| { eg_menu_body(ui);
         track_context_menu(ui, track, kind, parent, groups, can_paste_channel, track_action);
     });
 }

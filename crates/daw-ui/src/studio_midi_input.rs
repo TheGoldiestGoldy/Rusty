@@ -1063,7 +1063,7 @@ impl Studio {
             egui::ComboBox::from_id_salt("rustie_track_midi_port")
                 .selected_text(current.port.as_deref().unwrap_or("all ports"))
                 .width(240.0)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     if ui.selectable_label(current.port.is_none(), "all ports").clicked() {
                         next.port = None;
                     }
@@ -1078,7 +1078,7 @@ impl Studio {
             egui::ComboBox::from_id_salt("rustie_track_midi_channel")
                 .selected_text(channel_text)
                 .width(150.0)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     if ui.selectable_label(current.channel.is_none(), "all channels").clicked() {
                         next.channel = None;
                     }
@@ -1121,7 +1121,7 @@ impl Studio {
             egui::ComboBox::from_id_salt("rustie_midi_out_port")
                 .selected_text(if next.port.is_empty() { "no midi out" } else { &next.port })
                 .width(240.0)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     if ui.selectable_label(next.port.is_empty(), "no midi out").clicked() {
                         next.port.clear();
                         changed = true;
@@ -1148,7 +1148,7 @@ impl Studio {
                 egui::ComboBox::from_id_salt("rustie_external_return")
                     .selected_text(&return_name)
                     .width(240.0)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         if ui.selectable_label(next.return_input.is_none(), "no return input").clicked() {
                             next.return_input = None;
                             changed = true;

@@ -29,6 +29,8 @@ mod warped_clip;
 pub use beats_clip::{BeatSlice, BeatsLaneClip, detect_onsets as detect_beat_onsets};
 pub use offline_clip::OfflineLaneClip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
+#[cfg(test)]
+pub(crate) use warped_clip::test_serial as warp_test_serial;
 pub use warped_clip::{
     MAX_WARP_SPEED, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip,
 };
@@ -132,6 +134,14 @@ pub enum Source {
     LiveInput {
         monitor: std::sync::Arc<RecordingMonitor>,
         cursor: MonitorCursor,
+    },
+    #[cfg(feature = "native-pipewire")]
+    PipeWireInput {
+        capture: std::sync::Arc<crate::driver_pipewire::PipeWireCapture>,
+        channels: Option<daw_core::RecordInputChannels>,
+        cursor: u64,
+        fallback: std::sync::Arc<RecordingMonitor>,
+        fallback_cursor: u64,
     },
     /// Sample-aligned synthesized metronome; first beat of the bar is accented.
     /// No samples, timers or allocations are required in the audio callback.
@@ -722,6 +732,25 @@ impl Source {
         match self {
             Self::Silence | Self::RackMidi(_) => StereoFrame::ZERO,
             Self::LiveInput { monitor, cursor } => monitor.take_clocked(cursor),
+            #[cfg(feature = "native-pipewire")]
+            Self::PipeWireInput {
+                capture,
+                channels,
+                cursor,
+                fallback,
+                fallback_cursor,
+            } => {
+                if capture.active() {
+                    channels.map_or(StereoFrame::ZERO, |channels| {
+                        crate::driver_pipewire::PipeWireCapture::select_channels(
+                            capture.monitor().take(cursor),
+                            channels,
+                        )
+                    })
+                } else {
+                    fallback.take(fallback_cursor)
+                }
+            }
             Self::Metronome {
                 bpm,
                 beats_per_bar,
@@ -903,6 +932,14 @@ impl Source {
         }
     }
 
+    /// Transport Stop/Seek: restart an instrument's per-performance
+    /// sequencing state (round robin, seeded RNG) after its notes are off.
+    pub(crate) fn reset_performance(&mut self) {
+        if let Self::SoundFont { instrument } = self {
+            instrument.reset_performance();
+        }
+    }
+
     /// Channel-aware MIDI entry point. The existing single-part SoundFont
     /// source deliberately ignores the channel via `Instrument`'s default
     /// implementation, while sf-16 uses it to route each message to a part.
@@ -1056,6 +1093,15 @@ fn hash_key(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u
 }
 
 impl Source {
+    fn is_live_input(&self) -> bool {
+        match self {
+            Self::LiveInput { .. } => true,
+            #[cfg(feature = "native-pipewire")]
+            Self::PipeWireInput { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Engine-derived structural key, or [`STATE_KEY_NEVER`] for sources
     /// only the compiler can identify (instruments).
     fn derived_state_key(&self) -> u64 {
@@ -1065,6 +1111,21 @@ impl Source {
             Self::LiveInput { monitor, .. } => hash_key(|h| {
                 1_u8.hash(h);
                 (std::sync::Arc::as_ptr(monitor) as usize).hash(h);
+            }),
+            #[cfg(feature = "native-pipewire")]
+            Self::PipeWireInput {
+                capture,
+                channels,
+                fallback,
+                ..
+            } => hash_key(|h| {
+                (
+                    "pipewire-input",
+                    std::sync::Arc::as_ptr(capture) as usize,
+                    channels.map(|choice| choice as u8),
+                    std::sync::Arc::as_ptr(fallback) as usize,
+                )
+                    .hash(h);
             }),
             Self::Metronome {
                 bpm,
@@ -2667,6 +2728,11 @@ impl AudioGraph {
             node.effects.reset();
         }
         self.reset_controllers();
+        // The sustain reset can trigger SFZ pedal processing and consume a
+        // random draw. Restart the note sequence after controller delivery.
+        for node in &mut self.nodes {
+            node.source.reset_performance();
+        }
         for edge in &mut self.edges {
             edge.delay.clear();
         }
@@ -3243,7 +3309,7 @@ impl AudioGraph {
                     .is_some_and(crate::session::SessionLane::suppresses_arrangement_audio);
             let mut source = if (!suppress_arrangement && with_audio)
                 || node.kind == NodeKind::MidiTrack
-                || matches!(node.source, Source::LiveInput { .. })
+                || node.source.is_live_input()
             {
                 // A source handed to the next graph plays there; its frames
                 // come back from that graph during the swap's fade.
@@ -3472,7 +3538,7 @@ impl BlockJob {
                         .is_some_and(crate::session::SessionLane::suppresses_arrangement_audio);
                 let mut source = if (!suppress_arrangement && self.with_audio)
                     || node.kind == NodeKind::MidiTrack
-                    || matches!(node.source, Source::LiveInput { .. })
+                    || node.source.is_live_input()
                 {
                     node.source.sample(project_frame, self.sample_rate)
                 } else {
@@ -4662,6 +4728,7 @@ mod tests {
     /// and an untouched clip gets nothing.
     #[test]
     fn loop_hint_is_wired_to_the_graph_voices() {
+        let _serial = warp_test_serial();
         use std::sync::Arc;
         let source: Arc<[StereoFrame]> = (0..8192)
             .map(|i| StereoFrame {
@@ -4729,6 +4796,7 @@ mod tests {
 
     #[test]
     fn warp_mode_is_part_of_the_warped_lane_state_key() {
+        let _serial = warp_test_serial();
         use std::sync::Arc;
         let source: Arc<[StereoFrame]> = (0..4096)
             .map(|i| StereoFrame {
@@ -5697,5 +5765,102 @@ mod soundfont_graph_routing_tests {
         graph.note_on(7, 64, 127);
         graph.all_notes_off(7);
         assert_eq!(graph.render_frame(2), StereoFrame::ZERO);
+    }
+
+    /// Transport Stop/Seek goes through `Graph::reset`, which must restart the
+    /// SAMPLER's round robin, not only silence its voices. Otherwise the next
+    /// play continues the old cycle and the same saved passage renders
+    /// differently.
+    #[test]
+    fn stop_and_seek_restart_the_sampler_round_robin() {
+        use crate::sampler::{
+            SamplerInstrument, SamplerParams, SamplerShared, SamplerZoneSample, SamplerZoneSet,
+        };
+        use std::sync::Arc;
+
+        let pcm = |level: f32| -> Arc<[StereoFrame]> {
+            (0..4_800)
+                .map(|_| StereoFrame {
+                    left: level,
+                    right: level,
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let zones = || {
+            let layer = |level: f32, position: u8| SamplerZoneSample {
+                frames: pcm(level),
+                key_low: 60,
+                key_high: 60,
+                vel_low: 0,
+                vel_high: 127,
+                root_note: 60,
+                gain: 1.0,
+                tune_st: 0.0,
+                group: 1,
+                seq_position: position,
+                region: None,
+                one_shot: false,
+            };
+            Arc::new(SamplerZoneSet::new(
+                vec![layer(0.5, 1), layer(0.2, 2)],
+                daw_core::RoundRobinMode::Cycle,
+                0,
+            ))
+        };
+        let build = || {
+            let mut builder = GraphBuilder::new(48_000);
+            let mut node = NodeSpec::midi(7);
+            // Production wraps every native device in `AutomatedInstrument`,
+            // so build the node exactly that way and let the test prove the
+            // wrapper forwards the Stop/Seek hook to the sampler inside.
+            let mut spec = daw_core::BuiltinInstrument::sampler(Default::default());
+            spec.uid = 42;
+            let sampler =
+                SamplerInstrument::new(48_000, None, SamplerShared::new(SamplerParams::default()))
+                    .with_zones(Some(zones()));
+            node.source = Source::SoundFont {
+                instrument: crate::instruments::AutomatedInstrument::wrap(&spec, Box::new(sampler)),
+            };
+            builder.add_node(node).add_node(NodeSpec::master(99));
+            builder.route(7, 99, 1.0);
+            builder.build().unwrap()
+        };
+        let play = |graph: &mut AudioGraph, frame: &mut u64| -> Vec<f32> {
+            graph.note_on(7, 60, 127);
+            let mut audio = Vec::new();
+            for _ in 0..64 {
+                audio.push(graph.render_frame(*frame).left);
+                *frame += 1;
+            }
+            graph.all_notes_off(7);
+            for _ in 0..640 {
+                graph.render_frame(*frame);
+                *frame += 1;
+            }
+            audio
+        };
+        let peak = |audio: &[f32]| audio.iter().fold(0.0_f32, |p, v| p.max(v.abs()));
+
+        let mut graph = build();
+        let mut frame = 0;
+        let first_hit = play(&mut graph, &mut frame);
+        graph.reset(); // Stop / Seek
+        let after_reset = play(&mut graph, &mut frame);
+        assert_eq!(
+            after_reset, first_hit,
+            "Stop/Seek restarts the round robin at position 1"
+        );
+
+        // The same two plays without the reset land on position 2, which
+        // proves the assertion above is not trivially true.
+        let mut unreset = build();
+        let mut unreset_frame = 0;
+        let unreset_first = play(&mut unreset, &mut unreset_frame);
+        let unreset_second = play(&mut unreset, &mut unreset_frame);
+        assert!(
+            peak(&unreset_second) < peak(&unreset_first) * 0.75,
+            "the uninterrupted cycle moved to round-robin position 2"
+        );
     }
 }

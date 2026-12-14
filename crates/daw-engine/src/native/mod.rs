@@ -408,6 +408,9 @@ impl Instrument for Trimmed {
     fn reset(&mut self) {
         self.inner.reset();
     }
+    fn reset_performance(&mut self) {
+        self.inner.reset_performance();
+    }
     fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
         self.inner.midi_message(channel, command, data1, data2);
     }

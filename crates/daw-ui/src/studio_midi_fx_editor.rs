@@ -339,7 +339,7 @@ fn midi_fx_controls(
                 edits.push(MidiFxEdit::Bypass);
             }
             ui.add_enabled_ui(editing, |ui| {
-                ui.menu_button("chain actions", |ui| {
+                ui.menu_button("chain actions", |ui| { eg_menu_body(ui);
                     for (allowed, label, action) in [
                         (position > 0, "move earlier", MidiFxEdit::Earlier),
                         (
@@ -418,7 +418,7 @@ fn midi_fx_control(
     let info = midi_effect_param_info(kind, param)?;
     ui.push_id(param, |ui| {
         let mut changed = false;
-        eg_panel_frame().fill(EG_GRAPHITE).show(ui, |ui| {
+        eg_panel_frame().fill(EG_CARBON).show(ui, |ui| {
             ui.set_min_height(57.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -448,7 +448,7 @@ fn midi_fx_control(
                     egui::ComboBox::from_id_salt("choice")
                         .width(112.0_f32.min(ui.available_width()))
                         .selected_text(format(value))
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { eg_menu_body(ui);
                             for choice in info.min as i32..=info.max as i32 {
                                 changed |= ui
                                     .selectable_value(
@@ -461,7 +461,9 @@ fn midi_fx_control(
                         });
                 } else {
                     let mut normalized = info.normalize(value);
-                    let response = eg_knob(ui, &mut normalized, 36.0, false);
+                    // Each parameter sits in its own panel, so wire by its index.
+                    let color = eg_control_color(usize::from(param));
+                    let response = eg_knob_wired(ui, &mut normalized, 36.0, false, color);
                     if response.double_clicked() {
                         value = info.default;
                         changed = true;

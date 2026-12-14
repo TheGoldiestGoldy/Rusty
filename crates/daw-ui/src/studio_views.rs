@@ -261,7 +261,7 @@ fn tempo_lane_ui(
                 bpm,
             });
         }
-        response.context_menu(|ui| {
+        response.context_menu(|ui| { eg_menu_body(ui);
             if ui.selectable_label(ramp, "ramp to next point").clicked() {
                 edit = Some(TempoLaneEdit::Ramp(at, !ramp));
                 ui.close();
@@ -654,7 +654,7 @@ impl Studio {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            eg_heading(ui, "RUSTY", eg_display(24.0), EG_PHOSPHOR);
+                            eg_heading(ui, "RUSTY", eg_wordmark(24.0), EG_PHOSPHOR);
                             ui.label(egui::RichText::new(".").font(FontId::new(24.0, egui::FontFamily::Name(EG_FONT_LABEL.into()))).color(EG_EMBER));
                         });
                         ui.label(egui::RichText::new(format!("{} · {}",
@@ -890,7 +890,9 @@ impl Studio {
                         let (meter_rect, meter_response) = ui.allocate_exact_size(Vec2::new(metrics.meter, 40.0), Sense::hover());
                         self.top_bar_meter_rect = meter_rect;
                         let painter = ui.painter_at(meter_rect.expand(2.0));
-                        eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out l/r · peak", EG_ASH);
+                        // The L and R letters sit beside the ladders, so the legend only names
+                        // the meter; "out l/r · peak" ran past the window edge.
+                        eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out · peak", EG_ASH);
                         let ladder = Vec2::new(metrics.meter - 10.0, 7.0);
                         for (row, meter, letter) in [(0.0, self.master_meter_left, "L"), (1.0, self.master_meter_right, "R")] {
                             let rect = Rect::from_min_size(meter_rect.left_top() + Vec2::new(0.0, 16.0 + row * 10.0), ladder);
@@ -919,24 +921,10 @@ impl Studio {
                 // ---- Menus, track controls and seek
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    // Menu titles are flat lowercase legends; the key body
-                    // only shows on hover or while the menu is open.
+                    // Menu titles are text buttons: boxed, lamp legend,
+                    // cobalt under the pointer (owner, 13 Dec 2026).
                     let menu_bar_visuals = ui.visuals().clone();
-                    {
-                        let widgets = &mut ui.visuals_mut().widgets;
-                        // No key body at all: a menu title is a word. Hover
-                        // brightens it and an open menu lights it ember.
-                        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
-                            state.weak_bg_fill = Color32::TRANSPARENT;
-                            state.bg_fill = Color32::TRANSPARENT;
-                            state.bg_stroke = Stroke::NONE;
-                        }
-                        widgets.inactive.fg_stroke.color = EG_ASH;
-                        widgets.hovered.fg_stroke.color = EG_BONE;
-                        widgets.open.fg_stroke.color = EG_EMBER;
-                        widgets.active.fg_stroke.color = EG_EMBER;
-                    }
-                    ui.menu_button(egui::RichText::new("file").color(EG_EMBER), |ui| {
+                    ui.menu_button(eg_menu_title("file"), |ui| { eg_menu_body(ui);
                         if ui.add(egui::Button::new("open…").shortcut_text("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
                             action = Some("open"); ui.close();
                         }
@@ -976,7 +964,7 @@ impl Studio {
                             .on_hover_text("save every midi track of the arrangement as one type 1 .mid file with tempo")
                             .clicked() { action = Some("export_midi_all"); ui.close(); }
                     }).response.help("FILE", "open, save, recover, import and export.");
-                    ui.menu_button(egui::RichText::new("edit").color(EG_EMBER), |ui| {
+                    ui.menu_button(eg_menu_title("edit"), |ui| { eg_menu_body(ui);
                         if ui.add_enabled(self.history.can_undo(),
                             egui::Button::new("undo").shortcut_text("ctrl+z"))
                             .help("UNDO", "undo the last change to notes, clips or tracks.")
@@ -1007,7 +995,7 @@ impl Studio {
                             .help("DELETE", "delete the selected clips. ctrl+z brings them back.")
                             .clicked() { action = Some("delete_clip"); ui.close(); }
                     }).response.help("EDIT", "undo, copy, paste, split and delete.");
-                    ui.menu_button(egui::RichText::new("view").color(EG_EMBER), |ui| {
+                    ui.menu_button(eg_menu_title("view"), |ui| { eg_menu_body(ui);
                         if self.view == View::Arrangement {
                             let id = egui::Id::new("show_arrangement_tempo");
                             let mut shown = ui.ctx().data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
@@ -1030,10 +1018,8 @@ impl Studio {
                         self.hover_help_mode_menu(ui);
                     }).response.help("VIEW", "tempo lane, audio / midi devices and hover help.");
                     self.plugins_menu(ui);
-                    // Lit like an open menu title: ember word, no box.
-                    let settings_title = egui::RichText::new("settings").text_style(egui::TextStyle::Body);
-                    let settings_title = settings_title.color(if self.settings.open { EG_EMBER_HI } else { EG_EMBER });
-                    if ui.add(egui::Button::new(settings_title).frame(false))
+                    // Boxed like the menu titles; lit while settings are open.
+                    if ui.add(egui::Button::new(eg_menu_title("settings")).selected(self.settings.open))
                         .help("SETTINGS", "open preferences. F1 or ctrl+/ searches settings, help, and shortcuts.")
                         .clicked()
                     {
@@ -1075,10 +1061,13 @@ impl Studio {
                     let end = self.max_project_seconds().max(10.0) as f32;
                     let frame = self.seek_preview_frame.unwrap_or(self.playhead_frame);
                     let mut position = (frame as f32 / self.sample_rate as f32).min(end);
-                    ui.spacing_mut().slider_width = 180.0;
-                    let response = ui.add(egui::Slider::new(&mut position, 0.0..=end)
-                        .show_value(false).trailing_fill(true))
-                        .help("SEEK", "click or drag to move the playhead.");
+                    let mut response = eg_fader(ui, &mut position, end, 0.0, Vec2::new(180.0, 16.0), false, EG_EMBER)
+                        .help("SEEK", "click or drag to move the playhead. the wheel nudges it; double-click returns to the start.");
+                    if response.clicked() && !response.double_clicked() && let Some(pointer) = response.interact_pointer_pos() {
+                        let track = response.rect.shrink2(Vec2::new(6.0, 0.0));
+                        position = ((pointer.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0) * end;
+                        response.mark_changed();
+                    }
                     if response.changed() {
                         self.seek_preview_frame = Some((position as f64 * self.sample_rate as f64) as u64);
                     }
@@ -1263,28 +1252,33 @@ impl Studio {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button(eg_legend("SAVE")).help("SAVE", "save the project. key: ctrl+s.").clicked() { save = true; }
             ui.add(egui::TextEdit::singleline(&mut self.project.name)
-                .text_color(EG_EMBER).desired_width(150.0).hint_text("project")).help("PROJECT NAME", "Name of this project. Click to rename it.");
+                .text_color(EG_BONE).desired_width(150.0).hint_text("project")).help("PROJECT NAME", "Name of this project. Click to rename it.");
             if self.dirty {
                 let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 eg_led(ui.painter(), dot.center(), true, EG_EMBER);
                 help_at(ui, dot, "UNSAVED", "the project has changes that are not saved yet.");
             }
             let previous = self.backend;
+            let native_pipewire = self.offer_native_pipewire();
             ui.add_enabled_ui(!recording, |ui| {
                 egui::ComboBox::from_id_salt("slate_output_backend")
                     .selected_text(match self.backend {
                         Backend::Alsa => "ALSA",
                         Backend::PulseAudio => "PULSE",
                         Backend::Jack => "JACK",
+                        Backend::PipeWire => "PIPEWIRE",
                     })
                     .width(72.0)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         ui.selectable_value(&mut self.backend, Backend::Alsa,
                             "alsa · low latency");
                         ui.selectable_value(&mut self.backend, Backend::PulseAudio,
                             "pulseaudio · buffered");
                         ui.selectable_value(&mut self.backend, Backend::Jack,
                             "pipewire / jack");
+                        if native_pipewire {
+                            ui.selectable_value(&mut self.backend, Backend::PipeWire, "pipewire (new)");
+                        }
                     }).response.help("OUTPUT", "audio system for playback: alsa, pulseaudio or jack.");
             });
             if self.backend != previous {
@@ -1374,9 +1368,14 @@ impl Studio {
                 .help("COUNT", "number of tracks and clips in the song.");
             ui.add_space(8.0);
             ui.label(egui::RichText::new("ZOOM").font(eg_mono(9.0)).color(EG_ASH));
-            ui.add(egui::Slider::new(&mut self.zoom, ARRANGE_ZOOM.0..=ARRANGE_ZOOM.1)
-                .logarithmic(true).show_value(false).trailing_fill(true))
-                .help("ZOOM", "timeline zoom. ctrl+scroll also zooms; ctrl+0 resets.");
+            let span = (ARRANGE_ZOOM.1 / ARRANGE_ZOOM.0).ln();
+            let mut zoom_normal = (self.zoom / ARRANGE_ZOOM.0).ln() / span;
+            let unity = (ARRANGE_ZOOM_DEFAULT / ARRANGE_ZOOM.0).ln() / span;
+            if eg_fader(ui, &mut zoom_normal, 1.0, unity, Vec2::new(96.0, 16.0), false, EG_COBALT)
+                .help("ZOOM", "timeline zoom. drag or wheel; ctrl+scroll also zooms; double-click or ctrl+0 resets.")
+                .changed() {
+                self.zoom = (ARRANGE_ZOOM.0 * (zoom_normal * span).exp()).clamp(ARRANGE_ZOOM.0, ARRANGE_ZOOM.1);
+            }
             ui.add_space(8.0);
             if eg_key(ui, "arrangement-fit", Vec2::new(40.0, 18.0), "FIT", false,
                 EgKeyStyle::Toggle)
@@ -1705,7 +1704,7 @@ impl Studio {
                     } else {
                         "click to seek, drag to select. right-click: actions."
                     });
-                    lane_response.context_menu(|ui| {
+                    lane_response.context_menu(|ui| { eg_menu_body(ui);
                         track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut track_action);
                         grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                     });
@@ -1807,7 +1806,7 @@ impl Studio {
                     let id = track.id;
                     let kind = track.kind;
                     let parent = track.group_id;
-                    title_response.context_menu(|ui| {
+                    title_response.context_menu(|ui| { eg_menu_body(ui);
                         track_print_menu(ui, track, &mut track_action);
                         track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut track_action);
                     });
@@ -1867,39 +1866,64 @@ impl Studio {
                         solo_click = Some((track.id, ui.input(|input| input.modifiers.ctrl)));
                         changed_tracks.push(track.id);
                     }
-                    painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 46.0),
-                        egui::Align2::LEFT_CENTER, "VOL", eg_mono(9.0), EG_ASH);
-                    if ui.put(Rect::from_min_size(
-                        Pos2::new(row_rect.left() + 41.0, row_y + 35.0),
-                        Vec2::new(120.0, 22.0)),
-                        egui::Slider::new(&mut track.volume, 0.0..=1.5)
-                            .show_value(false).trailing_fill(true))
-                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
-                        .changed() {
+                    // Two Rusty knobs, volume and pan: drag, Shift-drag for
+                    // fine, the mouse wheel, double-click resets. Each knob
+                    // has its label and value beside it in one 88 px cell.
+                    let knob_cell = |ui: &mut egui::Ui, x: f32, id: egui::Id, normal: &mut f32, color: Color32, bipolar: bool| {
+                        ui.put(Rect::from_min_size(Pos2::new(row_rect.left() + x, row_y + 36.0), Vec2::splat(34.0)),
+                            |ui: &mut egui::Ui| ui.push_id(id, |ui| if bipolar {
+                                eg_knob_bipolar(ui, normal, 28.0, color)
+                            } else {
+                                eg_knob_wired(ui, normal, 28.0, false, color)
+                            }).inner)
+                    };
+                    let mut volume_normal = (track.volume / 1.5).clamp(0.0, 1.0);
+                    let volume_response = knob_cell(ui, 8.0, egui::Id::new(("head-vol", track.id)), &mut volume_normal, EG_EMBER, false)
+                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain. wheel or drag; double-click resets.", track.volume * 100.0));
+                    let volume_changed = if volume_response.double_clicked() {
+                        track.volume = 1.0;
+                        true
+                    } else if volume_response.changed() {
+                        track.volume = volume_normal * 1.5;
+                        true
+                    } else {
+                        false
+                    };
+                    if volume_changed {
                         changed_tracks.push(track.id);
                         automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
                     }
-                    painter.text(Pos2::new(row_rect.left() + 169.0, row_y + 46.0),
+                    painter.text(Pos2::new(row_rect.left() + 46.0, row_y + 46.0),
+                        egui::Align2::LEFT_CENTER, "VOL", eg_mono(9.0),
+                        if volume_response.hovered() { EG_COBALT } else { EG_ASH });
+                    painter.text(Pos2::new(row_rect.left() + 46.0, row_y + 61.0),
                         egui::Align2::LEFT_CENTER, format!("{:.0}%", track.volume * 100.0),
-                        eg_mono(10.0), EG_BONE);
-                    painter.text(Pos2::new(row_rect.left() + 12.0, row_y + 67.0),
-                        egui::Align2::LEFT_CENTER, "PAN", eg_mono(9.0), EG_ASH);
-                    if ui.put(Rect::from_min_size(
-                        Pos2::new(row_rect.left() + 41.0, row_y + 56.0),
-                        Vec2::new(120.0, 22.0)),
-                        egui::Slider::new(&mut track.pan, -1.0..=1.0)
-                            .show_value(false))
-                        .help("PAN", "place the track between the left and right speakers.")
-                        .changed() {
+                        eg_mono(11.0), EG_BONE);
+                    let mut pan_normal = ((track.pan + 1.0) * 0.5).clamp(0.0, 1.0);
+                    let pan_response = knob_cell(ui, 100.0, egui::Id::new(("head-pan", track.id)), &mut pan_normal, EG_COBALT, true)
+                        .help("PAN", "place the track between the left and right speakers. wheel or drag; double-click centres.");
+                    let pan_changed = if pan_response.double_clicked() {
+                        track.pan = 0.0;
+                        true
+                    } else if pan_response.changed() {
+                        track.pan = pan_normal * 2.0 - 1.0;
+                        true
+                    } else {
+                        false
+                    };
+                    if pan_changed {
                         changed_tracks.push(track.id);
                         automation_changes.push((track.id, AutomationTarget::Pan, track.pan));
                     }
-                    painter.text(Pos2::new(row_rect.left() + 169.0, row_y + 67.0),
+                    painter.text(Pos2::new(row_rect.left() + 138.0, row_y + 46.0),
+                        egui::Align2::LEFT_CENTER, "PAN", eg_mono(9.0),
+                        if pan_response.hovered() { EG_COBALT } else { EG_ASH });
+                    painter.text(Pos2::new(row_rect.left() + 138.0, row_y + 61.0),
                         egui::Align2::LEFT_CENTER,
                         if track.pan.abs() < 0.02 { "C".into() } else if track.pan < 0.0 {
                             format!("L{:.0}", track.pan.abs() * 100.0)
                         } else { format!("R{:.0}", track.pan * 100.0) },
-                        eg_mono(10.0), EG_BONE);
+                        eg_mono(11.0), EG_BONE);
                     // Real post-fader level of this track's graph nodes.
                     let meter_rect = Rect::from_min_max(
                         Pos2::new(head_rect.right() - 10.0, row_y + 36.0),
@@ -1969,7 +1993,9 @@ impl Studio {
                         let tone = if track.muted { EG_SMOKE }
                             else if is_selected { EG_EMBER } else { clip_color };
                         let ink = if track.muted { EG_ASH } else { tone };
-                        painter.rect_filled(clip_rect, 2.0, EG_GRAPHITE);
+                        painter.rect_filled(clip_rect, 2.0, eg_shade(tone, 0.13));
+                        painter.rect_stroke(clip_rect, 2.0, Stroke::new(1.0_f32, tone.gamma_multiply(if is_selected { 0.9 } else { 0.45 })),
+                            egui::StrokeKind::Inside);
                         let band = Rect::from_min_size(clip_rect.min,
                             Vec2::new(clip_rect.width(), 14.0));
                         painter.rect_filled(band, egui::CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 },
@@ -2175,7 +2201,7 @@ impl Studio {
                         }
                         // The clip itself covers most of the lane. Give it
                         // the same track menu without swallowing left drags.
-                        response.context_menu(|ui| {
+                        response.context_menu(|ui| { eg_menu_body(ui);
                             clip_context_menu(
                                 ui, ClipMenuTarget { track: id, clip: clip.id, kind,
                                     parent, can_split: true, can_paste_channel: can_paste,
@@ -2436,7 +2462,7 @@ impl Studio {
                 if !recording {
                     let picker = Rect::from_min_size(master.min + Vec2::new(98.0, 8.0), Vec2::new(123.0, 18.0));
                     ui.scope_builder(egui::UiBuilder::new().id_salt("master-automation-picker").max_rect(picker), |ui| {
-                        ui.menu_button(eg_legend("+ AUTOMATION"), |ui| {
+                        ui.menu_button(eg_legend("+ AUTOMATION"), |ui| { eg_menu_body(ui);
                             if ui.button("master volume").clicked() {
                                 automation_target = Some((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
                                 ui.close();
@@ -2466,7 +2492,7 @@ impl Studio {
                     }
                 }
 
-                canvas_response.context_menu(|ui| {
+                canvas_response.context_menu(|ui| { eg_menu_body(ui);
                     empty_track_context_menu(ui, &mut track_action);
                     grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                 });
@@ -2554,7 +2580,7 @@ impl Studio {
                         }
                     }
                 }
-                marker_response.context_menu(|ui| {
+                marker_response.context_menu(|ui| { eg_menu_body(ui);
                     if ui.button("add marker at playhead").clicked() {
                         run_add_marker = true;
                         ui.close();
@@ -2615,7 +2641,7 @@ impl Studio {
                         self.time_selection = Some((anchor.min(tick), anchor.max(tick)));
                     }
                 }
-                ruler_response.context_menu(|ui| {
+                ruler_response.context_menu(|ui| { eg_menu_body(ui);
                     let has_selection = self.time_selection.is_some_and(|(start, end)| end > start);
                     if ui.add_enabled(has_selection, egui::Button::new("insert silence"))
                         .help("INSERT SILENCE", "shift the selected range to the right across clips, automation, tempo and markers.")
@@ -2972,7 +2998,7 @@ impl Studio {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label("marker name");
-                let field = ui.add(egui::TextEdit::singleline(text).desired_width(260.0));
+                let field = ui.add(egui::TextEdit::singleline(text).text_color(EG_BONE).desired_width(260.0));
                 if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     confirm = true;
                 }
@@ -4019,7 +4045,7 @@ mod track_lane_context_tests {
                             Vec2::new(690.0, 100.0)),
                         egui::Id::new("test_track_content_lane"), Sense::click());
                     let mut command = None;
-                    response.context_menu(|ui| {
+                    response.context_menu(|ui| { eg_menu_body(ui);
                         track_context_menu(ui, 7, TrackKind::Midi, None, &[], false, &mut command);
                     });
                     menu_open = response.context_menu_opened();
