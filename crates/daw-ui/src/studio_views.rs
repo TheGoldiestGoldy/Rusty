@@ -674,7 +674,9 @@ impl Studio {
                     }
                     if eg_key(ui, "mode_mix", key, "MIX", self.detail == Detail::Mixer, EgKeyStyle::Toggle)
                         .help("MIXER", "show or hide the mixer in the lower panel.").clicked() {
+                        let previous = self.detail;
                         self.detail = if self.detail == Detail::Mixer { Detail::Clip } else { Detail::Mixer };
+                        self.on_detail_changed(previous);
                     }
                     ui.add_space(metrics.group_gap);
                     let transport = Vec2::new(metrics.transport_key, 40.0);
@@ -1141,16 +1143,19 @@ impl Studio {
             Some("delete_clip") => self.delete_selected_clip(),
             Some("copy_notes") => {
                 self.piano_keyboard_focus = true;
+                self.piano_note_owned = true;
                 self.edit_focus = EditFocus::Clips;
                 self.piano_copy();
             }
             Some("cut_notes") => {
                 self.piano_keyboard_focus = true;
+                self.piano_note_owned = true;
                 self.edit_focus = EditFocus::Clips;
                 self.piano_cut();
             }
             Some("paste_notes") => {
                 self.piano_keyboard_focus = true;
+                self.piano_note_owned = true;
                 self.edit_focus = EditFocus::Clips;
                 self.piano_paste();
             }

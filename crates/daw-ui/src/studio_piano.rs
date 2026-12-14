@@ -763,6 +763,8 @@ impl Studio {
             let focused = self.piano_selected;
             self.select_arrangement_clip(track, id, false, true);
             self.piano_selected = focused;
+            self.piano_keyboard_focus = true;
+            self.piano_note_owned = true;
         }
         if changed_scale {
             scale = ScaleDefinition::new(PitchClass::new(root).unwrap_or(PitchClass::C), mode);
@@ -1427,7 +1429,11 @@ impl Studio {
             action = Some(edit);
         }
         if let Some(action) = action {
-            self.apply_piano_edit(&roll, action);
+            if self.apply_piano_edit(&roll, action) {
+                self.piano_keyboard_focus = true;
+                self.piano_note_owned = true;
+                self.edit_focus = EditFocus::Clips;
+            }
         }
     }
 }

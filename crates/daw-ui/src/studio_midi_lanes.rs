@@ -191,6 +191,7 @@ impl Studio {
     }
 
     fn select_note(&mut self, id: PianoNoteId, additive: bool) {
+        self.piano_note_owned = true;
         if !additive {
             // A plain click starts a fresh selection and derives its extent
             // from the selected notes unless a box drag records a span.
@@ -228,6 +229,9 @@ impl Studio {
         self.piano_selection = notes.keys().copied().collect();
         self.piano_selected = self.piano_selection.first().copied();
         self.piano_span = None;
+        self.piano_keyboard_focus = true;
+        self.piano_note_owned = true;
+        self.edit_focus = EditFocus::Clips;
     }
 
     /// Track that owns the clip, for its pitch-bend range.
@@ -874,6 +878,11 @@ impl Studio {
         if ui.button("select all notes    ctrl+a").on_hover_text("select every note in the open clips").clicked() {
             self.select_all_piano_notes(notes);
             ui.close();
+        }
+        if values.is_some() {
+            self.piano_keyboard_focus = true;
+            self.piano_note_owned = true;
+            self.edit_focus = EditFocus::Clips;
         }
         values.filter(|v: &Vec<(PianoNoteId, u8)>| !v.is_empty()).map(PianoEdit::Velocities)
     }

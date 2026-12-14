@@ -669,6 +669,8 @@ impl Studio {
 
     fn select_arrangement_clip(&mut self, track: u64, clip: u64, toggle: bool, keep_group: bool) {
         self.edit_focus = EditFocus::Clips;
+        self.piano_keyboard_focus = false;
+        self.piano_note_owned = false;
         self.automation_selected.clear();
         if self.arrangement_selection.last().copied() != self.selected_clip {
             self.arrangement_selection = self.selected_clip.into_iter().collect();
@@ -703,6 +705,8 @@ impl Studio {
         self.selected_clip = None;
         self.arrangement_selection.clear();
         self.piano_selected = None;
+        self.piano_keyboard_focus = false;
+        self.piano_note_owned = false;
         self.automation_selected.clear();
     }
 
@@ -1552,7 +1556,7 @@ mod clip_edit_tests {
             let mut history = ProjectHistory::new(&before);
             let selection = EditorSelection {
                 track: Some(1), clip: Some(2), piano_note: None, clips: vec![2],
-                piano_notes: BTreeSet::new(), piano_span: None,
+                piano_notes: BTreeSet::new(), piano_span: None, piano_note_owned: false,
             };
             history.observe(&mut before.clone(), selection.clone(), false);
             history.observe(&mut project, selection.clone(), false);

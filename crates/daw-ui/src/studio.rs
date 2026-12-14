@@ -475,6 +475,9 @@ pub struct Studio {
     /// forward Ctrl+V when the clipboard is non-empty still emit Paste.
     piano_clipboard_text: Option<String>,
     piano_keyboard_focus: bool,
+    /// Last editing owner was the MIDI note editor, not an Arrangement clip.
+    /// Persists across menu pointer presses and is restored with history.
+    piano_note_owned: bool,
     piano_quantize: PianoQuantizePrefs,
     piano_tool_dialog: Option<(u64, PianoToolDialog)>,
     piano_stamp: Option<PianoStamp>,
@@ -1317,6 +1320,7 @@ impl Studio {
             piano_insertion: None,
             piano_clipboard_text: None,
             piano_keyboard_focus: false,
+            piano_note_owned: false,
             piano_quantize,
             piano_tool_dialog: None,
             piano_stamp: None,
@@ -4467,6 +4471,7 @@ impl Studio {
         self.piano_phrase = None;
         self.piano_clipboard_text = None;
         self.piano_keyboard_focus = false;
+        self.piano_note_owned = false;
         self.piano_scroll_clip = None;
         self.arrangement_selection.clear();
         // Multi-clip destinations refer to tracks in the previous project.
@@ -4564,6 +4569,33 @@ fn clamp_detail_height(height: f32, max_height: f32) -> f32 {
 }
 
 impl Studio {
+    fn on_detail_changed(&mut self, previous: Detail) {
+        if self.detail == previous {
+            return;
+        }
+        match self.detail {
+            Detail::Channel => {
+                self.edit_focus = EditFocus::Channel;
+                self.piano_note_owned = false;
+                self.piano_keyboard_focus = false;
+                self.automation_selected.clear();
+            }
+            Detail::Clip => {
+                self.edit_focus = EditFocus::Clips;
+                self.piano_note_owned = self
+                    .selected_clip_pair()
+                    .is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)));
+                self.piano_keyboard_focus = self.piano_note_owned;
+            }
+            Detail::Mixer => {
+                self.edit_focus = EditFocus::Channel;
+                self.piano_note_owned = false;
+                self.piano_keyboard_focus = false;
+                self.automation_selected.clear();
+            }
+        }
+    }
+
     fn detail_panel(&mut self, ctx: &egui::Context) {
         // The panel height is owned by Rusty, not inferred by egui from the
         // content. Large editors (the audio waveform, the FX chain) used to
@@ -4598,6 +4630,7 @@ impl Studio {
                         self.detail_height - grip_response.drag_delta().y, max_height);
                     ui.ctx().request_repaint();
                 }
+                let detail_before = self.detail;
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("EDITOR").font(eg_mono(9.0)).color(EG_ASH));
                     eg_tab(ui, &mut self.detail, Detail::Clip, eg_legend("PIANO ROLL / CLIP"))
@@ -4632,6 +4665,7 @@ impl Studio {
                         self.device_track_selector(ui);
                     }
                 });
+                self.on_detail_changed(detail_before);
                 ui.separator();
                 if self.detail == Detail::Mixer {
                     self.mixer_editor(ui);
@@ -4939,11 +4973,13 @@ impl Studio {
         }
         if !tool_modal && shortcuts.1 && !ctx.wants_keyboard_input() {
             if shortcuts.2 {
+                let previous = self.detail;
                 self.detail = match self.detail {
                     Detail::Clip => Detail::Channel,
                     Detail::Channel => Detail::Mixer,
                     Detail::Mixer => Detail::Clip,
                 };
+                self.on_detail_changed(previous);
             } else {
                 let next = if self.view == View::Arrangement {
                     View::Session

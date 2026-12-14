@@ -26,10 +26,12 @@ A fourth H04R at `39e09e4` requested changes for Edit-menu Undo/Redo restoring n
 edge-crossing additive clicks preserving phrase coordinates and time nudges translating the
 retained band. A fifth H04R at `38311b0` requested changes for empty-selection Redo and Channel
 Delete ownership, floating History-window layer focus, left-boundary phrase nudge clamping and
-separate additive notes outside the retained band. The current local candidate fixes those too;
-`piano_tool_tests` is 41 passed. See `docs/agent-reports/2026-12-14-h04-repair-report.md` and the
-H04 Resume for exact-head checks and the fresh review gate. This supersedes the original H04
-limitations on history and focus.
+separate additive notes outside the retained band. A sixth H04R at `89f20a2` requested changes for
+direct Channel-tab/Shift+Tab ownership, velocity-menu/History-window focus transitions, pitch-only
+tools retaining the phrase span and history distinguishing note-owned from Arrangement-owned
+selections. The current local candidate fixes those too; `piano_tool_tests` is 45 passed. See
+`docs/agent-reports/2026-12-14-h04-repair-report.md` and the H04 Resume for exact-head checks and
+the fresh review gate. This supersedes the original H04 limitations on history and focus.
 
 **2026-12-14 H04 piano-roll phrase editing (local candidate, not merged):** The isolated checkout
 `/home/johnny/.codex/worktrees/ui-hardening-night/Rustie` adds plain ↑/↓ semitone transpose and

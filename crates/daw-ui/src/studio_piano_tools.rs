@@ -419,6 +419,7 @@ impl Studio {
                 true
             }
             PianoEdit::Transform(tool) => {
+                let pitch_only = matches!(&tool, PianoTool::Invert(_) | PianoTool::Transpose(_));
                 match self.piano_transform(roll, tool) {
                     Ok(prepared) => patches = prepared,
                     Err(error) => {
@@ -426,7 +427,7 @@ impl Studio {
                         return false;
                     }
                 }
-                !self.piano_selection.is_empty()
+                !pitch_only && !self.piano_selection.is_empty()
             }
             PianoEdit::Controller(_) => unreachable!("controller edit handled above"),
         };
@@ -451,6 +452,7 @@ impl Studio {
             }
         }
         if changed {
+            self.piano_note_owned = true;
             if update_selection {
                 self.piano_selected = selection.first().copied();
                 self.piano_selection = selection;
@@ -583,8 +585,12 @@ impl Studio {
             self.piano_keyboard_focus = ctx
                 .input(|i| i.pointer.interact_pos())
                 .is_some_and(|pos| self.piano_pointer_on_editor(ctx, pos));
-            if self.piano_keyboard_focus && self.midi_detail_open() {
-                self.edit_focus = EditFocus::Clips;
+            if self.piano_keyboard_focus {
+                let midi = self.midi_detail_open();
+                self.piano_note_owned = midi;
+                if midi {
+                    self.edit_focus = EditFocus::Clips;
+                }
             }
         }
         if self.detail != Detail::Clip || ctx.wants_keyboard_input() {
@@ -839,6 +845,7 @@ impl Studio {
         }
         let count = notes.len();
         let span = span.end.saturating_sub(span.start);
+        self.piano_note_owned = true;
         self.piano_phrase = Some(PianoPhrase { span, notes });
         self.piano_clipboard_text = Some(format!("rusty notes · {count} · {span} ticks"));
         self.status = format!(
@@ -1215,6 +1222,11 @@ impl Studio {
             }
         };
         self.apply_piano_edit(&roll, edit);
+        if !self.piano_selection_has_captured() {
+            self.piano_keyboard_focus = true;
+            self.piano_note_owned = true;
+            self.edit_focus = EditFocus::Clips;
+        }
     }
 }
 
@@ -1954,6 +1966,37 @@ mod piano_tool_tests {
         let _ = editor_frame(studio, ctx, vec![]);
     }
 
+    fn detail_frame(
+        studio: &mut Studio,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let modifiers = events
+            .iter()
+            .find_map(|event| match event {
+                egui::Event::Key { modifiers, .. }
+                | egui::Event::PointerButton { modifiers, .. }
+                    if modifiers.any() =>
+                {
+                    Some(*modifiers)
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 750.0))),
+                modifiers,
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                studio.editor_shortcuts(ctx);
+                studio.detail_panel(ctx);
+            },
+        )
+    }
+
     /// Painted note bodies, de-duplicated (each note paints a fill and a
     /// stroke rectangle at the same place).
     fn note_rects(output: &egui::FullOutput) -> Vec<Rect> {
@@ -2099,6 +2142,18 @@ mod piano_tool_tests {
         studio.piano_selected = studio.piano_selection.first().copied();
         studio.piano_span = None;
         studio.piano_keyboard_focus = true;
+        studio.piano_note_owned = true;
+    }
+
+    fn text_shape_center(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text)
+                if text.galley.text() == label || text.galley.text().starts_with(label) =>
+            {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
     }
 
     fn make_session_capture(studio: &mut Studio, clip_id: u64) {
@@ -3228,18 +3283,87 @@ mod piano_tool_tests {
 
     #[test]
     fn velocity_select_all_clears_obsolete_band_span() {
-        let (mut studio, clip_id, _ctx) = phrase_studio();
+        let (mut studio, clip_id, ctx) = phrase_studio();
         select_phrase_notes(&mut studio, clip_id);
         studio.piano_span = Some(PianoSpan { start: 0, end: 3840 });
         let clip = studio.piano_clip(clip_id).unwrap().clone();
-        let roll = studio.piano_roll(&clip);
-        studio.select_all_piano_notes(&roll.notes);
+        let notes = studio.piano_roll(&clip).notes;
+        let menu_frame = |studio: &mut Studio,
+                          ctx: &egui::Context,
+                          events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let modifiers = events
+                .iter()
+                .find_map(|event| match event {
+                    egui::Event::Key { modifiers, .. }
+                    | egui::Event::PointerButton { modifiers, .. }
+                        if modifiers.any() =>
+                    {
+                        Some(*modifiers)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 750.0))),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    studio.editor_shortcuts(ctx);
+                    egui::Window::new("velocity test")
+                        .fixed_pos(Pos2::new(80.0, 80.0))
+                        .show(ctx, |ui| {
+                            let _ = studio.velocity_menu(ui, &notes);
+                        });
+                },
+            )
+        };
+        let _ = menu_frame(&mut studio, &ctx, vec![]);
+        let output = menu_frame(&mut studio, &ctx, vec![]);
+        let button = text_shape_center(&output, "select all notes")
+            .expect("velocity select-all button is visible");
+        for events in [
+            vec![egui::Event::PointerMoved(button)],
+            vec![egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let _ = menu_frame(&mut studio, &ctx, events);
+        }
         assert!(studio.piano_span.is_none(), "select all must not keep the old band");
+        assert!(studio.piano_keyboard_focus, "velocity menu select-all restores note focus");
+        assert!(studio.piano_note_owned);
+        assert_eq!(studio.edit_focus, EditFocus::Clips);
         assert_eq!(studio.piano_selection.len(), 4);
-        assert!(studio.piano_copy());
+        let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Copy]);
         let phrase = studio.piano_phrase.as_ref().expect("all notes copied");
         assert_eq!(phrase.notes.len(), 4);
         assert_eq!(phrase.span, 5040, "extent follows all four selected notes");
+        // Move the pointer outside without clicking, then Delete.
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![egui::Event::PointerMoved(Pos2::new(1450.0, 800.0))],
+        );
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert!(studio.piano_clip(clip_id).is_some(), "Delete targets notes, not the clip");
+        assert!(clip_notes(&studio, clip_id).is_empty());
     }
 
     #[test]
@@ -3597,6 +3721,216 @@ mod piano_tool_tests {
             starts(&studio, clip_id),
             [480, 1200, 3120, 4800, 7920, 8640, 10560]
         );
+    }
+
+    #[test]
+    fn channel_tab_and_shift_tab_take_channel_ownership() {
+        let (mut studio, clip_id, ctx) = phrase_studio();
+        select_phrase_notes(&mut studio, clip_id);
+        let _ = detail_frame(&mut studio, &ctx, vec![]);
+        let _ = detail_frame(&mut studio, &ctx, vec![]);
+        let output = detail_frame(&mut studio, &ctx, vec![]);
+        let tab = text_shape_center(&output, "CHANNEL").expect("CHANNEL tab is painted");
+        for events in [
+            vec![egui::Event::PointerMoved(tab)],
+            vec![egui::Event::PointerButton {
+                pos: tab,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: tab,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let _ = detail_frame(&mut studio, &ctx, events);
+        }
+        assert_eq!(studio.detail, Detail::Channel);
+        assert_eq!(studio.edit_focus, EditFocus::Channel);
+        let before = studio.project.clone();
+        let _ = detail_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert_eq!(studio.project, before, "CHANNEL tab Delete must not remove the clip");
+        assert!(studio.piano_clip(clip_id).is_some());
+        let _ = detail_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(
+                egui::Key::X,
+                egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            )],
+        );
+        assert_eq!(studio.project, before, "CHANNEL tab raw Ctrl+X must not cut the clip");
+        assert!(studio.piano_clip(clip_id).is_some());
+
+        let (mut studio, clip_id, ctx) = phrase_studio();
+        select_phrase_notes(&mut studio, clip_id);
+        studio.detail = Detail::Clip;
+        studio.edit_focus = EditFocus::Clips;
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Tab, egui::Modifiers::SHIFT)],
+        );
+        assert_eq!(studio.detail, Detail::Channel);
+        assert_eq!(studio.edit_focus, EditFocus::Channel);
+        let before = studio.project.clone();
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert_eq!(studio.project, before, "Shift+Tab Delete must not remove the clip");
+        assert!(studio.piano_clip(clip_id).is_some());
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(
+                egui::Key::X,
+                egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            )],
+        );
+        assert_eq!(studio.project, before);
+        assert!(studio.piano_clip(clip_id).is_some());
+    }
+
+    #[test]
+    fn history_window_chrome_keeps_note_owned_focus() {
+        use std::hash::{Hash, Hasher};
+        let (mut studio, clip_id, ctx) = phrase_studio();
+        select_phrase_notes(&mut studio, clip_id);
+        studio.history_panel_open = true;
+        let history_frame = |studio: &mut Studio,
+                             ctx: &egui::Context,
+                             events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let modifiers = events
+                .iter()
+                .find_map(|event| match event {
+                    egui::Event::Key { modifiers, .. }
+                    | egui::Event::PointerButton { modifiers, .. }
+                        if modifiers.any() =>
+                    {
+                        Some(*modifiers)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 750.0))),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    studio.editor_shortcuts(ctx);
+                    studio.history_panel(ctx);
+                },
+            )
+        };
+        let _ = history_frame(&mut studio, &ctx, vec![]);
+        let _ = history_frame(&mut studio, &ctx, vec![]);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "history".hash(&mut hasher);
+        let step = (hasher.finish() % 6) as f32 * 28.0;
+        let pos = Pos2::new(380.0 + step + 8.0, 140.0 + step + 8.0);
+        let _ = history_frame(
+            &mut studio,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(studio.piano_keyboard_focus, "history chrome click keeps note focus");
+        assert_eq!(studio.edit_focus, EditFocus::Clips);
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![egui::Event::PointerMoved(Pos2::new(1450.0, 800.0))],
+        );
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert!(studio.piano_clip(clip_id).is_some());
+        assert_eq!(starts(&studio, clip_id), [4800]);
+    }
+
+    #[test]
+    fn pitch_only_tools_preserve_retained_phrase_span() {
+        for tool in [PianoTool::Invert(60), PianoTool::Transpose(1)] {
+            let (mut studio, clip_id, _ctx) = phrase_studio();
+            let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
+                unreachable!()
+            };
+            for note in &mut midi.notes {
+                note.duration = MusicalTime::from_ticks(240);
+            }
+            studio.history = ProjectHistory::new(&studio.project);
+            select_phrase_notes(&mut studio, clip_id);
+            studio.piano_span = Some(PianoSpan { start: 0, end: 3840 });
+            let starts_before = starts(&studio, clip_id);
+            studio.accept_piano_tool(clip_id, PianoToolDialog::Transform(tool));
+            assert_eq!(starts(&studio, clip_id), starts_before, "pitch-only timing unchanged");
+            assert_eq!(
+                studio.piano_span,
+                Some(PianoSpan { start: 0, end: 3840 }),
+                "pitch-only {tool:?} keeps the phrase boundary"
+            );
+            assert!(studio.piano_copy());
+            let phrase = studio.piano_phrase.as_ref().expect("phrase copied");
+            assert_eq!(phrase.span, 3840);
+            assert_eq!(phrase.notes.len(), 3);
+            studio.piano_insertion = Some(7680);
+            assert!(studio.piano_paste());
+            assert_eq!(
+                starts(&studio, clip_id),
+                [240, 960, 2880, 4800, 7920, 8640, 10560]
+            );
+        }
+    }
+
+    #[test]
+    fn arrangement_clip_undo_keeps_clip_delete_ownership() {
+        let (mut studio, clip_id, ctx) = phrase_studio();
+        let track_id = studio.project.tracks[0].id;
+        studio.select_arrangement_clip(track_id, clip_id, false, false);
+        studio.piano_selection.clear();
+        studio.piano_span = None;
+        studio.piano_selected = None;
+        assert!(!studio.piano_note_owned);
+        observe_frame(&mut studio);
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::ArrowRight, egui::Modifiers::NONE)],
+        );
+        assert_ne!(studio.piano_clip(clip_id).unwrap().start.ticks(), 0);
+        observe_frame(&mut studio);
+        press_outside_editor(&mut studio, &ctx);
+        studio.menu_action(Some("undo"));
+        assert_eq!(studio.piano_clip(clip_id).unwrap().start.ticks(), 0);
+        assert!(!studio.piano_keyboard_focus, "Arrangement undo stays clip-owned");
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert!(studio.piano_clip(clip_id).is_none(), "Delete removes the selected Arrangement clip");
     }
 
     #[test]

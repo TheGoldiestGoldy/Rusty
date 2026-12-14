@@ -25,6 +25,7 @@ struct EditorSelection {
     piano_note: Option<PianoNoteId>,
     piano_notes: BTreeSet<PianoNoteId>,
     piano_span: Option<PianoSpan>,
+    piano_note_owned: bool,
     clips: Vec<u64>,
 }
 
@@ -211,6 +212,7 @@ impl Studio {
             piano_note: self.piano_selected,
             piano_notes: self.piano_selection.clone(),
             piano_span: self.piano_span,
+            piano_note_owned: self.piano_note_owned,
             clips: self.arrangement_selection.clone(),
         }
     }
@@ -245,6 +247,14 @@ impl Studio {
             self.piano_selection_clips.clear();
             self.piano_insertion = None;
         }
+        let owned = selection.piano_note_owned
+            && self.detail == Detail::Clip
+            && self.edit_focus == EditFocus::Clips
+            && self
+                .selected_clip_pair()
+                .is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)));
+        self.piano_note_owned = owned;
+        self.piano_keyboard_focus = owned;
     }
 
     fn history_step(&mut self, redo: bool) {
@@ -276,17 +286,6 @@ impl Studio {
             self.push_mixer_routes();
         } else {
             self.restart_for_edit();
-        }
-        // A mouse-driven Undo/Redo restores the selected notes/span (or an
-        // empty note selection); hand note key ownership back to the visible
-        // MIDI editor too, without overriding Automation or Channel focus.
-        if self.detail == Detail::Clip
-            && self.edit_focus == EditFocus::Clips
-            && self
-                .selected_clip_pair()
-                .is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)))
-        {
-            self.piano_keyboard_focus = true;
         }
     }
 
@@ -323,7 +322,7 @@ impl Studio {
         let position = self.history.position();
         let mut open = true;
         let mut chosen = None;
-        eg_window("history")
+        let history_response = eg_window("history")
             .open(&mut open)
             .default_size(Vec2::new(300.0, 360.0))
             .resizable(true)
@@ -348,6 +347,17 @@ impl Studio {
                     }
                 });
             });
+        // Clicking the History window chrome or its current row clears the
+        // raw pointer editor focus, but a note-owned editor keeps ownership.
+        if history_response.is_some_and(|response| response.response.contains_pointer())
+            && ctx.input(|input| input.pointer.any_pressed())
+            && self.piano_note_owned
+            && self.edit_focus == EditFocus::Clips
+            && self.detail == Detail::Clip
+            && self.midi_detail_open()
+        {
+            self.piano_keyboard_focus = true;
+        }
         if let Some(target) = chosen {
             self.history_jump_to(target);
         } else if !open {
@@ -363,7 +373,8 @@ mod history_tests {
     fn selection(track: u64, clip: u64, note: Option<usize>) -> EditorSelection {
         let piano_note = note.map(|index| PianoNoteId { clip, index });
         EditorSelection { track: Some(track), clip: Some(clip), piano_note,
-            piano_notes: piano_note.into_iter().collect(), piano_span: None, clips: vec![clip] }
+            piano_notes: piano_note.into_iter().collect(), piano_span: None,
+            piano_note_owned: false, clips: vec![clip] }
     }
 
     #[test]
