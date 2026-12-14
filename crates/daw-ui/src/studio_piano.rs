@@ -351,7 +351,7 @@ impl Studio {
     }
 
     fn piano_view_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(eg_legend("VIEW"), |ui| {
+        ui.menu_button(eg_legend("VIEW"), |ui| { eg_menu_body(ui);
             ui.checkbox(&mut self.piano_note_names, "note names").help(
                 "NOTE NAMES",
                 "show pitch names on note bodies where there is room.",
@@ -377,7 +377,7 @@ impl Studio {
             {
                 self.piano_ghost_tracks = None;
             }
-            ui.menu_button("choose tracks", |ui| {
+            ui.menu_button("choose tracks", |ui| { eg_menu_body(ui);
                 let active = self.selected_clip.and_then(|clip| self.clip_track_id(clip));
                 let tracks: BTreeSet<_> = self
                     .piano_ghost_tracks
@@ -525,7 +525,7 @@ impl Studio {
         // Ember/Grid toolbar: display-face title, keys for toggles, mono
         // labels that whisper and values that speak.
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("PIANO ROLL").font(eg_display(13.0)).color(EG_BONE));
+            eg_heading(ui, "PIANO ROLL", eg_display(13.0), EG_PHOSPHOR);
             ui.label(egui::RichText::new(format!("{:02} NOTES", roll.notes.len()))
                 .font(eg_mono(9.5)).color(EG_ASH))
                 .help("NOTES", "number of editable notes in the open clips.");
@@ -536,7 +536,7 @@ impl Studio {
             if roll.clips.len() > 1 && let Some(active) = roll.clips.last() {
                 egui::ComboBox::from_id_salt("piano_active_clip")
                     .selected_text(egui::RichText::new(&active.label).color(active.color))
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         for range in &roll.clips {
                             if ui.selectable_label(range.id == clip.id,
                                 egui::RichText::new(&range.label).color(range.color))
@@ -551,7 +551,7 @@ impl Studio {
             ui.label(egui::RichText::new("SCALE").font(eg_mono(9.0)).color(EG_ASH));
             egui::ComboBox::from_id_salt("piano_root")
                 .selected_text(egui::RichText::new(PIANO_NAMES[root as usize]).font(eg_mono(11.0)))
-                .width(46.0).show_ui(ui, |ui| {
+                .width(46.0).show_ui(ui, |ui| { eg_menu_body(ui);
                     for (i, name) in PIANO_NAMES.iter().enumerate() {
                         if ui.selectable_value(&mut root, i as u8, *name).changed() {
                             changed_scale = true;
@@ -560,7 +560,7 @@ impl Studio {
                 }).response.help("ROOT", "root note of the clip's scale.");
             egui::ComboBox::from_id_salt("piano_mode")
                 .selected_text(egui::RichText::new(format!("{mode:?}").to_uppercase()).font(eg_mono(11.0)))
-                .width(116.0).show_ui(ui, |ui| {
+                .width(116.0).show_ui(ui, |ui| { eg_menu_body(ui);
                     for value in ScaleMode::ALL {
                         if ui.selectable_value(&mut mode, value, format!("{value:?}"))
                             .changed() { changed_scale = true; }
@@ -590,7 +590,7 @@ impl Studio {
             };
             egui::ComboBox::from_id_salt("piano_grid")
                 .selected_text(egui::RichText::new(shown).font(eg_mono(11.0)))
-                .width(78.0).show_ui(ui, |ui| {
+                .width(78.0).show_ui(ui, |ui| { eg_menu_body(ui);
                     for division in EditDivision::ALL {
                         let current = self.piano_grid_mode == EditorGridMode::Fixed
                             && self.piano_edit_division == division;
@@ -612,7 +612,7 @@ impl Studio {
             egui::ComboBox::from_id_salt("piano_length")
                 .selected_text(egui::RichText::new(self.piano_note_length.label()).font(eg_mono(11.0)))
                 .width(55.0)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                      for grid in PIANO_GRIDS {
                         ui.selectable_value(&mut self.piano_note_length, grid, grid.label());
                     }
@@ -685,20 +685,18 @@ impl Studio {
                 {
                     action = Some(PianoEdit::Delete(self.piano_selection.clone()));
                 }
-                let mut velocity = note.velocity;
                 ui.label(egui::RichText::new("VEL").font(eg_mono(9.0)).color(EG_ASH));
-                if ui
-                    .add(
-                        egui::Slider::new(&mut velocity, 1..=127)
-                            .show_value(true)
-                            .trailing_fill(true),
-                    )
+                let mut level = f32::from(note.velocity.saturating_sub(1));
+                let response = eg_fader(ui, &mut level, 126.0, 99.0, Vec2::new(120.0, 16.0), false, EG_AMBER)
                     .help(
                         "VELOCITY",
-                        "how hard the selected note is played, 1 to 127.",
-                    )
-                    .changed()
-                {
+                        "how hard the selected note is played, 1 to 127. drag or wheel; double-click returns to 100.",
+                    );
+                let mut velocity = (level.round() as u8).saturating_add(1).clamp(1, 127);
+                // The readout also takes a typed value, as the old slider did.
+                let typed = ui.add_sized([34.0, 18.0], egui::DragValue::new(&mut velocity).range(1..=127).speed(0.5))
+                    .help("VELOCITY", "type a velocity from 1 to 127, or drag the number.");
+                if (response.changed() || typed.changed()) && velocity != note.velocity {
                     action = Some(PianoEdit::Velocities(vec![(id, velocity)]));
                 }
             }

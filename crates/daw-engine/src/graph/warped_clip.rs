@@ -83,6 +83,13 @@ const POOL_THREADS: usize = 2;
 /// Consecutive adapter resets without a published chunk before a voice gives
 /// up and plays silence (runaway input would otherwise reset forever).
 const MAX_RESET_RESTARTS: u32 = 3;
+/// A map speed deviating from the primed speed by more than this ratio
+/// re-primes the stretcher at the knot (the start-up latency depends on speed).
+const KNOT_RATIO: f64 = 0.05;
+/// Equal-power crossfade length from the old stream into the re-primed one.
+/// 128 (two quanta) measured the lowest tone dip; 256 gave 0.76 dB at 1x to 2x.
+/// A multiple of the stretcher quantum; keyed to absolute output frames.
+const KNOT_FADE: u64 = 128;
 /// How long an idle worker sleeps while some voice is caught up.
 const IDLE_WAIT: Duration = Duration::from_millis(5);
 const GENERATION_SHIFT: u32 = 48;
@@ -131,6 +138,9 @@ pub struct WarpMapPoint {
     pub source_frame: u64,
 }
 
+/// Highest source speed qualified for a piecewise warp map.
+pub const MAX_WARP_SPEED: f64 = daw_stretch::MAX_SPEED;
+
 #[derive(Clone, Debug)]
 pub struct WarpPlaybackMap {
     anchors: Arc<[WarpMapPoint]>,
@@ -138,6 +148,7 @@ pub struct WarpPlaybackMap {
 }
 
 impl WarpPlaybackMap {
+    /// Refuses unsupported segment speeds without changing source anchors.
     pub fn new(points: Vec<WarpMapPoint>) -> io::Result<Self> {
         if points.len() < 2 || points[0].output_frame != 0 {
             return Err(io::Error::new(
@@ -156,9 +167,7 @@ impl WarpPlaybackMap {
             }
             let speed = (pair[1].source_frame - pair[0].source_frame) as f64
                 / (pair[1].output_frame - pair[0].output_frame) as f64;
-            if !speed.is_finite()
-                || !(daw_stretch::MIN_SPEED..=daw_stretch::MAX_SPEED).contains(&speed)
-            {
+            if !speed.is_finite() || !(daw_stretch::MIN_SPEED..=MAX_WARP_SPEED).contains(&speed) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "warp schedule speed is outside the supported range",
@@ -498,6 +507,22 @@ impl WarpSource {
 }
 
 /// Worker-owned rendering state, behind the job's mutex.
+/// A crossfade in progress: the standby stretcher's next scheduled quantum
+/// and the speed it was primed at.
+#[derive(Clone, Copy)]
+struct Fade {
+    knot: u64,
+    quantum: i128,
+    speed: f64,
+    resets: u32,
+}
+
+enum MappedRender {
+    Complete,
+    Reset,
+    Failed,
+}
+
 struct Work {
     adapter: GridStretcher,
     source: WarpSource,
@@ -519,6 +544,14 @@ struct Work {
     write: u64,
     /// Output frame at which the next scheduled adapter quantum begins.
     scheduled_quantum_output: i128,
+    /// Map speed the current stream was primed at.
+    primed_speed: f64,
+    /// Active crossfade into the re-primed stream held in `seam_adapter`.
+    fade: Option<Fade>,
+    fade_old: [Vec<f32>; 2],
+    fade_new: [Vec<f32>; 2],
+    /// Discarded start-up output of a standby prime; never published.
+    prime_scratch: [Vec<f32>; 2],
     failed: bool,
     left: Vec<f32>,
     right: Vec<f32>,
@@ -734,6 +767,17 @@ impl WarpedLaneClip {
             generation: 0,
             write: first,
             scheduled_quantum_output: 0,
+            primed_speed: initial_speed,
+            fade: None,
+            fade_old: [
+                vec![0.0; daw_stretch::QUANTUM],
+                vec![0.0; daw_stretch::QUANTUM],
+            ],
+            fade_new: [
+                vec![0.0; daw_stretch::QUANTUM],
+                vec![0.0; daw_stretch::QUANTUM],
+            ],
+            prime_scratch: [vec![0.0; CHUNK], vec![0.0; CHUNK]],
             failed: false,
             left: vec![0.0; CHUNK],
             right: vec![0.0; CHUNK],
@@ -1002,7 +1046,8 @@ impl Work {
             return true;
         }
         let seam = shared.seam_request.load(Ordering::Acquire);
-        if seam >> GENERATION_SHIFT != self.seam_generation {
+        // The standby stretcher belongs to the fade until it completes.
+        if self.fade.is_none() && seam >> GENERATION_SHIFT != self.seam_generation {
             self.seam_generation = seam >> GENERATION_SHIFT;
             self.prime_seam(shared, self.seam_generation, seam & POSITION_MASK);
             renders.fetch_add(1, Ordering::Relaxed);
@@ -1016,29 +1061,24 @@ impl Work {
             return false;
         }
         let n = CHUNK.min((end - self.write) as usize);
-        if let Some(map) = self.geometry.map.as_ref() {
-            let output = &mut self.scheduled_quantum_output;
-            let _ = self.adapter.render_scheduled(
-                &mut [&mut self.left[..n], &mut self.right[..n]],
-                |_| {
-                    let speed = map.speed_for_quantum(*output);
-                    *output += daw_stretch::QUANTUM as i128;
-                    speed
-                },
-                |start, out| self.source.read(start, out),
-            );
+        let fade_reset = if let Some(map) = self.geometry.map.clone() {
+            match self.render_mapped(&map, n) {
+                MappedRender::Complete => false,
+                MappedRender::Reset => true,
+                MappedRender::Failed => return self.fail(shared),
+            }
         } else {
             let _ = self.adapter.render(
                 &mut [&mut self.left[..n], &mut self.right[..n]],
                 |start, out| self.source.read(start, out),
             );
-        }
+            false
+        };
         if self.source.failed() {
             return self.fail(shared);
         }
-        if self.adapter.resets() != self.resets {
-            // The chunk is damaged: restart at the position the algorithm
-            // reports, and publish nothing from it.
+        if fade_reset || self.adapter.resets() != self.resets {
+            // The chunk is damaged. Restart without publishing its contents.
             self.reset_streak += 1;
             if self.reset_streak > MAX_RESET_RESTARTS {
                 return self.fail(shared);
@@ -1087,6 +1127,7 @@ impl Work {
 
     /// Starts the algorithm at `source_frame` and discards the start-up part.
     fn prime(&mut self, source_frame: u64) -> bool {
+        self.fade = None;
         let speed = self
             .geometry
             .map
@@ -1107,12 +1148,136 @@ impl Work {
             &mut self.right,
         );
         let started = started && !self.source.failed();
+        self.resets = self.adapter.resets();
         if started {
-            self.resets = self.adapter.resets();
+            self.primed_speed = speed;
             self.scheduled_quantum_output =
-                i128::from(self.write) - self.adapter.pending_output_frames() as i128;
+                i128::from(self.write) + self.adapter.pending_output_frames() as i128;
         }
         started
+    }
+
+    /// Re-primes the standby stretcher at output frame `at` (speed `speed`)
+    /// and starts the crossfade. Its skip uses the new speed, which removes the
+    /// start-up error that a fixed skip leaves after a speed change.
+    fn begin_fade(&mut self, at: u64, speed: f64) -> bool {
+        let source = self.timeline_source(at);
+        let skip = compensation_frames(&self.seam_adapter, speed);
+        let mut params = self.geometry.params;
+        params.speed = speed;
+        // Own scratch: the chunk buffers already hold this chunk's pre-knot output.
+        let [scratch_left, scratch_right] = &mut self.prime_scratch;
+        if !prime_adapter(
+            &mut self.seam_adapter,
+            &mut self.source,
+            params,
+            skip,
+            source,
+            scratch_left,
+            scratch_right,
+        ) {
+            return false;
+        }
+        self.fade = Some(Fade {
+            knot: at,
+            quantum: i128::from(at) + self.seam_adapter.pending_output_frames() as i128,
+            speed,
+            resets: self.seam_adapter.resets(),
+        });
+        true
+    }
+
+    /// Renders `n` output frames from `self.write` on the mapped schedule,
+    /// crossfading at speed knots. Fade boundaries are absolute output frames,
+    /// so the output does not depend on how the worker chunks the render.
+    fn render_mapped(&mut self, map: &WarpPlaybackMap, n: usize) -> MappedRender {
+        let base = self.write;
+        let mut done = 0usize;
+        while done < n {
+            let at = base + done as u64;
+            // Knot checks only on absolute quantum boundaries: a piece may start
+            // mid-quantum when the chunk ends there, and must not check then.
+            if self.fade.is_none() && at.is_multiple_of(daw_stretch::QUANTUM as u64) {
+                let speed = map.speed_for_quantum(i128::from(at));
+                if (speed / self.primed_speed - 1.0).abs() > KNOT_RATIO
+                    && !self.begin_fade(at, speed)
+                {
+                    return MappedRender::Failed;
+                }
+            }
+            // Pieces end on absolute quantum boundaries, so knot checks happen on
+            // the same frames whatever chunk size the worker renders with.
+            let to_boundary = daw_stretch::QUANTUM - (at % daw_stretch::QUANTUM as u64) as usize;
+            let mut piece = (n - done).min(to_boundary);
+            match self.fade {
+                None => {
+                    let output = &mut self.scheduled_quantum_output;
+                    let _ = self.adapter.render_scheduled(
+                        &mut [
+                            &mut self.left[done..done + piece],
+                            &mut self.right[done..done + piece],
+                        ],
+                        |_| {
+                            let speed = map.speed_for_quantum(*output);
+                            *output += daw_stretch::QUANTUM as i128;
+                            speed
+                        },
+                        |start, out| self.source.read(start, out),
+                    );
+                    done += piece;
+                }
+                Some(mut fade) => {
+                    piece = piece.min((fade.knot + KNOT_FADE - at) as usize);
+                    let output = &mut self.scheduled_quantum_output;
+                    let [old_left, old_right] = &mut self.fade_old;
+                    let _ = self.adapter.render_scheduled(
+                        &mut [&mut old_left[..piece], &mut old_right[..piece]],
+                        |_| {
+                            let speed = map.speed_for_quantum(*output);
+                            *output += daw_stretch::QUANTUM as i128;
+                            speed
+                        },
+                        |start, out| self.source.read(start, out),
+                    );
+                    let [new_left, new_right] = &mut self.fade_new;
+                    let _ = self.seam_adapter.render_scheduled(
+                        &mut [&mut new_left[..piece], &mut new_right[..piece]],
+                        |_| {
+                            let speed = map.speed_for_quantum(fade.quantum);
+                            fade.quantum += daw_stretch::QUANTUM as i128;
+                            speed
+                        },
+                        |start, out| self.source.read(start, out),
+                    );
+                    if self.adapter.resets() != self.resets
+                        || self.seam_adapter.resets() != fade.resets
+                    {
+                        return MappedRender::Reset;
+                    }
+                    for j in 0..piece {
+                        let index = (at + j as u64 - fade.knot) as f64;
+                        let theta = (index + 0.5) / KNOT_FADE as f64 * std::f64::consts::FRAC_PI_2;
+                        let (old_weight, new_weight) = (theta.cos() as f32, theta.sin() as f32);
+                        self.left[done + j] =
+                            old_weight * self.fade_old[0][j] + new_weight * self.fade_new[0][j];
+                        self.right[done + j] =
+                            old_weight * self.fade_old[1][j] + new_weight * self.fade_new[1][j];
+                    }
+                    done += piece;
+                    if at + piece as u64 == fade.knot + KNOT_FADE {
+                        // The re-primed stream becomes the voice's stream.
+                        std::mem::swap(&mut self.adapter, &mut self.seam_adapter);
+                        self.fade = None;
+                        self.scheduled_quantum_output = fade.quantum;
+                        self.primed_speed = fade.speed;
+                        self.resets = self.adapter.resets();
+                    } else {
+                        self.fade = Some(fade);
+                    }
+                }
+            }
+        }
+        MappedRender::Complete
     }
 
     /// Fills the seam buffer for `target` (clip-relative). Leaves it not ready
@@ -1147,12 +1312,13 @@ impl Work {
         ) {
             return;
         }
+        let resets = self.seam_adapter.resets();
         let mut done = 0;
         while done < count {
             let n = CHUNK.min(count - done);
             if let Some(map) = self.geometry.map.as_ref() {
                 let quantum_output = i128::from(target)
-                    - self.seam_adapter.pending_output_frames() as i128
+                    + self.seam_adapter.pending_output_frames() as i128
                     + done as i128;
                 let mut quantum_output = quantum_output;
                 let _ = self.seam_adapter.render_scheduled(
@@ -1171,6 +1337,9 @@ impl Work {
                 );
             }
             if self.source.failed() {
+                return;
+            }
+            if self.seam_adapter.resets() != resets {
                 return;
             }
             self.source.mix_attacks(
@@ -1214,10 +1383,17 @@ fn prime_adapter(
     {
         return false;
     }
+    let resets = adapter.resets();
     let mut remaining = skip;
     while remaining > 0 {
         let n = remaining.min(CHUNK);
-        let _ = adapter.render(&mut [&mut left[..n], &mut right[..n]], &mut read);
+        if adapter
+            .render(&mut [&mut left[..n], &mut right[..n]], &mut read)
+            .is_err()
+            || adapter.resets() != resets
+        {
+            return false;
+        }
         remaining -= n;
     }
     true
@@ -1265,6 +1441,17 @@ fn read_source(source: &[StereoFrame], start: u64, out: &mut [&mut [f32]]) {
         out[0][i] = frame.left;
         out[1][i] = frame.right;
     }
+}
+
+/// Every warped voice registers in the process-wide [`LIVE`] pool, which is
+/// capped at [`MAX_WARPED_VOICES`]. Tests that build a warped voice take this
+/// lock so the voice-cap test cannot fill the pool under another test.
+#[cfg(test)]
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_serial() -> MutexGuard<'static, ()> {
+    lock(&TEST_LOCK)
 }
 
 #[cfg(test)]
@@ -1321,11 +1508,10 @@ mod tests {
     const RATE: u32 = 48_000;
 
     /// The voice cap and the idle-cost assertions read process-wide state, so
-    /// tests in this module run one at a time.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
+    /// tests in this module run one at a time (and one at a time with every
+    /// other test in the crate that builds a warped voice).
     fn serial() -> MutexGuard<'static, ()> {
-        lock(&TEST_LOCK)
+        super::test_serial()
     }
 
     fn placement(start: u64, length: u64, offset: u64) -> LaneClipPlacement {
@@ -1471,6 +1657,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_three_times_ratio_uses_the_same_advance_for_priming_and_seeking() {
+        let _serial = serial();
+        let source = burst_source(100_000, 30_000);
+        let voice = voice_at(&source, 3.0, 0.0, WarpMode::Offline, 1_000, 1_000);
+        let mut work = lock(&voice.job.work);
+        work.write = 8_000;
+        let source_frame = work.timeline_source(work.write);
+        assert_eq!(source_frame, 24_000);
+        assert!(work.prime(source_frame));
+        let expected_skip = (work.adapter.input_latency() as f64 / 3.0
+            + work.adapter.output_latency() as f64)
+            .round() as usize;
+        assert_eq!(work.skip, expected_skip);
+        let advanced = work.adapter.quantum_index() * daw_stretch::QUANTUM as u64 * 3;
+        assert_eq!(work.adapter.source_position(), source_frame + advanced);
+    }
+
     /// Export convention: an offline voice renders from its clip start, so
     /// the playhead it was built with cannot change the output.
     #[test]
@@ -1521,6 +1725,197 @@ mod tests {
                 assert_eq!(bits(&got), bits(&want), "speed {speed} target {target}");
             }
         }
+    }
+
+    /// A speed knot must land every click within 1000 frames of its mapped
+    /// position, and a steady tone must keep its level across the knot. Both
+    /// are measured offline for several speed pairs inside the 2.0x cap.
+    #[test]
+    fn knot_keeps_clicks_within_tolerance_and_level_across_speed_pairs() {
+        let _serial = serial();
+        const KNOT: u64 = 24_000;
+        const OUT: u64 = 80_000;
+        let pairs = [
+            (1.0, 1.333),
+            (0.5, 1.0),
+            (0.75, 1.6),
+            (1.0, 2.0),
+            (1.333, 0.75),
+        ];
+        for (s1, s2) in pairs {
+            let split = (s1 * KNOT as f64).round() as u64;
+            let end_src = split + (s2 * (OUT - KNOT) as f64).round() as u64;
+            let map = Arc::new(
+                WarpPlaybackMap::new(vec![
+                    WarpMapPoint {
+                        output_frame: 0,
+                        source_frame: 0,
+                    },
+                    WarpMapPoint {
+                        output_frame: KNOT,
+                        source_frame: split,
+                    },
+                    WarpMapPoint {
+                        output_frame: OUT,
+                        source_frame: end_src,
+                    },
+                ])
+                .unwrap(),
+            );
+            let build = |source: Arc<[StereoFrame]>| {
+                WarpedLaneClip::new_mapped(
+                    placement(0, OUT, 0),
+                    source,
+                    RATE,
+                    WarpParams {
+                        speed: 1.0,
+                        semitones: 0.0,
+                        seed: 3,
+                        tonality_hz: 0.0,
+                        accurate_pitch: false,
+                    },
+                    WarpMode::Offline,
+                    0,
+                    Arc::clone(&map),
+                )
+                .unwrap()
+            };
+
+            // Clicks: 48-sample decaying ramps every 4000 source frames.
+            let clicks: Vec<u64> = (0..40).map(|j| 4_000 * j + 500).collect();
+            let mut src = vec![StereoFrame::ZERO; 200_000];
+            for &p in &clicks {
+                for k in 0..48 {
+                    let v = 0.8 * (1.0 - k as f32 / 64.0);
+                    src[p as usize + k] = StereoFrame { left: v, right: v };
+                }
+            }
+            let mut voice = build(Arc::from(src));
+            let out = render(&mut voice, 0, OUT);
+            let inverse = |p: u64| {
+                if p < split {
+                    p as f64 / s1
+                } else {
+                    KNOT as f64 + (p - split) as f64 / s2
+                }
+            };
+            let mut checked = 0;
+            for &p in &clicks {
+                if p + 48 >= end_src {
+                    continue;
+                }
+                let expected = inverse(p).round() as i64;
+                if expected < 3_000 || expected > OUT as i64 - 3_000 {
+                    continue;
+                }
+                checked += 1;
+                // Search radius below half the click spacing, so a neighbour cannot win.
+                let (landed, peak) = ((expected - 1_500)..(expected + 1_500))
+                    .map(|f| (f, out[f as usize].left.abs()))
+                    .fold((0_i64, 0.0_f32), |best, cur| {
+                        if cur.1 > best.1 { (cur.0, cur.1) } else { best }
+                    });
+                assert!(peak > 0.1, "{s1}->{s2}: click {p} lost, peak {peak}");
+                assert!(
+                    (landed - expected).abs() <= 1_000,
+                    "{s1}->{s2}: click {p} expected {expected}, landed {landed}"
+                );
+            }
+            assert!(
+                checked >= 10,
+                "{s1}->{s2}: too few clicks checked ({checked})"
+            );
+
+            // Level across the knot for a steady tone.
+            let tone: Vec<StereoFrame> = (0..200_000)
+                .map(|i| {
+                    let v = 0.5 * (std::f32::consts::TAU * 1_000.0 * i as f32 / RATE as f32).sin();
+                    StereoFrame { left: v, right: v }
+                })
+                .collect();
+            let mut voice = build(Arc::from(tone));
+            let out = render(&mut voice, 0, OUT);
+            let rms = |from: u64| {
+                let window = &out[from as usize..(from + 1_024) as usize];
+                (window
+                    .iter()
+                    .map(|f| f64::from(f.left).powi(2))
+                    .sum::<f64>()
+                    / 1_024.0)
+                    .sqrt()
+            };
+            // Reference: each segment's own steady level away from the knot, so
+            // a stretcher gain at this ratio is not counted as a knot dip.
+            let far = |range: std::ops::Range<u64>| {
+                range
+                    .step_by(128)
+                    .map(&rms)
+                    .fold(f64::INFINITY, |a, b| a.min(b))
+            };
+            let reference = far(8_000..16_000).min(far(40_000..48_000));
+            let worst = (KNOT - 4_096..KNOT + 4_096)
+                .step_by(128)
+                .map(rms)
+                .fold(f64::INFINITY, f64::min);
+            let dip_db = -20.0 * (worst / reference).log10();
+            println!("KNOT_MEASURE {s1}->{s2} worst_level_dip_db={dip_db:.3}");
+            assert!(
+                dip_db < 0.5,
+                "{s1}->{s2}: level dip {dip_db:.3} dB across the knot"
+            );
+        }
+    }
+
+    /// After priming, the adapter's buffered output is the next output the
+    /// callback will emit, so the next quantum to produce starts at
+    /// `write + pending`. A sign error here shifts every scheduled speed.
+    #[test]
+    fn next_scheduled_quantum_follows_the_buffered_output() {
+        let _serial = serial();
+        let source = burst_source(100_000, 20_000);
+        let map = Arc::new(
+            WarpPlaybackMap::new(vec![
+                WarpMapPoint {
+                    output_frame: 0,
+                    source_frame: 0,
+                },
+                WarpMapPoint {
+                    output_frame: 60_000,
+                    source_frame: 76_000,
+                },
+            ])
+            .unwrap(),
+        );
+        let voice = WarpedLaneClip::new_mapped(
+            placement(0, 60_000, 0),
+            Arc::clone(&source),
+            RATE,
+            WarpParams {
+                speed: 1.0,
+                semitones: 0.0,
+                seed: 3,
+                tonality_hz: 0.0,
+                accurate_pitch: false,
+            },
+            WarpMode::Offline,
+            0,
+            map,
+        )
+        .unwrap();
+        let mut work = lock(&voice.job.work);
+        let write = work.write;
+        let timeline = work.timeline_source(write);
+        assert!(work.prime(timeline));
+        let pending = work.adapter.pending_output_frames() as i128;
+        assert!(
+            pending > 0,
+            "priming left nothing buffered; the test would be vacuous"
+        );
+        assert_eq!(
+            work.scheduled_quantum_output,
+            i128::from(write) + pending,
+            "the next quantum must start after the buffered output"
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ fn follow_step_combo(
     egui::ComboBox::from_id_salt(id)
         .width(76.0)
         .selected_text(step.label())
-        .show_ui(ui, |ui| {
+        .show_ui(ui, |ui| { eg_menu_body(ui);
             for choice in FollowStep::ALL {
                 changed |= ui.selectable_value(step, choice, choice.label()).changed();
             }
@@ -772,7 +772,7 @@ impl Studio {
                 egui::ComboBox::from_id_salt("clip-launch-mode")
                     .width(84.0)
                     .selected_text(mode.label())
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         for choice in LaunchMode::ALL {
                             changed |= ui
                                 .selectable_value(&mut mode, choice, choice.label())
@@ -785,7 +785,7 @@ impl Studio {
                     egui::ComboBox::from_id_salt("clip-launch-repeat")
                         .width(64.0)
                         .selected_text(repeat.label())
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { eg_menu_body(ui);
                             for choice in RepeatRate::ALL {
                                 changed |=
                                     ui.selectable_value(&mut repeat, choice, choice.label()).changed();
@@ -797,7 +797,7 @@ impl Studio {
                 egui::ComboBox::from_id_salt("clip-launch-quantize")
                     .width(72.0)
                     .selected_text(quantize.label())
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         for choice in LaunchQuantize::ALL {
                             changed |= ui
                                 .selectable_value(&mut quantize, choice, choice.label())
@@ -863,7 +863,7 @@ impl Studio {
                 egui::ComboBox::from_id_salt("scene-meter")
                     .width(52.0)
                     .selected_text(format!("{}/{}", current.numerator, current.denominator))
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         for (numerator, denominator) in [(4_u8, 4_u8), (3, 4), (2, 4), (5, 4), (6, 8), (7, 8), (12, 8)] {
                             let signature = daw_core::TimeSignature { numerator, denominator };
                             if ui.selectable_value(&mut meter, Some(signature), format!("{numerator}/{denominator}")).changed() {
@@ -972,7 +972,7 @@ impl Studio {
                 .help("LAUNCH GRID", "launched clips wait for the next grid step.");
             let layout = self.project.session.as_mut().unwrap();
             let before = layout.quantization;
-            egui::ComboBox::from_id_salt("launch_grid").selected_text(before.label().to_lowercase()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("launch_grid").selected_text(before.label().to_lowercase()).show_ui(ui, |ui| { eg_menu_body(ui);
                 for grid in LaunchGrid::ALL {
                     ui.selectable_value(&mut layout.quantization, grid, grid.label().to_lowercase());
                 }
@@ -994,13 +994,13 @@ impl Studio {
                 let label = |bars: Option<u8>| bars.map_or_else(|| "free".into(), |bars| format!("{bars} bar{}", if bars == 1 { "" } else { "s" }));
                 egui::ComboBox::from_id_salt("session-record-length")
                     .selected_text(label(self.session_record_bars))
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         for bars in [None, Some(1), Some(2), Some(4), Some(8)] {
                             ui.selectable_value(&mut self.session_record_bars, bars, label(bars));
                         }
                     })
                     .response.help("slot length", "choose how many bars to record into a slot.");
-                if ui.selectable_label(self.midi_overdub, "overdub")
+                if ui.add(egui::Button::new("overdub").selected(self.midi_overdub))
                     .help("overdub", "add notes to an armed midi slot while it loops.").clicked() {
                     self.midi_overdub = !self.midi_overdub;
                 }
@@ -1130,9 +1130,9 @@ impl Studio {
                     if ui.put(Rect::from_min_size(
                         header.min + Vec2::new(12.0, 53.0),
                         Vec2::new(track_w - 65.0, 19.0)),
-                        egui::Slider::new(&mut track.volume, 0.0..=1.5)
-                            .show_value(false).trailing_fill(true))
-                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain.", track.volume * 100.0))
+                        |ui: &mut egui::Ui| eg_fader(ui, &mut track.volume, 1.5, 1.0,
+                            Vec2::new(track_w - 65.0, 19.0), false, EG_EMBER))
+                        .help("VOLUME", format!("track level, now {:.0}%. 100% is unity gain. drag, wheel, or double-click for unity.", track.volume * 100.0))
                         .changed() {
                         changed_tracks.push(track.id);
                         automation_changes.push((track.id, AutomationTarget::Volume, track.volume));
@@ -1408,7 +1408,7 @@ impl Studio {
                 painter.rect_filled(Rect::from_min_size(master_rect.min,
                     Vec2::new(3.0, master_rect.height())), 0.0, EG_EMBER);
                 painter.text(master_rect.min + Vec2::new(11.0, 9.0),
-                    egui::Align2::LEFT_TOP, "MASTER", eg_display(12.0), EG_BONE);
+                    egui::Align2::LEFT_TOP, "MASTER", eg_display(12.0), EG_PHOSPHOR);
                 painter.text(master_rect.min + Vec2::new(11.0, 27.0),
                     egui::Align2::LEFT_TOP, "STEREO", eg_mono(8.5), EG_ASH);
                 eg_segment_meter(&painter, Rect::from_min_size(

@@ -1,5 +1,78 @@
 # Rusty changelog
 
+## 13 December 2026: External clock rebases a running loop (brief 420 follow-up)
+
+- A MIDI-clock tempo change now moves an active Arrangement loop to the same musical start and end on the incoming map, at the same pulse boundary as the shared transport update. The loop no longer keeps frames measured under the old tempo.
+- The loop range travels with the prepared clock packet and is applied only when that packet is accepted at its exact frame. An active take-recorder loop pass keeps its own frames.
+- No project schema change; the authored tempo map and saved loop are untouched.
+## 13 December 2026: Final UI retouch, part 5: thirty different track colours (brief 310)
+
+- Owner request: at least four variations of every colour, so a session with thirty channels still shows a different colour on each channel.
+- Default track colours: the five colours (bone, ember, amber, cobalt, hot ember) now have six shades each, hand-picked and kept inside their own colour family (lighter, deeper, warmer, cooler, muted). That is thirty different colours before the cycle repeats.
+- The five colours still cycle fastest, so neighbouring tracks always differ. The first five tracks keep their old colours. Group and return buses stay ash. Saved per-track colour choices are untouched.
+- Applies to the arrangement rows and clips, mixer strips, the session grid and piano roll ghost notes.
+- Test: `thirty_default_track_colours_are_all_different` checks all thirty are distinct and bright enough for the black clip names.
+- Limits: the five-colour picker for markers and clips is a separate list and is unchanged.
+
+## 13 December 2026: Final UI retouch, part 4: website, manual and material (brief 310)
+
+- Owner request: bring the website, the manual and everything else that showed the old design in line with the new one.
+- Every picture on the website tour, in the manual and in the architecture explainer is recaptured from the merged readability build (`be5cb5e`, merged as `c355e82`): the dot-matrix wordmark, bone text, boxed lamp-red keys, cobalt hover and knob rings, knobs and fader wheels. The 30 November images, which showed the earlier all-orange design, are removed.
+- The tour video, the GIF, the social card and the icon are re-recorded from the same build.
+- Website and manual: the design section, the page nav, the keys and the knob lab use the new rules (bone text, lamp-red boxed keys, ember for live, cobalt accent). The timeline gains a 13 December entry.
+- README and docs: design wording updated (no more "orange text" or "OLED preset display"); `docs/SCREENSHOTS.md` leads with a dated 13 December set and marks older sets as historical.
+- Explainer: pictures and captions refreshed and labelled with the capture build; its text stays pinned at the Edition 02 baseline, which is stated on each screen-tour page.
+- Capture pipeline (`scripts/showcase/`): runs on a private display with a disposable home folder and a private audio sink, copies the project for each launch, and stops only the program it started. The showcase project generator now adds a Delay after the Bells reverb so the Channel pictures show a real chain.
+- Limits: captured on a headless X display with a null audio sink. The pictures show appearance, not sound. The Settings status row is cropped out because a loaded capture machine counts dropouts into it.
+
+## 13 December 2026: Final UI retouch, part 3: readability (brief 310)
+
+- Owner feedback: all-orange text was hard to read. The theme no longer paints every default text orange.
+  - Information text (labels, readouts, the status bar, typed text in fields, the project name) is bone white.
+  - Text you can press (text buttons, menu titles, drop-down buttons, tabs) is a lamp red, redder than the ember, and set in the bold face.
+  - Orange is kept for what is lit, playing or selected, and for big headings.
+- Menu titles (file, edit, view, plug-ins, settings), the editor tabs and option choices (quantize part, strum and flam direction, export choices, device tabs, overdub) are boxed like keys.
+- Rows inside menus and drop-down lists stay bone, so a long list does not shout red; the pointer row lights cobalt.
+- Key legends and mono button legends use Red Hat Mono Medium, a step bolder.
+- The RUSTY wordmark is the dot-matrix face again. The 26 px reading rule is for headings, not for the logo.
+
+## 13 December 2026: Final UI retouch, part 2 (brief 310)
+
+- Faders: the mixer channels, the master, the Session track headers, the transport seek bar, Arrangement zoom, piano-roll velocity, factory preview volume and stepped plug-in parameters are now hardware faders: a black slot with tick marks, a long tick exactly at unity, a black-glass cap whose centre line glows in the control colour, and a level fill. Drag moves the cap with the pointer (Shift is fine), the mouse wheel nudges it 2% a notch without scrolling the panel, and double-click returns to unity (100%, the default zoom, velocity 100, 70% preview, or the start of the song). No egui sliders are left.
+- The seek bar still jumps to a click. A stepped plug-in parameter moves at least one step per wheel notch. Piano velocity keeps a typed 1 to 127 field beside the fader.
+- A fader only reports an edit when the user moved it, so values that do not round-trip exactly never mark the project as changed.
+- The bottom editor opens at 420 px (was 300) so a whole mixer strip, a dozen piano keys and more of each device face fit at the default window size. Drag the grip to change it; double-click resets.
+- Mixer strips are tighter: number and kind share a row, the clip LED sits beside the level readout, and pan sits beside the routing label. The fader takes the height that is left, so the whole strip fits the panel.
+- MIDI FX knobs take their colour by parameter position like every other device face (all were cobalt).
+
+## 13 December 2026: Final UI retouch, part 1 (brief 310)
+
+- Blue joins orange: the pack's cobalt (#4C7DFF) is the accent for the pointer (hover and focus rings on keys, buttons, combo boxes and library tiles), list selection brackets, links, the pan knobs and control 1 on every device face. Orange stays primary and white secondary.
+- Knobs: every Rusty knob now turns with the mouse wheel (2% a notch, 0.5% with Shift) without scrolling the panel under it, Shift-drag is fine, and the glow stays inside the knob. Device-face knobs take their control colour by position (cobalt, amber, bone, ember), fixing design deviation 1. Pan knobs draw from the centre.
+- Track headers in the Arrangement use volume and pan knobs instead of sliders (double-click resets to 100% and centre). The SoundFont tone, rack chain level and pan, chain selector, slice sensitivity, quantize, strum and arpeggiate controls are labelled knobs too.
+- Keys and buttons are black glass with slightly stronger edges; a lit toggle glows from the inside and the Play key's bloom no longer spills past the key. LED blooms are tighter.
+- No grey panels: library tiles, automation menus, mixer strips and clip bodies are black or tinted by their own colour. Clips get a hairline in their colour. The default track palette gains cobalt.
+- Doto (dot matrix) is used from 26 px up; smaller headings use bold Familjen Grotesk.
+- The output meter legend reads `out · peak` and no longer runs past the window edge.
+
+## 13 December 2026: Recorded catalogue batch 1 (brief 400-C)
+
+- Add 22 recorded-instrument sources (guitars, basses, brass, woodwinds, strings, pianos, world, body percussion), each pinned to a commit with its CC0 or CC BY 4.0 licence file read. Packs are built on the user's machine; no third-party audio is in Git.
+- The catalogue lists 379 patches and 290 pass the audit as candidates (279 before). 61 need engine support for opcodes the multisampler does not play yet and 28 failed to load, so the 400 target is not reached.
+- Fix: a patch the checker could not load (`"measured": null`) made the whole embedded catalogue fail to parse, which would have left REAL empty.
+
+## 13 December 2026: Recorded catalogue baseline (brief 400-C)
+
+- Add `docs/catalogue/recorded-baseline-v1.json`: every installed pack with its pinned revision, licence, hashes and candidate patch count (279 candidates; none is accepted until the 400-B sweeps pass), plus the nine excluded rows with reasons. `tools/content/rusty_baseline_ledger.py --check` keeps it in step with the catalogue.
+- Add a dry run of 25 candidate repositories and the expansion status. Growth toward 400 patches waits on a source and size decision; nothing was downloaded.
+## 13 December 2026: Real instruments browser (brief 400-B)
+
+- The library opens on REAL: only recorded acoustic and electric patches that passed the catalogue audit (279 of 284 factory patches), filtered by instrument family. ALL still shows everything installed.
+- Selecting a patch shows its family, recording kind, memory use and voices. LOAD ON TRACK assigns the existing MULTI-SAMPLER in one undoable step. Nothing is downloaded or substituted.
+- Instrument loads now run one at a time under a shared memory budget (the smaller of 4 GiB and a quarter of RAM, or 1 GiB when RAM is unknown). A load that does not fit is refused before decoding, with a message, and instruments already on tracks are never evicted.
+- A track that names a pack that is not installed keeps its reference and shows the pack, its size and the install command.
+- No project schema change.
+
 ## 12 December 2026: Beats warp mode (brief 240 slice 7)
 
 - Audio clips gain a `beats` warp mode. It cuts the clip at its transients and plays every slice at its original speed and pitch from its warped position, with 5 ms fades between cut slices and a looped, fading tail where a slice has time to spare. It follows the stretch ratio, follow tempo and saved warp maps. At ratio 1 it renders exactly like the unwarped clip.
@@ -89,6 +162,10 @@
 ## 5 December 2026: Arrangement disk streaming (brief 050)
 
 - Long Arrangement imports play from a session-rate disk cache with read-ahead for edited clips and loops. Set `RUSTIE_STREAMING=0` before launch to keep the resident playback path.
+
+## 5 December 2026 — Opt-in stereo PipeWire audio
+
+- The native PipeWire build offers stereo playback, monitoring and recording in Settings → Audio. If the native route fails to start, Rusty shows the active fallback and its reason.
 
 ## 5 December 2026: Count-in and punch recording (launch 12 PR A)
 

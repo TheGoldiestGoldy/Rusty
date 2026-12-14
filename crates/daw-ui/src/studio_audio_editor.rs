@@ -140,7 +140,7 @@ impl Studio {
             let old_mode = warp.mode;
             egui::ComboBox::from_id_salt(("audio_warp_mode", clip.id))
                 .selected_text(format!("{:?}", warp.mode).to_lowercase())
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Off, "off");
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Repitch, "repitch");
                     ui.selectable_value(&mut warp.mode, daw_core::WarpMode::Tonal, "tonal");
@@ -171,6 +171,13 @@ impl Studio {
                 .help("RATIO", "source frames consumed per output frame when follow tempo is off.").changed() {
                 warp.stretch_ratio = Some(ratio);
                 changed = true;
+            }
+            if warp.map.is_none() && warp.follow_tempo
+                && let Some(source_bpm) = warp.source_bpm.filter(|b| b.is_finite() && *b > 0.0)
+                && bpm / source_bpm > daw_engine::MAX_WARP_SPEED
+            {
+                ui.label(egui::RichText::new("warp unavailable above 4×. lower the project tempo or turn follow off.")
+                    .size(10.0).color(STUDIO_DIM));
             }
             let mut warp_pitch = warp.pitch_semitones;
             // Beats keeps every slice at its source pitch.

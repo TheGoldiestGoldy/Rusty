@@ -437,7 +437,7 @@ fn draw_lnf1_encoder(
     let mut normal = spec.normalize(*value);
     let before = normal;
     let response = ui
-        .push_id(("lnf1-encoder", slot), |ui| eg_knob(ui, &mut normal, 52.0, true))
+        .push_id(("lnf1-encoder", slot), |ui| eg_knob_wired(ui, &mut normal, 52.0, true, eg_control_color(slot)))
         .inner;
     let response = if response.hovered() || response.dragged() {
         response.help(&label.to_uppercase(), format!(

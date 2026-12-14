@@ -28,7 +28,7 @@ pub const SAMPLER_VOICES: usize = 16;
 /// Extra slots that hold stolen voices while they fade out.
 const TAIL_SLOTS: usize = 4;
 const SLOTS: usize = SAMPLER_VOICES + TAIL_SLOTS;
-const CELLS: usize = 19;
+const CELLS: usize = 28;
 const STEAL_FADE_S: f32 = 0.003;
 const END_FADE_FRAMES: f64 = 96.0;
 /// Longest loop-seam crossfade, in frames.
@@ -39,6 +39,31 @@ const SILENT: f32 = 1.0e-4;
 /// Mod-wheel vibrato: rate and depth at full wheel (semitones, peak).
 const VIBRATO_HZ: f32 = 5.5;
 const VIBRATO_ST: f32 = 0.5;
+/// Starting value of the realtime random generator; `reset` restores it.
+const RNG_SEED: u32 = 0x1234_5678;
+/// Filter envelope opens at most five octaves at full amount.
+const FILTER_ENV_OCT: f32 = 5.0;
+/// LFO swing at full depth: two semitones or two octaves.
+const LFO_PITCH_ST: f32 = 2.0;
+const LFO_FILTER_OCT: f32 = 2.0;
+
+/// The `index`-th set bit of a 256-bit round-robin position set (0-based),
+/// counting from position 1. Returns 0 when the set is empty, which the
+/// caller never selects because it only indexes `0..count`.
+fn nth_position(positions: &[u64; 4], mut index: u32) -> u8 {
+    for (word, bits) in positions.iter().enumerate() {
+        let set = bits.count_ones();
+        if index < set {
+            let mut remaining = *bits;
+            for _ in 0..index {
+                remaining &= remaining - 1;
+            }
+            return (word as u8) * 64 + remaining.trailing_zeros() as u8;
+        }
+        index -= set;
+    }
+    0
+}
 
 /// Playback settings as the audio thread uses them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +86,16 @@ pub struct SamplerParams {
     pub mono: bool,
     pub glide_s: f32,
     pub gain: f32,
+    pub filter_type: daw_core::SamplerFilterType,
+    pub filter_slope: daw_core::FilterSlope,
+    pub filter_env_amount: f32,
+    pub filter_env_attack_s: f32,
+    pub filter_env_decay_s: f32,
+    pub filter_env_sustain: f32,
+    pub filter_env_release_s: f32,
+    pub lfo_target: daw_core::LfoTarget,
+    pub lfo_rate_hz: f32,
+    pub lfo_depth: f32,
 }
 
 impl Default for SamplerParams {
@@ -98,6 +133,16 @@ impl SamplerParams {
             mono: state.mono,
             glide_s: clamp(P::Glide, state.glide_s),
             gain: clamp(P::Gain, state.gain),
+            filter_type: state.filter_type,
+            filter_slope: state.filter_slope,
+            filter_env_amount: clamp(P::FilterEnvAmount, state.filter_env_amount),
+            filter_env_attack_s: clamp(P::FilterEnvAttack, state.filter_env_attack_s),
+            filter_env_decay_s: clamp(P::FilterEnvDecay, state.filter_env_decay_s),
+            filter_env_sustain: clamp(P::FilterEnvSustain, state.filter_env_sustain),
+            filter_env_release_s: clamp(P::FilterEnvRelease, state.filter_env_release_s),
+            lfo_target: state.lfo_target,
+            lfo_rate_hz: clamp(P::LfoRate, state.lfo_rate_hz),
+            lfo_depth: clamp(P::LfoDepth, state.lfo_depth),
         }
     }
 
@@ -121,7 +166,16 @@ impl SamplerParams {
             if self.mono { 1.0 } else { 0.0 },
             self.glide_s,
             self.gain,
-            0.0,
+            f32::from(self.filter_type as u8),
+            f32::from(self.filter_slope as u8),
+            self.filter_env_amount,
+            self.filter_env_attack_s,
+            self.filter_env_decay_s,
+            self.filter_env_sustain,
+            self.filter_env_release_s,
+            f32::from(self.lfo_target as u8),
+            self.lfo_rate_hz,
+            self.lfo_depth,
         ]
     }
 
@@ -145,6 +199,106 @@ impl SamplerParams {
             mono: cells[15] >= 0.5,
             glide_s: cells[16],
             gain: cells[17],
+            filter_type: daw_core::SamplerFilterType::from_index(cells[18] as u8),
+            filter_slope: daw_core::FilterSlope::from_index(cells[19] as u8),
+            filter_env_amount: cells[20],
+            filter_env_attack_s: cells[21],
+            filter_env_decay_s: cells[22],
+            filter_env_sustain: cells[23],
+            filter_env_release_s: cells[24],
+            lfo_target: daw_core::LfoTarget::from_index(cells[25] as u8),
+            lfo_rate_hz: cells[26],
+            lfo_depth: cells[27],
+        }
+    }
+}
+
+/// One decoded zone, ready for playback. Built off the audio thread.
+#[derive(Clone, Debug)]
+pub struct SamplerZoneSample {
+    pub frames: Arc<[StereoFrame]>,
+    pub key_low: u8,
+    pub key_high: u8,
+    pub vel_low: u8,
+    pub vel_high: u8,
+    pub root_note: u8,
+    pub gain: f32,
+    pub tune_st: f32,
+    pub group: u8,
+    pub seq_position: u8,
+    /// Play region inside `frames` as fractions; `None` uses the device
+    /// start/end. Slices set this.
+    pub region: Option<(f32, f32)>,
+    /// Ignore note-off and play the region to its end.
+    pub one_shot: bool,
+}
+
+/// Immutable zone map shared with the audio thread.
+#[derive(Debug)]
+pub struct SamplerZoneSet {
+    pub zones: Vec<SamplerZoneSample>,
+    pub round_robin: daw_core::RoundRobinMode,
+    /// Seed of the random round robin; a saved performance renders the same.
+    pub seed: u32,
+    /// Non-empty groups, so note-on does not scan all 256.
+    groups: Vec<u8>,
+}
+
+impl Default for SamplerZoneSet {
+    fn default() -> Self {
+        Self {
+            zones: Vec::new(),
+            round_robin: daw_core::RoundRobinMode::Cycle,
+            seed: 0,
+            groups: Vec::new(),
+        }
+    }
+}
+
+impl SamplerZoneSet {
+    pub fn new(
+        zones: Vec<SamplerZoneSample>,
+        round_robin: daw_core::RoundRobinMode,
+        seed: u32,
+    ) -> Self {
+        // Defence in depth for states built in memory: a zone whose inclusive
+        // bounds are reversed can never answer a note, and a round-robin
+        // position of zero is not reachable, so both are dropped here as well
+        // as refused by `SamplerState::validate` on load and save.
+        let zones: Vec<SamplerZoneSample> = zones.into_iter().filter(Self::usable).collect();
+        let mut present = [false; 256];
+        for zone in &zones {
+            present[usize::from(zone.group)] = true;
+        }
+        let groups = (1..=255)
+            .filter(|group| present[*group])
+            .map(|group| group as u8)
+            .collect();
+        Self {
+            zones,
+            round_robin,
+            seed,
+            groups,
+        }
+    }
+
+    /// Whether this zone can ever answer a note.
+    fn usable(zone: &SamplerZoneSample) -> bool {
+        if zone.key_low > zone.key_high || zone.vel_low > zone.vel_high {
+            return false;
+        }
+        if zone.group != 0 && zone.seq_position == 0 {
+            return false;
+        }
+        match zone.region {
+            Some((start, end)) => {
+                start.is_finite()
+                    && end.is_finite()
+                    && (0.0..1.0).contains(&start)
+                    && (0.0..=1.0).contains(&end)
+                    && end > start
+            }
+            None => true,
         }
     }
 }
@@ -211,13 +365,71 @@ struct Voice {
     fade: f32,
     fade_step: f32,
     age: u64,
-    /// SVF integrator state per channel.
-    ic: [[f32; 2]; 2],
+    /// SVF integrator state per channel (two stages for 24 dB).
+    ic: [[f32; 4]; 2],
+    /// Index into the instrument's zone set; `None` is the legacy single sample.
+    zone: Option<u16>,
+    /// Play region and loop of this voice's sample, in frames.
+    region_end: f64,
+    loop_start: f64,
+    loop_end: f64,
+    looping: bool,
+    xfade: f64,
+    /// Pitch mapping of this voice's zone.
+    root_note: u8,
+    zone_tune: f32,
+    /// Play the region to its end even after note-off (slice one-shot).
+    one_shot: bool,
+    /// Second (filter) envelope and the LFO.
+    fenv: f32,
+    fstage: Stage,
+    lfo_phase: f32,
+    lfo_value: f32,
+    lfo_pitch: f32,
+    /// Control-rate counter for coefficient and LFO updates.
+    mod_tick: u8,
+    /// Per-voice filter coefficients (filter envelope and LFO move them).
+    coeffs: FilterCoeffs,
 }
 
 impl Voice {
     fn fading(&self) -> bool {
         self.fade_step > 0.0
+    }
+}
+
+/// One state-variable filter's coefficients and output choice.
+#[derive(Clone, Copy, Debug, Default)]
+struct FilterCoeffs {
+    kind: daw_core::SamplerFilterType,
+    slope: daw_core::FilterSlope,
+    /// Damping, needed for the high-pass and notch outputs.
+    k: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+}
+
+impl FilterCoeffs {
+    fn new(
+        kind: daw_core::SamplerFilterType,
+        slope: daw_core::FilterSlope,
+        cutoff_hz: f32,
+        resonance: f32,
+        rate: f32,
+    ) -> Self {
+        let cutoff = cutoff_hz.clamp(20.0, rate * 0.45);
+        let g = (std::f32::consts::PI * cutoff / rate).tan();
+        let k = 2.0 - 1.96 * resonance;
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        Self {
+            kind,
+            slope,
+            k,
+            a1,
+            a2: g * a1,
+            a3: g * g * a1,
+        }
     }
 }
 
@@ -235,15 +447,24 @@ struct Derived {
     release_coef: f32,
     glide_coef: f32,
     filter: bool,
-    a1: f32,
-    a2: f32,
-    a3: f32,
+    coeffs: FilterCoeffs,
+    base_cutoff: f32,
+    resonance: f32,
+    filter_env_attack_step: f32,
+    filter_env_decay_coef: f32,
+    filter_env_release_coef: f32,
+    lfo_step: f32,
 }
 
 /// The SAMPLER instrument.
 pub struct SamplerInstrument {
     sample_rate: f32,
     sample: Option<Arc<[StereoFrame]>>,
+    /// Editable zones; when present they replace the single sample mapping.
+    zones: Option<Arc<SamplerZoneSet>>,
+    /// Per-key round-robin counters.
+    seq: [u32; 128],
+    rng: u32,
     shared: SamplerHandle,
     seen_generation: u32,
     params: SamplerParams,
@@ -294,6 +515,9 @@ impl SamplerInstrument {
         let mut sampler = Self {
             sample_rate: rate,
             sample,
+            zones: None,
+            seq: [0; 128],
+            rng: RNG_SEED,
             seen_generation: shared.params.generation(),
             params: shared.params(),
             overrides: [None; CELLS],
@@ -326,8 +550,49 @@ impl SamplerInstrument {
         sampler
     }
 
+    /// Attach an editable zone map. The single sample stays as a fallback for
+    /// the legacy path when the set is empty.
+    pub fn with_zones(mut self, zones: Option<Arc<SamplerZoneSet>>) -> Self {
+        self.zones = zones;
+        self.rng = self.zone_seed();
+        self
+    }
+
     pub fn active_voices(&self) -> usize {
         self.voices.iter().filter(|voice| voice.active).count()
+    }
+
+    fn zone_seed(&self) -> u32 {
+        self.zones.as_ref().map_or(
+            RNG_SEED,
+            |set| if set.seed == 0 { RNG_SEED } else { set.seed },
+        )
+    }
+
+    /// xorshift32: deterministic, allocation-free.
+    fn random(&mut self) -> u32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.rng
+    }
+
+    /// Pitch step for one voice: zones map from their own root, the legacy
+    /// voice from the device root.
+    fn voice_step_for(params: &SamplerParams, voice: &Voice, bend_st: f32) -> f64 {
+        let semitones = if voice.zone.is_some() {
+            voice.pitch - f32::from(voice.root_note)
+                + voice.zone_tune
+                + params.tune_st
+                + params.fine_ct / 100.0
+                + bend_st
+        } else {
+            voice.pitch - f32::from(params.root_note)
+                + params.tune_st
+                + params.fine_ct / 100.0
+                + bend_st
+        };
+        2.0_f64.powf(f64::from(semitones) / 12.0)
     }
 
     fn derive(&mut self) {
@@ -349,10 +614,6 @@ impl SamplerInstrument {
             0.0
         };
         let to_60db = |seconds: f32| (-(1000.0_f32.ln()) / (seconds * rate).max(1.0)).exp();
-        let cutoff = p.cutoff_hz.clamp(20.0, rate * 0.45);
-        let g = (std::f32::consts::PI * cutoff / rate).tan();
-        let k = 2.0 - 1.96 * p.resonance;
-        let a1 = 1.0 / (1.0 + g * (g + k));
         self.derived = Derived {
             region_start,
             region_end,
@@ -368,13 +629,26 @@ impl SamplerInstrument {
             } else {
                 1.0
             },
-            filter: p.cutoff_hz < 19_900.0 || p.resonance > 0.01,
-            a1,
-            a2: g * a1,
-            a3: g * g * a1,
+            filter: p.cutoff_hz < 19_900.0
+                || p.resonance > 0.01
+                || p.filter_type != daw_core::SamplerFilterType::Lowpass
+                || p.filter_slope == daw_core::FilterSlope::TwentyFour,
+            coeffs: FilterCoeffs::new(
+                p.filter_type,
+                p.filter_slope,
+                p.cutoff_hz,
+                p.resonance,
+                rate,
+            ),
+            base_cutoff: p.cutoff_hz,
+            resonance: p.resonance,
+            filter_env_attack_step: 1.0 / (p.filter_env_attack_s.max(MIN_ATTACK_S) * rate),
+            filter_env_decay_coef: to_60db(p.filter_env_decay_s.max(0.001)),
+            filter_env_release_coef: to_60db(p.filter_env_release_s.max(MIN_RELEASE_S)),
+            lfo_step: p.lfo_rate_hz.clamp(0.01, 20.0) / rate,
         };
         for voice in &mut self.voices {
-            voice.step = Self::step_for(&self.params, voice.pitch, self.bend_st);
+            voice.step = Self::voice_step_for(&self.params, voice, self.bend_st);
         }
     }
 
@@ -469,8 +743,177 @@ impl SamplerInstrument {
             fade: 1.0,
             fade_step: 0.0,
             age,
-            ic: [[0.0; 2]; 2],
+            ic: [[0.0; 4]; 2],
+            zone: None,
+            region_end: 0.0,
+            loop_start: 0.0,
+            loop_end: 0.0,
+            looping: false,
+            xfade: 0.0,
+            root_note: 0,
+            zone_tune: 0.0,
+            one_shot: false,
+            fenv: 0.0,
+            fstage: Stage::Attack,
+            lfo_phase: 0.0,
+            lfo_value: 0.0,
+            lfo_pitch: 1.0,
+            mod_tick: 0,
+            coeffs: self.derived.coeffs,
         };
+    }
+
+    /// Start every zone matching `note`/`velocity`. Returns false when the
+    /// instrument has no zone map, so the legacy path still runs.
+    fn start_zone_voices(&mut self, note: u8, velocity: u8) -> bool {
+        let Some(set) = self.zones.clone() else {
+            return false;
+        };
+        // One chosen round-robin position per group, always taken from the
+        // positions that answer this note and velocity, so a sparse group or
+        // a layer limited to another key range cannot produce a silent hit.
+        let mut positions = [0_u8; 256];
+        let mut offered = [[0_u64; 4]; 256];
+        for zone in &set.zones {
+            if zone.group != 0
+                && (zone.key_low..=zone.key_high).contains(&note)
+                && (zone.vel_low..=zone.vel_high).contains(&velocity)
+            {
+                let position = usize::from(zone.seq_position);
+                offered[usize::from(zone.group)][position / 64] |= 1 << (position % 64);
+            }
+        }
+        for &group in &set.groups {
+            let available = &offered[usize::from(group)];
+            let count = available.iter().map(|word| word.count_ones()).sum::<u32>();
+            if count != 0 {
+                // Preserve RNG consumption even for a singleton group, in
+                // ascending group order, as in the original implementation.
+                let index = match set.round_robin {
+                    daw_core::RoundRobinMode::Cycle => self.seq[usize::from(note)] % count,
+                    daw_core::RoundRobinMode::Random => self.random() % count,
+                };
+                positions[usize::from(group)] = nth_position(available, index);
+            }
+        }
+        let mut matched = [0_u16; 256];
+        let mut count = 0;
+        for (index, zone) in set.zones.iter().enumerate() {
+            if note < zone.key_low || note > zone.key_high {
+                continue;
+            }
+            if velocity < zone.vel_low || velocity > zone.vel_high {
+                continue;
+            }
+            if zone.group != 0 && positions[usize::from(zone.group)] != zone.seq_position {
+                continue;
+            }
+            if count == matched.len() {
+                break;
+            }
+            matched[count] = index as u16;
+            count += 1;
+        }
+        if count == 0 {
+            return true;
+        }
+        // A repeated key fades its previous voices once, before the layers of
+        // this note-on start, so layers never steal each other.
+        let steal = self.steal_step;
+        for voice in &mut self.voices {
+            if voice.active && voice.note == note && !voice.fading() {
+                voice.fade_step = steal;
+            }
+        }
+        for &index in &matched[..count] {
+            self.start_zone_voice(index, &set.zones[usize::from(index)], note, velocity);
+        }
+        self.seq[usize::from(note)] = self.seq[usize::from(note)].wrapping_add(1);
+        true
+    }
+
+    fn start_zone_voice(&mut self, index: u16, zone: &SamplerZoneSample, note: u8, velocity: u8) {
+        let steal = self.steal_step;
+        let live = self
+            .voices
+            .iter()
+            .filter(|voice| voice.active && !voice.fading())
+            .count();
+        if live >= SAMPLER_VOICES
+            && let Some(oldest) = self
+                .voices
+                .iter_mut()
+                .filter(|voice| voice.active && !voice.fading())
+                .min_by_key(|voice| voice.age)
+        {
+            oldest.fade_step = steal;
+        }
+        let slot = self
+            .voices
+            .iter()
+            .position(|voice| !voice.active)
+            .unwrap_or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.fade.total_cmp(&b.1.fade))
+                    .map_or(0, |(index, _)| index)
+            });
+        let p = self.params;
+        let len = zone.frames.len() as f64;
+        let (start_fraction, end_fraction) = zone.region.unwrap_or((p.start, p.end));
+        let region_start = (f64::from(start_fraction) * len).floor();
+        let region_end = (f64::from(end_fraction) * len).clamp(region_start + 1.0, len.max(1.0));
+        let loop_start = (f64::from(p.loop_start) * len).clamp(region_start, region_end);
+        let loop_end = (f64::from(p.loop_end) * len).clamp(loop_start, region_end);
+        let looping = p.loop_on && loop_end - loop_start >= 32.0;
+        let xfade = if looping {
+            MAX_LOOP_XFADE
+                .min((loop_end - loop_start) * 0.5)
+                .min(loop_start)
+                .max(0.0)
+                .floor()
+        } else {
+            0.0
+        };
+        let pitch = f32::from(note);
+        let age = self.clock;
+        self.clock += 1;
+        let mut voice = Voice {
+            active: true,
+            note,
+            held: true,
+            pedal: false,
+            pos: region_start,
+            pitch,
+            target_pitch: pitch,
+            step: 1.0,
+            amp: self.velocity_amp(velocity) * zone.gain,
+            env: 0.0,
+            stage: Stage::Attack,
+            fade: 1.0,
+            fade_step: 0.0,
+            age,
+            ic: [[0.0; 4]; 2],
+            zone: Some(index),
+            region_end,
+            loop_start,
+            loop_end,
+            looping,
+            xfade,
+            root_note: zone.root_note,
+            zone_tune: zone.tune_st,
+            one_shot: zone.one_shot,
+            fenv: 0.0,
+            fstage: Stage::Attack,
+            lfo_phase: 0.0,
+            lfo_value: 0.0,
+            lfo_pitch: 1.0,
+            mod_tick: 0,
+            coeffs: self.derived.coeffs,
+        };
+        voice.step = Self::voice_step_for(&p, &voice, self.bend_st);
+        self.voices[slot] = voice;
     }
 
     fn legato_voice(&mut self) -> Option<&mut Voice> {
@@ -501,21 +944,42 @@ impl SamplerInstrument {
     }
 
     fn release(voice: &mut Voice, pedal: bool) {
+        if voice.one_shot {
+            return;
+        }
         voice.held = false;
         if pedal {
             voice.pedal = true;
         } else {
             voice.stage = Stage::Release;
+            voice.fstage = Stage::Release;
         }
     }
 
-    fn filter(derived: &Derived, ic: &mut [f32; 2], input: f32) -> f32 {
-        let v3 = input - ic[1];
-        let v1 = derived.a1 * ic[0] + derived.a2 * v3;
-        let v2 = ic[1] + derived.a2 * ic[0] + derived.a3 * v3;
-        ic[0] = 2.0 * v1 - ic[0];
-        ic[1] = 2.0 * v2 - ic[1];
-        v2
+    fn filter_stage(coeffs: &FilterCoeffs, first: &mut f32, second: &mut f32, input: f32) -> f32 {
+        let v3 = input - *second;
+        let v1 = coeffs.a1 * *first + coeffs.a2 * v3;
+        let v2 = *second + coeffs.a2 * *first + coeffs.a3 * v3;
+        *first = 2.0 * v1 - *first;
+        *second = 2.0 * v2 - *second;
+        match coeffs.kind {
+            daw_core::SamplerFilterType::Lowpass => v2,
+            daw_core::SamplerFilterType::Bandpass => v1,
+            daw_core::SamplerFilterType::Highpass => input - coeffs.k * v1 - v2,
+            daw_core::SamplerFilterType::Notch => input - coeffs.k * v1,
+        }
+    }
+
+    fn filter(coeffs: &FilterCoeffs, ic: &mut [f32; 4], input: f32) -> f32 {
+        let (first, second) = ic.split_at_mut(2);
+        let (first_0, first_1) = first.split_at_mut(1);
+        let output = Self::filter_stage(coeffs, &mut first_0[0], &mut first_1[0], input);
+        if coeffs.slope == daw_core::FilterSlope::TwentyFour {
+            let (second_0, second_1) = second.split_at_mut(1);
+            Self::filter_stage(coeffs, &mut second_0[0], &mut second_1[0], output)
+        } else {
+            output
+        }
     }
 }
 
@@ -538,16 +1002,24 @@ impl Instrument for SamplerInstrument {
     fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.refresh_params();
         let smooth = self.smooth;
-        let Some(frames) = self.sample.as_deref() else {
+        if self.sample.is_none() && self.zones.is_none() {
             left.fill(0.0);
             right.fill(0.0);
             return;
-        };
+        }
+        let frames: &[StereoFrame] = self.sample.as_deref().unwrap_or(&[]);
         let d = self.derived;
-        let sustain = self.params.sustain;
-        let gain = self.params.gain;
-        let len = frames.len().max(1) as f32;
-        let mut newest: Option<(u64, f64)> = None;
+        let params = self.params;
+        let sustain = params.sustain;
+        let gain = params.gain;
+        let lfo_target = params.lfo_target;
+        let lfo_depth = params.lfo_depth;
+        let filter_amount = params.filter_env_amount;
+        let filter_sustain = params.filter_env_sustain;
+        let lfo_on = lfo_target != daw_core::LfoTarget::Off;
+        let filter_env_on = filter_amount > 0.0;
+        let filter_modulated = filter_env_on || lfo_target == daw_core::LfoTarget::Filter;
+        let mut newest: Option<(u64, f64, f32)> = None;
         for (out_l, out_r) in left.iter_mut().zip(right.iter_mut()) {
             self.volume += (self.volume_target - self.volume) * smooth;
             self.expression += (self.expression_target - self.expression) * smooth;
@@ -576,27 +1048,107 @@ impl Instrument for SamplerInstrument {
                 }
                 if (voice.target_pitch - voice.pitch).abs() > 1.0e-4 {
                     voice.pitch += (voice.target_pitch - voice.pitch) * d.glide_coef;
-                    voice.step = Self::step_for(&self.params, voice.pitch, self.bend_st);
+                    voice.step = Self::voice_step_for(&params, voice, self.bend_st);
                 } else if bend_moving {
-                    voice.step = Self::step_for(&self.params, voice.pitch, self.bend_st);
+                    voice.step = Self::voice_step_for(&params, voice, self.bend_st);
                 }
+                // LFO phase advances every sample; its value and the filter
+                // coefficients refresh every 8 samples (control rate).
+                if lfo_on {
+                    voice.lfo_phase += d.lfo_step;
+                    if voice.lfo_phase >= 1.0 {
+                        voice.lfo_phase -= 1.0;
+                    }
+                }
+                if filter_env_on {
+                    match voice.fstage {
+                        Stage::Attack => {
+                            voice.fenv += d.filter_env_attack_step;
+                            if voice.fenv >= 1.0 {
+                                voice.fenv = 1.0;
+                                voice.fstage = Stage::Decay;
+                            }
+                        }
+                        Stage::Decay => {
+                            voice.fenv = filter_sustain
+                                + (voice.fenv - filter_sustain) * d.filter_env_decay_coef;
+                            if (voice.fenv - filter_sustain).abs() < 1.0e-4 {
+                                voice.fenv = filter_sustain;
+                                voice.fstage = Stage::Sustain;
+                            }
+                        }
+                        Stage::Sustain => voice.fenv = filter_sustain,
+                        Stage::Release => voice.fenv *= d.filter_env_release_coef,
+                    }
+                }
+                if voice.mod_tick == 0 {
+                    let lfo = (voice.lfo_phase * std::f32::consts::TAU).sin();
+                    voice.lfo_value = lfo;
+                    voice.lfo_pitch = if lfo_target == daw_core::LfoTarget::Pitch {
+                        2.0_f32.powf(lfo_depth * lfo * LFO_PITCH_ST / 12.0)
+                    } else {
+                        1.0
+                    };
+                    if filter_modulated && d.filter {
+                        let env = 2.0_f32.powf(filter_amount * voice.fenv * FILTER_ENV_OCT);
+                        let sway = if lfo_target == daw_core::LfoTarget::Filter {
+                            2.0_f32.powf(lfo_depth * lfo * LFO_FILTER_OCT)
+                        } else {
+                            1.0
+                        };
+                        let cutoff =
+                            (d.base_cutoff * env * sway).clamp(20.0, self.sample_rate * 0.45);
+                        voice.coeffs = FilterCoeffs::new(
+                            d.coeffs.kind,
+                            d.coeffs.slope,
+                            cutoff,
+                            d.resonance,
+                            self.sample_rate,
+                        );
+                    }
+                }
+                voice.mod_tick = (voice.mod_tick + 1) & 7;
+                let zone = voice.zone.and_then(|index| {
+                    self.zones
+                        .as_ref()
+                        .and_then(|set| set.zones.get(usize::from(index)))
+                });
+                let frames = zone.map_or(frames, |zone| &zone.frames[..]);
+                let (region_end, loop_start, loop_end, looping, xfade) = match zone {
+                    Some(_) => (
+                        voice.region_end,
+                        voice.loop_start,
+                        voice.loop_end,
+                        voice.looping,
+                        voice.xfade,
+                    ),
+                    None => (d.region_end, d.loop_start, d.loop_end, d.looping, d.xfade),
+                };
                 let mut frame = read_interpolated(frames, voice.pos);
-                if d.looping && d.xfade > 0.0 && voice.pos >= d.loop_end - d.xfade {
+                if looping && xfade > 0.0 && voice.pos >= loop_end - xfade {
                     // Blend towards the audio just before the loop start so
                     // the wrap lands on the same waveform.
-                    let w = ((voice.pos - (d.loop_end - d.xfade)) / d.xfade) as f32;
-                    let other = read_interpolated(frames, voice.pos - (d.loop_end - d.loop_start));
+                    let w = ((voice.pos - (loop_end - xfade)) / xfade) as f32;
+                    let other = read_interpolated(frames, voice.pos - (loop_end - loop_start));
                     frame.left += (other.left - frame.left) * w;
                     frame.right += (other.right - frame.right) * w;
                 }
                 let mut level = voice.env * voice.amp * voice.fade;
-                if !d.looping {
-                    level *= ((d.region_end - voice.pos) / END_FADE_FRAMES).clamp(0.0, 1.0) as f32;
+                if lfo_target == daw_core::LfoTarget::Amp {
+                    level *= 1.0 - lfo_depth * (0.5 - 0.5 * voice.lfo_value);
+                }
+                if !looping {
+                    level *= ((region_end - voice.pos) / END_FADE_FRAMES).clamp(0.0, 1.0) as f32;
                 }
                 let (mut sl, mut sr) = (frame.left * level, frame.right * level);
                 if d.filter {
-                    sl = Self::filter(&d, &mut voice.ic[0], sl);
-                    sr = Self::filter(&d, &mut voice.ic[1], sr);
+                    let coeffs = if filter_modulated {
+                        &voice.coeffs
+                    } else {
+                        &d.coeffs
+                    };
+                    sl = Self::filter(coeffs, &mut voice.ic[0], sl);
+                    sr = Self::filter(coeffs, &mut voice.ic[1], sr);
                 }
                 l += sl;
                 r += sr;
@@ -621,19 +1173,19 @@ impl Instrument for SamplerInstrument {
                 if voice.fading() {
                     voice.fade -= voice.fade_step;
                 }
-                voice.pos += voice.step * vibrato;
-                if d.looping && voice.pos >= d.loop_end {
-                    voice.pos -= d.loop_end - d.loop_start;
+                voice.pos += voice.step * vibrato * f64::from(voice.lfo_pitch);
+                if looping && voice.pos >= loop_end {
+                    voice.pos -= loop_end - loop_start;
                 }
-                let ended = !d.looping && voice.pos >= d.region_end;
+                let ended = !looping && voice.pos >= region_end;
                 let silent = voice.fade <= 0.0
                     || (voice.env < SILENT
                         && (voice.stage == Stage::Release
                             || (voice.stage == Stage::Sustain && sustain < SILENT)));
                 if ended || silent {
                     voice.active = false;
-                } else if newest.is_none_or(|(age, _)| voice.age > age) {
-                    newest = Some((voice.age, voice.pos));
+                } else if newest.is_none_or(|(age, _, _)| voice.age > age) {
+                    newest = Some((voice.age, voice.pos, frames.len().max(1) as f32));
                 }
             }
             let level = gain * self.volume * self.expression;
@@ -641,7 +1193,7 @@ impl Instrument for SamplerInstrument {
             *out_l = l * level * pan_l;
             *out_r = r * level * pan_r;
         }
-        let playhead = newest.map_or(-1.0, |(_, pos)| (pos as f32 / len).clamp(0.0, 1.0));
+        let playhead = newest.map_or(-1.0, |(_, pos, len)| (pos as f32 / len).clamp(0.0, 1.0));
         self.shared
             .playhead
             .store(playhead.to_bits(), Ordering::Relaxed);
@@ -654,6 +1206,10 @@ impl Instrument for SamplerInstrument {
         }
         self.refresh_params();
         let note = note.min(127);
+        if self.zones.is_some() {
+            self.start_zone_voices(note, velocity);
+            return;
+        }
         if self.params.mono {
             let had_held = self.held_len > 0;
             self.push_held(note);
@@ -776,6 +1332,7 @@ impl Instrument for SamplerInstrument {
                 voice.held = false;
                 voice.pedal = false;
                 voice.stage = Stage::Release;
+                voice.fstage = Stage::Release;
                 if !voice.fading() {
                     voice.fade_step = steal * 0.5;
                 }
@@ -787,6 +1344,8 @@ impl Instrument for SamplerInstrument {
 
     fn reset(&mut self) {
         self.voices = [Voice::default(); SLOTS];
+        self.seq = [0; 128];
+        self.rng = self.zone_seed();
         self.held_len = 0;
         self.sustain_pedal = false;
         self.bend_st = 0.0;
@@ -804,6 +1363,13 @@ impl Instrument for SamplerInstrument {
         for voice in &mut self.voices {
             voice.step = 1.0;
         }
+    }
+
+    fn reset_performance(&mut self) {
+        // Stop/Seek must restart the round robin and its seeded RNG; the
+        // voices are already released by `all_notes_off`.
+        self.seq = [0; 128];
+        self.rng = self.zone_seed();
     }
 }
 
@@ -833,6 +1399,16 @@ mod tests {
             mono: true,
             glide_s: 0.5,
             gain: 1.2,
+            filter_type: daw_core::SamplerFilterType::Highpass,
+            filter_slope: daw_core::FilterSlope::TwentyFour,
+            filter_env_amount: 0.5,
+            filter_env_attack_s: 0.05,
+            filter_env_decay_s: 0.25,
+            filter_env_sustain: 0.5,
+            filter_env_release_s: 0.3,
+            lfo_target: daw_core::LfoTarget::Filter,
+            lfo_rate_hz: 2.5,
+            lfo_depth: 0.6,
             ..Default::default()
         };
         let cells = SamplerParams::from_state(&state).to_cells();
@@ -855,6 +1431,16 @@ mod tests {
             (P::Mono, 1.0),
             (P::Glide, 0.5),
             (P::Gain, 1.2),
+            (P::FilterType, 1.0),
+            (P::FilterSlope, 1.0),
+            (P::FilterEnvAmount, 0.5),
+            (P::FilterEnvAttack, 0.05),
+            (P::FilterEnvDecay, 0.25),
+            (P::FilterEnvSustain, 0.5),
+            (P::FilterEnvRelease, 0.3),
+            (P::LfoTarget, 2.0),
+            (P::LfoRate, 2.5),
+            (P::LfoDepth, 0.6),
         ] {
             assert_eq!(cells[param as usize], value, "{param:?}");
         }
@@ -946,6 +1532,146 @@ mod tests {
         let p = newest_pos(&s);
         render(&mut s, 2_400);
         assert!(newest_pos(&s) > p);
+    }
+
+    fn tone_arc(len: usize, hz: f32) -> Arc<[StereoFrame]> {
+        (0..len)
+            .map(|i| {
+                let value = (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() * 0.5;
+                StereoFrame {
+                    left: value,
+                    right: value,
+                }
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn peak_with(state: daw_core::SamplerState, sample: Arc<[StereoFrame]>) -> f32 {
+        let mut s = SamplerInstrument::new(
+            RATE,
+            Some(sample),
+            SamplerShared::new(SamplerParams::from_state(&state)),
+        );
+        s.note_on(60, 127);
+        render(&mut s, 4_800).0
+    }
+
+    #[test]
+    fn filter_types_keep_their_own_band() {
+        use daw_core::SamplerFilterType as T;
+        let low = tone_arc(9_600, 200.0);
+        let high = tone_arc(9_600, 8_000.0);
+        let base = |filter_type| daw_core::SamplerState {
+            cutoff_hz: 1_000.0,
+            filter_type,
+            ..Default::default()
+        };
+        let lp_low = peak_with(base(T::Lowpass), low.clone());
+        let lp_high = peak_with(base(T::Lowpass), high.clone());
+        assert!(
+            lp_low > lp_high * 4.0,
+            "low-pass keeps 200 Hz: {lp_low} vs {lp_high}"
+        );
+        let hp_low = peak_with(base(T::Highpass), low.clone());
+        let hp_high = peak_with(base(T::Highpass), high.clone());
+        assert!(
+            hp_high > hp_low * 4.0,
+            "high-pass keeps 8 kHz: {hp_high} vs {hp_low}"
+        );
+        let band = peak_with(base(T::Bandpass), low);
+        assert!(band < lp_low, "band-pass rejects the low tone: {band}");
+        let notch = peak_with(base(T::Notch), high.clone());
+        assert!(notch > 0.0);
+        let twelve = peak_with(
+            daw_core::SamplerState {
+                cutoff_hz: 1_000.0,
+                filter_slope: daw_core::FilterSlope::Twelve,
+                ..Default::default()
+            },
+            high.clone(),
+        );
+        let twenty_four = peak_with(
+            daw_core::SamplerState {
+                cutoff_hz: 1_000.0,
+                filter_slope: daw_core::FilterSlope::TwentyFour,
+                ..Default::default()
+            },
+            high,
+        );
+        assert!(
+            twenty_four < twelve * 0.5,
+            "24 dB is steeper than 12 dB: {twenty_four} vs {twelve}"
+        );
+    }
+
+    #[test]
+    fn filter_envelope_opens_the_cutoff() {
+        let state = daw_core::SamplerState {
+            cutoff_hz: 500.0,
+            filter_env_amount: 1.0,
+            filter_env_attack_s: 0.01,
+            filter_env_decay_s: 0.2,
+            filter_env_sustain: 1.0,
+            ..Default::default()
+        };
+        let mut s = SamplerInstrument::new(
+            RATE,
+            Some(tone_arc(9_600, 8_000.0)),
+            SamplerShared::new(SamplerParams::from_state(&state)),
+        );
+        s.note_on(60, 127);
+        let early = render(&mut s, 200).0;
+        let late = render(&mut s, 4_800).0;
+        assert!(
+            late > early * 2.0,
+            "the envelope opens the low-pass: {late} vs {early}"
+        );
+    }
+
+    #[test]
+    fn pitch_lfo_moves_the_playback_rate() {
+        let state = daw_core::SamplerState {
+            lfo_target: daw_core::LfoTarget::Pitch,
+            lfo_rate_hz: 2.0,
+            lfo_depth: 1.0,
+            ..Default::default()
+        };
+        let mut s = SamplerInstrument::new(
+            RATE,
+            Some(ramp(48_000)),
+            SamplerShared::new(SamplerParams::from_state(&state)),
+        );
+        s.note_on(60, 127);
+        let mut rates = Vec::new();
+        for _ in 0..40 {
+            let before = newest_pos(&s);
+            render(&mut s, 240);
+            rates.push(newest_pos(&s) - before);
+        }
+        let spread = rates.iter().cloned().fold(f64::MIN, f64::max)
+            - rates.iter().cloned().fold(f64::MAX, f64::min);
+        assert!(spread > 5.0, "the pitch LFO moves the rate: {spread}");
+    }
+
+    #[test]
+    fn amp_lfo_tremolos_the_level() {
+        let state = daw_core::SamplerState {
+            lfo_target: daw_core::LfoTarget::Amp,
+            lfo_rate_hz: 4.0,
+            lfo_depth: 1.0,
+            ..Default::default()
+        };
+        let mut s = SamplerInstrument::new(
+            RATE,
+            Some(flat(48_000, 0.5)),
+            SamplerShared::new(SamplerParams::from_state(&state)),
+        );
+        s.note_on(60, 127);
+        let peaks: Vec<f32> = (0..20).map(|_| render(&mut s, 240).0).collect();
+        let spread = peaks.iter().cloned().fold(f32::MIN, f32::max)
+            - peaks.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread > 0.05, "the amp LFO tremolos the level: {spread}");
     }
 
     #[test]
@@ -1091,5 +1817,311 @@ mod tests {
         s.control_change(64, 0);
         render(&mut s, RATE as usize);
         assert_eq!(s.active_voices(), 0);
+    }
+
+    fn flat(len: usize, value: f32) -> Arc<[StereoFrame]> {
+        (0..len)
+            .map(|_| StereoFrame {
+                left: value,
+                right: value,
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn zone(
+        frames: Arc<[StereoFrame]>,
+        key: (u8, u8),
+        velocity: (u8, u8),
+        round_robin: (u8, u8),
+    ) -> SamplerZoneSample {
+        SamplerZoneSample {
+            frames,
+            key_low: key.0,
+            key_high: key.1,
+            vel_low: velocity.0,
+            vel_high: velocity.1,
+            root_note: 60,
+            gain: 1.0,
+            tune_st: 0.0,
+            group: round_robin.0,
+            seq_position: round_robin.1,
+            region: None,
+            one_shot: false,
+        }
+    }
+
+    fn zoned(
+        zones: Vec<SamplerZoneSample>,
+        mode: daw_core::RoundRobinMode,
+        seed: u32,
+    ) -> SamplerInstrument {
+        SamplerInstrument::new(RATE, None, SamplerShared::new(SamplerParams::default()))
+            .with_zones(Some(Arc::new(SamplerZoneSet::new(zones, mode, seed))))
+    }
+
+    fn newest_zone(s: &SamplerInstrument) -> Option<u16> {
+        s.voices
+            .iter()
+            .filter(|voice| voice.active)
+            .max_by_key(|voice| voice.age)
+            .and_then(|voice| voice.zone)
+    }
+
+    #[test]
+    fn dense_random_groups_keep_singleton_rng_sequence_during_note_bursts() {
+        let sample = flat(128, 0.5);
+        let zones = (1..=255)
+            .map(|group| zone(sample.clone(), (60, 72), (1, 127), (group, 1)))
+            .collect();
+        let mut sampler = zoned(zones, daw_core::RoundRobinMode::Random, 7);
+        let mut reference = zoned(Vec::new(), daw_core::RoundRobinMode::Random, 7);
+        // The original implementation drew once for every matching group,
+        // including singleton groups, on every note-on.
+        for hit in 0..128 {
+            sampler.note_on(60 + (hit % 13) as u8, 100);
+            for _ in 0..255 {
+                reference.random();
+            }
+            assert_eq!(sampler.rng, reference.rng, "hit {hit}");
+        }
+    }
+
+    #[test]
+    fn zones_pick_by_inclusive_key_and_velocity_boundaries() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 63), (0, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (64, 127), (0, 1)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        s.note_on(59, 100);
+        assert_eq!(s.active_voices(), 0, "below the key range");
+        s.note_on(61, 100);
+        assert_eq!(s.active_voices(), 0, "above the key range");
+        s.note_on(60, 63);
+        assert_eq!(newest_zone(&s), Some(0), "top of the low velocity layer");
+        s.all_notes_off();
+        s.reset();
+        s.note_on(60, 64);
+        assert_eq!(
+            newest_zone(&s),
+            Some(1),
+            "bottom of the high velocity layer"
+        );
+    }
+
+    #[test]
+    fn zone_round_robin_cycles_and_restarts_after_reset() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (1, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (0, 127), (1, 2)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(0));
+        s.all_notes_off();
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(1));
+        s.all_notes_off();
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(0), "the cycle wraps");
+        s.reset();
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(0), "reset restarts the cycle");
+    }
+
+    fn slice_zone(
+        frames: Arc<[StereoFrame]>,
+        region: (f32, f32),
+        one_shot: bool,
+    ) -> SamplerZoneSample {
+        SamplerZoneSample {
+            frames,
+            key_low: 36,
+            key_high: 36,
+            vel_low: 0,
+            vel_high: 127,
+            root_note: 36,
+            gain: 1.0,
+            tune_st: 0.0,
+            group: 0,
+            seq_position: 1,
+            region: Some(region),
+            one_shot,
+        }
+    }
+
+    #[test]
+    fn slice_playback_starts_and_ends_at_its_source_region() {
+        let frames: Arc<[StereoFrame]> = (0..4_800)
+            .map(|i| StereoFrame {
+                left: i as f32,
+                right: i as f32,
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let mut s = zoned(
+            vec![slice_zone(frames, (0.25, 0.5), false)],
+            daw_core::RoundRobinMode::Cycle,
+            0,
+        );
+        s.note_on(36, 127);
+        render(&mut s, 100);
+        assert!(
+            (newest_pos(&s) - 1_300.0).abs() < 1.0e-6,
+            "playback starts at 25% of the source"
+        );
+        // The slice ends at 50% even though the sample continues.
+        render(&mut s, 1_200);
+        assert_eq!(s.active_voices(), 0);
+    }
+
+    #[test]
+    fn one_shot_slices_ignore_note_off_and_gate_slices_release() {
+        let frames = flat(4_800, 0.5);
+        let mut one = zoned(
+            vec![slice_zone(frames.clone(), (0.0, 1.0), true)],
+            daw_core::RoundRobinMode::Cycle,
+            0,
+        );
+        one.note_on(36, 127);
+        render(&mut one, 100);
+        one.note_off(36);
+        render(&mut one, 100);
+        assert!(
+            one.voices
+                .iter()
+                .any(|voice| voice.active && voice.stage != Stage::Release),
+            "a one-shot keeps playing after the key is released"
+        );
+        let mut gate = zoned(
+            vec![slice_zone(frames, (0.0, 1.0), false)],
+            daw_core::RoundRobinMode::Cycle,
+            0,
+        );
+        gate.note_on(36, 127);
+        render(&mut gate, 100);
+        gate.note_off(36);
+        render(&mut gate, 10);
+        assert!(
+            gate.voices
+                .iter()
+                .filter(|voice| voice.active)
+                .all(|voice| voice.stage == Stage::Release),
+            "a gate slice releases with the key"
+        );
+    }
+
+    #[test]
+    fn seeded_zone_round_robin_renders_identically_after_reset() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (1, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (0, 127), (1, 2)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Random, 7);
+        let pass = |s: &mut SamplerInstrument| {
+            let mut audio = Vec::new();
+            for _ in 0..8 {
+                s.note_on(60, 100);
+                let mut l = vec![0.0; 512];
+                let mut r = vec![0.0; 512];
+                s.render(&mut l, &mut r);
+                audio.extend(l);
+                s.all_notes_off();
+                s.render(&mut [0.0; 64], &mut [0.0; 64]);
+            }
+            audio
+        };
+        let first = pass(&mut s);
+        s.reset();
+        let second = pass(&mut s);
+        assert_eq!(first, second, "the same saved performance renders twice");
+    }
+
+    /// A deleted middle layer leaves positions {1, 3}. Cycling over the old
+    /// 1..=max range stepped into the hole and played silence; every hit must
+    /// now start a voice.
+    #[test]
+    fn sparse_round_robin_positions_never_play_a_silent_hit() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (1, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (0, 127), (1, 3)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        let mut hits = Vec::new();
+        for _ in 0..4 {
+            s.all_notes_off();
+            render(&mut s, 2_400);
+            s.note_on(60, 100);
+            assert_eq!(s.active_voices(), 1, "every hit starts a voice");
+            hits.push(newest_zone(&s));
+        }
+        assert_eq!(
+            hits,
+            vec![Some(0), Some(1), Some(0), Some(1)],
+            "the live positions cycle in order, skipping the hole"
+        );
+    }
+
+    /// Overlapping key ranges in one group: a position whose zone only answers
+    /// another key must never be selected for this key.
+    #[test]
+    fn round_robin_positions_follow_the_key_range_of_each_layer() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (1, 1)),
+            zone(flat(4_800, 0.25), (62, 62), (0, 127), (1, 2)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        for _ in 0..4 {
+            s.all_notes_off();
+            render(&mut s, 2_400);
+            s.note_on(60, 100);
+            assert_eq!(newest_zone(&s), Some(0), "only position 1 answers key 60");
+            s.all_notes_off();
+            render(&mut s, 2_400);
+            s.note_on(62, 100);
+            assert_eq!(newest_zone(&s), Some(1), "only position 2 answers key 62");
+        }
+    }
+
+    /// The velocity boundary narrows a group the same way, and random mode
+    /// never lands on a missing position.
+    #[test]
+    fn seeded_random_round_robin_skips_positions_outside_the_hit() {
+        let zones = vec![
+            zone(flat(4_800, 0.5), (60, 60), (0, 63), (1, 1)),
+            zone(flat(4_800, 0.25), (60, 60), (64, 127), (1, 3)),
+            zone(flat(4_800, 0.75), (60, 60), (64, 127), (1, 4)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Random, 11);
+        for _ in 0..32 {
+            s.all_notes_off();
+            render(&mut s, 2_400);
+            s.note_on(60, 127);
+            let zone = newest_zone(&s);
+            assert!(
+                matches!(zone, Some(1) | Some(2)),
+                "random only picks positions that answer this velocity: {zone:?}"
+            );
+        }
+    }
+
+    /// The engine boundary drops zones that can never match, even if a state
+    /// reached it without project validation.
+    #[test]
+    fn zone_set_drops_ranges_that_can_never_match() {
+        let zones = vec![
+            zone(flat(4_800, 0.1), (65, 60), (0, 127), (0, 1)),
+            zone(flat(4_800, 0.2), (60, 60), (0, 127), (1, 0)),
+            zone(flat(4_800, 0.5), (60, 60), (0, 127), (0, 1)),
+        ];
+        let mut s = zoned(zones, daw_core::RoundRobinMode::Cycle, 0);
+        assert_eq!(
+            s.zones.as_ref().unwrap().zones.len(),
+            1,
+            "unmatched ranges and position zero are dropped"
+        );
+        s.note_on(60, 100);
+        assert_eq!(newest_zone(&s), Some(0));
     }
 }

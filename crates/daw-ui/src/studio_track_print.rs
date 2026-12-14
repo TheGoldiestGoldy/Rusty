@@ -55,7 +55,7 @@ fn track_print_menu(ui: &mut egui::Ui, track: &Track, action: &mut Option<TrackA
             ui.close();
         }
     }
-    ui.menu_button("render track", |ui| {
+    ui.menu_button("render track", |ui| { eg_menu_body(ui);
         if ui.button("bounce to new audio track")
             .help("BOUNCE", "render the device chain before the fader and mute the original track.")
             .clicked()

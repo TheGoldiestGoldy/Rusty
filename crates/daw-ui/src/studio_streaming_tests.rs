@@ -696,6 +696,8 @@ mod arrangement_streaming_tests {
                 sample_rate: RATE,
                 buffer_frames: 256,
                 promote_realtime: false,
+                #[cfg(feature = "native-pipewire")]
+                pipewire: Default::default(),
             },
         )
         .unwrap();

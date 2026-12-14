@@ -1855,6 +1855,11 @@ pub enum BuiltinEffectKind {
     PlateHall,
     Spectrum,
     Tuner,
+    Gate,
+    Transient,
+    Glue,
+    Multiband,
+    DeEss,
 }
 
 /// MIDI processors that run before a MIDI track's instrument.
@@ -1987,6 +1992,11 @@ impl BuiltinEffectKind {
             Self::PlateHall => "plate / hall",
             Self::Spectrum => "spectrum",
             Self::Tuner => "tuner",
+            Self::Gate => "gate",
+            Self::Transient => "transient",
+            Self::Glue => "glue",
+            Self::Multiband => "multiband",
+            Self::DeEss => "de-ess",
         }
     }
 }
@@ -2022,7 +2032,7 @@ pub struct BuiltinEffect {
     pub release_ms: f32,
     #[serde(default)]
     pub makeup_db: f32,
-    /// COMP only: detect from another track's signal instead of this one.
+    /// COMP and GATE: detect from another track's signal instead of this one.
     /// Old projects omit it and keep the self-keyed compressor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidechain: Option<SidechainConfig>,
@@ -2039,9 +2049,93 @@ pub struct BuiltinEffect {
         skip_serializing_if = "crate::spatial_fx::SpatialFxParams::is_default"
     )]
     pub spatial: crate::spatial_fx::SpatialFxParams,
+    #[serde(default, skip_serializing_if = "DynamicsParams::is_default")]
+    pub dynamics: DynamicsParams,
 }
 
-/// External key for a compressor. The key is the source track's signal
+/// Optional native dynamics controls. Existing project payloads omit defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DynamicsParams {
+    pub gate_range: f32,
+    pub gate_hold: f32,
+    pub gate_hysteresis: f32,
+    pub gate_lookahead: f32,
+    pub transient_attack: f32,
+    pub transient_sustain: f32,
+    pub glue_range: f32,
+    pub glue_clip: f32,
+    pub mb_cross1: f32,
+    pub mb_cross2: f32,
+    pub mb_low_above: f32,
+    pub mb_low_above_ratio: f32,
+    pub mb_low_below: f32,
+    pub mb_low_below_ratio: f32,
+    pub mb_low_gain: f32,
+    pub mb_low_solo: f32,
+    pub mb_mid_above: f32,
+    pub mb_mid_above_ratio: f32,
+    pub mb_mid_below: f32,
+    pub mb_mid_below_ratio: f32,
+    pub mb_mid_gain: f32,
+    pub mb_mid_solo: f32,
+    pub mb_high_above: f32,
+    pub mb_high_above_ratio: f32,
+    pub mb_high_below: f32,
+    pub mb_high_below_ratio: f32,
+    pub mb_high_gain: f32,
+    pub mb_high_solo: f32,
+    pub mb_output: f32,
+    pub de_ess_freq: f32,
+    pub de_ess_range: f32,
+
+    pub de_ess_listen: bool,
+}
+impl Default for DynamicsParams {
+    fn default() -> Self {
+        Self {
+            gate_range: -80.0,
+            gate_hold: 20.0,
+            gate_hysteresis: 4.0,
+            gate_lookahead: 0.0,
+            transient_attack: 0.0,
+            transient_sustain: 0.0,
+            glue_range: 24.0,
+            glue_clip: 0.0,
+            mb_cross1: 200.0,
+            mb_cross2: 2500.0,
+            mb_low_above: 0.0,
+            mb_low_above_ratio: 1.0,
+            mb_low_below: -80.0,
+            mb_low_below_ratio: 1.0,
+            mb_low_gain: 0.0,
+            mb_low_solo: 0.0,
+            mb_mid_above: 0.0,
+            mb_mid_above_ratio: 1.0,
+            mb_mid_below: -80.0,
+            mb_mid_below_ratio: 1.0,
+            mb_mid_gain: 0.0,
+            mb_mid_solo: 0.0,
+            mb_high_above: 0.0,
+            mb_high_above_ratio: 1.0,
+            mb_high_below: -80.0,
+            mb_high_below_ratio: 1.0,
+            mb_high_gain: 0.0,
+            mb_high_solo: 0.0,
+            mb_output: 0.0,
+            de_ess_freq: 6000.0,
+            de_ess_range: 12.0,
+            de_ess_listen: false,
+        }
+    }
+}
+impl DynamicsParams {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// External key for a compressor or gate. The key is the source track's signal
 /// after its own effects and before its fader, so a muted "ghost" kick
 /// still ducks. A missing source track falls back to the self key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2154,7 +2248,10 @@ impl BuiltinEffect {
                 | BuiltinEffectKind::PlateHall => 0.30,
                 BuiltinEffectKind::Delay => 0.25,
                 BuiltinEffectKind::Chorus => 0.40,
-                BuiltinEffectKind::Saturator | BuiltinEffectKind::Bitcrusher => 1.0,
+                BuiltinEffectKind::Gate
+                | BuiltinEffectKind::Glue
+                | BuiltinEffectKind::Saturator
+                | BuiltinEffectKind::Bitcrusher => 1.0,
                 _ => 0.22,
             },
             decay_s: match kind {
@@ -2167,11 +2264,27 @@ impl BuiltinEffect {
             } else {
                 0.5
             },
-            threshold_db: default_comp_threshold(),
-            ratio: default_comp_ratio(),
-            attack_ms: default_comp_attack(),
+            threshold_db: match kind {
+                BuiltinEffectKind::Gate => -40.,
+                BuiltinEffectKind::Glue => -10.,
+                BuiltinEffectKind::DeEss => -30.,
+                _ => default_comp_threshold(),
+            },
+            ratio: if kind == BuiltinEffectKind::Glue {
+                4.
+            } else {
+                default_comp_ratio()
+            },
+            attack_ms: match kind {
+                BuiltinEffectKind::Gate => 0.5,
+                BuiltinEffectKind::Multiband | BuiltinEffectKind::Glue => 10.,
+                _ => default_comp_attack(),
+            },
             release_ms: match kind {
                 BuiltinEffectKind::Limiter => 100.0,
+                BuiltinEffectKind::Gate => 150.,
+                BuiltinEffectKind::Glue => 300.,
+                BuiltinEffectKind::Multiband => 120.,
                 _ => default_comp_release(),
             },
             makeup_db: 0.0,
@@ -2179,6 +2292,7 @@ impl BuiltinEffect {
             beat: crate::BeatFxParams::default(),
             utility: crate::UtilityParams::default(),
             spatial: crate::spatial_fx::SpatialFxParams::default(),
+            dynamics: DynamicsParams::default(),
         }
     }
 }

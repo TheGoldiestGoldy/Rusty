@@ -1,5 +1,20 @@
 # Actual application screenshots
 
+> The sets below are dated records of the build on the day each was captured. Anything dated before 13 December 2026 shows an earlier design (orange text throughout, sliders, grey panels) and is kept as evidence, not as the current look. The newest set is first.
+
+## 13 December 2026 — final UI retouch (launch 310)
+
+Release build of the readability-pass head (`be5cb5e`, merged as `c355e82`), captured with `scripts/showcase/capture.sh` on a private X11 display with a null audio sink and a disposable home folder. The project is the generated *Ember Night* showcase. These are the pictures the website, manual, README and explainer now use. They show appearance and visible state, not audio quality or measured latency.
+
+- [Arrangement, playing, 1540×940 at 2×](screenshots/2026-12-13-final-retouch/arrangement.jpg)
+- [Session grid, scene 1 launched](screenshots/2026-12-13-final-retouch/session.jpg)
+- [Mixer, playing](screenshots/2026-12-13-final-retouch/mixer.jpg)
+- [Piano roll with velocity lane](screenshots/2026-12-13-final-retouch/piano.jpg)
+- [Step sequencer on the Drums track](screenshots/2026-12-13-final-retouch/steps.jpg)
+- [Settings, audio page](screenshots/2026-12-13-final-retouch/settings.jpg)
+- [Volume and pan automation lanes under Drums](screenshots/2026-12-13-final-retouch/automation.jpg)
+- Channel views in a tall 1540×1300 window so nothing is clipped: [Drums (drum rack and COMP)](screenshots/2026-12-13-final-retouch/channel-drums.jpg), [Bass](screenshots/2026-12-13-final-retouch/channel-bass.jpg), [Pad (SYN-1 and a COMP keyed from the drums)](screenshots/2026-12-13-final-retouch/channel-pad.jpg), [Bells (FM-1, Guitar Reverb and Delay)](screenshots/2026-12-13-final-retouch/channel-bells.jpg)
+
 ## 2 December 2026 — factory previews and player (launch 22a)
 
 Debug build under Xvfb/X11 with the fixture content root. No usable audio output, so the player shows the real stream error instead of pretending to play.

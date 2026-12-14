@@ -1324,6 +1324,19 @@ impl RenderEngine {
         let mut pending = self.pending_scene_clock.take().unwrap();
         let applied = valid && (!scene || self.project_frame == pending.update.frame);
         let stamp = if applied {
+        let stamp = if valid && self.project_frame == pending.update.frame {
+            // Rebase a running loop on the same boundary as the clock so its
+            // musical start and end do not drift with the old tempo. A range
+            // already behind the playhead would wrap backwards; keep the old
+            // bracket and let the next pulse recompute it.
+            if let Some(range) = pending.update.loop_range
+                && range.1 > self.project_frame
+            {
+                self.loop_range = Some(range);
+                self.graph
+                    .set_loop_seam(self.loop_range, self.loop_seam_frames);
+                self.prepare_loop_warp_hint();
+            }
             self.graph.apply_session_scene_clock(&mut pending.update);
             if let Some(incoming) = pending.update.sequencer.take() {
                 pending.update.sequencer = self.swap_sequencer(incoming);
@@ -2675,6 +2688,50 @@ mod tests {
         }
         assert_eq!(engine.project_frame(), 38);
         assert_eq!(ui.telemetry().loop_wraps.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn external_clock_rebases_a_running_loop_at_its_boundary() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::SetArrangementLoop {
+            start: 4,
+            end: 16,
+            enabled: true,
+        })
+        .unwrap();
+        ui.seek_arrangement(0, 1).unwrap();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 16];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.project_frame(), 8);
+        // The followed map is twice as slow from here, so the same musical
+        // loop ends at frame 12 instead of 16.
+        let update = crate::session::SessionSceneClockUpdate::new(
+            1,
+            8,
+            0,
+            crate::session::SessionLaunch::new(0),
+            &daw_core::TempoMap::default(),
+            48_000,
+            daw_core::TimeSignature::default(),
+            &[],
+        )
+        .unwrap()
+        .external(None)
+        .with_loop_range(Some((4, 12)));
+        ui.schedule_session_scene(update).unwrap();
+        let mut out = [0.0; 32];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.loop_range, Some((4, 12)));
+        assert_eq!(
+            ui.telemetry()
+                .external_clock_applied
+                .load(Ordering::Acquire),
+            1
+        );
+        // Sixteen frames from 8: 8→12 wraps, then 4→12 wraps again, ending 8.
+        assert_eq!(ui.telemetry().loop_wraps.load(Ordering::Relaxed), 2);
+        assert_eq!(engine.project_frame(), 8);
     }
 
     #[test]

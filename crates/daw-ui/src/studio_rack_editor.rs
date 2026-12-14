@@ -247,7 +247,7 @@ fn rack_editor(
             .show(ui, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
                     rack_chain_controls(ui, rack.kind, chain, &mut edit);
-                    ui.menu_button("add effect", |ui| {
+                    ui.menu_button("add effect", |ui| { eg_menu_body(ui);
                         if ui.button("plug-in…").clicked() {
                             edit = Some(RackEdit::ChoosePlugin {
                                 chain: chain.uid,
@@ -275,7 +275,7 @@ fn rack_editor(
                     });
                     if matches!(instrument, RackInstrument::Sine) {
                         ui.add_enabled_ui(enabled, |ui| {
-                            ui.menu_button("choose instrument", |ui| {
+                            ui.menu_button("choose instrument", |ui| { eg_menu_body(ui);
                                 if ui.button("plug-in…").clicked() {
                                     edit = Some(RackEdit::ChoosePlugin {
                                         chain: chain.uid,
@@ -448,7 +448,7 @@ fn rack_plugin_editor(
                                             egui::Sense::click(),
                                         )
                                         .context_menu(
-                                            |ui| {
+                                            |ui| { eg_menu_body(ui);
                                                 for control in 0..MACRO_COUNT {
                                                     if ui
                                                         .button(format!(
@@ -484,11 +484,12 @@ fn rack_chain_controls(
     let (mut level, mut pan, mut mute, mut solo) =
         (chain.volume, chain.pan, chain.mute, chain.solo);
     ui.horizontal_wrapped(|ui| {
-        let mut changed = ui
-            .add(egui::Slider::new(&mut level, 0.0..=2.0).text("level"))
+        let level_text = format!("{:.0}%", level * 100.0);
+        let mut changed = eg_param_knob(ui, "chain-level", &mut level, 0.0..=2.0, 1.0, "level", &level_text, false)
             .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut pan, -1.0..=1.0).text("pan"))
+        let pan_text = if pan.abs() < 0.02 { "C".to_owned() } else if pan < 0.0 {
+            format!("L{:.0}", -pan * 100.0) } else { format!("R{:.0}", pan * 100.0) };
+        changed |= eg_param_knob(ui, "chain-pan", &mut pan, -1.0..=1.0, 0.0, "pan", &pan_text, false)
             .changed();
         changed |= ui.toggle_value(&mut mute, "mute").changed();
         changed |= ui.toggle_value(&mut solo, "solo").changed();
@@ -593,7 +594,7 @@ fn rack_child_editor(
                                 });
                             }
                             if enabled {
-                                response.context_menu(|ui| {
+                                response.context_menu(|ui| { eg_menu_body(ui);
                                     for control in 0..MACRO_COUNT {
                                         if ui
                                             .button(format!("map to macro {}", control + 1))

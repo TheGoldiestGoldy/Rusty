@@ -615,7 +615,7 @@ impl Studio {
     fn piano_tools_menu(&mut self, ui: &mut egui::Ui, active: u64) -> Option<PianoEdit> {
         let grid = self.piano_grid;
         let mut edit = None;
-        ui.menu_button(eg_legend("TOOLS"), |ui| {
+        ui.menu_button(eg_legend("TOOLS"), |ui| { eg_menu_body(ui);
             let button = |ui: &mut egui::Ui, title, help| {
                 let clicked = ui.button(title).help(title, help).clicked();
                 if clicked { ui.close(); }
@@ -695,7 +695,7 @@ impl Studio {
                     piano_tool_heading(ui, "CHORD STAMP");
                     egui::ComboBox::from_id_salt("stamp_kind")
                         .selected_text(stamp.kind.label())
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { eg_menu_body(ui);
                             for kind in ChordKind::ALL {
                                 ui.selectable_value(&mut stamp.kind, kind, kind.label())
                                     .help("CHORD TYPE", "use this chord's interval pattern.");
@@ -835,17 +835,13 @@ impl Studio {
 }
 
 fn piano_tool_heading(ui: &mut egui::Ui, heading: &str) {
-    ui.label(
-        egui::RichText::new(heading)
-            .font(eg_display(14.0))
-            .color(EG_BONE),
-    );
+    eg_heading(ui, heading, eg_display(14.0), EG_PHOSPHOR);
 }
 
 fn piano_tool_rate(ui: &mut egui::Ui, rate: &mut PianoGrid) {
     egui::ComboBox::from_id_salt("piano_tool_rate")
         .selected_text(format!("rate {}", rate.label()))
-        .show_ui(ui, |ui| {
+        .show_ui(ui, |ui| { eg_menu_body(ui);
             for grid in PIANO_GRIDS {
                 ui.selectable_value(rate, grid, grid.label())
                     .help("RATE", "use this duration for one step.");
@@ -861,29 +857,27 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
             piano_tool_heading(ui, "QUANTIZE");
             ui.label(format!("grid {}", grid.label()))
                 .help("GRID", "uses the piano roll grid.");
-            ui.add(
-                egui::Slider::new(&mut prefs.strength, 0..=100)
-                    .text("strength")
-                    .suffix("%"),
-            )
-            .help(
-                "STRENGTH",
-                "move this percentage of the way to the nearest grid line.",
-            );
-            ui.add(egui::Slider::new(&mut prefs.swing, 0..=75).text("swing").suffix("%"))
-                .help("SWING", "50% is straight. lower values pull odd steps earlier; higher values push them later.");
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut prefs.part, QuantizePart::Starts, "starts")
+                eg_param_knob_u8(ui, "q-strength", &mut prefs.strength, 0..=100, PianoQuantizePrefs::default().strength, "strength", "%")
+                    .help(
+                        "STRENGTH",
+                        "move this percentage of the way to the nearest grid line.",
+                    );
+                eg_param_knob_u8(ui, "q-swing", &mut prefs.swing, 0..=75, PianoQuantizePrefs::default().swing, "swing", "%")
+                    .help("SWING", "50% is straight. lower values pull odd steps earlier; higher values push them later.");
+            });
+            ui.horizontal(|ui| {
+                eg_tab(ui, &mut prefs.part, QuantizePart::Starts, "starts")
                     .help(
                         "STARTS",
                         "quantize note starts and keep their original lengths.",
                     );
-                ui.selectable_value(&mut prefs.part, QuantizePart::Ends, "ends")
+                eg_tab(ui, &mut prefs.part, QuantizePart::Ends, "ends")
                     .help(
                         "ENDS",
                         "quantize note ends while leaving the starts in place.",
                     );
-                ui.selectable_value(&mut prefs.part, QuantizePart::Both, "both")
+                eg_tab(ui, &mut prefs.part, QuantizePart::Both, "both")
                     .help("BOTH", "quantize both ends of each note.");
             });
             ui.add(
@@ -913,26 +907,22 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
         PianoTool::Strum(direction, ms, curve) => {
             piano_tool_heading(ui, "STRUM");
             ui.horizontal(|ui| {
-                ui.selectable_value(direction, StrumDirection::Up, "up")
+                eg_tab(ui, direction, StrumDirection::Up, "up")
                     .help("UP", "play low notes first.");
-                ui.selectable_value(direction, StrumDirection::Down, "down")
+                eg_tab(ui, direction, StrumDirection::Down, "down")
                     .help("DOWN", "play high notes first.");
             });
-            ui.add(
-                egui::Slider::new(ms, 0.0..=200.0)
-                    .text("spread")
-                    .suffix(" ms"),
-            )
-            .help(
-                "SPREAD",
-                "time from the first to the last strike in each chord.",
-            );
-            ui.add(
-                egui::Slider::new(curve, 0.1..=10.0)
-                    .logarithmic(true)
-                    .text("curve"),
-            )
-            .help("CURVE", "1 is even; above 1 bunches the early strikes.");
+            ui.horizontal(|ui| {
+                let spread = format!("{:.0} ms", *ms);
+                eg_param_knob(ui, "strum-spread", ms, 0.0..=200.0, 60.0, "spread", &spread, false)
+                    .help(
+                        "SPREAD",
+                        "time from the first to the last strike in each chord.",
+                    );
+                let shape = format!("{:.2}", *curve);
+                eg_param_knob(ui, "strum-curve", curve, 0.1..=10.0, 1.0, "curve", &shape, true)
+                    .help("CURVE", "1 is even; above 1 bunches the early strikes.");
+            });
         }
         PianoTool::Flam(count, ms, decay, direction) => {
             piano_tool_heading(ui, "FLAM");
@@ -957,12 +947,12 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
             )
             .help("DECAY", "reduce each additional strike by this percentage.");
             ui.horizontal(|ui| {
-                ui.selectable_value(direction, FlamDirection::Before, "before")
+                eg_tab(ui, direction, FlamDirection::Before, "before")
                     .help(
                         "BEFORE",
                         "put grace notes before the original, within the clip.",
                     );
-                ui.selectable_value(direction, FlamDirection::After, "after")
+                eg_tab(ui, direction, FlamDirection::After, "after")
                     .help("AFTER", "put grace notes after the original.");
             });
         }
@@ -980,7 +970,7 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
                 }
             });
             piano_tool_rate(ui, rate);
-            ui.add(egui::Slider::new(gate, 1..=100).text("gate").suffix("%"))
+            eg_param_knob_u8(ui, "arp-gate", gate, 1..=100, 75, "gate", "%")
                 .help("GATE", "length of each note as a percentage of one step.");
         }
         PianoTool::Chop(pieces) => {

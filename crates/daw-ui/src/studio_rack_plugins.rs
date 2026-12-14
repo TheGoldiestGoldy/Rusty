@@ -101,7 +101,7 @@ impl RackPluginBuild<'_> {
         let mut keys = HashMap::new();
         rack.visit_audio_effects(&mut |effect| {
             if effect.enabled
-                && effect.kind == BuiltinEffectKind::Compressor
+                && matches!(effect.kind,BuiltinEffectKind::Compressor | BuiltinEffectKind::Gate)
                 && let Some(key) = &effect.sidechain
             {
                 keys.insert(effect.uid, (key.source_track, 0));

@@ -367,7 +367,7 @@ impl Studio {
         let mut volume = self.project.master.volume;
         eg_panel_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("MASTER").font(eg_display(13.0)).color(EG_BONE));
+                eg_heading(ui, "MASTER", eg_display(13.0), EG_PHOSPHOR);
                 ui.label(
                     egui::RichText::new("STEREO OUT · EFFECTS BEFORE THE OUTPUT CLAMP")
                         .font(eg_mono(9.0))
@@ -466,7 +466,7 @@ fn mixer_send_knobs(
                                 if pre { "pre-fader" } else { "post-fader" }
                             ),
                         );
-                        response.context_menu(|ui| {
+                        response.context_menu(|ui| { eg_menu_body(ui);
                             if ui.button("show send automation")
                                 .help("SEND AUTOMATION", "add this send's level lane in the arrangement.")
                                 .clicked()

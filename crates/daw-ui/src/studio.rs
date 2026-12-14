@@ -20,9 +20,9 @@ use daw_core::{
     DEFAULT_PRESET, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, FlamDirection,
     InstrumentCategory, InstrumentPreset, MidiClip, MidiEffect, MidiEffectKind, MidiNote,
     MusicalTime, PPQ, PRESETS, PitchClass, Project, ProjectSnapshot, QuantizePart,
-    QuantizeSettings, RandomizeOptions, SAMPLER_BANK, SampleRef, SamplerState, ScaleDefinition,
-    ScaleMode, StrumDirection, Tempo, TimeSignature, Track, TrackEffectRef, TrackEffectSlot,
-    TrackKind, load_project_bytes, resolve_preset,
+    QuantizeSettings, RandomizeOptions, RoundRobinMode, SAMPLER_BANK, SampleRef, SamplerSlice,
+    SamplerState, SamplerZone, ScaleDefinition, ScaleMode, StrumDirection, Tempo, TimeSignature,
+    Track, TrackEffectRef, TrackEffectSlot, TrackKind, load_project_bytes, resolve_preset,
 };
 use daw_engine::{
     ArrangementSchedule, ArrangementSequencer, AudioDriver, DriverConfig, DrumRackHandle,
@@ -273,6 +273,8 @@ pub struct Studio {
     scope_samples: Vec<f32>,
     output_warm_attempted: bool,
     backend: Backend,
+    #[cfg(feature = "native-pipewire")]
+    pipewire: daw_engine::driver_pipewire::PipeWireConfig,
     /// Output buffer size in frames (Audio / MIDI devices).
     buffer_frames: u32,
     audio_health: AudioHealthState,
@@ -1160,6 +1162,11 @@ impl Studio {
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
             backend: load_backend(settings.config_dir.as_deref()).unwrap_or(Backend::PulseAudio),
+            #[cfg(feature = "native-pipewire")]
+            pipewire: daw_engine::driver_pipewire::PipeWireConfig {
+                fixed_quantum: saved_buffer_frames(&audio_buffer_path()).is_some() && !cfg!(test),
+                ..daw_engine::driver_pipewire::PipeWireConfig::from_environment()
+            },
             buffer_frames: if cfg!(test) {
                 128
             } else {
@@ -2903,13 +2910,29 @@ impl Studio {
                                 .entry(track.id)
                                 .or_insert_with(|| Arc::new(RecordingMonitor::new())),
                         );
-                        NodeSpec::audio(
-                            monitor_id,
+                        #[cfg(feature = "native-pipewire")]
+                        let source = if plugin_mode != PluginGraphMode::Offline
+                            && self.backend == Backend::PipeWire
+                        {
+                            Source::PipeWireInput {
+                                capture: Arc::clone(&self.pipewire.capture),
+                                channels: pipewire_track_channels(&self.pipewire, track),
+                                cursor: self.pipewire.capture.monitor().next_index(),
+                                fallback_cursor: monitor.next_index(),
+                                fallback: monitor,
+                            }
+                        } else {
                             Source::LiveInput {
                                 cursor: monitor.clocked_cursor(self.buffer_frames),
                                 monitor,
-                            },
-                        )
+                            }
+                        };
+                        #[cfg(not(feature = "native-pipewire"))]
+                        let source = Source::LiveInput {
+                            cursor: monitor.clocked_cursor(self.buffer_frames),
+                            monitor,
+                        };
+                        NodeSpec::audio(monitor_id, source)
                     };
                     node.gain = self.monitor_gain(track);
                     if post_fader_bus.is_none() {
@@ -3765,7 +3788,10 @@ impl Studio {
         self.sync_clock_outputs(self.play_project_start);
         self.playback_upkeep();
         if !record_performance {
-            self.status = "playing through the native audio engine".into();
+            self.status = self.current_audio_driver().map_or_else(
+                || "playing".into(),
+                |driver| format!("playing through {}", driver.info().backend),
+            );
         }
     }
 
@@ -4244,24 +4270,26 @@ impl Studio {
 
     /// Loading through the File menu and through --project shares one path.
     /// Invalid or missing files leave the current project intact.
-    fn load_project_path(&mut self, path: PathBuf) {
+    /// Return whether the project opened writable.
+    /// Nonfatal repair warnings still go to the footer.
+    fn load_project_path(&mut self, path: PathBuf) -> bool {
         if self.session_performance.is_some() {
             self.error =
                 Some("finish the arrangement recording before opening another project".into());
-            return;
+            return false;
         }
         self.midi_close_outputs();
         if self.recorder.is_some() {
             self.error =
                 Some("finish and save the current wav take before opening another project.".into());
-            return;
+            return false;
         }
-        let (project, read_only) = match Self::read_project_file(&path) {
+        let (project, read_only, warnings) = match Self::read_project_file(&path) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.status = "operation failed".into();
                 self.error = Some(error);
-                return;
+                return false;
             }
         };
         self.cancel_input_calibration();
@@ -4289,10 +4317,23 @@ impl Studio {
         }
         self.install_project(path, project, media, missing);
         self.write_own_lock();
+        let opened_writable = read_only.is_none();
         if let Some(reason) = read_only {
-            self.error = Some(reason.clone());
+            let mut shown = reason.clone();
+            for warning in &warnings {
+                shown.push(' ');
+                shown.push_str(warning);
+            }
+            self.error = Some(shown);
             self.read_only = Some(reason);
+        } else if !warnings.is_empty() {
+            let warnings = warnings.join(" ");
+            self.error = Some(match self.error.take() {
+                Some(error) => format!("{error} {warnings}"),
+                None => warnings,
+            });
         }
+        opened_writable
     }
 
     /// Resolve portable frozen media and the earlier writer's project-prefixed paths.
@@ -4326,13 +4367,14 @@ impl Studio {
     }
 
     /// Read, parse and validate a project file without touching the Studio.
-    fn read_project_file(path: &Path) -> Result<(Project, Option<String>), String> {
+    fn read_project_file(path: &Path) -> Result<(Project, Option<String>, Vec<String>), String> {
         if !crate::is_native_project_path(path) {
             return Err("open a rusty project with the .rusty extension.".into());
         }
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         let loaded = load_project_bytes(&bytes)?;
         let read_only = loaded.read_only;
+        let warnings = loaded.warnings;
         let mut project = loaded.project;
         if project.tracks.iter().any(|track| track.frozen.is_some()) {
             let project_file = std::path::absolute(path)
@@ -4358,7 +4400,7 @@ impl Studio {
         project
             .validate_groups()
             .map_err(|error| format!("invalid project routing: {error}"))?;
-        Ok((project, read_only))
+        Ok((project, read_only, warnings))
     }
 
     /// Every audio file a project references, each once.
@@ -4536,7 +4578,9 @@ impl Studio {
 
 impl Studio {}
 
-const DETAIL_DEFAULT_HEIGHT: f32 = 300.0;
+// Tall enough that a device face, a full mixer strip and a dozen piano
+// keys fit without scrolling at the default 1540 x 940 window.
+const DETAIL_DEFAULT_HEIGHT: f32 = 420.0;
 const DETAIL_MIN_HEIGHT: f32 = 110.0;
 
 /// Tallest the bottom editor may be while leaving the arrangement usable.
@@ -4589,12 +4633,12 @@ impl Studio {
                     ui.ctx().request_repaint();
                 }
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("EDITOR").strong().size(11.0).color(ACCENT));
-                    ui.selectable_value(&mut self.detail, Detail::Clip, eg_legend("PIANO ROLL / CLIP"))
+                    ui.label(egui::RichText::new("EDITOR").font(eg_mono(9.0)).color(EG_ASH));
+                    eg_tab(ui, &mut self.detail, Detail::Clip, eg_legend("PIANO ROLL / CLIP"))
                         .help("CLIP EDITOR", "edit the selected clip's notes or audio.");
-                    ui.selectable_value(&mut self.detail, Detail::Channel, eg_legend("CHANNEL"))
+                    eg_tab(ui, &mut self.detail, Detail::Channel, eg_legend("CHANNEL"))
                         .help("CHANNEL", "what is on the selected track, in signal order: its instrument or input, then its effects and plug-ins. add more from the library.");
-                    ui.selectable_value(&mut self.detail, Detail::Mixer, eg_legend("MIXER"))
+                    eg_tab(ui, &mut self.detail, Detail::Mixer, eg_legend("MIXER"))
                         .help("MIXER", "faders, pan, mute and solo for every track.");
 
                     ui.separator();
@@ -5172,14 +5216,15 @@ impl eframe::App for Studio {
                 },
             );
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(if self.view == View::Arrangement {
+                eg_heading(
+                    ui,
+                    if self.view == View::Arrangement {
                         "ARRANGEMENT"
                     } else {
                         "SESSION"
-                    })
-                    .font(eg_display(15.0))
-                    .color(EG_BONE),
+                    },
+                    eg_display(15.0),
+                    EG_PHOSPHOR,
                 );
                 ui.label(
                     egui::RichText::new(if self.view == View::Arrangement {
@@ -5188,7 +5233,7 @@ impl eframe::App for Studio {
                         "S · PERFORMANCE"
                     })
                     .font(eg_mono(9.0))
-                    .color(EG_EMBER),
+                    .color(EG_ASH),
                 );
             });
             ui.add_space(2.0);
@@ -5374,6 +5419,7 @@ include!("studio_midi_recording.rs");
 include!("studio_midi_map.rs");
 include!("studio_midi_capture.rs");
 include!("studio_devices.rs");
+include!("studio_dynamics.rs");
 include!("studio_spatial_devices.rs");
 include!("studio_presets.rs");
 include!("studio_midi_fx_editor.rs");

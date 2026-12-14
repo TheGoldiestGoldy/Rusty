@@ -84,6 +84,248 @@
         {"match": "^Membranophones/Other Membranophones/", "family": "world"},
         {"match": "^Membranophones/", "family": "percussion"}
       ]
+    },
+    "karoryfer-black-and-green-guitars": {
+      "recording_kind": "recorded_electric",
+      "evidence": "karoryfer-black-and-green-guitars/readme.txt: samples of a green Gretsch Anniversary and a black Hofner guitar.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "guitars",
+          "instrument": "Black And Green Guitars"
+        }
+      ]
+    },
+    "karoryfer-emilyguitar": {
+      "recording_kind": "recorded_electric",
+      "evidence": "karoryfer-emilyguitar/readme.txt: d'Addario flatwound strings, all samples recorded direct.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "guitars",
+          "instrument": "Emilyguitar"
+        }
+      ]
+    },
+    "karoryfer-shinyguitar": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "karoryfer-shinyguitar/readme.txt: samples of an archtop guitar played and mapped by D. Smolken.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "guitars",
+          "instrument": "Shinyguitar"
+        }
+      ]
+    },
+    "karoryfer-big-little-bass": {
+      "recording_kind": "recorded_electric",
+      "evidence": "karoryfer-big-little-bass/readme.txt: sampled bass guitar, CC-0 licence.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "basses",
+          "instrument": "Big Little Bass"
+        }
+      ]
+    },
+    "karoryfer-black-and-blue-basses": {
+      "recording_kind": "recorded_electric",
+      "evidence": "Black_And_Blue_Basses_user_guide.pdf and bank: sampled basses (dark black and baby blue).",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "basses",
+          "instrument": "Black And Blue Basses"
+        }
+      ]
+    },
+    "karoryfer-meatbass": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "karoryfer-meatbass/readme.txt: samples of a 1958 Otto Rubner double bass played and mapped by Drogomir Smolken.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "basses",
+          "instrument": "Meatbass"
+        }
+      ]
+    },
+    "karoryfer-pastabass": {
+      "recording_kind": "recorded_electric",
+      "evidence": "karoryfer-pastabass/readme.txt: samples of a Squier Bass VI recorded by KVR user spacecoyote, editing and mapping by D. Smolken.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "basses",
+          "instrument": "Pastabass"
+        }
+      ]
+    },
+    "karoryfer-sneakybass": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "karoryfer-sneakybass/readme.txt: samples of a 1958 Otto Rubner double bass played and mapped by Drogomir Smolken.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "basses",
+          "instrument": "Sneakybass"
+        }
+      ]
+    },
+    "dsmolken-double-bass": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "dsmolken-double-bass/readme.txt: 1958 Otto Rubner double bass played and mapped by D. Smolken.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "basses",
+          "instrument": "D. Smolken Double Bass"
+        }
+      ]
+    },
+    "karoryfer-war-tuba": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "karoryfer-war-tuba/readme.txt: samples of a tuba played by Jakub Lewicki.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "brass",
+          "instrument": "War Tuba"
+        }
+      ]
+    },
+    "karoryfer-bear-sax": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "karoryfer-bear-sax/readme.txt: samples of a 1926 Conn baritone saxophone.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "woodwinds",
+          "instrument": "Bear Sax"
+        }
+      ]
+    },
+    "karoryfer-weresax": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "karoryfer-weresax/readme.txt: samples of an alto saxophone.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "woodwinds",
+          "instrument": "Weresax"
+        }
+      ]
+    },
+    "mtg-solosax": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "mtg-solosax/README.md: built from MTG free sample packs on freesound.org; trimmed, looped and mapped by kinwie.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "woodwinds",
+          "instrument": "MTG Solo Saxophones"
+        }
+      ]
+    },
+    "ixox-flute": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "Author's page (xhosxe.free.fr/ixoxflute.html): a sample-based flute recorded for each octave with a studio microphone.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "woodwinds",
+          "instrument": "Ixox Flute"
+        }
+      ]
+    },
+    "karoryfer-squidpipes": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "karoryfer-squidpipes/readme.md: samples of bagpipes using a large squid's mantle as the bag.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "world",
+          "instrument": "Squidpipes"
+        }
+      ]
+    },
+    "karoryfer-bigcat-cello": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "karoryfer-bigcat-cello/readme.txt: sample library of a cello.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "strings",
+          "instrument": "Karoryfer x bigcat Cello"
+        }
+      ]
+    },
+    "aliexpress-erhu": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "aliexpress-erhu/readme.txt: samples of an erhu, close miked in stereo.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "strings",
+          "instrument": "Aliexpress Erhu"
+        }
+      ]
+    },
+    "cithara-barbarica": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "cithara-barbarica/readme.txt: samples of a cithara barbarica, a medieval lyre with 10 metal strings.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "world",
+          "instrument": "Cithara Barbarica"
+        }
+      ]
+    },
+    "hungarian-zither": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "hungarian-zither/README.md: a sample library of a Hungarian prime zither in G.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "world",
+          "instrument": "Hungarian Zither"
+        }
+      ]
+    },
+    "osiris-piano": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "OsirisPiano_Manual.pdf: a worn Yamaha C2 grand recorded in a low-noise studio, three microphone positions.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "piano_keys",
+          "instrument": "Osiris Piano"
+        }
+      ]
+    },
+    "bengtnilsson-headroompiano": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "bengtnilsson-headroompiano/README.md: Yamaha C3 grand piano, two mic positions, 5 velocity layers, 300 samples.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "piano_keys",
+          "instrument": "Headroom Piano"
+        }
+      ]
+    },
+    "body-percussion": {
+      "recording_kind": "recorded_acoustic",
+      "evidence": "body-percussion/readme.txt: open source body percussion recorded as WAV with SFZ mappings.",
+      "rules": [
+        {
+          "match": ".*",
+          "family": "percussion",
+          "instrument": "Body Percussion"
+        }
+      ]
     }
   },
   "packs_without_instruments": {

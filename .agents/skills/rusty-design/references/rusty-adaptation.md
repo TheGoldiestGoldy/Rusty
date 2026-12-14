@@ -180,7 +180,7 @@ Characters: none approved yet. Until the owner approves one, empty states use a 
 
 These are facts about the code as observed, not bugs to fix in an unrelated task. Fix each one when a brief redesigns that surface, or when the owner asks.
 
-1. `eg_knob` always draws its value arc in `EG_EMBER` (`ember_grid.rs:574`). With four knobs on one page this breaks rule 2. A device face needs the knob to take its control colour.
+1. Fixed 13 Dec 2026 (brief 310): `eg_knob_wired` takes the control colour and the shared device knob helpers pick it by position with `eg_next_control_color`. Plain `eg_knob` stays ember for chrome knobs (sends, plug-in parameters, groove).
 2. The LNF-1 face has five pages: tune, env, tone, fx and room (`studio_lnf1.rs:114-118`). The book's limit is four.
 3. `eg_lcd_backdrop` paints a warm glare gradient, `eg_selected_header` paints an ember gradient and `eg_scanlines` adds a texture (`ember_grid.rs:227-275`). Rule 11 forbids all three on new work. They are approved Ember/Grid mockup effects, so they stay as identity marks until the owner decides.
 4. The FX-01 glow draws halos at 6× and 3× the stroke width (`ember_grid.rs:95-117`), wider than the book's 1 px halo at 20%. Use it only on the one bright moving thing.

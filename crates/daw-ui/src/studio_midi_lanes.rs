@@ -297,7 +297,7 @@ impl Studio {
             let combo = egui::ComboBox::from_id_salt("piano_lane_cc")
                 .selected_text(egui::RichText::new(format!("CC {custom}")).font(eg_mono(11.0)))
                 .width(62.0)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { eg_menu_body(ui);
                     for cc in 0..=127_u8 {
                         let name = ControllerTarget::Cc(cc).label();
                         let used = midi.controller(ControllerTarget::Cc(cc)).is_some();
@@ -323,7 +323,7 @@ impl Studio {
                     if tools_inline {
                         edit = self.velocity_tools(ui, notes);
                     } else {
-                        ui.menu_button(eg_legend("LANE TOOLS"), |ui| {
+                        ui.menu_button(eg_legend("LANE TOOLS"), |ui| { eg_menu_body(ui);
                             ui.set_min_width(250.0);
                             edit = self.velocity_tools(ui, notes);
                         }).response.help("VELOCITY TOOLS",
@@ -485,7 +485,7 @@ impl Studio {
                         }
                     }
                 }
-                response.context_menu(|ui| {
+                response.context_menu(|ui| { eg_menu_body(ui);
                     if let Some(menu_edit) = self.velocity_menu(ui, notes) {
                         edit = Some(menu_edit);
                         ui.close();

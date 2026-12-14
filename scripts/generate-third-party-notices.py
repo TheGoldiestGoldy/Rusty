@@ -36,8 +36,9 @@ NESTED_NAME = re.compile(r"(LICEN[CS]E|COPYING|NOTICE|OFL|UFL)", re.I)
 EXTRA_FILES = {"epaint_default_fonts": ["fonts/Hack-Regular.txt"]}
 SPDX_TEXTS = {"MIT", "Apache-2.0", "MPL-2.0", "CC0-1.0", "Unlicense"}
 EMBEDDED_ASSETS = [
-    ("Archivo Medium, Archivo Expanded ExtraBold", "OFL-1.1", "assets/fonts/OFL-Archivo.txt"),
-    ("IBM Plex Mono Regular and Medium", "OFL-1.1", "assets/fonts/OFL-IBMPlexMono.txt"),
+    ("Familjen Grotesk Medium and Bold", "OFL-1.1", "assets/fonts/OFL-FamiljenGrotesk.txt"),
+    ("Doto Black", "OFL-1.1", "assets/fonts/OFL-Doto.txt"),
+    ("Red Hat Mono Regular and Medium", "OFL-1.1", "assets/fonts/OFL-RedHatMono.txt"),
 ]
 NON_CARGO_COMPONENTS = [
     {

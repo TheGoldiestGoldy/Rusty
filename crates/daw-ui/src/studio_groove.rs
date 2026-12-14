@@ -100,7 +100,7 @@ impl Studio {
         egui::ComboBox::from_id_salt(("clip_groove", clip.id))
             .selected_text(egui::RichText::new(selected).font(eg_mono(11.0)))
             .width(if current.is_none() { 132.0 } else { 92.0 })
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| { eg_menu_body(ui);
                 if ui.selectable_label(current.is_none(), project_label)
                     .on_hover_text("follow the project swing saved with this song.").clicked() {
                     pick = Some(None);

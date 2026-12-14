@@ -347,6 +347,39 @@ mod history_tests {
     }
 
     #[test]
+    fn dynamics_history_restores_insert_key_lookahead_and_bypass() {
+        let mut project = Project::new("Gate history", Tempo::default());
+        project.tracks.push(Track::new(1, "Pad", TrackKind::Audio));
+        project.tracks.push(Track::new(2, "Key", TrackKind::Audio));
+        let mut history = ProjectHistory::new(&project);
+        let mut states = vec![project.clone()];
+        for edit in 0..4 {
+            match edit {
+                0 => project.tracks[0]
+                    .effects
+                    .push(BuiltinEffect::new(BuiltinEffectKind::Gate)),
+                1 => project.tracks[0].effects[0].sidechain = Some(daw_core::SidechainConfig::new(2)),
+                2 => project.tracks[0].effects[0].dynamics.gate_lookahead = 5.,
+                _ => project.tracks[0].effects[0].enabled = false,
+            }
+            history.observe(&mut project, EditorSelection::default(), false);
+            states.push(project.clone());
+        }
+        for state in states[..4].iter().rev() {
+            history
+                .undo(&mut project, EditorSelection::default())
+                .unwrap();
+            assert_eq!(&project, state);
+        }
+        for state in &states[1..] {
+            history
+                .redo(&mut project, EditorSelection::default())
+                .unwrap();
+            assert_eq!(&project, state);
+        }
+    }
+
+    #[test]
     fn undo_redo_and_drag_coalescing() {
         let mut project = Project::new("Track History",Tempo::from_bpm(120.0).unwrap());
         project.tracks.push(Track::new(1,"Vocals",TrackKind::Audio));

@@ -931,6 +931,8 @@ mod input_calibration_tests {
             .unwrap();
             studio.recorder = Some(ActiveRecording {
                 input_stream: None,
+                #[cfg(feature = "native-pipewire")]
+                native: None,
                 tap: None,
                 timing: None,
                 stop,

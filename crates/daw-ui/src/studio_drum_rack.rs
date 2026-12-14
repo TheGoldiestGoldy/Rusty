@@ -245,8 +245,9 @@ fn project_native_samples(project: &Project) -> Vec<SampleRef> {
         if let Some(rack) = &instrument.drum_rack {
             samples.extend(rack.all_pads().flat_map(DrumPad::samples).cloned());
         }
-        if let Some(sample) = instrument.sampler.as_ref().and_then(|s| s.sample.clone()) {
-            samples.push(sample);
+        if let Some(sampler) = instrument.sampler.as_ref() {
+            samples.extend(sampler.sample.clone());
+            samples.extend(sampler.zones.iter().map(|zone| zone.sample.clone()));
         }
     };
     for track in &project.tracks {
@@ -670,6 +671,7 @@ fn chassis_knob(
     let (min, max) = (*range.start(), *range.end());
     let span = (max - min).max(f32::EPSILON);
     let mut changed = false;
+    let color = eg_next_control_color(ui);
     ui.push_id(id_salt, |ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(54.0, 70.0),
@@ -679,7 +681,7 @@ fn chassis_knob(
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
                 let before = normal;
-                let response = eg_knob(ui, &mut normal, 36.0, true).on_hover_text(hover);
+                let response = eg_knob_wired(ui, &mut normal, 36.0, true, color).on_hover_text(hover);
                 if response.double_clicked() {
                     *value = default.clamp(min, max);
                     changed = true;
@@ -1146,7 +1148,7 @@ impl Studio {
                 egui::ComboBox::from_id_salt(("drum-kit", track_id))
                     .width(150.0)
                     .selected_text(rack.kit.clone().unwrap_or_else(|| "custom".into()))
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { eg_menu_body(ui);
                         for kit in daw_engine::drum_synth::factory_kits() {
                             if ui.selectable_label(rack.kit.as_deref() == Some(kit.name), kit.name)
                                 .on_hover_text("load this factory kit onto the pads. synthesized in memory, no sample files.")
@@ -1244,7 +1246,7 @@ impl Studio {
                     if response.clicked() {
                         select = Some(pad);
                     }
-                    response.context_menu(|ui| {
+                    response.context_menu(|ui| { eg_menu_body(ui);
                         if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
                             new_sample = Some((pad, None));
                             ui.close();

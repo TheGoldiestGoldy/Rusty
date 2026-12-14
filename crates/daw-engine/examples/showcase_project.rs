@@ -335,7 +335,10 @@ fn main() {
     let mut space = BuiltinEffect::new(BuiltinEffectKind::GuitarReverb);
     space.wet = 0.36;
     space.decay_s = 2.8;
-    bells_track.effects = vec![space];
+    // A tempo-synced echo after the reverb, so the Channel shows a real chain.
+    let mut echo = BuiltinEffect::new(BuiltinEffectKind::Delay);
+    echo.wet = 0.3;
+    bells_track.effects = vec![space, echo];
     bells_track.automation = vec![lane(
         AutomationTarget::Pan,
         &[

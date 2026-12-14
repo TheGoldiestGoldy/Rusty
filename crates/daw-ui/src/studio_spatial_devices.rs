@@ -17,7 +17,7 @@ fn spatial_control(
     ui.push_id(label, |ui| {
         ui.vertical(|ui| {
             let mut scaled = ((*value - min) / (max - min)).clamp(0.0, 1.0);
-            let knob = eg_knob(ui, &mut scaled, 38.0, false);
+            let knob = eg_knob_wired(ui, &mut scaled, 38.0, false, color);
             let changed = knob.double_clicked() || knob.changed();
             if knob.double_clicked() {
                 *value = default;
@@ -58,8 +58,8 @@ fn draw_convolution(
         *data.get_temp_mut_or_default::<bool>(ui.id().with(("convolution page", track, effect.uid)))
     });
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut shape, false, "space");
-        ui.selectable_value(&mut shape, true, "shape");
+        eg_tab(ui, &mut shape, false, "space");
+        eg_tab(ui, &mut shape, true, "shape");
     });
     ui.data_mut(|data| {
         data.insert_temp(ui.id().with(("convolution page", track, effect.uid)), shape);
@@ -184,7 +184,7 @@ fn draw_convolution(
         });
     }
     ui.horizontal(|ui| {
-        ui.menu_button("impulse", |ui| {
+        ui.menu_button("impulse", |ui| { eg_menu_body(ui);
             for recipe in FactoryIr::ALL {
                 if ui
                     .selectable_label(*response == ImpulseResponse::Factory(recipe), recipe.name())
@@ -805,7 +805,7 @@ mod spatial_device_tests {
             assert_eq!(ir, contained);
             assert!(ir.is_file());
         }
-        let (reopened, _) = Studio::read_project_file(&copy).unwrap();
+        let (reopened, _, _) = Studio::read_project_file(&copy).unwrap();
         assert_eq!(
             reopened.master.effects[0].spatial.response.path(),
             Some(contained.as_path())

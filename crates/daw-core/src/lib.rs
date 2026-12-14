@@ -25,6 +25,7 @@ pub mod plugin_state;
 pub mod preset;
 pub mod preview;
 pub mod rack_params;
+pub mod recorded;
 pub mod sampler;
 pub mod sampler_params;
 pub mod scales;
@@ -95,7 +96,10 @@ pub use preset::{
     plugin_preset,
 };
 pub use preview::{PreviewItem, PreviewManifest, PreviewPhrase, PreviewRole};
-pub use sampler::SamplerState;
+pub use sampler::{
+    FilterSlope, LfoTarget, RoundRobinMode, SamplerFilterType, SamplerSlice, SamplerState,
+    SamplerZone,
+};
 pub use scales::{PitchClass, ScaleDefinition, ScaleMode};
 pub use session::{
     ClipLaunch, FollowAction, FollowAfter, FollowStep, LaunchGrid, LaunchMode, LaunchQuantize,

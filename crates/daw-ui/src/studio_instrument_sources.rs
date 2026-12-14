@@ -258,12 +258,65 @@ impl InstrumentSources<'_> {
                         .sample
                         .as_ref()
                         .and_then(|sample| self.native_samples.frames(sample, !enable_live));
+                    // Slices and zones share one playback map: a slice is a
+                    // zone with an explicit region and one-shot flag.
+                    let mut prepared = Vec::new();
+                    if !state.slices.is_empty()
+                        && let Some(frames) = state
+                            .sample
+                            .as_ref()
+                            .and_then(|sample| self.native_samples.frames(sample, !enable_live))
+                    {
+                        for slice in &state.slices {
+                            prepared.push(daw_engine::SamplerZoneSample {
+                                frames: frames.clone(),
+                                key_low: slice.key,
+                                key_high: slice.key,
+                                vel_low: 0,
+                                vel_high: 127,
+                                root_note: slice.key,
+                                gain: slice.gain,
+                                tune_st: slice.pitch_st,
+                                group: 0,
+                                seq_position: 1,
+                                region: Some((slice.start, slice.end)),
+                                one_shot: slice.one_shot,
+                            });
+                        }
+                    }
+                    for zone in &state.zones {
+                        let Some(frames) =
+                            self.native_samples.frames(&zone.sample, !enable_live)
+                        else {
+                            continue;
+                        };
+                        prepared.push(daw_engine::SamplerZoneSample {
+                            frames,
+                            key_low: zone.key_low,
+                            key_high: zone.key_high,
+                            vel_low: zone.vel_low,
+                            vel_high: zone.vel_high,
+                            root_note: zone.root_note,
+                            gain: zone.gain,
+                            tune_st: zone.tune_st,
+                            group: zone.group,
+                            seq_position: zone.seq_position,
+                            region: None,
+                            one_shot: false,
+                        });
+                    }
+                    let zones = (!prepared.is_empty()).then(|| {
+                        Arc::new(daw_engine::SamplerZoneSet::new(
+                            prepared,
+                            state.round_robin,
+                            state.round_robin_seed,
+                        ))
+                    });
                     Some(Source::SoundFont {
-                        instrument: Box::new(SamplerInstrument::new(
-                            self.sample_rate,
-                            sample,
-                            handle,
-                        )),
+                        instrument: Box::new(
+                            SamplerInstrument::new(self.sample_rate, sample, handle)
+                                .with_zones(zones),
+                        ),
                     })
                 }
                 // A device registered in daw-core without a source yet keeps

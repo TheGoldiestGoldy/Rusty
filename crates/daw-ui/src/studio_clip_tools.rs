@@ -506,9 +506,9 @@ impl Studio {
                 }
                 if dialog.choice == SliceChoice::Transients {
                     ui.horizontal(|ui| {
-                        ui.label("sensitivity");
-                        ui.add(egui::Slider::new(&mut dialog.sensitivity, 0.0..=1.0)
-                            .fixed_decimals(2))
+                        let readout = format!("{:.0}%", dialog.sensitivity * 100.0);
+                        eg_param_knob(ui, "slice-sensitivity", &mut dialog.sensitivity, 0.0..=1.0, 0.5,
+                            "sense", &readout, false)
                             .help("SENSITIVITY",
                                 "low finds only the loudest hits. high also cuts at quiet bumps.");
                     });
