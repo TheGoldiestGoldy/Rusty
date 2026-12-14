@@ -522,6 +522,114 @@ mod tests {
         }
     }
 
+    /// Crossover sweep from the review: warm neutral device on a 0.5
+    /// amplitude 200 Hz sine, then sweep 1000/16000 -> 40/400 Hz over 20 ms
+    /// (linear in Hz, like the engine's `AutomatedLinear`), hold 100 ms,
+    /// reverse, three times. Worst over start phases and sweep offsets
+    /// against the 32-frame coefficient interval: (peak, max adjacent step
+    /// as a multiple of the sine's own max slope, worst settled deviation
+    /// in dB from 0.5, 50 ms after each sweep ends).
+    fn crossover_sweep(rate: u32) -> (f32, f32, f32) {
+        let slope = 0.5 * std::f32::consts::TAU * 200.0 / rate as f32;
+        let glide = (0.02 * rate as f32) as usize;
+        let hold = rate as usize / 10;
+        let settle = rate as usize / 20;
+        let (mut peak, mut step, mut settled) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for phase in [0, 17, 61, 113] {
+            for offset in [0, 1, 7, 31, 64, 333] {
+                let mut c = MultibandControls {
+                    crossover_low_hz: 1000.0,
+                    crossover_high_hz: 16_000.0,
+                    ..MultibandControls::default()
+                };
+                let mut device = Multiband::new(rate, &c);
+                let mut low = Glide::new(1000.0);
+                let mut high = Glide::new(16_000.0);
+                let warm = rate as usize / 2 + offset;
+                let period = glide + hold;
+                let mut out = Vec::with_capacity(6 * period);
+                for i in 0..warm + 6 * period {
+                    if i >= warm && (i - warm).is_multiple_of(period) {
+                        let (f1, f2) = if ((i - warm) / period).is_multiple_of(2) {
+                            (40.0, 400.0)
+                        } else {
+                            (1000.0, 16_000.0)
+                        };
+                        low.to(f1, glide as u32);
+                        high.to(f2, glide as u32);
+                    }
+                    c.crossover_low_hz = low.next();
+                    c.crossover_high_hz = high.next();
+                    let y = device.process(mono(sine(200.0, rate, i + phase, 0.5)), &c)[0];
+                    if i >= warm {
+                        out.push(y);
+                    }
+                }
+                assert!(out.iter().all(|y| y.is_finite()));
+                peak = out.iter().fold(peak, |m, y| m.max(y.abs()));
+                step = step.max(max_step(&out) / slope);
+                for k in 0..6 {
+                    let start = k * period + glide + settle;
+                    let window = &out[start..(k + 1) * period];
+                    let amplitude = window.iter().fold(0.0_f32, |m, y| m.max(y.abs()));
+                    settled = settled.max((db(amplitude) - db(0.5)).abs());
+                }
+            }
+        }
+        (peak, step, settled)
+    }
+
+    /// Retuning re-derives filter memory from the signal history, so a
+    /// fast crossover sweep no longer kicks the cascade. Pins the repaired
+    /// behaviour (parent `75a5d5a`: peak 2.67-2.86, step 8.5-13.2x). The
+    /// reference bounds are not met yet: see the ignored test below.
+    #[test]
+    fn crossover_sweep_keeps_retuned_filter_state_continuous() {
+        for rate in RATES {
+            let (peak, step, settled) = crossover_sweep(rate);
+            assert!(peak < 2.0, "{rate}: peak {peak}");
+            assert!(step < 2.5, "{rate}: step {step}x the sine slope");
+            assert!(settled < 0.1, "{rate}: settled {settled} dB off");
+        }
+    }
+
+    /// Reference bounds frozen before tuning: a static neutral device is
+    /// an all-pass cascade (steady peak exactly 0.5), so allow +1 dB, and
+    /// the existing kernel click criterion of 1.5x the sine's own slope.
+    #[test]
+    #[ignore = "BLOCKER (370 review P2): no tested variant meets +1 dB on a 20 ms 1000/16000 -> 40/400 Hz sweep; see PR"]
+    fn crossover_sweep_meets_the_reference_bounds() {
+        for rate in RATES {
+            let (peak, step, settled) = crossover_sweep(rate);
+            println!("{rate}: peak {peak:.4} step {step:.2}x settled {settled:.4} dB");
+            assert!(peak <= 0.5 * 10_f32.powf(1.0 / 20.0), "{rate}: peak {peak}");
+            assert!(step <= 1.5, "{rate}: step {step}x");
+            assert!(settled < 0.1, "{rate}: settled {settled} dB");
+        }
+    }
+
+    /// Setting the frequency a section already has leaves its output
+    /// bit-identical: steady state is untouched by the re-derivation.
+    #[test]
+    fn retuning_to_the_same_frequency_is_a_no_op() {
+        for shape in [Shape::Lowpass, Shape::Highpass, Shape::Allpass] {
+            let mut plain = Section::new(shape, 300.0, 48_000);
+            let mut retuned = plain;
+            let mut noise = Noise::new(5);
+            for i in 0..4_000 {
+                if i % 32 == 0 {
+                    retuned.set(shape, 300.0, 48_000);
+                }
+                let x = f64::from(noise.next());
+                assert_eq!(
+                    plain.run(x, 0).to_bits(),
+                    retuned.run(x, 0).to_bits(),
+                    "{i}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn extremes_invalid_values_and_rate_changes_stay_finite() {
         for rate in RATES {

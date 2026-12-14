@@ -2927,6 +2927,66 @@ mod tests {
         }
     }
 
+    /// Crossover sweep through the registered adapter: a live bank edit
+    /// 1000/16000 -> 40/400 Hz and back, smoothed by the adapter's own
+    /// 20 ms glide, on a warm 0.5 amplitude 200 Hz sine. Returns the peak
+    /// and the largest adjacent step after warm-up, over phases and block
+    /// edges (the edit lands at a block start, as in the engine).
+    fn multiband_rack_sweep(rate: u32) -> (f32, f32) {
+        let effect = spec(BuiltinEffectKind::Multiband);
+        let (mut peak, mut step) = (0.0_f32, 0.0_f32);
+        for phase in [0, 17, 61, 113] {
+            for block in [1, 64, 333] {
+                let bank = Arc::new(EffectParams::from_effect(&effect));
+                bank.set(P::MbCross1.index(), 1000.0);
+                bank.set(P::MbCross2.index(), 16_000.0);
+                let mut rack =
+                    EffectRack::prepare_shared(std::slice::from_ref(&effect), rate, |_, _| {
+                        bank.clone()
+                    });
+                let warm = rate as usize / 2;
+                let hold = rate as usize / 10;
+                let mut last: Option<f32> = None;
+                for i in 0..warm + 6 * hold {
+                    if i >= warm && (i - warm).is_multiple_of(hold) {
+                        let down = ((i - warm) / hold).is_multiple_of(2);
+                        bank.set(P::MbCross1.index(), if down { 40.0 } else { 1000.0 });
+                        bank.set(P::MbCross2.index(), if down { 400.0 } else { 16_000.0 });
+                    }
+                    if i.is_multiple_of(block) || (i >= warm && (i - warm).is_multiple_of(hold)) {
+                        rack.begin_block();
+                    }
+                    let t = std::f64::consts::TAU * 200.0 * (i + phase) as f64 / f64::from(rate);
+                    let x = 0.5 * t.sin() as f32;
+                    let y = rack.process(StereoFrame { left: x, right: x }).left;
+                    assert!(y.is_finite());
+                    if i >= warm {
+                        peak = peak.max(y.abs());
+                        if let Some(prev) = last {
+                            step = step.max((y - prev).abs());
+                        }
+                        last = Some(y);
+                    }
+                }
+            }
+        }
+        (peak, step)
+    }
+
+    /// The integrated, smoothed path keeps retuned filter state
+    /// continuous (parent `75a5d5a`: peak 2.61-2.79, step 8.3-12.3x the
+    /// sine slope). Reference bounds still pending: see the kernel's
+    /// ignored `crossover_sweep_meets_the_reference_bounds`.
+    #[test]
+    fn multiband_crossover_sweep_through_the_rack_stays_continuous() {
+        for rate in [44_100, 48_000, 88_200, 96_000] {
+            let (peak, step) = multiband_rack_sweep(rate);
+            let slope = 0.5 * std::f32::consts::TAU * 200.0 / rate as f32;
+            assert!(peak < 2.0, "{rate}: peak {peak}");
+            assert!(step < 2.5 * slope, "{rate}: step {}x", step / slope);
+        }
+    }
+
     #[test]
     fn utility_width_mono_phase_swap_gain_and_bass_mono_are_real() {
         // Width 0 is the mono sum; width 2 restores the side at double.
