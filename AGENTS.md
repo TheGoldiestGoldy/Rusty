@@ -27,11 +27,14 @@ edge-crossing additive clicks preserving phrase coordinates and time nudges tran
 retained band. A fifth H04R at `38311b0` requested changes for empty-selection Redo and Channel
 Delete ownership, floating History-window layer focus, left-boundary phrase nudge clamping and
 separate additive notes outside the retained band. A sixth H04R at `89f20a2` requested changes for
-direct Channel-tab/Shift+Tab ownership, velocity-menu/History-window focus transitions, pitch-only
-tools retaining the phrase span and history distinguishing note-owned from Arrangement-owned
-selections. The current local candidate fixes those too; `piano_tool_tests` is 45 passed. See
-`docs/agent-reports/2026-12-14-h04-repair-report.md` and the H04 Resume for exact-head checks and
-the fresh review gate. This supersedes the original H04 limitations on history and focus.
+ direct Channel-tab/Shift+Tab ownership, velocity-menu/History-window focus transitions, pitch-only
+ tools retaining the phrase span and history distinguishing note-owned from Arrangement-owned
+ selections. The Clippy-clean local source candidate is `7e89e2ab9c01` (tree
+ `1d32219c0728`); its focused piano tests are 45/45, workspace tests are 1,599 passed / 0 failed /
+ 45 ignored with `RUST_MIN_STACK=16777216`, and release `rt_no_alloc` is 75 passed / 0 failed /
+ 1 ignored. See `docs/agent-reports/2026-12-14-h04-install-readiness-report.md` and the H04 Resume
+ for exact-head checks. Independent review, merge, installation and physical audio acceptance remain
+ outstanding. This supersedes the original H04 limitations on history and focus.
 
 **2026-12-14 H04 piano-roll phrase editing (local candidate, not merged):** The isolated checkout
 `/home/johnny/.codex/worktrees/ui-hardening-night/Rustie` adds plain ↑/↓ semitone transpose and
