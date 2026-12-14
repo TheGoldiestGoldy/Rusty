@@ -138,7 +138,7 @@ pub const MIXER_VOLUME: u16 = 0;
 pub const MIXER_PAN: u16 = 1;
 
 /// Cells in an effect's parameter bank. Indices 0..8 are the EQ band gains.
-pub const EFFECT_PARAM_COUNT: usize = 57;
+pub const EFFECT_PARAM_COUNT: usize = 88;
 
 /// Fixed slots of a built-in effect's parameters (shared by every kind; a
 /// kind uses the slots [`effect_params`] lists for it).
@@ -210,6 +210,37 @@ pub enum EffectParam {
     UtilityDc = 54,
     SpatialPredelay = 55,
     SpatialWidth = 56,
+    GateRange = 57,
+    GateHold = 58,
+    GateHysteresis = 59,
+    GateLookahead = 60,
+    TransientAttack = 61,
+    TransientSustain = 62,
+    GlueRange = 63,
+    GlueClip = 64,
+    MbCross1 = 65,
+    MbCross2 = 66,
+    MbLowAbove = 67,
+    MbLowAboveRatio = 68,
+    MbLowBelow = 69,
+    MbLowBelowRatio = 70,
+    MbLowGain = 71,
+    MbLowSolo = 72,
+    MbMidAbove = 73,
+    MbMidAboveRatio = 74,
+    MbMidBelow = 75,
+    MbMidBelowRatio = 76,
+    MbMidGain = 77,
+    MbMidSolo = 78,
+    MbHighAbove = 79,
+    MbHighAboveRatio = 80,
+    MbHighBelow = 81,
+    MbHighBelowRatio = 82,
+    MbHighGain = 83,
+    MbHighSolo = 84,
+    MbOutput = 85,
+    DeEssFreq = 86,
+    DeEssRange = 87,
 }
 
 impl EffectParam {
@@ -254,6 +285,61 @@ pub fn effect_params(kind: BuiltinEffectKind) -> &'static [(u16, &'static str, f
             (56, "Width", 0.0, 2.0),
         ],
         BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner => &[],
+        BuiltinEffectKind::Gate => &[
+            (11, "Threshold", -80.0, 0.0),
+            (57, "Range", -80.0, 0.0),
+            (13, "Attack", 0.05, 100.0),
+            (58, "Hold", 0.0, 500.0),
+            (14, "Release", 25.0, 2000.0),
+            (59, "Hysteresis", 0.0, 20.0),
+            (60, "Lookahead", 0.0, 5.0),
+            (8, "Mix", 0.0, 1.0),
+            (16, "Key gain", -24.0, 24.0),
+            (17, "Key HPF", 0.0, 500.0),
+            (18, "Listen", 0.0, 1.0),
+        ],
+        BuiltinEffectKind::Transient => &[(61, "Attack", -1.0, 1.0), (62, "Sustain", -1.0, 1.0)],
+        BuiltinEffectKind::Glue => &[
+            (11, "Threshold", -40.0, 0.0),
+            (12, "Ratio", 2.0, 10.0),
+            (13, "Attack", 0.1, 30.0),
+            (14, "Release", 50.0, 1200.0),
+            (15, "Makeup", 0.0, 24.0),
+            (63, "Range", 0.0, 24.0),
+            (64, "Clip", 0.0, 1.0),
+            (8, "Mix", 0.0, 1.0),
+        ],
+        BuiltinEffectKind::Multiband => &[
+            (65, "Low split", 40.0, 1000.0),
+            (66, "High split", 400.0, 16000.0),
+            (13, "Attack", 0.1, 200.0),
+            (14, "Release", 5.0, 2000.0),
+            (67, "Low above", -60.0, 0.0),
+            (68, "Low upper ratio", 0.5, 20.0),
+            (69, "Low below", -80.0, 0.0),
+            (70, "Low lower ratio", 0.25, 8.0),
+            (71, "Low gain", -24.0, 24.0),
+            (72, "Low solo", 0.0, 1.0),
+            (73, "Mid above", -60.0, 0.0),
+            (74, "Mid upper ratio", 0.5, 20.0),
+            (75, "Mid below", -80.0, 0.0),
+            (76, "Mid lower ratio", 0.25, 8.0),
+            (77, "Mid gain", -24.0, 24.0),
+            (78, "Mid solo", 0.0, 1.0),
+            (79, "High above", -60.0, 0.0),
+            (80, "High upper ratio", 0.5, 20.0),
+            (81, "High below", -80.0, 0.0),
+            (82, "High lower ratio", 0.25, 8.0),
+            (83, "High gain", -24.0, 24.0),
+            (84, "High solo", 0.0, 1.0),
+            (85, "Output", -24.0, 24.0),
+        ],
+        BuiltinEffectKind::DeEss => &[
+            (86, "Frequency", 2000.0, 12000.0),
+            (11, "Threshold", -60.0, 0.0),
+            (87, "Range", 0.0, 24.0),
+            (18, "Listen", 0.0, 1.0),
+        ],
         BuiltinEffectKind::Compressor => &[
             (11, "Threshold", -60.0, 0.0),
             (12, "Ratio", 1.0, 20.0),
@@ -502,7 +588,16 @@ pub fn effect_param_infos(
             max,
             default: defaults[index as usize],
             unit: effect_param_unit(index),
-            taper: effect_param_taper(index),
+            taper: match (kind, index) {
+                (BuiltinEffectKind::Glue, 12) => ParamTaper::Stepped,
+                (
+                    BuiltinEffectKind::Gate
+                    | BuiltinEffectKind::Glue
+                    | BuiltinEffectKind::Multiband,
+                    13 | 14,
+                ) => ParamTaper::Logarithmic,
+                _ => effect_param_taper(index),
+            },
         })
 }
 
@@ -717,13 +812,34 @@ pub fn instrument_param_value(instrument: &crate::BuiltinInstrument, param: u16)
 
 const fn effect_param_unit(index: u16) -> ParamUnit {
     match index {
-        0..=7 | 11 | 15 | 16 | 29 | 34 | 36..=39 | 47 => ParamUnit::Decibels,
-        8 | 10 | 21 | 28 | 32 | 43 | 44 => ParamUnit::Percent,
+        0..=7
+        | 11
+        | 15
+        | 16
+        | 29
+        | 34
+        | 36..=39
+        | 47
+        | 57
+        | 59
+        | 63
+        | 67
+        | 69
+        | 71
+        | 73
+        | 75
+        | 77
+        | 79
+        | 81
+        | 83
+        | 85
+        | 87 => ParamUnit::Decibels,
+        8 | 10 | 21 | 28 | 32 | 43 | 44 | 61 | 62 => ParamUnit::Percent,
         9 => ParamUnit::Seconds,
-        12 => ParamUnit::Ratio,
-        13 | 14 | 20 | 42 | 55 => ParamUnit::Milliseconds,
-        17 | 23 | 24 | 27 | 31 | 51 => ParamUnit::Hertz,
-        18 | 22 | 26 | 46 | 50 | 53 | 54 => ParamUnit::Boolean,
+        12 | 68 | 70 | 74 | 76 | 80 | 82 => ParamUnit::Ratio,
+        13 | 14 | 20 | 42 | 55 | 58 | 60 => ParamUnit::Milliseconds,
+        17 | 23 | 24 | 27 | 31 | 51 | 65 | 66 | 86 => ParamUnit::Hertz,
+        18 | 22 | 26 | 46 | 50 | 53 | 54 | 64 | 72 | 78 | 84 => ParamUnit::Boolean,
         19 | 25 | 30 | 33 | 35 | 52 => ParamUnit::Choice,
         40 => ParamUnit::Bits,
         41 | 49 | 56 => ParamUnit::Multiplier,
@@ -736,8 +852,10 @@ const fn effect_param_taper(index: u16) -> ParamTaper {
         // These are the parameters currently presented by the source's
         // logarithmic frequency knob (`eg_hz_knob`). Key HPF deliberately
         // remains linear because its UI has a special 0 = OFF region.
-        23 | 24 | 27 | 31 => ParamTaper::Logarithmic,
-        18 | 19 | 22 | 25 | 26 | 30 | 33 | 35 | 45 | 46 | 50 | 52 | 53 | 54 => ParamTaper::Stepped,
+        23 | 24 | 27 | 31 | 65 | 66 | 68 | 70 | 74 | 76 | 80 | 82 | 86 => ParamTaper::Logarithmic,
+        18 | 19 | 22 | 25 | 26 | 30 | 33 | 35 | 45 | 46 | 50 | 52 | 53 | 54 | 64 | 72 | 78 | 84 => {
+            ParamTaper::Stepped
+        }
         _ => ParamTaper::Linear,
     }
 }
@@ -814,6 +932,40 @@ impl BuiltinEffect {
         values[EffectParam::UtilityDc.index()] = flag(utility.dc_filter);
         values[EffectParam::SpatialPredelay.index()] = self.spatial.predelay_ms;
         values[EffectParam::SpatialWidth.index()] = self.spatial.width;
+        values[EffectParam::GateRange.index()] = self.dynamics.gate_range;
+        values[EffectParam::GateHold.index()] = self.dynamics.gate_hold;
+        values[EffectParam::GateHysteresis.index()] = self.dynamics.gate_hysteresis;
+        values[EffectParam::GateLookahead.index()] = self.dynamics.gate_lookahead;
+        values[EffectParam::TransientAttack.index()] = self.dynamics.transient_attack;
+        values[EffectParam::TransientSustain.index()] = self.dynamics.transient_sustain;
+        values[EffectParam::GlueRange.index()] = self.dynamics.glue_range;
+        values[EffectParam::GlueClip.index()] = self.dynamics.glue_clip;
+        values[EffectParam::MbCross1.index()] = self.dynamics.mb_cross1;
+        values[EffectParam::MbCross2.index()] = self.dynamics.mb_cross2;
+        values[EffectParam::MbLowAbove.index()] = self.dynamics.mb_low_above;
+        values[EffectParam::MbLowAboveRatio.index()] = self.dynamics.mb_low_above_ratio;
+        values[EffectParam::MbLowBelow.index()] = self.dynamics.mb_low_below;
+        values[EffectParam::MbLowBelowRatio.index()] = self.dynamics.mb_low_below_ratio;
+        values[EffectParam::MbLowGain.index()] = self.dynamics.mb_low_gain;
+        values[EffectParam::MbLowSolo.index()] = self.dynamics.mb_low_solo;
+        values[EffectParam::MbMidAbove.index()] = self.dynamics.mb_mid_above;
+        values[EffectParam::MbMidAboveRatio.index()] = self.dynamics.mb_mid_above_ratio;
+        values[EffectParam::MbMidBelow.index()] = self.dynamics.mb_mid_below;
+        values[EffectParam::MbMidBelowRatio.index()] = self.dynamics.mb_mid_below_ratio;
+        values[EffectParam::MbMidGain.index()] = self.dynamics.mb_mid_gain;
+        values[EffectParam::MbMidSolo.index()] = self.dynamics.mb_mid_solo;
+        values[EffectParam::MbHighAbove.index()] = self.dynamics.mb_high_above;
+        values[EffectParam::MbHighAboveRatio.index()] = self.dynamics.mb_high_above_ratio;
+        values[EffectParam::MbHighBelow.index()] = self.dynamics.mb_high_below;
+        values[EffectParam::MbHighBelowRatio.index()] = self.dynamics.mb_high_below_ratio;
+        values[EffectParam::MbHighGain.index()] = self.dynamics.mb_high_gain;
+        values[EffectParam::MbHighSolo.index()] = self.dynamics.mb_high_solo;
+        values[EffectParam::MbOutput.index()] = self.dynamics.mb_output;
+        values[EffectParam::DeEssFreq.index()] = self.dynamics.de_ess_freq;
+        values[EffectParam::DeEssRange.index()] = self.dynamics.de_ess_range;
+        if self.kind == BuiltinEffectKind::DeEss {
+            values[EffectParam::KeyListen.index()] = flag(self.dynamics.de_ess_listen);
+        }
         values
     }
 
@@ -831,6 +983,49 @@ impl BuiltinEffect {
             info.default
         };
         match index as usize {
+            57 => self.dynamics.gate_range = value,
+            58 => self.dynamics.gate_hold = value,
+            59 => self.dynamics.gate_hysteresis = value,
+            60 => self.dynamics.gate_lookahead = value,
+            61 => self.dynamics.transient_attack = value,
+            62 => self.dynamics.transient_sustain = value,
+            63 => self.dynamics.glue_range = value,
+            64 => self.dynamics.glue_clip = value,
+            65 => self.dynamics.mb_cross1 = value,
+            66 => self.dynamics.mb_cross2 = value,
+            67 => self.dynamics.mb_low_above = value,
+            68 => self.dynamics.mb_low_above_ratio = value,
+            69 => self.dynamics.mb_low_below = value,
+            70 => self.dynamics.mb_low_below_ratio = value,
+            71 => self.dynamics.mb_low_gain = value,
+            72 => self.dynamics.mb_low_solo = value,
+            73 => self.dynamics.mb_mid_above = value,
+            74 => self.dynamics.mb_mid_above_ratio = value,
+            75 => self.dynamics.mb_mid_below = value,
+            76 => self.dynamics.mb_mid_below_ratio = value,
+            77 => self.dynamics.mb_mid_gain = value,
+            78 => self.dynamics.mb_mid_solo = value,
+            79 => self.dynamics.mb_high_above = value,
+            80 => self.dynamics.mb_high_above_ratio = value,
+            81 => self.dynamics.mb_high_below = value,
+            82 => self.dynamics.mb_high_below_ratio = value,
+            83 => self.dynamics.mb_high_gain = value,
+            84 => self.dynamics.mb_high_solo = value,
+            85 => self.dynamics.mb_output = value,
+            86 => self.dynamics.de_ess_freq = value,
+            87 => self.dynamics.de_ess_range = value,
+            18 if self.kind == BuiltinEffectKind::DeEss => {
+                self.dynamics.de_ess_listen = value >= 0.5
+            }
+            12 if self.kind == BuiltinEffectKind::Glue => {
+                self.ratio = if value <= 3. {
+                    2.
+                } else if value <= 7. {
+                    4.
+                } else {
+                    10.
+                }
+            }
             0..=7 => self.gains_db[index as usize] = value,
             i if i == EffectParam::Wet.index() => self.wet = value,
             i if i == EffectParam::Decay.index() => self.decay_s = value,
@@ -949,6 +1144,9 @@ impl BuiltinEffect {
     pub fn without_live_params(&self) -> Self {
         let mut defaults = Self::defaults_for_metadata(self.kind);
         match self.kind {
+            BuiltinEffectKind::Gate => {
+                defaults.dynamics.gate_lookahead = self.dynamics.gate_lookahead
+            }
             BuiltinEffectKind::Convolution => {
                 defaults.spatial.response = self.spatial.response.clone();
                 defaults.spatial.size = self.spatial.size;
@@ -1050,13 +1248,17 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
         );
     }
     for effect in &track.effects {
-        params.extend(effect_param_infos(effect.kind).map(|info| ParamInfo {
-            id: id(effect.uid, info.index),
-            name: format!("{} {}", effect.kind.label(), info.name),
-            min: info.min,
-            max: info.max,
-            default: info.default,
-        }));
+        params.extend(
+            effect_param_infos(effect.kind)
+                .filter(|info| info.index != EffectParam::GateLookahead as u16)
+                .map(|info| ParamInfo {
+                    id: id(effect.uid, info.index),
+                    name: format!("{} {}", effect.kind.label(), info.name),
+                    min: info.min,
+                    max: info.max,
+                    default: info.default,
+                }),
+        );
     }
     params
 }
@@ -1065,7 +1267,7 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
 mod tests {
     use super::*;
 
-    const EFFECT_KINDS: [BuiltinEffectKind; 16] = [
+    const EFFECT_KINDS: [BuiltinEffectKind; 21] = [
         BuiltinEffectKind::Eq3,
         BuiltinEffectKind::Eq8,
         BuiltinEffectKind::VocalReverb,
@@ -1082,6 +1284,11 @@ mod tests {
         BuiltinEffectKind::PlateHall,
         BuiltinEffectKind::Spectrum,
         BuiltinEffectKind::Tuner,
+        BuiltinEffectKind::Gate,
+        BuiltinEffectKind::Transient,
+        BuiltinEffectKind::Glue,
+        BuiltinEffectKind::Multiband,
+        BuiltinEffectKind::DeEss,
     ];
 
     #[test]
@@ -1116,6 +1323,14 @@ mod tests {
     fn effect_parameter_ids_keep_the_existing_stable_mapping() {
         for kind in EFFECT_KINDS {
             let expected: &[u16] = match kind {
+                BuiltinEffectKind::Gate => &[11, 57, 13, 58, 14, 59, 60, 8, 16, 17, 18],
+                BuiltinEffectKind::Transient => &[61, 62],
+                BuiltinEffectKind::Glue => &[11, 12, 13, 14, 15, 63, 64, 8],
+                BuiltinEffectKind::Multiband => &[
+                    65, 66, 13, 14, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82,
+                    83, 84, 85,
+                ],
+                BuiltinEffectKind::DeEss => &[86, 11, 87, 18],
                 BuiltinEffectKind::Eq3 => &[0, 1, 2],
                 BuiltinEffectKind::Eq8 => &[0, 1, 2, 3, 4, 5, 6, 7],
                 BuiltinEffectKind::VocalReverb | BuiltinEffectKind::GuitarReverb => &[8, 9, 10],

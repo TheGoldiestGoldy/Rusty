@@ -37,7 +37,7 @@ fn project_sidechains(project: &daw_core::Project) -> Vec<(u64, usize, u64)> {
                 .take(daw_engine::effects::BUILTIN_KEY_SLOTS)
                 .enumerate()
                 .filter(|(_, effect)| {
-                    effect.enabled && effect.kind == BuiltinEffectKind::Compressor
+                    effect.enabled && matches!(effect.kind,BuiltinEffectKind::Compressor | BuiltinEffectKind::Gate)
                 })
                 .filter_map(move |(slot, effect)| {
                     effect
@@ -252,14 +252,14 @@ impl Studio {
                         .color(EG_ASH);
                     ui.label(title).help(
                         "SIDECHAIN KEY",
-                        "which track's signal drives this compressor.",
+                        "which track drives this detector.",
                     );
                     // Key LED: lit when key signal reaches the detector.
                     let lit = enabled && current.is_some() && key_level > 0.003;
                     let (led, led_response) =
                         ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
                     eg_led(ui.painter(), led.center(), lit, EG_EMBER);
-                    led_response.help("KEY LED", "lights while key signal reaches the compressor.");
+                    led_response.help("KEY LED", "lights while key signal reaches the detector.");
                 });
                 egui::ComboBox::from_id_salt(("comp-key", track_id, index))
                     .width(132.0)
@@ -691,6 +691,44 @@ mod sidechain_tests {
             color: None,
         });
         track
+    }
+
+    #[test]
+    fn dynamics_gate_uses_filtered_external_key_and_falls_back_to_self() {
+        let dir = std::env::temp_dir().join(format!("rusty-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_sine_wav(&dir.join("kick.wav"), 50., 0.9, 96000);
+        write_sine_wav(&dir.join("pad.wav"), 110., 0.05, 96000);
+        let mut studio = Studio::with_sample_rate(48000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("Gate", Tempo::default());
+        let mut kick = audio_track(1, 11, "Kick", dir.join("kick.wav"));
+        kick.muted = true;
+        let mut pad = audio_track(2, 21, "Pad", dir.join("pad.wav"));
+        let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+        gate.threshold_db = -12.;
+        gate.sidechain = Some(daw_core::SidechainConfig::new(1));
+        pad.effects.push(gate);
+        studio.project.tracks.extend([kick, pad]);
+        let energy = |studio: &mut Studio| {
+            let mut g = studio.compiled_graph_with_live(false).unwrap();
+            (0..24000)
+                .map(|i| g.render_frame(i).left)
+                .skip(12000)
+                .map(|v| v * v)
+                .sum::<f32>()
+        };
+        let open = energy(&mut studio);
+        assert!(open > 1.);
+        studio.project.tracks[1].effects[0]
+            .sidechain
+            .as_mut()
+            .unwrap()
+            .hpf_hz = 500.;
+        assert!(energy(&mut studio) < open * 0.01);
+        studio.project.tracks.remove(0);
+        assert_eq!(energy(&mut studio), 0.);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
